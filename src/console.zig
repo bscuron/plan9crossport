@@ -55,36 +55,61 @@ pub fn readcons(io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
         };
     }
     if (args.len != 1) return usage();
+    const answer = try readPrompt(io, a, args[0], default, quiet) orelse return 1;
+    defer {
+        std.crypto.secureZero(u8, answer);
+        a.free(answer);
+    }
+    try out.print("{f}\n", .{utf.fmtString(answer)});
+    return 0;
+}
+
+/// Read from the controlling terminal, independently of stdin and stdout.
+/// A cancelled or unavailable prompt returns null. The caller owns the raw
+/// bytes and should erase a secret answer before freeing it.
+pub fn readPrompt(io: Io, a: Alloc, prompt: Str, default: ?Str, secret: bool) !?[]u8 {
     const cwd = Io.Dir.cwd();
-    const input = cwd.openFile(io, if (windows) "CONIN$" else "/dev/tty", .{ .mode = if (windows) .read_only else .read_write }) catch return 1;
+    const input = cwd.openFile(io, if (windows) "CONIN$" else "/dev/tty", .{ .mode = if (windows) .read_only else .read_write }) catch return null;
     defer input.close(io);
-    const terminal = if (windows) cwd.openFile(io, "CONOUT$", .{ .mode = .write_only }) catch return 1 else input;
+    const terminal = if (windows) cwd.openFile(io, "CONOUT$", .{ .mode = .write_only }) catch return null else input;
     defer if (windows) terminal.close(io);
-    const saved = if (quiet) silence(input) catch return 1 else null;
+    const saved = if (secret) silence(input) catch return null else null;
     defer if (saved) |mode| {
         restore(input, mode);
         terminal.writeStreamingAll(io, "\n") catch {};
     };
-    const prompt = if (default) |value| try std.fmt.allocPrint(a, "{s}[{s}]: ", .{ args[0], value }) else try std.fmt.allocPrint(a, "{s}: ", .{args[0]});
-    defer a.free(prompt);
-    try terminal.writeStreamingAll(io, prompt);
     var buf: [1]u8 = undefined;
     var r = input.readerStreaming(io, &buf);
+    var w = terminal.writerStreaming(io, &.{});
+    return readLine(a, &r.interface, &w.interface, prompt, default);
+}
+
+fn showPrompt(out: *Io.Writer, prompt: Str, default: ?Str) !void {
+    try utf.writeFmtString(out, prompt);
+    if (default) |value| try out.print("[{f}]", .{utf.fmtString(value)});
+    try out.writeAll(": ");
+    try out.flush();
+}
+
+fn readLine(a: Alloc, in: *Io.Reader, out: *Io.Writer, prompt: Str, default: ?Str) !?[]u8 {
+    try showPrompt(out, prompt, default);
     var text: std.ArrayList(u8) = .empty;
     defer {
         std.crypto.secureZero(u8, text.allocatedSlice());
         text.deinit(a);
     }
     while (true) {
-        const c = r.interface.takeByte() catch |err| if (err == error.EndOfStream) break else return err;
+        const c = in.takeByte() catch |err| if (err == error.EndOfStream) break else return err;
         switch (c) {
-            0x7f => return 1,
+            0x7f => return null,
             4, '\n', '\r' => break,
+            // lib9 appends at strlen(s), overwriting any embedded NUL.
+            0 => {},
             8 => _ = text.pop(),
             0x15 => {
                 text.clearRetainingCapacity();
-                try terminal.writeStreamingAll(io, "\n");
-                try terminal.writeStreamingAll(io, prompt);
+                try out.writeByte('\n');
+                try showPrompt(out, prompt, default);
             },
             else => {
                 if (text.capacity == text.items.len) {
@@ -98,8 +123,32 @@ pub fn readcons(io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
             },
         }
     }
-    try out.print("{s}\n", .{if (text.items.len == 0) default orelse "" else text.items});
-    return 0;
+    const answer = if (text.items.len == 0) std.mem.sliceTo(default orelse "", 0) else text.items;
+    return try a.dupe(u8, answer);
+}
+
+test "readcons preserves bytes, handles editing and emits the lib9 prompt" {
+    const t = std.testing;
+    const long: [256]u8 = @splat('a');
+    const Case = struct { input: Str, default: ?Str = null, answer: ?Str, output: Str = "prompt: " };
+    for ([_]Case{
+        .{ .input = "", .answer = "" },
+        .{ .input = "\x00\n", .default = "foo\x00bar", .answer = "foo", .output = "prompt[foo]: " },
+        .{ .input = "a\x00b\r", .answer = "ab" },
+        .{ .input = "é\x08\n", .answer = "\xc3" },
+        .{ .input = "\x08\xff\n", .answer = "\xff" },
+        .{ .input = "old\x15new\x04", .default = "foo", .answer = "new", .output = "prompt[foo]: \nprompt[foo]: " },
+        .{ .input = "x\x7f", .answer = null },
+        .{ .input = &long ++ "\n", .answer = &long },
+    }) |case| {
+        var r = Io.Reader.fixed(case.input);
+        var w = Io.Writer.Allocating.init(t.allocator);
+        defer w.deinit();
+        const answer = try readLine(t.allocator, &r, &w.writer, "prompt", case.default);
+        defer if (answer) |value| t.allocator.free(value);
+        try t.expectEqualStrings(case.output, w.written());
+        if (case.answer) |value| try t.expectEqualStrings(value, answer.?) else try t.expect(answer == null);
+    }
 }
 
 fn openFailure(io: Io, name: Str, path: Str, err: anyerror) void {
