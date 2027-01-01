@@ -282,3 +282,26 @@ and clears the dirty field in `ctl`. A subsequent `data` read reports
 twice. The first request warns and leaves `βγ` selected. As with
 interactive Get, the port keeps a recovery entry for Undo. The
 reference shows no Undo entry after this reset.
+
+### Get after Put with a Zerox window
+
+Use a temporary file containing `Zerox\nUndo\nRedo\nabcλ\nrow\n` and
+append `a` through `1/body`. Run two trials, sending `put` to `1/ctl`
+just before or just after middle-clicking Zerox. Set each selection
+using `addr` and `dot=addr`, with `#17,#20` for the original and
+`#22,#24` for the copy. Replace the last two lines on disk with
+`abcλdef\nworld\n` and send `get` to `2/ctl`.
+
+Both views are clean. Their selections read `bcλ` and `or`. Undo
+leaves the new contents in place. Append `t` to the second body and
+invoke Undo in the first. The reference results depend on which
+views existed at the last Put.
+
+| Put timing | Tags showing Put after Get | Dirty views after editing and Undo |
+| --- | --- | --- |
+| Before Zerox | Original only | Original only |
+| After Zerox | Both | Both |
+
+With no prior Put, a dirty window first warns and retains its text.
+Repeating Get reloads both views. Neither reports dirty after the
+subsequent edit and Undo.
