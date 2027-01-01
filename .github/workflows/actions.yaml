@@ -73,6 +73,7 @@ jobs:
           sh tests/install.sh
           sh tests/src.sh
           python3 tests/windows.py --host zig-out
+          python3 tests/byte-failures.py
       - name: Local 9P descriptors and FUSE protocol replay
         if: runner.os != 'Windows'
         timeout-minutes: 3
@@ -83,7 +84,9 @@ jobs:
           python3 tests/9pserve.py
           python3 tests/fuse.py
       - if: runner.os == 'Windows' && matrix.suite != 'unit'
-        run: python tests/ci.py python tests/windows.py zig-out
+        run: |
+          python tests/ci.py python tests/windows.py zig-out
+          python tests/ci.py python tests/byte-failures.py
       - name: Windows rio with maximized Chrome
         if: runner.os == 'Windows' && matrix.suite != 'unit' && (github.event_name != 'workflow_dispatch' || inputs.desktop)
         run: python tests/rio-chrome.py zig-out/bin/rio.exe
