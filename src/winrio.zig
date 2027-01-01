@@ -374,6 +374,8 @@ const Client = struct {
     frames: [4]?HWND = @splat(null),
     saved: Saved = undefined,
     box: Box = undefined,
+    // Only a terminal created with a New sweep has a requested frame.
+    // Keep that distinction for later Reshape and border pulls.
     requested: ?Box = null,
     // After a DPI change DWM can publish new margins one refresh later.
     placement: ?struct { frame: Rect, native: Rect } = null,
@@ -1001,6 +1003,7 @@ const Manager = struct {
             const c = m.client(f) orelse return;
             if (c.frames[0] != f or c.state != .mapped) return;
             const box = sweepBox(host, l) orelse return;
+            if (!ui.acceptsSweep(box.w, box.h, c.requested != null)) return;
             c.place(box);
             m.focus(c.window() orelse return);
             return;
@@ -1208,9 +1211,8 @@ const Manager = struct {
             return true;
         };
         const b = drag.rect(p);
-        // As in sweepdrag, reject a client smaller than four pixels.
         // Keep tracking through zero so the pointer can cross the edge.
-        if (drag.down != 0x204 and (b.w < 2 * border + 4 or b.h < 2 * border + 4)) {
+        if (drag.down != 0x204 and !ui.acceptsSweep(b.w, b.h, c.requested != null)) {
             if (msg == 0x200) ui.preview(host, b.x, b.y, b.w, b.h) else m.cancel();
             return true;
         }

@@ -566,6 +566,15 @@ pub fn updateSweep(host: HWND, pressed: bool, x: i32, y: i32) void {
     if (state.mode == .drag and pressed and std.meta.eql(state.end, p)) return;
     _ = sweepMessage(host, if (!pressed) 0x205 else if (state.mode == .aim) 0x204 else 0x200, p);
 }
+// sweepdrag checks the client area after removing both borders. Without
+// size hints, manage.c uses a 100 by 50 minimum for terminal windows.
+pub fn acceptsSweep(width: i32, height: i32, terminal: bool) bool {
+    const inset: i32 = if (nostalgia) 6 else 8;
+    const min_width: i32 = if (terminal) 100 else 4;
+    const min_height: i32 = if (terminal) 50 else 4;
+    return width >= min_width + inset and height >= min_height + inset;
+}
+
 fn sweepMessage(host: HWND, msg: u32, p: Point) ?isize {
     if (msg == 0x204 and state.mode == .aim) {
         state.start = p;
@@ -583,13 +592,8 @@ fn sweepMessage(host: HWND, msg: u32, p: Point) ?isize {
             const rect = state.rectangle();
             state.mode = .idle;
             cancel(host);
-            // sweepdrag checks the client area after removing both borders.
-            // New has no client hints yet, so use manage.c's terminal default.
-            const inset: i32 = if (nostalgia) 6 else 8;
-            const min_width: i32 = if (state.command == 1) 100 else 4;
-            const min_height: i32 = if (state.command == 1) 50 else 4;
-            if (rect.left >= 0 and rect.top >= 0 and rect.right - rect.left >= min_width + inset and
-                rect.bottom - rect.top >= min_height + inset) _ = SendMessageW(host, 0x111, state.command, pack(rect));
+            if (rect.left >= 0 and rect.top >= 0 and acceptsSweep(rect.right - rect.left, rect.bottom - rect.top, state.command == 1))
+                _ = SendMessageW(host, 0x111, state.command, pack(rect));
         } else outline(host);
         return 0;
     }

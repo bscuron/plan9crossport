@@ -730,6 +730,43 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8) !void {
         try expectCursor(terminal, box_cursor);
     }
     try expectCursor(terminal, arrow);
+    // The terminal keeps its minimum after New. Reject a reverse
+    // Reshape one pixel short on either axis, then accept 100 by 50.
+    for ([_][2]i32{ .{ 493, 197 }, .{ 492, 198 }, .{ 492, 197 } }, 0..) |end, i| {
+        try chooseAction(manager_pid, host, 1, 5);
+        try moveTo(terminal, 600, 255);
+        mouse_event(8, 0, 0, 0, 0);
+        mouse_event(16, 0, 0, 0, 0);
+        try expectCursor(terminal, aim);
+        {
+            mouse_event(8, 0, 0, 0, 0);
+            defer mouse_event(16, 0, 0, 0, 0);
+            try expectCursor(terminal, box_cursor);
+            if (SetCursorPos(end[0], end[1]) == 0) return error.CursorMove;
+            Sleep(100);
+        }
+        Sleep(200);
+        if (i < 2) {
+            try expectBox(terminal, .{ .left = 224, .top = 184, .right = 916, .bottom = 346 });
+        } else {
+            try expectBox(terminal, .{ .left = 496, .top = 201, .right = 596, .bottom = 251 });
+        }
+    }
+    // A corner pull below the same minimum must leave the frame intact.
+    const corner = WindowFromPoint(.{ .x = 598, .y = 253 }) orelse return error.MissingEdge;
+    var owner: u32 = 0;
+    _ = GetWindowThreadProcessId(corner, &owner);
+    if (owner != manager_pid or corner == host) return error.MissingEdge;
+    try moveTo(corner, 598, 253);
+    {
+        mouse_event(2, 0, 0, 0, 0);
+        defer mouse_event(4, 0, 0, 0, 0);
+        Sleep(100);
+        if (SetCursorPos(570, 235) == 0) return error.CursorMove;
+        Sleep(100);
+    }
+    Sleep(200);
+    try expectBox(terminal, .{ .left = 496, .top = 201, .right = 596, .bottom = 251 });
     cleanup(title);
     try expectFrames(manager_pid, 8);
     std.debug.print("New cancellation and sweep over foreign controls passed\n", .{});
