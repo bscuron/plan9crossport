@@ -3258,7 +3258,7 @@ const View = struct {
     last_click: ?struct { id: u32, time: u32, tag: bool, header: ?usize, retry_at: ?usize = null } = null,
     chord: bool = false,
     chord_op: u32 = 0,
-    chord_change: ?struct { id: u32, generation: u64 } = null,
+    chord_change: ?struct { id: u32, generation: u64, mark_only: bool } = null,
     buttons: u32 = 0,
     primary_map: ?u32 = null,
     shift: bool = false,
@@ -7207,6 +7207,7 @@ const View = struct {
             const owner = w orelse return;
             if (v.chord_change) |change| {
                 if (change.id != owner.id or change.generation != owner.doc.generation) return;
+                if (change.mark_only and owner.doc.pending_mark == .none) return;
                 try owner.history(v.host, false);
                 try v.reveal(owner);
             }
@@ -7226,8 +7227,15 @@ const View = struct {
         const before = owner.doc.generation;
         const start = owner.dot.start;
         try v.key(if (button == 2) 24 else 22);
-        if (before == owner.doc.generation) return;
-        v.chord_change = .{ .id = owner.id, .generation = owner.doc.generation };
+        if (before == owner.doc.generation) {
+            // textselect calls filemark before cut or paste, even with
+            // an empty selection or snarf buffer. Undo consumes this
+            // mark before it can undo the preceding edit.
+            owner.discardRedo(v.host.a);
+            owner.doc.pending_mark = .unsaved;
+            for (owner.doc.views.items) |view| view.menu_origin = 'M';
+        }
+        v.chord_change = .{ .id = owner.id, .generation = owner.doc.generation, .mark_only = before == owner.doc.generation };
         if (button == 4) {
             owner.dot.start = start;
             v.selection_owner = owner.id;
@@ -8378,6 +8386,53 @@ test "Acme cuts a held B1 drag even when B2 delivers the first motion" {
     // A new B1 press inside a prior selection starts a fresh sweep.
     for ([_]u32{ 1, 3, 1, 0 }) |buttons| try v.mouse(.{ .buttons = buttons, .x = start + 12, .y = y, .time = 2000 });
     try t.expectEqualStrings(text, w.doc.body.items);
+}
+
+test "Acme empty body chords mark Undo and discard Redo without an edit" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const w = try v.newWindow();
+    try w.rename(a, "one");
+    try w.replace(&h, zero, "word");
+    const y = v.bodyArea(0, w).min.y + 1;
+    for ([_]u32{ 1, 3, 1, 0 }, 0..) |buttons, i|
+        try v.mouse(.{ .buttons = buttons, .x = View.gutter, .y = y, .time = @intCast(i) });
+    try w.history(&h, false);
+    try t.expectEqualStrings("word", w.doc.body.items);
+    try w.history(&h, false);
+    try t.expectEqualStrings("", w.doc.body.items);
+    try t.expect(w.doc.changes.items.len > 0);
+
+    for ([_]u32{ 1, 3, 1, 0 }, 0..) |buttons, i|
+        try v.mouse(.{ .buttons = buttons, .x = View.gutter, .y = y, .time = @intCast(1000 + i) });
+    try w.checkMenu(&h);
+    try t.expectEqualStrings("one Del Snarf Put | Look ", w.tag.items);
+    try w.history(&h, true);
+    try t.expectEqualStrings("", w.doc.body.items);
+
+    try w.replace(&h, zero, "word");
+    try v.clip.write(a, "");
+    for ([_]u32{ 1, 1, 5, 1, 3, 1, 0 }, 0..) |buttons, i|
+        try v.mouse(.{ .buttons = buttons, .x = if (i == 0) View.gutter else 200, .y = y, .time = @intCast(2000 + i) });
+    try t.expectEqualStrings("word", w.doc.body.items);
+    try t.expectEqual(Range{ .start = 0, .end = 4 }, w.dot);
+    try w.history(&h, false);
+    try t.expectEqualStrings("", w.doc.body.items);
+
+    // An independent Undo can consume a mark without changing generation.
+    try w.replace(&h, zero, "word");
+    for ([_]u32{ 1, 3, 1 }, 0..) |buttons, i|
+        try v.mouse(.{ .buttons = buttons, .x = View.gutter, .y = y, .time = @intCast(3000 + i) });
+    try w.history(&h, false);
+    try v.mouse(.{ .buttons = 5, .x = View.gutter, .y = y, .time = 3003 });
+    try t.expectEqualStrings("word", w.doc.body.items);
 }
 
 test "Acme chord changes follow the held buttons, including releases and modifier taps" {
