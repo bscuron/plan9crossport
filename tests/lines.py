@@ -108,3 +108,61 @@ with tempfile.TemporaryDirectory() as directory:
     check("unicode", "--", "-0")
     check("unicode", "0x")
     check("unicode", "-n", "A日🌍")
+    if os.name == "posix":
+        for suffix in (b"\xff", b"\x80a", b"\xf0\x90"):
+            check("unicode", b"41" + suffix)
+            check("unicode", b"41-42" + suffix)
+            check("unicode", "-n", b"A\xc2\x80" + suffix)
+
+        import resource
+        import signal
+
+        def limit_output():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (2, 2))
+
+        def short_write(cmd, args):
+            with tempfile.TemporaryFile(dir=directory) as dest:
+                p = subprocess.run([*cmd, *args], cwd=directory, stdout=dest,
+                                   stderr=subprocess.PIPE, preexec_fn=limit_output, timeout=10)
+                dest.seek(0)
+                return p.returncode, dest.read(), p.stderr
+
+        commands = ((reference / "strings",), (nine, "strings"), (nine.with_name("strings"),))
+        for args in (("spans",), ("long",), ("long", "missing", "spans")):
+            expected = short_write(commands[0], args)
+            for cmd in commands[1:]:
+                assert short_write(cmd, args) == expected, (cmd, args)
+
+        if Path("/dev/stdin").exists():
+            import select
+
+            def live(cmd):
+                with subprocess.Popen([*cmd, "/dev/stdin", "empty"], cwd=directory,
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, bufsize=0) as p:
+                    def read_exact(n):
+                        data = bytearray()
+                        while len(data) < n:
+                            assert select.select([p.stdout], [], [], 5)[0], cmd
+                            part = p.stdout.read(n - len(data))
+                            assert part, cmd
+                            data.extend(part)
+                        return bytes(data)
+
+                    try:
+                        # The title is printed before opening the input.
+                        assert read_exact(12) == b"/dev/stdin:\n", cmd
+                        block = ("日" * 2730 + "ab").encode()
+                        assert p.stdin.write(block) == len(block)
+                        # The next rune straddles the 8192-byte boundary.
+                        first = read_exact(8191)
+                        tail, errors = p.communicate(timeout=5)
+                        return first, tail, errors, p.returncode
+                    finally:
+                        p.kill()
+                        p.wait()
+
+            expected = live(commands[0])
+            for cmd in commands[1:]:
+                assert live(cmd) == expected, cmd

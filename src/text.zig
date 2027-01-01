@@ -17,7 +17,7 @@ fn hex(arg: Str) ?u21 {
     return if (value > utf.max) null else @intCast(value);
 }
 fn invalid(arg: Str, range: bool) u8 {
-    std.debug.print("unicode: bad {s} {s}\n", .{ if (range) "range" else "unicode value", arg });
+    std.debug.print("unicode: bad {s} {f}\n", .{ if (range) "range" else "unicode value", utf.fmtString(arg) });
     return 1;
 }
 pub fn unicode(argv: Args, out: *Io.Writer) !u8 {
@@ -58,7 +58,7 @@ pub fn unicode(argv: Args, out: *Io.Writer) !u8 {
             var rest: Str = arg;
             while (utf.decode(rest)) |rune| {
                 if (rune.value == 0x80 and rest[0] != 0x80) {
-                    std.debug.print("unicode: invalid utf string {s}\n", .{arg});
+                    std.debug.print("unicode: invalid utf string {f}\n", .{utf.fmtString(arg)});
                     return 1;
                 }
                 try out.print("{x:0>4}\n", .{rune.value});
@@ -94,9 +94,26 @@ const Spans = struct {
     dest: *Io.Writer,
     buf: [8192]u8 = undefined,
     used: usize = 0,
+    inactive: bool = false,
+
+    fn flush(self: *Spans) void {
+        if (self.used == 0) return;
+        defer self.used = 0;
+        self.writeBlock() catch {
+            // Bprint errors disable the Biobuf but leave direct title
+            // prints and open diagnostics for later files active.
+            self.dest.end = 0;
+            self.inactive = true;
+        };
+    }
+
+    fn writeBlock(self: *Spans) !void {
+        try self.dest.writeAll(self.buf[0..self.used]);
+        try self.dest.flush();
+    }
 
     fn span(self: *Spans, start: u64, values: []const u21) !void {
-        if (values.len < 6) return;
+        if (self.inactive or values.len < 6) return;
         var bytes: [320]u8 = undefined;
         var out = Io.Writer.fixed(&bytes);
         try out.print("{d:>8}: ", .{start});
@@ -108,8 +125,8 @@ const Spans = struct {
             var n = @min(rest.len, self.buf.len - self.used);
             while (n > 0 and n < rest.len and rest[n] & 0xc0 == 0x80) n -= 1;
             if (n == 0) {
-                try self.dest.writeAll(self.buf[0..self.used]);
-                self.used = 0;
+                self.flush();
+                if (self.inactive) return;
                 continue;
             }
             @memcpy(self.buf[self.used..][0..n], rest[0..n]);
@@ -143,13 +160,20 @@ fn scan(io: Io, file: Io.File, out: *Spans) !void {
     }
     try out.span(start, values[0..count]);
 }
+fn title(out: *Io.Writer, name: Str) !void {
+    try utf.writeFmtString(out, name);
+    try out.writeAll(":\n");
+    try out.flush();
+}
+
 pub fn strings(io: Io, args: Args, out: *Io.Writer) !u8 {
     var spans = Spans{ .dest = out };
     if (args.len == 0) try scan(io, .stdin(), &spans);
     for (args) |name| {
         if (args.len > 1) {
-            try utf.writeFmtString(out, name);
-            try out.writeAll(":\n");
+            title(out, name) catch {
+                out.end = 0;
+            };
         }
         const file = Io.Dir.cwd().openFile(io, name, .{}) catch |err| {
             std.debug.print("open: {s}\n", .{@import("metadata.zig").errorText(err)});
@@ -158,7 +182,7 @@ pub fn strings(io: Io, args: Args, out: *Io.Writer) !u8 {
         defer file.close(io);
         try scan(io, file, &spans);
     }
-    try out.writeAll(spans.buf[0..spans.used]);
+    spans.flush();
     return 0;
 }
 
