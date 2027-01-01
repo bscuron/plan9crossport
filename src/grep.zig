@@ -19,42 +19,46 @@ const Grep = struct {
 
     pattern_line: usize = 1,
     pattern_file: ?Str = null,
-    file_rest: Str = "",
-
-    // The grep lexer consumes newlines inside brackets. A leading star
-    // makes the entire rest of a physical line literal instead.
-    fn patternEnd(data: Str) usize {
-        if (data[0] == '*') return std.mem.findAny(u8, data, "\n\x00") orelse data.len;
-        var class = false;
-        var escaped = false;
-        for (data, 0..) |c, i| {
-            if ((c == '\n' and !class) or (c == 0 and (!escaped or class))) return i;
-            if (!escaped) switch (c) {
-                '[' => class = true,
-                ']' => class = false,
-                else => {},
-            };
-            escaped = !escaped and c == '\\';
-        }
-        return data.len;
-    }
 
     fn add(g: *Grep, data: Str) !void {
-        // getrec keeps using the last pattern file after -f, even on
-        // a subsequent -e. A NUL leaves the following bytes available.
+        var reader = Io.Reader.fixed(data);
+        try g.readPatterns(&reader);
+    }
+
+    // Read one expression at a time. Newlines inside brackets are data,
+    // while a leading star makes the rest of the physical line literal.
+    // Unescaped NUL ends this parse without consuming the next pattern.
+    fn readPatterns(g: *Grep, reader: *Io.Reader) !void {
         const first = g.patterns.items.len;
-        var rest = if (g.pattern_file != null) g.file_rest else data;
-        g.file_rest = "";
-        if (rest.len == 0) return error.InvalidPattern;
-        while (rest.len != 0) {
-            const n = patternEnd(rest);
-            if (n < rest.len and rest[n] == 0) {
-                g.file_rest = rest[n + 1 ..];
-                rest = rest[0..n];
+        while (true) {
+            var bytes: std.ArrayList(u8) = .empty;
+            var class = false;
+            var escaped = false;
+            var literal = false;
+            const newline = while (true) {
+                const c = reader.takeByte() catch 0;
+                if (c == 0 and (!escaped or class or g.pattern_file == null)) break false;
+                if (c == '\n' and !class) break true;
+                if (bytes.items.len == 0) literal = c == '*';
+                if (!literal) {
+                    if (!escaped) switch (c) {
+                        '[' => class = true,
+                        ']' => class = false,
+                        else => {},
+                    };
+                    escaped = !escaped and c == '\\';
+                }
+                try bytes.append(g.arena, if (g.flags['i']) std.ascii.toLower(c) else c);
+            };
+            const line = bytes.items;
+            const next = @intFromBool(newline);
+            if (line.len == 0 or (newline and std.mem.eql(u8, line, "\\"))) {
+                g.pattern_line += next;
+                if (g.patterns.items.len == first) return error.InvalidPattern;
+                if (newline) continue;
+                return;
             }
-            const line = if (g.flags['i']) try std.ascii.allocLowerString(g.arena, rest[0..n]) else rest[0..n];
-            const next = @intFromBool(n != rest.len);
-            if (line.len == 0 or std.mem.eql(u8, line, "*") or (next != 0 and std.mem.eql(u8, line, "\\"))) {
+            if (std.mem.eql(u8, line, "*")) {
                 g.pattern_line += next;
                 return error.InvalidPattern;
             }
@@ -77,13 +81,8 @@ const Grep = struct {
                 break :blk .{ .expression = matcher };
             };
             try g.patterns.append(g.arena, pat);
-            g.pattern_line += std.mem.countScalar(u8, line, '\n');
-            rest = rest[n..];
-            // A backslash followed by newline is also a separator.
-            while (rest.len != 0) {
-                if (rest[0] == '\n') rest = rest[1..] else if (std.mem.startsWith(u8, rest, "\\\n")) rest = rest[2..] else break;
-                g.pattern_line += 1;
-            }
+            g.pattern_line += std.mem.countScalar(u8, line, '\n') + next;
+            if (!newline) return;
         }
     }
 
@@ -252,6 +251,10 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, shorthand: bool
         std.debug.print("usage: g [flags] pattern [files]\n", .{});
         return 1;
     } else argv;
+    // getrec keeps using the last -f stream for subsequent -e options.
+    var pattern_buf: [8192]u8 = undefined;
+    var patterns: ?Io.File.Reader = null;
+    defer if (patterns) |*r| r.file.close(io);
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const arg = args[0];
         args = args[1..];
@@ -271,13 +274,17 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, shorthand: bool
                 if (flag == 'f') {
                     g.pattern_file = value;
                     g.pattern_line = 1;
-                    g.file_rest = Io.Dir.cwd().readFileAlloc(io, value, a, .unlimited) catch |err| blk: {
-                        if (err == error.IsDir) break :blk "";
+                    if (patterns) |*r| r.file.close(io);
+                    patterns = null;
+                    const file = Io.Dir.cwd().openFile(io, value, .{}) catch |err| {
+                        if (err == error.IsDir) return patternError(&g, error.InvalidPattern);
                         openError(value, err);
                         return 1;
                     };
+                    patterns = file.readerStreaming(io, &pattern_buf);
                 }
-                g.add(value) catch |err| return patternError(&g, err);
+                const result = if (patterns) |*r| g.readPatterns(&r.interface) else g.add(value);
+                result catch |err| return patternError(&g, err);
                 break;
             },
             else => return usage(),
@@ -288,6 +295,8 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, shorthand: bool
         g.add(args[0]) catch |err| return patternError(&g, err);
         args = args[1..];
     }
+    if (patterns) |*r| r.file.close(io);
+    patterns = null;
     g.tag = !g.flags['h'] and args.len > 1;
     var buf: [16384]u8 = undefined;
     var found = false;
