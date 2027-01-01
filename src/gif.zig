@@ -17,7 +17,7 @@ const Cursor = struct {
     }
     fn table(c: *Cursor, flags: u8) !Str {
         if (flags & 128 == 0) return "";
-        return c.take(@as(usize, 6) << @intCast(flags & 7));
+        return c.take(@as(usize, 6) << @intCast(flags & 7)) catch return error.ShortColorMap;
     }
     fn blocks(c: *Cursor, a: Alloc, dst: ?*std.ArrayList(u8)) !void {
         while (true) {
@@ -130,7 +130,7 @@ fn parse(a: Alloc, bytes: Str, opt: ppm.Options, name: Str, animation: ?*Animati
                 try c.blocks(a, null);
             },
             0x2c => {
-                const desc = try c.take(9);
+                const desc = c.take(9) catch return error.ShortDescriptor;
                 const width = std.mem.readInt(u16, desc[4..6], .little);
                 const height = std.mem.readInt(u16, desc[6..8], .little);
                 if (width == 0 or height == 0) return error.BadDimensions;

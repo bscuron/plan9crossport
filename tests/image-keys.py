@@ -61,6 +61,11 @@ for directory in (source, ported):
     p = sp.run([directory / "png", "-DDd"], input=png, capture_output=True, timeout=5)
     assert (p.returncode, p.stdout, p.stderr) == (0, b"", b"readpng nrow=12 ncol=16\n"), p
 
+# A failed animation must release its frame buffers and show the next image.
+a, b = (exercise(directory / "gif", [b"bad", gif], "", "q")
+        for directory in (source, ported))
+assert a == b, (a, b)
+
 # Later operands should only be opened when the user requests the next page.
 for stay, finish, files, status in (("", "q", [ppm, None], 0),
                                     ("", " ", [ppm, None], 1),

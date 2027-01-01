@@ -78,7 +78,8 @@ fn unroll(a: std.mem.Allocator, src: Str, width: usize, height: usize, depth: u1
     return dst;
 }
 pub fn read(a: std.mem.Allocator, bytes: Str, opt: ppm.Options) !mem.Image {
-    if (bytes.len < 26 or !std.mem.startsWith(u8, bytes, "BM")) return error.BadBitmap;
+    if (!std.mem.startsWith(u8, bytes, "BM")) return error.BadBitmapMagic;
+    if (bytes.len < 26) return error.BadBitmap;
     const offset: usize = le(u32, bytes, 10);
     const size: usize = le(u32, bytes, 14);
     const old = size == 12;
