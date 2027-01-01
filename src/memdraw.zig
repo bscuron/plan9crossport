@@ -654,9 +654,13 @@ fn byteChannels(chan: u32) bool {
     return true;
 }
 
-fn fullMask(im: Image) bool {
-    if (!im.repl or draw.Dx(im.r) != 1 or draw.Dy(im.r) != 1) return false;
-    return im.pixel(im.r.min) == @as(u32, 0xffffffff) >> @as(u5, @intCast(32 - im.depth));
+fn tilePixel(im: Image) ?u32 {
+    if (!im.repl or draw.Dx(im.r) != 1 or draw.Dy(im.r) != 1) return null;
+    // _pixelbits uses signed remainder for packed single-pixel tiles.
+    // A negative remainder shifts the entire byte away. The ordinary
+    // readnbit scanline path instead uses the absolute bit alignment.
+    if (im.depth < 8 and @rem(im.r.min.x, 8 / im.depth) < 0) return 0;
+    return im.pixel(im.r.min);
 }
 
 pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, requested: Op) !void {
@@ -707,9 +711,14 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
     // _memimagedrawsetup preserves the complete destination pixel
     // with a zero-valued mask tile and an operator containing DoutS.
     // A zero sample inside a larger mask still goes through repacking.
-    const zero_tile = if (stencil) |m| @backingInt(op) & @backingInt(Op.DoutS) != 0 and
-        m.repl and draw.Dx(m.r) == 1 and draw.Dy(m.r) == 1 and m.pixel(m.r.min) == 0 else false;
-    const full_mask = stencil == null or fullMask(stencil.?);
+    const mask_pixel = if (stencil) |m| tilePixel(m) else null;
+    const zero_tile = @backingInt(op) & @backingInt(Op.DoutS) != 0 and mask_pixel == 0;
+    const full_mask = stencil == null or mask_pixel == @as(u32, 0xffffffff) >> @as(u5, @intCast(32 - stencil.?.depth));
+    // Only memoptdraw and chardraw use the single-pixel source value.
+    const packed_tile = if (src.depth < 8 and (solid_masked or (full_mask and (op == .S or op == .SoverD))))
+        tilePixel(src)
+    else
+        null;
     const raw_copy = same_format and (boolean_copy or (full_mask and (op == .S or op == .SoverD)));
     // Unlike an opaque memmove, boolcopy reads left to right from
     // live storage even when its source overlaps the output.
@@ -734,7 +743,7 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
                 const v = if (live_mask or (mask_alias and at.y != y)) mask.?.rgba(at) else m.rgba(at);
                 break :blk @truncate(if (use_alpha) v else encode(draw.GREY8, v));
             } else 255;
-            if ((boolean_copy or solid_masked or zero_tile) and coverage == 0) continue;
+            if (zero_tile or ((boolean_copy or solid_masked) and coverage == 0)) continue;
             if (raw_copy) {
                 dst.put(p, if (live_copy and source_point.y == y) source.pixel(source_point) else src.pixel(source_point));
                 continue;
@@ -742,7 +751,9 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
             // C buffers the current row before composing. Keep the
             // snapshot for same-row reads and observe earlier writes
             // when a replicated source wraps onto another row.
-            const s = if (source_alias and src.repl and source_point.y != y)
+            const s = if (packed_tile) |bits|
+                decode(src.chan, bits)
+            else if (source_alias and src.repl and source_point.y != y)
                 source.rgba(source_point)
             else
                 src.rgba(source_point);
@@ -759,6 +770,43 @@ test "all twelve compositing operations match libmemdraw at partial coverage" {
     const expected = [_]u32{ 0x00000000, 0x0a283a58, 0x19100825, 0x2438427c, 0x040f1620, 0x0e375078, 0x1d1e1d45, 0x2747589d, 0x170e0721, 0x21364178, 0x301d0e45, 0x3a45499d };
     for (expected, 0..) |color, i| try std.testing.expectEqual(color, composite(0x5a371b82, 0x0e375078, 136, @fromBackingInt(@intCast(i))));
 }
+test "negative packed tile origins in clipped grayscale draws match libmemdraw" {
+    const a = std.testing.allocator;
+    // C memimagedraw CRCs include the unchanged bits on either side
+    // of the clipped span. The mask, when present, is a GREY2 tile.
+    const cases = [_]struct { u32, i32, i32, ?i32, Op, u32 }{
+        .{ draw.GREY1, -1, 1, null, .SoverD, 0x14573ba8 },
+        .{ draw.GREY1, -8, 1, null, .SoverD, 0x9b99eb52 },
+        .{ draw.GREY2, -1, 1, null, .SoverD, 0x3c756d9b },
+        .{ draw.GREY2, -1, 2, null, .SoverD, 0x162ae719 },
+        .{ draw.GREY4, -1, 1, null, .SoverD, 0x6f1140fe },
+        .{ draw.GREY4, -1, 1, 0, .SoverD, 0x6d37987b },
+        .{ draw.GREY4, 0, 1, -3, .SoverD, 0x5db06d93 },
+        .{ draw.GREY4, 0, 1, -3, .S, 0x1dda5a43 },
+    };
+    for (cases) |case| {
+        const chan, const x, const width, const mx, const op, const expected = case;
+        var dst = try Image.init(a, draw.Rect(-8, -1, 16, 3), chan);
+        defer dst.deinit();
+        dst.clipr = draw.Rect(-5, 0, 13, 2);
+        for (dst.data, 0..) |*byte, i| byte.* = @truncate(i * 41 + 77);
+        var src = try Image.init(a, draw.Rect(x, 0, x + width, 1), chan);
+        defer src.deinit();
+        src.repl = true;
+        src.clipr = draw.Rect(-100, -100, 100, 100);
+        src.fill(0x999999ff);
+        try std.testing.expect(src.pixel(src.r.min) != 0);
+        const left = mx orelse 0;
+        var mask = try Image.init(a, draw.Rect(left, 0, left + 1, 1), draw.GREY2);
+        defer mask.deinit();
+        mask.repl = true;
+        mask.clipr = src.clipr;
+        mask.fill(0x999999ff);
+        try memimagedraw(dst, draw.Rect(-6, -2, 12, 4), src, draw.Pt(2, 0), if (mx != null) mask else null, draw.Pt(3, 0), op);
+        try std.testing.expectEqual(expected, std.hash.Crc32.hash(dst.data));
+    }
+}
+
 test "GREY1 and GREY2 mask tiles preserve ignored XRGB bits only at zero coverage" {
     const a = std.testing.allocator;
     const r = draw.Rect(0, 0, 1, 1);
