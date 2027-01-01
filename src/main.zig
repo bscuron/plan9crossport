@@ -316,7 +316,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .dblook => return @import("faces.zig").dblook(io, alloc, env, args, out),
         .faces => return @import("faces.zig").run(io, alloc, env, user, args, out),
         .aliasmail => return @import("aliasmail.zig").run(io, alloc, env, args, out),
-        .filter => return @import("mailfilter.zig").filter(io, alloc, args),
+        .filter => return @import("mailfilter.zig").filter(io, alloc, env, user, args),
         .marshal => return @import("marshal.zig").run(io, alloc, env, user, args, out),
         .auxpm => return @import("auxpm.zig").run(io, alloc, args, out),
         .troff2png => return @import("troff2png.zig").run(io, alloc, env, args, out),
