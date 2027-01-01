@@ -288,3 +288,39 @@ with tempfile.TemporaryDirectory() as directory:
             expected = split_compare((reference / "cmp",))
             for cmd in ((nine, "cmp"), (nine.with_name("cmp"),)):
                 assert split_compare(cmd) == expected, cmd
+
+        # Bprint flushes before a rune that would straddle blocks. The
+        # next group must be present to make uniq emit the previous one.
+        def live_uniq(cmd, data):
+            with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, bufsize=0) as p:
+                try:
+                    assert p.stdin.write(data) == len(data)
+                    first = bytearray()
+                    while len(first) < 8191:
+                        assert select.select([p.stdout], [], [], 5)[0], cmd
+                        part = p.stdout.read(8191 - len(first))
+                        assert part, cmd
+                        first.extend(part)
+                    assert not select.select([p.stdout], [], [], 0.1)[0], cmd
+                    tail, err = p.communicate(timeout=5)
+                    return bytes(first), tail, err, p.returncode
+                finally:
+                    p.kill()
+                    p.wait()
+
+        ports = ((nine, "uniq"), (nine.with_name("uniq"),))
+        prefix = b"a" * 7996 + b"\n" + b"b" * 193 + b"\n"
+        for rune in ("é", "日", "🌍"):
+            data = prefix + rune.encode() + b"last\nnext\n"
+            expected = live_uniq((reference / "uniq",), data)
+            for cmd in ports:
+                assert live_uniq(cmd, data) == expected, cmd
+
+        # A failed output block must not hide a later oversized record.
+        for data in (b"one\n", prefix * 2, prefix * 2 + b"x" * 7998 + b"\n"):
+            Path(directory, "groups").write_bytes(data)
+            args = ("-c", "groups")
+            expected = short_write((reference / "uniq",), args)
+            for cmd in ports:
+                assert short_write(cmd, args) == expected, cmd
