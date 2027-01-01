@@ -92,3 +92,26 @@ with tempfile.TemporaryDirectory() as cwd:
     ]:
         a, b = (result(directory, "jpg", args, data) for directory in (source, ported))
         assert a == b, (args, data, a, b)
+
+    # Errors in complete table and frame segments take precedence over a
+    # missing end marker, even if this is the second field in the input.
+    frame = b"\xff\xc0\0\x0b\10\0\1\0\1\1\1\x11\0"
+    bad_scan = b"\xff\xda\0\10\2\1\0\0\x3f\0"
+    for segment in [
+        b"\xff\xdb\0\3\x21", b"\xff\xdb\0\3\x14",
+        b"\xff\xdb\0\x44\0" + bytes(64) + b"\4",
+        b"\xff\xc4\0\3\x30", b"\xff\xc4\0\3\6",
+        frame + b"\xff\xc4\0\3\2", frame[:-2] + b"\0\0",
+        frame.replace(b"\xc0", b"\xc2") + bad_scan.replace(b"\x3f", b"\0"),
+        bad_scan, frame + bad_scan, b"\xff\xe0\0\11JFIF\0\2\1",
+    ]:
+        for args, prefix in [([], b""), (["-f"], jpg)]:
+            a, b = (result(directory, "jpg", args, prefix + soi + segment)
+                    for directory in (source, ported))
+            assert a == b and a[0] == 1, (args, segment, a, b)
+
+    # A large APP2 segment spans the reader buffer. Its embedded FF bytes
+    # must not change scan detection or offsets.
+    app2 = b"\xff\xe2\xff\xff" + b"\xff" * 65533
+    a, b = (result(directory, "jpg", ["-9"], soi + app2 + jpg[2:]) for directory in (source, ported))
+    assert a == b and a[0] == 0, (a, b)

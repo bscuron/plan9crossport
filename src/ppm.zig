@@ -387,6 +387,11 @@ const Input = struct {
             error.InvalidJPEG => "ReadJPG: unrecognized marker in header",
             error.ExpectedMarker => try std.fmt.bufPrint(&buf, "ReadJPG: expecting marker; found 0x{x} at offset {d}\n", .{ m.found, m.offset }),
             error.ZeroMarker => try std.fmt.bufPrint(&buf, "ReadJPG: expecting marker; saw 00 at offset {d}", .{m.offset}),
+            error.TableClass => try std.fmt.bufPrint(&buf, "ReadJPG: unknown {s} table class {d}", .{ m.table, m.found >> 4 }),
+            error.TableIndex => try std.fmt.bufPrint(&buf, "ReadJPG: unknown {s} table index {d}", .{ m.table, m.found & 15 }),
+            error.ZeroSampling => "non-positive sampling factor (Hsamp or Vsamp)",
+            error.ProgressiveComponents => "ReadJPG: image must have 1 or 3 components",
+            error.BaselineComponents => "ReadJPG: can't handle scan not 3 components",
             // Breadjpg returns a nil image without setting %r for these.
             error.EmptyImage, error.UnsupportedJPEG => "",
             else => return err,
