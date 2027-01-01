@@ -246,6 +246,20 @@ const Window = struct {
         w.join_next = false;
         return w.replaceFrom(h, where, data, h.event_origin);
     }
+    // texttype cuts a selection at the first key's filemark and inserts
+    // cached text at the last mark. Split the replacement once another
+    // key marks the file, including Escape before it commits the cache.
+    fn markTyping(w: *Window, a: Alloc) !void {
+        const d = w.doc;
+        if (d.revision == 0 or d.revision != d.changes.items.len or d.saved_revision == d.revision) return;
+        const i = d.revision - 1;
+        if (d.changes.items[i].before.len == 0 or d.changes.items[i].after.items.len == 0) return;
+        try d.changes.ensureUnusedCapacity(a, 1);
+        const cut = &d.changes.items[i];
+        d.changes.appendAssumeCapacity(.{ .at = cut.at, .before = "", .after = cut.after });
+        cut.after = .empty;
+        d.revision += 1;
+    }
     // Coalesce the current keyboard run in history, while publishing
     // each insertion or erase separately to 9P event readers and Zerox.
     fn typedReplace(w: *Window, h: *Host, where: Range, data: Str, extend: bool) !void {
@@ -5482,6 +5496,10 @@ const View = struct {
                 text.len == t.len and dot.start == dot.end and start == t.span.end and
                 (t.span.start == 0 or text[t.span.start] & 0xc0 != 0x80))
             {
+                if (!v.tagging and t.cache_start < dot.start) switch (if (v.literal_key) @as(u32, 32) else k) {
+                    6, 8, 9, 10, 21, 23, 27, 32...126, 0xa0...0xefff, 0xf014, 0xf100 + 'x', 0xf100 + 'v', 0x10000...0x10ffff => try w.markTyping(v.host.a),
+                    else => {},
+                };
                 if (k == 27) {
                     dot.* = t.span;
                     if (!v.tagging) {
@@ -9870,16 +9888,27 @@ test "Putall commits pending typing even before the dirty flag is set" {
     const w = try h.create(path);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "disk" });
     try w.getFile(&h);
-    try w.write(&h, .body, "!");
-    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
     h.editor = &v;
     defer h.editor = null;
+    w.dot = .{ .start = 4, .end = 4 };
+    try v.typeKey('!');
+    try t.expect(v.hasTyping(w));
     w.doc.dirty = false;
-    v.typed = .{ .id = w.id, .generation = w.doc.generation, .tag = false, .header = null, .span = .{ .start = 4, .end = 5 }, .len = 5, .cache_start = 4 };
     try v.execute(w, "Putall");
     try t.expect(!v.hasTyping(w));
     var buf: [64]u8 = undefined;
     try t.expectEqualStrings("disk!", try tmp.dir.readFile(t.io, "file", &buf));
+    try v.typeKey('β');
+    try v.key(26);
+    try t.expectEqualStrings("disk!", w.doc.body.items);
+    try t.expect(!w.modified());
+    try v.key(26);
+    try t.expectEqualStrings("disk", w.doc.body.items);
+    try t.expect(w.modified());
 }
 
 test "Putall skips absent, guide and event-client files and cannot acknowledge its own warning" {
@@ -9910,6 +9939,44 @@ test "Putall skips absent, guide and event-client files and cannot acknowledge i
     try t.expectEqualStrings("disk", try tmp.dir.readFile(t.io, "client", &buf));
     try t.expectEqualStrings("external", try tmp.dir.readFile(t.io, "changed", &buf));
     try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "missing", .{}));
+}
+
+test "Acme overtyping a chord paste separates the cut on the second key" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    defer v.clip.deinit(a);
+    try v.clip.write(a, "xyz");
+    try v.mouseChord(5);
+    try t.expectEqualStrings("xyz", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.key('α');
+    try v.key('β');
+    try v.key(26);
+    try t.expectEqualStrings("", w.doc.body.items);
+    try t.expectEqual(zero, w.dot);
+    try v.key(26);
+    try t.expectEqualStrings("xyz", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.key(25);
+    try t.expectEqualStrings("", w.doc.body.items);
+    try v.key(25);
+    try t.expectEqualStrings("αβ", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.key('z');
+    try v.key(26);
+    try t.expectEqualStrings("αβ", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.key('z');
+    try v.key(27);
+    try t.expectEqualStrings("z", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.key(26);
+    try t.expectEqualStrings("", w.doc.body.items);
+    try v.key(26);
+    try t.expectEqualStrings("αβ", w.doc.body.items[w.dot.start..w.dot.end]);
 }
 
 test "Acme overtyping snarfs, Paste selects, Backspace and Escape cut" {
