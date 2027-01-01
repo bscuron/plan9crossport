@@ -33,7 +33,21 @@ lengths = [
     "box wid ht", "box size 3", "ellipse down 1", "circle left 1",
     "up\nbox right 1\nline 1", "arc up 1", "arc clockwise", "arc cw ccw",
 ]
+# Only a space after .PS enables numeric scanning. A single width
+# preserves the aspect ratio. Pic and svgpic enforce both page limits.
+sizes = [
+    " 4i 9", " 4 3i", " 3+1", " 4.5", " 2e0 1e0", " x 3",
+    "\t4 3", "4 3", "  2.5 3.5", " -2 1", " 0 1", " 3 0",
+    " 12 10", " 12 20", " 10 13", " 1 13", " 8.5 11",
+]
 documents = [
+    "".join(f".PS{opts}\nbox wid 2 ht 1\n.PE\n" for opts in sizes),
+    ".PS\nline right 13\n.PE\n.PS\nline up 14\n.PE\n",
+    ".PS\nmaxpswid=3\nmaxpsht=2\nbox wid 10 ht 12\n.PE\n",
+    ".PS\nscale=2\nbox wid 18 ht 4\n.PE\n",
+    ".PS\nmaxpswid=0\nbox\n.PE\n",
+    ".PS\nmaxpsht=0\nbox\n.PE\n",
+    ".PS 3\nline up 1\n.PE\n.PS 3 1\nline up 1\n.PE\n.PS 3 2\nline right 1\n.PE\n",
     "".join(f".PS\ntextht=.25\ntextwid=1\nup\nA: {body}\nprint A.ht\nprint Here\n.PE\n"
             for body in labels),
     "".join(f".PS\n{body}\nprint Here\n.PE\n" for body in lengths),
