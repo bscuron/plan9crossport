@@ -12,7 +12,7 @@ server=$!
 export PLAN9=${PLAN9:-$(cd ../plan9port && pwd)} PLAN9_DISPLAY=x11 sysname=local.example
 stats=${STATS:-$PWD/zig-out/bin/stats}
 cd "$tmp"
-export PATH="$tmp:$PLAN9/bin:$PATH"
+export PATH="$tmp:$PLAN9/bin:$PATH" HOME="$tmp"
 cat >auxstats <<'SH'
 #!/bin/sh
 echo "$*" >>"$PWD/args"
@@ -65,6 +65,16 @@ int main(int argc, char **argv){
         XFree(wins);
     }
     if(!w) return 2;
+    if(argc==2 && argv[1][0]=='g'){
+        XWindowAttributes a;
+        XSizeHints h;
+        long supplied;
+        usleep(180000);
+        XGetWindowAttributes(d,w,&a);
+        if(!XGetWMNormalHints(d,w,&h,&supplied)) return 4;
+        printf("%d %d %d %d %ld %d %d\n",a.x,a.y,a.width,a.height,h.flags,h.max_width,h.max_height);
+        goto done;
+    }
     XResizeWindow(d,w,320,240);
     XSync(d,False);
     if(argc == 3){
@@ -118,6 +128,7 @@ int main(int argc, char **argv){
         XTestFakeButtonEvent(d,3,False,CurrentTime);
         capture(d,w);
     }
+done:
     XSetInputFocus(d,w,RevertToParent,CurrentTime);
     XTestFakeKeyEvent(d,XKeysymToKeycode(d,'q'),True,CurrentTime);
     XTestFakeKeyEvent(d,XKeysymToKeycode(d,'q'),False,CurrentTime);
@@ -141,6 +152,20 @@ def run(cmd,args,*mode):
         if p.poll() is None: p.kill()
         p.wait()
 
+Path(".Xdefaults").write_text("stats.geometry: 375x270+11+13\n")
+for spec in ("", "320x240@20,30", "20 30 340 270", "0x140x0360@024,0x1e"):
+    args=["-W",spec] if spec else []
+    a=run("./ref",args,"geometry")
+    b=run(sys.argv[1],args,"geometry")
+    assert a==b,(spec,a,b)
+    assert tuple(map(int,a[0].split()[:4])) == ((20,30,320,240) if spec else (11,13,375,270))
+Path(".Xdefaults").unlink()
+for spec in ("300X240", "300x240@-5,6"):
+    def malformed(cmd):
+        p=sp.run([cmd,"-W",spec],capture_output=True,timeout=5)
+        return p.returncode,[line.split(b": ",1)[1] for line in p.stderr.splitlines()]
+    a,b=malformed("./ref"),malformed(sys.argv[1])
+    assert a==b and a[0]==1,(spec,a,b)
 size=320*240*3
 a=run("./ref",["-YCb"],"overflow","resize")
 b=run(sys.argv[1],["-YCb"],"overflow","resize")
