@@ -390,7 +390,33 @@ pub const Device = struct {
         if (direction == .capture and d.x11) {
             if (id == 0) d.display_dirty = true else if (d.views.get(resolved)) |v| d.windowChanged(v.screen);
         }
-        if (d.screenForBase(resolved)) |stack| d.syncStack(stack, direction);
+        const base = d.bindings.get(resolved) orelse resolved;
+        var it = d.screens.valueIterator();
+        while (it.next()) |stack| {
+            if ((d.bindings.get(stack.base) orelse stack.base) == base) d.syncStack(stack, direction);
+        }
+        if (direction == .capture) {
+            if (d.views.get(resolved)) |v| d.syncPeers(d.screens.getPtr(v.screen).?);
+        }
+    }
+    // Independent screens may use the same base. A change to one stack
+    // writes through to the visible pixels of every other stack, leaving
+    // their covered window contents alone. A parent can also share a base.
+    fn syncPeers(d: *Device, changed: *Stack) void {
+        if (d.screens.count() < 2) return;
+        var stack = changed;
+        while (true) {
+            var composed = false;
+            var it = d.screens.valueIterator();
+            while (it.next()) |other| {
+                if (other == stack or other.state.image.data.ptr != stack.state.image.data.ptr) continue;
+                if (!composed) d.syncStack(stack, .expose);
+                composed = true;
+                d.syncStack(other, .capture);
+            }
+            const parent = stack.parent orelse break;
+            stack = d.screens.getPtr(parent.screen).?;
+        }
     }
     // devdraw.c calls addflush directly on window creation and movement,
     // even for a screen retaining an older image zero. Ordinary drawing
@@ -415,11 +441,6 @@ pub const Device = struct {
         }
         if (direction == .expose) stack.state.expose(stack.state.image.r);
     }
-    fn screenForBase(d: *Device, id: StorageId) ?*Stack {
-        var it = d.screens.valueIterator();
-        while (it.next()) |s| if (s.base == id) return s;
-        return null;
-    }
     fn fillBackground(d: *Device, stack: *Stack, area: Rect, source: Point) !void {
         const tile = (try d.storage(stack.fill)).*;
         // A clipped fill leaves the old visible pixels outside its coverage.
@@ -438,17 +459,21 @@ pub const Device = struct {
         const changed = !draw.eqpt(logical, v.window.image.r.min);
         if (!changed and draw.eqpt(old.min, physical)) return;
 
-        // The window may also be the output image for a nested screen.
-        // Compose it before moving and reserve the new background first,
-        // since origin can replace and free the original image storage.
-        const child = d.screenForBase(id);
-        var background: ?Image = null;
-        errdefer if (background) |*im| im.deinit();
-        if (child) |s| {
+        // Reserve all child backgrounds before origin can free the shared
+        // storage. An allocation failure must leave every screen usable.
+        const Replacement = struct { stack: *Stack, image: Image };
+        var replacements: std.ArrayList(Replacement) = .empty;
+        defer replacements.deinit(d.a);
+        errdefer for (replacements.items) |*item| item.image.deinit();
+        var children = d.screens.valueIterator();
+        while (children.next()) |s| {
+            if (s.base != id) continue;
             d.syncStack(s, .expose);
             if (changed) {
                 const size = draw.subpt(old.max, old.min);
-                background = try Image.init(d.a, draw.Rpt(logical, draw.addpt(logical, size)), v.window.image.chan);
+                try replacements.ensureUnusedCapacity(d.a, 1);
+                const im = try Image.init(d.a, draw.Rpt(logical, draw.addpt(logical, size)), v.window.image.chan);
+                replacements.appendAssumeCapacity(.{ .stack = s, .image = im });
             }
         }
 
@@ -461,21 +486,21 @@ pub const Device = struct {
             d.windowDamage(v.window.screenr);
         }
 
-        if (child) |s| {
+        for (replacements.items) |item| {
+            const s = item.stack;
             s.state.image = v.window.image;
-            if (background) |im| {
-                s.state.background.deinit();
-                s.state.background = im;
-            }
-            // Child windows keep their own coordinates. A logical shift
-            // changes which of the moved pixels belong to each window.
+            s.state.background.deinit();
+            s.state.background = item.image;
+            // Child windows retain their own logical coordinates.
             d.syncStack(s, .capture);
         }
+        d.syncPeers(stack);
     }
     fn deleteWindow(d: *Device, v: View) !void {
         const stack = d.screens.getPtr(v.screen).?;
         try d.fillBackground(stack, v.window.screenr, v.window.image.r.min);
         stack.state.delete(v.window);
+        d.syncPeers(stack);
         d.windowChanged(v.screen);
     }
     fn collectScreen(d: *Device, id: u32) !void {
@@ -503,13 +528,15 @@ pub const Device = struct {
             v.* = d.views.get(id) orelse return error.UnknownWindow;
             if (v.screen != list[0].screen) return error.MixedScreens;
         }
-        const stack = &d.screens.getPtr(list[0].screen).?.state;
+        const screen = d.screens.getPtr(list[0].screen).?;
+        const stack = &screen.state;
         d.windowChanged(list[0].screen);
         var i = list.len;
         while (i > 0) {
             i -= 1;
             if (front) stack.toFront(list[i].window) else stack.toRear(list[i].window);
         }
+        d.syncPeers(screen);
     }
     fn hasImage(d: *Device, id: u32) bool {
         return d.bindings.contains(id) or d.images.contains(id) or d.views.contains(id) or d.aliases.contains(id);
@@ -701,7 +728,7 @@ pub const Device = struct {
                     const fill = try d.resolve(fill_id);
                     _ = try d.storage(fill);
                     _ = try r.takeByte();
-                    if (d.screenForBase(base) != null) return error.ScreenExists;
+                    d.syncScreen(base_id, .expose);
                     var stack = try layer.Screen.init(d.a, output.*);
                     errdefer stack.deinit();
                     try d.screens.put(d.a, screen, .{
@@ -755,6 +782,7 @@ pub const Device = struct {
                         view.image.clipr = clip;
                         _ = draw.rectclip(&view.image.clipr, area);
                         d.views.putAssumeCapacity(id, .{ .screen = screen, .window = view });
+                        d.syncPeers(stack);
                         continue;
                     }
                     var im = try Image.init(d.a, area, chan);
@@ -1212,7 +1240,7 @@ test "screen attached before resize stays live through replacement and release" 
     alloc[1] = 2;
     try d.write(&alloc);
     try d.write("F\x01\x00\x00\x00");
-    try std.testing.expect(d.screenForBase(0) != null);
+    try std.testing.expectEqual(@as(StorageId, 0), d.screens.get(2).?.base);
     try std.testing.expectEqual(1, d.images.count());
     try std.testing.expectEqual(1, d.bindings.count());
 }
@@ -1309,6 +1337,21 @@ test "logical parent moves rebind a child screen across packed row alignments" {
     try std.testing.expectEqual(1, base.pixel(draw.Pt(4, 1)));
     try std.testing.expectEqual(0, base.pixel(draw.Pt(5, 1)));
     try std.testing.expectEqual(1, base.pixel(draw.Pt(6, 1)));
+
+    // A second screen sharing this window must also follow the storage
+    // replacement, including when the logical shift reduces the stride.
+    packet[1] = 3;
+    try d.write(&packet);
+    try std.testing.expectError(error.ScreenExists, d.write(&packet));
+    try d.moveWindow(2, d.views.get(2).?, draw.ZP, draw.ZP);
+    for ([_]u32{ 2, 3 }) |id| {
+        const state = d.screens.getPtr(id).?.state;
+        try std.testing.expectEqual(1, state.background.stride);
+        try std.testing.expectEqual(outer.image.data.ptr, state.image.data.ptr);
+    }
+    try d.write("F\x03\x00\x00\x00");
+    try std.testing.expectEqual(2, d.screens.count());
+    _ = try d.drawable(1);
 }
 
 test "screen attachments and live windows retain a screen independently" {
