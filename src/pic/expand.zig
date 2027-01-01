@@ -205,6 +205,15 @@ pub const Definitions = struct {
             }
             const ws = before.len - l.rest.len - word.len;
             try result.appendSlice(a, before[0..ws]);
+            if (self.grap and std.mem.eql(u8, word, "graph") and (at(l.rest) == ' ' or at(l.rest) == '\t')) {
+                // Pass the placement through to pic without expanding
+                // grap macro names or interpreting copy commands.
+                const raw = std.mem.sliceTo(l.rest, '\n');
+                try result.appendSlice(a, word);
+                try result.appendSlice(a, raw);
+                l.rest = l.rest[raw.len..];
+                continue;
+            }
             if (std.mem.eql(u8, word, "define")) {
                 const name = l.take();
                 if (name.len == 0) return error.MissingName;

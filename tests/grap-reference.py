@@ -71,7 +71,20 @@ with tempfile.TemporaryDirectory() as cwd:
         "define trouble { print tan(5) }\ntrouble\nprint 4",
     ):
         documents.append(f"before\n.G1\n{case}\n.G2\nafter\n")
+    graphs = (
+        "graph One\n1 2\n3 4\ngraph Two with .sw at One.se + (1,0)\n5 6\n7 8",
+        "graph A\nframe ht 3 wid 4\ngraph B\nframe",
+        "graph A.B at 1,2    \nframe", "graph\tA at 1,2 # comment\nframe",
+        'graph A at B.ne; copy "nonexistent"\nframe',
+        "define foo {abc}\ngraph Z at foo\nframe",
+        "graph A\n1 2\ngraph B\n3 4\ngraph C\n5 6",
+        "graph A\nframe dashed\ngraph B\nframe\n.G2\n.G1\nframe",
+    )
+    for body in (*graphs, "graph\nframe", "graph \nframe", "graph lower at 1,2\n1 2",
+                 "graph A\n1 2\ngraph b\n3 4"):
+        documents.append(f"before\n.G1\n{body}\n.G2\nafter\n")
     comparisons = [(source, ("-l",)) for source in documents]
+    comparisons.extend((f".G1\n{body}\n.G2\n", ("-d", "-l")) for body in graphs)
     comparisons.append(("text only\n", ("-d",)))
     for case in ("", "print 1+2*3\nprint \"hello\"", "a=2\nprint a", "1 2\n3 4",
                  "frame ht 2 wid 4", "ticks off\n1 2", "# test\nprint 3; print 4",

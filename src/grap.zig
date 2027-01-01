@@ -212,6 +212,14 @@ const Fault = struct {
     }
 };
 const Debug = @import("grapdebug.zig");
+// grap's lexer captures the whole physical line after "graph ".
+// The placement is pic source, including semicolons, comments and spaces.
+fn graphLine(input: Lexer) ?struct { raw: Str, rest: Str } {
+    var l = input;
+    if (!l.accept("graph") or l.rest.len == 0 or (l.rest[0] != ' ' and l.rest[0] != '\t')) return null;
+    const raw = std.mem.sliceTo(l.rest, '\n');
+    return .{ .raw = raw, .rest = l.rest[raw.len..] };
+}
 const Graph = struct {
     debug: ?*Debug = null,
     fault: *Fault,
@@ -739,7 +747,7 @@ const Graph = struct {
         if (depth > 40) return error.TooDeep;
         while (l.peek().len != 0) {
             if (l.accept(";")) continue;
-            if (eq(l.peek(), "graph") and depth == 0) return;
+            if (depth == 0 and graphLine(l.*) != null) return;
             if (eq(l.peek(), ".") or eq(l.peek(), "pic")) {
                 const raw = if (l.accept("pic")) std.mem.trimStart(u8, l.rest, " ") else std.mem.trimStart(u8, l.rest, " \t\r");
                 const end = std.mem.findScalar(u8, raw, '\n') orelse raw.len;
@@ -960,8 +968,10 @@ const Context = struct {
         var input = Lexer{ .rest = data };
         while (input.peek().len != 0) {
             if (input.accept(";")) continue;
-            if (input.accept("graph")) {
+            if (graphLine(input)) |line| {
+                input.rest = line.rest;
                 try c.trace.emit(c.out, data.len - input.rest.len);
+                if (c.debug) |d| try d.graphLine(line.rest);
                 if (graph.code) {
                     try graph.render(c.out, body.written());
                     body.clearRetainingCapacity();
@@ -970,11 +980,23 @@ const Context = struct {
                     graph = template;
                     graph.height = height;
                     graph.width = width;
+                    if (c.debug) |d| {
+                        d.buffer_body = true;
+                        graph.body = &body.writer;
+                    }
                 }
-                graph.name = input.take();
-                const start = input.rest;
-                while (input.peek().len != 0 and !eq(input.peek(), ";")) _ = input.take();
-                graph.placement = start[0 .. start.len - input.rest.len];
+                const fields = std.mem.trimStart(u8, line.raw, " \t");
+                if (c.debug) |d| try d.out.print("into graph with <{s}>\n", .{line.raw});
+                if (fields.len == 0 or !std.ascii.isUpper(fields[0])) {
+                    c.fault.mark(line.rest);
+                    c.fault.newline_lookahead = true;
+                    c.fault.message = if (fields.len == 0) "no name on graph statement" else try std.fmt.allocPrint(a, "graph name {s} must be capitalized", .{fields});
+                    return error.Syntax;
+                }
+                const end = std.mem.findAny(u8, fields, " \t") orelse fields.len;
+                graph.name = fields[0..end];
+                graph.placement = fields[end..];
+                if (c.debug) |d| try d.out.print("graphname = <{s}>, graphpos = <{s}>\n", .{ graph.name, graph.placement });
                 continue;
             }
             try graph.parse(&input, 0);
@@ -1071,6 +1093,7 @@ const Context = struct {
                 } else null;
                 const copy = if (c.lib) |lib| try std.fmt.allocPrint(c.alloc, "copy \"{s}\"\n", .{lib}) else null;
                 if (c.debug) |d| {
+                    d.resetSymbols();
                     try d.lookup("ticklen", false, true);
                     if (definition) |def| try d.push("string", def);
                     if (copy) |request| try d.push("string", request);
