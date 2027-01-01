@@ -55,13 +55,28 @@ pub fn readConverterInput(io: Io, a: Alloc, name: Str, path: ?Str, format: enum 
     var buf: [8192]u8 = undefined;
     var reader = file.readerStreaming(io, &buf);
     var diag: mem.ReadDiagnostic = .{};
-    return mem.readWithDiagnostic(a, &reader.interface, &diag) catch |err| {
+    var im = mem.readWithDiagnostic(a, &reader.interface, &diag) catch |err| {
         if (path == null and format != .png)
             std.debug.print("{s}: reading input: {s}\n", .{ name, diag.message(err) })
         else
             std.debug.print("{s}: can't readimage {s}: {s}\n", .{ name, path orelse "<stdin>", diag.message(err) });
         return null;
     };
+
+    // multichan, onechan and memRGBA use a source copy before packing
+    // nonstandard layouts. Its scanline rules differ from decoding pixels
+    // individually for missing components, mixed grey and palette fields.
+    switch (im.chan) {
+        d.GREY1, d.GREY2, d.GREY4, d.GREY8, d.CMAP8, d.RGB15, d.RGB16, d.RGB24, d.BGR24, d.RGBA32, d.ARGB32, d.ABGR32, d.XRGB32, d.XBGR32 => return im,
+        else => {},
+    }
+    defer im.deinit();
+    var desc: [8]u8 = undefined;
+    const alpha = format == .png and std.mem.findScalar(u8, d.chantostr(&desc, im.chan).?, 'a') != null;
+    var rgb = try mem.Image.init(a, im.r, if (alpha) d.ABGR32 else d.RGB24);
+    errdefer rgb.deinit();
+    try mem.memimagedraw(rgb, im.r, im, im.r.min, null, d.ZP, .S);
+    return rgb;
 }
 
 pub fn toppm(io: Io, a: Alloc, name: Str, argv: Args, out: *Io.Writer) !u8 {
