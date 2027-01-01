@@ -1,8 +1,23 @@
-// IEEE binary64 helpers and the strtod lexical rules in lib9/fmt.
+// lib9 integer conversions, IEEE binary64 helpers and decimal parsing.
 const std = @import("std");
 const Str = []const u8;
 const infinity = 0x7ff0000000000000;
 const magnitude = 0x7fffffffffffffff;
+
+pub const p9pow10 = @import("charstod.zig").p9pow10;
+
+/// lib9's atoi converts through strtol with base zero before narrowing.
+pub fn p9atoi(text: Str) c_int {
+    return @truncate(p9atol(text));
+}
+
+pub fn p9atol(text: Str) c_long {
+    return @intCast(std.math.clamp(p9atoll(text), std.math.minInt(c_long), std.math.maxInt(c_long)));
+}
+
+pub fn p9atoll(text: Str) i64 {
+    return @import("strtol.zig").atol(text);
+}
 
 pub fn NaN() f64 {
     return @bitCast(@as(u64, infinity | 1));
@@ -160,4 +175,16 @@ test "fmtstrtod retains lib9 token boundaries and exact rounding" {
         try t.expectEqual(case[2], @as(u64, @bitCast(result.value)));
     }
     for ([_]Str{ "-1e-312", "inf", "1e310" }) |s| try t.expect(fmtstrtod(s).range_error);
+}
+
+test "lib9 base-zero conversions saturate at long and vlong widths" {
+    const t = std.testing;
+    try t.expectEqual(0, p9atoi("09"));
+    try t.expectEqual(8, p9atol("010tail"));
+    try t.expectEqual(-26, p9atoll(" \t-0x1a\x00ignored"));
+    try t.expectEqual(std.math.maxInt(i64), p9atoll("9223372036854775808"));
+    try t.expectEqual(std.math.minInt(i64), p9atoll("-9223372036854775809"));
+    try t.expectEqual(std.math.maxInt(c_long), p9atol("9223372036854775808"));
+    try t.expectEqual(std.math.minInt(c_long), p9atol("-9223372036854775809"));
+    try t.expectEqual(if (@bitSizeOf(c_long) == 32) std.math.maxInt(i32) else std.math.minInt(i32), p9atoi("2147483648"));
 }
