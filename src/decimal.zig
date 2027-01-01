@@ -153,6 +153,49 @@ pub const Number = struct {
         }
     };
 
+    // tenot prints raw string blocks without normalizing leading zeros,
+    // out-of-range signed digits or a negative scale into a Number.
+    pub fn printDecimalBlock(a: Allocator, out: *Writer, raw: []const u8) !void {
+        if (raw.len < 2) return out.writeAll("0\n");
+        const digits = try a.dupe(i8, @ptrCast(raw));
+        defer a.free(digits);
+        var n = digits.len - 1;
+        const scale = digits[n];
+        var line = DecimalLine{ .out = out };
+        if (digits[n - 1] < 0) {
+            n = @import("dcfrac.zig").changeSign(digits, n);
+            try line.put("-", 1);
+        }
+        var sc: usize = @intCast(@max(0, scale));
+        var first = true;
+        var buf: [8]u8 = undefined;
+        while (n * 2 >= sc + 2) {
+            n -= 1;
+            const d = digits[n];
+            const pad: []const u8 = if (!first and d < 10) "0" else "";
+            try line.put(try std.fmt.bufPrint(&buf, "{s}{d}", .{ pad, d }), 2);
+            first = false;
+        }
+        if (scale < 0 or n * 2 > sc) {
+            // sbackc at the start of a block returns -1.
+            const d: i8 = if (n == 0) -1 else digits[n - 1];
+            n -|= 1;
+            try line.put(try std.fmt.bufPrint(&buf, "{d}.", .{@divTrunc(d, 10)}), 2);
+            try line.put(&.{@intCast('0' + @rem(d, 10))}, 1);
+            sc -|= 1;
+        } else if (sc > 0) {
+            try line.put(".", 1);
+            while (sc > n * 2) : (sc -= 1) try line.put("0", 1);
+        }
+        while (sc > 1) : (sc -= 2) {
+            n -= 1;
+            const d = digits[n];
+            const pad: []const u8 = if (d < 10) "0" else "";
+            try line.put(try std.fmt.bufPrint(&buf, "{s}{d}", .{ pad, d }), 2);
+        }
+        try out.writeByte('\n');
+    }
+
     fn decimal(n: Number, a: Allocator, out: *Writer) !void {
         const digits = try n.mantissa.toConst().abs().toStringAlloc(a, 10, .lower);
         var line = DecimalLine{ .out = out };

@@ -73,3 +73,14 @@ values = [b"0", b"0.00", b"123.45", b"_1", b"_100", b"_101", b"_101.00",
           b"_1000001", b"_999999", b"12 34*", b"[hello]", "[é]".encode()]
 assert diagnostics(reference, values) == diagnostics(candidate, values)
 print(f"dc matched {2 * len(values)} diagnostic dumps")
+
+# The C implementation classifies strings using signed chars. p and f
+# format individual bytes, while P presents a single NUL-terminated string.
+blocks = [s.encode() for s in ("é", "héllo", "好吗", "Ω", "𐀀", "🐝7", "é" * 72)]
+blocks += [b"x\xffa", b"\x80\x83d", b"\x00d", b"x\x00h", b"\xff", b"\xff\x01",
+           b"\x00\xff", b"\x01\x80", b"\0\0\0", b"\0\0\1"]
+alphabet = bytes(b for b in range(256) if b not in b"[]" and (b < 100 or b >= 128))
+blocks += [bytes(rng.choices(alphabet, k=rng.randrange(120))) for _ in range(256)]
+script = b"".join(b"[" + block + b"]pfPc\n" for block in blocks)
+assert result(reference, script) == result(candidate, script)
+print(f"dc matched {len(blocks)} signed string blocks")
