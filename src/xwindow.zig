@@ -308,7 +308,8 @@ pub const Mouse = struct { x: i32, y: i32, buttons: u32, time: u32, primary: u32
 pub const Event = union(enum) { key: u32, mouse: Mouse, expose, close, ignored };
 fn key(sym: u32, ctrl: bool) ?u32 {
     return switch (sym) {
-        0x20...0x7e => if (ctrl) sym & 31 else sym,
+        // devdraw drops NoSymbol after applying the control mask.
+        0x20...0x7e => if (!ctrl) sym else if (sym & 31 == 0) null else sym & 31,
         0xa0...0xff => sym,
         0x1000100...0x110ffff => sym - 0x1000000,
         0xffaa...0xffab, 0xffad...0xffb9 => sym & 0x7f,
@@ -418,6 +419,14 @@ test "X11 key translation" {
     try std.testing.expectEqual(@as(?u32, 3), key('c', true));
     try std.testing.expectEqual(@as(?u32, 0xf011), key(0xff51, false));
     try std.testing.expectEqual(@as(?u32, 'λ'), key(0x10003bb, false));
+}
+
+test "X11 drops control NoSymbol and distinguishes Ctrl-M from Return" {
+    const t = std.testing;
+    try t.expectEqual(@as(?u32, null), key(' ', true));
+    try t.expectEqual(@as(?u32, null), key('@', true));
+    try t.expectEqual(@as(?u32, 13), key('m', true));
+    try t.expectEqual(@as(?u32, 10), key(0xff0d, false));
 }
 
 test "legacy X11 Cyrillic, Greek, AltGr and Num Lock keypad keys" {

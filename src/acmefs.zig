@@ -5260,6 +5260,8 @@ const View = struct {
         }
         var buf: [4]u8 = undefined;
         var writer = Io.Writer.fixed(&buf);
+        var indented: ?[]u8 = null;
+        defer if (indented) |data| v.host.a.free(data);
         const insert: Str = switch (k) {
             6, 0xf014 => {
                 const where = if (selection.start != selection.end) selection else Range{ .start = v.cursor, .end = v.cursor };
@@ -5275,7 +5277,14 @@ const View = struct {
             9 => if (editing_tag) "\t" else return,
             10, 13 => blk: {
                 if (editing_tag) {
-                    if (w) |file| file.tag_expanded = true;
+                    if (w) |file| {
+                        file.tag_expanded = true;
+                        if (file.indent orelse v.host.autoindent) {
+                            const at = if (selection.start != selection.end) selection.start else v.cursor;
+                            indented = try v.indentedBreak(text[0..at]);
+                            break :blk indented.?;
+                        }
+                    }
                     break :blk "\n";
                 }
                 v.submitInteractive(w orelse return);
@@ -5349,14 +5358,15 @@ const View = struct {
     fn cursorRight(text: Str, pos: usize) usize {
         return if (std.mem.startsWith(u8, text[pos..], "\r\n")) pos + 2 else advance(text, pos, 1);
     }
-    fn insertBreak(v: *View, w: *Window, where: Range, extend: bool) !void {
-        const linebreak: Str = "\n";
-        if (!(w.indent orelse v.host.autoindent)) return w.typedReplace(v.host, where, linebreak, extend);
-        const before = w.doc.body.items[0..where.start];
+    fn indentedBreak(v: *View, before: Str) ![]u8 {
         const start = if (std.mem.findScalarLast(u8, before, '\n')) |i| i + 1 else 0;
         var end = start;
         while (end < before.len and (before[end] == ' ' or before[end] == '\t')) end += 1;
-        const data = try std.mem.concat(v.host.a, u8, &.{ linebreak, before[start..end] });
+        return std.mem.concat(v.host.a, u8, &.{ "\n", before[start..end] });
+    }
+    fn insertBreak(v: *View, w: *Window, where: Range, extend: bool) !void {
+        if (!(w.indent orelse v.host.autoindent)) return w.typedReplace(v.host, where, "\n", extend);
+        const data = try v.indentedBreak(w.doc.body.items[0..where.start]);
         defer v.host.a.free(data);
         try w.typedReplace(v.host, where, data, extend);
     }
@@ -5548,7 +5558,7 @@ const View = struct {
         // mouse chords call key directly and keep their semantic actions.
         if (v.prompt == .none) {
             v.literal_key = switch (k) {
-                2...4, 7, 11, 12, 14...20, 22, 24...26, 28...31, 127 => true,
+                2...4, 7, 11...20, 22, 24...26, 28...31, 127 => true,
                 else => false,
             };
         }
@@ -5663,6 +5673,11 @@ const View = struct {
         // eq0 is a rune position, even when moving left past it
         // and then inserting text of a different UTF-8 width.
         const anchor_rune = if (edits_text and start > caret) runes(text[0..start]) else null;
+        // texttype commits when its last inspected rune is a newline.
+        // With autoindent it inspects the preceding line, so even an
+        // unindented nonempty line continues the same Undo group.
+        const commit_break = keycode == 10 and (v.tagging or !(owner.?.indent orelse v.host.autoindent) or
+            caret == 0 or text[caret - 1] == '\n');
         const origin = if (owner) |w| w.origin else 0;
         if (v.tagging) {
             try v.editEntry(owner, k);
@@ -5686,7 +5701,7 @@ const View = struct {
                 1, 5, 0xf011, 0xf012, 0xf00d, 0xf018 => cache_start = dot.start,
                 else => return,
             }
-        } else if (keycode == 10) {
+        } else if (commit_break) {
             cache_start = dot.start;
         }
         const updated = v.typingText(owner);
@@ -7342,10 +7357,51 @@ test "Acme physical controls insert bytes and menu commands still undo" {
     try t.expectEqualStrings("\x03\x7f\nabc\r\n", w.doc.body.items);
     try v.execute(w, "Undo");
     try t.expectEqualStrings("abc\r\n", w.doc.body.items);
+    w.dot = .{ .start = 0, .end = 2 };
+    for ([_]u32{ 3, 24, 22, 26, 25, 19, 14, 15, 18, 13, 10 }) |k| try v.keyboardInput(k);
+    try t.expectEqualStrings("\x03\x18\x16\x1a\x19\x13\x0e\x0f\x12\r\nc\r\n", w.doc.body.items);
+    try t.expectEqualStrings("ab", try v.clip.read(a));
+    try v.key(22);
+    try t.expectEqualStrings("ab", w.doc.body.items[w.dot.start..w.dot.end]);
     v.tagging = true;
     v.cursor = w.tag.items.len;
-    try v.typeKey(24);
-    try t.expect(std.mem.endsWith(u8, w.tag.items, "\x18"));
+    for ([_]u32{ 24, 13, 10 }) |k| try v.keyboardInput(k);
+    try t.expect(std.mem.endsWith(u8, w.tag.items, "\x18\r\n"));
+}
+
+test "Acme autoindent groups nonempty lines and copies file tag indentation" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test", .autoindent = true };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 400, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try h.create("one");
+    defer v.clip.deinit(a);
+    for ("\t xy\nz") |k| try v.typeKey(k);
+    try t.expectEqualStrings("\t xy\n\t z", w.doc.body.items);
+    try v.key(26);
+    try t.expectEqualStrings("", w.doc.body.items);
+    try v.key(25);
+    try t.expectEqualStrings("\t xy\n\t z", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.key(26);
+    for ("xy\nz") |k| try v.typeKey(k);
+    try v.key(26);
+    try t.expectEqualStrings("", w.doc.body.items);
+    for ("\nz") |k| try v.typeKey(k);
+    try v.key(26);
+    try t.expectEqualStrings("\n", w.doc.body.items);
+    w.indent = false;
+    for ("xy\nz") |k| try v.typeKey(k);
+    try v.key(26);
+    try t.expectEqualStrings("\nxy\n", w.doc.body.items);
+    w.indent = null;
+    v.tagging = true;
+    v.cursor = w.tag.items.len;
+    for ("\n   one\nsecond") |k| try v.typeKey(k);
+    try t.expect(std.mem.endsWith(u8, w.tag.items, "\n   one\n   second"));
 }
 
 test "Acme preserves carriage returns and inserts LF in a CRLF file" {
