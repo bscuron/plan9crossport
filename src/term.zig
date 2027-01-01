@@ -1055,12 +1055,32 @@ const Editor = struct {
 fn loadFont(io: Io, a: Alloc, env: *const Env, self: Str) !Font {
     if (env.get("font")) |path| if (path.len > 0) return Font.open(io, a, path);
     const bin = std.fs.path.dirname(self) orelse ".";
-    const root = env.get("PLAN9") orelse std.fs.path.dirname(bin) orelse ".";
+    const installed = std.fs.path.dirname(bin) orelse ".";
+    const root = env.get("PLAN9") orelse installed;
+    if (installedFont(io, a, root)) |font| return font else |err| {
+        if (err == error.OutOfMemory) return err;
+    }
+    // A moved installation can leave PLAN9 pointing at a stale font tree.
+    // Prefer the full local repertoire before falling back to libdraw's
+    // built-in face. Explicit -f and $font still report failures above.
+    if (!std.mem.eql(u8, root, installed) and std.fs.path.isAbsolute(self)) {
+        if (installedFont(io, a, installed)) |font| return font else |err| {
+            if (err == error.OutOfMemory) return err;
+        }
+    }
+    return Font.openAt(io, a, installed, "*default*");
+}
+
+fn installedFont(io: Io, a: Alloc, root: Str) !Font {
     // libdraw's *default* embeds lucm/latin1.9 at 15 pixels with ascent
     // 13. Keep those metrics and the installed Unicode fallback ranges.
     var font = try Font.openAt(io, a, root, "#9/font/lucm/unicode.9.font");
+    errdefer font.deinit();
     font.height = 15;
     font.ascent = 13;
+    // Descriptors load subfonts lazily. A missing latin1.9 otherwise
+    // yields zero-width glyphs and an unreadable shell prompt.
+    if (try font.runeWidth('0') == 0) return error.BadFont;
     return font;
 }
 fn sendSnapshot(io: Io, a: Alloc, stream: Io.net.Stream, data: []u8) Io.Cancelable!void {
@@ -1726,6 +1746,21 @@ test "terminal selection search, cut, paste, partial line submission and send" {
     try editor.action(.send, &text, &grid, fake);
     try t.expectEqualStrings("one two\nthreeone\n", out.written());
     try t.expectEqual(text.len(), text.show.?);
+}
+
+test "9term can start with a missing font tree and respects explicit font errors" {
+    const t = std.testing;
+    const path = "nonexistent-9term-root-for-test";
+    var env = Env.init(t.allocator);
+    defer env.deinit();
+    try env.put("PLAN9", path);
+    var font = try loadFont(t.io, t.allocator, &env, "9term");
+    defer font.deinit();
+    try t.expectEqual(15, font.height);
+    try t.expectEqual(13, font.ascent);
+    try t.expectEqual(9, try font.runeWidth('%'));
+    try env.put("font", "nonexistent-9term-font-for-test");
+    try t.expectError(error.FileNotFound, loadFont(t.io, t.allocator, &env, "9term"));
 }
 
 test "default terminal uses Lucida bitmap, white page, I-beam caret and rune scroll bar" {

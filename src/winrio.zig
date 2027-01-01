@@ -40,6 +40,7 @@ extern "kernel32" fn IsProcessInJob(Handle, Handle, *i32) callconv(.winapi) i32;
 extern "kernel32" fn ResumeThread(Handle) callconv(.winapi) u32;
 extern "kernel32" fn TerminateProcess(Handle, u32) callconv(.winapi) i32;
 extern "kernel32" fn CloseHandle(Handle) callconv(.winapi) i32;
+extern "kernel32" fn GetExitCodeProcess(Handle, *u32) callconv(.winapi) i32;
 extern "kernel32" fn WaitForSingleObject(Handle, u32) callconv(.winapi) u32;
 extern "user32" fn FindWindowW(Wide, Wide) callconv(.winapi) ?HWND;
 extern "user32" fn RegisterClassW(*const Class) callconv(.winapi) u16;
@@ -641,6 +642,7 @@ const Manager = struct {
         startup.cb = @sizeOf(win.STARTUPINFOW);
         startup.dwFlags = win.STARTF_FORCEOFFFEEDBACK;
         if (rect) |requested| {
+            if (m.debug) std.debug.print("rio: New {d}x{d} at {d},{d}\n", .{ requested.w, requested.h, requested.x, requested.y });
             // Give the new terminal its final client area before its first paint.
             const b = requested.fit(m.host.?);
             startup.dwFlags |= win.STARTF_USEPOSITION | win.STARTF_USESIZE;
@@ -659,6 +661,7 @@ const Manager = struct {
         var inside: i32 = 0;
         if (AssignProcessToJobObject(m.job, p.hProcess) == 0 or IsProcessInJob(p.hProcess, m.job, &inside) == 0 or inside == 0) return error.AssignJob;
         if (ResumeThread(p.hThread) == 0xffffffff) return error.ResumeThread;
+        if (m.debug) std.debug.print("rio: New started pid {d}\n", .{p.dwProcessId});
         m.clients.appendAssumeCapacity(.{ .process = p.hProcess, .thread = p.dwThreadId, .pid = p.dwProcessId, .desktop = m.desktop, .requested = rect });
     }
     fn update(m: *Manager, h: ?HWND) void {
@@ -788,6 +791,11 @@ const Manager = struct {
         while (i < m.clients.items.len) {
             const c = &m.clients.items[i];
             if (!c.live() or (c.hwnd != null and c.window() == null)) {
+                if (c.hwnd == null and c.requested != null) {
+                    var code: u32 = 0;
+                    if (GetExitCodeProcess(c.process, &code) != 0 and (m.debug or code != 0))
+                        std.debug.print("rio: New pid {d} exited before rio found its window (status 0x{x})\n", .{ c.pid, code });
+                }
                 if (c.hwnd == m.current) m.update(null);
                 if (c.hwnd) |h| {
                     m.history.remove(h);
@@ -1116,7 +1124,7 @@ const Manager = struct {
             return;
         }
         switch (id) {
-            1 => m.new(sweepBox(host, l)) catch |err| std.debug.print("rio: {s}\n", .{@errorName(err)}),
+            1 => m.new(sweepBox(host, l)) catch |err| std.debug.print("rio: New failed at {s}\n", .{@errorName(err)}),
             2 => m.tile(host),
             3 => m.next(),
             4, 5, 10, 11 => {
