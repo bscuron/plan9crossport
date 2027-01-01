@@ -98,6 +98,11 @@ pub const Renderer = struct {
     definition: ?Definition = null,
     fragment: Str = "",
     at_eof: bool = false,
+    decisions: [20]bool = undefined,
+    decision_count: usize = 0,
+    skip_depth: usize = 0,
+    skip_next: bool = false,
+    overflow: bool = false,
     dot: Str = ".",
     tick: Str = "'",
     escape: Str = "\\",
@@ -474,6 +479,105 @@ pub const Renderer = struct {
             try f.macros.put(r.a, def.key, def.body.written());
         }
     }
+    // skipbody in htmlroff/t16.c scans raw input. A skipped condition
+    // must never expand strings, increment registers or install traps.
+    fn skipBody(r: *Renderer, body: Str) void {
+        var depth: isize = @intCast(r.skip_depth);
+        for (body, 0..) |c, i| {
+            if (i == 0 or body[i - 1] != '\\') continue;
+            if (c == '{') depth += 1;
+            if (c == '}') depth -= 1;
+        }
+        r.skip_depth = @intCast(@max(0, depth));
+    }
+    fn evaluate(r: *Renderer, f: anytype, body: *Str) !bool {
+        var s = body.*;
+        var negate = false;
+        while (s.len != 0 and s[0] == '!') {
+            s = s[1..];
+            negate = !negate;
+        }
+        defer body.* = std.mem.trimStart(u8, s, " \t");
+        if (s.len == 0 or s[0] == ' ') return !negate;
+        const first = s[0];
+        if (std.ascii.isDigit(first) or std.mem.findScalar(u8, "othne", first) != null or
+            (r.escape.len != 0 and std.mem.startsWith(u8, s, r.escape)))
+        {
+            const end = std.mem.findAny(u8, s, " \t") orelse s.len;
+            const token = s[0..end];
+            s = s[end..];
+            const value = if (first == 'o' or first == 't' or first == 'h') token else try f.expandLine(token, 0, false, false);
+            if (value.len == 0) return !negate;
+            if (std.ascii.isDigit(value[0])) return (f.value(value, 'u') > 0) != negate;
+            // A letter condition consumes its trailing whitespace,
+            // including a newline if there was no body on this line.
+            if (s.len == 0) r.skip_next = true;
+            return (value[0] == 'o' or value[0] == 't' or value[0] == 'h') != negate;
+        }
+        const delimiter = s[0..utf.decode(s).?.width];
+        s = s[delimiter.len..];
+        const middle = std.mem.find(u8, s, delimiter) orelse return false;
+        const left = s[0..middle];
+        s = s[middle + delimiter.len ..];
+        const end = std.mem.find(u8, s, delimiter) orelse return false;
+        const right = s[0..end];
+        s = s[end + delimiter.len ..];
+        return eq(try f.expandLine(left, 0, false, false), try f.expandLine(right, 0, false, false)) != negate;
+    }
+    pub fn conditionalLine(r: *Renderer, f: anytype, raw: Str) !?Str {
+        if (r.skip_depth != 0 or r.skip_next) {
+            r.skip_next = false;
+            r.skipBody(raw);
+            return null;
+        }
+        var line = raw;
+        while (true) {
+            // Selected blocks are part of the current input stream, so
+            // requests immediately after an opening brace still run.
+            while (r.escape.len != 0 and std.mem.startsWith(u8, line, r.escape) and line.len > r.escape.len) {
+                const c = line[r.escape.len];
+                if (c != '{' and c != '}') break;
+                line = line[r.escape.len + 1 ..];
+                if (eq(line, r.escape)) return null;
+            }
+            const control = r.controlWidth(line);
+            if (control == 0) return line;
+            const rest = std.mem.trimStart(u8, line[control..], " \t");
+            const end = std.mem.findAny(u8, rest, " \t") orelse rest.len;
+            const cmd = r.resolve(rest[0..end]);
+            if (!eq(cmd, "if") and !eq(cmd, "ie") and !eq(cmd, "el")) return line;
+            line = std.mem.trimStart(u8, rest[end..], " \t");
+            var accepted = true;
+            if (eq(cmd, "el")) {
+                if (r.decision_count == 0) {
+                    std.debug.print("htmlroff: {s}:{d}: {s}el underflow\n", .{ r.source.path, r.source.line, r.dot });
+                } else {
+                    r.decision_count -= 1;
+                    accepted = !r.decisions[r.decision_count];
+                }
+            } else {
+                accepted = try r.evaluate(f, &line);
+                if (eq(cmd, "ie")) {
+                    if (r.decision_count == r.decisions.len) {
+                        std.debug.print("{s}: {s}ie overflow\n", .{ r.program, r.dot });
+                        r.overflow = true;
+                        f.stopped = true;
+                        return null;
+                    }
+                    r.decisions[r.decision_count] = accepted;
+                    r.decision_count += 1;
+                }
+            }
+            if (r.skip_next) {
+                r.skip_next = !accepted;
+                return null;
+            }
+            if (!accepted) {
+                r.skipBody(line);
+                return null;
+            }
+        }
+    }
     pub fn controlWidth(r: *const Renderer, input: Str) usize {
         if (std.mem.startsWith(u8, input, r.dot)) return r.dot.len;
         if (std.mem.startsWith(u8, input, r.tick)) return r.tick.len;
@@ -788,7 +892,7 @@ pub const Renderer = struct {
                     },
                     'C' => std.debug.print("htmlroff: {s}:{d}: ignoring {s}C\n", .{ r.source.path, r.source.line, r.escape }),
                     '&', '%' => try r.open(f),
-                    '|', '^' => continue,
+                    '|', '^', '{', '}' => continue,
                     ' ' => {
                         try r.style(f);
                         try r.put(160);

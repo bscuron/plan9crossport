@@ -9,17 +9,18 @@ nine = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute()
 env = dict(os.environ, PLAN9=str(plan9), PATH=str(plan9 / "bin") + os.pathsep + os.environ["PATH"])
 
 
-def check(line, *files, environ=env):
+def check(line, *files, environ=env, status=0):
     for options in ([], ["-u"]):
         def run(*command):
             result = subprocess.run([*command, *options, *files], input=(line + "\n").encode(),
                                     env=environ, capture_output=True, timeout=20)
             warning = b": trtab too small"
             stderr = result.stderr.replace(os.fsencode(command[-1]) + warning, b"htmlroff" + warning)
+            stderr = stderr.replace(os.fsencode(command[-1]) + b": .ie overflow", b"htmlroff: .ie overflow")
             return result.returncode, result.stdout, stderr
 
         expected = run(plan9 / "bin/htmlroff")
-        assert expected[0] == 0, expected
+        assert expected[0] == status, expected
         for cmd in ((nine, "htmlroff"), (nine.with_name("htmlroff"),)):
             actual = run(*cmd)
             assert actual == expected, (line, options, expected, actual)
@@ -335,6 +336,43 @@ check('.de X "a""b"\nhi')
 check('.de X ""\nabc')
 check(".de eof\nalpha\\")
 check(".de X\n..\\\nrest")
+
+# Conditional tests consume only their own expressions. Skipped input
+# stays raw, so a nested block cannot expand strings or change registers.
+check(".if 1 \\{\nyes\n.\\}\nend")
+check(".if 1 \\{\\\nyes\n.\\}\nend")
+check(".if 1 \\{\\\n.if h yes\n\\}\nend")
+check(".if 0 \\{\\\nno\n.\\}\nend")
+check(".if 1 \\{hello\\}\nend")
+check(".if 1 \\{.br\nhello\n.\\}\nend")
+check(".if 0 \\{\nno\nend")
+check(".ie 1 yes\n.el no")
+check(".ie 0 yes\n.el no")
+check(".el unmatched\nend")
+check(".el .br\nend")
+check(".if h html\n.if !n notn\n.if t troff\n.if o odd\n.if e even\n.if !!t yes")
+check(".if \\n(.s==10 yes\n.if !0 another")
+check(".if 'a b'a b' yes\n.if !'x'y' yes\n.if /a/a/ yay")
+check(".if -1 neg\n.if !-1 notneg")
+check(".if 0 hidden\n.if 1\nnext")
+check(".if t\nnext\nend")
+check(".if n\nnext\nend")
+check(".if\nnext")
+check(".ie 1 .ie 0 first\n.el second\n.el third")
+check(".if 1 \\(zz\nend")
+check(".if 1 \\{\\\n.br\n\\(zz\n.\\}\nnext\\(qq")
+check(".if 1 \\{\\\n.sp 2\nhello\n.\\}\nend")
+check(".if 1 \\{\\\n.de TR\nhello\n..\n.\\}\n.TR")
+check(".ie 1 \\{\\\na\n.\\}\n.el \\{\\\nb\n.\\}\nend")
+check(".if 1 \\{\\\n.if 0 \\{\\\nb\n.\\}\nkeep\n.\\}")
+check(".if 0 \\{\\\n.if 1 \\{\\\nx\n.\\}\n.\\}\nend")
+check(".if 1<2 hit\n.if 2>=2 hit\n.if 4=4 hit\n.if 1&0 no\n.if 0:1 yes")
+check(".if 0 \\{\n.\\}\n\\(zz")
+check(".cc !\n!el stuff\n!cc")
+check(".nr X 10 1\n.if 0 \\{\\\n\\n+X\n.nr X 99\n.\\}\nvalue \\nX")
+check(".ds A abc def\n.if '\\*A'abc def' ok\n.if !'\\*A'abc def' no")
+check(".ie 0 ignored\n" * 20 + ".el yes")
+check(".ie 0 ignored\n" * 21 + "end", status=1)
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
