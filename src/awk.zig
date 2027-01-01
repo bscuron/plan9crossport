@@ -153,6 +153,7 @@ const Engine = struct {
     literals: Table = .empty,
     locals: ?*Variables = null,
     fields: std.ArrayList(Value) = .empty,
+    record_dirty: bool = false,
     returned: Value = .{ .text = "" },
     depth: usize = 0,
     status: u8 = 0,
@@ -208,11 +209,19 @@ const Engine = struct {
         if (value.text) |s| result.text = try e.scratch.dupe(u8, s);
         return result;
     }
-    fn field(e: *Engine, n: usize) Value {
+    fn field(e: *Engine, n: usize) !Value {
+        if (n == 0 and e.record_dirty) try e.rebuild();
         return if (n < e.fields.items.len) e.fields.items[n] else .{ .text = "" };
     }
-    fn record(e: *Engine) Str {
-        return e.field(0).text orelse "";
+    fn record(e: *Engine) !Str {
+        return (try e.field(0)).text orelse "";
+    }
+    fn fieldString(e: *Engine, n: usize) anyerror!Str {
+        if (n == 0) return e.record();
+        if (n >= e.fields.items.len) return "";
+        const cell = &e.fields.items[n];
+        if (cell.text == null) cell.text = try e.convert(cell.*);
+        return cell.text.?;
     }
     fn key(e: *Engine, args: []const *Node) !Str {
         var w = Io.Writer.Allocating.init(e.scratch);
@@ -248,13 +257,10 @@ const Engine = struct {
     fn assign(e: *Engine, node: *Node, v: Value) anyerror!void {
         switch (node.kind) {
             .name => {
-                if (eq(node.text, "NF")) {
-                    const n = natural(v.number);
-                    if (n > 10000000) return error.FieldTooLarge;
-                    if (e.fields.items.len > n + 1) e.fields.items.len = n + 1;
-                    while (e.fields.items.len < n + 1) try e.fields.append(e.scratch, .{ .text = "" });
-                    try e.rebuild();
-                } else try e.set(node.text, v);
+                // Changing NF alone neither discards the existing fields nor
+                // invalidates $0. A later field edit uses the current NF.
+                if (eq(node.text, "NF") and natural(v.number) > 10000000) return error.FieldTooLarge;
+                try e.set(node.text, v);
             },
             .field => {
                 const n = try e.fieldNumber(node);
@@ -262,7 +268,8 @@ const Engine = struct {
                 if (n > 10000000) return error.FieldTooLarge;
                 while (e.fields.items.len <= n) try e.fields.append(e.scratch, .{ .text = "" });
                 e.fields.items[n] = v;
-                try e.rebuild();
+                if (n > natural(e.get("NF").number)) try e.set("NF", Value.count(n));
+                e.record_dirty = true;
             },
             .array => {
                 const k = try e.key(node.args);
@@ -272,13 +279,16 @@ const Engine = struct {
         }
     }
     fn rebuild(e: *Engine) !void {
+        // recbld uses OFS and CONVFMT at the first read after an edit.
+        const count = natural(e.get("NF").number);
+        const separator = try e.setting("OFS");
         var w = Io.Writer.Allocating.init(e.scratch);
-        for (e.fields.items[1..], 0..) |v, i| {
-            if (i != 0) try w.writer.writeAll(try e.setting("OFS"));
-            try w.writer.writeAll(try e.convert(v));
+        for (0..count) |i| {
+            if (i != 0) try w.writer.writeAll(separator);
+            try w.writer.writeAll(try e.fieldString(i + 1));
         }
-        e.fields.items[0] = Value.input(w.written());
-        try e.set("NF", Value.count(e.fields.items.len - 1));
+        e.fields.items[0] = Value.string(w.written());
+        e.record_dirty = false;
     }
     const SplitMode = enum { record, string, regex };
     fn split(e: *Engine, s: Str, sep: Str, mode: SplitMode) ![]const Value {
@@ -317,6 +327,7 @@ const Engine = struct {
         return parts.items;
     }
     fn splitRecord(e: *Engine, s: Str) !void {
+        e.record_dirty = false;
         e.fields = .empty;
         try e.fields.append(e.scratch, Value.input(s));
         try e.fields.appendSlice(e.scratch, try e.split(s, std.mem.sliceTo(&e.input_fs, 0), .record));
@@ -348,6 +359,7 @@ const Engine = struct {
                 const cell = e.scope(n.text).variables.getPtr(n.text) orelse return "";
                 return e.cellString(cell);
             },
+            .field => return e.fieldString(try e.fieldNumber(n)),
             .array => return e.cellString(try e.arrayCell(n)),
             .number => {
                 // The original symbol table interns literals by spelling.
@@ -374,7 +386,7 @@ const Engine = struct {
         switch (n.kind) {
             .number => return if (e.literals.get(op)) |v| e.copy(v) else Value.num(try std.fmt.parseFloat(f64, op)),
             .string => return Value.string(op),
-            .regex => return Value.boolean(try e.match(e.record(), op)),
+            .regex => return Value.boolean(try e.match(try e.record(), op)),
             .name => return e.copy(e.get(op)),
             .array => return e.copy((try e.arrayCell(n)).*),
             .field => return e.field(try e.fieldNumber(n)),
@@ -451,7 +463,7 @@ const Engine = struct {
         // supply the current record. fflush and srand also test for $0.
         const record_arg = args.len == 0 or (args[0].kind == .field and args[0].x.?.kind == .number and eq(args[0].x.?.text, "0"));
         const text_arg = oneOf(name, &.{ "length", "tolower", "toupper", "fflush" });
-        const x = if (args.len == 0) e.field(0) else if (text_arg) Value.string(try e.string(args[0])) else try e.eval(args[0]);
+        const x = if (args.len == 0) try e.field(0) else if (text_arg) Value.string(try e.string(args[0])) else try e.eval(args[0]);
         if (eq(name, "tolower")) return Value.string(try std.ascii.allocLowerString(e.scratch, try e.convert(x)));
         if (eq(name, "toupper")) return Value.string(try std.ascii.allocUpperString(e.scratch, try e.convert(x)));
         if (eq(name, "utf")) {
@@ -587,7 +599,7 @@ const Engine = struct {
     }
     fn substitute(e: *Engine, args: []const *Node, global: bool) !Value {
         if (args.len < 2) return error.MissingArgument;
-        const s = if (args.len > 2) try e.string(args[2]) else e.record();
+        const s = if (args.len > 2) try e.string(args[2]) else try e.record();
         const pat = try e.pattern(args[0]);
         const replacement = try e.string(args[1]);
         const re = try e.compiled(pat);
@@ -785,7 +797,7 @@ const Engine = struct {
         return w.written();
     }
     fn print(e: *Engine, out: *Io.Writer, args: []const *Node) !void {
-        if (args.len == 0) try out.writeAll(e.record());
+        if (args.len == 0) try out.writeAll(try e.record());
         for (args, 0..) |arg, i| {
             if (i != 0) try out.writeAll(try e.setting("OFS"));
             try out.writeAll(try e.string(arg));
@@ -1156,4 +1168,12 @@ test "awk keeps a numeric cell's first string until reassignment" {
     const script = "BEGIN { x=1/3; CONVFMT=\"%.1f\"; print x; CONVFMT=\"%.3f\"; print x,x+0; x+=0; print x }";
     try std.testing.expectEqual(0, try run(std.testing.io, std.testing.allocator, &.{ .array_hash_map = .empty, .allocator = std.testing.allocator }, &.{script}, &out));
     try std.testing.expectEqualStrings("0.3\n0.3 0.333\n0.333\n", out.buffered());
+}
+
+test "awk rebuilds a dirty record only on first read" {
+    var buf: [64]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    const script = "BEGIN { $0=\"a b c\"; NF=2; print $0; $1=1/3; OFS=\":\"; CONVFMT=\"%.2f\"; print $0; OFS=\"-\"; print $0,$3 }";
+    try std.testing.expectEqual(0, try run(std.testing.io, std.testing.allocator, &.{ .array_hash_map = .empty, .allocator = std.testing.allocator }, &.{script}, &out));
+    try std.testing.expectEqualStrings("a b c\n0.33:b\n0.33:b-c\n", out.buffered());
 }
