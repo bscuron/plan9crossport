@@ -93,11 +93,12 @@ pub fn localUser(io: Io, a: std.mem.Allocator) !?Str {
 
 // Zig's Windows stat reports default_file for permissions. Query the native
 // attributes and the two ownership fields only for long-format output.
-const WindowsNames = struct {
+pub const WindowsNames = struct {
     by_sid: std.StringHashMapUnmanaged(Str) = .empty,
 
     const Sid = *const anyopaque;
     extern "kernel32" fn LocalFree(*anyopaque) callconv(.winapi) ?*anyopaque;
+    extern "advapi32" fn GetSecurityInfo(std.os.windows.HANDLE, u32, u32, *?Sid, *?Sid, ?*anyopaque, ?*anyopaque, *?*anyopaque) callconv(.winapi) u32;
     extern "advapi32" fn GetNamedSecurityInfoW([*:0]const u16, u32, u32, *?Sid, *?Sid, ?*anyopaque, ?*anyopaque, *?*anyopaque) callconv(.winapi) u32;
     extern "advapi32" fn GetLengthSid(Sid) callconv(.winapi) u32;
     extern "advapi32" fn LookupAccountSidW(?[*:0]const u16, Sid, [*]u16, *u32, [*]u16, *u32, *u32) callconv(.winapi) i32;
@@ -114,6 +115,18 @@ const WindowsNames = struct {
         const name = try std.unicode.wtf16LeToWtf8Alloc(alloc, std.mem.sliceTo(user[0..n], 0));
         try names.by_sid.put(alloc, try alloc.dupe(u8, key), name);
         return name;
+    }
+
+    pub fn fromHandle(names: *WindowsNames, alloc: std.mem.Allocator, handle: std.os.windows.HANDLE, user: *Str, group: *Str) !void {
+        var owner_sid: ?Sid = null;
+        var group_sid: ?Sid = null;
+        var descriptor: ?*anyopaque = null;
+        if (GetSecurityInfo(handle, 1, 1 | 2, &owner_sid, &group_sid, null, null, &descriptor) != 0) return;
+        defer if (descriptor) |d| {
+            _ = LocalFree(d);
+        };
+        if (owner_sid) |sid| user.* = try names.resolve(alloc, sid);
+        if (group_sid) |sid| group.* = try names.resolve(alloc, sid);
     }
 
     fn fill(names: *WindowsNames, alloc: std.mem.Allocator, entry: *Entry) !void {

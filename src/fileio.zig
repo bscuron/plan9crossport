@@ -385,6 +385,109 @@ const Stat = @import("ninep.zig").Stat;
 const Names = @import("ls.zig").Names;
 const native_dir = !windows and @import("builtin").link_libc;
 
+pub const OwnedStat = struct {
+    entry: Stat,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(result: *OwnedStat) void {
+        result.arena.deinit();
+        result.* = undefined;
+    }
+};
+
+fn statName(path: []const u8) []const u8 {
+    const separators = if (windows) "/\\" else "/";
+    const i = std.mem.findLastAny(u8, path, separators) orelse return path;
+    if (i + 1 < path.len) return path[i + 1 ..];
+    // _p9dir keeps the path when the basename is empty, dropping a
+    // single leading slash unless the path itself is root.
+    return if (path.len > 1 and path[0] == '/') path[1..] else path;
+}
+
+const StatSource = union(enum) {
+    path: struct { dir: Io.Dir, name: []const u8 },
+    fd: Io.File,
+};
+
+const StatBuilder = struct {
+    a: std.mem.Allocator,
+    users: Names,
+    groups: Names,
+    accounts: @import("ls.zig").WindowsNames = .{},
+
+    fn init(io: Io, a: std.mem.Allocator) StatBuilder {
+        return .{ .a = a, .users = Names.init(io, a, false), .groups = Names.init(io, a, true) };
+    }
+
+    fn make(b: *StatBuilder, io: Io, source: StatSource, info: Io.File.Stat) !Stat {
+        const name = switch (source) {
+            .path => |p| try b.a.dupe(u8, statName(p.name)),
+            .fd => |f| try std.fmt.allocPrint(b.a, "{d}", .{if (windows) @intFromPtr(f.handle) else f.handle}),
+        };
+        var entry = Stat{
+            .name = name,
+            .kind = 'M',
+            .qid = .{
+                .kind = if (info.kind == .directory) 0x80 else 0,
+                .version = meta.qidVersion(info),
+                .path = switch (source) {
+                    .path => |p| meta.qidPathIn(p.dir, p.name, info),
+                    .fd => |f| meta.qidPathFd(f, info),
+                },
+            },
+            .atime = meta.seconds(info, true),
+            .mtime = meta.seconds(info, false),
+            .length = if (info.kind == .directory) 0 else info.size,
+            .mode = meta.dirMode(name, info, false),
+            .uid = "none",
+            .gid = "none",
+        };
+        if (windows) {
+            const file = switch (source) {
+                .path => |p| p.dir.openFile(io, p.name, .{}) catch return entry,
+                .fd => |f| f,
+            };
+            defer if (source == .path) file.close(io);
+            const w = std.os.windows;
+            var attributes: w.FILE.BASIC_INFORMATION = undefined;
+            var iosb: w.IO_STATUS_BLOCK = undefined;
+            if (w.ntdll.NtQueryInformationFile(file.handle, &iosb, &attributes, @sizeOf(w.FILE.BASIC_INFORMATION), .Basic) == .SUCCESS)
+                entry.mode = meta.dirMode(name, info, attributes.FileAttributes.READONLY);
+            try b.accounts.fromHandle(b.a, file.handle, &entry.uid, &entry.gid);
+        } else {
+            const owner = switch (source) {
+                .path => |p| meta.ownerIn(p.dir, p.name, true) orelse meta.ownerIn(p.dir, p.name, false),
+                .fd => |f| meta.ownerFd(f),
+            } orelse return entry;
+            if (owner.generation != 0) entry.qid.version = owner.generation;
+            entry.uid = try b.users.resolve(b.a, owner.uid, false);
+            entry.gid = try b.groups.resolve(b.a, owner.gid, true);
+        }
+        return entry;
+    }
+};
+
+/// The returned entry owns all its strings. Call deinit when finished.
+pub fn dirstat(io: Io, a: std.mem.Allocator, dir: Io.Dir, path: []const u8) !OwnedStat {
+    const info = try meta.stat(io, dir, path);
+    var arena = std.heap.ArenaAllocator.init(a);
+    errdefer arena.deinit();
+    var builder = StatBuilder.init(io, arena.allocator());
+    const entry = try builder.make(io, .{ .path = .{ .dir = dir, .name = path } }, info);
+    return .{ .entry = entry, .arena = arena };
+}
+
+/// Use the open descriptor even after its name has changed or disappeared.
+/// lib9 names these entries after the final component of /dev/fd/N.
+pub fn dirfstat(io: Io, a: std.mem.Allocator, file: Io.File) !OwnedStat {
+    const info = try file.stat(io);
+    var arena = std.heap.ArenaAllocator.init(a);
+    errdefer arena.deinit();
+    var builder = StatBuilder.init(io, arena.allocator());
+    const entry = try builder.make(io, .{ .fd = file }, info);
+    return .{ .entry = entry, .arena = arena };
+}
+
 /// A dirread result owns its names and remains valid after further reads,
 /// seeks and closing the reader.
 pub const Directory = struct {
@@ -471,8 +574,7 @@ pub const DirectoryReader = struct {
         errdefer arena.deinit();
         const a = arena.allocator();
         var entries: std.ArrayList(Stat) = .empty;
-        var users = Names.init(io, a, false);
-        var groups = Names.init(io, a, true);
+        var builder = StatBuilder.init(io, a);
         for (0..limit) |_| {
             const name = reader.next(io) catch |err| {
                 if (entries.items.len == 0) return err;
@@ -480,27 +582,7 @@ pub const DirectoryReader = struct {
             } orelse break;
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
             const info = meta.stat(io, reader.dir, name) catch continue;
-            const readonly = windows and info.permissions.toAttributes().READONLY;
-            var entry = Stat{
-                .name = try a.dupe(u8, name),
-                .kind = 'M',
-                .qid = .{
-                    .kind = if (info.kind == .directory) 0x80 else 0,
-                    .version = meta.qidVersion(info),
-                    .path = meta.qidPathIn(reader.dir, name, info),
-                },
-                .atime = meta.seconds(info, true),
-                .mtime = meta.seconds(info, false),
-                .length = info.size,
-                .mode = meta.dirMode(name, info, readonly),
-                .uid = "none",
-                .gid = "none",
-            };
-            if (meta.ownerIn(reader.dir, name, true) orelse meta.ownerIn(reader.dir, name, false)) |owner| {
-                if (owner.generation != 0) entry.qid.version = owner.generation;
-                entry.uid = try users.resolve(a, owner.uid, false);
-                entry.gid = try groups.resolve(a, owner.gid, true);
-            }
+            const entry = try builder.make(io, .{ .path = .{ .dir = reader.dir, .name = name } }, info);
             try entries.append(a, entry);
         }
         return .{ .entries = entries.items, .arena = arena };
@@ -590,5 +672,44 @@ test "dirreadall retains link lengths, target qids and dangling links" {
             } else try t.expectEqual(7, entry.length);
         }
         try t.expect(entry.uid.len > 0 and entry.gid.len > 0);
+    }
+}
+
+test "dirstat owns names and dirfstat preserves file metadata after unlink" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = tmp.dir;
+    try d.createDirPath(t.io, "sample/sub");
+    var name = "sample/data".*;
+    const file = try p9create(t.io, d, &name, ORDWR, 0o600);
+    defer file.close(t.io);
+    try file.writeStreamingAll(t.io, "abc");
+    var path = try dirstat(t.io, t.allocator, d, &name);
+    defer path.deinit();
+    try d.deleteFile(t.io, &name);
+    @memset(&name, '?');
+    try t.expectEqualStrings("data", path.entry.name);
+    try t.expectEqual('M', path.entry.kind);
+    try t.expectEqual(3, path.entry.length);
+    var fd = try dirfstat(t.io, t.allocator, file);
+    defer fd.deinit();
+    var buf: [40]u8 = undefined;
+    const number = if (windows) @intFromPtr(file.handle) else file.handle;
+    try t.expectEqualStrings(try std.fmt.bufPrint(&buf, "{d}", .{number}), fd.entry.name);
+    try t.expectEqual(path.entry.qid.path, fd.entry.qid.path);
+    try t.expectEqual(path.entry.mode, fd.entry.mode);
+    try t.expectEqual(path.entry.length, fd.entry.length);
+    try t.expectEqualStrings(path.entry.uid, fd.entry.uid);
+    try t.expectEqualStrings(path.entry.gid, fd.entry.gid);
+    try t.expect(path.entry.uid.len != 0);
+    try t.expectEqualStrings("sample/sub/", statName("/sample/sub/"));
+    try t.expectEqualStrings("/", statName("/"));
+    if (!windows) {
+        var sub = try dirstat(t.io, t.allocator, d, "sample/sub/");
+        defer sub.deinit();
+        try t.expectEqualStrings("sample/sub/", sub.entry.name);
+        try t.expectEqual(0, sub.entry.length);
+        try t.expectEqual(0x80, sub.entry.qid.kind);
     }
 }

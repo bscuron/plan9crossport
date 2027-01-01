@@ -101,18 +101,26 @@ pub fn qidPath(path: []const u8, info: Io.File.Stat) u64 {
 }
 
 pub fn qidPathIn(dir: Io.Dir, path: []const u8, info: Io.File.Stat) u64 {
+    return qidPathAt(dir.handle, path, info);
+}
+
+pub fn qidPathFd(file: Io.File, info: Io.File.Stat) u64 {
+    return qidPathAt(file.handle, null, info);
+}
+
+fn qidPathAt(handle: Io.File.Handle, path: ?[]const u8, info: Io.File.Stat) u64 {
     const inode: u64 = @as(@Int(.unsigned, @bitSizeOf(Io.File.INode)), @bitCast(info.inode));
     const tag: u64 = switch (info.kind) {
         .block_device => 'b',
         .character_device => 'c',
         else => return inode,
     };
-    const name = std.posix.toPosixPath(path) catch return inode;
+    const name = std.posix.toPosixPath(path orelse "") catch return inode;
     const dev: u64 = switch (@import("builtin").os.tag) {
         .linux => blk: {
             const linux = std.os.linux;
             var st: linux.Statx = undefined;
-            if (linux.statx(dir.handle, &name, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, &st) != 0) return inode;
+            if (linux.statx(handle, &name, if (path == null) linux.AT.EMPTY_PATH else linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, &st) != 0) return inode;
             // Linux makedev packs 12:8 low bits before the extensions.
             const major: u64 = st.rdev_major;
             const minor: u64 = st.rdev_minor;
@@ -120,7 +128,8 @@ pub fn qidPathIn(dir: Io.Dir, path: []const u8, info: Io.File.Stat) u64 {
         },
         .macos, .openbsd, .freebsd, .netbsd, .dragonfly => blk: {
             var st: std.c.Stat = undefined;
-            if (std.c.fstatat(dir.handle, &name, &st, std.posix.AT.SYMLINK_NOFOLLOW) != 0) return inode;
+            const rc = if (path == null) std.c.fstat(handle, &st) else std.c.fstatat(handle, &name, &st, std.posix.AT.SYMLINK_NOFOLLOW);
+            if (rc != 0) return inode;
             break :blk @as(@Int(.unsigned, @bitSizeOf(@TypeOf(st.rdev))), @bitCast(st.rdev));
         },
         else => return inode,
@@ -139,19 +148,28 @@ pub fn ownerAt(path: []const u8, follow: bool) ?Owner {
 }
 
 pub fn ownerIn(dir: Io.Dir, path: []const u8, follow: bool) ?Owner {
+    return ownerOf(dir.handle, path, follow);
+}
+
+pub fn ownerFd(file: Io.File) ?Owner {
+    return ownerOf(file.handle, null, true);
+}
+
+fn ownerOf(handle: Io.File.Handle, path: ?[]const u8, follow: bool) ?Owner {
     switch (@import("builtin").os.tag) {
         .linux => {
             const linux = std.os.linux;
             var info: linux.Statx = undefined;
-            const name = std.posix.toPosixPath(path) catch return null;
-            if (linux.statx(dir.handle, &name, if (follow) 0 else linux.AT.SYMLINK_NOFOLLOW, .{ .UID = true, .GID = true }, &info) != 0) return null;
+            const name = std.posix.toPosixPath(path orelse "") catch return null;
+            if (linux.statx(handle, &name, if (path == null) linux.AT.EMPTY_PATH else if (follow) 0 else linux.AT.SYMLINK_NOFOLLOW, .{ .UID = true, .GID = true }, &info) != 0) return null;
             if (!info.mask.UID or !info.mask.GID) return null;
             return .{ .uid = info.uid, .gid = info.gid };
         },
         .macos, .openbsd, .freebsd, .netbsd, .dragonfly => {
             var info: std.c.Stat = undefined;
-            const name = std.posix.toPosixPath(path) catch return null;
-            if (std.c.fstatat(dir.handle, &name, &info, if (follow) 0 else std.posix.AT.SYMLINK_NOFOLLOW) != 0) return null;
+            const name = std.posix.toPosixPath(path orelse "") catch return null;
+            const rc = if (path == null) std.c.fstat(handle, &info) else std.c.fstatat(handle, &name, &info, if (follow) 0 else std.posix.AT.SYMLINK_NOFOLLOW);
+            if (rc != 0) return null;
             return .{ .uid = info.uid, .gid = info.gid, .generation = if (@hasField(std.c.Stat, "gen")) @truncate(info.gen) else 0 };
         },
         else => return null,
