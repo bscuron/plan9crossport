@@ -76,6 +76,23 @@ pub const Arena = struct {
     tail: Trailer,
     disk: Disk,
 
+    /// Hash all blocks preceding the trailer. Sealing and resealing
+    /// supply the final block separately with its score field cleared.
+    pub fn hashPrefix(ar: *const Arena, a: Alloc) !std.crypto.hash.Sha1 {
+        const buf = try a.alloc(u8, 256 * 1024);
+        defer a.free(buf);
+        var hash = std.crypto.hash.Sha1.init(.{});
+        var pos: u64 = 0;
+        const end = ar.head.size - ar.head.blocksize;
+        while (pos < end) {
+            const n = @min(buf.len, end - pos);
+            try ar.disk.read(pos, buf[0..n]);
+            hash.update(buf[0..n]);
+            pos += n;
+        }
+        return hash;
+    }
+
     pub fn open(d: Disk, a: Alloc) !Arena {
         var b: [88]u8 = undefined;
         try d.read(0, &b);

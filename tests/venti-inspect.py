@@ -1,4 +1,5 @@
 """Exercise the Venti inspection commands against a private C build."""
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -23,7 +24,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # skips 4 GiB instead of rewinding by the size of the header.
     source = root / "cmparenas.c"
     source.write_text(source.read_text().replace("-HeadSize, 1", "-(vlong)HeadSize, 1"))
-    for cmd in ("printmap", "printindex", "printarenas", "cmparenas"):
+    for cmd in ("printmap", "printindex", "printarenas", "cmparenas", "reseal"):
         sp.run(["9c", cmd + ".c"], cwd=root, env=env, check=True)
         sp.run(["9l", "-o", cmd, cmd + ".o", "libvs.a", "-lventi", "-lthread", "-l9", "-lpthread"],
                cwd=root, env=env, check=True)
@@ -43,6 +44,38 @@ with tempfile.TemporaryDirectory() as tmp:
         result = sp.run([nine, "venti/cmparenas", *args], cwd=root, capture_output=True, check=True)
         assert result.stdout == expected.stdout, (args, result.stdout, expected.stdout)
         assert result.stderr == expected.stderr, (args, result.stderr, expected.stderr)
+    # Build a sealed arena with obsolete extension fields and padding.
+    # Check both messages and the full file, including neighboring arenas.
+    for version in (4, 5):
+        original = root / "left"
+        sp.run([nine, "venti/fmtarenas", *(["-4"] if version == 4 else []),
+                "-a", "1M", "sample", "left"], cwd=root, check=True)
+        data = bytearray(original.read_bytes())
+        start = 794624
+        end = start + 1048576
+        seal = end - 8192 + (104 if version == 4 else 108)
+        data[seal:seal + 2] = b"\x01\x01"
+        data[seal + 90] = 123
+        data[end - 20:end] = hashlib.sha1(data[start:end]).digest()
+        for mismatch, force in ((False, False), (True, False), (True, True)):
+            before = data.copy()
+            if mismatch:
+                before[end - 1] ^= 1
+            args = [*(["-f"] if force else []), "-b64K", "copy", "sample0", "sample1", "missing"]
+            results = []
+            target = root / "copy"
+            for cmd in (["./reseal"], [nine, "venti/reseal"]):
+                target.write_bytes(before)
+                result = sp.run([*cmd, *args], cwd=root, capture_output=True, check=True)
+                results.append((result.stderr, target.read_bytes()))
+            assert results[0][0] == results[1][0], (version, args, results[0][0], results[1][0])
+            assert results[0][1] == results[1][1]
+            if mismatch and not force:
+                assert results[1][1] == before
+            else:
+                assert b"sample0: verified:" in results[1][0]
+                assert results[1][1][seal + 90] == 0
+                sp.run([nine, "venti/verifyarena", "copy", "sample0"], cwd=root, check=True)
     # Keep the regular system utilities first when running the integration script.
     sp.run(["sh", "tests/venti.sh"], env=dict(os.environ, NINE=str(nine), REF_INSPECT=tmp), check=True)
     for status in ([], ["0 used mirrored"] * 3,

@@ -205,3 +205,96 @@ pub fn run(io: Io, a: Alloc, argv: Args) !u8 {
     if (fix) try plan.apply();
     return 0;
 }
+
+fn resealUsage() u8 {
+    std.debug.print("usage: reseal [-f] [-b blocksize] [-s ms] arenapart1 [name...]]\n", .{});
+    return 0;
+}
+
+// Reseal only changes a sealed arena's final block. Repack the trailer
+// from its validated fields, dropping stale extension bytes and padding.
+fn resealOne(io: Io, a: Alloc, ar: *const va.Arena, force: bool) !void {
+    const name = mem.sliceTo(&ar.head.name, 0);
+    std.debug.print("{s}: begin reseal\n", .{name});
+    if (!ar.tail.disk.sealed) {
+        std.debug.print("{s}: not sealed\n", .{name});
+        return;
+    }
+    const trailer = ar.head.size - ar.head.blocksize;
+    const tail = try a.alloc(u8, ar.head.blocksize);
+    defer a.free(tail);
+    const prefix = try ar.hashPrefix(a);
+    try ar.disk.read(trailer, tail);
+    if (!std.meta.eql(try va.Trailer.unpack(ar.head, tail), ar.tail)) return error.ChangedArena;
+    const score = tail[tail.len - 20 ..][0..20];
+    @memset(score, 0);
+    var precheck = prefix;
+    precheck.update(tail);
+    var old: vt.Score = undefined;
+    precheck.final(&old);
+    if (!eq(&old, &ar.tail.score)) {
+        if (!force) {
+            std.debug.print("{s}: failed to verify before reseal: score mismatch: {x} != {x}\n", .{ name, &old, &ar.tail.score });
+            return;
+        }
+        std.debug.print("warning: score mismatch {x} != {x}\n", .{ &old, &ar.tail.score });
+    }
+    const ext: usize = if (ar.head.version == 5) 109 else 105;
+    @memset(tail[8 + name.len .. 72], 0);
+    tail[ext - 1] = 1;
+    if (std.meta.eql(ar.tail.current, ar.tail.disk)) {
+        @memset(tail[ext..], 0);
+    } else {
+        tail[ext + 25] = 1;
+        @memset(tail[ext + 26 ..], 0);
+    }
+    var updated = prefix;
+    updated.update(tail);
+    updated.final(score);
+    const file = ar.disk.source.file;
+    try file.writePositionalAll(io, tail, ar.disk.offset + trailer);
+    try file.sync(io);
+    std.debug.print("{s}: resealed: {x}\n", .{ name, score });
+    try move.verify(io, a, ar);
+    std.debug.print("{s}: verified: {x}\n", .{ name, score });
+}
+
+pub fn reseal(io: Io, a: Alloc, argv: Args) !u8 {
+    var args = argv;
+    var force = false;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const opt = args[0];
+        args = args[1..];
+        if (eq(opt, "--")) break;
+        for (opt[1..], 2..) |flag, end| switch (flag) {
+            'f' => force = true,
+            's', 'b' => {
+                // C accepts these options but reads in arena blocks.
+                _ = value(opt[end..], &args) catch return resealUsage();
+                break;
+            },
+            else => return resealUsage(),
+        };
+    }
+    if (args.len < 2) return resealUsage();
+    const d = try move.locked(io, args[0], true);
+    defer d.close();
+    const part = try va.Partition.open(a, d);
+    defer part.deinit(a);
+    std.debug.print("# arena part version=3 blocksize={d} arenabase={d}\n", .{ part.blocksize, part.start });
+    const names = args[1..];
+    const seen = try a.alloc(bool, names.len);
+    defer a.free(seen);
+    @memset(seen, false);
+    for (part.arenas) |*ar| {
+        for (names, 0..) |wanted, i| {
+            if (seen[i] or !eq(wanted, mem.sliceTo(&ar.head.name, 0))) continue;
+            seen[i] = true;
+            try resealOne(io, a, ar, force);
+            break;
+        }
+    }
+    // reseal.c starts its unmatched-name diagnostics at argv[2].
+    for (names[1..], seen[1..]) |name, found| if (!found) std.debug.print("{s}: did not find arena\n", .{name});
+    return 0;
+}

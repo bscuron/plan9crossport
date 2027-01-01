@@ -164,16 +164,7 @@ const Store = struct {
         try arena.disk.read(h.blocksize + arena.tail.current.used, &marker);
         if (!std.mem.allEqual(u8, &marker, 0)) return error.UncommittedClump;
         tail[if (h.version == 5) @as(usize, 108) else 104] = 1;
-        const buf = try s.a.alloc(u8, 256 * 1024);
-        defer s.a.free(buf);
-        var hash = std.crypto.hash.Sha1.init(.{});
-        var pos: u64 = 0;
-        while (pos < trailer) {
-            const n = @min(buf.len, trailer - pos);
-            try arena.disk.read(pos, buf[0..n]);
-            hash.update(buf[0..n]);
-            pos += n;
-        }
+        var hash = try arena.hashPrefix(s.a);
         hash.update(tail);
         hash.final(tail[tail.len - 20 ..][0..20]);
         const updated = try va.Trailer.unpack(h, tail);
