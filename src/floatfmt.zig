@@ -85,7 +85,9 @@ pub const Format = struct {
                     }
                 }
             }
-            if (mode != .awk and fmt.precision > 200) return error.InvalidFormat;
+            // seq can fit up to 252 fractional digits in its 256-byte
+            // buffer with one leading digit, decimal point, LF and NUL.
+            if (mode != .awk and fmt.precision > (if (plan9) 252 else 200)) return error.InvalidFormat;
             if (mode == .awk and i < s.len and s[i] == 'l') i += 1;
             if (i >= s.len or std.mem.findScalar(u8, if (mode == .awk) "efgEFG" else "efgEG", s[i]) == null) return error.InvalidFormat;
             fmt.verb = s[i];
@@ -104,7 +106,7 @@ pub const Format = struct {
         if (!std.math.isFinite(v)) return if (std.math.isNan(v)) "NaN" else if (v > 0) "+Inf" else "-Inf";
         // At high precision the original fmt may choose a different final
         // digit from Zig's shortest representation of the same double.
-        if (fmt.precision > 200) return error.InvalidFormat;
+        if (fmt.precision > 252) return error.InvalidFormat;
         const careful = (v != 0 and @abs(v) < std.math.floatMin(f64)) or fmt.precision >= 15 or (fmt.verb == 'f' and @abs(v) >= @import("charstod.zig").powers[14 -| fmt.precision]);
         if (fmt.printf or careful) {
             const decimal = @import("awkfloat.zig");
@@ -161,12 +163,14 @@ pub const Format = struct {
         const leading = constant and prefix.len == 0;
         if (fmt.verb != 0) {
             var buf: [600]u8 = undefined;
-            const number = try fmt.render(&buf, @abs(v));
-            const sign: ?u8 = if (v < 0) '-' else fmt.sign;
+            const infinite = std.math.isInf(v);
+            const number = if (infinite) "Inf" else try fmt.render(&buf, @abs(v));
+            const sign: ?u8 = if (v < 0) '-' else if (infinite) '+' else fmt.sign;
+            const zero = fmt.zero and !infinite;
             const pad = fmt.width -| (number.len + @as(usize, @intFromBool(sign != null)));
-            if (!fmt.left and !fmt.zero) try out.splatByteAll(if (leading) '0' else ' ', pad);
+            if (!fmt.left and !zero) try out.splatByteAll(if (leading) '0' else ' ', pad);
             if (sign) |c| try out.writeByte(if (leading and c == ' ') '0' else c);
-            if (!fmt.left and fmt.zero) try out.splatByteAll('0', pad);
+            if (!fmt.left and zero) try out.splatByteAll('0', pad);
             try out.writeAll(number);
             if (fmt.left) try out.splatByteAll(' ', pad);
             try literal(out, fmt.after);
