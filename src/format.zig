@@ -170,13 +170,22 @@ const Spec = struct {
 };
 
 pub fn fmtprint(out: *Writer, format: Str, values: []const Arg) !void {
+    return render(out, format, values, null);
+}
+
+fn render(out: *Writer, format: Str, values: []const Arg, runes: ?*RuneWriter) !void {
     var args = values;
     var fmt = std.mem.sliceTo(format, 0);
     while (std.mem.cutScalar(u8, fmt, '%')) |parts| {
         try out.writeAll(parts[0]);
         fmt = parts[1];
         const s = try Spec.parse(&fmt, &args);
-        const q = quote.Format{ .field = s.field, .sharp = s.sharp };
+        const q = quote.Format{
+            .field = s.field,
+            .sharp = s.sharp,
+            .runes = runes != null,
+            .capacity = if (runes) |rw| rw.remaining() else if (out.vtable.drain == boundedDrain) out.buffer.len - out.end else std.math.maxInt(usize),
+        };
         switch (s.verb) {
             'd', 'x', 'X', 'b', 'o', 'p' => try s.integer(out, try next(&args)),
             'M' => {
@@ -319,4 +328,79 @@ test "bounded and allocated formats include 9P modes and tags" {
     try t.expectEqual(1, @intFromPtr(end) - @intFromPtr(&buf));
     try t.expectEqualStrings("a", std.mem.sliceTo(&buf, 0));
     try t.expectEqual(null, try seprint(buf[0..0], "", &.{}));
+}
+
+/// The format is UTF-8 in both families of lib9 printers. Rune destinations
+/// count output slots and quote padding in runes, including embedded NULs.
+const RuneWriter = struct {
+    out: Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+    list: std.ArrayList(u32),
+    allocator: ?std.mem.Allocator = null,
+
+    fn remaining(self: *const RuneWriter) usize {
+        return if (self.allocator == null) self.list.capacity - self.list.items.len else std.math.maxInt(usize);
+    }
+
+    fn drain(out: *Writer, data: []const Str, splat: usize) Writer.Error!usize {
+        const self: *RuneWriter = @fieldParentPtr("out", out);
+        var n: usize = 0;
+        for (data, 0..) |bytes, i| {
+            if (bytes.len == 0) continue;
+            for (0..if (i + 1 == data.len) splat else 1) |_| {
+                var input = bytes;
+                while (utf.decode(input)) |r| {
+                    if (self.allocator) |a| {
+                        self.list.append(a, r.value) catch return error.WriteFailed;
+                    } else {
+                        if (self.remaining() == 0) return error.WriteFailed;
+                        self.list.appendAssumeCapacity(r.value);
+                    }
+                    input = input[r.width..];
+                }
+                n += bytes.len;
+            }
+        }
+        return n;
+    }
+};
+
+pub fn runesnprint(buf: []u32, format: Str, args: []const Arg) !usize {
+    if (buf.len == 0) return error.ShortBuffer;
+    var rw = RuneWriter{ .list = .initBuffer(buf[0 .. buf.len - 1]) };
+    render(&rw.out, format, args, &rw) catch |err| switch (err) {
+        error.WriteFailed => {},
+        else => return err,
+    };
+    const n = rw.list.items.len;
+    buf[n] = 0;
+    return n;
+}
+pub const runevsnprint = runesnprint;
+
+pub fn runeseprint(buf: []u32, format: Str, args: []const Arg) !?[*]u32 {
+    if (buf.len == 0) return null;
+    return buf.ptr + try runesnprint(buf, format, args);
+}
+pub const runevseprint = runeseprint;
+
+pub fn runesmprint(a: std.mem.Allocator, format: Str, args: []const Arg) ![:0]u32 {
+    var rw = RuneWriter{ .list = .empty, .allocator = a };
+    defer rw.list.deinit(a);
+    render(&rw.out, format, args, &rw) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => return err,
+    };
+    return rw.list.toOwnedSliceSentinel(a, 0);
+}
+pub const runevsmprint = runesmprint;
+
+test "rune printers use rune widths and preserve embedded zero" {
+    const t = std.testing;
+    const text = try runesmprint(t.allocator, "λ%5q%C%d", &.{ .{ .str = "α b" }, .{ .uint = 0 }, .{ .int = 42 } });
+    defer t.allocator.free(text);
+    try t.expectEqualSlices(u32, &.{ 'λ', '\'', 'α', ' ', 'b', '\'', 0, '4', '2' }, text);
+    var buf: [3]u32 = undefined;
+    const end = (try runeseprint(&buf, "α🐈c", &.{})).?;
+    try t.expect(end == buf[2..].ptr);
+    try t.expectEqualSlices(u32, &.{ 'α', '🐈', 0 }, &buf);
 }

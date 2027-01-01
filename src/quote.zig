@@ -11,26 +11,35 @@ pub fn needsrcquote(c: u32) bool {
 const Info = struct {
     necessary: bool,
     end: usize = 0,
-    bytes: usize = 0,
+    output: usize = 0,
     apostrophes: usize = 0,
 };
 
-fn inspect(comptime T: type, text: []const T, limit: usize, extra: ?Predicate) Info {
-    var info = Info{ .necessary = text.len == 0 or limit == 0 };
+fn inspect(comptime T: type, text: []const T, limit: usize, f: Format) Info {
+    var info = Info{ .necessary = f.sharp or text.len == 0 or limit == 0 };
+    if (info.necessary and f.capacity < 2) return .{ .necessary = false };
+    if (info.necessary) info.output = 2;
     var n: usize = 0;
     while (info.end < text.len and n < limit) : (n += 1) {
-        var c: u32 = text[info.end];
-        if (T == u8) {
-            const rune = utf.decode(text[info.end..]).?;
-            c = rune.value;
-            info.end += rune.width;
-            info.bytes += rune.width;
-        } else {
-            info.end += 1;
-            info.bytes += utf.runelen(c);
+        const rune = if (T == u8) utf.decode(text[info.end..]).? else null;
+        const c: u32 = if (T == u8) rune.value else text[info.end];
+        const bytes = if (T == u8) rune.width else utf.runelen(c);
+        const space: usize = if (f.runes) 1 else bytes;
+        if (space > f.capacity - info.output) break;
+        if (c <= ' ' or c == '\'' or (f.extra != null and f.extra.?(c))) {
+            if (!info.necessary) {
+                if (space + 2 > f.capacity - info.output) break;
+                info.necessary = true;
+                info.output += 2;
+            }
+            if (c == '\'') {
+                if (space + 1 > f.capacity - info.output) break;
+                info.apostrophes += 1;
+                info.output += 1;
+            }
         }
-        if (c == '\'') info.apostrophes += 1;
-        if (c <= ' ' or c == '\'' or (extra != null and extra.?(c))) info.necessary = true;
+        info.end += if (T == u8) bytes else 1;
+        info.output += space;
     }
     return info;
 }
@@ -39,6 +48,8 @@ pub const Format = struct {
     field: utf.StringFormat = .{},
     sharp: bool = false,
     extra: ?Predicate = null,
+    runes: bool = false,
+    capacity: usize = std.math.maxInt(usize),
 
     pub fn quotestrfmt(f: Format, out: *std.Io.Writer, s: ?[]const u8) !void {
         return f.render(u8, out, s);
@@ -50,13 +61,12 @@ pub const Format = struct {
 
     fn render(f: Format, comptime T: type, out: *std.Io.Writer, value: ?[]const T) !void {
         const text = std.mem.sliceTo(value orelse return f.field.fmtstrcpy(out, null), 0);
-        const info = inspect(T, text, f.field.precision orelse text.len, f.extra);
-        if (!f.sharp and !info.necessary) {
-            if (T == u8) return f.field.fmtstrcpy(out, text);
-            return f.field.fmtrunestrcpy(out, text);
+        const info = inspect(T, text, f.field.precision orelse text.len, f);
+        if (!info.necessary) {
+            if (T == u8) return f.field.fmtstrcpy(out, text[0..info.end]);
+            return f.field.fmtrunestrcpy(out, text[0..info.end]);
         }
-        // qstrfmt pads a quoted string by its encoded size in bytes.
-        const pad = f.field.width -| (info.bytes + info.apostrophes + 2);
+        const pad = f.field.width -| info.output;
         if (!f.field.left) try out.splatByteAll(' ', pad);
         try out.writeByte('\'');
         if (T == u8) {
@@ -80,7 +90,7 @@ pub const Format = struct {
 
 fn quotedCopy(comptime T: type, a: Allocator, input: []const T, extra: ?Predicate) ![]T {
     const text = std.mem.sliceTo(input, 0);
-    const info = inspect(T, text, text.len, extra);
+    const info = inspect(T, text, text.len, .{ .extra = extra });
     if (!info.necessary) return a.dupe(T, text);
     const out = try a.alloc(T, text.len + info.apostrophes + 2);
     out[0] = '\'';

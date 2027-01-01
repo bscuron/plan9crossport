@@ -453,3 +453,34 @@ test "lib9 bounded output retains whole runes and reports the stored length" {
         try t.expectEqualSlices(u8, &want, &got);
     }
 }
+
+extern fn runesnprint([*]u32, c_int, Cstr, ...) c_int;
+extern fn runesmprint(Cstr, ...) [*:0]u32;
+extern fn quotefmtinstall() void;
+
+test "lib9 quoted fields in bounded byte and rune destinations" {
+    quotefmtinstall();
+    for ([_][:0]const u8{ "", "a", "abc def", "α🐈x", "α 'b", "a'b'c", "'", "\tfoo" }) |value| {
+        for ([_][:0]const u8{ "%q", "%#q", "%-9q", "%.2q", "%7.3q", "α%q:", "%8s" }) |fmt| {
+            const args = [_]p9.format.Arg{.{ .str = value }};
+            const expected = runesmprint(fmt, value.ptr);
+            defer std.c.free(expected);
+            const allocated = try p9.format.runesmprint(t.allocator, fmt, &args);
+            defer t.allocator.free(allocated);
+            try t.expectEqualSlices(u32, std.mem.span(expected), allocated);
+            for (1..22) |size| {
+                errdefer std.debug.print("fmt {s} input {s} limit {d}\n", .{ fmt, value, size });
+                var a: [24]u8 = @splat(0xcc);
+                var b = a;
+                const bytes = snprint(&a, @intCast(size), fmt, value.ptr);
+                try t.expectEqual(@as(usize, @intCast(bytes)), try p9.format.snprint(b[0..size], fmt, &args));
+                try t.expectEqualSlices(u8, &a, &b);
+                var c: [24]u32 = @splat(0xdead);
+                var d = c;
+                const count = runesnprint(&c, @intCast(size), fmt, value.ptr);
+                try t.expectEqual(@as(usize, @intCast(count)), try p9.format.runesnprint(d[0..size], fmt, &args));
+                try t.expectEqualSlices(u32, &c, &d);
+            }
+        }
+    }
+}
