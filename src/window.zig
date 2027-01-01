@@ -24,13 +24,14 @@ pub fn initialSize(io: std.Io, a: std.mem.Allocator, env: *const std.process.Env
 
 /// Open a resizable libdraw window and return its drawable dimensions.
 /// As with devdraw, an explicit winsize overrides X geometry resources.
-/// A malformed winsize is diagnosed here and returns null.
+/// A malformed winsize prints the devdraw diagnostic and returns null.
+/// Each caller reports its own initdraw failure.
 pub fn openSized(win_handle: *Window, io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, name: Str, title: Str, spec: Str) !?Size {
     const x11 = Window == @import("xwindow.zig") or std.mem.eql(u8, env.get("PLAN9_DISPLAY") orelse "", "x11");
     var placement: @import("xwindow.zig").Placement = .{};
     var size: Size = if (spec.len != 0) explicit: {
         const target = @import("xshove.zig").windowSize(spec) catch {
-            std.debug.print("{s}: bad syntax in window size '{s}'\n{s}: initdraw: muxrpc: unexpected eof\n", .{ name, spec, name });
+            std.debug.print("{s}: bad syntax in window size '{s}'\n", .{ name, spec });
             return null;
         };
         if (target.width < 1 or target.height < 1 or target.width > 8192 or target.height > 8192) return error.InvalidSize;
