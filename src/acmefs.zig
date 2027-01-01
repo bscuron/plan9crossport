@@ -6413,6 +6413,7 @@ const View = struct {
         }
     }
     fn mouse(v: *View, event: XWindow.Mouse) !void {
+        if (@import("builtin").os.tag == .macos and event.abort_compose) v.compose = .{};
         const prior = v.host.event_origin;
         v.host.event_origin = 'M';
         defer v.host.event_origin = prior;
