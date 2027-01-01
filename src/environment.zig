@@ -126,3 +126,66 @@ test "getwd includes the terminating byte in its capacity check" {
     try t.expectEqualStrings(path, try p9getwd(t.io, buf));
     try t.expectEqual(0, buf[path.len]);
 }
+
+const accounts = @import("ls.zig");
+
+fn userName(buf: *[64]u8, name: ?Str) [:0]const u8 {
+    const n = utf.strecpy(buf, name orelse "none");
+    return buf[0..n :0];
+}
+
+fn passwdUser(buf: *[64]u8, reader: *std.Io.Reader, uid: u32) [:0]const u8 {
+    while (true) {
+        const line = reader.takeDelimiter('\n') catch |err| switch (err) {
+            error.StreamTooLong => {
+                _ = reader.discardDelimiterInclusive('\n') catch break;
+                continue;
+            },
+            else => break,
+        } orelse break;
+        if (accounts.accountName(line, uid)) |name| return userName(buf, name);
+    }
+    return userName(buf, null);
+}
+
+/// Resolve the real account independently of USER. lib9/getuser.c uses
+/// strecpy, so a multibyte character can be split at byte 63.
+pub fn getuser(io: std.Io, buf: *[64]u8) [:0]const u8 {
+    if (@import("builtin").os.tag == .windows) {
+        const api = struct {
+            extern "advapi32" fn GetUserNameW([*]u16, *u32) callconv(.winapi) i32;
+        };
+        var wide: [257]u16 = undefined;
+        var count: u32 = wide.len;
+        if (api.GetUserNameW(&wide, &count) == 0 or count == 0) return userName(buf, null);
+        var text: [wide.len * 3]u8 = undefined;
+        const n = std.unicode.wtf16LeToWtf8(&text, wide[0 .. count - 1]);
+        return userName(buf, text[0..n]);
+    }
+    const uid = accounts.realUid() orelse return userName(buf, null);
+    var scratch: [16384]u8 = undefined;
+    if (accounts.Names.native) return userName(buf, accounts.Names.systemLookup(&scratch, uid, false));
+    const file = std.Io.Dir.openFileAbsolute(io, "/etc/passwd", .{}) catch return userName(buf, null);
+    defer file.close(io);
+    var reader = file.readerStreaming(io, &scratch);
+    return passwdUser(buf, &reader.interface, uid);
+}
+
+test "getuser distinguishes missing accounts from numeric names and truncates bytes" {
+    const t = std.testing;
+    var buf: [64]u8 = undefined;
+    const data = "bad:x:unknown:10\n123:x:9:10\nother:x:8:10";
+    var reader = std.Io.Reader.fixed(data);
+    try t.expectEqualStrings("123", passwdUser(&buf, &reader, 9));
+    reader = std.Io.Reader.fixed(data);
+    try t.expectEqualStrings("none", passwdUser(&buf, &reader, 123));
+    reader = std.Io.Reader.fixed(data);
+    try t.expectEqualStrings("other", passwdUser(&buf, &reader, 8));
+    var name: [64]u8 = @splat('x');
+    @memcpy(name[62..], "λ");
+    try t.expectEqualStrings(name[0..63], userName(&buf, &name));
+    try t.expectEqual(0, buf[63]);
+    const local = getuser(t.io, &buf);
+    try t.expect(local.len < buf.len);
+    try t.expectEqual(0, buf[local.len]);
+}

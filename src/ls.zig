@@ -30,7 +30,7 @@ fn digits(n: u64) usize {
     return if (n == 0) 1 else std.math.log10_int(n) + 1;
 }
 
-pub fn account(alloc: std.mem.Allocator, db: Str, id: u32) !Str {
+pub fn accountName(db: Str, id: u32) ?Str {
     var lines = std.mem.tokenizeScalar(u8, db, '\n');
     while (lines.next()) |line| {
         var fields = std.mem.splitScalar(u8, line, ':');
@@ -39,7 +39,11 @@ pub fn account(alloc: std.mem.Allocator, db: Str, id: u32) !Str {
         const num = std.fmt.parseInt(u32, fields.next() orelse continue, 10) catch continue;
         if (num == id) return name;
     }
-    return std.fmt.allocPrint(alloc, "{d}", .{id});
+    return null;
+}
+
+pub fn account(alloc: std.mem.Allocator, db: Str, id: u32) !Str {
+    return accountName(db, id) orelse std.fmt.allocPrint(alloc, "{d}", .{id});
 }
 
 // Keep names for this invocation only. The reentrant libc calls include
@@ -48,7 +52,7 @@ pub const Names = struct {
     files: Str = "",
     by_id: std.AutoHashMapUnmanaged(u32, Str) = .empty,
 
-    const native = @import("builtin").link_libc and std.c.passwd != void and std.c.group != void;
+    pub const native = @import("builtin").link_libc and std.c.passwd != void and std.c.group != void;
 
     pub fn init(io: Io, alloc: std.mem.Allocator, comptime group: bool) Names {
         if (windows or native) return .{};
@@ -62,27 +66,36 @@ pub const Names = struct {
         return name;
     }
 
-    fn systemName(alloc: std.mem.Allocator, id: u32, comptime group: bool) !Str {
+    pub fn systemLookup(buffer: *[16384]u8, id: u32, comptime group: bool) ?Str {
         const Record = if (group) std.c.group else std.c.passwd;
         const lookup = if (group) std.c.getgrgid_r else std.c.getpwuid_r;
         var record: Record = undefined;
         var result: ?*Record = null;
-        var buffer: [16384]u8 = undefined;
-        if (lookup(id, &record, &buffer, buffer.len, &result) == 0 and result != null) {
-            if (record.name) |name| return alloc.dupe(u8, std.mem.span(name));
+        if (lookup(id, &record, buffer, buffer.len, &result) == 0 and result != null) {
+            if (record.name) |name| return std.mem.span(name);
         }
+        return null;
+    }
+
+    fn systemName(alloc: std.mem.Allocator, id: u32, comptime group: bool) !Str {
+        var buffer: [16384]u8 = undefined;
+        if (systemLookup(&buffer, id, group)) |name| return alloc.dupe(u8, name);
         return std.fmt.allocPrint(alloc, "{d}", .{@as(i32, @bitCast(id))});
     }
 };
 
-// The native plan9port 9p client identifies the local account by uid.
-// Keep ownership lookup identical to ls even in a libc-free Linux build.
-pub fn localUser(io: Io, a: std.mem.Allocator) !?Str {
-    const id = switch (@import("builtin").os.tag) {
+pub fn realUid() ?u32 {
+    return switch (@import("builtin").os.tag) {
         .linux => std.os.linux.getuid(),
         .openbsd, .netbsd, .freebsd, .dragonfly, .macos => std.c.getuid(),
         else => return null,
     };
+}
+
+// The native plan9port 9p client identifies the local account by uid.
+// Keep ownership lookup identical to ls even in a libc-free Linux build.
+pub fn localUser(io: Io, a: std.mem.Allocator) !?Str {
+    const id = realUid() orelse return null;
     if (Names.native) return try Names.systemName(a, id, false);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
