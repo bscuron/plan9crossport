@@ -398,6 +398,9 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     # A desktop-wide window manager must run in a disposable session.
     if runner or env.get("GITHUB_ACTIONS") == "true":
         tests.extend((name, ["rio.exe"]) for name in ("rio-term.exe", "rio-test.exe"))
+    # The real mouse fixture needs the private 1280x800 Wine desktop.
+    if runner and env.get("RIO_TEST_PRIVATE_DESKTOP") == "1":
+        tests.append(("rio-test.exe", ["--reshape", "rio.exe"]))
     failures = []
     for name, args in tests:
         try:

@@ -20,7 +20,7 @@ server=$!
 for _ in 1 2 3 4 5; do
     kill -0 "$server"
     if xdpyinfo -display "$DISPLAY" >/dev/null 2>&1; then
-        python3 tests/windows.py "${1:-zig-out/windows}" --desktop
+        RIO_TEST_PRIVATE_DESKTOP=1 python3 tests/windows.py "${1:-zig-out/windows}" --desktop
         exit 0
     fi
     sleep 1
