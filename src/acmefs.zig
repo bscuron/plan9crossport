@@ -5189,8 +5189,17 @@ const View = struct {
                 return v.placeLook(jump);
             }
             if (v.openReference(needle, if (bracketed) cwd else dir, if (directory_entry) .literal else .lookup)) |_| return v.placeLook(jump) else |err| {
-                if (err != error.FileNotFound and err != error.NotDir) return err;
+                // A selection too long for a file name may still be searchable.
+                if (err != error.FileNotFound and err != error.NotDir and err != error.NameTooLong) return err;
             }
+        }
+        if (try v.searchTooLong(w, needle)) {
+            // look3 collapses the body selection before calling search.
+            if (!in_tag) {
+                const at = if (reverse) lo else hi;
+                w.dot = .{ .start = at, .end = at };
+            }
+            return;
         }
         {
             const old_origin = w.origin;
@@ -5248,8 +5257,18 @@ const View = struct {
         if (!draw.ptinrect(point, body)) return;
         v.warp = draw.Pt(@min(body.max.x - 1, point.x + 4), @min(body.max.y - 1, point.y + @max(0, f.font.height - 4)));
     }
+    fn searchTooLong(v: *View, w: *Window, needle: Str) !bool {
+        // look.c search needs room for two copies in RBUFSIZE. A
+        // pattern longer than the body is a silent miss before this check.
+        const max_runes = (32 * 1024 + 24) / @sizeOf(u32) / 2;
+        if (needle.len <= max_runes) return false;
+        const n = runes(needle);
+        if (n <= max_runes or n > runes(w.doc.body.items)) return false;
+        try v.host.warn("string too long\n", .{});
+        return true;
+    }
     fn lookCommand(v: *View, w: *Window, needle: Str) !void {
-        if (needle.len == 0) return;
+        if (needle.len == 0 or try v.searchTooLong(w, needle)) return;
         const old = w.origin;
         search(w, needle, w.dot.end) catch return;
         w.origin = old;
@@ -11620,6 +11639,33 @@ test "Acme right button sweeps a phrase, cancels on a chord and sends direct ML 
         try t.expectEqualStrings(phrase, w.doc.body.items[w.dot.start..w.dot.end]);
         try t.expectEqualStrings(if (i == 2) "ML0 7 0 7 " ++ phrase ++ "\n" else "", w.events.items);
     }
+}
+
+test "Acme Look falls back from long names and counts the search limit in runes" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 500), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    for (0..2) |_| {
+        for (0..2050) |_| try w.doc.body.appendSlice(a, "λ ");
+        try w.doc.body.append(a, '\n');
+    }
+    const n = 2050 * "λ ".len;
+    try v.action(w, 'L', .{ .start = 0, .end = n - 1 }, true);
+    try t.expectEqual(Range{ .start = n + 1, .end = 2 * n }, w.dot);
+    try t.expect(h.error_window == null);
+    for ([_]u8{ 'L', 'R' }, [_]usize{ n, 0 }) |op, at| {
+        try v.action(w, op, .{ .start = 0, .end = n }, true);
+        try t.expectEqual(Range{ .start = at, .end = at }, w.dot);
+    }
+    try v.lookCommand(w, w.doc.body.items[0..n]);
+    try t.expectEqual(zero, w.dot);
+    try t.expectEqualStrings("string too long\nstring too long\nstring too long\n", h.get(h.error_window.?).?.doc.body.items);
 }
 
 test "Shift plus right button finds previous Unicode text and replays MR and Mr events" {
