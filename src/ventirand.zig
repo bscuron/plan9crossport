@@ -9,22 +9,9 @@ const Str = []const u8;
 // randtest uses the Mitchell-Reeds sequence regardless of host libc.
 // Only the first four bytes of this template change between blocks.
 fn fillTemplate(buf: []u8, seed: i64, percent: u32) void {
-    var state: [607]u32 = undefined;
-    var x: u64 = @intCast(@mod(seed, 2147483647));
-    if (x == 0) x = 89482311;
-    for (0..state.len + 20) |i| {
-        x = (x * 48271) % 2147483647;
-        if (i >= 20) state[i - 20] = @intCast(x);
-    }
+    var random = @import("lrand.zig").init(seed);
     const max = @max(1, percent * 256 / 100);
-    var tap: usize = 0;
-    var feed: usize = state.len - 273;
-    for (buf) |*byte| {
-        tap = if (tap == 0) state.len - 1 else tap - 1;
-        feed = if (feed == 0) state.len - 1 else feed - 1;
-        state[feed] = (state[feed] + state[tap]) & 0x7fffffff;
-        byte.* = @intCast(state[feed] % max);
-    }
+    for (buf) |*byte| byte.* = @intCast(random.next() % max);
 }
 
 const Work = struct {
