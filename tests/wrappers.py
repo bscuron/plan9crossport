@@ -213,6 +213,24 @@ with tempfile.TemporaryDirectory() as home:
     data = "".join(f".EQ\n{x}\n.EN\n" for x in macros).encode()
     compare("eqn", data=data)
     compare("eqn", "-Tutf", "-fB", data=data)
+    accents = "vec dyad hat tilde dot dotdot utilde".split()
+    operators = "sum union inter prod int".split()
+    tuning = [f"ifdef {name}_def !x!" for name in accents + operators]
+    tuning += [f"define {name}_def !custom {name}! x {name}" for name in accents]
+    tuning += [f"define {name}_def !custom {name}! {name}" for name in operators]
+    tuning += ["ifdef Subbase !z! ifdef Supshift !w!",
+               "define Subbase !.4! define Supshift !.5! x sub i sup j",
+               "tdefine Supshift ! +.12! x sup 2", "define Subbase !-.12! x sub i",
+               "x sub i sup n", "int sub i sup n", "sum from i to n", "Subbase Supshift"]
+    data = "".join(f".EQ\n{x}\n.EN\n" for x in tuning).encode()
+    for flags in [(), ("-s12",), ("-Tutf",), ("-p4",)]:
+        compare("eqn", *flags, data=data)
+    scripts = ["x sub i", "x sup n", "x sub i sup j", "int sub 1 sup 2",
+               "sum sub 2", "x sup {y sub z}", "{x over y} sup 2", "x sup {x over y}"]
+    for amount in (".2", ".3", ".65", "0", ".12", "+.1", "-.1", "1.2"):
+        data = "".join(f".EQ\ndefine Subbase !{amount}! define Supshift !{amount}! {x}\n.EN\n"
+                       for x in scripts).encode()
+        compare("eqn", data=data)
     tables = [
         ("c s l, l l l", "header\tend\na\tb\tc"),
         ("c s s, l n l", "wide heading\nb\t2.3\tc"),
