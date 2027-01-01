@@ -21,6 +21,39 @@ pub const dir_type = 8;
 pub const root_type = 16;
 pub const corrupt = 255;
 
+/// Install as %T for local time, %lT for milliseconds, or %+T to consume
+/// an explicit C long in seconds. The formatter callback has no Io argument.
+pub fn vttimefmt(f: *@import("format.zig").Fmt) !c_int {
+    var threaded: Io.Threaded = .init_single_threaded;
+    return formatTime(f, threaded.io(), null, null);
+}
+
+/// Explicit IO and timezone for callers with a Plan 9 timezone file. A
+/// supplied timestamp fixes the clock across all conversions of a log line.
+pub fn formatTime(f: *@import("format.zig").Fmt, io: Io, timezone: ?Str, now: ?Io.Timestamp) !c_int {
+    const fmt = @import("format.zig");
+    const ns: i64 = if (f.flags & fmt.FmtSign != 0) blk: {
+        const seconds: c_long = switch (try f.nextArg()) {
+            .int => |i| @truncate(i),
+            .uint => |u| @bitCast(@as(c_ulong, @truncate(u))),
+            else => return error.InvalidArgument,
+        };
+        break :blk @as(i64, seconds) *% std.time.ns_per_s;
+    } else @truncate((now orelse Io.Timestamp.now(io, .real)).nanoseconds);
+    const tm = @import("calendar.zig").localtime(io, timezone, @divTrunc(ns, std.time.ns_per_s));
+    const pattern = "%04d/%02d%02d %02d:%02d:%02d";
+    try f.fmtprint(if (f.flags & fmt.FmtLong != 0) pattern ++ ".%03d" else pattern, &.{
+        .{ .int = tm.year + 1900 },
+        .{ .int = tm.mon + 1 },
+        .{ .int = tm.mday },
+        .{ .int = tm.hour },
+        .{ .int = tm.min },
+        .{ .int = tm.sec },
+        .{ .int = @divTrunc(@rem(ns, std.time.ns_per_s), std.time.ns_per_ms) },
+    });
+    return 0;
+}
+
 pub fn vtscorefmt(f: *@import("format.zig").Fmt) !c_int {
     const arg = try f.nextArg();
     if (arg != .score) return error.InvalidArgument;
@@ -1720,4 +1753,24 @@ test "Venti indexed entry operations reject short blocks before writing" {
     try vtentrypack(value, &block, 0);
     try t.expectEqualDeep(value, try vtentryunpack(&block, 0));
     try t.expect(mem.allEqual(u8, block[40..], 0xaa));
+}
+
+test "Venti time conversion consumes only signed timestamps and honors long flags" {
+    const t = std.testing;
+    const fmt = @import("format.zig");
+    const Fixed = struct {
+        fn convert(f: *fmt.Fmt) !c_int {
+            return formatTime(f, t.io, "", .{ .nanoseconds = 951827696987654321 });
+        }
+    };
+    var reg: fmt.Registry = .{};
+    try reg.installHandler('T', Fixed.convert);
+    var buf: [256]u8 = undefined;
+    const n = try reg.printBounded(&buf, "%32.2T %lT %+T %+llT %d", &.{
+        .{ .int = -1 }, .{ .int = 0 }, .{ .int = 42 },
+    });
+    try t.expectEqualStrings("2000/0229 12:34:56 2000/0229 12:34:56.987 1969/1231 23:59:59 1970/0101 00:00:00.000 42", buf[0..n]);
+    try t.expectError(error.InvalidArgument, reg.printBounded(&buf, "%+T", &.{.{ .str = "bad" }}));
+    try reg.installHandler('T', vttimefmt);
+    try t.expectEqual(22, try reg.printBounded(&buf, "%lT", &.{}));
 }
