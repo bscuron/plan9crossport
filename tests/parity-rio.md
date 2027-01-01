@@ -84,6 +84,13 @@ reference was plan9port at `5eb5c9fa`.
   maximum size 330×240. The reference produced 280×195, 330×240 and
   100×60. The previous port gave 288×203, 418×271 and 106×64. The
   updated port follows the reference for all three gestures.
+* The `edges` probe in `tests/rio-hints.py` sweeps backward from
+  (1279,799) to (929,558) after a client requests a screen-sized
+  rectangle. Zig kept the client borderless at 350×241. Both managers
+  now restore the frame, place 342×233 of client content at (933,562)
+  and allow the next corner pull to resize it to 490×306. A pull to
+  the last pixel from a window starting at (-60,-35) already produced
+  1335×830 on both managers and needed no changes.
 * RIO-07 and 08. The `offgrid` probe checks an exception to the
   stationary border click rule. The C manager applies size hints even
   when the pointer has stayed put. A left-edge click on a 240×150
