@@ -293,21 +293,31 @@ pub const Font = struct {
         errdefer font.deinit();
         var buf: [std.fs.max_path_bytes + 2]u8 = undefined;
         const file = try font.resolve(path, &buf);
-        try font.initSubfont(try font.readFile(font.arena.allocator(), file));
+        try font.initSubfont(try font.readFile(font.arena.allocator(), file), 0);
         return font;
     }
     pub fn embedded(io: Io, gpa: Alloc, comptime bytes: Str) !Font {
         var font = Font{ .io = io, .arena = std.heap.ArenaAllocator.init(gpa), .height = 0, .ascent = 0, .ranges = &.{} };
         errdefer font.deinit();
-        try font.initSubfont(try Subfont.load(font.arena.allocator(), bytes));
+        try font.initSubfont(try Subfont.load(font.arena.allocator(), bytes), 0);
         return font;
     }
-    fn initSubfont(font: *Font, sub: Subfont) !void {
-        if (sub.table.len < 12) return error.BadSubfont;
+    /// Borrow a single packed subfont. Its pixels and metrics must outlive
+    /// this font. Like mkfont, the first glyph corresponds to min.
+    pub fn fromSubfont(io: Io, gpa: Alloc, sub: Subfont, min: u21) !Font {
+        var font = Font{ .io = io, .arena = .init(gpa), .height = 0, .ascent = 0, .ranges = &.{} };
+        errdefer font.deinit();
+        try font.initSubfont(sub, min);
+        return font;
+    }
+    fn initSubfont(font: *Font, sub: Subfont, min: u21) !void {
+        if (sub.table.len < 12 or sub.table.len % 6 != 0) return error.BadSubfont;
+        const last = sub.table.len / 6 - 2;
+        if (last > std.math.maxInt(u21) - min) return error.BadSubfont;
         font.ranges = try font.arena.allocator().alloc(Range, 1);
         font.height = draw.Dy(sub.bits.r);
         font.ascent = sub.ascent;
-        font.ranges[0] = .{ .low = 0, .high = @intCast(sub.table.len / 6 - 2), .offset = 0, .path = "", .sub = sub };
+        font.ranges[0] = .{ .low = min, .high = min + @as(u21, @intCast(last)), .offset = 0, .path = "", .sub = sub };
     }
     fn resolve(f: *Font, path: Str, buf: []u8) !Str {
         if (std.mem.eql(u8, path, "*default*")) return path;
@@ -556,6 +566,21 @@ pub const Font = struct {
         return width;
     }
 };
+
+test "mkfont remaps one subfont and keeps it across age rollover" {
+    const t = std.testing;
+    var sub = try Subfont.load(t.allocator, @embedFile("font/lucm/latin1.9"));
+    defer sub.bits.deinit();
+    try t.expectError(error.BadSubfont, Font.fromSubfont(t.io, t.allocator, sub, std.math.maxInt(u21)));
+    var f = try Font.fromSubfont(t.io, t.allocator, sub, 0x100);
+    defer f.deinit();
+    try t.expectEqual(0, try f.runeWidth('A'));
+    try t.expectEqual(9, try f.runeWidth(0x141));
+    try t.expectEqual(9, try f.runeWidth(0x1ff));
+    try t.expectEqual(0, try f.runeWidth(0x200));
+    f.renormalizeSubfonts();
+    try t.expectEqual(9, try f.runeWidth(0x167));
+}
 
 test "buildfont reads base-zero fields across lines and bounds rune ranges" {
     const t = std.testing;
