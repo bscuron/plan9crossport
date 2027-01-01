@@ -112,6 +112,11 @@ fn ReferencePool(comptime kind: enum { fid, request }, comptime Value: type) typ
                 newfid: ?*Value = null,
                 afid: ?*Value = null,
                 old: ?*Entry = null,
+                kind: p.Kind = .Tversion,
+                responded: bool = false,
+                first: ?*Entry = null,
+                last: ?*Entry = null,
+                next: ?*Entry = null,
             } = .{},
             allocator: std.mem.Allocator,
             destroy: ?Destroy,
@@ -182,6 +187,139 @@ fn ReferencePool(comptime kind: enum { fid, request }, comptime Value: type) typ
             while (it.next()) |f| f.*.close();
         }
     };
+}
+
+/// Response side of a lib9p server with outstanding requests. Call begin
+/// in wire order. Handlers may respond concurrently. The caller owns any
+/// input data it needs beyond begin, which retains only the kind and tag.
+pub fn Responder(comptime Fid: type) type {
+    return struct {
+        const Self = @This();
+        const Requests = RequestPool(Fid);
+        pub const Request = Requests.Entry;
+
+        requests: Requests,
+        output: *Io.Writer,
+        limit: u32 = max_frame,
+        write_lock: Io.Mutex = .init,
+
+        pub fn init(io: Io, allocator: std.mem.Allocator, output: *Io.Writer) Self {
+            return .{ .requests = .{ .io = io, .allocator = allocator }, .output = output };
+        }
+        /// Stop handlers before dropping outstanding map references.
+        pub fn deinit(s: *Self) void {
+            s.requests.deinit();
+            s.* = undefined;
+        }
+
+        /// Return null when the request was a duplicate or a flush, both
+        /// handled here. Otherwise respond or close the caller's reference.
+        pub fn begin(s: *Self, t: *const Msg) !?*Request {
+            if (@backingInt(t.kind) & 1 != 0) return error.BadType;
+            const io = s.requests.io;
+            try s.write_lock.lock(io);
+            defer s.write_lock.unlock(io);
+            const req = try s.requests.alloc(t.tag) orelse {
+                var buf: [max_frame]u8 = undefined;
+                try send(s.output, try s.encode(.{ .kind = .Rerror, .tag = t.tag, .ename = "duplicate tag" }, &buf));
+                return null;
+            };
+            req.value.kind = t.kind;
+            if (t.kind != .Tflush) return req;
+            defer req.close();
+            if (t.oldtag != t.tag) {
+                if (s.requests.lookup(t.oldtag)) |old| {
+                    defer old.close();
+                    // Map references keep these links live until we send
+                    // the replies or tear down the connection.
+                    if (old.value.last) |last| last.value.next = req else old.value.first = req;
+                    old.value.last = req;
+                    return null;
+                }
+            }
+            try s.finish(req, .{ .kind = .Rflush });
+            return null;
+        }
+
+        /// Consume the reference returned by begin. An Rerror overrides
+        /// the normal reply type. The original request always sets the tag.
+        pub fn respond(s: *Self, req: *Request, reply: Msg) !void {
+            defer req.close();
+            const io = s.requests.io;
+            try s.write_lock.lock(io);
+            defer s.write_lock.unlock(io);
+            if (!req.value.responded) try s.finish(req, reply);
+        }
+        fn encode(s: *Self, msg: Msg, buf: *[max_frame]u8) ![]const u8 {
+            if (s.limit > buf.len) return error.InvalidLength;
+            return msg.encode(buf[0..s.limit]);
+        }
+
+        fn finish(s: *Self, req: *Request, reply: Msg) !void {
+            var buf: [max_frame]u8 = undefined;
+            var pending: ?*Request = req;
+            while (pending) |r| {
+                var msg = if (r == req) reply else Msg{ .kind = .Rflush };
+                msg.tag = r.id;
+                if (msg.kind != .Rerror) msg.kind = @fromBackingInt(@backingInt(r.value.kind) + 1);
+
+                // The payload may borrow memory released by closefid.
+                const frame = try s.encode(msg, &buf);
+                // C removes the tag while holding the output lock. A flush
+                // for that tag must not get ahead of this response.
+                const removed = s.requests.remove(r.id).?;
+                defer removed.close();
+                r.value.responded = true;
+                if (r.value.fid) |fid| {
+                    if (r.refs.load(.acquire) == 2) {
+                        r.value.fid = null;
+                        fid.close();
+                    }
+                }
+                try send(s.output, frame);
+
+                // Send nested flushes before later siblings, without
+                // recursing on a client-controlled chain of Tflush messages.
+                pending = r.value.next;
+                if (r.value.last) |last| {
+                    last.value.next = pending;
+                    pending = r.value.first;
+                }
+                r.value.first = null;
+                r.value.last = null;
+                r.value.next = null;
+            }
+        }
+    };
+}
+
+test "lib9p delayed flush ordering follows successful and failed replies across tag reuse" {
+    const t = std.testing;
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    var server = Responder(FidPool(struct {}).Fid).init(t.io, t.allocator, &out.writer);
+    defer server.deinit();
+    const read = Msg{ .kind = .Tread, .tag = 7 };
+    const request = (try server.begin(&read)).?;
+    for ([_]u16{ 8, 9, 10, 11 }, [_]u16{ 7, 7, 8, 99 }) |tag, old| {
+        try t.expect(try server.begin(&.{ .kind = .Tflush, .tag = tag, .oldtag = old }) == null);
+    }
+    try t.expectEqual(7, out.written().len);
+    try server.respond(request, .{ .kind = .Rerror, .ename = "denied" });
+    const reuse = (try server.begin(&read)).?;
+    try t.expect(try server.begin(&.{ .kind = .Tflush, .tag = 12, .oldtag = 7 }) == null);
+    try server.respond(reuse, .{ .kind = .Rread, .data = "xyz" });
+
+    var in = Io.Reader.fixed(out.written());
+    var buf: [128]u8 = undefined;
+    for ([_]u16{ 11, 7, 8, 10, 9, 7, 12 }, [_]p.Kind{ .Rflush, .Rerror, .Rflush, .Rflush, .Rflush, .Rread, .Rflush }) |tag, kind| {
+        const reply = (try receive(&in, &buf)).?;
+        try t.expectEqual(kind, reply.kind);
+        try t.expectEqual(tag, reply.tag);
+        if (kind == .Rerror) try t.expectEqualStrings("denied", reply.ename);
+        if (kind == .Rread) try t.expectEqualStrings("xyz", reply.data);
+    }
+    try t.expectEqual(0, in.bufferedLen());
 }
 
 test "fid removal releases the number before the last request releases its data" {
@@ -352,4 +490,67 @@ test "request teardown releases fid and old request references before the destro
     try t.expectEqualSlices(u32, &.{10}, Log.ids[0..Log.n]);
     held.close();
     try t.expectEqualSlices(u32, &.{ 10, 5, 6, 4, 10, 11 }, Log.ids[0..Log.n]);
+}
+
+test "duplicate tags and stale responders cannot replace a live request" {
+    const t = std.testing;
+    const Fids = FidPool(struct {});
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    var server = Responder(Fids.Fid).init(t.io, t.allocator, &out.writer);
+    defer server.deinit();
+    const request = Msg{ .kind = .Tread, .tag = 3 };
+    const first = (try server.begin(&request)).?;
+    const stale = first.retain();
+    try t.expect(try server.begin(&request) == null);
+    try server.respond(first, .{ .kind = .Rread, .data = "first" });
+    const next = (try server.begin(&request)).?;
+    try server.respond(stale, .{ .kind = .Rread, .data = "stale" });
+    try server.respond(next, .{ .kind = .Rread, .data = "second" });
+    var in = Io.Reader.fixed(out.written());
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("duplicate tag", (try receive(&in, &buf)).?.ename);
+    try t.expectEqualStrings("first", (try receive(&in, &buf)).?.data);
+    try t.expectEqualStrings("second", (try receive(&in, &buf)).?.data);
+    try t.expectEqual(0, in.bufferedLen());
+}
+
+test "lib9p clunk destroys the last fid reference before writing its reply" {
+    const t = std.testing;
+    const State = struct {
+        out: *Io.Writer = undefined,
+        at_close: *usize = undefined,
+        text: []u8 = &.{},
+        fn drop(fid: *FidPool(@This()).Fid) void {
+            fid.value.at_close.* = fid.value.out.buffered().len;
+            @memset(fid.value.text, 'x');
+        }
+    };
+    const Fids = FidPool(State);
+    var buf: [32]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var at_close: usize = 99;
+    var fids = Fids{ .io = t.io, .allocator = t.allocator, .destroy = State.drop };
+    defer fids.deinit();
+    var server = Responder(Fids.Fid).init(t.io, t.allocator, &out);
+    defer server.deinit();
+    const fid = (try fids.alloc(5)).?;
+    fid.value = .{ .out = &out, .at_close = &at_close };
+    fid.close();
+    const clunk = (try server.begin(&.{ .kind = .Tclunk, .tag = 1 })).?;
+    clunk.value.fid = fids.remove(5);
+    try server.respond(clunk, .{ .kind = .Rclunk });
+    try t.expectEqual(0, at_close);
+    try t.expectEqual(7, out.buffered().len);
+
+    var text = "abc".*;
+    const other = (try fids.alloc(6)).?;
+    other.value = .{ .out = &out, .at_close = &at_close, .text = &text };
+    other.close();
+    const read = (try server.begin(&.{ .kind = .Tread, .tag = 2 })).?;
+    read.value.fid = fids.remove(6);
+    try server.respond(read, .{ .kind = .Rread, .data = &text });
+    try t.expectEqual(7, at_close);
+    try t.expectEqualStrings("xxx", &text);
+    try t.expectEqualStrings("abc", (try Msg.decode(out.buffered()[7..])).data);
 }
