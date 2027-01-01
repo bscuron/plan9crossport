@@ -66,11 +66,10 @@ fn readConfig(disk: Disk, buf: *[8192]u8) !Str {
 }
 
 pub fn ventiConfig(io: Io, a: std.mem.Allocator, path: Str) ![]u8 {
-    const sel = try Selector.parse(path);
-    const disk = try Disk.open(io, .cwd(), sel.file);
+    const disk = try @import("ventipart.zig").open(io, path);
     defer disk.close();
     var buf: [8192]u8 = undefined;
-    return a.dupe(u8, try readConfig(try sel.view(disk), &buf));
+    return a.dupe(u8, try readConfig(disk, &buf));
 }
 
 pub fn readifile(io: Io, program: Str, argv: Args, out: *Io.Writer) !u8 {

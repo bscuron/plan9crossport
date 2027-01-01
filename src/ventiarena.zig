@@ -200,11 +200,43 @@ pub fn number(w: *Io.Writer, n: u64) !void {
         try w.writeByte(ch);
     }
 }
-fn describe(io: Io, tz: ?Str, p: Partition, w: *Io.Writer) !void {
+pub fn dumpArena(w: *Io.Writer, arena: Arena, origin: u64, show_score: bool) !void {
+    const head = arena.head;
+    const tail = arena.tail;
+    const base = arena.disk.offset - origin + head.blocksize;
+    try w.print("arena='{s}' [{d},{d})\n\tversion={d} created={d} modified={d}", .{
+        std.mem.sliceTo(&head.name, 0), base, base + head.size, head.version, tail.created, tail.modified,
+    });
+    const st = tail.current;
+    try w.writeAll(if (st.sealed) " sealed\n" else "\n");
+    if (show_score and !mem.allEqual(u8, &tail.score, 0)) try w.print("\tscore={x}\n", .{&tail.score});
+    try w.writeAll("\tclumps=");
+    try number(w, st.clumps);
+    try w.writeAll(" compressed clumps=");
+    try number(w, st.compressed);
+    try w.writeAll(" data=");
+    try number(w, st.uncompressed);
+    try w.writeAll(" compressed data=");
+    try number(w, st.used - @as(u64, st.clumps) * Clump.size);
+    try w.writeAll(" disk storage=");
+    try number(w, st.used + @as(u64, st.clumps) * 25);
+    try w.writeByte('\n');
+}
+
+fn dumpPartition(w: *Io.Writer, path: Str, origin: u64, part: Partition) !void {
+    const table = mem.alignForward(u32, blank + 512, part.blocksize);
+    try w.print("arena partition={s}\n\tversion=3 blocksize={d} arenas={d}\n\tsetbase={d} setsize={d}\n", .{ path, part.blocksize, part.arenas.len, table, part.start - table });
+    for (part.arenas) |ar| {
+        const start = ar.disk.offset - origin;
+        try w.print("\tarena={s} at [{d},{d})\n", .{ text(&ar.head.name), start, start + ar.disk.size });
+    }
+}
+
+fn describe(io: Io, tz: ?Str, origin: u64, p: Partition, w: *Io.Writer) !void {
     try w.print("# arena part version=3 blocksize={d} arenabase={d}\n", .{ p.blocksize, p.start });
     for (p.arenas) |arena| {
         const d = arena.tail.disk;
-        try w.print("arena {s} {d} clumps=", .{ text(&arena.head.name), arena.disk.offset });
+        try w.print("arena {s} {d} clumps=", .{ text(&arena.head.name), arena.disk.offset - origin });
         try number(w, d.clumps);
         try w.writeAll(" cclumps=");
         try number(w, d.compressed);
@@ -230,6 +262,7 @@ pub fn run(io: Io, a: Alloc, tz: ?Str, cmd: @import("command.zig").Command, argv
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const arg = args[0];
         args = args[1..];
+        if (mem.eql(u8, arg, "--")) break;
         for (arg[1..], 2..) |flag, end| switch (flag) {
             'v' => verbose = true,
             'q' => quiet = true,
@@ -254,16 +287,23 @@ pub fn run(io: Io, a: Alloc, tz: ?Str, cmd: @import("command.zig").Command, argv
         if (verbose) std.debug.print("{s}: {s}\n", .{ text(&result.head.name), if (result.verified) "verified score" else "unsealed" });
         return 0;
     }
-    const disk = try Disk.open(io, .cwd(), args[0]);
+    const disk = try @import("ventipart.zig").open(io, args[0]);
     defer disk.close();
     const part = try Partition.open(a, disk);
     defer part.deinit(a);
     if (cmd == .@"venti/printarenapart") {
         if (args.len != 1) return error.Usage;
-        try describe(io, tz, part, out);
+        try describe(io, tz, disk.offset, part, out);
         return 0;
     }
     if (!checking and args.len != 2) return error.Usage;
+    var stderr_buf: [1024]u8 = undefined;
+    var stderr = Io.File.stderr().writerStreaming(io, &stderr_buf);
+    const err = &stderr.interface;
+    if (!checking and verbose) {
+        try dumpPartition(err, args[0], disk.offset, part);
+        try err.flush();
+    }
     var matches: usize = 0;
     for (part.arenas) |arena| {
         const name = text(&arena.head.name);
@@ -279,8 +319,11 @@ pub fn run(io: Io, a: Alloc, tz: ?Str, cmd: @import("command.zig").Command, argv
             const result = try verify(io, a, &reader.interface, chunk, delay);
             if (verbose) std.debug.print("{s}: {s}\n", .{ name, if (result.verified) "verified score" else "unsealed" });
         } else {
-            if (!quiet) std.debug.print("copying {s} to standard output\n", .{name});
-            if (verbose) std.debug.print("blocksize={d} size={d}\n", .{ arena.head.blocksize, arena.head.size });
+            if (!quiet) {
+                try err.print("copying {s} to standard output\n", .{name});
+                try dumpArena(err, arena, disk.offset, true);
+                try err.flush();
+            }
             try reader.interface.streamExact64(out, arena.head.size);
         }
     }
@@ -501,7 +544,7 @@ pub fn printArena(io: Io, a: Alloc, argv: []const [:0]const u8, out: *Io.Writer)
     }
     if (args.len < 1 or args.len > 2) return error.Usage;
     var off: u64 = if (args.len == 2) try std.fmt.parseInt(u64, args[1], 0) else 0;
-    const disk = try Disk.open(io, .cwd(), args[0]);
+    const disk = try @import("ventipart.zig").open(io, args[0]);
     defer disk.close();
     var b: [88]u8 = undefined;
     try disk.read(start, &b);

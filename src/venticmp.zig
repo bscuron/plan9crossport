@@ -22,24 +22,8 @@ fn describe(w: *Io.Writer, name: Str, arena: va.Arena) !void {
     try w.print("{s}: base={x} size={x} blocksize={x}\n", .{ name, arena.disk.offset, head.size, bs });
     try w.print("\t0-{x}: head\n\t{x}-{x}: data ({x})\n", .{ bs, bs, bs + tail.disk.used, tail.disk.used });
     try w.print("\t{x}-{x}: clumps ({x})\n\t{x}-{x}: tail\narena:\n", .{ end - directory, end, directory, end, head.size });
-    const base = arena.disk.offset + bs;
-    try w.print("arena='{s}' [{d},{d})\n\tversion={d} created={d} modified={d}", .{
-        std.mem.sliceTo(&head.name, 0), base, base + head.size, head.version, tail.created, tail.modified,
-    });
-    const st = tail.current;
-    try w.writeAll(if (st.sealed) " sealed\n" else "\n");
     // C unpackarena does not load the separate score at the end of the block.
-    try w.writeAll("\tclumps=");
-    try va.number(w, st.clumps);
-    try w.writeAll(" compressed clumps=");
-    try va.number(w, st.compressed);
-    try w.writeAll(" data=");
-    try va.number(w, st.uncompressed);
-    try w.writeAll(" compressed data=");
-    try va.number(w, st.used - @as(u64, st.clumps) * va.Clump.size);
-    try w.writeAll(" disk storage=");
-    try va.number(w, st.used + @as(u64, st.clumps) * 25);
-    try w.writeByte('\n');
+    try va.dumpArena(w, arena, 0, false);
 }
 
 fn row(out: *Io.Writer, bytes: Str) !void {

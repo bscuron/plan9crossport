@@ -6,7 +6,6 @@ const Str = []const u8;
 const Args = []const [:0]const u8;
 const va = @import("ventiarena.zig");
 const vt = @import("venti.zig");
-const Disk = @import("diskfs.zig").Disk;
 const Command = @import("command.zig").Command;
 const Counts = [vt.root_type + 1]u64;
 const Report = struct {
@@ -49,7 +48,7 @@ const Report = struct {
         }
     }
     fn partition(r: *Report, path: Str) !void {
-        const d = try Disk.open(r.io, .cwd(), path);
+        const d = try @import("ventipart.zig").open(r.io, path);
         defer d.close();
         const p = try va.Partition.open(r.a, d);
         defer p.deinit(r.a);

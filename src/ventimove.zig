@@ -76,7 +76,7 @@ pub fn writeArena(io: Io, a: Alloc, env: *const std.process.Environ.Map, argv: A
     }
     if (args.len < 1 or args.len > 2) return error.Usage;
     const start = if (args.len == 2) try parse(args[1]) else 0;
-    const disk = try Disk.open(io, .cwd(), args[0]);
+    const disk = try @import("ventipart.zig").open(io, args[0]);
     defer disk.close();
     var session: vt.Session = undefined;
     const dest = host orelse return error.NoVentiAddress;

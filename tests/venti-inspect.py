@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # skips 4 GiB instead of rewinding by the size of the header.
     source = root / "cmparenas.c"
     source.write_text(source.read_text().replace("-HeadSize, 1", "-(vlong)HeadSize, 1"))
-    for cmd in ("printmap", "printindex", "printarenas", "cmparenas", "reseal", "readifile"):
+    for cmd in ("printmap", "printindex", "printarenas", "cmparenas", "reseal", "readifile", "rdarena"):
         sp.run(["9c", cmd + ".c"], cwd=root, env=env, check=True)
         sp.run(["9l", "-o", cmd, cmd + ".o", "libvs.a", "-lventi", "-lthread", "-l9", "-lpthread"],
                cwd=root, env=env, check=True)
@@ -63,6 +63,24 @@ with tempfile.TemporaryDirectory() as tmp:
     with (root / "left").open("wb") as f:
         f.truncate(4 * 1024 * 1024)
     sp.run([nine, "venti/fmtarenas", "-a", "1M", "sample", "left"], cwd=root, check=True)
+    # Slice offsets in the diagnostic table stay relative to the selected volume.
+    image = (root / "left").read_bytes()
+    prefix = bytearray(8192)
+    prefix[512:1024] = b"part arenas 16 8208\n".ljust(512, b"\0")
+    (root / "disk").write_bytes(prefix + image + bytes(8192))
+    for selector in ("disk:8k-4104k", "disk:arenas"):
+        for flags in ([], ["-q"], ["-v"], ["-qv"]):
+            args = [*flags, selector, "sample1"]
+            expected = sp.run(["./rdarena", *args], cwd=root, capture_output=True, check=True)
+            actual = sp.run([nine, "venti/rdarena", *args], cwd=root, capture_output=True, check=True)
+            assert actual.stdout == expected.stdout == image[1843200:2891776]
+            assert actual.stderr == expected.stderr, (args, actual.stderr, expected.stderr)
+        for command in ("printarenapart", "verifyarena", "checkarenas"):
+            plain = sp.run([nine, "venti/" + command, "left"], cwd=root, capture_output=True, check=True)
+            selected = sp.run([nine, "venti/" + command, selector], cwd=root, capture_output=True, check=True)
+            assert selected.stdout == plain.stdout, (command, selector)
+    short = sp.run([nine, "venti/rdarena", "-q", "disk:8k-4096k", "sample2"], cwd=root, capture_output=True)
+    assert short.returncode and not short.stdout
     shutil.copy(root / "left", root / "right")
     with (root / "right").open("r+b") as f:
         for offset in (0, 8191, 65536, 1048575, 1048576):

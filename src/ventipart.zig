@@ -53,6 +53,17 @@ pub const Selector = struct {
     }
 };
 
+// Transfer the single file handle to the bounded view. Arena metadata
+// stays relative to that view while positional I/O uses absolute offsets.
+pub fn open(io: std.Io, path: Str) !Disk {
+    const selector = try Selector.parse(path);
+    const backing = try Disk.open(io, .cwd(), selector.file);
+    errdefer backing.close();
+    var selected = try selector.view(backing);
+    selected.owned = true;
+    return selected;
+}
+
 fn plan9(disk: Disk, name: Str) ?Disk {
     var sector: [512]u8 = undefined;
     disk.read(512, &sector) catch return null;
