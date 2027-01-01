@@ -1,6 +1,6 @@
 // Dictionary catalogue and character names from Plan 9 dict/utils.c and pgw.c.
 const Str = []const u8;
-pub const Format = enum { simple, roget, pgw, slang, movie, thesaurus, world, collins, german, other };
+pub const Format = enum { simple, roget, pgw, slang, movie, thesaurus, world, collins, german, robert, robertv, other };
 pub const Book = struct { name: Str, desc: Str, path: Str, index: Str, format: Format };
 pub const books = [_]Book{
     .{ .name = "oed", .desc = "Oxford English Dictionary, 2nd Ed.", .path = "oed2", .index = "oed2index", .format = .other },
@@ -42,8 +42,8 @@ pub const books = [_]Book{
     .{ .name = "moviea", .desc = "Movies -- by actor", .path = "movie/data", .index = "movaindex", .format = .movie },
     .{ .name = "movied", .desc = "Movies -- by director", .path = "movie/data", .index = "movdindex", .format = .movie },
     .{ .name = "slang", .desc = "English Slang", .path = "slang", .index = "slangindex", .format = .slang },
-    .{ .name = "robert", .desc = "Robert Électronique", .path = "robert/_pointers", .index = "robert/_index", .format = .other },
-    .{ .name = "robertv", .desc = "Robert Électronique - formes des verbes", .path = "robert/flex.rob", .index = "robert/_flexindex", .format = .other },
+    .{ .name = "robert", .desc = "Robert Électronique", .path = "robert/_pointers", .index = "robert/_index", .format = .robert },
+    .{ .name = "robertv", .desc = "Robert Électronique - formes des verbes", .path = "robert/flex.rob", .index = "robert/_flexindex", .format = .robertv },
 };
 pub const entities = [_]struct { name: Str, value: u21 }{
     .{ .name = "3on4", .value = 0xbe },

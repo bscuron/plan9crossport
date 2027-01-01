@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const Str = []const u8;
 const utf = @import("utf.zig");
 const data = @import("dictdata.zig");
+const robert = @import("dictrobert.zig");
 const collins = @import("dictcollins.zig");
 const world = @import("dictworld.zig");
 const Matcher = @import("regexp.zig").Matcher;
@@ -29,6 +30,8 @@ fn folded(buf: []u8, s: Str) !Str {
 }
 fn nextEntry(format: data.Format, book: Str, start: usize) usize {
     if (start >= book.len) return book.len;
+    if (format == .robert) return @min(book.len, ((start + 1) & ~@as(usize, 15)) + 16);
+    if (format == .robertv) return robert.flexEnd(book, start) orelse book.len;
     if (format == .german) return collins.germanEnd(book, start) orelse book.len;
     if (format == .world) return start + world.size(book[start..]);
     if (format == .pgw) {
@@ -59,6 +62,7 @@ fn nextEntry(format: data.Format, book: Str, start: usize) usize {
 
 const Printer = struct {
     out: *Io.Writer,
+    robert_files: ?*robert.Files = null,
     col: usize = 0,
     limit: usize = 60,
     debug_offset: ?usize = null,
@@ -287,6 +291,8 @@ const Printer = struct {
             },
             .pgw => try p.pgw(entry, cmd),
             .collins, .german => try collins.print(p, entry, cmd, format == .german),
+            .robert => try (p.robert_files orelse return error.MissingRobertFile).print(p, entry, cmd),
+            .robertv => try robert.flex(p, entry, cmd),
             .world => try world.print(p, entry, cmd),
             .thesaurus => try p.thesaurus(entry, cmd),
             .roget => try p.roget(entry, cmd),
@@ -301,6 +307,7 @@ const Session = struct {
     book: Str,
     index: Str,
     out: *Io.Writer,
+    robert_files: ?*robert.Files = null,
     debug: bool = false,
     offsets: std.ArrayList(usize) = .empty,
     current: usize = 0,
@@ -342,8 +349,10 @@ const Session = struct {
     }
     fn entryEnd(s: *Session, pos: usize) ?usize {
         if (pos >= s.book.len) return null;
+        if (s.format == .robertv) return robert.flexEnd(s.book, pos);
         if (s.format == .german) return collins.germanEnd(s.book, pos);
         const end = nextEntry(s.format, s.book, pos);
+        if (s.format == .robert and end - pos < 16) return null;
         // Both tagged formats require a following header. Only mkindex falls
         // back to EOF when the marker is missing.
         if ((s.format == .thesaurus or s.format == .collins) and end == s.book.len) return null;
@@ -409,7 +418,7 @@ const Session = struct {
             s.current += 1;
             if (all) try s.out.print("{d}\t", .{s.current});
             if (cmd == 'a') try s.out.print("#{d}\n", .{pos}) else {
-                var p = Printer{ .out = s.out, .col = if (all) 4 + @as(usize, @intFromBool(s.current > 10)) else 0 };
+                var p = Printer{ .out = s.out, .robert_files = s.robert_files, .col = if (all) 4 + @as(usize, @intFromBool(s.current > 10)) else 0 };
                 if (s.debug) p.debug_offset = pos;
                 if (s.entryEnd(pos)) |end| {
                     try p.print(s.format, s.book[pos..end], cmd);
@@ -429,10 +438,16 @@ fn exists(io: Io, path: Str) bool {
     return true;
 }
 pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: []const [:0]const u8, out: *Io.Writer, mkindex: bool) !u8 {
+    return runImpl(io, alloc, env, argv, out, mkindex) catch |err| if (err == error.MissingRobertFile) 1 else err;
+}
+
+fn runImpl(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: []const [:0]const u8, out: *Io.Writer, mkindex: bool) !u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
     const root = env.get("dictpath") orelse try std.fs.path.join(a, &.{ env.get("PLAN9") orelse ".", "dict" });
+    var files = robert.Files{ .io = io, .alloc = alloc, .root = root };
+    defer files.deinit();
     var key = false;
     var debug = false;
     var name: ?Str = null;
@@ -480,6 +495,10 @@ pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
         return 1;
     };
     if (key) {
+        if (info.format == .robert or info.format == .robertv) {
+            try files.key(out);
+            return 0;
+        }
         try out.writeAll(switch (info.format) {
             .pgw => @embedFile("pgw-key.txt"),
             .slang, .movie, .thesaurus => "No key\n",
@@ -499,7 +518,7 @@ pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
         while (pos < book.len) {
             const end = nextEntry(info.format, book, pos);
             try out.print("{d}\t", .{pos});
-            var p = Printer{ .out = out, .col = 4, .limit = 2000 };
+            var p = Printer{ .out = out, .robert_files = &files, .col = 4, .limit = 2000 };
             if (debug) p.debug_offset = pos;
             try p.print(info.format, book[pos..end], 'h');
             try p.nl(0);
@@ -512,7 +531,7 @@ pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
         std.debug.print("dict: can't open index {s}\n", .{indexpath});
         return 1;
     };
-    var session = Session{ .a = alloc, .book = book, .index = index, .debug = debug, .out = out, .format = info.format };
+    var session = Session{ .a = alloc, .robert_files = &files, .book = book, .index = index, .debug = debug, .out = out, .format = info.format };
     defer session.offsets.deinit(alloc);
     if (line) |l| {
         try session.command(l);
@@ -573,4 +592,18 @@ test "Paperback Collins headwords, accents, pronunciation tags and German symbol
     try printer.print(.german, german, 'h');
     try printer.print(.german, german, 'p');
     try std.testing.expectEqualStrings("café\ncafé.  coffee\ngrüß\ngrüß ♦ \\N'333' \n", out.buffered());
+}
+
+test "Robert pointer boundaries and second-line verb headwords" {
+    try std.testing.expectEqual(16, nextEntry(.robert, "0123456789abcdef0123456789abcdef", 0));
+    const first = "1\naim\x82\nTenses$";
+    const book = first ++ "2\nvoir\nrest$";
+    const end = nextEntry(.robertv, book, 0);
+    try std.testing.expectEqual(first.len, end);
+    var buf: [64]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var printer = Printer{ .out = &out };
+    try printer.print(.robertv, book[0..end], 'h');
+    try printer.print(.robertv, book[end..], 'p');
+    try std.testing.expectEqualStrings("\naimé2\nvoir\nrest\n", out.buffered());
 }

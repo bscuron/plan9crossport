@@ -1,4 +1,4 @@
-"""Exercise World and Collins dictionary formats using synthetic records."""
+"""Exercise different dictionary formats using synthetic records."""
 import os
 from pathlib import Path
 import struct
@@ -28,6 +28,10 @@ def exercise(name, index):
     compare(name, "-k")
     for command in ("#0p", "#0h", "#0r", "#0+p", "#0-p", "#0+-p", "#0++-p", "#0++p", "#0+++p", "/.*/H", "/.*/P", "/.*/R", "/.*/A"):
         compare(name, "-c", command)
+    check_index(name, index)
+
+
+def check_index(name, index):
     for command in ([nine, "mkindex"], [nine.with_name("mkindex")]):
         actual = run(command, "-d", name)
         assert actual == (0, index, b""), (command, actual, index)
@@ -93,3 +97,35 @@ with tempfile.TemporaryDirectory() as tmp:
     (root / "ge").write_bytes(b"\x05h\x06" + accents + b"\x05p\x06" + specials + symbols + b"\r")
     compare("ge", "-c", "#0h")
     compare("ge", "-c", "#0p")
+
+    # Robert's big-endian pointer records refer to separate text streams.
+    # Citation offsets in the definition itself are little endian.
+    folder = root / "robert"
+    folder.mkdir()
+    compare("robert", "-k")
+    first = b"\xc9caf\x82\xcc\nDrink \xd34 \xd4n\n\xc8\x02\0\0\0 1.1. post.\n"
+    second = b"tea\nleaves"
+    (folder / "_pointers").write_bytes(struct.pack(">IHIHI", 0, 5, 0, len(first), 0)
+                                      + struct.pack(">IHIHI", 5, 0, len(first), len(second), 0))
+    (folder / "_index").write_text("cafe\t0\ntea\t16\n")
+    compare("robert", "-c", "#0h")
+    (folder / "defs.rob").write_bytes(first + second)
+    compare("robert", "-c", "#0h")
+    compare("robert", "-c", "#0r")
+    (folder / "etym.rob").write_bytes(b"java\n")
+    compare("robert", "-c", "#0p")
+    (folder / "cits.rob").write_bytes(b"XXquote\xc8")
+    (folder / "_phon").write_bytes(b"one\ntwo\nlast")
+    compare("robert", "-k")
+    for command in ("#0p", "#0r", "#0+p", "#0+-p", "/.*/H", "/.*/P", "/.*/R", "/.*/A"):
+        compare("robert", "-c", command)
+    compare("robert", "-D", "-c", "#0p")
+    check_index("robert", "0\tcafé\n16\ttea\n".encode())
+
+    first = b"1\naim\x82\nTenses$"
+    (folder / "flex.rob").write_bytes(first + b"2\nvoir\nrest$")
+    (folder / "_flexindex").write_text(f"aime\t0\nvoir\t{len(first)}\n")
+    exercise("robertv", f"0\t\naimé\n{len(first)}\t\nvoir\n".encode())
+    (folder / "flex.rob").write_bytes(bytes(range(256)).replace(b"$", b"") + b"$")
+    compare("robertv", "-c", "#0p")
+    compare("robertv", "-D", "-c", "#0p")
