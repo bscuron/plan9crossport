@@ -249,6 +249,20 @@ def exercise(manager, kind=None):
                     assert child and s.x.XGetGeometry(s.display, C.c_ulong(child), C.byref(root),
                                                        *(C.byref(v) for v in geom))
                     result = (px, py, *(v.value for v in geom[:4]))
+                    if result[-1] == 128:
+                        # The opening warp clamps to y=0. The selected
+                        # desktop is still offscreen until real motion.
+                        def highlight():
+                            s.x.XGetImage.restype = C.c_void_p
+                            image = C.c_void_p(s.x.XGetImage(s.display, root, 114, 0, 1, 96, C.c_ulong(-1), 2))
+                            assert image
+                            try:
+                                return [i for i in range(96) if s.x.XGetPixel(image, 0, i) == 0x448844]
+                            finally:
+                                s.x.XDestroyImage(image)
+                        assert highlight() == []
+                        s.move(px, 3)
+                        assert highlight() == list(range(2, 18))
                     s.move(159 if x < 80 else 0, 95)
                     s.button(button, False)
                     return result
