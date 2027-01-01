@@ -232,6 +232,69 @@ const Save = struct {
         try session.client.write(0, request);
     }
 
+    fn bySender(s: Save, io: Io, a: Alloc, out: *Io.Writer, m: *const Message, root: *const Message) !void {
+        const from = try mailbox.addresses(a, m.field("from"), " ");
+        var envelope = std.mem.tokenizeAny(u8, m.unixheader, " \t\r\n");
+        _ = envelope.next();
+        const addr = if (from.len != 0) from else envelope.next() orelse return error.InvalidFilename;
+        const receiver = if (std.mem.findLastAny(u8, addr, "!")) |bang| addr[bang + 1 ..] else addr;
+        const name = try a.dupe(u8, std.mem.sliceTo(receiver, '@'));
+        for (name) |*ch| if (ch.* == '/') {
+            ch.* = '_';
+        };
+        if (!@import("post9p.zig").validName(name) or name[0] == '.' or
+            std.mem.findAny(u8, name, ":\r\n\t") != null or std.mem.endsWith(u8, name, " ") or std.mem.endsWith(u8, name, "."))
+            return error.InvalidFilename;
+
+        const base = std.fs.path.dirname(s.source) orelse ".";
+        const dir = try Io.Dir.cwd().openDir(io, base, .{ .follow_symlinks = false });
+        defer dir.close(io);
+        const sub: ?Io.Dir = dir.openDir(io, "f", .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => null,
+            else => return err,
+        };
+        defer if (sub) |folder| folder.close(io);
+        if (sub == null) {
+            for ([_]Str{ "pipeto", "pipefrom", "L.mbox", "forward", "names", std.fs.path.basename(s.source) }) |reserved| {
+                if (std.ascii.eqlIgnoreCase(name, reserved)) {
+                    std.debug.print("!won't overwrite {s}\n", .{name});
+                    return error.ReservedMailbox;
+                }
+            }
+        }
+        const dest = sub orelse dir;
+        const info: ?Io.File.Stat = dest.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (info) |stat| if (stat.kind != .file or stat.nlink != 1) return error.PathAlreadyExists;
+        try appendMessage(io, a, dest, name, info, true, m, root);
+        const path = if (sub != null) try std.fs.path.join(a, &.{ base, "f", name }) else try std.fs.path.join(a, &.{ base, name });
+        try out.print("!saved in {s}\n", .{path});
+    }
+
+    fn appendMessage(io: Io, a: Alloc, dir: Io.Dir, path: Str, info: ?Io.File.Stat, by_sender: bool, m: *const Message, root: *const Message) !void {
+        const dest = if (info == null)
+            try dir.createFile(io, path, .{ .exclusive = true, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) })
+        else
+            try dir.openFile(io, path, .{ .mode = if (by_sender) .read_write else .write_only, .follow_symlinks = false, .lock = .exclusive, .lock_nonblocking = true });
+        defer dest.close(io);
+        const stat = try dest.stat(io);
+        if (by_sender and (stat.kind != .file or stat.nlink != 1)) return error.InvalidMailbox;
+        const size = stat.size;
+        if (by_sender and size != 0) {
+            var prefix: [5]u8 = undefined;
+            if (try dest.readPositionalAll(io, &prefix, 0) != prefix.len or !eq(&prefix, "From ")) return error.InvalidMailbox;
+        }
+        try io.vtable.fileSeekTo(io.userdata, dest, size);
+        // appendtofile takes the envelope from the enclosing letter,
+        // even when the selected part has no unixheader of its own.
+        var raw = Io.Reader.fixed(m.raw[m.unixheader.len..]);
+        var writer = dest.writerStreaming(io, &.{});
+        try writer.interface.writeAll(root.unixheader);
+        _ = try @import("upasdeliver.zig").append(&raw, &writer.interface, try a.alloc(u8, 64 * 1024));
+    }
+
     fn store(s: Save, io: Io, a: Alloc, out: *Io.Writer, m: *const Message, root: *const Message, mbox: bool, arg: Str) !void {
         const cwd = Io.Dir.cwd();
         const name = if (arg.len != 0) arg else if (mbox) "stored" else try attachmentName(m);
@@ -255,21 +318,10 @@ const Save = struct {
         if (existing) |stat| {
             if (inferred or stat.kind != .file or stat.nlink != 1) return error.PathAlreadyExists;
         }
-        const perms: Io.File.Permissions = if (existing) |stat| stat.permissions else if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600);
         if (mbox) {
-            const dest = if (existing == null)
-                try cwd.createFile(io, path, .{ .exclusive = true, .permissions = perms })
-            else
-                try cwd.openFile(io, path, .{ .mode = .write_only, .follow_symlinks = false, .lock = .exclusive, .lock_nonblocking = true });
-            defer dest.close(io);
-            try io.vtable.fileSeekTo(io.userdata, dest, try dest.length(io));
-            // appendtofile takes the envelope from the enclosing letter,
-            // even when the selected part has no unixheader of its own.
-            var raw = Io.Reader.fixed(m.raw[m.unixheader.len..]);
-            var writer = dest.writerStreaming(io, &.{});
-            try writer.interface.writeAll(root.unixheader);
-            _ = try @import("upasdeliver.zig").append(&raw, &writer.interface, try a.alloc(u8, 64 * 1024));
+            try appendMessage(io, a, cwd, path, existing, false, m, root);
         } else {
+            const perms: Io.File.Permissions = if (existing) |stat| stat.permissions else if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600);
             // w replaces an explicitly chosen file. A MIME-supplied name
             // may only create a new file and never follows a symlink.
             var dest = try cwd.createFileAtomic(io, path, .{ .replace = existing != null, .permissions = perms });
@@ -520,7 +572,7 @@ const Reader = struct {
             'h', 'H' => {},
             'b' => try r.browse(top),
             'p', 'P', '"' => r.cur = top,
-            'w', 's' => return error.Address,
+            'w', 's', 'f' => return error.Address,
             else => return error.IllegalCommand,
         }
     }
@@ -555,13 +607,13 @@ const Reader = struct {
         const cmd = if (s.len == 0) "p" else s[0 .. std.mem.findAny(u8, s, " \t\r") orelse s.len];
         if (cmd.len != 1 and !eq(cmd, "help")) return error.IllegalCommand;
         const op = cmd[0];
-        if (s.len > cmd.len and std.mem.findScalar(u8, "bhHpP\"qx", op) != null) {
+        if (s.len > cmd.len and std.mem.findScalar(u8, "bfhHpP\"qx", op) != null) {
             try r.out.print("!{s} doesn't take an argument\n", .{cmd});
             return true;
         }
         if (op == 'x' or op == 'q') return false;
         if (eq(cmd, "help")) {
-            try r.out.writeAll("/re/     search forward in summaries\n?re?     search backward in summaries\n%re%     search raw messages\ng/re/    run a command on each match\nb        print the next 10 headers\nh        print elided message summary (,h for all)\nH        print message's MIME structure\np        print the processed message\nP        print the raw message\ns [file] append message to mailbox (default stored)\nw [file] write decoded body (default attachment filename)\n=        print current message number\nq        exit\n");
+            try r.out.writeAll("/re/     search forward in summaries\n?re?     search backward in summaries\n%re%     search raw messages\ng/re/    run a command on each match\nb        print the next 10 headers\nf        file message by from address\nh        print elided message summary (,h for all)\nH        print message's MIME structure\np        print the processed message\nP        print the raw message\ns [file] append message to mailbox (default stored)\nw [file] write decoded body (default attachment filename)\n=        print current message number\nq        exit\n");
             return true;
         }
         if ((from == 0 and to == 0) or (global and last == 0)) {
@@ -586,16 +638,21 @@ const Reader = struct {
                 },
                 'p' => try r.print(&loc, label, true),
                 'P' => try r.out.writeAll(m.raw),
-                's', 'w' => {
+                's', 'w', 'f' => {
                     const path = std.mem.trimStart(u8, s[1..], " \t");
                     const root = if (loc.depth == 0) m else &r.messages[loc.parents[0] - 1];
                     const save = r.save orelse return error.MissingFilename;
-                    save.store(r.io, r.a, r.out, m, root, op == 's', path) catch |err| {
+                    const result = if (op == 'f')
+                        save.bySender(r.io, r.a, r.out, m, root)
+                    else
+                        save.store(r.io, r.a, r.out, m, root, op == 's', path);
+                    result catch |err| {
+                        if (err == error.ReservedMailbox) continue;
                         if (err == error.Canceled or err == error.OutOfMemory or err == error.WriteFailed) return err;
                         if (err == error.MissingFilename)
                             std.debug.print("!usage: {c} filename\n", .{op})
                         else
-                            std.debug.print("!can't open {s}: {s}\n", .{ if (path.len != 0) path else m.filename, @import("metadata.zig").errorText(err) });
+                            std.debug.print("!can't open {s}: {s}\n", .{ if (op == 'f') m.field("from") else if (path.len != 0) path else m.filename, @import("metadata.zig").errorText(err) });
                         continue;
                     };
                     try r.stored.put(save.permanent, m, {});

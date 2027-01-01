@@ -134,6 +134,28 @@ printf '1w\n1s\nq\n' | "$nine" upas/nedmail -f "$tmp/save/mbox" >"$tmp/log" 2>"$
 test "$(cat "$tmp/save/part.txt")" = keep
 ( cat "$tmp/save/mbox"; printf '\n'; cat "$tmp/save/mbox" ) > "$tmp/expected"
 cmp "$tmp/expected" "$tmp/save/stored"
+# f derives a local folder name from the sender. Every mailbox here
+# lives under the fixture, including the symlink target.
+mkdir "$tmp/file"
+printf 'From a Fri Dec 25 00:00:00 2026\nFrom: Sender <host!abc/def@example.invalid>\n\nfirst\n' >"$tmp/file/one"
+printf 'From b Fri Dec 25 00:00:00 2026\nFrom: forward@example.invalid\n\nsecond\n' >"$tmp/file/two"
+cat "$tmp/file/one" "$tmp/file/two" >"$tmp/file/inbox"
+printf 'f\n1f arg\n1f\n2f\n1h\n=\nq\n' | "$nine" upas/nedmail -rf "$tmp/file/inbox" >"$tmp/file/log" 2>"$tmp/file/errors"
+grep -q "^: !f doesn't take an argument$" "$tmp/file/log"
+grep -q "^!won't overwrite forward$" "$tmp/file/errors"
+grep -q '1: 1     s ' "$tmp/file/log"
+test ! -e "$tmp/file/forward"
+( cat "$tmp/file/one"; printf '\n' ) | cmp - "$tmp/file/abc_def"
+mkdir "$tmp/file/f"
+printf '1,2f\n1f\nq\n' | "$nine" upas/nedmail -rf "$tmp/file/inbox" >"$tmp/file/log"
+( cat "$tmp/file/abc_def" "$tmp/file/abc_def" ) | cmp - "$tmp/file/f/abc_def"
+( cat "$tmp/file/two"; printf '\n' ) | cmp - "$tmp/file/f/forward"
+printf 'keep' >"$tmp/file/f/forward"
+mv "$tmp/file/f/abc_def" "$tmp/file/original"
+ln -s "$tmp/file/original" "$tmp/file/f/abc_def"
+printf '1,2f\nq\n' | "$nine" upas/nedmail -rf "$tmp/file/inbox" >"$tmp/file/log" 2>"$tmp/file/errors"
+test "$(cat "$tmp/file/f/forward")" = keep
+cat "$tmp/file/abc_def" "$tmp/file/abc_def" | cmp - "$tmp/file/original"
 # Capture attachment requests in a private file. No viewer or plumb rules.
 (
     export NAMESPACE="$tmp"
