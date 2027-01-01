@@ -197,13 +197,17 @@ const Path = struct {
                 const lo: u32 = @truncate(parsed.value);
                 if (lo >= 0x110000 or lo % 32 != 0) return error.FileNotFound;
                 if (std.mem.findScalar(u21, faces[path.face].blocks, @intCast(lo)) == null) return error.FileNotFound;
-                dest.block +%= lo / 32;
-                dest.kind = .subfont;
-                return dest;
+                return path.subfontPath(lo);
             },
             else => unreachable,
         }
         return error.FileNotFound;
+    }
+    fn subfontPath(path: Path, lo: u32) Path {
+        var dest = path;
+        dest.kind = .subfont;
+        dest.block +%= lo / 32;
+        return dest;
     }
     fn read(path: Path, data: Str, offset: u64, count: u32) Str {
         if (path.kind != .subfont) return lib.readBuf(data, offset, count);
@@ -522,9 +526,8 @@ test "font catalogue scales bitmap and grayscale blocks with packed metrics" {
 /// Use the same generated blocks for /mnt/font consumers without spawning
 /// another process or requiring a mounted namespace.
 pub const Generator = struct {
-    face: *Face,
-    size: u8,
-    aa: bool,
+    faces: []Face,
+    path: Path,
     pub fn open(io: Io, a: Alloc, root: Str, path: Str) !*Generator {
         const faces = try catalogue(io, a, root, true);
         var dest = Path{};
@@ -532,18 +535,21 @@ pub const Generator = struct {
         while (parts.next()) |part| dest = try dest.walk(faces, part);
         if (dest.kind != .descriptor or dest.size == 0) return error.BadFont;
         const g = try a.create(Generator);
-        g.* = .{ .face = &faces[dest.face], .size = dest.size, .aa = dest.aa };
+        g.* = .{ .faces = faces, .path = dest };
         return g;
     }
+    pub fn blocks(g: Generator) []const u21 {
+        return g.faces[g.path.face].blocks;
+    }
     pub fn height(g: Generator) i32 {
-        return g.face.lineHeight(g.size);
+        return g.faces[g.path.face].lineHeight(g.path.size);
     }
     pub fn ascent(g: Generator) i32 {
-        return g.face.ascent(g.size);
+        return g.faces[g.path.face].ascent(g.path.size);
     }
     pub fn block(g: Generator, a: Alloc, lo: u21) anyerror!font.Subfont {
         var w = Io.Writer.Allocating.init(a);
-        try g.face.subfont(a, &w.writer, g.size, g.aa, lo);
+        try g.path.subfontPath(lo).write(g.faces, a, &w.writer);
         return font.Subfont.load(a, w.written());
     }
 };

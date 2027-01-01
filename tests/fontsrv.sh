@@ -54,7 +54,7 @@ if test -f /usr/X11R6/lib/X11/fonts/TTF/DejaVuSans.ttf; then
     done
 fi
 if test -n "${PLAN9:-}" && test -x "$PLAN9/bin/fontsrv" && test -f /usr/X11R6/lib/X11/fonts/TTF/DejaVuSans.ttf; then
-    for face in DejaVuSans/12a DejaVuSans/19a DejaVuSerif/22 DejaVuSansMono/17; do
+    for face in DejaVuSans/12a DejaVuSans/19a DejaVuSans/258 DejaVuSans/542 DejaVuSerif/22 DejaVuSansMono/17; do
         "$nine" fontsrv -p "$face/font" > "$tmp/file"
         "$PLAN9/bin/fontsrv" -p "$face/font" > "$tmp/reference"
         cmp "$tmp/file" "$tmp/reference"
