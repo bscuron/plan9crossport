@@ -14,6 +14,7 @@ pub const html = @import("html.zig");
 pub const plumb = @import("plumb.zig");
 pub const acme = @import("acme.zig");
 pub const ip = @import("ip.zig");
+pub const netconn = @import("netconn.zig");
 pub const ndb = @import("ndb.zig");
 pub const regexp = @import("regexp.zig");
 pub const quote = @import("quote.zig");
@@ -84,6 +85,7 @@ test {
     _ = plumb;
     _ = acme;
     _ = ip;
+    _ = netconn;
     _ = ndb;
     _ = @import("vnfs.zig");
     _ = @import("fossilsrv.zig");
