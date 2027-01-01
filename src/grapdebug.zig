@@ -11,6 +11,9 @@ depth: usize = 0,
 rest: Str = "",
 terminator: Str = "",
 pending_newline: bool = false,
+buffer_body: bool = false,
+held: ?u8 = null,
+statement_end: ?usize = null,
 symbols: std.ArrayList(Symbol) = .empty,
 
 // Token numbers printed by the original yacc grammar.
@@ -105,6 +108,16 @@ fn keyword(word: Str) bool {
     return false;
 }
 pub fn scan(d: *Debug, text: Str) !void {
+    try d.scanPart(text, "");
+}
+// A lexer token can be followed by a parser reduction before the
+// original scanner pops its lookahead character. Keep that character
+// pending until the next token.
+fn scanPart(d: *Debug, text: Str, tail: Str) !void {
+    if (d.held) |ch| {
+        try d.popChar(ch);
+        d.held = null;
+    }
     var l = Lexer{ .rest = text };
     while (l.rest.len != 0) {
         const start = l.rest;
@@ -131,12 +144,28 @@ pub fn scan(d: *Debug, text: Str) !void {
             continue;
         }
         const identifier = std.ascii.isAlphabetic(ch) or ch == '_';
-        if (l.rest.len != 0 and (identifier or std.ascii.isDigit(ch) or std.mem.findScalar(u8, ".=<>!&|", ch) != null)) {
-            try d.look(l.rest[0..1]);
-            if (identifier and !keyword(token)) try d.install(token, .variable);
-            try d.popChar(l.rest[0]);
+        const next = if (l.rest.len != 0) l.rest else tail;
+        if (next.len != 0 and (identifier or std.ascii.isDigit(ch) or std.mem.findScalar(u8, ".=<>!&|", ch) != null)) {
+            try d.look(next[0..1]);
+            if (identifier and !std.ascii.isUpper(ch) and !keyword(token)) try d.install(token, .variable);
+            if (l.rest.len == 0) d.held = next[0] else try d.popChar(next[0]);
         }
     }
+}
+pub fn advance(d: *Debug, input: Lexer, lookahead: bool) !void {
+    const end = d.statement_end orelse return;
+    var l = input;
+    if (lookahead and l.take().len == 0) return d.through(end);
+    const pos = @intFromPtr(l.rest.ptr);
+    const start = @intFromPtr(d.rest.ptr);
+    if (pos <= start or pos > start + d.rest.len) return;
+    const n = pos - start;
+    try d.scanPart(d.rest[0..n], d.rest[n..]);
+    d.rest = d.rest[n..];
+}
+pub fn endStatement(d: *Debug) !void {
+    if (d.statement_end) |end| try d.through(end);
+    d.statement_end = null;
 }
 pub fn through(d: *Debug, remaining: usize) !void {
     if (remaining >= d.rest.len) return;

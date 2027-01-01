@@ -75,7 +75,15 @@ with tempfile.TemporaryDirectory() as cwd:
     for case in ("", "print 1+2*3\nprint \"hello\"", "a=2\nprint a", "1 2\n3 4",
                  "frame ht 2 wid 4", "ticks off\n1 2", "# test\nprint 3; print 4",
                  "print 2\n.G2\n.G1\nprint 4", 'label left "abc"', "print -1.3e-2",
-                 "1 2 3", "frame"):
+                 "1 2 3", "frame", "coord x 0,10 y 0,10\n1 2",
+                 "coord A x 0,10 y 0,20\n1 2", "coord log log x 1,100 y 1,100\n1 1\n10 10",
+                 "coord x from 0 to 2 y from 2 to 4\n1 2", "coord x (0,2) y (1,3)\n1 2",
+                 "coord x 0,1\ncoord y 0,1\n1 2", "coord A x 0,1\ncoord B y 0,1\n1 2",
+                 "draw A dashed\nnext A at A 1,2\nnext A at A 3,4",
+                 "line from 0,0 to 2,2 dashed", "circle at (1,2)", "plot 2 at 2,3",
+                 "draw solid\nnext at 1,2\nnext at 3,4", 'ticks bottom from 1 to 8 by * 2 "%.1f"',
+                 "ticks bottom at 2,4 in .2 at 5,6", "grid left at 2,4",
+                 "grid x ticks off dashed from 0 to 10 by 2", "draw dashed\n1 2\n.G2\n.G1\n3 4"):
         comparisons.append((f".G1\n{case}\n.G2\n", ("-d", "-l")))
     comparisons.append((".G1\n1 2\n3 4\n.G2\n", ("-d",)))
     for source, flags in comparisons:

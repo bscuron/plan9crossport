@@ -240,8 +240,26 @@ const Graph = struct {
         try graph.coords.append(graph.alloc, c);
         return c;
     }
+    fn lookupCoord(graph: *Graph, name: Str) !*Coordinate {
+        if (graph.debug) |d| {
+            var found = false;
+            for (graph.coords.items) |coord| if (eq(coord.name, name)) {
+                found = true;
+                break;
+            };
+            try d.lookup(name, true, found);
+        }
+        return graph.named(name);
+    }
     fn optionalName(graph: *Graph, l: *Lexer) !*Coordinate {
-        return graph.named(if (l.peek().len > 0 and std.ascii.isUpper(l.peek()[0])) l.take() else graph.current);
+        if (graph.debug) |d| try d.advance(l.*, true);
+        return graph.lookupCoord(if (l.peek().len > 0 and std.ascii.isUpper(l.peek()[0])) l.take() else graph.current);
+    }
+    fn tracePoint(graph: *Graph, l: Lexer, paren: bool, c: *Coordinate, x: f64, y: f64) !void {
+        if (graph.debug) |d| {
+            try d.advance(l, !paren);
+            try d.out.print("makepoint: {s}, {f},{f}\n", .{ c.name, g(x), g(y) });
+        }
     }
 
     fn val(graph: *Graph, l: *Lexer) !f64 {
@@ -279,6 +297,7 @@ const Graph = struct {
         _ = l.accept(",");
         const y = try graph.val(l);
         if (paren) try l.expect(")");
+        try graph.tracePoint(l.*, paren, c, x, y);
         return graph.point(c, x, y);
     }
     fn next(graph: *Graph, c: *Coordinate, xy: Str, desc: Str) !void {
@@ -297,15 +316,7 @@ const Graph = struct {
         return if (negative) -v else v;
     }
     fn row(graph: *Graph, s: Str) !void {
-        if (graph.debug) |d| {
-            var found = false;
-            for (graph.coords.items) |coord| if (eq(coord.name, graph.current)) {
-                found = true;
-                break;
-            };
-            try d.lookup(graph.current, true, found);
-        }
-        const c = try graph.named(graph.current);
+        const c = try graph.lookupCoord(graph.current);
         var values = Lexer{ .rest = s };
         const first = try column(&values) orelse return;
         const second = try column(&values);
@@ -606,9 +617,13 @@ const Graph = struct {
                 _ = try graph.optionalName(l);
                 const end = try graph.val(l);
                 const has_by = l.accept("by") or l.accept("step");
-                const op = if (has_by) operator(l, '+') else '+';
+                const op = if (has_by) operator(l, ' ') else '+';
                 const step = if (has_by) try graph.val(l) else 1;
                 const format = try graph.stringValue(l);
+                if (graph.debug) |d| {
+                    try d.advance(l.*, true);
+                    try d.out.print("iterate from {f} to {f} by {f}, op = {c}, fmt={s}\n", .{ g(x), g(end), g(step), op, format orelse "" });
+                }
                 const descending = op == '-' or op == '/';
                 const limit = if (op == '*') 1.001 * end else end + 0.001 * step;
                 while (if (descending) x >= end else x <= limit) {
@@ -632,6 +647,9 @@ const Graph = struct {
                     try list.append(graph.alloc, .{ .v = v, .shift = shift, .label = if (tag) |fmt| try graph.expr.formatted(fmt, v) else null });
                     if (!l.accept(",")) break;
                 }
+            }
+            if (!iterator) {
+                if (graph.debug) |d| try d.advance(l.*, true);
             }
             if (grid) {
                 inward = true;
@@ -682,10 +700,19 @@ const Graph = struct {
                 if (depth == 0) {
                     var copy = l.*;
                     _ = copy.accept(";");
-                    try d.through(copy.rest.len);
+                    const op = keyword((Lexer{ .rest = start }).peek());
+                    // Coordinate lookups and point construction happen
+                    // between tokens, before the end of the statement.
+                    for ([_]Str{ "coord", "draw", "new", "next", "line", "arrow", "circle", "plot", "ticks", "grid" }) |name| {
+                        if (eq(name, op)) {
+                            d.statement_end = copy.rest.len;
+                            break;
+                        }
+                    } else try d.through(copy.rest.len);
                 }
             }
             try graph.statement(trim(start[0 .. start.len - l.rest.len]));
+            if (graph.debug) |d| try d.endStatement();
         }
     }
     fn statement(graph: *Graph, s: Str) !void {
@@ -749,7 +776,8 @@ const Graph = struct {
                 return;
             }
             graph.declarations += 1;
-            if (graph.declarations > 1 and eq(c.name, graph.default)) {
+            const replace_default = graph.declarations > 1 and eq(c.name, graph.default);
+            if (replace_default) {
                 graph.default = try std.fmt.allocPrint(graph.alloc, "gg{d}", .{graph.declarations});
                 c = try graph.named(graph.default);
             }
@@ -761,12 +789,13 @@ const Graph = struct {
                 if (eq(word, "x") or eq(word, "y")) {
                     const axis = if (word[0] == 'x') &c.x else &c.y;
                     _ = l.accept("from");
-                    _ = try graph.optionalName(l);
+                    const point_coord = try graph.optionalName(l);
                     const paren = pairParen(l);
                     const a = try graph.val(l);
                     if (!l.accept("to")) _ = l.accept(",");
                     const b = try graph.val(l);
                     if (paren) try l.expect(")");
+                    try graph.tracePoint(l.*, paren, point_coord, a, b);
                     axis.low = @min(a, b);
                     axis.high = @max(a, b);
                     axis.explicit = true;
@@ -777,6 +806,10 @@ const Graph = struct {
                         c.y.log = true;
                     } else return error.InvalidCoordinate;
                 } else if (!eq(word, ",")) return error.InvalidCoordinate;
+            }
+            if (graph.debug) |d| {
+                try d.endStatement();
+                if (replace_default) try d.lookup(c.name, true, false);
             }
             for ([_]Axis{ c.x, c.y }, "xy") |axis, letter| {
                 if (axis.explicit and axis.log and axis.low <= 0) {
@@ -797,6 +830,7 @@ const Graph = struct {
             const c = try graph.optionalName(l);
             _ = l.accept("at");
             const xy = try graph.pair(l);
+            if (graph.debug) |d| try d.endStatement();
             try graph.next(c, xy, if (style(l.peek()) != null) try graph.description(l) else c.series orelse "");
         } else if (eq(op, "label")) return graph.axisLabel(l) else if (eq(op, "ticks") or eq(op, "grid")) return graph.ticks(l, eq(op, "grid")) else if (eq(op, "line") or eq(op, "arrow")) {
             var line_style = try graph.description(l);
@@ -805,6 +839,7 @@ const Graph = struct {
             try l.expect("to");
             const b = try graph.pair(l);
             if (style(l.peek()) != null) line_style = try graph.description(l);
+            if (graph.debug) |d| try d.endStatement();
             try graph.body.print("{s} {s} from {s} to {s}\n", .{ op, line_style, a, b });
         } else if (eq(op, "circle")) {
             var radius: f64 = 0;
@@ -812,6 +847,7 @@ const Graph = struct {
             _ = l.accept("at");
             const xy = try graph.pair(l);
             if (l.accept("rad") or l.accept("radius")) radius = try graph.val(l);
+            if (graph.debug) |d| try d.endStatement();
             if (radius > 0) try graph.body.print("circle rad {f} at {s}\n", .{ g(radius), xy }) else try graph.body.print("\"\\s-3\\(ob\\s0\" at {s}\n", .{xy});
         } else if (eq(op, "plot") or string(op) or eq(op, "sprintf")) {
             if (!eq(op, "plot")) l.rest = s;
@@ -853,13 +889,16 @@ const Context = struct {
         inline for (.{ .{ "frameht", 2.0 }, .{ "framewid", 3.0 }, .{ "ticklen", 0.1 }, .{ "slop", 1.001 } }) |default| {
             if (!c.vars.map.contains(default[0])) try c.vars.map.put(a, default[0], default[1]);
         }
-        const template = Graph{ .debug = c.debug, .fault = &c.fault, .previous_quantum = &c.quantum, .alloc = a, .body = if (c.debug != null) c.out else &body.writer, .expr = .{ .a = a, .vars = &c.vars, .io = c.io, .grap = true } };
+        const template = Graph{ .debug = c.debug, .fault = &c.fault, .previous_quantum = &c.quantum, .alloc = a, .body = if (c.debug != null and !c.debug.?.buffer_body) c.out else &body.writer, .expr = .{ .a = a, .vars = &c.vars, .io = c.io, .grap = true } };
         var graph = template;
         c.trace = .{};
         c.defs.trace = &c.trace;
         defer c.defs.trace = null;
         const data = try c.defs.expand(c.io, a, source, 0);
-        if (c.debug) |d| d.rest = data;
+        if (c.debug) |d| {
+            d.rest = data;
+            d.statement_end = null;
+        }
         c.fault = .{ .source = data };
         var input = Lexer{ .rest = data };
         while (input.peek().len != 0) {
@@ -890,7 +929,14 @@ const Context = struct {
             return error.CopyFailed;
         }
         if (c.debug) |d| try d.finish();
-        if (complete) try graph.render(c.out, body.written());
+        if (complete) {
+            try graph.render(c.out, body.written());
+            // print.c closes its initial stdout body stream on the first
+            // rendered picture. Later pictures use a temporary file.
+            if (c.debug) |d| if (graph.code) {
+                d.buffer_body = true;
+            };
+        }
     }
     fn process(c: *Context, data: Str, path_name: Str) !void {
         if (c.debug) |d| try d.push("file", path_name);
