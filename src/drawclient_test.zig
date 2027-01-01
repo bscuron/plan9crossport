@@ -245,11 +245,40 @@ test "libdraw named attachment, public screen, stacking and window origins" {
         try t.expectEqual(cache_id, mixed.cache.?.image.id);
     }
     if (env.get("P9_TEST_FONT")) |spec| {
+        try checkDirectSubfonts(&d);
         try checkSubfontPaths(&d, spec);
         try checkNamedSubfonts(&d, env.get("P9_TEST_CURVES"));
         try checkDefaultSubfonts(&d);
         try checkDisplayFormats(&d, spec);
     }
+}
+
+fn checkDirectSubfonts(d: *Display) !void {
+    const key = "002*src/font/fixed/4x6.0000";
+    var first = try d.getSubfont(key);
+    var second = try d.getSubfont(key);
+    var ref = (try d.lookupSubfont(key)).?;
+    try t.expectEqual(first.bits.id, ref.bits.id);
+    try t.expect(first.bits.id != second.bits.id);
+    try t.expectEqualStrings(key, first.name.?);
+    try t.expectEqual(12, first.height);
+    try t.expectEqual(8, first.stringSize("A").x);
+    try t.expect(try d.lookupSubfont("2*src/font/fixed/4x6.0000") == null);
+    first.deinit();
+    ref.deinit();
+    try t.expect(try d.lookupSubfont(key) == null);
+    try t.expectEqual(8, second.stringSize("B").x);
+    second.deinit();
+    first = try d.getSubfont("*default*");
+    second = try d.getSubfont("*default*");
+    try t.expect(first.bits.id != second.bits.id);
+    second.deinit();
+    ref = (try d.lookupSubfont("*default*")).?;
+    try t.expectEqual(first.bits.id, ref.bits.id);
+    try t.expectEqual(15, ref.height);
+    try t.expectEqual(9, ref.stringSize("A").x);
+    ref.deinit();
+    first.deinit();
 }
 
 fn checkSubfontPaths(d: *Display, spec: []const u8) !void {
