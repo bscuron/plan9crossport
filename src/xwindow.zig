@@ -22,6 +22,7 @@ screen_count: u8,
 root_width: u16,
 root_height: u16,
 hold_atom: u32,
+locale_atom: u32,
 limit: usize,
 min_keycode: u8 = 8,
 max_keycode: u8 = 255,
@@ -211,6 +212,7 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
     // reply cannot consume pending mouse or keyboard input.
     const query = @import("xclient.zig").Query{ .w = w, .a = a };
     w.hold_atom = if (std.mem.eql(u8, title, "9term")) try query.intern("_9WM_HOLD_MODE") else 0;
+    w.locale_atom = if (placement != null) try query.intern("WM_LOCALE_NAME") else 0;
     const protocols = if (placement != null) .{
         .property = try query.intern("WM_PROTOCOLS"),
         .take = try query.intern("WM_TAKE_FOCUS"),
@@ -343,6 +345,15 @@ pub fn label(w: *Window, title: Str) !void {
     // WM_NAME and WM_ICON_NAME change together in rpc_setlabel.
     for ([_]u32{ 39, 37 }) |atom| {
         try w.request(18, 0, &.{ w.id, atom, 31, 8, @intCast(text.len) }, text);
+    }
+    if (w.locale_atom != 0) {
+        // XSetWMProperties refreshes both fields on rpc_setlabel as well
+        // as xattach. devdraw leaves the C runtime in its initial locale.
+        var buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
+        if (std.posix.gethostname(&buf)) |host| {
+            try w.request(18, 0, &.{ w.id, 36, 31, 8, @intCast(host.len) }, host);
+        } else |_| {}
+        try w.request(18, 0, &.{ w.id, w.locale_atom, 31, 8, 1 }, "C");
     }
     try w.output.interface.flush();
 }
