@@ -34,7 +34,7 @@ fn usage(out: *Io.Writer, path: Str, flags: Str, operands: Str) !void {
 
 pub fn quote(out: *Io.Writer, word: Str) !void {
     for (word) |c| {
-        if (c <= ' ' or c >= 128 or std.mem.findScalar(u8, "`^#*[]=|\\?${}()'<>&;", c) != null) break;
+        if (@import("quote.zig").needsrcquote(c)) break;
     } else if (word.len != 0) return out.writeAll(word);
     try out.writeByte('\'');
     for (word) |c| {
