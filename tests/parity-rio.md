@@ -455,6 +455,10 @@ hidden-window restoration passed on both managers.
   initial_state before waiting. Both managers now keep the initial
   visibility and give each client the same 407×267 body. Both already
   ignored iconic hints set after mapping or during withdrawal.
+  The `HiddenTerm` case also changes WM_CLASS during placement and
+  again while hidden. Deleting WM_NAME produced a 220-pixel menu
+  in Zig. Both managers now retain the original instance, show the
+  67-pixel menu and restore focus when the hidden row is selected.
   The `DialogTerm` probe adds PSize and changes WM_NORMAL_HINTS on a
   transient while New waits for placement. Zig left the dialog inactive
   and a corner pull produced 217×125. Both managers now focus the

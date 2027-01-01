@@ -591,6 +591,11 @@ def exercise(manager, kind=None):
                         s.x.XChangeProperty(s.display, int(w, 0), 35, 35, 32, 0, hints, 9)
                     else:
                         s.x.XDeleteProperty(s.display, int(w, 0), 35)
+                        # The instance used as a fallback label comes
+                        # from before the New sweep, even when changed
+                        # during placement and again while hidden.
+                        klass = b"changed-during-placement\0HiddenTerm\0"
+                        s.x.XChangeProperty(s.display, int(w, 0), 67, 31, 8, 0, klass, len(klass))
                     s.x.XSync(s.display, 0)
                 if kind in ("ChordTerm", "AbortTerm"):
                     s.move(250, 150)
@@ -676,6 +681,22 @@ def exercise(manager, kind=None):
                         assert dimensions(w) == ([104, 204, 350, 190], True), dimensions(w)
                     elif kind == "HiddenTerm":
                         assert dimensions(w) == ([104, 204, 407, 267], False), dimensions(w)
+                        s.x.XDeleteProperty(s.display, int(w, 0), 39)
+                        klass = b"changed-while-hidden\0HiddenTerm\0"
+                        s.x.XChangeProperty(s.display, int(w, 0), 67, 31, 8, 0, klass, len(klass))
+                        s.x.XSync(s.display, 0)
+                        time.sleep(.2)
+                        s.move(640, 380)
+                        s.button(3, True)
+                        popup = s.pointer_state()[2]
+                        root = C.c_ulong()
+                        geom = [C.c_int() for _ in range(6)]
+                        assert popup and s.x.XGetGeometry(s.display, C.c_ulong(popup), C.byref(root),
+                                                           *(C.byref(v) for v in geom))
+                        assert geom[2].value == 67, geom[2].value
+                        s.move(640, 460)
+                        s.button(3, False)
+                        assert dimensions(w)[1] and focus() == w
                     elif kind == "Term":
                         assert dimensions(w) == ([104, 204, 407, 267], True), dimensions(w)
                         assert (cwd / "config").read_text().splitlines() == ["104 204 407 267 1 1"]

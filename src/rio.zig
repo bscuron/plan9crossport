@@ -155,6 +155,7 @@ const Manager = struct {
     terminal_hints: Drag.Hints = .{},
     terminal_iconic: bool = false,
     terminal_protocols: Protocols = .{},
+    terminal_label: [401]u8 = undefined,
     restarting: bool = false,
     tabcode: u8 = 0,
     fn stringProperty(m: *Manager, id: u32, atom: u32) !?Str {
@@ -822,7 +823,7 @@ const Manager = struct {
         // A completed New sweep already committed to placement before
         // any queued changes to WM_NORMAL_HINTS or WM_TRANSIENT_FOR.
         const place = placement != null or (prior == null and !already and !(fixed and (flags & 1 != 0 or (iconic and flags & 4 != 0) or parent != 0)));
-        const class = if (prior == null) try m.stringProperty(id, 67) else null;
+        const class = if (prior == null and placement == null) try m.stringProperty(id, 67) else null;
         // New starts the command first. Only the next terminal-class
         // window waits for a sweep. Other programs map normally.
         var resize = if (prior) |c|
@@ -831,7 +832,7 @@ const Manager = struct {
             m.terminal_hints.updated(normal)
         else
             Drag.Hints.parse(normal);
-        if (class != null and !already and placement == null and m.placement_state.awaiting_class) {
+        if (class != null and !already and m.placement_state.awaiting_class) {
             // XGetClassHint succeeds even for an empty XA_STRING.
             // In that case New is consumed without starting a sweep.
             m.placement_state.awaiting_class = false;
@@ -845,6 +846,7 @@ const Manager = struct {
                     m.terminal_hints = resize;
                     m.terminal_iconic = iconic;
                     m.terminal_protocols = protocols;
+                    m.terminal_label = Client.classLabel(class);
                     m.pending = .new;
                     m.target = id;
                     try m.grabPointer(m.w.id + 13);
@@ -902,7 +904,7 @@ const Manager = struct {
             .client_offset = offset,
             .origin = .{ .x = x - offset, .y = y - offset },
             .frame_border = if (prior) |c| c.frame_border else false,
-            .class_label = if (prior) |c| c.class_label else Client.classLabel(class),
+            .class_label = if (prior) |c| c.class_label else if (placement != null) m.terminal_label else Client.classLabel(class),
         });
         if (prior != null) m.keyboard.top(id);
         if (iconic and m.history.push(id)) {
