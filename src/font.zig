@@ -626,7 +626,9 @@ pub const Font = struct {
                 }
             }
             if (cache != null and r.shared != null) r.age = age;
-            const sf = &r.sub.?;
+            // A lookup can materialize a scaled display subfont after
+            // this range has already cached its initial local bitmap.
+            const sf = if (r.shared) |shared| &shared.sub else &r.sub.?;
             const index = std.math.cast(usize, @as(i64, rune - r.low) + r.offset) orelse break;
             if (index + 1 >= sf.table.len / 6 or sf.table[6 * index + 5] == 0) {
                 // TryPJW tests the translated index here. Index zero

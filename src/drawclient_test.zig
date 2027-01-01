@@ -257,17 +257,20 @@ test "libdraw named attachment, public screen, stacking and window origins" {
 }
 
 fn checkEditedSubfont(d: *Display) !void {
-    const descriptor = "12 10\n65 66 65 4x6.0000\n";
+    const descriptor = "12 10\n65 67 65 4x6.0000\n";
     var f = try d.buildFont(descriptor, "2*src/font/fixed/probe.font");
     defer f.deinit();
     try t.expectEqual(8, (try f.measure(.{ .utf8 = "A" }, 1)).x);
     var sf = (try d.lookupSubfont("2*src/font/fixed/4x6.0000")).?;
     const black = try d.constant(false);
     try sf.bits.genDraw(sf.bits.r, black, draw.ZP, null, draw.ZP, .SoverD);
+    sf.table['A' * 6 + 5] = 3;
+    sf.table['B' * 6 + 5] = 5;
+    sf.table['C' * 6 + 5] = 0;
     sf.deinit();
     const dst = try d.allocImage(draw.Rect(0, 0, 16, 12), draw.GREY8, false, 0xffffffff);
     defer dst.free() catch {};
-    try t.expectEqual(16, (try f.string(dst, draw.ZP, dst.r, "AB", .{ .image = black }, null, .SoverD)).x);
+    try t.expectEqual(13, (try f.string(dst, draw.ZP, dst.r, "ABC", .{ .image = black }, null, .SoverD)).x);
     var pixels = try mem.Image.init(d.a, dst.r, dst.chan);
     defer pixels.deinit();
     try d.unloadImage(dst.id, pixels);

@@ -525,7 +525,7 @@ fn findSubfont(d: *Display, name: Str) ?*TextFont.LocalFont.Shared {
     return last;
 }
 
-fn scaledSubfontBits(d: *Display, source: mem.Image, scale: i32) !mem.Image {
+fn scaledSubfontBits(a: Alloc, source: mem.Image, scale: i32) !mem.Image {
     const r = source.r;
     const scaled = draw.Rect(
         try std.math.mul(i32, r.min.x, scale),
@@ -534,7 +534,7 @@ fn scaledSubfontBits(d: *Display, source: mem.Image, scale: i32) !mem.Image {
         try std.math.mul(i32, r.max.y, scale),
     );
     if (draw.bytesperline(scaled, source.depth) > draw_buffer_size - 64) return error.InvalidStride;
-    const out = try mem.Image.init(d.a, scaled, source.chan);
+    const out = try mem.Image.init(a, scaled, source.chan);
     var y = scaled.min.y;
     while (y < scaled.max.y) : (y += 1) {
         var x = scaled.min.x;
@@ -568,8 +568,8 @@ fn remoteSubfont(d: *Display, shared: *TextFont.LocalFont.Shared) !Subfont {
     if (shared.remote == null) {
         const sub = shared.sub;
         const scale = shared.scale;
-        var pixels = if (scale == 1) sub.bits else try d.scaledSubfontBits(sub.bits, scale);
-        defer if (scale != 1) pixels.deinit();
+        var pixels = if (scale == 1) sub.bits else try scaledSubfontBits(shared.arena.allocator(), sub.bits, scale);
+        errdefer if (scale != 1) pixels.deinit();
         const bits = try d.allocImage(pixels.r, pixels.chan, false, 0);
         errdefer bits.free() catch {};
         try d.loadImage(bits.id, pixels);
@@ -596,6 +596,10 @@ fn remoteSubfont(d: *Display, shared: *TextFont.LocalFont.Shared) !Subfont {
             .name = try d.a.dupe(u8, shared.path),
             .shared = shared,
         };
+        // The display and all attached font ranges share one writable
+        // Fontchar table. Its coordinates already include the scale.
+        shared.sub = .{ .bits = pixels, .table = table, .height = stored.height, .ascent = stored.ascent };
+        shared.scale = 1;
         shared.remote = .{ .ptr = stored, .release = Subfont.releaseRemote };
     }
     const stored: *Subfont = @ptrCast(@alignCast(shared.remote.?.ptr));
@@ -1307,8 +1311,7 @@ pub const TextFont = struct {
         if (g.shared) |shared| {
             if (shared.remote != null) {
                 const sub = try f.display.remoteSubfont(shared);
-                const rect = draw.Rectangle{ .min = draw.mulpt(g.rect.min, g.scale), .max = draw.mulpt(g.rect.max, g.scale) };
-                return f.cache.?.load(slot, sub.bits, rect, g.baseline, left, advance);
+                return f.cache.?.load(slot, sub.bits, g.rect, g.baseline, left, advance);
             }
         }
         // Render only the ink into the transfer image. A blank still

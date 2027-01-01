@@ -929,16 +929,19 @@ void descriptors(void) {
             sysfatal("buildfont accepted invalid descriptor %d",i);
 }
 void editedsubfont(void) {
-    char descriptor[]="12 10\n65 66 65 4x6.0000\n";
+    char descriptor[]="12 10\n65 67 65 4x6.0000\n";
     Font *f=buildfont(display,descriptor,"2*src/font/fixed/probe.font");
     if(!f || stringwidth(f,"A")!=8)sysfatal("edited subfont initial cache");
     Subfont *sf=lookupsubfont(display,"2*src/font/fixed/4x6.0000");
     if(!sf)sysfatal("edited subfont lookup");
     draw(sf->bits,sf->bits->r,display->black,nil,ZP);
+    sf->info['A'].width=3;
+    sf->info['B'].width=5;
+    sf->info['C'].width=0;
     freesubfont(sf);
     Image *dst=allocimage(display,Rect(0,0,16,12),GREY8,0,DWhite);
     uchar pixels[16*12];
-    if(!dst || string(dst,ZP,display->black,ZP,f,"AB").x!=16 ||
+    if(!dst || string(dst,ZP,display->black,ZP,f,"ABC").x!=13 ||
        unloadimage(dst,dst->r,pixels,sizeof pixels)!=sizeof pixels)sysfatal("edited subfont text");
     int ink=0;
     for(int i=0;i<sizeof pixels;i++){
