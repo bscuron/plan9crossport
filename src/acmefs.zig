@@ -1203,6 +1203,16 @@ const Window = struct {
         if (hi != lo) try w.notify(h, source, 'd', q0, q0 + runes(w.tag.items[lo..hi]), "");
         if (insert.len != 0) try w.notify(h, source, 'i', q0, q0 + runes(insert), insert);
     }
+    fn replaceTagSelection(w: *Window, h: *Host, lo: usize, hi: usize, insert: Str) !usize {
+        const menu_edit = lo < w.bar() and (hi > w.name_len or lo > w.name_len);
+        try w.changeTag(h, lo, hi, insert, h.event_origin);
+        if (menu_edit) w.menu_state = null;
+        const caret = lo + insert.len;
+        const suffix = !menu_edit and lo >= w.bar();
+        w.tag_dot = .{ .start = caret, .end = caret };
+        try w.syncMenu(h);
+        return if (suffix) w.tag_dot.end else caret;
+    }
     fn changeTag(w: *Window, h: *Host, lo: usize, hi: usize, insert: Str, source: u8) !void {
         if (lo == hi and insert.len == 0) return;
         const queued = w.events.items.len;
@@ -3349,6 +3359,7 @@ const View = struct {
     entry: Buffer = .empty,
     cursor: usize = 0,
     tagging: bool = false,
+    executing_tag: bool = false,
     header: ?usize = null,
     tag_anchor: usize = 0,
 
@@ -4354,6 +4365,21 @@ const View = struct {
         }
         try v.reveal(w);
     }
+    fn windowCut(v: *View, w: *Window, cut: bool) !void {
+        // exec.c cut uses seltext when the command is in that Text.
+        // Otherwise prefer a body selection, then the executing window's
+        // tag. The keyboard focus is independent of both selections.
+        const same_window = if (v.lookup_owner) |id| id == w.id else v.selection_header == null and v.selection_owner == w.id;
+        const same_text = same_window and v.executing_tag == (v.lookup_owner == null and v.selection_tag);
+        const use_tag = if (same_text) v.executing_tag else w.dot.start == w.dot.end;
+        if (!use_tag) return v.bodyClipboard(w, if (cut) .cut else .snarf, true);
+        const dot = w.tag_dot;
+        if (dot.start == dot.end) return;
+        try v.clip.write(v.host.a, w.tag.items[dot.start..dot.end]);
+        if (!cut) return;
+        _ = v.commandMark();
+        _ = try w.replaceTagSelection(v.host, dot.start, dot.end, "");
+    }
     fn sendSelection(v: *View, w: *Window) !void {
         // Acme Send pastes into the same window at EOF.
         const a = v.host.a;
@@ -4429,11 +4455,7 @@ const View = struct {
             try v.addBuffer();
             return;
         }
-        if (eq(cmd, "Cut") or eq(cmd, "Snarf")) {
-            const cut = eq(cmd, "Cut");
-            if (v.tagging) return v.key(if (cut) 24 else 3);
-            return v.bodyClipboard(w, if (cut) .cut else .snarf, true);
-        }
+        if (eq(cmd, "Cut") or eq(cmd, "Snarf")) return v.windowCut(w, eq(cmd, "Cut"));
         if (eq(cmd, "Paste")) return v.bodyClipboard(w, .paste, true);
         if (eq(cmd, "Undo")) return v.key(26);
         if (eq(cmd, "Redo")) return v.key(25);
@@ -4944,6 +4966,9 @@ const View = struct {
             if (event.delegated) |click| {
                 if (w.doc.generation != click.generation or Sweep.version(w, true) != click.tag_version or click.command.end > text.len) continue;
                 const needle = text[click.command.start..click.command.end];
+                const prior_tag = v.executing_tag;
+                v.executing_tag = std.ascii.isLower(click.op);
+                defer v.executing_tag = prior_tag;
                 if (click.argument) |argument| {
                     const src = argument.resolve(v) catch |err| switch (err) {
                         error.SelectionChanged => continue,
@@ -5265,6 +5290,9 @@ const View = struct {
             return;
         }
         if (!lookup) {
+            const prior_tag = v.executing_tag;
+            v.executing_tag = in_tag;
+            defer v.executing_tag = prior_tag;
             if (!external) if (source) |src| return v.executeArgument(w, needle, src);
             if (external) {
                 // xfideventwrite passes inline arguments to builtins. Keep
@@ -5930,14 +5958,7 @@ const View = struct {
             header.dot = zero;
         } else if (v.tagging) {
             const file = w.?;
-            const menu_edit = lo < file.bar() and (hi > file.name_len or lo > file.name_len);
-            try file.changeTag(h, lo, hi, insert, h.event_origin);
-            if (menu_edit) file.menu_state = null;
-            const caret = lo + insert.len;
-            const suffix = !menu_edit and lo >= file.bar();
-            file.tag_dot = .{ .start = caret, .end = caret };
-            try file.syncMenu(h);
-            v.cursor = if (suffix) file.tag_dot.end else caret;
+            v.cursor = try file.replaceTagSelection(h, lo, hi, insert);
             v.clampTag(file.tag.items);
             return;
         } else try v.entry.replaceRange(h.a, lo, hi - lo, insert);
@@ -11256,6 +11277,44 @@ test "Acme restores a Zerox as a second view of a single unsaved document" {
     try t.expectEqualStrings(peer.tag.items, second.tag.items);
     try second.replace(&restored, second.dot, "new");
     try t.expectEqualStrings("αnew", first.doc.body.items);
+}
+
+test "Acme 9P Cut and Snarf distinguish the executing tag from the body" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, 800, 400), draw.XRGB32) };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    try w.doc.body.appendSlice(a, "Snarf Paste Cut\nbody\n");
+    try w.write(&h, .tag, " TOKEN Cut Snarf");
+    const token = std.mem.find(u8, w.tag.items, "TOKEN").?;
+    w.tag_dot = .{ .start = token, .end = token + 5 };
+    v.selection_owner = w.id;
+    v.selection_tag = true;
+    try w.write(&h, .event, "MX0 5\n");
+    try v.replay();
+    try t.expectEqualStrings("TOKEN", try v.clip.read(a));
+    w.dot = .{ .start = 16, .end = 20 };
+    try w.write(&h, .event, "MX0 5\n");
+    try v.replay();
+    try t.expectEqualStrings("body", try v.clip.read(a));
+    var buf: [80]u8 = undefined;
+    const at = runes(w.tag.items[0 .. token + 6]);
+    try w.write(&h, .event, try std.fmt.bufPrint(&buf, "Mx{d} {d}\n", .{ at, at + 3 }));
+    try v.replay();
+    try t.expectEqualStrings("TOKEN", try v.clip.read(a));
+    try t.expectEqualStrings("body", w.doc.body.items[w.dot.start..w.dot.end]);
+    try t.expect(std.mem.endsWith(u8, w.tag.items, "  Cut Snarf"));
+    try t.expectEqual(Range{ .start = token, .end = token }, w.tag_dot);
+    try w.write(&h, .event, "MX12 15\n");
+    try v.replay();
+    try t.expectEqualStrings("Snarf Paste Cut\n\n", w.doc.body.items);
 }
 
 test "Acme 9P Cut and Paste start recording Undo only after a body selection or edit mark" {
