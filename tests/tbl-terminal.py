@@ -127,3 +127,20 @@ with tempfile.TemporaryDirectory() as tmp:
     for rows in ("X\n\\^", "X\n\\^\n\\^", "X\tT{\nA\nT}\n\\^",
                  "X\ta\n\\^\tT{\nA\n.br\nB\n.br\nC\n.br\nD\n.br\nE\n.br\nF\nT}\ny"):
         check("l l", rows, block=False)
+
+    # The left half of a split number opens the span before the right
+    # half updates centering. Include columns with only one half in use.
+    for number in ("1", "1.2", ".5", "1\\&two"):
+        for count in (2, 3, 4):
+            labels = "abcd"[:count]
+            left = number + "\ta" + "".join(f"\n\\^\t{x}" for x in labels[1:])
+            right = "a\t" + number + "".join(f"\n{x}\t\\^" for x in labels[1:])
+            for spec in ("n l", "box; n l", "allbox; n l"):
+                check(spec, left + "\ne\tf", block=False)
+            check("l n", right + "\ne\tf", block=False)
+        for rows in (f"{number}\ta\n\\^\tT{{\nA\n.br\nB\nT}}",
+                     f"{number}\tT{{\nA\n.br\nB\nT}}\n\\^\tb"):
+            check("n l", rows + "\ne\tf", block=False)
+        check("n n", f"{number}\t2.3\n\\^\t\\^\n\\^\t\\^\ne\tf", block=False)
+        for spec in ("n l, ^ l", "n l, ^t l", "n l, ^d l"):
+            check(spec, number + "\ta\n\tb\n\tc", block=False)

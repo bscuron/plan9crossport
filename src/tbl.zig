@@ -71,11 +71,21 @@ const Cell = struct {
     fmt: Format,
     text: Str,
     after: ?Str = null,
-    fn offset(cell: Cell, out: *Io.Writer, index: usize, opening: bool, split: bool) !void {
+    // In t8.c the left half of a split number uses the centering flag
+    // left by the preceding field. Only a used right half updates the
+    // flag before restoring vertical position.
+    fn spanCenter(cell: Cell, col: Column, centered: *bool) bool {
+        const previous = centered.*;
+        const split = cell.after != null;
+        const used = if (split) col.right_used else col.used;
+        if (used and cell.fmt.kind != 's' and cell.stroke() == 0) centered.* = cell.fmt.alignment == 0;
+        return if (split and col.left_used) previous else centered.*;
+    }
+    fn offset(cell: Cell, out: *Io.Writer, index: usize, opening: bool, centered: bool) !void {
         if (!cell.continued) return;
         const name: u8 = 'a' + @as(u8, @intCast(index));
         try out.print("\\v'{s}(\\n(\\*(#du-\\n(^{c}u", .{ if (opening) @as(Str, "-") else "", name });
-        if (cell.fmt.alignment == 0 and !(opening and split)) try out.print("-((\\n(#-u-\\n(^{c}u)/2u)", .{name});
+        if (centered) try out.print("-((\\n(#-u-\\n(^{c}u)/2u)", .{name});
         try out.writeByte('\'');
     }
     fn stroke(cell: Cell) u8 {
@@ -406,14 +416,13 @@ const Table = struct {
         index.* += 1;
         const cells = try t.a.alloc(Cell, t.cols.len);
         var parts = std.mem.splitScalar(u8, s, t.tab);
-        for (cells, formats, t.cols, 0..) |*cell, f, *col, i| {
+        for (cells, formats, 0..) |*cell, f, i| {
             const part = if (f.kind == 's') "" else parts.next() orelse "";
             cell.* = .{ .text = part, .fmt = f };
             if (eq(part, "T{")) {
                 if (t.blocks == diversions.len) return error.TooManyBlocks;
                 cell.block = diversions[t.blocks];
                 t.blocks += 1;
-                col.used = true;
                 if (t.diagnostic) |d| d.line = line.* + 1;
                 if (!t.terminal_output) {
                     var span: usize = 1;
@@ -440,12 +449,8 @@ const Table = struct {
                 if (cut) |pos| {
                     cell.text = part[0..pos];
                     cell.after = part[pos..];
-                    col.left_used = col.left_used or pos != 0;
-                    col.right_used = col.right_used or pos < part.len;
-                    continue;
                 }
             }
-            col.used = col.used or part.len != 0;
         }
         try t.rows.append(t.a, .{ .cells = cells, .form = formats });
     }
@@ -484,6 +489,24 @@ const Table = struct {
                 }
                 previous = end;
                 i = end;
+            }
+            // checkuse in tb.c runs after permuting spans. The final
+            // row's format decides whether each numeric half is used.
+            const col = &t.cols[j];
+            for (t.rows.items) |row| {
+                if (row.cells.len == 0 or j >= row.form.len) continue;
+                const cell = row.cells[j];
+                const kind = row.form[j].kind;
+                if (any("_-=", kind)) continue;
+                const real = cell.text.len != 0 or cell.block != 0 or cell.top;
+                if (any("na", kind)) {
+                    if (cell.after) |after| {
+                        col.left_used = col.left_used or real;
+                        col.right_used = col.right_used or after.len != 0;
+                        if (after.len != 0) continue;
+                    }
+                }
+                col.used = col.used or real;
             }
         }
     }
@@ -820,6 +843,7 @@ const Table = struct {
             var cursor = baseline;
             var has_blocks = false;
             var has_span = false;
+            var center_span = false;
             try out.writeAll("\\&");
             var pos: usize = 0;
             var restore: usize = 0;
@@ -844,6 +868,7 @@ const Table = struct {
                         pos = if (restore == 0) x + pass + 1 else 0;
                     }
                 }
+                const opening_center = cell.spanCenter(t.cols[i], &center_span);
                 if (cell.block != 0 or cell.reserve != 0) {
                     has_blocks = true;
                     continue;
@@ -865,15 +890,26 @@ const Table = struct {
                     pos = right;
                     continue;
                 }
+                const spec = t.cols[i];
+                if (cell.after != null and !spec.left_used and !spec.right_used) {
+                    // Only the closing motion survives an unused split.
+                    if (cell.continued) {
+                        const top_mark = columns[i].span_top;
+                        const close = if (center_span) top_mark + (bottom - top_mark) / 2 else top_mark;
+                        cursor = cursor -| (baseline -| close);
+                    }
+                    continue;
+                }
                 const tail = cell.after orelse "";
                 if (cell.text.len + tail.len == 0) continue;
                 try resumeRow(out, &restore);
                 const col = columns[i];
-                const target = if (!cell.continued) baseline else if (cell.fmt.alignment != 0)
-                    col.span_top
-                else
-                    col.span_top + (bottom - col.span_top) / 2;
-                try t.positionField(&cursor, &pos, target);
+                if (cell.continued) {
+                    const center = col.span_top + (bottom - col.span_top) / 2;
+                    try t.positionField(&cursor, &pos, if (opening_center) center else col.span_top);
+                    // The closing motion is relative to this second mark.
+                    cursor = if (center_span) center else col.span_top;
+                } else try t.positionField(&cursor, &pos, baseline);
                 var last = i;
                 while (last + 1 < row.cells.len and row.cells[last + 1].fmt.kind == 's') last += 1;
                 const size = columns[last].start + columns[last].size - col.start;
@@ -1331,6 +1367,7 @@ const Table = struct {
         }
         try out.writeAll(".ls\n..\n.ec\n");
         if (t.box) try t.rule(t.doublebox, 0);
+        var span_rows: [regs.len]usize = @splat(0);
         var saw_data = false;
         for (t.rows.items, 0..) |row, i| {
             if (row.raw.len > 0) {
@@ -1369,6 +1406,8 @@ const Table = struct {
             try out.writeAll(if (full and !t.whole_lines) "\n.nr 36 \\n(.v\n.vs \\n(.vu-\\n(.sp\n.nr 35 \\n(.vu\n" else "\n.nr 35 1m\n");
             if (i < 2) try out.writeAll(".nr 31 \\n(.f\n");
             try out.writeAll("\\&");
+            var center_span = false;
+            var share_offset = false;
             for (row.cells, t.cols, 0..) |cell, col, j| {
                 if (!has_blocks and i + 1 < t.rows.items.len) {
                     for (row.ends.items) |line| if (line.col == j) try t.vertical(line, i);
@@ -1383,12 +1422,20 @@ const Table = struct {
                     try out.print("\\l'|\\n({s}u\\&{s}'", .{ col.right, cell.text[2..] });
                     continue;
                 }
-                try cell.offset(out, j, true, cell.after != null and col.left_used);
+                const opening_center = cell.spanCenter(col, &center_span);
+                if (!share_offset and (cell.after == null or col.left_used or col.right_used)) try cell.offset(out, j, true, opening_center);
                 if (cell.after) |right| {
                     if (col.left_used) try cell.field(t, cell.text, 'r');
                     if (col.right_used) try cell.field(t, right, 'l');
                 } else if (col.used or cell.top or cell.continued) try cell.field(t, if (cell.block != 0) "" else cell.text, if (cell.fmt.kind == 'n') 'c' else cell.fmt.kind);
-                try cell.offset(out, j, false, false);
+                // Adjacent uncentered spans starting on the same row
+                // share one vertical motion unless a rule ends here.
+                share_offset = cell.continued and !center_span and j + 1 < row.cells.len and
+                    row.cells[j + 1].continued and span_rows[j] == span_rows[j + 1];
+                if (share_offset) for (row.ends.items) |line| {
+                    if (line.col == j + 1) share_offset = false;
+                };
+                if (!share_offset) try cell.offset(out, j, false, center_span);
             }
             try out.writeByte('\n');
             if (full and !t.whole_lines) try out.writeAll(".vs \\n(36u\n");
@@ -1401,6 +1448,7 @@ const Table = struct {
                 }
             }
             if (spanned) for (row.cells, 0..) |cell, j| if (cell.top) {
+                span_rows[j] = i;
                 try out.print(".nr ^{c} \\n(#^u\n", .{@as(u8, 'a') + @as(u8, @intCast(j))});
             };
         }
