@@ -274,6 +274,16 @@ cmp out dump
 sort out >record
 sort list >dump
 cmp record dump
+if test -n "${REF_INSPECT:-}"; then
+    for query in "printmap" "printindex" "printarenas" "printindex sec2" "printarenas dst0" "printarenas absent"; do
+        set -- $query
+        cmd=$1
+        shift
+        "$REF_INSPECT/$cmd" index.conf "$@" >record
+        "$nine" "venti/$cmd" index.conf "$@" >out
+        cmp record out
+    done
+fi
 cmp dst mirror
 cp index original
 cp index2 original2
