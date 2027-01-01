@@ -1020,6 +1020,29 @@ def exercise(manager, kind=None):
                 s.drag(3, 540, 600, -115, -341)
                 assert dimensions(a) == ([436, 356, 100, 240], True), dimensions(a)
                 return
+            if kind == "dynamic-grid":
+                a = probe("limited", 220, 170)
+                x, d = s.x, s.display
+                hints = (C.c_ulong * 18)(16 | 32 | 64, 0, 0, 0, 0, 175, 110, 325, 136, 30, 20)
+                x.XChangeProperty(d, int(a, 0), 40, 41, 32, 0, hints, 18)
+                x.XSync(d, 0)
+                time.sleep(.3)
+                # An off-grid maximum on the untouched axis applies at
+                # press. Motion rounds it again from the old minimum.
+                s.drag(1, 462, 215, 125, 0)
+                assert dimensions(a) == ([220, 170, 325, 120], True), dimensions(a)
+                x.XResizeWindow(d, int(a, 0), 360, 120)
+                x.XSync(d, 0)
+                time.sleep(.3)
+                s.drag(1, 265, 292, 0, 140)
+                assert dimensions(a) == ([220, 170, 310, 136], True), dimensions(a)
+                # Removing the hints drops both increments and maximum.
+                x.XDeleteProperty(d, int(a, 0), 40)
+                x.XSync(d, 0)
+                time.sleep(.3)
+                s.drag(1, 532, 308, 65, 55)
+                assert dimensions(a) == ([220, 170, 373, 189], True), dimensions(a)
+                return
             if kind == "remap-hints":
                 a = probe("limited", 220, 170)
                 w = int(a, 0)
@@ -1335,5 +1358,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("legacy-grid", "reshape-cancel", "menu-unmap", "menu-destroy", "duplicates", "scroll", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multirestore", "multihover", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("dynamic-grid", "legacy-grid", "reshape-cancel", "menu-unmap", "menu-destroy", "duplicates", "scroll", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multirestore", "multihover", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)
