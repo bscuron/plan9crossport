@@ -574,14 +574,35 @@ const StatSource = union(enum) {
     fd: Io.File,
 };
 
+/// libthread and diff disable lib9's password database lookups.
+/// Each query and directory reader controls its own setting.
+pub const StatOptions = struct {
+    /// Report signed decimal uid/gid strings on Unix. Windows has no
+    /// Unix account IDs and uses the usual "none" fallback.
+    numeric_ids: bool = false,
+};
+
 const StatBuilder = struct {
+    options: StatOptions,
     a: std.mem.Allocator,
     users: Names,
     groups: Names,
     accounts: @import("ls.zig").WindowsNames = .{},
 
-    fn init(io: Io, a: std.mem.Allocator) StatBuilder {
-        return .{ .a = a, .users = Names.init(io, a, false), .groups = Names.init(io, a, true) };
+    fn init(io: Io, a: std.mem.Allocator, options: StatOptions) StatBuilder {
+        return .{
+            .a = a,
+            .options = options,
+            .users = if (options.numeric_ids) .{} else Names.init(io, a, false),
+            .groups = if (options.numeric_ids) .{} else Names.init(io, a, true),
+        };
+    }
+
+    fn ownerName(b: *StatBuilder, id: u32, comptime group: bool) ![]const u8 {
+        if (b.options.numeric_ids)
+            return std.fmt.allocPrint(b.a, "{d}", .{@as(i32, @bitCast(id))});
+        const names = if (group) &b.groups else &b.users;
+        return names.resolve(b.a, id, group);
     }
 
     fn make(b: *StatBuilder, io: Io, source: StatSource, info: Io.File.Stat) !Stat {
@@ -618,15 +639,16 @@ const StatBuilder = struct {
             var iosb: w.IO_STATUS_BLOCK = undefined;
             if (w.ntdll.NtQueryInformationFile(file.handle, &iosb, &attributes, @sizeOf(w.FILE.BASIC_INFORMATION), .Basic) == .SUCCESS)
                 entry.mode = meta.dirMode(name, info, attributes.FileAttributes.READONLY);
-            try b.accounts.fromHandle(b.a, file.handle, &entry.uid, &entry.gid);
+            if (!b.options.numeric_ids)
+                try b.accounts.fromHandle(b.a, file.handle, &entry.uid, &entry.gid);
         } else {
             const owner = switch (source) {
                 .path => |p| meta.ownerIn(p.dir, p.name, true) orelse meta.ownerIn(p.dir, p.name, false),
                 .fd => |f| meta.ownerFd(f),
             } orelse return entry;
             if (owner.generation != 0) entry.qid.version = owner.generation;
-            entry.uid = try b.users.resolve(b.a, owner.uid, false);
-            entry.gid = try b.groups.resolve(b.a, owner.gid, true);
+            entry.uid = try b.ownerName(owner.uid, false);
+            entry.gid = try b.ownerName(owner.gid, true);
         }
         return entry;
     }
@@ -634,22 +656,28 @@ const StatBuilder = struct {
 
 /// The returned entry owns all its strings. Call deinit when finished.
 pub fn dirstat(io: Io, a: std.mem.Allocator, dir: Io.Dir, path: []const u8) !OwnedStat {
-    const info = try meta.stat(io, dir, path);
-    var arena = std.heap.ArenaAllocator.init(a);
-    errdefer arena.deinit();
-    var builder = StatBuilder.init(io, arena.allocator());
-    const entry = try builder.make(io, .{ .path = .{ .dir = dir, .name = path } }, info);
-    return .{ .entry = entry, .arena = arena };
+    return dirstatWithOptions(io, a, dir, path, .{});
+}
+
+pub fn dirstatWithOptions(io: Io, a: std.mem.Allocator, dir: Io.Dir, path: []const u8, options: StatOptions) !OwnedStat {
+    return ownedStat(io, a, .{ .path = .{ .dir = dir, .name = path } }, try meta.stat(io, dir, path), options);
 }
 
 /// Use the open descriptor even after its name has changed or disappeared.
 /// lib9 names these entries after the final component of /dev/fd/N.
 pub fn dirfstat(io: Io, a: std.mem.Allocator, file: Io.File) !OwnedStat {
-    const info = try file.stat(io);
+    return dirfstatWithOptions(io, a, file, .{});
+}
+
+pub fn dirfstatWithOptions(io: Io, a: std.mem.Allocator, file: Io.File, options: StatOptions) !OwnedStat {
+    return ownedStat(io, a, .{ .fd = file }, try file.stat(io), options);
+}
+
+fn ownedStat(io: Io, a: std.mem.Allocator, source: StatSource, info: Io.File.Stat, options: StatOptions) !OwnedStat {
     var arena = std.heap.ArenaAllocator.init(a);
     errdefer arena.deinit();
-    var builder = StatBuilder.init(io, arena.allocator());
-    const entry = try builder.make(io, .{ .fd = file }, info);
+    var builder = StatBuilder.init(io, arena.allocator(), options);
+    const entry = try builder.make(io, source, info);
     return .{ .entry = entry, .arena = arena };
 }
 
@@ -764,6 +792,7 @@ pub const Directory = struct {
 /// for an open directory descriptor in lib9/open.c.
 pub const DirectoryReader = struct {
     dir: Io.Dir,
+    options: StatOptions = .{},
     stream: if (native_dir) *std.c.DIR else Io.Dir.Iterator,
     index: i64 = 0,
 
@@ -834,7 +863,7 @@ pub const DirectoryReader = struct {
         errdefer arena.deinit();
         const a = arena.allocator();
         var entries: std.ArrayList(Stat) = .empty;
-        var builder = StatBuilder.init(io, a);
+        var builder = StatBuilder.init(io, a, reader.options);
         for (0..limit) |_| {
             const name = reader.next(io) catch |err| {
                 if (entries.items.len == 0) return err;
@@ -1221,5 +1250,48 @@ test "Windows OWRITE permits full file metadata without granting data reads" {
         try t.expectEqual(mode & OAPPEND == 0, granted.WRITE_DATA);
         try f.writeStreamingAll(t.io, "x");
         try t.expectEqual(@as(u64, if (i == 2) 2 else 1), (try f.stat(t.io)).size);
+    }
+}
+
+test "numeric owner mode covers path, descriptor and directory records without changing qids" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = tmp.dir;
+    try d.createDirPath(t.io, "items");
+    const file = try p9create(t.io, d, "items/file", ORDWR, 0o600);
+    defer file.close(t.io);
+
+    const options = StatOptions{ .numeric_ids = true };
+    var path = try dirstatWithOptions(t.io, t.allocator, d, "items/file", options);
+    defer path.deinit();
+    var fd = try dirfstatWithOptions(t.io, t.allocator, file, options);
+    defer fd.deinit();
+    var reader = try DirectoryReader.init(t.io, try p9open(t.io, d, "items", OREAD));
+    defer reader.close(t.io);
+    reader.options = options;
+    var batch = try dirread(&reader, t.io, t.allocator);
+    defer batch.deinit();
+    try t.expectEqual(1, batch.entries.len);
+    _ = try reader.seek(t.io, 0, .start);
+    var all = try dirreadall(&reader, t.io, t.allocator);
+    defer all.deinit();
+    try t.expectEqual(1, all.entries.len);
+
+    var named = try dirfstat(t.io, t.allocator, file);
+    defer named.deinit();
+    for ([_]Stat{ path.entry, fd.entry, batch.entries[0], all.entries[0] }) |entry| {
+        try t.expectEqual(named.entry.qid, entry.qid);
+        try t.expectEqual(named.entry.mode, entry.mode);
+        try t.expectEqualStrings(path.entry.uid, entry.uid);
+        try t.expectEqualStrings(path.entry.gid, entry.gid);
+    }
+    if (windows) {
+        try t.expectEqualStrings("none", path.entry.uid);
+        try t.expectEqualStrings("none", path.entry.gid);
+    } else {
+        const owner = meta.ownerFd(file).?;
+        try t.expectEqual(@as(i32, @bitCast(owner.uid)), try std.fmt.parseInt(i32, path.entry.uid, 10));
+        try t.expectEqual(@as(i32, @bitCast(owner.gid)), try std.fmt.parseInt(i32, path.entry.gid, 10));
     }
 }
