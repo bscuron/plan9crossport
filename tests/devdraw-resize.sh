@@ -1140,6 +1140,12 @@ void curves(void) {
     if(stringbg(dst,Pt(49,19),ink,ZP,secondary,"ABC",ink,Pt(1,0)).x!=70 ||
        runestring(dst,Pt(50,40),ink,ZP,secondary,broken).x!=68)
         sysfatal("secondary pen: %r");
+    // B already chose broken.3. Only the new D range should see broken.0.
+    int depth=screen->depth;
+    screen->depth=1;
+    if(stringwidth(secondary,"B")!=9 || stringwidth(secondary,"D")!=3)
+        sysfatal("retry subfont path: %r");
+    screen->depth=depth;
     Font *saved=display->defaultfont;
     display->defaultfont=secondary;
     if(string(dst,Pt(20,30),ink,ZP,secondary,"ABC").x!=23)
@@ -1340,8 +1346,9 @@ for depth in 1 2 4 8; do
         printf '\000\000\000\000\000'
     } >"$tmp/mask$depth"
 done
-printf '04\n0x3\t0101 0x41 mask1 66\n0x42 broken 0103 67 mask8\n' >"$P9_TEST_FONT.bad"
-printf 'bad' >"$tmp/broken"
+printf '04\n0x3\t0101 0x41 mask1 66\n0x42 broken 0103 67 mask8\n68 68 broken\n' >"$P9_TEST_FONT.bad"
+printf 'bad' >"$tmp/broken.3"
+cp "$tmp/mask1" "$tmp/broken.0"
 cp "$tmp/mask8" "$tmp/mask8b"
 mv "$tmp/mask8" "$tmp/mask8.3"
 cp src/font/fixed/4x6.0000 "$tmp/choices"
@@ -1353,7 +1360,7 @@ cp src/font/fixed/8x13.0000 "$tmp/choices.3"
 # text after the file name depends on the input reader.
 check_subfont_reads() {
     if ! "$@" 2>"$tmp/subfont.err" ||
-       [ "$(grep -Fc "getsubfont: can't read $tmp/broken:" "$tmp/subfont.err")" != 6 ]; then
+       [ "$(grep -Fc "getsubfont: can't read $tmp/broken.3:" "$tmp/subfont.err")" != 7 ]; then
         cat "$tmp/subfont.err" >&2
         return 1
     fi

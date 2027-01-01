@@ -59,6 +59,7 @@ const Range = struct {
     high: u21,
     offset: i32,
     path: Str,
+    resolved: ?Str = null,
     sub: ?Subfont = null,
     shared: ?*Font.Shared = null,
 };
@@ -388,8 +389,14 @@ pub const Font = struct {
     };
 
     fn read(f: *Font, range: *Range, cache: ?*SubfontCache) !Subfont {
-        var buf: [std.fs.max_path_bytes + 2]u8 = undefined;
-        const file = try f.resolve(range.path, &buf);
+        // cf2subfont remembers the first resolved name, even if loading
+        // the bitmap fails. An unsuccessful name lookup can be retried.
+        const file = range.resolved orelse blk: {
+            var buf: [std.fs.max_path_bytes + 2]u8 = undefined;
+            const name = try f.resolve(range.path, &buf);
+            range.resolved = if (std.mem.eql(u8, name, range.path)) range.path else try f.arena.allocator().dupe(u8, name);
+            break :blk range.resolved.?;
+        };
         const c = cache orelse return f.readFile(f.arena.allocator(), file);
         if (c.last) |last| {
             if (last.scale == f.scale and std.mem.eql(u8, last.path, file)) {
@@ -408,10 +415,10 @@ pub const Font = struct {
             else => {
                 // _fontpipe can close without returning an error string.
                 // A failed walk never supplied a subfont to read.
-                if ((err == error.FileNotFound or err == error.NotDir) and std.mem.startsWith(u8, file, "/mnt/font/"))
-                    std.debug.print("getsubfont: can't open {s}: \n", .{file})
-                else
-                    std.debug.print("getsubfont: can't read {s}: {s}\n", .{ file, @errorName(err) });
+                if (err == error.FileNotFound or err == error.NotDir or err == error.AccessDenied) {
+                    const reason = if (std.mem.startsWith(u8, file, "/mnt/font/")) "" else @errorName(err);
+                    std.debug.print("getsubfont: can't open {s}: {s}\n", .{ file, reason });
+                } else std.debug.print("getsubfont: can't read {s}: {s}\n", .{ file, @errorName(err) });
                 return error.UnreadableSubfont;
             },
         };
@@ -531,6 +538,25 @@ test "local descriptors can mix mounted font service paths and default glyphs" {
         try t.expectEqual(a.image.data.ptr, b.image.data.ptr);
     }
     try t.expectEqual(45, try other.stringWidth("ABC"));
+}
+
+test "subfont lookup remembers only successfully resolved paths" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "retry.font" });
+    defer t.allocator.free(path);
+    var f = try Font.buildFont(t.io, t.allocator, "15 13\n65 65 65 retry\n66 66 66 retry\n", path);
+    defer f.deinit();
+    try t.expectEqual(0, try f.runeWidth('B'));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "retry.3", .data = "bad" });
+    try t.expectError(error.EndOfStream, f.runeWidth('A'));
+    try tmp.dir.deleteFile(t.io, "retry.3");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "retry.0", .data = @embedFile("font/fixed/4x6.0000") });
+    try t.expectEqual(4, try f.runeWidth('B'));
+    try t.expectEqual(0, try f.runeWidth('A'));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "retry.3", .data = @embedFile("font/fixed/8x13.0000") });
+    try t.expectEqual(8, try f.runeWidth('A'));
 }
 
 test "shared named subfont survives either font closing first" {
