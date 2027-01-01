@@ -16,6 +16,7 @@ pub fn build(b: *std.Build) void {
         mod.linkSystemLibrary("user32", .{});
         mod.linkSystemLibrary("gdi32", .{});
         mod.linkSystemLibrary("advapi32", .{});
+        library.linkSystemLibrary("advapi32", .{});
         mod.linkSystemLibrary("ws2_32", .{});
         library.linkSystemLibrary("ws2_32", .{});
         mod.linkSystemLibrary("dnsapi", .{});
