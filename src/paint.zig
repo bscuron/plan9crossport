@@ -71,8 +71,8 @@ const Editor = struct {
     a: Alloc,
     canvas: ?Image = null,
     filename: std.ArrayList(u8) = .empty,
-    read_error: [256]u8 = undefined,
-    read_error_len: usize = 0,
+    image_error: [256]u8 = undefined,
+    image_error_len: usize = 0,
     history: std.ArrayList(?Image) = .empty,
     next_patch: u10 = 0,
     nundo: usize = 0,
@@ -317,13 +317,16 @@ const Editor = struct {
         var diagnostic: mem.ReadDiagnostic = .{ .display = true };
         return mem.readWithDiagnostic(e.a, &input.interface, &diagnostic) catch |err| {
             const reason = if (input.err) |failure| metadata.errorText(failure) else diagnostic.message(err);
-            const message = try std.fmt.bufPrint(&e.read_error, "readimage: {s}", .{reason});
-            e.read_error_len = message.len;
+            e.imageError("readimage", reason);
             return error.ReadImage;
         };
     }
+    fn imageError(e: *Editor, operation: Str, reason: Str) void {
+        const message = std.fmt.bufPrint(&e.image_error, "{s}: {s}", .{ operation, reason }) catch unreachable;
+        e.image_error_len = message.len;
+    }
     fn errorText(e: *const Editor, err: anyerror) Str {
-        if (err == error.ReadImage) return e.read_error[0..e.read_error_len];
+        if (err == error.ReadImage or err == error.WriteImage) return e.image_error[0..e.image_error_len];
         return metadata.errorText(err);
     }
     fn load(e: *Editor, io: Io, path: Str) !void {
@@ -344,12 +347,27 @@ const Editor = struct {
         e.canvas = im;
         e.center();
     }
-    fn feed(io: Io, file: Io.File, im: Image) !void {
-        defer file.close(io);
+    fn writeImage(io: Io, file: Io.File, im: Image) !void {
+        // libdraw writeimage uses unloadimage, whose readback buffer
+        // requires at least one entire scanline to fit in 8000 bytes.
+        if (d.bytesperline(im.r, im.depth) > 8000) return error.ImageTooWide;
         var buf: [8192]u8 = undefined;
         var stream = file.writerStreaming(io, &buf);
-        try mem.writememimage(im, &stream.interface);
-        try stream.interface.flush();
+        mem.writememimage(im, &stream.interface) catch |err| return stream.err orelse err;
+        stream.interface.flush() catch |err| return stream.err orelse err;
+    }
+    fn saveImage(e: *Editor, io: Io, file: Io.File) !void {
+        const im = e.canvas orelse return;
+        writeImage(io, file, im) catch |err| {
+            e.imageError("writeimage", if (err == error.ImageTooWide) "unloadimage: image too wide" else metadata.errorText(err));
+            return error.WriteImage;
+        };
+    }
+    fn feed(io: Io, file: Io.File, im: Image) void {
+        defer file.close(io);
+        // paint's separate writer for | exits without reporting errors.
+        // A filter can intentionally ignore its input and send an image.
+        writeImage(io, file, im) catch {};
     }
     fn pipeline(e: *Editor, io: Io, env: *const std.process.Environ.Map, mode: u8, command: Str) !void {
         const source = mode != '<';
@@ -366,38 +384,39 @@ const Editor = struct {
             .stdout = if (sink) .pipe else .ignore,
         });
         defer child.kill(io);
-        // Read and write concurrently. A filter can fill stdout while it
-        // is still waiting for input that is larger than the pipe buffer.
-        // An empty canvas still runs an output command with immediate EOF.
-        var task = if (source and e.canvas != null) try io.concurrent(feed, .{ io, child.stdin.?, e.canvas.? }) else null;
-        if (source) {
-            if (task == null) child.stdin.?.close(io);
+        if (!sink) {
+            const file = child.stdin.?;
             child.stdin = null;
+            defer file.close(io);
+            try e.saveImage(io, file);
         }
-        defer if (task) |*sender| sender.cancel(io) catch {};
+        // The duplex filter must send the canvas concurrently with the
+        // read: either side may fill a pipe before consuming any input.
+        var task = if (mode == '|') try io.concurrent(feed, .{ io, child.stdin.?, e.canvas.? }) else null;
+        if (task != null) child.stdin = null;
+        defer if (task) |*sender| sender.cancel(io);
         var result: ?Image = null;
         errdefer if (result) |*im| im.deinit();
         if (sink) {
             var buf: [8192]u8 = undefined;
             var input = child.stdout.?.readerStreaming(io, &buf);
             result = try e.readImage(&input);
-            _ = try input.interface.discardRemaining();
+            // readimage consumes one image, then paint closes the pipe.
+            child.stdout.?.close(io);
+            child.stdout = null;
         }
-        if (task) |*sender| try sender.await(io);
-        if (!(try child.wait(io)).success()) return error.FilterFailed;
+        if (task) |*sender| sender.await(io);
+        // Reap the shell. paint uses the transfer result regardless of rc status.
+        _ = try child.wait(io);
         if (result) |im| try e.replace(im);
     }
     fn write(e: *Editor, io: Io, path: Str) !void {
-        const file = try Io.Dir.cwd().createFile(io, path, .{
+        const file = Io.Dir.cwd().createFile(io, path, .{
             .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o660),
-        });
+        }) catch |err| return metadata.pathError(io, path, err);
         defer file.close(io);
         try e.filename.replaceRange(e.a, 0, e.filename.items.len, path);
-        const im = e.canvas orelse return;
-        var buf: [8192]u8 = undefined;
-        var output = file.writerStreaming(io, &buf);
-        try mem.writememimage(im, &output.interface);
-        try output.interface.flush();
+        try e.saveImage(io, file);
     }
 };
 // paint/eenter.c anchors the baseline area above the initial mouse
@@ -984,4 +1003,22 @@ test "paint only replaces the canvas on successful reads and remembers the last 
     try t.expectError(error.FileNotFound, e.load(t.io, good));
     try t.expectEqualStrings(bad, e.filename.items);
     try t.expectEqualStrings("abcd", e.canvas.?.data);
+}
+
+test "paint truncates a save destination before rejecting a scanline larger than unloadimage" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "picture", .data = "old" });
+    const path = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "picture" });
+    defer t.allocator.free(path);
+    var e = Editor{ .a = t.allocator };
+    defer e.deinit();
+    e.canvas = try Image.init(t.allocator, d.Rect(0, 0, 2667, 1), d.RGB24);
+    try t.expectError(error.WriteImage, e.write(t.io, path));
+    try t.expectEqualStrings("writeimage: unloadimage: image too wide", e.errorText(error.WriteImage));
+    try t.expectEqualStrings(path, e.filename.items);
+    try t.expectEqual(0, (try tmp.dir.statFile(t.io, "picture", .{})).size);
+    try t.expectEqual(0, e.nundo);
+    try t.expectEqual(8001, e.canvas.?.stride);
 }
