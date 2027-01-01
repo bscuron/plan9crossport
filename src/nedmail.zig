@@ -641,7 +641,7 @@ const Reader = struct {
         }
         return loc;
     }
-    fn print(r: *Reader, loc: *const Location, label: Str, finish_line: bool) !void {
+    fn messagePath(r: *Reader, loc: *const Location) !Str {
         // The visible IDs may be reversed or renumbered. Paths always
         // refer to the original upas/fs directory number.
         const root = if (loc.depth == 0) loc.id else loc.parents[0];
@@ -652,7 +652,11 @@ const Reader = struct {
             for (loc.parents[1..loc.depth]) |parent| try path.writer.print("/{d}", .{parent});
             try path.writer.print("/{d}", .{loc.id});
         }
-        const part = Part{ .id = label, .path = path.written(), .reader = r };
+        return path.written();
+    }
+
+    fn print(r: *Reader, loc: *const Location, label: Str, finish_line: bool) !void {
+        const part = Part{ .id = label, .path = try r.messagePath(loc), .reader = r };
         try part.display(r.a, &loc.items[loc.id - 1], r.out, finish_line);
     }
 
@@ -808,6 +812,118 @@ const Reader = struct {
         try r.deleted.put(save.permanent, raw.ptr, {});
     }
 
+    // tokenize822 retains quotes around local parts containing spaces.
+    // Never allow an address supplied by a message to become a mailer flag.
+    fn addRecipients(a: Alloc, argv: *std.ArrayList(Str), list: Str) !void {
+        var quoted_addr = false;
+        var start: usize = 0;
+        for (0..list.len + 1) |i| {
+            if (i < list.len) {
+                if (list[i] == '"') quoted_addr = !quoted_addr;
+                if (quoted_addr or (list[i] != ' ' and list[i] != '\t')) continue;
+            }
+            if (i > start) {
+                if (list[start] == '-') return error.BadRecipient;
+                try argv.append(a, list[start..i]);
+            }
+            start = i + 1;
+        }
+    }
+
+    fn compose(r: *Reader, loc: *const Location, cmd: Str, args: Str) !void {
+        const save = r.save orelse return error.DeliveryUnavailable;
+        const forward = cmd[0] == 'm' or cmd[0] == 'M';
+        const reply = cmd[0] == 'r' or cmd[0] == 'R';
+        if (forward and args.len == 0) {
+            std.debug.print("!usage: M list-of addresses\n", .{});
+            return error.MailFailed;
+        }
+        const m = &loc.items[loc.id - 1];
+        var ancestry: [32]*const Message = undefined;
+        var current = m;
+        var items: []const Message = r.messages;
+        for (loc.parents[0..loc.depth], 0..) |id, i| {
+            ancestry[i] = &items[id - 1];
+            items = ancestry[i].parts.items;
+        }
+        var subject = m.field("subject");
+        var reply_addr: Str = "";
+        if (reply) {
+            // A MIME child can inherit its subject and reply address
+            // independently from the nearest enclosing messages.
+            var depth = loc.depth;
+            while (true) {
+                if (subject.len == 0) subject = current.field("subject");
+                if (reply_addr.len == 0) {
+                    for ([_]Str{ "reply-to", "from", "sender" }) |field| {
+                        reply_addr = try mailbox.addresses(r.a, current.field(field), " ");
+                        if (reply_addr.len != 0) break;
+                    }
+                    if (reply_addr.len == 0) reply_addr = (try Sender.read(r.a, current)).from;
+                }
+                if (depth == 0 or (subject.len != 0 and reply_addr.len != 0)) break;
+                depth -= 1;
+                current = ancestry[depth];
+            }
+            if (reply_addr.len == 0) return error.NoReplyAddress;
+        }
+
+        // Like Acme Mail, require an explicitly configured transport.
+        const program = save.env.get("PLAN9_MAIL_MARSHAL") orelse return error.DeliveryUnavailable;
+        if (!std.fs.path.isAbsolute(program)) return error.DeliveryUnavailable;
+        var argv: std.ArrayList(Str) = .empty;
+        try argv.append(r.a, program);
+        const path = try r.messagePath(loc);
+        if (!forward and subject.len != 0) {
+            if (!std.ascii.startsWithIgnoreCase(subject, "re:")) subject = try std.mem.concat(r.a, u8, &.{ "Re: ", subject });
+            try argv.appendSlice(r.a, &.{ "-s", subject });
+        }
+        const filing = cmd.len == 2;
+        if (reply) {
+            try argv.appendSlice(r.a, &.{ "-R", path });
+            if (filing) try argv.append(r.a, "-F");
+        }
+        if (forward or std.ascii.isUpper(cmd[0])) {
+            const mime = if (forward and loc.depth != 0) "mime" else "message/rfc822";
+            try argv.appendSlice(r.a, &.{ "-t", mime, "-A", try std.mem.concat(r.a, u8, &.{ path, "/raw" }) });
+            if (cmd[0] == 'm') try argv.append(r.a, "-n");
+        }
+        var extra = std.mem.tokenizeAny(u8, args, " \t\r\n");
+        while (extra.next()) |word| try argv.append(r.a, word);
+        if (reply) {
+            try addRecipients(r.a, &argv, reply_addr);
+        } else if (!forward) {
+            try addRecipients(r.a, &argv, (try Sender.read(r.a, m)).from);
+            for ([_]Str{ "to", "cc" }) |field| try addRecipients(r.a, &argv, try mailbox.addresses(r.a, m.field(field), " "));
+        }
+        for (argv.items) |word| if (std.mem.findAny(u8, word, "\x00\r\n") != null) return error.BadRecipient;
+        if (filing) {
+            save.bySender(r.io, r.a, r.out, m, if (loc.depth == 0) m else ancestry[0]) catch |err| {
+                if (err == error.Canceled or err == error.OutOfMemory or err == error.WriteFailed) return err;
+                if (err != error.ReservedMailbox) std.debug.print("!can't file message\n", .{});
+                return error.MailFailed;
+            };
+            try r.stored.put(save.permanent, m, {});
+        }
+        try r.out.print("!{s}", .{program});
+        for (argv.items[1..]) |word| {
+            if (std.mem.findScalar(u8, word, ' ') != null) try r.out.print(" '{s}'", .{word}) else try r.out.print(" {s}", .{word});
+        }
+        try r.out.writeByte('\n');
+        try r.out.flush();
+        var child = std.process.spawn(r.io, .{ .argv = argv.items, .environ_map = save.env }) catch |err| {
+            if (err == error.Canceled or err == error.OutOfMemory) return err;
+            std.debug.print("couldn't exec {s}\n", .{program});
+            return error.MailFailed;
+        };
+        defer child.kill(r.io);
+        if (!(try child.wait(r.io)).success()) {
+            std.debug.print("mailer failed\n", .{});
+            return error.MailFailed;
+        }
+        try r.out.writeAll("!\n");
+    }
+
     const raw_pipe = 1;
 
     fn shell(r: *Reader, args: Str, input: ?Str) !void {
@@ -856,7 +972,7 @@ const Reader = struct {
     const help_op = 0;
 
     fn help(r: *Reader) !void {
-        try r.out.writeAll("/re/     search forward in summaries\n?re?     search backward in summaries\n%re%     search raw messages\ng/re/    run a command on each match\nb        print the next 10 headers\nd        mark for deletion\ndp       mark for deletion and print next message\nu        remove deletion mark\nf        file message by from address\nh        print elided message summary (,h for all)\nH        print message's MIME structure\ni        incorporate new mail\ny        synchronize with mail box\np        print the processed message\nP        print the raw message\ns [file] append message to mailbox (default stored)\nw [file] write decoded body (default attachment filename)\n|cmd     pipe message body to a command\n||cmd    pipe raw message to a command\n!cmd     run a command\n=        print current message number\nq        exit and remove all deleted mail\nx        exit without flushing deleted messages\n");
+        try r.out.writeAll("/re/     search forward in summaries\n?re?     search backward in summaries\n%re%     search raw messages\ng/re/    run a command on each match\na        reply to sender and recipients\nA        reply to sender and recipients with copy\nb        print the next 10 headers\nd        mark for deletion\ndp       mark for deletion and print next message\nu        remove deletion mark\nf        file message by from address\nh        print elided message summary (,h for all)\nH        print message's MIME structure\ni        incorporate new mail\ny        synchronize with mail box\nm addr   forward mail\nM addr   forward mail with message\nr [addr] reply to sender plus any addrs specified\nrf [addr]file message and reply\nR [addr] reply including copy of message\nRf [addr]file message and reply with copy\np        print the processed message\nP        print the raw message\ns [file] append message to mailbox (default stored)\nw [file] write decoded body (default attachment filename)\n|cmd     pipe message body to a command\n||cmd    pipe raw message to a command\n!cmd     run a command\n=        print current message number\nq        exit and remove all deleted mail\nx        exit without flushing deleted messages\n");
     }
 
     // The C dispatcher calls the command on &top for address zero and
@@ -879,7 +995,7 @@ const Reader = struct {
                 try r.shell(args, null);
                 r.cur = top;
             },
-            '|', raw_pipe => return error.Address,
+            '|', raw_pipe, 'a', 'A', 'm', 'M', 'r', 'R' => return error.Address,
             'w', 's', 'f', 'd' => return error.Address,
             else => return error.IllegalCommand,
         }
@@ -920,8 +1036,9 @@ const Reader = struct {
         const args = if (s.len == 0) "" else std.mem.trimStart(u8, s[token.len..], " \t\r");
         const prefix = token.len > 1 and token[0] == 'd';
         const cmd = token[@intFromBool(prefix)..];
-        const op: u8 = if (eq(cmd, "help")) help_op else if (eq(cmd, "||")) raw_pipe else if (cmd.len == 1 and std.mem.findScalar(u8, "bdfhHiupPy\"qx=sw|!", cmd[0]) != null) cmd[0] else return error.IllegalCommand;
-        if (args.len != 0 and op != raw_pipe and std.mem.findScalar(u8, "=sw!|", op) == null) {
+        const composing = eq(cmd, "rf") or eq(cmd, "Rf") or (cmd.len == 1 and std.mem.findScalar(u8, "aAmMrR", cmd[0]) != null);
+        const op: u8 = if (composing) cmd[0] else if (eq(cmd, "help")) help_op else if (eq(cmd, "||")) raw_pipe else if (cmd.len == 1 and std.mem.findScalar(u8, "bdfhHiupPy\"qx=sw|!", cmd[0]) != null) cmd[0] else return error.IllegalCommand;
+        if (args.len != 0 and !composing and op != raw_pipe and std.mem.findScalar(u8, "=sw!|", op) == null) {
             try r.out.print("!{s} doesn't take an argument\n", .{cmd});
             return true;
         }
@@ -938,8 +1055,8 @@ const Reader = struct {
             if (search) |*pattern| if (!try pattern.matches(r, &loc)) continue;
             any = true;
             const root_id = if (loc.depth == 0) id else loc.parents[0];
-            const saving = op == 's' or op == 'w' or op == 'f';
-            // Delay a combined save/delete until the destination succeeds.
+            const saving = composing or op == 's' or op == 'w' or op == 'f';
+            // Delay a combined delete until saving or mailing succeeds.
             if (prefix and !saving) try r.mark(root_id);
             if (prefix and op == 'p') {
                 // dp advances within this sibling list, never up to a parent.
@@ -969,6 +1086,13 @@ const Reader = struct {
                 'h' => {
                     try summary(r, r.out, label, m);
                     try r.out.writeByte('\n');
+                },
+                'a', 'A', 'm', 'M', 'r', 'R' => {
+                    r.compose(&loc, cmd, args) catch |err| switch (err) {
+                        error.MailFailed => continue,
+                        else => return err,
+                    };
+                    if (prefix) try r.mark(root_id);
                 },
                 '!' => try r.shell(args, null),
                 '|' => try r.shell(args, m.body),
@@ -1032,6 +1156,9 @@ const Reader = struct {
                     error.NullRange => "!null address range\n",
                     error.Search => "!search\n",
                     error.InvalidPattern, error.TooManyGroups => "!badly formed regular expression\n",
+                    error.NoReplyAddress => "!no reply address\n",
+                    error.BadRecipient => "!invalid address\n",
+                    error.DeliveryUnavailable => "!mailer unavailable\n",
                     error.IllegalCommand => "!illegal command\n",
                     error.MissingFilename => "!missing filename\n",
                     else => return err,
