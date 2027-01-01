@@ -248,6 +248,7 @@ fn graphLine(input: Lexer) ?struct { raw: Str, rest: Str } {
     return .{ .raw = raw, .rest = l.rest[raw.len..] };
 }
 const Graph = struct {
+    context: *Context,
     for_depth: usize = 0,
     debug: ?*Debug = null,
     fault: *Fault,
@@ -817,7 +818,12 @@ const Graph = struct {
         if (iteration != null) graph.for_depth += 1;
         defer graph.for_depth = saved_depth;
         var inner = Lexer{ .rest = body };
-        const d = graph.debug orelse return graph.parse(&inner, depth);
+        const raw = graph.context.raw;
+        const deferred = @intFromPtr(body.ptr) -% @intFromPtr(raw.ptr) < raw.len;
+        const d = graph.debug orelse {
+            if (deferred) return graph.context.runParts(graph, body, depth, null);
+            return graph.parse(&inner, depth);
+        };
         const saved = d.rest;
         const previous = d.body_end;
         const base = d.base;
@@ -844,8 +850,12 @@ const Graph = struct {
         d.base = @intFromPtr(inner.rest.ptr) - part.offset;
         d.events = part.events;
         d.body_end = .{ .newline = @intFromPtr(inner.rest.ptr) + body.len, .loop = iteration != null, .last = part.last };
-        try graph.parse(&inner, depth);
-        try d.through(0);
+        if (deferred) {
+            try graph.context.runParts(graph, inner.rest, depth, null);
+        } else {
+            try graph.parse(&inner, depth);
+            try d.through(0);
+        }
         if (iteration != null) {
             try d.chars("Endfor");
             try d.pop("string");
@@ -1095,70 +1105,17 @@ const Context = struct {
     label_width: f64 = 0,
     default_coord: Str = "gg",
     defs: @import("pic/expand.zig").Definitions = .{ .grap = true },
+    raw: Str = "",
+    part_offset: usize = 0,
     fn picture(c: *Context, source: Str, complete: bool) !void {
         const a = c.alloc;
         var body = Writer.Allocating.init(a);
         inline for (.{ .{ "frameht", 2.0 }, .{ "framewid", 3.0 }, .{ "ticklen", 0.1 }, .{ "slop", 1.001 } }) |default| {
             if (!c.vars.map.contains(default[0])) try c.vars.map.put(a, default[0], default[1]);
         }
-        const template = Graph{ .label_width = &c.label_width, .current = if (eq(c.default_coord, "gg")) "gg" else null, .default = &c.default_coord, .debug = c.debug, .fault = &c.fault, .previous_quantum = &c.quantum, .alloc = a, .body = if (c.debug != null and !c.debug.?.buffer_body) c.out else &body.writer, .expr = .{ .a = a, .vars = &c.vars, .io = c.io, .grap = true } };
+        const template = Graph{ .context = c, .label_width = &c.label_width, .current = if (eq(c.default_coord, "gg")) "gg" else null, .default = &c.default_coord, .debug = c.debug, .fault = &c.fault, .previous_quantum = &c.quantum, .alloc = a, .body = if (c.debug != null and !c.debug.?.buffer_body) c.out else &body.writer, .expr = .{ .a = a, .vars = &c.vars, .io = c.io, .grap = true } };
         var graph = template;
-        c.trace = .{};
-        c.defs.trace = &c.trace;
-        defer c.defs.trace = null;
-        var events: @import("pic/expand.zig").Events = .empty;
-        if (c.debug != null) c.defs.events = &events;
-        defer c.defs.events = null;
-        const data = try c.defs.expand(c.io, a, source, 0);
-        if (c.debug) |d| {
-            d.begin(data, events.items);
-            d.statement_end = null;
-        }
-        c.fault = .{ .source = data };
-        var input = Lexer{ .rest = data };
-        while (input.peek().len != 0) {
-            if (input.accept(";")) continue;
-            if (graphLine(input)) |line| {
-                input.rest = line.rest;
-                try c.trace.emit(c.out, data.len - input.rest.len);
-                if (c.debug) |d| try d.graphLine(line.rest);
-                if (graph.code) {
-                    c.fault.mark(line.rest);
-                    try graph.render(c.out, body.written());
-                    body.clearRetainingCapacity();
-                    const height = graph.height;
-                    const width = graph.width;
-                    graph = template;
-                    if (!eq(c.default_coord, "gg")) graph.current = null;
-                    graph.height = height;
-                    graph.width = width;
-                    if (c.debug) |d| {
-                        d.buffer_body = true;
-                        graph.body = &body.writer;
-                    }
-                }
-                const fields = std.mem.trimStart(u8, line.raw, " \t");
-                if (c.debug) |d| try d.out.print("into graph with <{s}>\n", .{line.raw});
-                if (fields.len == 0 or !std.ascii.isUpper(fields[0])) {
-                    c.fault.mark(line.rest);
-                    c.fault.newline_lookahead = true;
-                    c.fault.message = if (fields.len == 0) "no name on graph statement" else try std.fmt.allocPrint(a, "graph name {s} must be capitalized", .{fields});
-                    return error.Syntax;
-                }
-                const end = std.mem.findAny(u8, fields, " \t") orelse fields.len;
-                graph.name = fields[0..end];
-                graph.placement = fields[end..];
-                if (c.debug) |d| try d.out.print("graphname = <{s}>, graphpos = <{s}>\n", .{ graph.name, graph.placement });
-                continue;
-            }
-            try graph.parse(&input, 0);
-        }
-        try c.trace.emit(c.out, data.len);
-        if (c.trace.failure) |failure| {
-            c.fault.offset = data.len;
-            c.fault.message = try std.fmt.allocPrint(a, "can't open file {s}???: {s}\n", .{ failure.path, @import("metadata.zig").errorText(failure.err) });
-            return error.CopyFailed;
-        }
+        try c.runParts(&graph, source, 0, .{ .template = &template, .body = &body });
         if (c.debug) |d| try d.finish();
         if (complete) {
             graph.render(c.out, body.written()) catch |err| {
@@ -1170,6 +1127,100 @@ const Context = struct {
             if (c.debug) |d| if (graph.code) {
                 d.buffer_body = true;
             };
+        }
+    }
+    const Picture = struct { template: *const Graph, body: *Writer.Allocating };
+    fn runParts(c: *Context, graph: *Graph, source: Str, depth: usize, picture_state: ?Picture) anyerror!void {
+        const a = c.alloc;
+        const saved_trace = c.trace;
+        const saved_events = c.defs.events;
+        const parent_trace = c.defs.trace;
+        const saved_fault = c.fault;
+        const saved_source = c.defs.source;
+        const saved_raw = c.raw;
+        var failed = false;
+        defer {
+            c.defs.events = saved_events;
+            c.defs.trace = parent_trace;
+            c.raw = saved_raw;
+            c.defs.source = saved_source;
+            if (depth != 0) {
+                c.trace = saved_trace;
+                const nested = c.fault;
+                c.fault = saved_fault;
+                if (failed) {
+                    c.fault.message = nested.message;
+                    c.fault.loop_context = nested.loop_context;
+                    c.fault.mark(saved_raw[saved_raw.len..]);
+                }
+            }
+        }
+        errdefer failed = true;
+        var remaining = source;
+        while (true) {
+            if (depth == 0) c.part_offset = source.len - remaining.len;
+            c.trace = .{};
+            c.defs.trace = &c.trace;
+            var events: @import("pic/expand.zig").Events = .empty;
+            if (c.debug != null) c.defs.events = &events;
+            const data = try c.defs.expand(c.io, a, remaining, 0);
+            const pause = c.defs.pause;
+            c.raw = if (pause) |p| data[p.offset..] else "";
+            if (c.debug) |d| {
+                d.begin(data, events.items);
+                d.statement_end = null;
+            }
+            c.fault = .{ .source = data };
+            var input = Lexer{ .rest = data };
+            while (input.peek().len != 0) {
+                if (input.accept(";")) continue;
+                if (depth == 0) if (graphLine(input)) |line| {
+                    const body = picture_state.?.body;
+                    input.rest = line.rest;
+                    try c.trace.emit(c.out, data.len - input.rest.len);
+                    if (c.debug) |d| try d.graphLine(line.rest);
+                    if (graph.code) {
+                        c.fault.mark(line.rest);
+                        try graph.render(c.out, body.written());
+                        body.clearRetainingCapacity();
+                        const height = graph.height;
+                        const width = graph.width;
+                        graph.* = picture_state.?.template.*;
+                        if (!eq(c.default_coord, "gg")) graph.current = null;
+                        graph.height = height;
+                        graph.width = width;
+                        if (c.debug) |d| {
+                            d.buffer_body = true;
+                            graph.body = &body.writer;
+                        }
+                    }
+                    const fields = std.mem.trimStart(u8, line.raw, " \t");
+                    if (c.debug) |d| try d.out.print("into graph with <{s}>\n", .{line.raw});
+                    if (fields.len == 0 or !std.ascii.isUpper(fields[0])) {
+                        c.fault.mark(line.rest);
+                        c.fault.newline_lookahead = true;
+                        c.fault.message = if (fields.len == 0) "no name on graph statement" else try std.fmt.allocPrint(a, "graph name {s} must be capitalized", .{fields});
+                        return error.Syntax;
+                    }
+                    const end = std.mem.findAny(u8, fields, " \t") orelse fields.len;
+                    graph.name = fields[0..end];
+                    graph.placement = fields[end..];
+                    if (c.debug) |d| try d.out.print("graphname = <{s}>, graphpos = <{s}>\n", .{ graph.name, graph.placement });
+                    continue;
+                };
+                try graph.parse(&input, depth);
+            }
+            try c.trace.emit(c.out, data.len);
+            if (c.trace.failure) |failure| {
+                c.fault.offset = data.len;
+                c.fault.message = try std.fmt.allocPrint(a, "can't open file {s}???: {s}\n", .{ failure.path, @import("metadata.zig").errorText(failure.err) });
+                return error.CopyFailed;
+            }
+            if (c.debug) |d| try d.through(0);
+            const p = pause orelse break;
+            if (p.tail.len == 0) break;
+            if (c.defs.source) |*src| src.line += std.mem.countScalar(u8, remaining[0 .. remaining.len - p.tail.len], '\n');
+            remaining = p.tail;
         }
     }
     fn process(c: *Context, data: Str, path_name: Str) !void {
@@ -1199,8 +1250,9 @@ const Context = struct {
                         try c.trace.emit(c.out, c.fault.offset);
                         try c.out.flush();
                         var report_file = name;
-                        var report_first = first;
-                        var report_source = source;
+                        const start = if (c.fault.at_terminator) 0 else c.part_offset;
+                        var report_first = first + std.mem.countScalar(u8, source[0..start], '\n');
+                        var report_source = source[start..];
                         var resume_outer: ?usize = null;
                         const expanded_offset = c.fault.offset;
                         if (c.fault.at_terminator) {
@@ -1216,7 +1268,7 @@ const Context = struct {
                                 report_file = origin.file;
                                 report_first = origin.first;
                                 report_source = origin.input;
-                                resume_outer = pos;
+                                resume_outer = start + pos;
                             }
                             c.fault.source = report_source;
                         }
@@ -1535,4 +1587,36 @@ test "grap evaluates bare string conditions left to right across macro and loop 
     const text = out.written();
     try t.expectEqual(4, std.mem.count(u8, text, "\"0\" at xy_gg("));
     try t.expect(std.mem.find(u8, text, "\"1\" at xy_gg(1,3)\n\"1\" at xy_gg(1,4)\n") != null);
+}
+
+test "grap expands definitions only inside executed branches and loop iterations" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |trace| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out = Writer.Allocating.init(a);
+        var debug = Debug{ .alloc = a, .out = &out.writer };
+        if (trace) try debug.initDefaults();
+        var c = Context{ .io = t.io, .alloc = a, .out = &out.writer, .lib = null, .debug = if (trace) &debug else null };
+        try c.process(
+            \\.G1
+            \\define mark @"before" at 1,1@
+            \\if 0 then {define mark @"after" at 2,2@}
+            \\if 1 then {mark} else {copy "missing-grap-branch"}
+            \\for i=1 to 2 do {if i==2 then {define mark @"after" at 2,2@} else {define mark @"mid" at 3,3@}
+            \\mark}
+            \\mark
+            \\.G2
+            \\
+        , "-");
+        const text = out.written();
+        try t.expectEqual(1, std.mem.count(u8, text, "\"before\" at xy_gg(1,1)"));
+        try t.expectEqual(1, std.mem.count(u8, text, "\"mid\" at xy_gg(3,3)"));
+        try t.expectEqual(2, std.mem.count(u8, text, "\"after\" at xy_gg(2,2)"));
+        if (!trace) {
+            try t.expectError(error.CopyFailed, c.picture("if 1 then {copy \"missing-grap-branch\"}\n", true));
+            try t.expect(std.mem.startsWith(u8, c.fault.message, "can't open file missing-grap-branch"));
+        }
+    }
 }
