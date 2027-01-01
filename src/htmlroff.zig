@@ -54,7 +54,8 @@ const GlyphMap = struct {
 };
 
 pub const Renderer = struct {
-    const Tag = enum { span, b, i, tt, sup, sub };
+    const Tag = struct { id: Str, start: Str, end: Str };
+    a: std.mem.Allocator,
 
     out: *Io.Writer,
     unicode: bool = false,
@@ -64,9 +65,8 @@ pub const Renderer = struct {
 
     paragraph: bool = false,
     line_started: bool = false,
-    // At most a size span, bold, italic and one vertical motion.
-    tags: [4]Tag = undefined,
-    tag_count: usize = 0,
+    tags: std.ArrayList(Tag) = .empty,
+    blocks: std.ArrayList(Tag) = .empty,
     offset: i64 = 0,
     face: usize = 1,
     size: i64 = 10,
@@ -90,64 +90,125 @@ pub const Renderer = struct {
         return rune;
     }
 
+    // .html and .ihtml pass through literal markup delimiters. Other
+    // characters still use htmlroff's entity and quote conversion.
+    fn markup(r: *Renderer, input: Str) !void {
+        var s = input;
+        while (utf.decode(s)) |c| {
+            s = s[c.width..];
+            switch (c.value) {
+                39, 96 => try r.literal(c.value, true),
+                0...38, 40...95, 97...127 => try r.out.writeByte(@intCast(c.value)),
+                else => try r.put(c.value),
+            }
+        }
+    }
+    // html.c's closingtag treats end tags and self-closing tags as
+    // pops, without matching names or applying HTML void element rules.
+    fn closing(r: *Renderer, input: Str) !Str {
+        var names: std.ArrayList(Str) = .empty;
+        defer names.deinit(r.a);
+        var s = input;
+        while (std.mem.findScalar(u8, s, '<')) |at| {
+            s = s[at + 1 ..];
+            const end = std.mem.findScalar(u8, s, '>') orelse s.len;
+            if (s.len != 0 and s[0] == '/') {
+                _ = names.pop();
+            } else if (end == 0 or s[end - 1] != '/') {
+                const n = std.mem.findAny(u8, s[0..end], " \t\r\n") orelse end;
+                try names.append(r.a, s[0..n]);
+            }
+            if (end == s.len) break;
+            s = s[end + 1 ..];
+        }
+        var result = Io.Writer.Allocating.init(r.a);
+        while (names.pop()) |name| try result.writer.print("</{s}>", .{name});
+        return result.written();
+    }
+    pub fn request(r: *Renderer, is_inline: bool, id: Str, line: Str) !void {
+        if (is_inline) {
+            try r.setTag(id, line, try r.closing(line));
+            return;
+        }
+        try r.close();
+        var n = r.blocks.items.len;
+        while (n > 0) {
+            n -= 1;
+            if (eq(r.blocks.items[n].id, id)) {
+                try r.closeBlocks(n);
+                break;
+            }
+        }
+        if (line.len == 0) return;
+        try r.markup(line);
+        try r.out.writeByte('\n');
+        const end = try r.closing(line);
+        if (end.len == 0) return;
+        if (eq(id, "-")) {
+            try r.markup(end);
+            try r.out.writeByte('\n');
+        } else try r.blocks.append(r.a, .{ .id = id, .start = line, .end = end });
+    }
+    pub fn closeBlocks(r: *Renderer, from: usize) !void {
+        while (r.blocks.items.len > from) {
+            try r.markup(r.blocks.pop().?.end);
+            try r.out.writeByte('\n');
+        }
+    }
     fn show(r: *Renderer, from: usize) !void {
         if (!r.paragraph) return;
-        for (r.tags[from..r.tag_count]) |tag| {
-            if (tag == .span) {
-                try r.out.print("<span style=\"font-size: {d}pt\">", .{r.size});
-            } else try r.out.print("<{s}>", .{@tagName(tag)});
-        }
+        for (r.tags.items[from..]) |tag| try r.markup(tag.start);
     }
     fn hide(r: *Renderer, from: usize) !void {
         if (!r.paragraph) return;
-        var i = r.tag_count;
+        var i = r.tags.items.len;
         while (i > from) {
             i -= 1;
-            try r.out.print("</{s}>", .{@tagName(r.tags[i])});
+            try r.markup(r.tags.items[i].end);
         }
-    }
-    fn pushTag(r: *Renderer, tag: Tag) !void {
-        r.tags[r.tag_count] = tag;
-        r.tag_count += 1;
-        try r.show(r.tag_count - 1);
     }
     // html.c's ihtml closes and reopens any inner tags when an
     // enclosing tag changes, preserving the order of the active styles.
-    fn removeTag(r: *Renderer, index: usize) !void {
-        try r.hide(index);
-        r.tag_count -= 1;
-        std.mem.copyForwards(Tag, r.tags[index..r.tag_count], r.tags[index + 1 .. r.tag_count + 1]);
-        try r.show(index);
+    fn setTag(r: *Renderer, id: Str, start: Str, end: Str) !void {
+        for (r.tags.items, 0..) |tag, i| {
+            if (!eq(tag.id, id)) continue;
+            if (eq(tag.start, start)) return;
+            try r.hide(i);
+            _ = r.tags.orderedRemove(i);
+            try r.show(i);
+            break;
+        }
+        if (start.len == 0) return;
+        try r.tags.append(r.a, .{ .id = id, .start = start, .end = end });
+        if (r.paragraph) try r.markup(start);
     }
     fn setOffset(r: *Renderer, offset: i64) !void {
-        const old = r.offset;
         r.offset = offset;
-        if (std.math.sign(old) == std.math.sign(r.offset)) return;
-        if (old != 0) {
-            const tag: Tag = if (old < 0) .sup else .sub;
-            try r.removeTag(std.mem.findScalar(Tag, r.tags[0..r.tag_count], tag).?);
-        }
-        if (r.offset != 0) try r.pushTag(if (r.offset < 0) .sup else .sub);
+        if (offset < 0) return r.setTag(".dv", "<sup>", "</sup>");
+        if (offset > 0) return r.setTag(".dv", "<sub>", "</sub>");
+        try r.setTag(".dv", "", "");
     }
     fn style(r: *Renderer, f: anytype) !void {
         if (r.face != f.style.face or r.size != f.style.size) try r.changeFont(f.style.face, f.style.size);
         try r.open(f);
     }
     fn changeFont(r: *Renderer, face: usize, size: i64) !void {
-        var i = r.tag_count;
-        while (i != 0) {
-            i -= 1;
-            switch (r.tags[i]) {
-                .sup, .sub => {},
-                else => try r.removeTag(i),
-            }
-        }
+        // The default font macro reserves f for the point size and
+        // f1 for the entire face, including compound styles.
+        try r.setTag("f1", "", "");
+        try r.setTag("f", "", "");
         r.face = face;
         r.size = size;
-        try r.pushTag(.span);
-        if (face == 3 or face == 4) try r.pushTag(.b);
-        if (face == 2 or face == 4) try r.pushTag(.i);
-        if (face == 5) try r.pushTag(.tt);
+        const span = try std.fmt.allocPrint(r.a, "<span style=\"font-size: {d}pt\">", .{size});
+        try r.setTag("f", span, "</span>");
+        switch (face) {
+            2 => try r.setTag("f1", "<i>", "</i>"),
+            3 => try r.setTag("f1", "<b>", "</b>"),
+            4 => try r.setTag("f1", "<b><i>", "</i></b>"),
+            5 => try r.setTag("f1", "<tt>", "</tt>"),
+            6 => try r.setTag("f1", "<tt><i>", "</i></tt>"),
+            else => {},
+        }
     }
     pub fn close(r: *Renderer) !void {
         if (!r.paragraph) return;
@@ -278,6 +339,10 @@ pub const Renderer = struct {
                     '0' => {
                         try r.style(f);
                         try r.literal(' ', f.fill);
+                    },
+                    '<', '>', '@' => {
+                        try r.style(f);
+                        try r.out.writeByte(if (c == '@') '&' else c);
                     },
                     'c' => return,
                     'u', 'd', 'r' => {

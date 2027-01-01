@@ -82,6 +82,24 @@ check(r"x\fBy\uz\fPa\db")
 check(r"x\fBy\uz\s12a\db")
 check(r"x\uy\(plz\da")
 
+# Raw HTML requests share the inline tag set with fonts and motions.
+check(r"X \<b\>Y\</b\> \@amp; \-")
+check(".html a <section>\nhello")
+check(".html a <section>\nhello\n.html a")
+check(".html a <section>\n.html b <div><h2>\nTitle\n.html a <footer>")
+check('.html - <div class="box"><p>abc<br/>')
+check('.html - <a href="a&b">⚡ é &#62; x\'y</a>')
+check(r'.html - <p>\(em \fBtext\fP \"')
+check(".html a   <p>  a  b   ")
+check(".html x <p><br />yo</p>")
+check(".html - <html><head><title>Hello</title></head><body>")
+check(".ihtml a <b>\nhi\n.ihtml a\nend")
+check(".ihtml a <b>\nx\n.ihtml b <i>\ny\n.ihtml a\nz")
+check(".ihtml a <q>\n.ihtml b <b>\nabc\n.ihtml a <q>\nhello")
+check(".ihtml a <em>\nx\\uy\n.ihtml a <strong>\nz\\da\n.br\nnext")
+check(".ihtml a <u>\nx\\fBy\n.ihtml a\nz\\fP!")
+check(".html x <blockquote>\n.ihtml y <i>\nhi\n.html x\nnext")
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     src = root / "doc"

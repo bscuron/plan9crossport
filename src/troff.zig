@@ -475,6 +475,11 @@ const Formatter = struct {
     }
     pub fn expandLine(f: *Formatter, input: Str, depth: u8, copy: bool, html_text: bool) !Str {
         if (depth > 32) return error.StringRecursion;
+        const markup = f.html != null and depth == 0 and input.len > 1 and (input[0] == '.' or input[0] == 39) and blk: {
+            var rest = input[1..];
+            const request_name = takeWord(&rest);
+            break :blk eq(request_name, "html") or eq(request_name, "ihtml");
+        };
         if (std.mem.findScalar(u8, input, '\\') == null) return input;
         var s = input;
         var result = Io.Writer.Allocating.init(f.d.a);
@@ -488,6 +493,10 @@ const Formatter = struct {
             }
             const c = s[1];
             s = s[2..];
+            if (markup and c != 'n' and c != '*' and c != '$') {
+                try w.writeByte(c);
+                continue;
+            }
             // htmlroff's getqarg consumes raw runes, before register or
             // string expansion. Leave these arguments for the renderer.
             if (html_text and (c == 'w' or c == 'N' or c == 'h' or c == 'v')) {
@@ -1176,6 +1185,7 @@ const Formatter = struct {
         if (eq(cmd, "tl")) return f.title(line_text);
         const arg = takeWord(&line_text);
         if (f.html) |*html| {
+            if (eq(cmd, "html") or eq(cmd, "ihtml")) return html.request(cmd[0] == 'i', arg, line_text);
             if (eq(cmd, "lf") and arg.len != 0) {
                 const path = takeWord(&line_text);
                 if (line_text.len == 0) {
@@ -1633,7 +1643,7 @@ pub fn htmlRun(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, pr
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var f = Formatter{ .io = io, .root = env.get("PLAN9") orelse try std.fs.path.resolve(a, &.{ try std.process.executableDirPathAlloc(io, a), ".." }), .d = .{ .a = a, .out = out, .mode = .ascii }, .html = .{ .out = out, .program = program } };
+    var f = Formatter{ .io = io, .root = env.get("PLAN9") orelse try std.fs.path.resolve(a, &.{ try std.process.executableDirPathAlloc(io, a), ".." }), .d = .{ .a = a, .out = out, .mode = .ascii }, .html = .{ .a = a, .out = out, .program = program } };
     var args = argv;
     var stdin = false;
     try f.init();
@@ -1664,6 +1674,7 @@ pub fn htmlRun(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, pr
     for (args) |path| try f.file(path, 0);
     if (args.len == 0 or stdin) try f.file("-", 0);
     try f.html.?.space(360);
+    try f.html.?.closeBlocks(0);
     try out.writeByte(10);
     return 0;
 }
@@ -1673,7 +1684,7 @@ test "HTML renderer shares roff strings and escapes Unicode" {
     defer arena.deinit();
     const a = arena.allocator();
     var w = Io.Writer.Allocating.init(a);
-    var f = Formatter{ .io = std.testing.io, .root = ".", .d = .{ .a = a, .out = &w.writer, .mode = .ascii }, .html = .{ .out = &w.writer } };
+    var f = Formatter{ .io = std.testing.io, .root = ".", .d = .{ .a = a, .out = &w.writer, .mode = .ascii }, .html = .{ .a = a, .out = &w.writer } };
     try f.process(".ds X café\n\\*X & test\n", 0);
     try std.testing.expect(std.mem.find(u8, w.written(), "caf&eacute; &amp; test") != null);
 }
