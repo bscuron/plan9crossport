@@ -261,7 +261,19 @@ fn ppmUsage(format: Format) u8 {
     return 1;
 }
 pub const Format = enum { ppm, png, bmp, gif, yuv, jpg };
-pub fn run(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, argv: Args, out: *Io.Writer) !u8 {
+pub fn run(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, argv: Args, out: *Io.Writer) !u8 {
+    return show(format, io, a, env, name, argv, out) catch |err| {
+        if (err != error.BadWindowSize) return err;
+        const newline: Str = switch (format) {
+            .png, .jpg, .gif => "\n",
+            else => "",
+        };
+        std.debug.print("{s}: initdraw failed: muxrpc: unexpected eof{s}", .{ @tagName(format), newline });
+        return 1;
+    };
+}
+
+fn show(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var opt = Options{ .indexed = format == .gif };
     var raw = false;
@@ -272,7 +284,7 @@ pub fn run(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map
     var decode_only = false;
     var quiet = false;
     const viewer = @import("imageview.zig");
-    var size: ?viewer.Size = null;
+    var size: ?viewer.Winsize = null;
     var selected = false;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const flags = args[0][1..];
@@ -285,7 +297,7 @@ pub fn run(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map
                     defer args = args[1..];
                     break :blk args[0];
                 };
-                size = try viewer.Size.parse(val);
+                size = .{ .name = name, .spec = val };
                 break;
             },
             '9' => raw = true,
