@@ -19,11 +19,13 @@ def exercise(case):
         names = {}
         state = x.XInternAtom(d, b"_NET_WM_STATE", 0)
 
-        def create(name, screen=0):
+        def create(name, screen=0, owner=None):
             w = x.XCreateSimpleWindow(d, x.XRootWindow(d, screen), 100 + 290*len(names),
                                       100, 230, 150, 1, 0, 0xeeeeee)
             names[w] = name
             x.XStoreName(d, w, name.encode())
+            if owner is not None:
+                x.XSetTransientForHint(d, w, owner)
             if name == "T":
                 klass = b"probe\0HeldTerm\0"
                 x.XChangeProperty(d, w, 67, 31, 8, 0, klass, len(klass))
@@ -69,10 +71,30 @@ def exercise(case):
         rio = sp.Popen([str(Path(sys.argv[1]).resolve()), "-virtuals", "2", "-term", "true"], cwd=cwd, env=env)
         try:
             time.sleep(.8)
-            create("A")
+            a = create("A")
             b = create("B")
             check("start")
             s.move(1000, 300)
+            if case == "owner-destroy":
+                c = create("C", owner=b)
+                dialog = create("D", owner=a)
+                x.XSetTransientForHint(d, dialog, c)
+                check("changed owner", "C", "ABCD")
+                s.button(2, True)
+                x.XDestroyWindow(d, c)
+                del names[c]
+                check("destroyed", "-", "ABD")
+                s.move(1140, 300)
+                s.button(2, False)
+                # nofocus restores B without raising it above D in
+                # the client list used by subsequent Alt-Tab presses.
+                check("released", "B", "ABD")
+                for expected in "ABD":
+                    tab()
+                    check("tab", expected, "ABD")
+                assert rio.poll() is None
+                print(case, "passed", flush=True)
+                return
             if case in ("menu-unmap", "menu-withdraw", "sweep-unmap", "sweep-withdraw"):
                 sweeping = case.startswith("sweep")
                 if sweeping:
@@ -175,6 +197,6 @@ def exercise(case):
                 rio.wait(timeout=5)
 
 
-for case in sys.argv[2:] or ("before", "after", "dual", "sweep", "terminal", "desktop", "hide",
+for case in sys.argv[2:] or ("before", "after", "owner-destroy", "dual", "sweep", "terminal", "desktop", "hide",
                               "menu-unmap", "menu-withdraw", "sweep-unmap", "sweep-withdraw"):
     exercise(case)
