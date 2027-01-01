@@ -68,4 +68,13 @@ test "devdraw preserves negative row padding and consumes one compressed transfe
     }
     try d.writeDraw(w.buffered());
     try t.expectEqualStrings("firstagain", try d.readDraw(10));
+
+    // The named attachment still owns the packed scanlines after the
+    // original wire ID goes away, including the extra byte on each row.
+    try d.writeDraw("N\x01\x00\x00\x00\x01\x04tile" ++
+        "n\x02\x00\x00\x00\x04tile" ++
+        "f\x01\x00\x00\x00");
+    try d.unloadImage(2, image);
+    try t.expectEqualStrings("firsagai", image.data);
+    try t.expectEqualStrings("tn", image.padding);
 }
