@@ -834,6 +834,37 @@ test "libhtml build diagnostics validate the result and report empty framesets" 
     try t.expectError(error.InvalidItems, parseDocument(t.allocator, "<img src=x width=10000>", "", .utf8, options));
 }
 
+test "libhtml level two build diagnostics follow the consumed tokens and state" {
+    const t = std.testing;
+    var output = std.Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    const options = ParseOptions{ .debug_build = &output.writer, .trace_tokens = true };
+    var doc = try parseDocument(t.allocator, "<title>title</title><!-- x --><P id=x title='a &amp; b' id=y other=z>" ++
+        "Hi &amp; bye</p><x></x><script>x<!a\ny</script>", "", .utf8, options);
+    defer doc.deinit();
+    try t.expectEqualStrings("build: curstate 4000000, token <title>\n" ++
+        "build: curstate 4000000, token </title>\n" ++
+        "build: curstate 4000000, token <p id=y title=a & b id=x>\n" ++
+        "build: curstate 84000000, token 'Hi & bye'\n" ++
+        "build: curstate 4000000, token </p>\n" ++
+        "build: curstate c4000000, token <?>\n" ++
+        "build: curstate c4000000, token <?>\n" ++
+        "build: curstate c4000000, token <script>\n" ++
+        "build: curstate c4000000, token 'xy'\n" ++
+        "build: curstate c4000000, token </script>\n" ++
+        "getitems returning:\nbrk(0) Text 'Hi & bye', fnt=2, fg=0 w=0, h=0, a=0, anchor=0\n", output.writer.buffered());
+}
+
+test "libhtml plain text build trace uses one token per literal line" {
+    const t = std.testing;
+    var output = std.Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    var doc = try parseDocument(t.allocator, "a\r\nb\tc", "", .utf8, .{ .debug_build = &output.writer, .trace_tokens = true, .media = .plain });
+    defer doc.deinit();
+    try t.expect(std.mem.startsWith(u8, output.writer.buffered(), "build: curstate 0, token 'a\n'\n" ++
+        "build: curstate 80000000, token 'b\tc'\ngetitems returning:\n"));
+}
+
 test "libhtml printitems preserves the reference diagnostic format" {
     const t = std.testing;
     var doc = try parsehtml(t.allocator, "<b>Hi</b><hr size=4 width=20%>", "", .utf8);

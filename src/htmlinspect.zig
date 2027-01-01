@@ -75,6 +75,59 @@ fn itemBody(out: *Writer, item: *const h.Item) Writer.Error!void {
     }
 }
 
+fn trimPartialRune(bounded: *Writer) void {
+    var start = bounded.end;
+    while (start > 0 and bounded.buffer[start - 1] & 0xc0 == 0x80) start -= 1;
+    if (start > 0 and !@import("utf.zig").fullrune(bounded.buffer[start - 1 .. bounded.end])) bounded.end = start - 1;
+}
+
+// lex.c discards unknown attribute names and prepends recognized attributes.
+const attribute_names = "abbr accept-charset access-key action align alink alt archive axis background bgcolor border " ++
+    "cellpadding cellspacing char charoff charset checked cite class classid clear code codebase codetype " ++
+    "color cols colspan compact content coords data datetime declare defer dir disabled enctype face for " ++
+    "frame frameborder headers height href hreflang hspace http-equiv id ismap label lang link longdesc " ++
+    "marginheight marginwidth maxlength media method multiple name nohref noresize noshade nowrap object " ++
+    "onblur onchange onclick ondblclick onfocus onkeypress onkeyup onload onmousedown onmousemove " ++
+    "onmouseout onmouseover onmouseup onreset onselect onsubmit onunload profile prompt readonly rel rev " ++
+    "rows rowspan rules scheme scope scrolling selected shape size span src standby start style summary " ++
+    "tabindex target text title type usemap valign value valuetype version vlink vspace width";
+
+fn attributeName(key: Str) ?Str {
+    var names = std.mem.tokenizeScalar(u8, attribute_names, ' ');
+    while (names.next()) |name| if (std.ascii.eqlIgnoreCase(key, name)) return name;
+    return null;
+}
+
+const html = @import("html.zig");
+
+fn tokenBody(out: *Writer, tok: html.Item, attrs: []const html.Attributes.Entry) Writer.Error!void {
+    if (tok.kind == .text) return out.print("'{s}'", .{if (tok.text.len == 0) "<nil>" else tok.text});
+    const name = h.tagName(tok);
+    try out.writeAll(if (name != null and tok.kind == .end) "</" else "<");
+    try out.writeAll(name orelse "?");
+    var i = attrs.len;
+    while (i != 0) {
+        i -= 1;
+        const attr = attrs[i];
+        const key = attributeName(attr.key) orelse continue;
+        try out.print(" {s}", .{key});
+        if (attr.string()) |value| try out.print("={s}", .{value});
+    }
+    try out.writeByte('>');
+}
+
+pub fn traceToken(out: *Writer, state: u32, arena: std.mem.Allocator, input: html.Item, terminated: bool) !void {
+    var tok = input;
+    if (tok.kind == .text) tok.text = try tok.decodeText(arena, terminated);
+    var attrs: std.ArrayList(html.Attributes.Entry) = .empty;
+    var iter = tok.attributes();
+    while (iter.next()) |attr| try attrs.append(arena, attr);
+    var buf: [1998]u8 = undefined; // %T uses the same buffer limit as %I
+    var bounded = Writer.fixed(&buf);
+    tokenBody(&bounded, tok, attrs.items) catch trimPartialRune(&bounded);
+    try out.print("build: curstate {x}, token {s}\n", .{ state, bounded.buffered() });
+}
+
 fn printItem(out: *Writer, item: *const h.Item) Writer.Error!void {
     // The original %I formatter leaves two bytes free in its 2000-byte buffer.
     var buf: [1998]u8 = undefined;
@@ -82,9 +135,7 @@ fn printItem(out: *Writer, item: *const h.Item) Writer.Error!void {
     itemBody(&bounded, item) catch {
         // snprint stops at a rune boundary. The next call can still
         // write ASCII into the bytes left by an incomplete rune.
-        var start = bounded.end;
-        while (start > 0 and buf[start - 1] & 0xc0 == 0x80) start -= 1;
-        if (start > 0 and !@import("utf.zig").fullrune(buf[start - 1 .. bounded.end])) bounded.end = start - 1;
+        trimPartialRune(&bounded);
     };
     if (item.data == .float or item.data == .float_table)
         bounded.writeAll("\n\t") catch {};

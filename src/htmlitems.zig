@@ -1306,15 +1306,18 @@ const Builder = struct {
 // Unknown closing names receive Notfound in lex.c, the same token as
 // unknown opening names. Only the tags in its HTML vocabulary carry RBRA.
 fn isClosingTag(tok: Token) bool {
-    if (tok.kind != .end) return false;
+    return tok.kind == .end and tagName(tok) != null;
+}
+
+pub fn tagName(tok: Token) ?Str {
     const names = "a abbr acronym address applet area b base basefont bdo big blink blockquote body bq br button " ++
         "caption center cite code col colgroup dd del dfn dir div dl dt em fieldset font form frame frameset " ++
         "h1 h2 h3 h4 h5 h6 head hr html i iframe img input ins isindex kbd label legend li link map menu meta " ++
         "nobr noframes noscript object ol optgroup option p param pre q s samp script select small span strike " ++
         "strong style sub sup table tbody td textarea tfoot th thead title tr tt u ul var";
     var tags = std.mem.tokenizeScalar(u8, names, ' ');
-    while (tags.next()) |name| if (tok.is(name)) return true;
-    return false;
+    while (tags.next()) |name| if (tok.is(name)) return name;
+    return null;
 }
 
 fn heading(tok: Token) ?u8 {
@@ -1515,12 +1518,14 @@ pub const ParseOptions = struct {
     targets: ?*TargetMap = null,
     /// Send the level-one dbgbuild checks and item dump to this writer.
     debug_build: ?*std.Io.Writer = null,
+    /// Include build state and tokens in debug_build, like dbgbuild = 2.
+    trace_tokens: bool = false,
 };
 
 /// Like parsehtml in libhtml, keep the original media type in Docinfo and
 /// use literal line handling for every type other than TextHtml.
 pub fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: html.Encoding, options: ParseOptions) !Docinfo {
-    var doc = try buildDocument(allocator, data, src, encoding, options.targets, options.media);
+    var doc = try buildDocument(allocator, data, src, encoding, options);
     errdefer doc.deinit();
     if (options.debug_build) |out| {
         if (!try html.validitems(out, doc.items)) return error.InvalidItems;
@@ -1531,8 +1536,10 @@ pub fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding
     return doc;
 }
 
-fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: html.Encoding, targets: ?*TargetMap, media: MediaType) !Docinfo {
-    var doc = Docinfo{ .arena = .init(allocator), .src = undefined, .base = undefined, .chset = encoding, .mediatype = media, .targets = .init(allocator), .shared_targets = targets };
+fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: html.Encoding, options: ParseOptions) !Docinfo {
+    const trace = if (options.trace_tokens) options.debug_build else null;
+    const media = options.media;
+    var doc = Docinfo{ .arena = .init(allocator), .src = undefined, .base = undefined, .chset = encoding, .mediatype = media, .targets = .init(allocator), .shared_targets = options.targets };
     errdefer doc.deinit();
     const a = doc.arena.allocator();
     doc.src = try a.dupe(u8, src);
@@ -1544,7 +1551,15 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         b.state = 0;
         b.literal = true;
         b.fonts.push(3);
-        try b.literalText(normalized);
+        // getplaindata emits one token per line, including the newline.
+        var rest = normalized;
+        while (rest.len != 0) {
+            const end = if (std.mem.findScalar(u8, rest, '\n')) |i| i + 1 else rest.len;
+            const line = rest[0..end];
+            if (trace) |out| try @import("htmlinspect.zig").traceToken(out, b.state, a, .{ .kind = .text, .text = line, .raw = true }, false);
+            try b.literalText(line);
+            rest = rest[end..];
+        }
         doc.items = b.first;
         return doc;
     }
@@ -1552,6 +1567,21 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
     var previous: ?Token = null;
     while (scan.next()) |raw| {
         const tok = try raw.decodeAttributes(a);
+        if (trace) |out| {
+            // getscriptdata emits a single token across skipped declarations.
+            // The borrowed scanner can return several slices of that token.
+            if (!tok.raw or previous == null or !previous.?.raw) {
+                var shown = tok;
+                if (tok.raw and scan.script != null) {
+                    var ahead = scan;
+                    var joined: std.ArrayList(u8) = .empty;
+                    try joined.appendSlice(a, tok.text);
+                    while (ahead.script != null) try joined.appendSlice(a, ahead.next().?.text);
+                    shown.text = joined.items;
+                }
+                try @import("htmlinspect.zig").traceToken(out, b.state, a, shown, scan.rest.len != 0);
+            }
+        }
         defer previous = raw;
         const open = tok.kind == .start;
         if (tok.kind == .text) {
