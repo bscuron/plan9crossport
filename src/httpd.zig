@@ -64,28 +64,112 @@ fn writeUrl(out: *Io.Writer, s: Str, offset: usize) !usize {
     }
     return count;
 }
+
+const markup = [_]struct { u21, Str }{
+    .{ '"', "&quot;" }, .{ '&', "&amp;" }, .{ '<', "&lt;" }, .{ '>', "&gt;" },
+};
+
+/// httpunesc.c uses the case-sensitive libhttpd escape table and accepts
+/// numeric escapes with exactly three bytes between '#' and ';'.
 pub fn httpunesc(a: Alloc, s: Str) !Str {
-    return @import("html.zig").decode(a, s, .utf8);
+    var rest = std.mem.sliceTo(s, 0);
+    var out = Io.Writer.Allocating.init(a);
+    errdefer out.deinit();
+    decode: while (rest.len != 0) {
+        var c = rest[0];
+        if (c == '&') {
+            if (rest.len >= 6 and rest[1] == '#' and rest[5] == ';') {
+                const n = @import("strtol.zig").atoi(rest[2..5]);
+                c = @truncate(@as(u32, @bitCast(n)));
+                if (c == 0) break;
+                if (n < 128 or (n >= 161 and n <= 255)) {
+                    if (n < 128) try out.writer.writeByte(c) else try utf.write(&out.writer, c);
+                    rest = rest[6..];
+                    continue;
+                }
+                // Out-of-table numbers fall through to the byte copy
+                // with c already replaced and the suffix still pending.
+            } else {
+                for (markup) |entry| {
+                    if (std.mem.startsWith(u8, rest, entry[1])) {
+                        try out.writer.writeByte(@intCast(entry[0]));
+                        rest = rest[entry[1].len..];
+                        continue :decode;
+                    }
+                }
+                for (entities, 161..) |name, value| {
+                    if (std.mem.startsWith(u8, rest, name)) {
+                        try utf.write(&out.writer, @intCast(value));
+                        rest = rest[name.len..];
+                        continue :decode;
+                    }
+                }
+            }
+        }
+        try out.writer.writeByte(c);
+        rest = rest[1..];
+    }
+    return out.toOwnedSlice();
 }
+
+fn httpName(r: u21) ?Str {
+    if (r >= 161 and r <= 255) return entities[r - 161];
+    for (markup) |entry| if (r == entry[0]) return entry[1];
+    return switch (r) {
+        'Δ' => "CAP-DELTA",
+        'α' => "ALPHA",
+        'β' => "BETA",
+        'δ' => "DELTA",
+        'ε' => "EPSILON",
+        'θ' => "THETA",
+        'μ' => "MU",
+        'π' => "PI",
+        'τ' => "TAU",
+        'χ' => "CHI",
+        '←' => "<-",
+        '↑' => "^",
+        '→' => "->",
+        '↓' => "v",
+        '≠' => "!=",
+        '≤' => "<=",
+        else => null,
+    };
+}
+
+/// Plan 9 %H converts unmapped runes to a single byte before fmtstrcpy.
+/// Use a Unicode-preserving escaper for untrusted HTML.
 pub fn httpfmt(out: *Io.Writer, s: Str) !void {
+    var buf: [Hio.size * 2]u8 = undefined;
+    var n: usize = 0;
     var rest = s;
     while (utf.decode(rest)) |r| {
-        if (r.value >= 161 and r.value <= 255) {
-            try out.writeAll(entities[r.value - 161]);
-        } else switch (r.value) {
-            '"' => try out.writeAll("&quot;"),
-            '&' => try out.writeAll("&amp;"),
-            '<' => try out.writeAll("&lt;"),
-            '>' => try out.writeAll("&gt;"),
-            else => try utf.write(out, r.value),
+        if (r.value == 0 or n >= buf.len - 8) break;
+        if (httpName(r.value)) |name| {
+            @memcpy(buf[n..][0..name.len], name);
+            n += name.len;
+        } else {
+            buf[n] = @truncate(r.value);
+            n += 1;
         }
+        rest = rest[r.width..];
+    }
+    try utf.writeFmtString(out, buf[0..n]);
+}
+
+fn escapeDiagnostic(out: *Io.Writer, s: Str) !void {
+    var rest = s;
+    while (utf.decode(rest)) |r| {
+        if (r.value == 0) break;
+        const name = if (r.value < 256) httpName(r.value) else null;
+        if (name) |entity| try out.writeAll(entity) else try utf.write(out, r.value);
         rest = rest[r.width..];
     }
 }
 /// The original hparsequery prepends pairs to a list, so later keys come first.
 pub fn hparsequery(a: Alloc, source: Str) ![]Query {
-    const begin = if (std.mem.findScalarLast(u8, source, '?')) |i| i + 1 else 0;
-    const text = try a.dupe(u8, source[begin..]);
+    const search = std.mem.sliceTo(source, 0);
+    const begin = if (std.mem.findScalarLast(u8, search, '?')) |i| i + 1 else 0;
+    const text = try a.dupe(u8, search[begin..]);
     defer a.free(text);
     std.mem.replaceScalar(u8, text, '+', ' ');
     var pairs: std.ArrayList(Query) = .empty;
@@ -601,7 +685,7 @@ pub const HttpReq = struct {
     fn reject(req: *HttpReq, out: *Io.Writer, stamp: u32, reason: HReason, detail: Str) !HttpReq {
         var escaped = Io.Writer.Allocating.init(req.arena.allocator());
         defer escaped.deinit();
-        try httpfmt(&escaped.writer, detail);
+        try escapeDiagnostic(&escaped.writer, detail);
         try failureReply(out, stamp, reason, escaped.written(), if (req.isHttp11()) "" else keep_alive_header, std.mem.eql(u8, req.meth, "HEAD"));
         return error.InvalidRequest;
     }
@@ -1404,4 +1488,64 @@ test "libhttpd hbodypush checks coding lists before consuming payload" {
     try t.expectEqual(2, try hbuflen(&body, body.pos));
     try t.expectError(error.InvalidOffset, hbuflen(&body, 3));
     try t.expectEqual('X', in.getc().?);
+}
+
+test "libhttpd unescape uses exact table spellings and three-byte lib9 numbers" {
+    const t = std.testing;
+    for ([_]struct { Str, Str }{
+        .{ "&lt;&amp;&quot;&apos;&gt;&nbsp;&Aacute;&aacute;&euro;&copy;", "<&\"&apos;>&nbsp;Áá&euro;&copy;" },
+        .{ "&#1234;&#123;&#169;&copy;&215;&247;&times;&nbsp;", "&#1234;{©&copy;×÷&times;&nbsp;" },
+        .{ "&#123;&#061;&#065;&#038;&#099;end", "{15\x03" },
+        .{ "a&#x61;b", "a" },
+        .{ "a&#-01;b", "a\xffb" },
+        .{ "&#128;&#160;&#161;&#215;&#255;&#256;end", "\x80#128;\xa0#160;¡×ÿ" },
+        .{ "λ\xff\x01\r\n\x00gone", "λ\xff\x01\r\n" },
+    }) |case| {
+        const result = try httpunesc(t.allocator, case[0]);
+        defer t.allocator.free(result);
+        try t.expectEqualStrings(case[1], result);
+    }
+}
+
+test "libhttpd percent H and U have distinct rune handling" {
+    const t = std.testing;
+    var buf: [256]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try httpfmt(&out, "aλπ≤Δαβδεθμτχ←↑→↓≠中❤𝄞");
+    try t.expectEqualStrings("a�PI<=CAP-DELTAALPHABETADELTAEPSILONTHETAMUTAUCHI<-^->v!=-d\x1e", out.buffered());
+    out.end = 0;
+    try httpfmt(&out, "<&\"é×÷>Ārest");
+    try t.expectEqualStrings("&lt;&amp;&quot;&eacute;&215;&247;&gt;", out.buffered());
+    out.end = 0;
+    try hurlfmt(&out, "λπ≤Δ中❤𝄞");
+    try t.expectEqualStrings("%3bb%3c0%2264%394%4e2d%2764%1d11e", out.buffered());
+    out.end = 0;
+    try escapeDiagnostic(&out, "<&λ←Ā");
+    try t.expectEqualStrings("&lt;&amp;λ←Ā", out.buffered());
+}
+
+test "libhttpd query parser stops at NUL before finding the final query separator" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const result = try hparsequery(arena.allocator(), "?first=1?a+b=A+B&a=%E9&bad&dup=1&dup=2&tail\x00?ignored=1");
+    try t.expectEqual(4, result.len);
+    for (result, [_]Str{ "dup", "bad&dup", "a", "a b" }, [_]Str{ "2", "1", "é", "A B" }) |entry, key, value| {
+        try t.expectEqualStrings(key, entry.key);
+        try t.expectEqualStrings(value, entry.value);
+    }
+    const more = try hparsequery(arena.allocator(), "?foo=1&a+b=%2B&=val&empty=&x=%00hidden&bad=%E9%ZZ");
+    for (more, [_]Str{ "bad", "x", "empty", "", "a b", "foo" }, [_]Str{ "é", "", "", "val", "+", "1" }) |entry, key, value| {
+        try t.expectEqualStrings(key, entry.key);
+        try t.expectEqualStrings(value, entry.value);
+    }
+}
+
+test "libhttpd percent H stops after the final complete entity" {
+    var out = Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    const input: [14000]u8 = @splat('&');
+    try httpfmt(&out.writer, &input);
+    try std.testing.expectEqual(65530, out.written().len);
+    try std.testing.expect(std.mem.endsWith(u8, out.written(), "&amp;&amp;"));
 }
