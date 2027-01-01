@@ -657,6 +657,15 @@ fn byteChannels(chan: u32) bool {
     return true;
 }
 
+fn missingRgb(chan: u32) u32 {
+    if (hasChannel(chan, 3) or hasChannel(chan, 5)) return 0;
+    var mask: u32 = 0;
+    if (!hasChannel(chan, 0)) mask |= 0xff000000;
+    if (!hasChannel(chan, 1)) mask |= 0x00ff0000;
+    if (!hasChannel(chan, 2)) mask |= 0x0000ff00;
+    return mask;
+}
+
 const map_pad = draw.strtochan("m8x8");
 const pad_map = draw.strtochan("x8m8");
 
@@ -769,6 +778,12 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
     // live storage even when its source overlaps the output.
     const live_copy = source_alias and boolean_copy and !full_mask;
     const convert_grey = hasChannel(dst.chan, 3) and !hasChannel(src.chan, 3);
+    // _imgtorgba initializes absent colors to 0xaa for solid tiles.
+    // When readbyte points directly into a finite byte-aligned image,
+    // missing channel shifts are zero, so they select the first byte.
+    // Expanded scanlines (including conversion to grey) use zero.
+    const solid = solid_fill or solid_masked;
+    const missing = if (src.depth >= 8 and (solid or (!src.repl and !convert_grey and byteChannels(src.chan)))) missingRgb(src.chan) else 0;
     const use_alpha = if (stencil) |m| alphaChannel(m.chan) else false;
     // GREY1 aligned copies read the mask in byte traversal order.
     // readbyte also uses a finite alpha mask directly when the source
@@ -801,7 +816,11 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
             // C buffers the current row before composing. Keep the
             // snapshot for same-row reads and observe earlier writes
             // when a replicated source wraps onto another row.
-            const s = palette_color orelse if (packed_tile) |bits|
+            const s = palette_color orelse if (missing != 0) blk: {
+                const pixel = src.pixel(source_point);
+                const fill = if (solid) 0xaaaaaaaa else (pixel & 255) * 0x01010101;
+                break :blk decode(src.chan, pixel) | (missing & fill);
+            } else if (packed_tile) |bits|
                 decode(src.chan, bits)
             else if (source_alias and src.repl and source_point.y != y)
                 source.rgba(source_point)
@@ -843,6 +862,50 @@ test "RGB16 blends narrow raw RGBA components to bytes before repacking" {
         rgba.put(draw.ZP, 0x48ffb66d);
         try memimagedraw(rgba, r, rgb, draw.ZP, stencil, draw.ZP, .DoverS);
         try std.testing.expectEqual(([_]u32{ 0xc7530fff, 0xa43cf7d7 })[i], rgba.pixel(draw.ZP));
+    }
+}
+
+test "missing source RGB components match C solid, expanded and direct reads" {
+    const a = std.testing.allocator;
+    const r = draw.Rect(0, 0, 16, 2);
+    var mask = try Image.init(a, r, draw.GREY1);
+    defer mask.deinit();
+    @memcpy(mask.data, &[_]u8{ 0x53, 0xba, 0x62, 0x55 });
+    var grey = try Image.init(a, r, draw.GREY8);
+    defer grey.deinit();
+    grey.fill(0xbbbbbbff);
+
+    // C unloadmemimage bytes for every operator and mask combination.
+    const names = [_][]const u8{ "r8", "g8", "b8", "a8", "x8", "r8g8", "r8b8", "a8r8", "r8a8" };
+    const checksums = [_]u32{ 0x1c7c0695, 0xbbe49ee4, 0xde1df9d2, 0x80dc6831, 0x06a0c76e, 0x0697850b, 0x7252a09a, 0x42f9a2a5, 0x7f21500e };
+    for (names, checksums) |name, expected| {
+        var crc = std.hash.Crc32.init();
+        for ([_]u32{ draw.RGB16, draw.GREY8, draw.RGBA32 }) |chan| {
+            var dst = try Image.init(a, r, chan);
+            defer dst.deinit();
+            for ([_]R{ draw.Rect(0, 0, 1, 1), draw.Rect(0, 0, 7, 2), r }, 0..) |bounds, kind| {
+                var src = try Image.init(a, bounds, draw.strtochan(name));
+                defer src.deinit();
+                for (src.data, 0..) |*byte, i| {
+                    if (kind == 0) {
+                        byte.* = 255;
+                    } else if (src.depth == 16 and alphaChannel(src.chan)) {
+                        const alpha_offset: usize = if (name[0] == 'a') 1 else 0;
+                        byte.* = if (i % 2 == alpha_offset) 192 else @intCast((i * 57 + 81) % 193);
+                    } else byte.* = @truncate(i * 57 + 81);
+                }
+                src.repl = kind < 2;
+                src.clipr = r;
+                for ([_]?Image{ null, mask, grey }) |stencil| {
+                    for (0..12) |op| {
+                        for (dst.data, 0..) |*byte, i| byte.* = if (chan == draw.RGBA32 and i % 4 == 0) 255 else @truncate(13 + i * 45);
+                        try memimagedraw(dst, r, src, draw.ZP, stencil, draw.ZP, @fromBackingInt(@intCast(op)));
+                        crc.update(dst.data);
+                    }
+                }
+            }
+        }
+        try std.testing.expectEqual(expected, crc.final());
     }
 }
 
