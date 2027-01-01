@@ -5175,8 +5175,13 @@ const View = struct {
         if (!editing_tag or (w != null and lo < w.?.name_len)) {
             if (std.mem.indexOfAny(u8, insert, "\r\n") != null) return;
         }
+        const paste_tag = editing_tag and (k == 22 or k == 0xf100 + 'v');
+        if (paste_tag and insert.len == 0) return;
+        const suffix = paste_tag and v.header == null and lo >= w.?.bar();
         try v.changeEntry(w, lo, hi, insert);
-        if (editing_tag and (k == 22 or k == 0xf100 + 'v')) dot.* = .{ .start = lo, .end = v.cursor };
+        // winsettag1 shifts both endpoints when Undo/Redo changes the
+        // menu before the bar. changeEntry already relocated the caret.
+        if (paste_tag) dot.* = .{ .start = if (suffix) v.cursor -| insert.len else lo, .end = v.cursor };
     }
     fn cursorLeft(text: Str, pos: usize) usize {
         return if (pos >= 2 and eq(text[pos - 2 .. pos], "\r\n")) pos - 2 else previous(text, pos);
@@ -5353,7 +5358,7 @@ const View = struct {
         const keyboard = @import("keyboard.zig");
         if (v.buttons & 7 != 0 and (k == keyboard.Kctl or k == keyboard.Kalt)) {
             const button: u32 = if (k == keyboard.Kctl) 2 else 4;
-            if (v.buttons & 1 != 0 and (v.anchor != null or v.tagging)) return v.mouseChord(button);
+            if (v.buttons & 1 != 0 and (v.anchor != null or v.tagging)) return v.mouseChord(v.buttons | button);
             // An opposite modifier cancels an in-progress execute or lookup.
             const point = v.pointer orelse return;
             const m = XWindow.Mouse{ .x = point.x, .y = point.y, .buttons = v.buttons | button, .time = 0 };
@@ -6238,7 +6243,13 @@ const View = struct {
         defer f.deinit();
         v.sweep.?.point = advance(w.doc.body.items, w.origin, f.charOfPoint(draw.Pt(m.x, m.y)));
     }
-    fn mouseChord(v: *View, button: u32) !void {
+    fn mouseChord(v: *View, buttons: u32) !void {
+        // textselect gives button 2 priority when both are down.
+        // Modifier taps are mouse operations for the event file too.
+        const button: u32 = if (buttons & 2 != 0) 2 else 4;
+        const prior = v.host.event_origin;
+        v.host.event_origin = 'M';
+        defer v.host.event_origin = prior;
         v.saved_pointer = null;
         const w = v.activeWindow();
         v.chord = true;
@@ -6262,11 +6273,7 @@ const View = struct {
             const dot = if (v.header) |index| &v.host.headers[index].dot else &(w orelse return).tag_dot;
             if (button == 2) {
                 if (dot.start != dot.end) try v.editEntry(w, 24);
-            } else {
-                const start = dot.start;
-                try v.editEntry(w, 22);
-                dot.start = @min(start, dot.end);
-            }
+            } else try v.editEntry(w, 22);
             return;
         }
         const owner = w orelse return;
@@ -6345,6 +6352,7 @@ const View = struct {
         if (m.shift) m.buttons &= ~@as(u32, 3);
         // A button held over empty space can start a gesture on entering
         // a Text. A release while still over empty space does nothing.
+        const buttons_changed = m.buttons != v.buttons;
         const pressed = if (v.empty_press) m.buttons else m.buttons & ~v.buttons;
         v.empty_press = false;
         v.click_time = if (pressed == 1) m.time else null;
@@ -6383,8 +6391,11 @@ const View = struct {
         if (m.buttons == 0) {
             v.chord_op = 0;
             v.chord_change = null;
-        } else if (m.buttons & 1 != 0 and pressed & 6 != 0 and (v.anchor != null or v.tagging)) {
-            return v.mouseChord(if (pressed & 2 != 0) 2 else 4);
+        } else if (m.buttons & 1 != 0 and m.buttons & 6 != 0 and (v.anchor != null or v.tagging)) {
+            // Releasing one button can reveal another held chord. Motion
+            // without a button change must not restart a reversed chord.
+            if (!buttons_changed) return;
+            return v.mouseChord(m.buttons);
         } else if (v.chord_op != 0) return;
         if (pressed & 24 != 0) {
             // A wheel changes the button mask, ending frselect. Ignore
@@ -7167,6 +7178,77 @@ test "Acme cuts a held B1 drag even when B2 delivers the first motion" {
     try t.expectEqualStrings(text, w.doc.body.items);
 }
 
+test "Acme chord changes follow the held buttons, including releases and modifier taps" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const w = try v.newWindow();
+    try w.replace(&h, zero, "word");
+    w.doc.saved_revision = w.doc.revision;
+    w.doc.dirty = false;
+    const y = v.bodyArea(0, w).min.y + 1;
+    try v.mouse(.{ .buttons = 1, .x = View.gutter, .y = y, .time = 1 });
+    try v.mouse(.{ .buttons = 1, .x = 200, .y = y, .time = 2 });
+    try v.mouse(.{ .buttons = 3, .x = 200, .y = y, .time = 3 });
+    try t.expectEqualStrings("", w.doc.body.items);
+    // In textselect the middle button wins while all three are down.
+    try v.mouse(.{ .buttons = 7, .x = 200, .y = y, .time = 4 });
+    try t.expectEqualStrings("", w.doc.body.items);
+    try v.mouse(.{ .buttons = 5, .x = 200, .y = y, .time = 5 });
+    try t.expectEqualStrings("word", w.doc.body.items);
+    try t.expect(!w.modified());
+    try t.expectEqual(Range{ .start = 0, .end = 4 }, w.dot);
+    // Motion at the same mask must not initiate another edit after undo.
+    try v.mouse(.{ .buttons = 5, .x = 190, .y = y, .time = 6 });
+    try t.expect(!w.modified());
+    try v.mouse(.{ .buttons = 3, .x = 190, .y = y, .time = 7 });
+    try v.keyboardInput(@import("keyboard.zig").Kalt);
+    try t.expectEqualStrings("", w.doc.body.items);
+    try v.mouse(.{ .buttons = 0, .x = 190, .y = y, .time = 8 });
+    try t.expect(v.sweep == null);
+    try t.expectEqual(0, h.active_commands);
+}
+
+test "Acme row, column and file tag chords cut and paste locally without body undo" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const w = try v.newWindow();
+    try w.replace(&h, zero, "untouched");
+    const revision = w.doc.revision;
+    for ([_]View.Band{ .row, .column, .file }, 0..) |band, i| {
+        const rect = v.area(0, band, w);
+        const x = rect.max.x - 5;
+        const y = rect.min.y + 2;
+        const original = try a.dupe(u8, if (i == 2) w.tag.items[w.bar()..] else h.headers[i].contents(i));
+        defer a.free(original);
+        try v.clip.write(a, "λabc");
+        for ([_]u32{ 1, 5, 1 }, 0..) |buttons, j| try v.mouse(.{ .buttons = buttons, .x = x, .y = y, .time = @intCast(1000 * i + j) });
+        try v.clip.write(a, "replacement");
+        try v.mouse(.{ .buttons = 5, .x = x, .y = y, .time = @intCast(1000 * i + 3) });
+        const after = if (i == 2) w.tag.items else h.headers[i].contents(i);
+        const dot = if (i == 2) w.tag_dot else h.headers[i].dot;
+        try t.expectEqualStrings("λabc", after[dot.start..dot.end]);
+        for ([_]u32{ 1, 3, 1, 0 }, 0..) |buttons, j| try v.mouse(.{ .buttons = buttons, .x = x, .y = y, .time = @intCast(1000 * i + 4 + j) });
+        try t.expectEqualStrings("λabc", try v.clip.read(a));
+        try t.expectEqualStrings(original, if (i == 2) w.tag.items[w.bar()..] else h.headers[i].contents(i));
+        try t.expectEqualStrings("untouched", w.doc.body.items);
+        try t.expectEqual(revision, w.doc.revision);
+    }
+}
+
 test "Acme double-click selection and button chords use the active buffer and detached clipboard" {
     const t = std.testing;
     const a = t.allocator;
@@ -7207,6 +7289,14 @@ test "Acme double-click selection and button chords use the active buffer and de
     try t.expectEqual(rev, w.doc.revision);
     try t.expectEqual(rev + 1, w.doc.changes.items.len);
     for ([_]u32{ 1, 5, 1, 5, 1, 0 }, 0..) |buttons, i| try v.mouse(.{ .buttons = buttons, .x = 18, .y = 3, .time = @intCast(2100 + 10 * i) });
+    try t.expectEqualStrings("λabc" ++ View.row_text, h.headers[0].contents(0));
+    // An empty snarf buffer must not erase the selected text.
+    try v.clip.write(a, "");
+    try v.mouse(.{ .buttons = 1, .x = View.gutter, .y = 3, .time = 3000 });
+    const end = View.gutter + try font.stringWidth("λabc") + 1;
+    try v.mouse(.{ .buttons = 1, .x = end, .y = 3, .time = 3001 });
+    try t.expect(h.headers[0].dot.start != h.headers[0].dot.end);
+    try v.mouse(.{ .buttons = 5, .x = end, .y = 3, .time = 3002 });
     try t.expectEqualStrings("λabc" ++ View.row_text, h.headers[0].contents(0));
 }
 
@@ -10246,7 +10336,9 @@ test "Acme modifier taps chord during a held selection and never start Execute" 
     try w.replace(&h, zero, "abc");
     try v.mouse(.{ .buttons = 1, .x = View.gutter, .y = y, .time = 1 });
     try v.mouse(.{ .buttons = 1, .x = 200, .y = y, .time = 2 });
+    w.readers = 1;
     try v.keyboardInput(keyboard.Kctl);
+    try t.expectEqualStrings("MD0 3 0 0 \n", w.events.items);
     try t.expectEqualStrings("abc", try v.clip.read(a));
     try t.expectEqualStrings("", w.doc.body.items);
     try v.mouse(.{ .buttons = 1, .primary = 2, .x = 202, .y = y, .time = 3 });
