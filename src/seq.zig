@@ -17,9 +17,11 @@ const Sequence = struct {
 
     fn next(seq: *Sequence) ?f64 {
         const v = seq.value;
-        if (if (seq.step > 0) v > seq.last else v < seq.last) return null;
+        // Keep the original comparisons: NaN fails both bounds, and
+        // a NaN step takes the descending branch for its first value.
+        if (!(if (seq.step > 0) v <= seq.last else v >= seq.last)) return null;
         seq.value += seq.step;
-        if (seq.value == v) seq.value = std.math.copysign(std.math.inf(f64), seq.step);
+        if (seq.value == v) seq.value = std.math.nan(f64);
         return v;
     }
 
@@ -40,15 +42,21 @@ const Sequence = struct {
     }
 };
 
-const atof = @import("atof.zig").atof;
+fn atof(text: Str) f64 {
+    const s = std.mem.trimStart(u8, text, &std.ascii.whitespace);
+    const sign = s.len > 0 and (s[0] == '+' or s[0] == '-');
+    if (std.ascii.startsWithIgnoreCase(s[@intFromBool(sign)..], "inf"))
+        return if (s[0] == '-') -std.math.inf(f64) else std.math.inf(f64);
+    return @import("atof.zig").atof(s);
+}
 
 pub fn run(argv: Args, out: *Writer) !u8 {
     var args = argv;
     var constant = false;
     var format: ?Format = null;
-    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+    options: while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const rest = args;
         const flag = args[0];
-        if (flag[1] != 'w' and flag[1] != 'f' and !std.mem.eql(u8, flag, "--")) break;
         args = args[1..];
         if (std.mem.eql(u8, flag, "--")) break;
         for (flag[1..], 2..) |c, i| switch (c) {
@@ -63,18 +71,36 @@ pub fn run(argv: Args, out: *Writer) !u8 {
                 format = Format.parsePlan9(s) catch return usage();
                 break;
             },
-            else => return usage(),
+            // ARGBEGIN jumps out before advancing this argument. Earlier
+            // flags in the cluster (e.g. -wq) still take effect.
+            else => {
+                args = rest;
+                break :options;
+            },
         };
     }
     if (args.len == 0 or args.len > 3) return usage();
     var seq: Sequence = .{ .value = if (args.len > 1) atof(args[0]) else 1, .step = if (args.len > 2) atof(args[1]) else 1, .last = atof(args[args.len - 1]) };
-    if (!std.math.isFinite(seq.value) or !std.math.isFinite(seq.step) or !std.math.isFinite(seq.last)) return usage();
     if (seq.step == 0) {
         std.debug.print("seq: zero increment\n", .{});
         return 1;
     }
+    if (std.math.isNan(seq.value) or std.math.isNan(seq.last)) return 0;
+    // Reject an unbounded endpoint in the direction of travel. Even
+    // after reaching infinity the reference would keep producing rows.
+    if (std.math.isInf(seq.last) and std.math.isFinite(seq.step) and (seq.last > 0) == (seq.step > 0)) return usage();
     const fmt: Format = format orelse if (constant) try seq.survey() else .{};
-    while (seq.next()) |v| try fmt.print(out, v, constant);
+    while (seq.next()) |v| {
+        // seq writes each formatted line separately and ignores errors.
+        fmt.print(out, v, constant) catch |err| {
+            if (err != error.WriteFailed) return err;
+            out.end = 0;
+            continue;
+        };
+        out.flush() catch {
+            out.end = 0;
+        };
+    }
     return 0;
 }
 
