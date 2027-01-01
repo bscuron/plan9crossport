@@ -345,7 +345,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .ppm, .png, .bmp, .gif, .yuv, .jpg => return @import("ppm.zig").run(std.meta.stringToEnum(@import("ppm.zig").Format, @tagName(cmd)).?, io, alloc, env, args, out),
         .topng => return @import("png.zig").topng(io, alloc, args, out),
         .togif => return @import("togif.zig").run(io, alloc, args, out),
-        .resample => return @import("resample.zig").run(io, alloc, args, out),
+        .resample => return @import("resample.zig").run(io, alloc, if (direct != null) self else "resample", args, out),
         .nobs => {
             const sed_args = try alloc.alloc([:0]const u8, args.len + 1);
             defer alloc.free(sed_args);
