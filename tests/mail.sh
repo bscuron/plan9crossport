@@ -97,12 +97,12 @@ grep -q '^hello$' "$tmp/related"
     cmp "$tmp/msg/third" "$tmp/msg/singleton"
     printf '=\n$=\n2=\nq\n' | "$nine" upas/nedmail -Supasfs -smbox/3/2 >"$tmp/part-address"
     printf 'One message.1.2: 2\n1.2: 1\n1.2: !address\n1.2: ' | cmp - "$tmp/part-address"
-    # A singleton starts with just one letter. i and y pick up later
-    # server IDs without losing the current MIME part or duplicating mail.
+    # The singleton command loop rejects i. Synchronizing with y picks
+    # up later IDs without losing the current MIME part.
     printf 'i\ny\ng=\nq\n' | "$nine" upas/nedmail -Supasfs -smbox/1/2 >"$tmp/incorporate"
-    printf 'One message.1.2: 1 new message\n2.2: 2.2: 1\n2\n2.2: ' | cmp - "$tmp/incorporate"
+    printf 'One message.1.2: !illegal command\n1.2: 1 new message\n2.2: 1\n2\n2.2: ' | cmp - "$tmp/incorporate"
     printf 'y\ni\ng=\nq\n' | "$nine" upas/nedmail -nSupasfs -smbox/1/2 >"$tmp/incorporate"
-    printf 'One message.1.2: 1 new message\n1.2: 1.2: 1\n3\n1.2: ' | cmp - "$tmp/incorporate"
+    printf 'One message.1.2: 1 new message\n1.2: !illegal command\n1.2: 1\n3\n1.2: ' | cmp - "$tmp/incorporate"
     ln -s "$tmp/upasfs" "$tmp/mail"
     printf 'q\n' | "$nine" upas/nedmail -s mbox/3/2 >"$tmp/default-service"
     printf 'One message.1.2: ' | cmp - "$tmp/default-service"
@@ -227,6 +227,23 @@ printf '1d' | "$nine" upas/nedmail -f "$tmp/delete" >"$tmp/partial"
 cmp "$tmp/mbox" "$tmp/delete"
 printf '1,2d\n2u\nq\n' | "$nine" upas/nedmail -f "$tmp/delete" >"$tmp/remove"
 cmp "$tmp/msg/rawunix" "$tmp/delete"
+# dp marks the enclosing letter and prints the next sibling. Even
+# when no sibling is left, the mark and current address remain.
+cp "$tmp/mbox" "$tmp/combine"
+printf '1.1dp\n1.2dp\n=\n1du\n2dp\n=\nq\n' | "$nine" upas/nedmail -rf "$tmp/combine" >"$tmp/combined"
+printf '2 messages\n: One message.\n1.2: !address\n1.2: 2\n1.2: 1: !address\n2: 2\n2: !1 message deleted\n' | cmp - "$tmp/combined"
+cmp "$tmp/msg/rawunix" "$tmp/combine"
+cp "$tmp/mbox" "$tmp/combine"
+printf '1dp extra\n2dz\n2dq extra\n1ds %s\nq\n' "$tmp/missing-dir/archive" |
+    "$nine" upas/nedmail -rf "$tmp/combine" >"$tmp/combined" 2>"$tmp/save-error"
+cmp "$tmp/mbox" "$tmp/combine"
+grep -q "^: !p doesn't take an argument$" "$tmp/combined"
+grep -q '^: !illegal command$' "$tmp/combined"
+grep -q "^: !q doesn't take an argument$" "$tmp/combined"
+grep -q "^!can't open" "$tmp/save-error"
+printf 'g%%Second message%%ds %s\nq\n' "$tmp/combined-save" | "$nine" upas/nedmail -rf "$tmp/combine" >"$tmp/combined"
+cmp "$tmp/msg/rawunix" "$tmp/combine"
+grep -q '^Second message\.$' "$tmp/combined-save"
 # Relative and regexp addresses, global selection, repeated expressions,
 # and unsuccessful searches should not terminate the reader.
 "$nine" upas/nedmail -r -f "$tmp/mbox" >"$tmp/search" <<'COMMANDS'
