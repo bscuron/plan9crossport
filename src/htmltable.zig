@@ -285,3 +285,51 @@ test "libhtml widening for row spans keeps earlier rows intact" {
     try t.expect(table.grid[0][2] == null);
     try t.expectEqual(4, table.grid[1][2].?.cellid);
 }
+
+test "libhtml row and cell starts end paragraph alignment before table output" {
+    for ([_][]const u8{
+        "<p align=right>before<table align=left><tr><td>x</table>after",
+        "<p align=right>before<table align=right><td>x</table>after",
+        "<p align=right>before<table align=left><th>x</table>after",
+    }) |input| {
+        var doc = try h.parsehtml(t.allocator, input, "", .utf8);
+        defer doc.deinit();
+        const before = doc.items.?;
+        try t.expectEqual(h.IFwrap | h.IFbrk | h.IFrjust, before.state);
+        const table = before.next.?;
+        try t.expectEqual(h.IFwrap, table.state);
+        try t.expectEqual(h.IFwrap | h.IFbrk, table.next.?.state);
+    }
+    var doc = try h.parsehtml(t.allocator, "<p align=right>before<table><tr>middle<td>x", "", .utf8);
+    defer doc.deinit();
+    const middle = doc.items.?.next.?;
+    try t.expectEqualStrings("middle", middle.data.text.s);
+    try t.expectEqual(h.IFwrap, middle.state);
+    try t.expectEqual(h.IFwrap, middle.next.?.state);
+}
+
+test "libhtml floating table wrapper takes metadata from the closing tag" {
+    var doc = try h.parsehtml(t.allocator, "<table align=right id=a><td>x</table id=b>" ++
+        "<table id=c><td>y</table id=d>", "", .utf8);
+    defer doc.deinit();
+    const wrapper = doc.items.?;
+    try t.expectEqualStrings("b", wrapper.genattr.?.id.?);
+    try t.expect(wrapper.floating.?.item.genattr == null);
+    try t.expect(wrapper.next.?.genattr == null);
+}
+
+test "libhtml finishing a table resumes output in skipped markup" {
+    for ([_][]const u8{ "x<style>hidden<table><td>cell</table>after</style>end", "x<style>hidden<table><td>cell" }, 0..) |input, i| {
+        var doc = try h.parsehtml(t.allocator, input, "", .utf8);
+        defer doc.deinit();
+        const table = doc.items.?.next.?;
+        try t.expectEqualStrings("cell", table.data.table.cells.?.content.?.data.text.s);
+        if (i == 0) {
+            try t.expectEqualStrings("after", table.next.?.data.text.s);
+            try t.expectEqualStrings("end", table.next.?.next.?.data.text.s);
+        } else try t.expect(table.next == null);
+    }
+    var doc = try h.parsehtml(t.allocator, "x<style>hidden<table></table>after", "", .utf8);
+    defer doc.deinit();
+    try t.expectEqualStrings("after", doc.items.?.next.?.data.text.s);
+}

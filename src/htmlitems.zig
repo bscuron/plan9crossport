@@ -775,6 +775,10 @@ const Builder = struct {
 
     fn block(b: *Builder, space: bool) void {
         b.lineBreak(space);
+        b.endParagraph();
+    }
+
+    fn endParagraph(b: *Builder) void {
         if (b.in_paragraph) {
             b.justify.pop();
             b.in_paragraph = false;
@@ -1340,6 +1344,9 @@ const TableContext = struct {
             } else if (ctx.active == null) ctx.finishContent(b);
             return;
         }
+        // TR, TD and TH end the current paragraph without a break
+        // before finishcell restores the surrounding formatting state.
+        if (open) b.endParagraph();
         ctx.finishContent(b);
         if (tok.is("tr")) {
             if (open) {
@@ -1397,25 +1404,28 @@ const TableContext = struct {
         };
     }
 
-    fn close(ctx: *TableContext, b: *Builder, eof: bool) !void {
+    fn close(ctx: *TableContext, b: *Builder, closing: ?Token) !void {
         ctx.finishContent(b);
         const table = ctx.table;
         b.shared.table = ctx.parent;
         table.next = b.doc.tables;
         b.doc.tables = table;
+        if (closing != null or table.cells != null) b.skipping = false;
         if (table.cells == null) return;
         try table.finish(b.a, ctx.rows.items);
         const side = table.alignment.halign;
-        if (eof) {
+        if (closing == null) {
             _ = try b.add(.{ .table = table });
         } else if (side == .left or side == .right) {
-            _ = try b.add(.{ .float_table = table });
+            // The float wrapper receives the closing token. Ordinary
+            // tables get no attributes because newtable clears tabletok.
+            _ = try b.tagged(closing.?, .{ .float_table = table });
         } else {
-            b.block(false);
             if (side == .center) {
                 b.justify.push(.center);
                 b.updateJustification();
             }
+            b.block(false);
             _ = try b.add(.{ .table = table });
             if (side == .center) {
                 b.justify.pop();
@@ -1518,7 +1528,7 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         } else if (tok.is("table")) {
             if (open) {
                 try TableContext.start(&b, tok);
-            } else if (shared.table) |ctx| try ctx.close(&b, false);
+            } else if (shared.table) |ctx| try ctx.close(&b, tok);
         } else if (tok.is("caption") or tok.is("tr") or tok.is("th") or tok.is("td")) {
             if (shared.table) |ctx| try ctx.handle(&b, tok);
         } else if (tok.is("blockquote")) {
@@ -1639,7 +1649,7 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             if (open) b.lines.push(if (tok.is("u")) 1 else 2) else _ = b.lines.pop();
         }
     }
-    while (shared.table) |ctx| try ctx.close(&b, true);
+    while (shared.table) |ctx| try ctx.close(&b, null);
     doc.items = b.first;
     return doc;
 }
