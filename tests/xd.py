@@ -31,11 +31,22 @@ with tempfile.TemporaryDirectory() as directory:
     for path in (".", "missing", "rows/subfile", "-"):
         check("xd", path)
         check("xd", "rows", path, "rows")
+    # fmtr shares pending continuation bytes between files. Suppressing
+    # the second row skips the call that would normally consume them.
+    for rune in ("é", "日", "🌍"):
+        raw = rune.encode()
+        row = raw[1:] + b"A" * (16 - len(raw)) + raw[:1]
+        Path(directory, "repeat").write_bytes(row * 2)
+        Path(directory, "short").write_bytes(b"x")
+        for flags in (("-R",), ("-r", "-R"), ("-R", "-r", "-c", "-R")):
+            check("xd", *flags, "repeat", "rows")
+            check("xd", *flags, "repeat", "missing", "short", "rows")
+
     if os.name == "posix":
         import resource
         import signal
 
-        def check_write(limit, data, *args):
+        def check_write(limit, data, *args, command="xd"):
             def restrict_output():
                 signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
                 resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
@@ -48,8 +59,8 @@ with tempfile.TemporaryDirectory() as directory:
                     dest.seek(0)
                     return result.returncode, dest.read(), result.stderr
 
-            expected = run(reference / "xd")
-            for cmd in ((nine, "xd"), (nine.with_name("xd"),)):
+            expected = run(reference / command)
+            for cmd in ((nine, command), (nine.with_name(command),)):
                 actual = run(*cmd)
                 assert actual == expected, (cmd, limit, len(data), args, expected, actual)
 
@@ -63,6 +74,9 @@ with tempfile.TemporaryDirectory() as directory:
         Path(directory, "empty").write_bytes(b"")
         for path in ("missing", "rows"):
             check_write(15, b"", "-u", "empty", path)
+
+        for limit in (0, 3, 5, 10):
+            check_write(limit, "a日🌍".encode(), command="unutf")
 
         name = os.fsdecode(b"name\xff")
         check("xd", name)
