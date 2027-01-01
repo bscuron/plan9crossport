@@ -43,7 +43,95 @@ fn connectionFd(directory: Str) !Handle {
     return fd;
 }
 
+pub const NETPATHLEN = 40;
+
+fn putfd(dir: *[NETPATHLEN]u8, fd: Handle) void {
+    _ = std.fmt.bufPrint(dir, "/dev/fd/{d}\x00", .{if (windows) @intFromPtr(fd) else fd}) catch unreachable;
+}
+
+fn announceTcp(io: std.Io, ip: net.IpAddress) !net.Socket {
+    if (windows or ip.getPort() == 0)
+        return (try ip.listen(io, .{ .kernel_backlog = 8, .reuse_address = ip.getPort() != 0 })).socket;
+
+    // Io's POSIX reuse_address also sets SO_REUSEPORT, allowing two
+    // announcements on the same address to receive each other's calls.
+    const T = std.Io.Threaded;
+    const sys = posix.system;
+    var addr: T.PosixAddress = undefined;
+    const len = T.addressToPosix(&ip, &addr);
+    const rc = sys.socket(addr.any.family, posix.SOCK.STREAM, 0);
+    switch (posix.errno(rc)) {
+        .SUCCESS => {},
+        .MFILE => return error.ProcessFdQuotaExceeded,
+        .NFILE => return error.SystemFdQuotaExceeded,
+        .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+        else => |e| return posix.unexpectedErrno(e),
+    }
+    const socket = net.Socket{ .handle = @intCast(rc), .address = ip };
+    errdefer socket.close(io);
+    const one: i32 = 1;
+    _ = sys.setsockopt(socket.handle, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(i32));
+    switch (posix.errno(sys.bind(socket.handle, &addr.any, len))) {
+        .SUCCESS => {},
+        .ACCES, .PERM => return error.AccessDenied,
+        .ADDRINUSE => return error.AddressInUse,
+        .ADDRNOTAVAIL => return error.AddressUnavailable,
+        else => |e| return posix.unexpectedErrno(e),
+    }
+    switch (posix.errno(sys.listen(socket.handle, 8))) {
+        .SUCCESS => return socket,
+        .ADDRINUSE => return error.AddressInUse,
+        else => |e| return posix.unexpectedErrno(e),
+    }
+}
+
+/// Caller owns the socket. Stream listeners publish a connection directory,
+/// while an announced datagram socket leaves dir untouched.
+pub fn p9announce(io: std.Io, addr: Str, dir: *[NETPATHLEN]u8) !net.Socket {
+    const listener = switch (try @import("dialparse.zig").parse(io, std.mem.sliceTo(addr, 0))) {
+        .tcp => |ip| try announceTcp(io, ip),
+        .udp => |ip| return ip.bind(io, .{ .mode = .dgram, .protocol = .udp }),
+        .unix => |path| (try @import("post9p.zig").listenUnix(io, path, .{ .kernel_backlog = 8 })).socket,
+    };
+    putfd(dir, listener.handle);
+    return listener;
+}
+
+/// Wait for one call. The listening socket remains open.
+pub fn p9listen(io: std.Io, dir: Str, newdir: *[NETPATHLEN]u8) !net.Stream {
+    const fd = try connectionFd(dir);
+    if (windows) {
+        var startup: [512]u8 align(8) = undefined;
+        if (Win.WSAStartup(0x202, &startup) != 0) return error.NetworkDown;
+    }
+    defer if (windows) {
+        _ = Win.WSACleanup();
+    };
+    // Directory strings may name closed descriptors or datagram sockets.
+    // Validate before entering the Io backend, which assumes a stream.
+    const local = try address(fd, false);
+    if (!std.mem.eql(u8, try protocol(fd), "tcp")) return error.SocketNotListening;
+    const unix = local.family == posix.AF.UNIX;
+    const socket = try io.vtable.netAccept(io.userdata, fd, if (windows) .{ .mode = .stream, .protocol = if (unix) null else .tcp });
+    if (!unix) {
+        const one: i32 = 1;
+        const api = if (windows) Win else posix.system;
+        _ = api.setsockopt(socket.handle, posix.IPPROTO.TCP, posix.TCP.NODELAY, @ptrCast(&one), @sizeOf(i32));
+    }
+    putfd(newdir, socket.handle);
+    return .{ .socket = socket };
+}
+
+/// Duplicate the descriptor named by the call directory. As in announce.c,
+/// cfd is ignored and may be closed immediately after this call.
+pub fn p9accept(cfd: Handle, dir: Str) !Handle {
+    _ = cfd;
+    const file = std.Io.File{ .handle = try connectionFd(dir), .flags = .{ .nonblocking = false } };
+    return (try @import("fileio.zig").p9dup(file, null)).handle;
+}
+
 const Win = struct {
+    extern "ws2_32" fn setsockopt(Handle, i32, i32, *const i32, i32) callconv(.winapi) i32;
     extern "ws2_32" fn WSAStartup(u16, *anyopaque) callconv(.winapi) i32;
     extern "ws2_32" fn WSACleanup() callconv(.winapi) i32;
     extern "ws2_32" fn getsockname(Handle, *Sockaddr, *i32) callconv(.winapi) i32;
@@ -236,4 +324,89 @@ test "Winsock connected UDP socket on loopback" {
     var info = try getnetconninfo(t.allocator, null, fd);
     defer freenetconninfo(&info);
     try t.expectEqualStrings("udp!127.0.0.1!564", info.raddr);
+}
+
+test "announce listen accept and close original call on loopback" {
+    const t = std.testing;
+    var dir: [NETPATHLEN]u8 = undefined;
+    var call: [NETPATHLEN]u8 = undefined;
+    try t.expectError(error.NoSuchConnection, p9listen(t.io, "/net/tcp", &call));
+    const listener = try p9announce(t.io, "tcp!127.0.0.1!0", &dir);
+    defer listener.close(t.io);
+    try t.expectEqual(listener.handle, try connectionFd(&dir));
+    const client = try listener.address.connect(t.io, .{ .mode = .stream });
+    defer client.close(t.io);
+    const dup = blk: {
+        const pending = try p9listen(t.io, &dir, &call);
+        defer pending.close(t.io);
+        try t.expectEqual(pending.socket.handle, try connectionFd(&call));
+        if (!windows) {
+            var val: i32 = 0;
+            var len: posix.socklen_t = @sizeOf(i32);
+            try t.expectEqual(0, posix.system.getsockopt(pending.socket.handle, posix.IPPROTO.TCP, posix.TCP.NODELAY, @ptrCast(&val), &len));
+            try t.expect(val != 0); // OpenBSD returns a bit mask.
+        }
+        try t.expectError(error.NoSuchConnection, p9accept(listener.handle, "bad"));
+        var accepted = pending;
+        accepted.socket.handle = try p9accept(listener.handle, &call);
+        break :blk accepted;
+    };
+    defer dup.close(t.io);
+    var wb: [8]u8 = undefined;
+    var rb: [8]u8 = undefined;
+    var out = client.writer(t.io, &wb);
+    var in = dup.reader(t.io, &rb);
+    try out.interface.writeByte('Z');
+    try out.interface.flush();
+    try t.expectEqual('Z', try in.interface.takeByte());
+    var info = try getnetconninfo(t.allocator, null, dup.socket.handle);
+    defer freenetconninfo(&info);
+    try t.expectEqualStrings("127.0.0.1", info.rsys);
+}
+
+test "UDP announce leaves the directory unchanged" {
+    const t = std.testing;
+    var dir: [NETPATHLEN]u8 = @splat('X');
+    const socket = try p9announce(t.io, "udp!127.0.0.1!0", &dir);
+    defer socket.close(t.io);
+    try t.expect(socket.address.getPort() != 0);
+    try t.expect(std.mem.allEqual(u8, &dir, 'X'));
+    putfd(&dir, socket.handle);
+    try t.expectError(error.SocketNotListening, p9listen(t.io, &dir, &dir));
+}
+
+test "Unix announce can reopen a stale socket and listen through its directory" {
+    if (!net.has_unix_sockets) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "call" });
+    defer t.allocator.free(path);
+    const name = try std.mem.concat(t.allocator, u8, &.{ "unix!", path });
+    defer t.allocator.free(name);
+    var dir: [NETPATHLEN]u8 = undefined;
+    const first = try p9announce(t.io, name, &dir);
+    first.close(t.io);
+    _ = try tmp.dir.statFile(t.io, "call", .{});
+    const listener = try p9announce(t.io, name, &dir);
+    defer listener.close(t.io);
+    const endpoint = try net.UnixAddress.init(path);
+    const client = try endpoint.connect(t.io);
+    defer client.close(t.io);
+    const pending = try p9listen(t.io, &dir, &dir);
+    defer pending.close(t.io);
+    try t.expectEqual(pending.socket.handle, try connectionFd(&dir));
+}
+
+test "explicit TCP announcements reuse the address without sharing the port" {
+    if (windows) return error.SkipZigTest;
+    const t = std.testing;
+    var dir: [NETPATHLEN]u8 = undefined;
+    const first = try p9announce(t.io, "tcp!127.0.0.1!0", &dir);
+    first.close(t.io);
+    var buf: [64]u8 = undefined;
+    const addr = try std.fmt.bufPrint(&buf, "tcp!127.0.0.1!{d}", .{first.address.getPort()});
+    const listener = try p9announce(t.io, addr, &dir);
+    defer listener.close(t.io);
+    try t.expectError(error.AddressInUse, p9announce(t.io, addr, &dir));
 }

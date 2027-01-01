@@ -147,9 +147,18 @@ const WindowsSocket = struct {
 
 fn listenOwned(io: Io, a: Allocator, path: Str) !Service {
     errdefer a.free(path);
+    var listener = try listenUnix(io, path, .{});
+    errdefer listener.deinit(io);
+    const stat = try Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+    return .{ .listener = listener, .path = path, .allocator = a, .inode = stat.inode };
+}
+
+/// Bind a Unix socket, recovering stale paths without taking ownership of
+/// the name. A raw lib9 announce leaves the path behind when closed.
+pub fn listenUnix(io: Io, path: Str, options: Io.net.UnixAddress.ListenOptions) !Io.net.Server {
     if (@import("builtin").os.tag == .openbsd and path.len >= 104) return error.NameTooLong;
     const address = try Io.net.UnixAddress.init(path);
-    var listener = address.listen(io, .{}) catch |err| retry: {
+    return address.listen(io, options) catch |err| retry: {
         if (err != error.AddressInUse) return err;
         // Match lib9/announce.c for stale Unix sockets. Never follow a
         // symlink, replace a regular file or assume a busy listener is dead.
@@ -170,11 +179,8 @@ fn listenOwned(io: Io, a: Allocator, path: Str) !Service {
         if (now.inode != before.inode or now.kind != before.kind) return err;
         if (windows and !WindowsSocket.isSocket(path)) return err;
         try cwd.deleteFile(io, path);
-        break :retry try address.listen(io, .{});
+        break :retry try address.listen(io, options);
     };
-    errdefer listener.deinit(io);
-    const stat = try Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
-    return .{ .listener = listener, .path = path, .allocator = a, .inode = stat.inode };
 }
 
 pub fn serve(io: Io, a: Allocator, user: Str, env: *const Env, name: Str, context: anytype, comptime session: anytype) !void {
