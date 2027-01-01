@@ -1950,7 +1950,7 @@ const Terminal = struct {
         } else if (t.groups != 0 and std.mem.eql(u8, std.mem.trim(u8, line, " \t"), "}")) {
             t.groups -= 1;
         } else switch (try continuation(a, line)) {
-            .done => {},
+            .done, .close => {},
             .group => {
                 if (t.groups == 64) return error.Nesting;
                 t.groups += 1;
