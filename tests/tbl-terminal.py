@@ -30,10 +30,8 @@ def check(spec, text, before="", *, block=True):
     actual = run(man, "-n", "1", "block", root=tmp)
 
     def body(document):
-        # The reference prints diversions in a second pass after a reverse
-        # line feed. Compare the visible lines of the single populated cell.
-        section = document.split(b"     TABLE\n", 1)[1].split(b"     END\n", 1)[0]
-        return section.replace(b"\x1b7", b"").strip(b"\n") if block else section
+        # Include reverse line feeds and spacing between diversion passes.
+        return document.split(b"     TABLE\n", 1)[1].split(b"     END\n", 1)[0]
 
     if body(original) != body(actual):
         raise AssertionError((spec, text, before, body(original), body(actual)))
@@ -81,3 +79,10 @@ with tempfile.TemporaryDirectory() as tmp:
                           ("l l", "l|l"), ("l|l", "l||l")):
         for prefix in ("a\tb", "a\tb\nc\td"):
             check(first, f"{prefix}\n.T&\n{second}.\nend\tmore", block=False)
+
+    for spec in ("l l", "l|l", "box; l l", "allbox; l l", "doublebox; l l"):
+        for rows in ("T{\nleft\nT}\tright", "left\tT{\nright\nT}",
+                     "T{\nleft\n.br\nlong\nT}\tright", "left\tT{\nright\n.br\nmore\nT}",
+                     "T{\nleft\nT}\tT{\nright\nT}", "a\tb\nT{\nleft\nT}\tright\n_\nx\ty",
+                     "T{\nleft\n.br\na\nT}\tT{\nright\nT}", "T{\nleft\nT}\t_\nx\ty"):
+            check(spec, rows, block=False)
