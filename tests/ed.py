@@ -156,3 +156,15 @@ with tempfile.TemporaryDirectory() as tmp:
         check(b"a\nabab\n.\n" + cmd + b"\n,p\nw dest\nQ\n")
     check(b"a\nabab\n.\nw dest\0suffix\nf\nQ\n")
     check(b"a\n\x80z\n.\n/\x80y/p\ns/\x80y/X/p\nQ\n")
+
+    # Bare EOF is accepted for some commands, but never terminates
+    # an explicit file name, a display suffix or a global script.
+    for cmd in (b"1", b",", b"1,", b"1p", b"1pl", b"1dp", b"1d",
+                b"1s/a/z", b"1s/a/z/", b"1s/a/z/p", b"1s/a/z/g",
+                b"1s/a/z\\\nz/", b"1s/a/z\\\nz", b"w dest", b"wq dest",
+                b"W dest", b"f dest", b"f", b"r dest", b"E dest",
+                b"g/a/p", b"g/a/", b"g/a/p\\\np", b"/ab", b"/ab/",
+                b"bn", b"1b1", b"Qp", b"Q", b"f dest\nw", b"f dest\nwq"):
+        check(b"a\nab\ncd\n.\n" + cmd)
+    for cmd in (b"1", b"1dp", b"w dest", b"g/a/p", b"1s/a/X/p"):
+        check(b"a\nab\ncd\n.\n" + cmd, seekable=True)

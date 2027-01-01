@@ -42,10 +42,6 @@ fn takeDelimiter(s: *Str, d: Str) bool {
     s.* = s.*[d.len..];
     return true;
 }
-fn validSuffix(s: Str) bool {
-    return s.len == 0 or (s.len == 1 and std.mem.findScalar(u8, "pln", s[0]) != null);
-}
-
 fn escapedNewline(line: Str) bool {
     return (line.len - std.mem.trimEnd(u8, line, "\\").len) % 2 == 1;
 }
@@ -129,6 +125,7 @@ const Editor = struct {
     browse_mode: u8 = 'p',
     list_column: usize = 0,
     quitting: bool = false,
+    command_newline: bool = true,
     seekable: bool = false,
     failed_path: Str = "",
 
@@ -172,13 +169,21 @@ const Editor = struct {
 
     // Command text also goes through getchr. A bad lead can consume
     // the following newline, so splitting on raw bytes changes commands.
-    fn readLine(a: Allocator, reader: *Io.Reader) !?Str {
-        var w = Io.Writer.Allocating.init(a);
+    fn readLine(e: *Editor, reader: *Io.Reader) !?Str {
+        var w = Io.Writer.Allocating.init(e.a);
+        e.command_newline = true;
         while (try readRune(reader, false)) |r| {
             if (r.value == '\n') return w.written();
             try utf.write(&w.writer, r.value);
         }
+        e.command_newline = false;
         return if (w.written().len == 0) null else w.written();
+    }
+
+    // newline() accepts bare EOF, but after a display suffix the
+    // reference explicitly requires a newline.
+    fn validSuffix(e: *Editor, s: Str) bool {
+        return s.len == 0 or (e.command_newline and s.len == 1 and std.mem.findScalar(u8, "pln", s[0]) != null);
     }
 
     fn inputLines(e: *Editor, reader: *Io.Reader, start: usize, remove: usize, file: bool) !void {
@@ -263,7 +268,7 @@ const Editor = struct {
 
     fn compile(e: *Editor, s: *Str, delim: Str) !void {
         const pattern = delimited(s, delim);
-        _ = takeDelimiter(s, delim);
+        if (!takeDelimiter(s, delim) and !e.command_newline) return error.Syntax;
         if (pattern.len > 0) {
             if (e.re) |*old| old.deinit();
             e.re = null;
@@ -349,6 +354,7 @@ const Editor = struct {
         var line = initial;
         var count: usize = 0;
         while (true) {
+            if (!e.command_newline) return error.Syntax;
             count += runes(line);
             if (count >= 256 - 2) return error.Syntax;
             const more = escapedNewline(line);
@@ -356,7 +362,7 @@ const Editor = struct {
             if (count == 0) try script.writer.writeByte('p');
             try script.writer.writeByte('\n');
             if (!more) return script.written();
-            line = try readLine(e.a, input) orelse return error.Syntax;
+            line = try e.readLine(input) orelse return error.Syntax;
         }
     }
 
@@ -377,7 +383,7 @@ const Editor = struct {
             count += 1;
             if (count >= line_size / 4) return error.Syntax;
             try text.writer.writeByte('\n');
-            s.* = try readLine(e.a, input) orelse return error.Syntax;
+            s.* = try e.readLine(input) orelse return error.Syntax;
         }
     }
 
@@ -389,8 +395,9 @@ const Editor = struct {
         try e.compile(s, delim);
         const replacement = try e.replacementText(s, delim, input, global_cmd);
         const print_after = !takeDelimiter(s, delim);
+        if (print_after and !e.command_newline) return error.Syntax;
         const all = take(s, 'g');
-        if (!validSuffix(s.*)) return error.Syntax;
+        if (!e.validSuffix(s.*)) return error.Syntax;
         var changed = false;
         var offset: usize = 0;
         for (first - 1..last) |original| {
@@ -501,6 +508,7 @@ const Editor = struct {
             if (separator == ';' and s.len == 0) first = last;
             given = true;
         }
+        if (s.len == 0 and !e.command_newline) return;
         if (first > last) return error.Address;
         if (s.len == 0) {
             if (!given) {
@@ -517,8 +525,9 @@ const Editor = struct {
         }
         if (first == 0 and std.mem.findScalar(u8, "bcdjklnpmPstux", op) != null) return error.Address;
         if (first == 0 and len != 0 and std.mem.findScalar(u8, "gvwW", op) != null) return error.Address;
+        if (op == 'E' or op == 'Q') e.changed = false;
         if (given and std.mem.findScalar(u8, "eEfqQ!", op) != null) return error.Address;
-        if (std.mem.findScalar(u8, "aciudjplnPqQ=", op) != null and !validSuffix(s)) return error.Syntax;
+        if (std.mem.findScalar(u8, "aciudjplnPqQ=", op) != null and !e.validSuffix(s)) return error.Syntax;
         var suffix: u8 = 0;
         switch (op) {
             'p', 'P', 'l', 'n' => {
@@ -560,7 +569,7 @@ const Editor = struct {
             },
             'k' => {
                 if (s.len == 0 or !std.ascii.isLower(s[0])) return error.Syntax;
-                if (!validSuffix(s[1..])) return error.Syntax;
+                if (!e.validSuffix(s[1..])) return error.Syntax;
                 e.marks[s[0] - 'a'] = e.lines.items[last - 1].id;
                 s = s[1..];
             },
@@ -570,13 +579,13 @@ const Editor = struct {
                 if (digits(&s)) |n| if (n > 0) {
                     e.page = n;
                 };
-                if (!validSuffix(s)) return error.Syntax;
+                if (!e.validSuffix(s)) return error.Syntax;
                 if (s.len > 0) e.browse_mode = s[0];
                 return e.print(if (back) @max(1, last -| e.page) else last, if (back) last else @min(len, last +| e.page), e.browse_mode);
             },
             't', 'm' => {
                 var dest = try e.address(&s) orelse return error.Address;
-                if (!validSuffix(s)) return error.Syntax;
+                if (!e.validSuffix(s)) return error.Syntax;
                 if (op == 'm') {
                     for (e.lines.items[first - 1 .. last]) |*line| line.selected = false;
                     if (dest >= first and dest <= last) return error.Address;
@@ -620,7 +629,7 @@ const Editor = struct {
                         line.selected = false;
                         e.dot = i;
                         var commands = Io.Reader.fixed(script);
-                        while (try readLine(e.a, &commands)) |sub| try e.command(sub, &commands, true);
+                        while (try e.readLine(&commands)) |sub| try e.command(sub, &commands, true);
                         break;
                     } else break;
                 }
@@ -636,7 +645,7 @@ const Editor = struct {
                     s = s[1..];
                     break :blk q;
                 } else 0;
-                if (s.len > 0 and s[0] != ' ') return error.Syntax;
+                if (s.len > 0 and (!e.command_newline or s[0] != ' ')) return error.Syntax;
                 var path = if (s.len == 0) e.saved else std.mem.trimStart(u8, s, " ");
                 if (s.len != 0) {
                     if (path.len == 0 or std.mem.findScalar(u8, path, ' ') != null) return error.Syntax;
@@ -698,7 +707,7 @@ const Editor = struct {
         defer if (e.re) |*r| r.deinit();
         while (!e.quitting) {
             try e.out.flush();
-            const s = try readLine(e.a, input) orelse {
+            const s = try e.readLine(input) orelse {
                 if (e.verbose and e.changed and e.lines.items.len > 0) try e.out.writeAll("?\n");
                 break;
             };
