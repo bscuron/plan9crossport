@@ -39,12 +39,78 @@ pub const Running = struct {
         try out.writeByte('\n');
     }
 };
+// The htmlroff manuscript package diverts title, author and affiliation
+// lines until BG. TX and AX then replay them before the first body text.
+const HtmlTitle = struct {
+    const Author = struct {
+        name: Io.Writer.Allocating,
+        affiliation: ?Io.Writer.Allocating = null,
+    };
+    title: ?Io.Writer.Allocating = null,
+    authors: [9]Author = undefined, // AX calls A1 through A9.
+    count: usize = 0,
+    discard: Io.Writer.Allocating = undefined,
+
+    fn capture(h: *HtmlTitle, a: Allocator, cmd: Str) *Io.Writer {
+        if (eq(cmd, "TL")) {
+            h.title = .init(a);
+            return &h.title.?.writer;
+        }
+        if (eq(cmd, "AU")) {
+            h.count += 1;
+            if (h.count <= h.authors.len) {
+                const author = &h.authors[h.count - 1];
+                author.* = .{ .name = .init(a) };
+                return &author.name.writer;
+            }
+        } else if (h.count > 0 and h.count <= h.authors.len) {
+            const author = &h.authors[h.count - 1];
+            author.affiliation = .init(a);
+            return &author.affiliation.?.writer;
+        }
+        h.discard = .init(a);
+        return &h.discard.writer;
+    }
+
+    fn emit(h: *HtmlTitle, out: *Io.Writer) !void {
+        if (h.title == null and h.count == 0) return;
+        // Diversions use the spacing in force when captured, while the
+        // blank lines around them use TX or AX's spacing on replay.
+        try out.writeAll(".wh 0\n.ll 4320u\n.ce 1000\n");
+        if (h.title) |*title| {
+            try out.writeAll(".sp 360u\n.ft 3\n.ps 12\n.vs 15\n\n.vs 14\n");
+            try out.writeAll(title.written());
+            try out.writeAll(".vs 15\n\n");
+        }
+        for (h.authors[0..@min(h.count, h.authors.len)], 0..) |*author, i| {
+            if (i == 0) try out.writeAll(".ps 10\n.vs 12\n.sp\n");
+            try out.writeAll(".ft 2\n");
+            if (h.title != null) try out.writeAll(".vs 14\n");
+            try out.writeAll(author.name.written());
+            try out.writeAll(".vs 12\n\n");
+            if (i == 0 and (h.count > 1 or author.affiliation != null)) try out.writeAll(".sp 0.5\n");
+            if (author.affiliation) |*affiliation| {
+                try out.writeAll(".ft 1\n");
+                if (h.title != null) try out.writeAll(".vs 14\n");
+                try out.writeAll(affiliation.written());
+                try out.writeAll(".vs 12\n\n");
+            }
+        }
+        try out.writeAll("\n");
+        if (h.count == 1 and h.authors[0].affiliation == null) try out.writeAll(".sp 0.5\n");
+        if (h.title != null) try out.writeAll(".sp 2\n.sp\n");
+        try out.writeAll(".ce 0\n.ps 10\n.ft 1\n.vs 12\n.wh 0 NP\n");
+    }
+};
+
 pub const Manuscript = struct {
     body: Str,
     running: Running,
     pub fn parse(io: Io, a: Allocator, input: Str, terminal: bool, html: bool) !Manuscript {
         var buffer = Io.Writer.Allocating.init(a);
-        const out = &buffer.writer;
+        var out = &buffer.writer;
+        var header = HtmlTitle{};
+        var body_started = false;
         var lines = std.mem.splitScalar(u8, input, '\n');
         var headings: [8]usize = @splat(0);
         var first = true;
@@ -62,7 +128,7 @@ pub const Manuscript = struct {
         if (terminal) try out.writeAll(".uf 4\n");
         // tmac.s installs NP at page position zero. In htmlroff this runs
         // on the first text, after any spacing and temporary indent requests.
-        if (html) try out.writeAll(".ll 3960u\n.de NP\n.sp 360u\n.ti 0\n..\n.wh 0 NP\n");
+        if (html) try out.writeAll(".ft 1\n.ll 3960u\n.de NP\n.sp 360u\n.ti 0\n..\n.wh 0 NP\n");
         var continued = false;
         if (!html and !terminal) try out.writeAll(".sp 1i\n");
         while (lines.next()) |line| {
@@ -75,6 +141,13 @@ pub const Manuscript = struct {
             const n = std.mem.findAny(u8, line, " \t") orelse line.len;
             const cmd = line[1..n];
             const args = std.mem.trim(u8, line[n..], " \t");
+            const heading = eq(cmd, "SH") or eq(cmd, "NH");
+            const paragraph = eq(cmd, "PP") or eq(cmd, "LP") or eq(cmd, "IP") or eq(cmd, "QP") or (html and (eq(cmd, "IE") or eq(cmd, "QS") or eq(cmd, "QE")));
+            if (html and !body_started and (heading or paragraph or eq(cmd, "RS"))) {
+                body_started = true;
+                out = &buffer.writer;
+                try header.emit(out);
+            }
             if (terminal and eq(cmd, "ds") and args.len >= 2) {
                 const field = std.mem.findScalar(u8, "LCR", args[0]);
                 if (field != null and (args[1] == 'H' or args[1] == 'F')) {
@@ -88,6 +161,16 @@ pub const Manuscript = struct {
             }
             if (eq(cmd, "TL") or eq(cmd, "AU") or eq(cmd, "AI")) {
                 active = true;
+                if (html) {
+                    if (!body_started) {
+                        out = header.capture(a, cmd);
+                    } else if (eq(cmd, "TL")) {
+                        try out.writeAll(".ft 3\n.sp\n.ce 100\n.ps +2\n");
+                    } else if (eq(cmd, "AU")) {
+                        try out.writeAll(".ft 2\n.ce 100\n.sp\n.ps 10\n");
+                    } else try out.writeAll(".ft 1\n.ce 100\n.sp 0.5\n.ps 10\n");
+                    continue;
+                }
                 title = true;
                 title_after = if (eq(cmd, "AU")) 6 else 5;
                 const contents = if (args.len > 0) args else lines.next() orelse "";
@@ -101,7 +184,7 @@ pub const Manuscript = struct {
                 first = false;
                 continue;
             }
-            if (eq(cmd, "SH") or eq(cmd, "NH")) {
+            if (heading) {
                 active = true;
                 try out.writeAll(".br\n.in 0\n");
                 if (title and terminal) {
@@ -110,7 +193,7 @@ pub const Manuscript = struct {
                 } else if (!first or html) try out.writeAll(".sp\n");
                 if (html) {
                     const indent = base + quotes * 5;
-                    try out.print(".ll 4320u\n.in {d}n\n.ti {d}n\n", .{ indent, indent });
+                    try out.print(".ce 0\n.ps 10\n.ll 4320u\n.in {d}n\n.ti {d}n\n", .{ indent, indent });
                 }
                 try out.writeAll(if (terminal) ".ul\n" else ".ft B\n");
                 if (eq(cmd, "NH")) {
@@ -132,7 +215,7 @@ pub const Manuscript = struct {
                 first = false;
                 continue;
             }
-            if (eq(cmd, "PP") or eq(cmd, "LP") or eq(cmd, "IP") or eq(cmd, "QP") or (html and (eq(cmd, "IE") or eq(cmd, "QS") or eq(cmd, "QE")))) {
+            if (paragraph) {
                 active = true;
                 item = eq(cmd, "IP");
                 if (html and eq(cmd, "QE")) quotes -|= 1;
@@ -144,7 +227,7 @@ pub const Manuscript = struct {
                     try out.writeAll(if (terminal) ".sp 1\n" else ".sp 36u\n");
                 }
                 if (html) {
-                    try out.writeAll(".ft 1\n.ll 4320u\n");
+                    try out.writeAll(".ce 0\n.ps 10\n.ft 1\n.ll 4320u\n");
                     const indent = base + quotes * 5;
                     if (quotes > 0) try out.print(".in {d}n\n", .{indent});
                     // QS calls LP before changing margins. Each LP resets
@@ -173,12 +256,37 @@ pub const Manuscript = struct {
                 first = false;
                 continue;
             }
-            if (eq(cmd, "B") or eq(cmd, "I") or eq(cmd, "R") or eq(cmd, "CW") or eq(cmd, "BI")) {
-                if (terminal and !eq(cmd, "R")) {
+            if (html and (eq(cmd, "SM") or eq(cmd, "LG") or eq(cmd, "NL"))) {
+                if (eq(cmd, "SM") and args.len > 0) {
                     var rest = args;
                     const word = argument(&rest);
                     const suffix = argument(&rest);
                     const prefix = argument(&rest);
+                    try out.print("\\&{s}\\s-2{s}\\s0{s}\n", .{ prefix, word, suffix });
+                } else try out.writeAll(if (eq(cmd, "SM")) ".ps -2\n" else if (eq(cmd, "LG")) ".ps +2\n" else ".ps 10\n");
+                continue;
+            }
+            if (eq(cmd, "B") or eq(cmd, "I") or eq(cmd, "R") or eq(cmd, "CW") or eq(cmd, "BI")) {
+                var rest = args;
+                const word = argument(&rest);
+                const suffix = argument(&rest);
+                const prefix = argument(&rest);
+                if (html) {
+                    try out.writeAll(".nr PQ \\n(.f\n");
+                    if (eq(cmd, "R")) {
+                        try out.writeAll(".ft 1\n");
+                        if (args.len > 0) try out.print("\\&{s}\\f\\n(PQ{s}\n", .{ word, suffix });
+                    } else if (args.len == 0 or (word.len == 0 and !eq(cmd, "CW"))) {
+                        try out.print(".ft {s}\n", .{cmd});
+                    } else if (eq(cmd, "CW")) {
+                        try out.print("\\%\\&{s}\\f(CW{s}\\f\\n(PQ\\&{s}\n", .{ prefix, word, suffix });
+                    } else {
+                        const face: u8 = if (eq(cmd, "B")) '3' else if (eq(cmd, "I")) '2' else '4';
+                        try out.print("\\&{s}\\f{c}{s}\\f\\n(PQ{s}\n", .{ prefix, face, word, suffix });
+                    }
+                    continue;
+                }
+                if (terminal and !eq(cmd, "R")) {
                     if (word.len == 0) {
                         try out.writeAll("\\&  \\c\n.ul 1000\n");
                     } else {
@@ -250,6 +358,9 @@ pub const Manuscript = struct {
             }
             try out.print("{s}\n", .{line});
         }
+        // When a title diversion remains open, the end-of-input spacer
+        // is also diverted and never appears in the document.
+        if (html and out != &buffer.writer) try buffer.writer.writeAll(".ns\n");
         if (active and terminal and running.footer[1].len == 0) running.footer[1] = stamp orelse try date(io, a);
         return .{ .body = buffer.written(), .running = running };
     }
