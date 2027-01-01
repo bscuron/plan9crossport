@@ -928,6 +928,39 @@ void descriptors(void) {
         if(buildfont(nil,bad[i],"probe.font"))
             sysfatal("buildfont accepted invalid descriptor %d",i);
 }
+void rawreads(void) {
+    struct { int width, height, bytes, consumed, ok; } cases[]={
+        {65469,2,130938,0,0},
+        {65437,2,130874,65437,0},
+        {65436,2,130873,130872,1},
+        {1000,66,65999,65999,0},
+    };
+    char *path=smprint("%s.raw",getenv("P9_TEST_CURVES"));
+    static uchar data[131000];
+    for(int i=0;i<nelem(cases);i++){
+        int fd=create(path,ORDWR,0600);
+        snprint((char*)data,61,"%11s %11d %11d %11d %11d ","k8",0,0,cases[i].width,cases[i].height);
+        int n=60+cases[i].bytes;
+        if(fd<0 || write(fd,data,n)!=n || seek(fd,0,0)!=0)sysfatal("raw fixture: %r");
+        int id=display->imageid;
+        Image *im=readimage(display,fd,0);
+        if((im!=nil)!=cases[i].ok || seek(fd,0,1)!=60+cases[i].consumed || display->imageid!=id+1)
+            sysfatal("raw read width %d offset %lld id %d: %r",cases[i].width,seek(fd,0,1),display->imageid-id);
+        freeimage(im);
+        close(fd);
+    }
+    free(path);
+    int p[2];
+    char packed[]="         k1          -3           0           6           1 \000\000";
+    if(pipe(p)<0 || write(p[1],packed,sizeof packed-1)!=sizeof packed-1)sysfatal("raw packed fixture: %r");
+    close(p[1]);
+    Image *im=readimage(display,p[0],0);
+    close(p[0]);
+    uchar row[2];
+    if(!im || unloadimage(im,im->r,row,2)!=2 || row[0]!=248 || row[1]!=3)
+        sysfatal("raw packed edges: %r");
+    freeimage(im);
+}
 void packedfiles(void) {
     char *path=smprint("%s.packed",getenv("P9_TEST_CURVES"));
     int fd=create(path,OWRITE,0600);
@@ -1239,6 +1272,7 @@ void defaultsubfonts(void) {
     }
 }
 void displayformats(void) {
+    rawreads();
     packedfiles();
     packedtransfer();
     scaledmetrics();

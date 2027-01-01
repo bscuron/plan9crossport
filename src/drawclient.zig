@@ -391,22 +391,43 @@ pub fn unloadImage(d: *Display, id: u32, im: mem.Image) !void {
     _ = try d.transfer(id, im.r, im.depth, false, im);
 }
 // Read one image, leaving any following subfont metrics or images unread.
-// Use the shared codec for raw, compressed and old ldepth streams.
 pub fn readImage(d: *Display, in: *Io.Reader) !Image {
-    var diagnostic: mem.ReadDiagnostic = .{};
+    var diagnostic: mem.ReadDiagnostic = .{ .display = true };
     const header = try mem.readHeader(in, &diagnostic, .auto);
     if (header.compressed) return d.readCompressed(in, header);
-    var pixels = try mem.readWithHeader(d.a, in, &diagnostic, header);
-    defer pixels.deinit();
-    const im = try d.allocImage(pixels.r, pixels.chan, false, 0);
+    const r = header.r;
+    if (r.min.x > r.max.x or r.min.y > r.max.y) return error.BadRectangle;
+    // readimage allocates white before reading any pixels. Packed edge
+    // bits outside the image are preserved by loadimage.
+    const im = try d.allocImage(r, header.chan, false, 0xffffffff);
     errdefer im.free() catch {};
-    try d.loadImage(im.id, pixels);
+    // The reader reserves 32 bytes, whereas loadimage reserves 64.
+    // A row fitting only the first limit is consumed before it fails.
+    const stride = draw.bytesperline(r, draw.chantodepth(im.chan));
+    const chunk = draw_buffer_size - 32;
+    if (stride == 0 or stride > chunk) return error.InvalidStride;
+    const batch = chunk / stride;
+    const rows: usize = @intCast(@as(i64, r.max.y) - r.min.y);
+    const buf = try d.a.alloc(u8, @min(batch, rows) * stride);
+    defer d.a.free(buf);
+    var y = r.min.y;
+    while (y < r.max.y) {
+        const count = @min(batch, @as(usize, @intCast(@as(i64, r.max.y) - y)));
+        const end = y + @as(i32, @intCast(count));
+        const data = buf[0 .. count * stride];
+        try in.readSliceAll(data);
+        if (header.legacy) for (data) |*p| {
+            p.* = ~p.*;
+        };
+        _ = try im.loadImage(draw.Rect(r.min.x, y, r.max.x, end), data);
+        y = end;
+    }
     return im;
 }
 
 /// Like libdraw's creadimage, start at the channel field after "compressed\n".
 pub fn creadImage(d: *Display, in: *Io.Reader) !Image {
-    var diagnostic: mem.ReadDiagnostic = .{};
+    var diagnostic: mem.ReadDiagnostic = .{ .display = true };
     return d.readCompressed(in, try mem.readHeader(in, &diagnostic, .compressed));
 }
 
