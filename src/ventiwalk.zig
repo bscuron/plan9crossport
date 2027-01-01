@@ -203,7 +203,8 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, cmd: Cmd, argv
         return 0;
     }
     const text = args[args.len - 1];
-    const link = try vt.parse(text);
+    const parsed = try vt.vtparsescore(text);
+    const link = parsed.link;
     const selected = kind orelse try find(w.source, link, buf);
     if (copy) {
         try dst.connect(io, args[1]);
@@ -214,7 +215,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, cmd: Cmd, argv
     const result = try w.visit(link, selected, 0);
     if (copy) try w.dst.?.sync();
     if (w.changed != 0) {
-        const prefix = if (std.mem.cutScalar(u8, text, ':')) |parts| parts[0] else "";
+        const prefix = parsed.prefix orelse "<nil>";
         try out.print("{s}:{x} ({d} pointers rewritten)\n", .{ prefix, &result, w.changed });
     }
     if (w.verbose) try out.print("{d} skipped, {d} written\n", .{ w.skipped, w.written });

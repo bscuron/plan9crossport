@@ -279,6 +279,42 @@ pub fn score(bytes: Str) Score {
     return result;
 }
 
+pub const ParsedScore = struct { prefix: ?Str, link: Score };
+
+/// Reproduce vtparsescore's alphabet and byte truncation. The returned
+/// prefix borrows the input, so the caller need not overwrite its colon.
+pub fn vtparsescore(text: Str) !ParsedScore {
+    const input = mem.sliceTo(text, 0);
+    const parts = mem.cutScalar(u8, input, ':');
+    const digits = if (parts) |pair| pair[1] else input;
+    if (digits.len != 40) return error.InvalidScore;
+    var link: Score = @splat(0);
+    for (digits, 0..) |ch, i| {
+        const value = switch (ch) {
+            '0'...'9' => ch - '0',
+            'a'...'z' => ch - 'a' + 10,
+            'A'...'Z' => ch - 'A' + 10,
+            else => return error.InvalidScore,
+        };
+        link[i / 2] |= if (i % 2 == 0) value << 4 else value;
+    }
+    return .{ .link = link, .prefix = if (parts) |pair| pair[0] else null };
+}
+
+pub const NilBlock = std.math.maxInt(u32);
+
+pub fn vtlocaltoglobal(addr: u32) Score {
+    var link: Score = @splat(0);
+    mem.writeInt(u32, link[16..], addr, .big);
+    return link;
+}
+
+pub fn vtglobaltolocal(link: Score) u32 {
+    if (!mem.allEqual(u8, link[0..16], 0)) return NilBlock;
+    return mem.readInt(u32, link[16..], .big);
+}
+
+/// Strict hexadecimal parsing for callers such as venti/readlist.
 pub fn parse(text: Str) !Score {
     const hex = if (mem.cutScalar(u8, text, ':')) |parts| parts[1] else text;
     if (hex.len != 40) return error.InvalidScore;
@@ -326,6 +362,10 @@ pub fn truncate(kind: u8, buf: Str) Str {
 
 fn packSize(n: u32, big: bool) !u16 {
     if (!big) return @intCast(n);
+    return vttobig(n);
+}
+
+pub fn vttobig(n: u32) !u16 {
     var count = n;
     var shift: u16 = 0;
     while (count >= 2048) : (shift += 1) {
@@ -434,6 +474,24 @@ pub const Entry = struct {
         return e;
     }
 };
+
+pub const vtrootpack = Root.pack;
+pub const vtrootunpack = Root.unpack;
+
+fn entryOffset(len: usize, index: usize) !usize {
+    if (index >= len / Entry.encoded_size) return error.InvalidEntryLength;
+    return index * Entry.encoded_size;
+}
+
+pub fn vtentrypack(entry: Entry, block: []u8, index: usize) !void {
+    const offset = try entryOffset(block.len, index);
+    block[offset..][0..Entry.encoded_size].* = try entry.pack();
+}
+
+pub fn vtentryunpack(block: Str, index: usize) !Entry {
+    const offset = try entryOffset(block.len, index);
+    return Entry.unpack(block[offset..][0..Entry.encoded_size]);
+}
 
 test "libventi entry and root records with large blocks" {
     const t = std.testing;
@@ -1636,4 +1694,30 @@ test "Venti server validates reply tags and types and consumes malformed packets
     try t.expect(try vtgetreq(&conn, t.allocator, 32) == null);
     try t.expect(conn.state == .closed);
     try t.expectEqual(4, in.bufferedLen());
+}
+
+test "Venti named scores preserve libventi byte truncation and strict readlist parsing" {
+    const t = std.testing;
+    const digits = "zGzGzGzGzGzGzGzGzGzGzGzGzGzGzGzGzGzGzGzG";
+    try t.expectError(error.InvalidScore, parse(digits));
+    const result = try vtparsescore("file:" ++ digits);
+    try t.expectEqualStrings("file", result.prefix.?);
+    try t.expectEqual(@as(Score, @splat(0x30)), result.link);
+    try t.expect((try vtparsescore(digits)).prefix == null);
+    try t.expectEqualStrings("", (try vtparsescore(":" ++ digits)).prefix.?);
+    try t.expectError(error.InvalidScore, vtparsescore("vac:file:" ++ digits));
+    try t.expectEqual(NilBlock, vtglobaltolocal(empty));
+    try t.expectEqual(0x81234567, vtglobaltolocal(vtlocaltoglobal(0x81234567)));
+}
+
+test "Venti indexed entry operations reject short blocks before writing" {
+    const t = std.testing;
+    var block: [79]u8 = @splat(0xaa);
+    const value = Entry{ .kind = data_type, .psize = 4096, .dsize = 4096 };
+    try t.expectError(error.InvalidEntryLength, vtentrypack(value, &block, 1));
+    try t.expectError(error.InvalidEntryLength, vtentryunpack(&block, std.math.maxInt(usize)));
+    try t.expect(mem.allEqual(u8, &block, 0xaa));
+    try vtentrypack(value, &block, 0);
+    try t.expectEqualDeep(value, try vtentryunpack(&block, 0));
+    try t.expect(mem.allEqual(u8, block[40..], 0xaa));
 }

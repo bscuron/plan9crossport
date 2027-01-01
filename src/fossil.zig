@@ -8,7 +8,7 @@ const mem = std.mem;
 const vt = @import("venti.zig");
 const vac = @import("vac.zig");
 const Disk = @import("diskfs.zig").Disk;
-pub const nil = std.math.maxInt(u32);
+pub const nil = vt.NilBlock;
 pub const snapshot_bit = 1 << 20;
 pub const offset = 128 * 1024;
 pub const config_offset = offset - 1024;
@@ -140,15 +140,10 @@ pub const Label = struct {
 };
 
 pub fn local(link: vt.Score) ?u32 {
-    if (!mem.allEqual(u8, link[0..16], 0)) return null;
-    const addr = get(u32, link[16..]);
+    const addr = vt.vtglobaltolocal(link);
     return if (addr == nil) null else addr;
 }
-pub fn reference(addr: u32) vt.Score {
-    var link: vt.Score = @splat(0);
-    put(u32, link[16..], addr);
-    return link;
-}
+pub const reference = vt.vtlocaltoglobal;
 
 pub const Entry = struct {
     file: vt.Entry,
