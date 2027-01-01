@@ -280,6 +280,7 @@ test "libdraw named attachment, public screen, stacking and window origins" {
         try t.expectEqual(cache_id, mixed.cache.?.image.id);
     }
     if (env.get("P9_TEST_FONT")) |spec| {
+        if (env.get("P9_TEST_CURVES")) |reference| try checkPackedFiles(&d, reference);
         try checkPackedTransfer(&d);
         try checkScaledMetrics(&d, spec);
         try checkSharedAscent(&d);
@@ -292,6 +293,23 @@ test "libdraw named attachment, public screen, stacking and window origins" {
         try checkDefaultSubfonts(&d);
         try checkDisplayFormats(&d, spec);
     }
+}
+
+fn checkPackedFiles(d: *Display, reference: []const u8) !void {
+    const file = try std.fmt.allocPrint(d.a, "{s}.packed", .{reference});
+    defer d.a.free(file);
+    const expected = try std.Io.Dir.cwd().readFileAlloc(d.io, file, d.a, .limited(1 << 20));
+    defer d.a.free(expected);
+    var dump = std.Io.Writer.Allocating.init(d.a);
+    defer dump.deinit();
+    for ([_]u32{ draw.GREY1, draw.GREY2, draw.GREY4 }) |chan| {
+        for ([_]draw.Rectangle{ draw.Rect(-3, -1, 5, 3), draw.Rect(-15, 1, -11, 5) }) |r| {
+            const im = try d.allocImage(r, chan, false, 0xffffffff);
+            defer im.free() catch {};
+            try im.writeImage(&dump.writer);
+        }
+    }
+    try t.expectEqualSlices(u8, expected, dump.written());
 }
 
 fn checkPackedTransfer(d: *Display) !void {
