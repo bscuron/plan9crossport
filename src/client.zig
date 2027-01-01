@@ -328,6 +328,27 @@ pub const Client = struct {
     fn attachRoot(c: *Client, user: Str, aname: Str) !void {
         c.root_qid = (try c.call(.{ .kind = .Tattach, .fid = c.root_fid, .uname = user, .aname = aname })).qid;
     }
+    /// nsopen releases its mount even on failure. The returned file
+    /// borrows this client and remains usable until closed.
+    pub fn openAndUnmount(c: *Client, path: Str, mode: u8) !File {
+        if (c.root_fid == p.nofid) return error.NoRoot;
+        defer c.unmount();
+        const qid = try c.walkQid(path);
+        var f = c.file();
+        f.qid = qid;
+        errdefer f.close();
+        try f.open(mode);
+        return f;
+    }
+
+    /// Drop the attached root while preserving the underlying stream.
+    pub fn unmount(c: *Client) void {
+        if (c.root_fid == p.nofid) return;
+        (File{ .client = c, .fid = c.root_fid }).close();
+        c.root_fid = p.nofid;
+        c.root_qid = .{};
+    }
+
     pub fn walk(c: *Client, path: Str) !void {
         _ = try c.walkQid(path);
     }
@@ -836,6 +857,37 @@ pub const Session = struct {
         s.output = s.stream.writer(io, &s.wb);
         s.client = .{ .reader = &s.input.interface, .writer = &s.output.interface, .debug = debug, .root_fid = p.nofid };
         try s.client.negotiate();
+    }
+
+    /// Dial a service in the caller's namespace and negotiate without
+    /// attaching. The caller owns the session and must close it.
+    pub fn nsinit(s: *Session, io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, name: Str) !void {
+        var buf: [64]u8 = undefined;
+        const user = @import("environment.zig").getuser(io, &buf);
+        const ns = try @import("namespace.zig").getns(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"));
+        defer a.free(ns);
+        const path = try std.fs.path.join(a, &.{ ns, name });
+        defer a.free(path);
+        const address = try std.fmt.allocPrint(a, "unix!{s}", .{path});
+        defer a.free(address);
+        try s.init(io, address, false);
+    }
+
+    pub fn nsmount(s: *Session, io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, name: Str, aname: ?Str) !void {
+        try s.nsinit(io, a, env, name);
+        errdefer s.close(io);
+        var buf: [64]u8 = undefined;
+        s.client.root_fid = 0;
+        s.client.fid = 1;
+        try s.client.attachRoot(@import("environment.zig").getuser(io, &buf), aname orelse "");
+    }
+
+    /// Close the returned file before closing its session. On failure
+    /// all allocated fids and the transport are released here.
+    pub fn nsopen(s: *Session, io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, name: Str, aname: ?Str, path: Str, mode: u8) !File {
+        try s.nsmount(io, a, env, name, aname);
+        errdefer s.close(io);
+        return s.client.openAndUnmount(path, mode);
     }
 
     pub fn connect(s: *Session, io: Io, address: Str, user: Str, aname: Str, debug: bool) !void {
@@ -1789,4 +1841,54 @@ test "lib9pclient sessions can install a root or borrow an existing mount" {
         }
         try peer.await(t.io);
     }
+}
+
+test "lib9pclient namespace mounts attach the local user and nsopen drops the root" {
+    if (!Io.net.has_unix_sockets) return error.SkipZigTest;
+    const t = std.testing;
+    const Tree = @import("lib9p.zig").Tree;
+    const Hooks = struct {
+        fn attach(call: *Tree.Call) !?Str {
+            if (!eq(call.user, call.file.dir.uid)) return "unexpected user";
+            if (!eq(call.input.aname, "") and !eq(call.input.aname, "vol")) return "bad attach name";
+            if (call.input.fid != 0 or call.input.afid != p.nofid) return "bad attach fid";
+            return null;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    const ns = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path });
+    defer t.allocator.free(ns);
+    try env.put("NAMESPACE", ns);
+    const tree = try Tree.init(t.io, t.allocator, null, null, 0o755, null);
+    defer tree.deinit();
+    tree.callbacks.attach = Hooks.attach;
+    (try tree.root.createfile("item", null, 0o444, null)).closefile();
+    var worker = try tree.post("testns", "local", &env);
+    defer worker.cancel(t.io) catch {};
+    var session: Session = undefined;
+    {
+        try session.nsinit(t.io, t.allocator, &env, "testns");
+        defer session.close(t.io);
+        try t.expectEqual(p.nofid, session.client.root_fid);
+        try t.expectEqual(8192, session.client.limit);
+    }
+    {
+        try session.nsmount(t.io, t.allocator, &env, "testns", null);
+        defer session.close(t.io);
+        try t.expectEqual(0, session.client.root_fid);
+        try session.client.access("item", 0);
+        session.client.unmount();
+    }
+    const file = try session.nsopen(t.io, t.allocator, &env, "testns", "vol", "item", 0);
+    defer session.close(t.io);
+    defer file.close();
+    try t.expectEqual(p.nofid, session.client.root_fid);
+    try t.expectEqual(1, file.fid);
+    try t.expectEqual(0, file.mode.?);
+    try t.expectEqualStrings("item", (try file.stat()).name);
+    const reply = try session.client.exchange(.{ .kind = .Tstat, .fid = 0 });
+    try t.expectEqualStrings("unknown fid", reply.ename);
 }
