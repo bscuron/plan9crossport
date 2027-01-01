@@ -253,13 +253,20 @@ pub fn readmemimage(a: Alloc, in: *Io.Reader) !Image {
 }
 
 pub fn readWithDiagnostic(a: Alloc, in: *Io.Reader, d: *ReadDiagnostic) !Image {
+    return readWithHeader(a, in, d, try readHeader(in, d, .auto));
+}
+
+pub const ImageHeader = struct { r: R, chan: u32, compressed: bool, legacy: bool };
+
+/// In compressed mode the caller has consumed the "compressed\n" marker.
+pub fn readHeader(in: *Io.Reader, d: *ReadDiagnostic, mode: enum { auto, compressed }) !ImageHeader {
     d.len = 0;
     var header: [60]u8 = undefined;
-    in.readSliceAll(header[0..11]) catch |err| {
+    if (mode == .auto) in.readSliceAll(header[0..11]) catch |err| {
         d.set("readimage: short header", .{});
         return err;
     };
-    const compressed = std.mem.eql(u8, header[0..11], "compressed\n");
+    const compressed = mode == .compressed or std.mem.eql(u8, header[0..11], "compressed\n");
     const prefix: []const u8 = if (compressed) "creadimage" else "readimage";
     in.readSliceAll(header[if (compressed) @as(usize, 0) else 11..]) catch |err| {
         d.set("{s}: short header (2)", .{if (compressed) "readmemimage" else "readimage"});
@@ -282,6 +289,15 @@ pub fn readWithDiagnostic(a: Alloc, in: *Io.Reader, d: *ReadDiagnostic) !Image {
         return error.InvalidChannel;
     }
     const r = draw.Rect(number(header[12..24]), number(header[24..36]), number(header[36..48]), number(header[48..60]));
+    return .{ .r = r, .chan = chan, .compressed = compressed, .legacy = legacy };
+}
+
+pub fn readWithHeader(a: Alloc, in: *Io.Reader, d: *ReadDiagnostic, header: ImageHeader) !Image {
+    const r = header.r;
+    const chan = header.chan;
+    const compressed = header.compressed;
+    const legacy = header.legacy;
+    const prefix: []const u8 = if (compressed) "creadimage" else "readimage";
     var im = Image.init(a, r, chan) catch |err| {
         if (r.min.x > r.max.x or r.min.y > r.max.y) {
             d.set("{s}: bad rectangle", .{prefix});

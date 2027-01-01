@@ -171,6 +171,17 @@ pub fn readDraw(d: *Display, n: u32) !Str {
     if (data.len > n) return error.BadReply;
     return data;
 }
+pub fn setDebug(d: *Display, value: u8) !void {
+    try d.writeDraw(&.{ 'D', value });
+}
+
+pub const default_dpi = 133;
+pub fn scaleSize(display: ?*const Display, n: i32) i32 {
+    const d = display orelse return n;
+    if (d.dpi <= default_dpi) return n;
+    return @divTrunc(n *% d.dpi +% (default_dpi / 2), default_dpi);
+}
+
 pub fn flush(d: *Display) !void {
     try d.writeDraw("v");
 }
@@ -212,12 +223,47 @@ pub fn unloadImage(d: *Display, id: u32, im: mem.Image) !void {
 // Read one image, leaving any following subfont metrics or images unread.
 // Use the shared codec for raw, compressed and old ldepth streams.
 pub fn readImage(d: *Display, in: *Io.Reader) !Image {
-    var pixels = try mem.readmemimage(d.a, in);
+    var diagnostic: mem.ReadDiagnostic = .{};
+    const header = try mem.readHeader(in, &diagnostic, .auto);
+    if (header.compressed) return d.readCompressed(in, header);
+    var pixels = try mem.readWithHeader(d.a, in, &diagnostic, header);
     defer pixels.deinit();
     const im = try d.allocImage(pixels.r, pixels.chan, false, 0);
     errdefer im.free() catch {};
     try d.loadImage(im.id, pixels);
     return im;
+}
+
+/// Like libdraw's creadimage, start at the channel field after "compressed\n".
+pub fn creadImage(d: *Display, in: *Io.Reader) !Image {
+    var diagnostic: mem.ReadDiagnostic = .{};
+    return d.readCompressed(in, try mem.readHeader(in, &diagnostic, .compressed));
+}
+
+fn readCompressed(d: *Display, in: *Io.Reader, header: mem.ImageHeader) !Image {
+    const r = header.r;
+    if (r.min.x > r.max.x or r.min.y > r.max.y) return error.BadRectangle;
+    const im = try d.allocImage(r, header.chan, false, 0);
+    errdefer im.free() catch {};
+    try im.sendBlocks(r, in, header.legacy);
+    return im;
+}
+
+// Old ldepth files invert literal bytes. Back-references use the already
+// inverted dictionary, so leave the two-byte match codes alone.
+fn twiddleCompressed(data: []u8) void {
+    var i: usize = 0;
+    while (i < data.len) {
+        const code = data[i];
+        if (code < 128) {
+            i += 2;
+        } else {
+            i += 1;
+            const end = @min(i + (code - 128) + 1, data.len);
+            for (data[i..end]) |*b| b.* = ~b.*;
+            i = end;
+        }
+    }
 }
 
 pub const Subfont = struct {
@@ -485,18 +531,26 @@ pub const Image = struct {
     // image in the caller's buffer. The server decodes each Y payload.
     pub fn cloadImage(im: Image, r: draw.Rectangle, data: Str) !usize {
         if (!draw.rectinrect(r, im.r) or r.min.x > r.max.x or r.min.y > r.max.y) return error.BadRectangle;
+        var in = Io.Reader.fixed(data);
+        im.sendBlocks(r, &in, false) catch |err| switch (err) {
+            error.EndOfStream => return error.InvalidBlock,
+            else => return err,
+        };
+        return in.seek;
+    }
+
+    fn sendBlocks(im: Image, r: draw.Rectangle, in: *Io.Reader, legacy: bool) !void {
         const number = @import("strtol.zig").atoi;
         const limit = @max(6000, 2 * draw.bytesperline(r, draw.chantodepth(im.chan)));
         var y = r.min.y;
-        var rest = data;
         var buf = Io.Writer.Allocating.init(im.display.a);
         defer buf.deinit();
         while (y < r.max.y) {
-            if (rest.len < 24) return error.InvalidBlock;
-            const end = number(rest[0..12]);
-            const count = number(rest[12..24]);
-            rest = rest[24..];
-            if (end <= y or end > r.max.y or count <= 0 or count > limit or count > rest.len) return error.InvalidBlock;
+            var block: [24]u8 = undefined;
+            try in.readSliceAll(&block);
+            const end = number(block[0..12]);
+            const count = number(block[12..24]);
+            if (end <= y or end > r.max.y or count <= 0 or count > limit) return error.InvalidBlock;
             const n: usize = @intCast(count);
             if (n > draw_buffer_size - 21) return error.TooLarge;
             const w = &buf.writer;
@@ -505,12 +559,12 @@ pub const Image = struct {
             try w.writeInt(u32, im.id, .little);
             try writePoint(w, draw.Pt(r.min.x, y));
             try writePoint(w, draw.Pt(r.max.x, end));
-            try w.writeAll(rest[0..n]);
+            const data = try w.writableSlice(n);
+            try in.readSliceAll(data);
+            if (legacy) twiddleCompressed(data);
             try im.display.writeDraw(buf.written());
-            rest = rest[n..];
             y = end;
         }
-        return data.len - rest.len;
     }
 
     pub fn replClipr(im: *Image, repl: bool, clipr: draw.Rectangle) !void {
