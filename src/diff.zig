@@ -3,6 +3,18 @@ const Io = std.Io;
 const Str = []const u8;
 const Allocator = std.mem.Allocator;
 const fmtString = @import("utf.zig").fmtString;
+const fileio = @import("fileio.zig");
+
+// diff/main.c disables passwd and group lookups for every stat and
+// directory scan. Use the Plan 9 qid type, including symlink semantics.
+const stat_options = fileio.StatOptions{ .numeric_ids = true };
+const Operand = struct { directory: bool, inode: u64 };
+
+fn operand(io: Io, alloc: Allocator, path: Str) !Operand {
+    var stat = try fileio.dirstatWithOptions(io, alloc, .cwd(), path, stat_options);
+    defer stat.deinit();
+    return .{ .directory = stat.entry.qid.kind & 0x80 != 0, .inode = stat.entry.qid.path };
+}
 
 const Line = struct {
     text: Str,
@@ -253,7 +265,7 @@ const Diff = struct {
     multiple: bool = false,
     recurse: bool = false,
     changed: bool = false,
-    seen: std.AutoHashMapUnmanaged([2]Io.File.INode, void) = .empty,
+    seen: std.AutoHashMapUnmanaged([2]u64, void) = .empty,
 
     // Text uses Bprint while binary notices go directly to stdout.
     // Preserve the Bio buffer independently of the caller's writer.
@@ -302,7 +314,10 @@ const Diff = struct {
         // If a constructed file path names another directory, Bio treats
         // its read as EOF and reports an inactive stream on the text rewind.
         const is_binary = first.is_binary or second.is_binary;
-        if (!is_binary and (first.directory or second.directory)) std.debug.print("Bseek: unknown state 0\n", .{});
+        if (!is_binary) {
+            if (first.directory) std.debug.print("Bseek: unknown state 0\n", .{});
+            if (second.directory) std.debug.print("Bseek: unknown state 0\n", .{});
+        }
         if (std.mem.eql(u8, left, right)) return;
         if (is_binary) {
             // Upstream's binary comparison reports differences without changing status.
@@ -324,19 +339,28 @@ const Diff = struct {
         for (edits) |change| try p.display(change, d.mode);
     }
 
+    fn openDirectory(io: Io, path: Str) !fileio.DirectoryReader {
+        const file = try fileio.p9open(io, .cwd(), path, fileio.OREAD);
+        errdefer file.close(io);
+        var reader = try fileio.DirectoryReader.init(io, file);
+        reader.options = stat_options;
+        return reader;
+    }
+
     fn names(d: *Diff, a: Allocator, path: Str) !?[]Str {
-        var dir = Io.Dir.cwd().openDir(d.io, path, .{ .iterate = true }) catch |err| {
+        var reader = openDirectory(d.io, path) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             try d.out.flush();
             std.debug.print("diff: can't open {f}\n", .{fmtString(path)});
             return null;
         };
-        defer dir.close(d.io);
-        var it = dir.iterate();
-        var list: std.ArrayList(Str) = .empty;
-        while (try it.next(d.io)) |e| try list.append(a, try a.dupe(u8, e.name));
-        std.mem.sort(Str, list.items, {}, less);
-        return list.items;
+        defer reader.close(d.io);
+        var entries = try reader.dirreadall(d.io, d.alloc);
+        defer entries.deinit();
+        const list = try a.alloc(Str, entries.entries.len);
+        for (list, entries.entries) |*name, entry| name.* = try a.dupe(u8, entry.name);
+        std.mem.sort(Str, list, {}, less);
+        return list;
     }
 
     fn pathname(d: *Diff, a: Allocator, path: Str, name: Str) !?Str {
@@ -362,7 +386,7 @@ const Diff = struct {
         var arena = std.heap.ArenaAllocator.init(d.alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const xs = Io.Dir.cwd().statFile(d.io, x, .{}) catch |err| {
+        const xs = operand(d.io, d.alloc, x) catch |err| {
             // Two-operand comparisons already passed main's stat checks.
             // Only a missing top-level "-" in a longer list means stdin.
             if (!nested and err == error.FileNotFound and std.mem.eql(u8, x, "-")) {
@@ -370,15 +394,15 @@ const Diff = struct {
             }
             return d.problem("stat", x, err);
         };
-        const ys = Io.Dir.cwd().statFile(d.io, y, .{}) catch |err| return d.problem("stat", y, err);
-        if (xs.kind != .directory or ys.kind != .directory) {
-            const left = if (xs.kind == .directory) try d.pathname(a, x, std.fs.path.basename(y)) orelse return else x;
-            const right = if (ys.kind == .directory) try d.pathname(a, y, std.fs.path.basename(x)) orelse return else y;
+        const ys = operand(d.io, d.alloc, y) catch |err| return d.problem("stat", y, err);
+        if (!xs.directory or !ys.directory) {
+            const left = if (xs.directory) try d.pathname(a, x, std.fs.path.basename(y)) orelse return else x;
+            const right = if (ys.directory) try d.pathname(a, y, std.fs.path.basename(x)) orelse return else y;
             return d.files(a, left, right, false);
         }
         d.multiple = true;
         if (nested and !d.recurse) return d.out.print("Common subdirectories: {f} and {f}\n", .{ fmtString(x), fmtString(y) });
-        const pair = [2]Io.File.INode{ xs.inode, ys.inode };
+        const pair = [2]u64{ xs.inode, ys.inode };
         if ((try d.seen.getOrPut(d.alloc, pair)).found_existing) return;
         defer _ = d.seen.remove(pair);
         // scandir tries both operands before abandoning an unreadable pair.
@@ -441,12 +465,12 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
     }
     if (args.len < 2) return diffUsage();
     const target = args[args.len - 1];
-    const info = Io.Dir.cwd().statFile(io, target, .{}) catch return missing(target);
+    const info = operand(io, alloc, target) catch return missing(target);
     if (args.len > 2) {
-        if (info.kind != .directory) return diffUsage();
+        if (!info.directory) return diffUsage();
         d.multiple = true;
     } else {
-        _ = Io.Dir.cwd().statFile(io, args[0], .{}) catch return missing(args[0]);
+        _ = operand(io, alloc, args[0]) catch return missing(args[0]);
     }
     for (args[0 .. args.len - 1]) |path| d.compare(path, target, false) catch |err| {
         if (err == error.ComparisonFailed) return 1;

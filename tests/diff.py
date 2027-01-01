@@ -83,6 +83,21 @@ with tempfile.TemporaryDirectory() as temp:
     check("-h")
     check(x)
 
+    # dirstat retains link type even when the target is a directory.
+    # A dangling link reaches open, and each directory read reports Bseek.
+    if os.name == "posix":
+        for side in ("links-a", "links-b"):
+            base = Path(temp) / side
+            (base / "sub").mkdir(parents=True)
+            (base / "sub/data").write_text(side)
+            (base / "alias").symlink_to("sub")
+            (base / "dangling").symlink_to("missing")
+        check("links-a/alias", "links-b/alias")
+        check("links-a/dangling", "links-b/dangling")
+        check("links-a", "links-b")
+        check("-r", "links-a", "links-b")
+        check(x, y, "links-a/alias")
+
     # A directory and a file of the same name compare against a file
     # nested one level deeper. Directory reports preserve trailing slashes.
     (left / "file").mkdir()
