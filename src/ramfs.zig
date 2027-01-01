@@ -428,7 +428,12 @@ const Server = struct {
     }
     fn wstat(s: *Server, t: *const Msg, f: *Fid, n: *Node, now: u32) !?Str {
         if (n.readonly) return denied;
-        const changes = p.Stat.decode(t.stat) catch return "bad stat";
+        // rwstat reads one Dir with convM2D, ignoring the inner size
+        // and any trailing bytes. Keep persistent storage framing strict.
+        const changes = if (s.backend == null)
+            (p.Stat.convM2D(t.stat, &s.scratch) catch return "bad stat").entry
+        else
+            p.Stat.decode(t.stat) catch return "bad stat";
         const parent = &s.nodes[n.parent].?;
         const resize = changes.length != std.math.maxInt(u64) and changes.length != n.stat.length;
         const rename = changes.name.len != 0 and !eq(changes.name, n.stat.name);
@@ -945,4 +950,32 @@ test "ramfs skips a malformed walk and preserves binary data after a C filename"
         if (kind == .Rread) try t.expectEqualStrings("x\x00y", reply.data);
     }
     try t.expect(try lib9p.receive(&reader, &buf) == null);
+}
+
+test "ramfs rwstat accepts one complete Dir with C names despite an inaccurate size" {
+    const t = std.testing;
+    var s = try Server.init(t.allocator, "u", 1);
+    defer s.deinit();
+    try t.expectEqual(.Rattach, (try s.respond(&.{ .kind = .Tattach, .fid = 1, .uname = "u" }, 1)).kind);
+    var walk = Msg{ .kind = .Twalk, .fid = 1, .newfid = 2, .nwalk = 1 };
+    walk.names[0] = "file";
+    try t.expectEqual(.Rwalk, (try s.respond(&walk, 1)).kind);
+    var changes = p.Stat.nulldir();
+    changes.mode = 0o666;
+    changes.name = "renamed\x00ignored";
+    changes.gid = "group\x00ignored";
+    var buf: [128]u8 = undefined;
+    const n = (try changes.encode(&buf)).len;
+    std.mem.writeInt(u16, buf[0..2], 2, .little);
+    @memcpy(buf[n..][0..4], "junk");
+    var request = Msg{ .kind = .Twstat, .fid = 2, .stat = buf[0 .. n - 1] };
+    try t.expectEqualStrings("bad stat", (try s.respond(&request, 2)).ename);
+    request.stat = buf[0 .. n + 4];
+    try t.expectEqual(.Rwstat, (try s.respond(&request, 2)).kind);
+    const stat = try p.Stat.decode((try s.respond(&.{ .kind = .Tstat, .fid = 2 }, 3)).stat);
+    try t.expectEqualStrings("renamed", stat.name);
+    try t.expectEqualStrings("group", stat.gid);
+    walk.names[0] = "renamed";
+    walk.newfid = 3;
+    try t.expectEqual(.Rwalk, (try s.respond(&walk, 3)).kind);
 }

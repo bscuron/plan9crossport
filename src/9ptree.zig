@@ -638,9 +638,6 @@ fn TreeSession(comptime name: Str, comptime ULong: type) type {
                         const decoded = Stat.convM2D(t.stat, &s.buf) catch return failure("bad directory in wstat");
                         if (decoded.consumed != t.stat.len) return failure("bad directory in wstat");
                         call.dir = decoded.entry;
-                        inline for (.{ "name", "uid", "gid", "muid" }) |key| {
-                            @field(call.dir, key) = std.mem.sliceTo(@field(call.dir, key), 0);
-                        }
                     }
                     // A zero-length convM2D returns zero, matching nstat,
                     // and leaves the zeroed Dir for swstat's type check.
