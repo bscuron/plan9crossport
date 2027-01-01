@@ -928,6 +928,32 @@ void descriptors(void) {
         if(buildfont(nil,bad[i],"probe.font"))
             sysfatal("buildfont accepted invalid descriptor %d",i);
 }
+void subfontpaths(void) {
+    int depths[]={-1,0,1,3,4,7,16};
+    char *suffix[]={"","",".0",".1",".2",".2",".3"};
+    char *spec=smprint("002*%s",getenv("P9_TEST_FONT"));
+    char *dir=strdup(spec+4);
+    *strrchr(dir,'/')=0;
+    for(int i=0;i<nelem(depths);i++){
+        char *name=subfontname("choices",spec,depths[i]);
+        char *want=smprint("2*%s/choices%s",dir,suffix[i]);
+        if(!name || strcmp(name,want))sysfatal("subfontname depth %d",depths[i]);
+        free(name);
+        free(want);
+    }
+    char *name=subfontname("*default*",spec,1);
+    if(!name || strcmp(name,"2**default*"))sysfatal("default subfontname");
+    free(name);
+    name=subfontname("/mnt/font/fixture/12/x0000",spec,8);
+    if(!name || strcmp(name,"2*/mnt/font/fixture/12/x0000"))sysfatal("virtual subfontname");
+    free(name);
+    name=subfontname("src/font/lucm/latin1.9","1*face",8);
+    if(!name || strcmp(name,"./src/font/lucm/latin1.9"))sysfatal("relative subfontname");
+    free(name);
+    if(subfontname("no-such-file",spec,8))sysfatal("unexpected subfont");
+    free(dir);
+    free(spec);
+}
 void packedheaders(void) {
     Image *bits=allocimage(display,Rect(0,0,8,8),GREY1,0,DBlack);
     char data[36+9*6]={0};
@@ -1035,6 +1061,7 @@ void defaultsubfonts(void) {
     }
 }
 void displayformats(void) {
+    subfontpaths();
     packedheaders();
     namedsubfonts();
     defaultsubfonts();

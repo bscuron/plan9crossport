@@ -245,10 +245,34 @@ test "libdraw named attachment, public screen, stacking and window origins" {
         try t.expectEqual(cache_id, mixed.cache.?.image.id);
     }
     if (env.get("P9_TEST_FONT")) |spec| {
+        try checkSubfontPaths(&d, spec);
         try checkNamedSubfonts(&d, env.get("P9_TEST_CURVES"));
         try checkDefaultSubfonts(&d);
         try checkDisplayFormats(&d, spec);
     }
+}
+
+fn checkSubfontPaths(d: *Display, spec: []const u8) !void {
+    const scaled = try std.fmt.allocPrint(d.a, "002*{s}", .{spec});
+    defer d.a.free(scaled);
+    const dir = std.fs.path.dirname(spec).?;
+    for ([_]i32{ -1, 0, 1, 3, 4, 7, 16 }, [_][]const u8{ "", "", ".0", ".1", ".2", ".2", ".3" }) |depth, suffix| {
+        const name = (try Display.subfontName(d.io, d.a, "choices", scaled, depth)).?;
+        defer d.a.free(name);
+        const want = try std.fmt.allocPrint(d.a, "2*{s}/choices{s}", .{ dir, suffix });
+        defer d.a.free(want);
+        try t.expectEqualStrings(want, name);
+    }
+    const builtin = (try Display.subfontName(d.io, d.a, "*default*", scaled, 1)).?;
+    defer d.a.free(builtin);
+    try t.expectEqualStrings("2**default*", builtin);
+    const service = (try Display.subfontName(d.io, d.a, "/mnt/font/fixture/12/x0000", scaled, 8)).?;
+    defer d.a.free(service);
+    try t.expectEqualStrings("2*/mnt/font/fixture/12/x0000", service);
+    const relative = (try Display.subfontName(d.io, d.a, "src/font/lucm/latin1.9", "1*face", 8)).?;
+    defer d.a.free(relative);
+    try t.expectEqualStrings("./src/font/lucm/latin1.9", relative);
+    try t.expect(try Display.subfontName(d.io, d.a, "no-such-file", scaled, 8) == null);
 }
 
 fn checkNamedSubfonts(d: *Display, reference: ?[]const u8) !void {
