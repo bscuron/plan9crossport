@@ -207,9 +207,15 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
             else => {},
         };
     }
-    // Resolve the 9term property before selecting events, while a synchronous
+    // Resolve property atoms before selecting events, while a synchronous
     // reply cannot consume pending mouse or keyboard input.
-    w.hold_atom = if (std.mem.eql(u8, title, "9term")) try (@import("xclient.zig").Query{ .w = w, .a = a }).intern("_9WM_HOLD_MODE") else 0;
+    const query = @import("xclient.zig").Query{ .w = w, .a = a };
+    w.hold_atom = if (std.mem.eql(u8, title, "9term")) try query.intern("_9WM_HOLD_MODE") else 0;
+    const protocols = if (placement != null) .{
+        .property = try query.intern("WM_PROTOCOLS"),
+        .take = try query.intern("WM_TAKE_FOCUS"),
+        .lose = try query.intern("_9WM_LOSE_FOCUS"),
+    } else null;
     // Copy the root visual, select key, button, motion, expose and structure events.
     const position = if (placement) |p| (@as(u32, @bitCast(p.x)) & 0xffff) | (@as(u32, @bitCast(p.y)) << 16) else 0;
     try w.request(1, 0, &.{ w.id, u32le(root), position, @as(u32, width) | (@as(u32, height) << 16), 1 << 16, 0, 1 << 11, 0x2804d }, "");
@@ -240,6 +246,11 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
         hints[7] = w.root_width;
         hints[8] = w.root_height;
         try w.request(18, 0, &([_]u32{ w.id, 40, 41, 32, hints.len } ++ hints), "");
+    }
+    if (protocols) |atoms| {
+        // WM_HINTS: InputHint | StateHint, accepts input, NormalState.
+        try w.request(18, 0, &.{ w.id, 35, 35, 32, 9, 3, 1, 1, 0, 0, 0, 0, 0, 0 }, "");
+        try w.request(18, 0, &.{ w.id, atoms.property, 4, 32, 2, atoms.take, atoms.lose }, "");
     }
     try w.request(8, 0, &.{w.id}, "");
     try out.flush();
