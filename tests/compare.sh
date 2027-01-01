@@ -209,6 +209,11 @@ for payload in '' abc 'hello world' mississippi abcdefabcdefabcdefabc; do
 done
 "$ref/gunzip" -c "$tmp/created" > "$tmp/got"
 cmp "$tmp/input" "$tmp/got"
+# Distinguish deflate payload errors from truncated gzip metadata.
+for payload in '\003' '\007' '\001\003\000\374\377ab' '\003\002\000'; do
+    printf '\037\213\010\000\000\000\000\000\000\000%b' "$payload" > "$tmp/created"
+    compare gunzip -c "$tmp/created"
+done
 rm "$tmp/created"
 "$ref/tar" cf "$tmp/created" src/main.zig README.md
 compare tar tf "$tmp/created"

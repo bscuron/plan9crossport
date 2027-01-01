@@ -54,7 +54,13 @@ fn decompress(io: Io, alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer,
         if (flags & 16 != 0) _ = try in.discardDelimiterInclusive(0);
         if (flags & 2 != 0) try in.discardAll(2);
         if (opts.verbose and !opts.table) std.debug.print("extracting {s} to {s}\n", .{ name, dest });
-        const stats = try flate.inflate(alloc, in, if (opts.table) null else out);
+        const stats = flate.inflate(alloc, in, if (opts.table) null else out) catch |err| return switch (err) {
+            error.EndOfStream, error.ReadFailed => error.InflateInput,
+            error.WriteFailed => error.InflateOutput,
+            error.OutOfMemory => error.InflateMemory,
+            error.FlateInternal => error.FlateInternal,
+            else => error.InflateCorrupted,
+        };
         const count: u32 = @truncate(stats.size);
         if (try in.takeInt(u32, .little) != stats.crc) return error.BadCrc;
         if (try in.takeInt(u32, .little) != count) return error.BadLength;
@@ -131,6 +137,11 @@ fn process(io: Io, alloc: std.mem.Allocator, opts: Options, path: ?Str, out: *Io
     const result = if (opts.decode) decompress(io, alloc, in, target, opts, dest, file) else compressDebug(alloc, in, target, header_name, mtime, opts.level, opts.debug);
     result catch |err| {
         const text = switch (err) {
+            error.InflateInput => "inflate failed: input error",
+            error.InflateOutput => "inflate failed: output error",
+            error.InflateMemory => "inflate failed: out of memory",
+            error.FlateInternal => "inflate failed: internal error",
+            error.InflateCorrupted => "inflate failed: corrupted data",
             error.BadMagic => "bad gzip file magic",
             error.BadMethod => "unknown compression type",
             error.BadCrc => "crc mismatch",

@@ -1,6 +1,5 @@
 // Zig stream and bounded-buffer interfaces for Plan 9 libflate.
 const std = @import("std");
-const flate = std.compress.flate;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Str = []const u8;
@@ -49,28 +48,9 @@ pub fn deflate(alloc: Allocator, in: *Io.Reader, out: *Io.Writer, level: usize) 
     return deflateDebug(alloc, in, out, level, 0);
 }
 
-fn decode(alloc: Allocator, in: *Io.Reader, out: ?*Io.Writer, format: flate.Container) !Stats {
-    const window = try alloc.alloc(u8, flate.max_window_len);
-    defer alloc.free(window);
-    if (format == .zlib) {
-        const header = try in.takeInt(u16, .big);
-        if (header % 31 != 0 or header & 0x0f00 != 0x0800 or header > 0x7fff) return error.BadZlibHeader;
-    }
-    var decoder = flate.Decompress.init(in, .raw, window);
-    var crc: std.hash.Crc32 = .init();
-    var size: u64 = 0;
-    var adler: u32 = 1;
-    var buf: [8192]u8 = undefined;
-    while (true) {
-        const n = decoder.reader.readSliceShort(&buf) catch return decoder.err orelse error.ReadFailed;
-        crc.update(buf[0..n]);
-        if (format == .zlib) adler = adler32(adler, buf[0..n]);
-        size += n;
-        if (out) |w| try w.writeAll(buf[0..n]);
-        if (n < buf.len) break;
-    }
-    if (format == .zlib and try in.takeInt(u32, .big) != adler) return error.BadChecksum;
-    return .{ .size = size, .crc = crc.final() };
+fn checkHeader(bytes: *const [2]u8) !void {
+    const header = std.mem.readInt(u16, bytes, .big);
+    if (header % 31 != 0 or header & 0x0f00 != 0x0800 or header > 0x7fff) return error.BadZlibHeader;
 }
 
 /// Trace the encoded blocks to stderr. At level three include literals and
@@ -83,7 +63,7 @@ pub fn deflateDebug(alloc: Allocator, in: *Io.Reader, out: *Io.Writer, level: us
 }
 
 pub fn inflate(alloc: Allocator, in: *Io.Reader, out: ?*Io.Writer) !Stats {
-    return decode(alloc, in, out, .raw);
+    return @import("inflate.zig").run(alloc, in, out, false);
 }
 pub fn deflatezlib(alloc: Allocator, in: *Io.Reader, out: *Io.Writer, level: usize) !Stats {
     return deflatezlibDebug(alloc, in, out, level, 0);
@@ -107,22 +87,23 @@ pub fn deflatezlibDebug(alloc: Allocator, in: *Io.Reader, out: *Io.Writer, level
     return stats;
 }
 pub fn inflatezlib(alloc: Allocator, in: *Io.Reader, out: ?*Io.Writer) !Stats {
-    return decode(alloc, in, out, .zlib);
+    var bytes: [2]u8 = undefined;
+    try in.readSliceAll(&bytes);
+    try checkHeader(&bytes);
+    return @import("inflate.zig").run(alloc, in, out, true);
 }
 
-fn block(alloc: Allocator, dst: []u8, src: Str, level: ?usize, debug: usize, format: flate.Container) !usize {
+fn encodeBlock(alloc: Allocator, dst: []u8, src: Str, level: usize, debug: usize, format: enum { raw, zlib }) !usize {
     var in = Io.Reader.fixed(src);
     var out = Io.Writer.fixed(dst);
-    if (level) |n| {
-        const encode = if (format == .zlib) &deflatezlibDebug else &deflateDebug;
-        // Stage small block outputs before copying into the caller’s buffer.
-        var buf: [8192]u8 = undefined;
-        if (dst.len < buf.len) {
-            var scratch = Io.Writer.fixed(&buf);
-            _ = try encode(alloc, &in, &scratch, n, debug);
-            try out.writeAll(scratch.buffered());
-        } else _ = try encode(alloc, &in, &out, n, debug);
-    } else _ = try decode(alloc, &in, &out, format);
+    const encode = if (format == .zlib) &deflatezlibDebug else &deflateDebug;
+    // Stage small block outputs before copying into the caller's buffer.
+    var buf: [8192]u8 = undefined;
+    if (dst.len < buf.len) {
+        var scratch = Io.Writer.fixed(&buf);
+        _ = try encode(alloc, &in, &scratch, level, debug);
+        try out.writeAll(scratch.buffered());
+    } else _ = try encode(alloc, &in, &out, level, debug);
     return out.end;
 }
 
@@ -130,20 +111,31 @@ pub fn deflateblock(alloc: Allocator, dst: []u8, src: Str, level: usize) !usize 
     return deflateblockDebug(alloc, dst, src, level, 0);
 }
 pub fn deflateblockDebug(alloc: Allocator, dst: []u8, src: Str, level: usize, debug: usize) !usize {
-    return block(alloc, dst, src, level, debug, .raw);
+    return encodeBlock(alloc, dst, src, level, debug, .raw);
 }
 pub fn inflateblock(alloc: Allocator, dst: []u8, src: Str) !usize {
-    return block(alloc, dst, src, null, 0, .raw);
+    var in = Io.Reader.fixed(src);
+    var out = Io.Writer.fixed(dst);
+    _ = try inflate(alloc, &in, &out);
+    return out.end;
 }
 pub fn deflatezlibblock(alloc: Allocator, dst: []u8, src: Str, level: usize) !usize {
     return deflatezlibblockDebug(alloc, dst, src, level, 0);
 }
 pub fn deflatezlibblockDebug(alloc: Allocator, dst: []u8, src: Str, level: usize, debug: usize) !usize {
-    return block(alloc, dst, src, level, debug, .zlib);
+    return encodeBlock(alloc, dst, src, level, debug, .zlib);
 }
 pub fn inflatezlibblock(alloc: Allocator, dst: []u8, src: Str) !usize {
     if (src.len < 6) return error.EndOfStream;
-    return block(alloc, dst, src, null, 0, .zlib);
+    try checkHeader(src[0..2]);
+    // libflate bounds the raw decoder before the last four bytes. A
+    // member can end sooner when the caller supplies trailing data.
+    var in = Io.Reader.fixed(src[2 .. src.len - 4]);
+    var out = Io.Writer.fixed(dst);
+    _ = try inflate(alloc, &in, &out);
+    const trailer = src[2 + in.seek ..][0..4];
+    if (std.mem.readInt(u32, trailer, .big) != adler32(1, out.buffered())) return error.BadChecksum;
+    return out.end;
 }
 
 test "libflate CRC updates and bounded raw and zlib compression" {
