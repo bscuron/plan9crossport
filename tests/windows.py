@@ -191,10 +191,17 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     (cwd / "dictionary").write_bytes(b"apple\nberry\ncherry\n")
     run(nine, ["look", "be", "dictionary"], output=b"berry\n")
     run(nine, ["delatex"], b"ab\\-lower O'Neil $$hidden$$ done\n", output=b"ablower\nO'Neil\nhidden\ndone\n")
-    tuned = run(nine, ["eqn"], b".EQ\ndefine Supshift /1.2/ x sup 2\n.EN\n", output=None)
-    if b"\\v'-1.2m'" not in tuned.stdout:
+    (cwd / "tune.eq").write_bytes(b"define Supshift /1.2/\n")
+    tuned = run(nine, ["eqn"], b".EQ\ninclude tune.eq\nx sup 2\n.EN\n", output=None)
+    if b".lf 1 tune.eq\n.lf 2 -\n" not in tuned.stdout or b"\\v'-1.2m'" not in tuned.stdout:
         raise RuntimeError(f"Missing eqn Supshift adjustment {tuned.stdout!r}")
     run(nine, ["hoc", "-e", "print 3+4"], output=b"7 ")
+    table = run(nine, ["tbl"], b".TS\nlu nu.\naa\t1.2\n.TE\n", output=None)
+    if b"\\uaa\\d" not in table.stdout or b"\\u.2\\d" not in table.stdout:
+        raise RuntimeError(f"Missing tbl half-line fields {table.stdout!r}")
+    run(nine, ["split", "-n0x2", "-fpiece"], b"1\n2\n3\ntail")
+    if (cwd / "pieceaa").read_bytes() != b"1\n2\n" or (cwd / "pieceab").read_bytes() != b"3\ntail":
+        raise RuntimeError("split lost record boundaries or an unterminated tail")
     (cwd / "thesaurus").write_bytes(b"*Lcaf#e1 *S1 +warm\n")
     extended = b"\xf8\x88\x80\x80\x80\xfc\x84\x80\x80\x80\x80"
     run(nine, ["tcs"], extended, output=extended)
