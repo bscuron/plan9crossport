@@ -634,6 +634,13 @@ const Manager = struct {
     clients: std.ArrayList(Client) = .empty,
     current: ?HWND = null,
     exit: bool = false,
+    fn launchFailure(stage: anyerror) error{LaunchReported} {
+        // Capture the error before deferred handle cleanup overwrites it.
+        const code = win.GetLastError();
+        std.debug.print("rio: New failed at {s} (Windows error {d})\n", .{ @errorName(stage), @backingInt(code) });
+        return error.LaunchReported;
+    }
+
     fn new(m: *Manager, rect: ?Box) !void {
         try m.clients.ensureUnusedCapacity(m.a, 1);
         const cmd = try std.unicode.wtf8ToWtf16LeAllocZ(m.a, m.term);
@@ -652,15 +659,17 @@ const Manager = struct {
             startup.dwYSize = @intCast(b.h - 2 * border);
         }
         var p: win.PROCESS.INFORMATION = undefined;
-        if (!win.kernel32.CreateProcessW(null, cmd.ptr, null, null, .FALSE, .{ .create_suspended = true, .create_no_window = true, .create_unicode_environment = true }, m.env.slice.ptr, null, &startup, &p).toBool()) return error.CreateProcess;
+        if (!win.kernel32.CreateProcessW(null, cmd.ptr, null, null, .FALSE, .{ .create_suspended = true, .create_no_window = true, .create_unicode_environment = true }, m.env.slice.ptr, null, &startup, &p).toBool()) return launchFailure(error.CreateProcess);
         defer _ = CloseHandle(p.hThread);
         errdefer {
             _ = TerminateProcess(p.hProcess, 1);
             _ = CloseHandle(p.hProcess);
         }
         var inside: i32 = 0;
-        if (AssignProcessToJobObject(m.job, p.hProcess) == 0 or IsProcessInJob(p.hProcess, m.job, &inside) == 0 or inside == 0) return error.AssignJob;
-        if (ResumeThread(p.hThread) == 0xffffffff) return error.ResumeThread;
+        if (AssignProcessToJobObject(m.job, p.hProcess) == 0) return launchFailure(error.AssignJob);
+        if (IsProcessInJob(p.hProcess, m.job, &inside) == 0) return launchFailure(error.IsProcessInJob);
+        if (inside == 0) return error.JobMembership;
+        if (ResumeThread(p.hThread) == 0xffffffff) return launchFailure(error.ResumeThread);
         if (m.debug) std.debug.print("rio: New started pid {d}\n", .{p.dwProcessId});
         m.clients.appendAssumeCapacity(.{ .process = p.hProcess, .thread = p.dwThreadId, .pid = p.dwProcessId, .desktop = m.desktop, .requested = rect });
     }
@@ -1124,7 +1133,9 @@ const Manager = struct {
             return;
         }
         switch (id) {
-            1 => m.new(sweepBox(host, l)) catch |err| std.debug.print("rio: New failed at {s}\n", .{@errorName(err)}),
+            1 => m.new(sweepBox(host, l)) catch |err| {
+                if (err != error.LaunchReported) std.debug.print("rio: New failed at {s}\n", .{@errorName(err)});
+            },
             2 => m.tile(host),
             3 => m.next(),
             4, 5, 10, 11 => {
