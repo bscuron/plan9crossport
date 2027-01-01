@@ -164,3 +164,45 @@ with tempfile.TemporaryDirectory() as tmp:
     ):
         pattern.write_bytes(source)
         check("-n", "-f", pattern)
+
+    # cpcom writes the low byte of each rune. Ordinary p writes UTF-8.
+    data = "aéλ日😀\na🐈\n".encode()
+    for script in ("P", "p;P", "N;P", "s/a/λ/P", "N;s/a/λ/pP", "s/a/λ/Pw out"):
+        check("-n", script, data=data, existing=b"old")
+
+    # gline reads an entire rune ahead. A truncated last rune acts as
+    # EOF for $, but a NUL is still a successful read.
+    for tail in (b"\xe2", b"\xe2\x82", b"\xff", b"\x80", b"\0", b"\0x", b"\xc0x"):
+        check("-n", "$p;=", data=b"one\ntwo\n" + tail)
+    (Path(tmp) / "incomplete").write_bytes(b"one\n\xe2")
+    for files in (("incomplete",), ("incomplete", "extra"), (".", "incomplete")):
+        check("-n", "=;$p", *files)
+    check("r .\nr extra")
+
+    # Under -l, w flushes the marker file. Once that happens, the first
+    # cycle has finished and P, i, c, a should still be buffered on stdout.
+    if os.name == "posix":
+        import select
+        import time
+
+        check("p", b"bad\xffname")
+        script = "1P\n1i\\\ninsert\n1a\\\nappend\n1c\\\nchange\n2w ready\n3p"
+        marker = Path(tmp) / "ready"
+        for cmd in ((reference,), (nine, "sed"), (nine.with_name("sed"),)):
+            marker.unlink(missing_ok=True)
+            child = subprocess.Popen([*cmd, "-n", "-l", script], cwd=tmp,
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            try:
+                child.stdin.write(b"first\nsecond\nt")
+                child.stdin.flush()
+                deadline = time.monotonic() + 5
+                while not marker.exists() or marker.read_bytes() != b"second\n":
+                    assert child.poll() is None and time.monotonic() < deadline, cmd
+                    time.sleep(0.01)
+                assert not select.select([child.stdout], [], [], 0)[0], cmd
+                result, _ = child.communicate(b"hird\n", timeout=5)
+                assert (child.returncode, result) == (0, b"first\ninsert\nchange\nappend\nthird\n"), cmd
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()

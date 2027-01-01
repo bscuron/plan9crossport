@@ -388,6 +388,7 @@ const Input = struct {
     files: Args,
     stdin: bool,
     reader: ?Io.File.Reader = null,
+    pending: ?utf.Rune = null,
     buffer: [8192]u8 = undefined,
     number: usize = 0,
     last: bool = false,
@@ -403,8 +404,12 @@ const Input = struct {
         while (true) {
             if (in.reader == null) {
                 if (!in.stdin and in.files.len == 0) return false;
-                const file = if (in.stdin) Io.File.stdin() else Io.Dir.cwd().openFile(in.io, in.files[0], .{}) catch {
-                    std.debug.print("sed: Can't open {s}\n", .{in.files[0]});
+                const file = if (in.stdin) Io.File.stdin() else Io.Dir.cwd().openFile(in.io, in.files[0], .{}) catch |err| {
+                    if (err == error.IsDir) {
+                        in.files = in.files[1..];
+                        continue;
+                    }
+                    std.debug.print("sed: Can't open {f}\n", .{utf.fmtString(in.files[0])});
                     return error.CannotOpenInput;
                 };
                 if (!in.stdin) in.files = in.files[1..];
@@ -416,7 +421,11 @@ const Input = struct {
             // Consume the rest of an oversized input line without emitting it.
             var left = @as(usize, line_size) -| runeCount(buf.items);
             var terminated = false;
-            while (try utf.read(r)) |c| {
+            // gline looks ahead with Bgetrune, so an incomplete final
+            // rune or a read error marks the preceding line as last.
+            var current = in.pending orelse (utf.read(r) catch null);
+            in.pending = null;
+            while (current) |c| : (current = utf.read(r) catch null) {
                 if (c.value == '\n') {
                     terminated = true;
                     break;
@@ -427,7 +436,8 @@ const Input = struct {
                 const n = try std.unicode.wtf8Encode(c.value, &bytes);
                 try buf.appendSlice(a, bytes[0..n]);
             }
-            if (!terminated or (r.peekByte() catch |err| if (err == error.EndOfStream) null else return err) == null) in.close();
+            if (terminated) in.pending = utf.read(r) catch null;
+            if (in.pending == null) in.close();
             if (!terminated and buf.items.len == start) continue;
             in.number += 1;
             in.last = in.reader == null and in.files.len == 0;
@@ -526,16 +536,31 @@ const Editor = struct {
         if (e.p.flush) try e.w.flush();
     }
 
+    // cpcom passes each rune to Bputc, including for s///P. Only
+    // putline uses Bputrune and flushes under -l.
+    fn firstLine(e: *Editor, text: Str) !void {
+        var rest = text;
+        while (utf.decode(rest)) |r| {
+            if (r.value == '\n') break;
+            try e.w.writeByte(@truncate(r.value));
+            rest = rest[r.width..];
+        }
+        try e.w.writeByte('\n');
+    }
+
     fn drain(e: *Editor) !void {
         for (e.queue.items) |c| {
             if (c.op == 'a') {
-                try e.line(c.value);
+                try e.w.print("{s}\n", .{c.value});
             } else {
                 const f = Io.Dir.cwd().openFile(e.p.io, c.value, .{}) catch continue;
                 defer f.close(e.p.io);
                 var buf: [8192]u8 = undefined;
                 var r = f.readerStreaming(e.p.io, &buf);
-                _ = try r.interface.streamRemaining(e.w);
+                _ = r.interface.streamRemaining(e.w) catch |err| switch (err) {
+                    error.ReadFailed => continue,
+                    else => return err,
+                };
             }
         }
         e.queue.clearRetainingCapacity();
@@ -641,7 +666,7 @@ const Editor = struct {
                         e.replaced = false;
                     },
                     'c', 'd', 'D' => {
-                        if (c.op == 'c' and c.first) try e.line(c.value);
+                        if (c.op == 'c' and c.first) try e.w.print("{s}\n", .{c.value});
                         if (c.op == 'D') {
                             if (std.mem.findScalar(u8, text, '\n')) |n| {
                                 @memmove(text[0 .. text.len - n - 1], text[n + 1 ..]);
@@ -661,9 +686,9 @@ const Editor = struct {
                         e.pattern.clipped = false;
                         e.hold.clipped = false;
                     },
-                    'i' => try e.line(c.value),
+                    'i' => try e.w.print("{s}\n", .{c.value}),
                     'p' => try e.line(e.pattern.written()),
-                    'P' => try e.line(std.mem.sliceTo(text, '\n')),
+                    'P' => try e.firstLine(text),
                     'q' => {
                         stop = true;
                         break;
@@ -676,10 +701,13 @@ const Editor = struct {
                     },
                     's', 'w' => {
                         if (c.op == 's' and !try e.substitute(c)) continue;
-                        if (c.print != 0) try e.line(if (c.print == 'P') std.mem.sliceTo(e.pattern.bytes.items, '\n') else e.pattern.bytes.items);
-                        // The P flag jumps to the first-line print command,
-                        // bypassing the optional write that follows p.
-                        if (c.print == 'P') continue;
+                        // The P flag jumps to cpcom, bypassing the
+                        // optional write that follows p.
+                        if (c.print == 'P') {
+                            try e.firstLine(e.pattern.bytes.items);
+                            continue;
+                        }
+                        if (c.print != 0) try e.line(e.pattern.written());
                         if (c.write_stdout) try e.line(e.pattern.written());
                         if (c.file) |f| {
                             try f.interface.writeAll(e.pattern.written());
