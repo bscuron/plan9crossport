@@ -27,6 +27,9 @@ pub const Tree = struct {
         /// Called once before and after each connection with its current msize.
         start: ?*const fn (*Tree, u32) void = null,
         end: ?*const fn (*Tree, u32) void = null,
+        /// Handles Tauth and reads and writes on its fid. The service
+        /// must still validate the resulting state in its attach handler.
+        auth: ?*const fn (*AuthCall) anyerror!?Str = null,
         attach: ?Handler = null,
         open: ?Handler = null,
         create: ?Handler = null,
@@ -37,6 +40,24 @@ pub const Tree = struct {
         remove: ?Handler = null,
     };
 
+    /// Per-authentication-fid state. A Tauth callback sets the reply qid
+    /// and any open mode needed for subsequent reads and writes. Cleanup
+    /// runs even on failed authentication and connection teardown.
+    pub const Auth = struct {
+        qid: p.Qid = .{},
+        mode: ?u8 = null,
+        aux: ?*anyopaque = null,
+        destroy: ?*const fn (*Auth) void = null,
+    };
+    pub const AuthCall = struct {
+        tree: *Tree,
+        auth: *Auth,
+        input: Msg,
+        user: Str,
+        data: []u8 = &.{},
+        count: u32 = 0,
+    };
+
     /// Borrowed for a single callback. Read handlers fill data and set count.
     /// Write handlers set count. Create handlers transfer a new file reference
     /// in created. The server uses that file as the open fid on success.
@@ -45,7 +66,9 @@ pub const Tree = struct {
     /// Attach receives the root in file and may transfer a different file
     /// reference in attached. The optional afid is borrowed for this call.
     pub const Call = struct {
-        afid: ?struct { user: Str, file: *File } = null,
+        // The user is the name supplied by the client. A regular fid
+        // referenced by number has a file but no authentication state.
+        afid: ?struct { user: Str, file: ?*File, auth: ?*Auth } = null,
         attached: ?*File = null,
         dir: Stat = .{},
         file: *File,
@@ -259,6 +282,7 @@ pub const Readdir = struct {
 const Pool = lib.FidPool(State);
 const Server = lib.Responder(Pool.Fid);
 const State = struct {
+    auth: ?Tree.Auth = null,
     file: ?*File = null,
     user: Str = "",
     mode: ?u8 = null,
@@ -266,6 +290,9 @@ const State = struct {
     offset: u64 = 0,
 
     fn destroy(ref: *Pool.Fid) void {
+        if (ref.value.auth) |*auth| {
+            if (auth.destroy) |drop| drop(auth);
+        }
         if (ref.value.cursor) |*cursor| cursor.closedirfile();
         if (ref.value.file) |file| file.closefile();
         ref.allocator.free(ref.value.user);
@@ -310,6 +337,59 @@ fn TreeSession(comptime name: Str, comptime ULong: type) type {
             }
         }
 
+        fn authenticate(s: *Self, req: *Server.Request, t: *const Msg) !Msg {
+            const hook = s.tree.callbacks.auth orelse return lib.rejectAuth(&s.fids, req, t, name);
+            const afid = try s.fids.alloc(t.afid) orelse return failure("duplicate fid");
+            req.value.afid = afid;
+            afid.value.user = try s.tree.allocator.dupe(u8, t.uname);
+            afid.value.auth = .{};
+            const auth = &afid.value.auth.?;
+            var call = Tree.AuthCall{ .tree = s.tree, .auth = auth, .input = t.*, .user = afid.value.user };
+            if (try hook(&call)) |reason| {
+                s.fids.remove(t.afid).?.close();
+                return s.callbackError(reason);
+            }
+            return .{ .kind = .Rauth, .qid = auth.qid };
+        }
+
+        fn authOperation(s: *Self, server: *Server, f: *State, t: *const Msg) !Msg {
+            const auth = &f.auth.?;
+            const mode: u32 = auth.mode orelse std.math.maxInt(u32);
+            var call = Tree.AuthCall{ .tree = s.tree, .auth = auth, .input = t.*, .user = f.user };
+            const count = lib.ReadOnlyFid.readCount(t.count, server.limit);
+            switch (t.kind) {
+                .Tread => {
+                    if (t.count > std.math.maxInt(i32)) return failure(botch);
+                    if (t.offset > std.math.maxInt(i64)) return failure("bad offset");
+                    if (mode & 3 == 1) return failure(botch);
+                    call.data = s.buf[0..count];
+                },
+                .Twrite => {
+                    if (t.offset > std.math.maxInt(i64)) return failure(botch);
+                    if (mode & 3 != 1 and mode & 3 != 2)
+                        return failure(try std.fmt.bufPrint(&s.buf, "write on fid with open mode 0x{x}", .{mode}));
+                    call.input.data = t.data[0..count];
+                },
+                .Topen => {
+                    if (auth.mode != null) return failure(botch);
+                    auth.mode = t.mode;
+                    return .{ .kind = .Ropen, .qid = auth.qid };
+                },
+                .Twalk => return failure(if (auth.mode != null) "cannot clone open fid" else "walk in non-directory"),
+                .Tcreate => return failure(if (auth.mode != null) botch else "create in non-directory"),
+                .Tstat => return failure("stat prohibited"),
+                .Twstat => return failure("wstat prohibited"),
+                .Tremove => return failure("remove prohibited"),
+                .Tclunk => return .{ .kind = .Rclunk },
+                else => return failure(botch),
+            }
+            call.input.count = count;
+            if (try s.tree.callbacks.auth.?(&call)) |reason| return s.callbackError(reason);
+            if (call.count > count) return failure(botch);
+            if (t.kind == .Tread) return .{ .kind = .Rread, .data = s.buf[0..call.count] };
+            return .{ .kind = .Rwrite, .count = call.count };
+        }
+
         fn attach(s: *Self, req: *Server.Request, t: *const Msg) !Msg {
             var reply = try lib.attachRoot(&s.fids, req, t, s.tree.root.dir.qid, null);
             if (reply.kind != .Rattach) return reply;
@@ -319,7 +399,11 @@ fn TreeSession(comptime name: Str, comptime ULong: type) type {
             if (s.tree.callbacks.attach) |hook| {
                 var call = Tree.Call{ .file = state.file.?, .user = state.user, .input = t.* };
                 defer if (call.attached) |f| f.closefile();
-                if (req.value.afid) |auth| call.afid = .{ .user = auth.value.user, .file = auth.value.file.? };
+                if (req.value.afid) |afid| call.afid = .{
+                    .user = afid.value.user,
+                    .file = afid.value.file,
+                    .auth = if (afid.value.auth) |*a| a else null,
+                };
                 if (try hook(&call)) |reason| {
                     s.fids.remove(t.fid).?.close();
                     return s.callbackError(reason);
@@ -368,12 +452,13 @@ fn TreeSession(comptime name: Str, comptime ULong: type) type {
             s.tree.service_lock.lockUncancelable(s.tree.io);
             defer s.tree.service_lock.unlock(s.tree.io);
             switch (t.kind) {
-                .Tauth => return try lib.rejectAuth(&s.fids, req, t, name),
+                .Tauth => return try s.authenticate(req, t),
                 .Tattach => return try s.attach(req, t),
                 .Tclunk, .Tremove => req.value.fid = s.fids.remove(t.fid),
                 else => req.value.fid = s.fids.lookup(t.fid),
             }
             const f = &(req.value.fid orelse return failure("unknown fid")).value;
+            if (f.auth != null) return try s.authOperation(server, f, t);
             const file = f.file.?;
             const is_dir = file.dir.qid.kind & 0x80 != 0;
             const hooks = s.tree.callbacks;
@@ -675,6 +760,97 @@ test "lib9p tree lifecycle and attach callbacks see allocated fids and negotiate
             .Rerror => try t.expectEqualStrings(case[2], msg.ename),
             .Rstat => try t.expectEqualStrings(case[2], (try Stat.decode(msg.stat)).name),
             .Rattach => try t.expectEqual(@intFromBool(case[0].aname.len != 0), msg.qid.path),
+            else => {},
+        }
+    }
+    try t.expectEqual(0, replies.bufferedLen());
+}
+
+test "lib9p auth fids survive rejected attaches and are destroyed on rejection, clunk and remove" {
+    const t = std.testing;
+    const Hooks = struct {
+        var destroyed: usize = 0;
+        fn drop(a: *Tree.Auth) void {
+            destroyed += 1;
+            if (a.aux) |ptr| t.allocator.destroy(@as(*bool, @ptrCast(ptr)));
+        }
+        fn auth(c: *Tree.AuthCall) !?Str {
+            switch (c.input.kind) {
+                .Tauth => {
+                    c.auth.destroy = drop;
+                    if (!std.mem.eql(u8, c.user, "ann")) return "auth rejected";
+                    const written = try t.allocator.create(bool);
+                    written.* = false;
+                    c.auth.aux = written;
+                    c.auth.mode = 2;
+                    c.auth.qid = .{ .kind = 8, .path = 99 };
+                },
+                .Tread => {
+                    const result = lib.readStr("hello", c.input.offset, c.input.count);
+                    @memcpy(c.data[0..result.len], result);
+                    c.count = @intCast(result.len);
+                },
+                .Twrite => {
+                    try t.expectEqual(104, c.input.data.len);
+                    const written: *bool = @ptrCast(c.auth.aux.?);
+                    written.* = true;
+                    c.count = c.input.count;
+                },
+                else => return error.UnexpectedMessage,
+            }
+            return null;
+        }
+        fn attach(c: *Tree.Call) !?Str {
+            const afid = c.afid orelse return "attach rejected";
+            const a = afid.auth orelse return "attach rejected";
+            const written: *bool = @ptrCast(a.aux.?);
+            if (!written.* or !std.mem.eql(u8, afid.user, c.user)) return "attach rejected";
+            return null;
+        }
+    };
+    Hooks.destroyed = 0;
+    const tree = try Tree.init(t.io, t.allocator, "ann", "staff", 0o755, null);
+    defer tree.deinit();
+    tree.callbacks = .{ .auth = Hooks.auth, .attach = Hooks.attach };
+    const auth = Msg{ .kind = .Tauth, .afid = 1, .uname = "ann" };
+    const attach = Msg{ .kind = .Tattach, .fid = 2, .afid = 1, .uname = "ann" };
+    const payload: [105]u8 = @splat('x');
+    const cases = [_]struct { Msg, p.Kind, Str }{
+        .{ .{ .kind = .Tversion, .msize = 128, .version = "9P2000" }, .Rversion, "" },
+        .{ .{ .kind = .Tauth, .afid = 1, .uname = "bob" }, .Rerror, "auth rejected" },
+        .{ auth, .Rauth, "" },
+        .{ auth, .Rerror, "duplicate fid" },
+        .{ attach, .Rerror, "attach rejected" },
+        .{ .{ .kind = .Tread, .fid = 1, .offset = 1, .count = 3 }, .Rread, "ell" },
+        .{ .{ .kind = .Twrite, .fid = 1, .data = &payload }, .Rwrite, "" },
+        .{ .{ .kind = .Tattach, .fid = 2, .afid = 1, .uname = "bob" }, .Rerror, "attach rejected" },
+        .{ attach, .Rattach, "" },
+        .{ .{ .kind = .Topen, .fid = 1, .mode = 2 }, .Rerror, "9P protocol botch" },
+        .{ .{ .kind = .Tstat, .fid = 1 }, .Rerror, "stat prohibited" },
+        .{ .{ .kind = .Twalk, .fid = 1, .newfid = 3 }, .Rerror, "cannot clone open fid" },
+        .{ .{ .kind = .Tclunk, .fid = 1 }, .Rclunk, "" },
+        .{ .{ .kind = .Tclunk, .fid = 2 }, .Rclunk, "" },
+        .{ attach, .Rerror, "unknown fid" },
+        .{ auth, .Rauth, "" },
+        .{ .{ .kind = .Tremove, .fid = 1 }, .Rerror, "remove prohibited" },
+    };
+    var wire: [1024]u8 = undefined;
+    var len: usize = 0;
+    for (cases) |case| len += (try case[0].encode(wire[len..])).len;
+    var input = Io.Reader.fixed(wire[0..len]);
+    var output = Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    try tree.serve("tree", &input, &output.writer);
+    try t.expectEqual(3, Hooks.destroyed);
+    var replies = Io.Reader.fixed(output.written());
+    for (cases) |case| {
+        const msg = (try lib.receive(&replies, &wire)).?;
+        try t.expectEqual(case[1], msg.kind);
+        switch (msg.kind) {
+            .Rerror => try t.expectEqualStrings(case[2], msg.ename),
+            .Rauth => try t.expectEqual(p.Qid{ .kind = 8, .path = 99 }, msg.qid),
+            .Rread => try t.expectEqualStrings(case[2], msg.data),
+            .Rwrite => try t.expectEqual(104, msg.count),
             else => {},
         }
     }
