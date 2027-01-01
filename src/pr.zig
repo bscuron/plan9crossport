@@ -44,6 +44,10 @@ const Options = struct {
     compress: usize = 0,
     compress_char: u8 = '\t',
 
+    fn expands(o: *const Options, c: u21) bool {
+        return o.expand != 0 and o.expand_char == c;
+    }
+
     fn parse(o: *Options, a: Allocator, argv: Args) !void {
         var args = argv;
         while (args.len > 0) {
@@ -153,11 +157,11 @@ const Input = struct {
                 in.eof = true;
                 break;
             };
-            if (c.value == '\n') {
+            if (c.value == '\n' and (down or !o.expands('\n'))) {
                 if (down) try in.bufferRune();
                 return .{ .text = text.items };
             }
-            if (c.value == 12 and !down) return .{ .text = text.items, .end = if (o.columns == 1) .feed else .newline };
+            if (c.value == 12 and !down and !o.expands(12)) return .{ .text = text.items, .end = if (o.columns == 1) .feed else .newline };
             // nexbuf clips physical lines before expanding tabs or splitting
             // embedded form feeds into display rows.
             if (down) {
@@ -188,7 +192,24 @@ fn columns(a: Allocator, lines: []const Record, o: *const Options, limit: usize)
         const n = if (!o.balance) limit else complete / o.columns + @as(usize, @intFromBool(index < complete % o.columns));
         const end = if (index + 1 == o.columns) lines.len else @min(start +| n, lines.len);
         var cells: std.ArrayList(Record) = .empty;
-        for (lines[start..end]) |line| {
+        var physical = lines[start..end];
+        var joined: [1]Record = undefined;
+        if (o.expands('\n') and physical.len != 0) {
+            // nexbuf splits physical lines before get() expands a
+            // newline selected as the input tab character.
+            var text: std.ArrayList(u21) = .empty;
+            for (physical) |line| {
+                try text.appendSlice(a, line.text);
+                if (line.end == .newline) try text.append(a, '\n');
+            }
+            joined[0] = .{ .text = text.items, .end = .eof };
+            physical = &joined;
+        }
+        for (physical) |line| {
+            if (o.expands(12)) {
+                try cells.append(a, line);
+                continue;
+            }
             var rest = line.text;
             while (std.mem.findScalar(u21, rest, 12)) |split| {
                 try cells.append(a, .{ .text = rest[0..split] });
@@ -207,6 +228,7 @@ const Row = struct {
     w: *Io.Writer,
     pending: usize,
     pos: i128 = 0,
+    extra_lines: usize = 0,
     input_pos: usize = 0,
     col: usize = 0,
     printed: usize = 0,
@@ -241,8 +263,8 @@ const Row = struct {
         row.col = 0;
         row.printed = 0;
         for (text) |c| {
-            if (c == ' ' or (row.o.expand != 0 and c == row.o.expand_char)) {
-                const n = if (row.o.expand != 0 and c == row.o.expand_char) row.o.expand - row.input_pos % row.o.expand else 1;
+            if (c == ' ' or row.o.expands(c)) {
+                const n = if (row.o.expands(c)) row.o.expand - row.input_pos % row.o.expand else 1;
                 row.input_pos +|= n;
                 row.col +|= n;
                 row.pending +|= n;
@@ -272,7 +294,9 @@ const Row = struct {
                 row.pending -= 1;
                 return;
             }
-        } else if (c == '\r') {
+        } else if (c == '\r' or c == '\n' or c == 12) {
+            if (c == '\n') row.extra_lines += 1;
+            row.printed = 0;
             row.pending = 0;
             row.pos = 0;
             row.col = 0;
@@ -288,8 +312,11 @@ const Row = struct {
 fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: []Input, out: *Io.Writer) !bool {
     const down = o.mode == .down and o.columns > 1;
     const body = o.length - o.margin;
-    const display_rows = (body +| (o.spacing - 1)) / o.spacing;
-    const max_rows = if (down) body / o.spacing else display_rows;
+    // A newline used as a separator counts against the page length.
+    // Buffered columns still fill a complete physical page before output.
+    const separators = if (o.separator == '\n') o.columns - 1 else 0;
+    const number_lines: usize = if (o.num != 0 and o.num_sep == '\n') (if (o.mode == .across) o.columns else 1) else 0;
+    const physical_rows = body / o.spacing;
     // mustopen peeks one rune. Buffered columns undo that with Bungetc,
     // which pushes back just the final byte of the first rune. The next
     // decode sees a lone continuation byte, or EOF if it was the last byte.
@@ -298,7 +325,7 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
         const lead = reader.peekByte() catch return false;
         const bytes = reader.peek(utf.required(lead)) catch return false;
         reader.toss(utf.decode(bytes).?.width - 1);
-        if (max_rows == 0) return true;
+        if (physical_rows == 0) return true;
     }
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -315,6 +342,12 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
     }
     var finished = false;
     while (!finished) {
+        // Suppressed pages skip numberLabel() but still emit separators
+        // through put(), which increments Line before checking Fpage.
+        const skipped = page + 1 < o.first;
+        const height = o.spacing +| separators +| (if (skipped) 0 else number_lines);
+        const display_rows = (body - 1) / height + 1;
+        const row_limit = if (down) physical_rows else display_rows;
         _ = arena.reset(.retain_capacity);
         const a = arena.allocator();
         var records: std.ArrayList(Record) = .empty;
@@ -325,7 +358,7 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
             // stream still has input. The last row stops at the last file
             // with actual data, including on an exact page boundary.
             var last: usize = 0;
-            for (0..max_rows) |_| {
+            for (0..row_limit) |_| {
                 const before = records.items.len;
                 for (inputs) |*in| {
                     const data = try in.next(a, o);
@@ -343,7 +376,7 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
                 } else records.items.len = last;
             }
         } else {
-            while (records.items.len < max_rows *| o.columns) {
+            while (records.items.len < row_limit *| o.columns) {
                 const data = try inputs[0].next(a, o) orelse break;
                 try records.append(a, data);
                 if (data.end == .feed) {
@@ -354,7 +387,7 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
         }
         const count = records.items.len;
         if (count == 0) break;
-        const cols = if (down) try columns(a, records.items, o, max_rows) else &.{};
+        const cols = if (down) try columns(a, records.items, o, physical_rows) else &.{};
         // nexbuf fills only complete double-spaced rows. On an odd body
         // putpage asks for another row, and exhausting any column on
         // that row stops the file even if physical input remains.
@@ -364,11 +397,15 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
                 if (column.len < display_rows) finished = true;
             }
         }
-        const rows = if (down) @min(cols[0].len, display_rows) else (count + o.columns - 1) / o.columns;
+        // On a short final page some separators may be absent. Count
+        // actual emitted newlines before ending a buffered page.
+        const rows = if (down) cols[0].len else (count + o.columns - 1) / o.columns;
         if (rows == 0) break;
+        if (down and rows <= display_rows and cols[0][rows - 1].end == .eof) finished = true;
         page += 1;
-        if (page < o.first) {
-            line += if (o.mode == .across) count else rows;
+        if (skipped) {
+            const empty_feed = forced and records.items[count - 1].text.len == 0;
+            line += (if (o.mode == .across) count else @min(rows, display_rows)) - @as(usize, @intFromBool(empty_feed));
             continue;
         }
         if (o.margin != 0) {
@@ -411,15 +448,17 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
                 // while another stream has input, resetting tab expansion.
                 input_pos = if (data.end == .eof and o.mode != .merge) row.input_pos else 0;
                 unterminated = data.end == .eof and col == 0;
-                if (data.end == .feed) break;
+                if (data.end == .feed or (down and data.end == .eof)) break;
             }
+            printed += row.extra_lines;
             if (forced and i == rows - 1 or unterminated) break;
-            const n = @min(o.spacing, o.length - o.margin / 2 - printed);
+            const n = @max(1, @min(o.spacing, o.length - o.margin / 2 -| printed));
             try out.splatByteAll('\n', n);
             printed += n;
+            if (printed >= o.length - o.margin / 2) break;
         }
         if (o.margin != 0 or forced or printed >= o.length) {
-            if (o.feed) try out.writeByte(12) else try out.splatByteAll('\n', o.length - printed);
+            if (o.feed) try out.writeByte(12) else try out.splatByteAll('\n', o.length -| printed);
         }
     }
     if (o.pad and page % 2 == 1 and page >= o.first) {
