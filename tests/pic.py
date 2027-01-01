@@ -271,6 +271,15 @@ with tempfile.TemporaryDirectory() as tmp:
     Path(tmp, "nested").write_text('copy "bad"\nprint 7\n')
     Path(tmp, "bad_eof").write_text('copy "missing"\n')
     Path(tmp, "nested_eof").write_text('print 2\ncopy "bad_eof"\n')
+    # A block may contain statements without anything extending its
+    # bounds. Both its dimensions and the origin of named points differ
+    # between the TeX and troff implementations.
+    for block in ("[ ]", "[a=1]", "[print 12]", "[if 0 then {box}]", "[[a=1]]",
+                  "[a=1] wid 2", "[a=1] at 2,3", "[move right 2]"):
+        documents.append(f".PS\nA: {block}\nprint A.wid\nprint A.ht\nprint A.x\nprint Here\n.PE\n")
+    documents.append(".PS\nA: [P: (2,3)]\nprint A.P\nprint A.wid\nprint A.ht\n.PE\n")
+    for statement in ("[]", "A: []", "[]; print 6", "box; []", "[ ]\nprint last [].wid"):
+        documents.append(f".PS\n{statement}\nprint 1\n.PE\n")
     # Branch definitions affect only the selected arm and subsequent
     # statements. Each loop iteration sees the previous definitions.
     Path(tmp, "warncircle").write_text("if 1 then {circle rad 0}\nprint 2\nprint 3\n")

@@ -1240,6 +1240,13 @@ pub const Layout = struct {
                 try self.vars.reset(self.a, l);
                 continue;
             }
+            // Adjacent brackets are the BLOCK token used by "last []",
+            // not a block statement. Whitespace separates the delimiters.
+            if (eq(word, "[") and std.mem.startsWith(u8, l.rest, "]")) {
+                _ = l.take();
+                self.warning_lookahead = .none;
+                return self.placeWarning(l.*, "syntax error");
+            }
             if (eq(word, "{") or eq(word, "[")) {
                 const pos = self.pos;
                 const dir = self.dir;
@@ -1265,7 +1272,13 @@ pub const Layout = struct {
                     }
                     self.pos = pos;
                     self.dir = dir;
-                    if (block.first == self.objects.items.len) self.bounds = .{ .lo = .{}, .hi = .{} };
+                    // pic collapses untouched bounds at their upper limit.
+                    // The resulting origin also translates named points.
+                    // tpic keeps both sentinels, so the span is negative.
+                    if (!self.tex) {
+                        if (self.bounds.lo.x > self.bounds.hi.x) self.bounds.lo.x = self.bounds.hi.x;
+                        if (self.bounds.lo.y > self.bounds.hi.y) self.bounds.lo.y = self.bounds.hi.y;
+                    }
                     try self.primitive(l, names.items, .block, block);
                     self.bounds = bounds;
                     const group = self.objects.items[self.objects.items.len - 1];
@@ -1350,6 +1363,23 @@ test "pic addresses numbered objects, corners, mixed coordinates and interpolate
     const mixed = layout.objects.items[3].path;
     try std.testing.expectEqual(P{ .x = 0.75, .y = 1.25 }, mixed[0]);
     try std.testing.expectEqual(P{ .x = 1.1875, .y = 0.5 }, mixed[1]);
+}
+
+test "blocks containing only a place retain device-specific bounds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]bool{ false, true }) |tex| {
+        var vars = Variables{};
+        var layout = Layout{ .a = arena.allocator(), .vars = &vars, .tex = tex };
+        var l = Lexer{ .rest = "A: [P: (2,3)]" };
+        try layout.parse(&l, 0);
+        const group = layout.places.get("A").?;
+        const extent: f64 = if (tex) -60000 else 0;
+        try std.testing.expectEqual(P{ .x = extent, .y = extent }, group.size);
+        try std.testing.expectEqual(P{ .x = extent }, layout.pos);
+        const point = group.block.?.names.get("P").?;
+        try std.testing.expectEqual(if (tex) P{ .x = -29998, .y = 3 } else P{ .x = 30002, .y = 30003 }, point.center);
+    }
 }
 
 test "block-local names and variables survive placement without replacing outer names" {
