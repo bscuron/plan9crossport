@@ -17,8 +17,11 @@ pub const Options = struct {
 /// Returns null only on clean EOF between messages. Slices borrow buf.
 pub fn receiveFrame(in: *Io.Reader, buf: []u8) !?[]const u8 {
     if (buf.len < 7) return error.InvalidLength;
-    buf[0] = in.takeByte() catch |err| if (err == error.EndOfStream) return null else return err;
-    try in.readSliceAll(buf[1..4]);
+    // Ropenfd clients use an unbuffered stream so the control byte that
+    // follows the frame is left for recvmsg. takeByte needs a buffer.
+    const n = try in.readSliceShort(buf[0..4]);
+    if (n == 0) return null;
+    if (n < 4) return error.EndOfStream;
     const size = std.mem.readInt(u32, buf[0..4], .little);
     if (size < 7 or size > buf.len) return error.InvalidLength;
     try in.readSliceAll(buf[4..size]);
@@ -74,6 +77,8 @@ test "distinguish clean EOF from truncated frame and enforce size" {
     var buf: [7]u8 = undefined;
     var r = Io.Reader.fixed("");
     try t.expect(try receive(&r, &buf) == null);
+    r = .fixed("\x07\x00");
+    try t.expectError(error.EndOfStream, receive(&r, &buf));
     r = .fixed("\x07\x00\x00\x00");
     try t.expectError(error.EndOfStream, receive(&r, &buf));
     r = .fixed("\x08\x00\x00\x00");
