@@ -6270,7 +6270,12 @@ const View = struct {
             return;
         };
         v.warning = "";
-        if (owner) |w| w.doc.current = w;
+        // keyboardthread sets File.curtext after rowtype. Mouse
+        // chords and menu commands reuse key bindings without changing
+        // which Zerox view lookfile will find.
+        if (v.host.event_origin == 'K') {
+            if (owner) |w| w.doc.current = w;
+        }
         const id = if (owner) |w| w.id else 0;
         // Track the beginning of contiguous keyboard input (Acme's eq0).
         // A 9P edit or a changed selection invalidates the saved byte offsets.
@@ -10419,6 +10424,41 @@ test "Acme dragging across the file tag selects a command without executing on r
     try v.mouse(.{ .buttons = 0, .x = x + 100, .y = y, .time = 8 });
     try v.key('ψ');
     try t.expectEqualStrings("λ" ++ View.file_text ++ "ψ", w.tag.items);
+}
+
+test "Acme Look keeps the current Zerox across mouse chords in another column" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const left = try h.create("one");
+    try left.doc.body.appendSlice(a, "alpha\none:3\ntarget\n");
+    v.activate(left.id);
+    v.addColumn();
+    const right = try h.zerox(left);
+    right.column = 1;
+    v.activate(right.id);
+    try v.paint();
+    const body = v.bodyArea(0, left);
+    const y = body.min.y + 2;
+    for ([_]u32{ 1, 1, 3, 1, 5, 1, 0 }, 0..) |buttons, i|
+        try v.mouse(.{ .buttons = buttons, .x = if (i == 0) body.min.x else body.min.x + 100, .y = y, .time = @intCast(i) });
+    try v.look(left, 7);
+    try t.expectEqual(right.id, v.focus);
+    const text = left.doc.body.items;
+    try t.expectEqualStrings("alpha", text[left.dot.start..left.dot.end]);
+    try t.expectEqualStrings("target\n", text[right.dot.start..right.dot.end]);
+
+    v.activate(left.id);
+    try v.key(0xf012);
+    try v.look(left, 7);
+    try t.expectEqual(left.id, v.focus);
+    try t.expectEqualStrings("target\n", text[left.dot.start..left.dot.end]);
 }
 
 test "Acme column commands operate on selected text across columns without running file-only actions" {
