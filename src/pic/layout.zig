@@ -165,12 +165,11 @@ const Block = struct {
     vars: Variables = .{},
     fn translateNames(block: *Block, shift: P) void {
         // Paths share storage with the display list. Move only the independent
-        // positions kept in the name table, including nested blocks.
+        // positions kept in this block’s name table.
         var it = block.names.valueIterator();
         while (it.next()) |o| {
             o.center = o.center.add(shift);
             o.exit = o.exit.add(shift);
-            if (o.block) |inner| inner.translateNames(shift);
         }
     }
 };
@@ -367,7 +366,9 @@ pub const Layout = struct {
             const has_corner = l.accept(".");
             const p = if (corner) |side| obj.anchor(side) else if (has_corner) obj.anchor(key) else obj.anchor("");
             if (has_corner) key = l.take();
-            v = if (eq(key, "x")) p.x else if (eq(key, "y")) p.y else if (eq(key, "ht") or eq(key, "height")) obj.size.y else if (eq(key, "wid") or eq(key, "width")) obj.size.x else if (eq(key, "rad") or eq(key, "radius")) obj.size.x / 2 else if (obj.block) |block| block.vars.map.get(key) orelse return error.UnknownDimension else return error.UnknownDimension;
+            // A corner is a new point, with no extent of its own.
+            const size = if (corner != null or has_corner) P{} else obj.size;
+            v = if (eq(key, "x")) p.x else if (eq(key, "y")) p.y else if (eq(key, "ht") or eq(key, "height")) size.y else if (eq(key, "wid") or eq(key, "width")) size.x else if (eq(key, "rad") or eq(key, "radius")) obj.size.x / 2 else if (obj.block) |block| block.vars.map.get(key) orelse return error.UnknownDimension else return error.UnknownDimension;
         } else {
             const w = l.take();
             if (w.len == 0) return error.Syntax;
@@ -570,7 +571,23 @@ pub const Layout = struct {
         try out.writeByte('\n');
     }
 
-    fn finish(self: *Layout, o: Object, name: Str) !void {
+    // A bare place (including a parenthesized place) aliases the object.
+    // A corner, coordinate pair or offset instead creates a new point.
+    fn assignedPlace(self: *Layout, l: *Lexer) !Object {
+        var trial = l.*;
+        var nesting: usize = 0;
+        while (trial.accept("(")) nesting += 1;
+        if (self.named(trial.peek())) {
+            const o = try self.place(&trial);
+            while (nesting != 0 and trial.accept(")")) nesting -= 1;
+            if (nesting == 0 and ends(trial.peek())) {
+                l.* = trial;
+                return o;
+            }
+        }
+        return .{ .kind = .move, .center = try self.position(l) };
+    }
+    fn finish(self: *Layout, o: Object, names: []const Str) !void {
         if (o.path.len != 0) {
             for (o.path) |pt| self.bounds.include(pt);
             if (o.kind == .arc) self.bounds.arcExtrema(o);
@@ -578,10 +595,10 @@ pub const Layout = struct {
             self.bounds.include(o.center.sub(o.size.mul(0.5)));
             self.bounds.include(o.center.add(o.size.mul(0.5)));
         }
-        if (name.len != 0) try self.places.put(self.a, name, o);
+        for (names) |name| try self.places.put(self.a, name, o);
         try self.objects.append(self.a, o);
     }
-    fn primitive(self: *Layout, l: *Lexer, name: Str, kind: Kind, group: ?*Block) !void {
+    fn primitive(self: *Layout, l: *Lexer, names: []const Str, kind: Kind, group: ?*Block) !void {
         var o = Object{ .kind = kind, .head_size = .{ .x = self.get("arrowwid"), .y = self.get("arrowht") }, .head_count = @intFromFloat(@max(2, @min(100, self.get("arrowhead")))) };
         const linear = kind == .line or kind == .arrow or kind == .spline or kind == .move;
         var radius = self.get(if (kind == .arc) "arcrad" else "circlerad");
@@ -620,13 +637,21 @@ pub const Layout = struct {
                 if (kind == .ellipse) o.size.x = radius * 2;
             } else if (eq(w, "at") or eq(w, "from")) {
                 const p = try self.position(l);
-                if (linear or eq(w, "from")) start = p else at = p;
+                if (linear or (kind != .block and eq(w, "from"))) start = p else at = p;
             } else if (eq(w, "with")) {
-                _ = l.accept(".");
-                with = l.take();
-                if (group) |block| {
-                    if (block.names.get(with)) |member| {
-                        reference = member.anchor(if (l.accept(".")) l.take() else "");
+                if (l.accept(".")) {
+                    with = l.take();
+                    reference = null;
+                    if (group) |block| {
+                        if (block.names.get(with)) |member| {
+                            reference = member.anchor(if (l.accept(".")) l.take() else "");
+                            with = "";
+                        }
+                    }
+                } else {
+                    const p = try self.position(l);
+                    if (group != null) {
+                        reference = p;
                         with = "";
                     }
                 }
@@ -727,6 +752,9 @@ pub const Layout = struct {
                 const shift = o.center.sub(self.bounds.lo.midpoint(self.bounds.hi));
                 block.translateNames(shift);
                 for (self.objects.items[block.first..]) |*child| {
+                    // Traverse each nested block once, regardless of how
+                    // many aliases point to it in the name table.
+                    if (child.block) |inner| inner.translateNames(shift);
                     child.inside_block = true;
                     child.center = child.center.add(shift);
                     for (child.path) |*pt| pt.* = pt.add(shift);
@@ -734,7 +762,7 @@ pub const Layout = struct {
             }
         }
         o.exit = self.pos;
-        try self.finish(o, name);
+        try self.finish(o, names);
     }
     pub fn control(self: *Layout, ctx: anytype, l: *Lexer, word: Str, level: usize, consumed: bool) anyerror!bool {
         if (!consumed and (eq(word, "for") or eq(word, "if"))) _ = l.take();
@@ -803,9 +831,9 @@ pub const Layout = struct {
                 const start = @intFromPtr(self.expanded.ptr);
                 if (end >= start and end <= start + self.expanded.len) try trace.emit(self.out.?, end - start);
             }
-            var name: Str = "";
+            var names: std.ArrayList(Str) = .empty;
             while (l.accept(":")) {
-                name = word;
+                try names.append(self.a, word);
                 while (l.accept(";")) {}
                 saved = l.*;
                 word = l.take();
@@ -813,7 +841,7 @@ pub const Layout = struct {
             if (eq(word, ".")) {
                 const end = std.mem.findScalar(u8, l.rest, '\n') orelse l.rest.len;
                 const text = try std.mem.concat(self.a, u8, &.{ ".", l.rest[0..end] });
-                try self.finish(.{ .kind = .troff, .labels = try self.a.dupe(Text, &.{.{ .value = text }}) }, "");
+                try self.finish(.{ .kind = .troff, .labels = try self.a.dupe(Text, &.{.{ .value = text }}) }, names.items);
                 l.rest = l.rest[end..];
                 continue;
             }
@@ -861,7 +889,7 @@ pub const Layout = struct {
                     self.pos = pos;
                     self.dir = dir;
                     if (block.first == self.objects.items.len) self.bounds = .{ .lo = .{}, .hi = .{} };
-                    try self.primitive(l, name, .block, block);
+                    try self.primitive(l, names.items, .block, block);
                     self.bounds = bounds;
                     const group = self.objects.items[self.objects.items.len - 1];
                     self.bounds.include(group.center.sub(group.size.mul(0.5)));
@@ -875,16 +903,17 @@ pub const Layout = struct {
             }
             if (quoted(word) or eq(word, "sprintf")) {
                 l.* = saved;
-                try self.primitive(l, name, .text, null);
+                try self.primitive(l, names.items, .text, null);
                 continue;
             }
             if (std.meta.stringToEnum(Kind, word)) |kind| {
-                try self.primitive(l, name, kind, null);
+                try self.primitive(l, names.items, kind, null);
                 continue;
             }
-            if (name.len != 0) {
+            if (names.items.len != 0) {
                 l.* = saved;
-                try self.places.put(self.a, name, .{ .kind = .move, .center = try self.position(l) });
+                const o = try self.assignedPlace(l);
+                for (names.items) |name| try self.places.put(self.a, name, o);
                 continue;
             }
             return error.UnknownStatement;
