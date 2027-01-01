@@ -10,7 +10,7 @@ fn cstr(text: Str) Str {
     return std.mem.sliceTo(text, 0);
 }
 
-// Field slices borrow the input. Use an arena for the list and decoded values.
+// Header fields and data borrow the input. Parsed attributes use the arena.
 pub const Message = struct {
     src: Str = "",
     dst: Str = "",
@@ -58,7 +58,7 @@ pub const Message = struct {
                 val[len] = ch;
                 len += 1;
             }
-            try m.attrs.append(a, .{ .name = key, .value = try a.dupe(u8, val[0..len]) });
+            try m.attrs.append(a, .{ .name = try a.dupe(u8, key), .value = try a.dupe(u8, val[0..len]) });
         }
     }
     pub fn pack(m: Message, w: *Io.Writer) !void {
@@ -137,7 +137,7 @@ pub fn plumbunpackpartial(a: Allocator, bytes: Str, more: ?*usize) !?OwnedMessag
         p.* = remaining;
     };
     var arena = std.heap.ArenaAllocator.init(a);
-    var input: Str = arena.allocator().dupe(u8, bytes) catch |err| {
+    var input: Str = arena.allocator().dupeSentinel(u8, bytes, 0) catch |err| {
         arena.deinit();
         return err;
     };
@@ -151,6 +151,28 @@ pub fn plumbunpackpartial(a: Allocator, bytes: Str, more: ?*usize) !?OwnedMessag
 
 pub fn plumbunpack(a: Allocator, bytes: Str) !?OwnedMessage {
     return plumbunpackpartial(a, bytes, null);
+}
+
+/// Receive one libplumb record. The first read must contain all six
+/// header lines and no bytes from another message. As in fid.c, only
+/// a short payload calls for further reads, limited to its missing bytes.
+pub fn plumbrecv(a: Allocator, reader: *Io.Reader) !?OwnedMessage {
+    var frame = try Io.Writer.Allocating.initCapacity(a, 8192);
+    defer frame.deinit();
+    while (frame.writer.end == 0) {
+        _ = reader.stream(&frame.writer, .limited(8192)) catch |err| switch (err) {
+            error.EndOfStream => return null,
+            else => return err,
+        };
+    }
+    var more: usize = 0;
+    const result = try plumbunpackpartial(a, frame.written(), &more);
+    if (more == 0) return result;
+    reader.streamExact(&frame.writer, more) catch |err| switch (err) {
+        error.EndOfStream => return null,
+        else => return err,
+    };
+    return plumbunpack(a, frame.written());
 }
 
 pub fn plumbfree(owned: *OwnedMessage) void {
@@ -206,6 +228,65 @@ test "plumb attributes stop at NUL and parse another name after 4096 decoded byt
     try std.testing.expectEqual(4096, m.lookup("a").?.len);
     try std.testing.expectEqualStrings("2", m.lookup("b").?);
     try std.testing.expect(m.lookup("c") == null);
+}
+
+test "plumbunpackattr copies keys and values and stops at a malformed name" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var m = Message{};
+    var attrs = "alpha='a''b' empty= =zero malformed after=skip".*;
+    try plumbunpackattr(&m, arena.allocator(), &attrs);
+    @memset(&attrs, '!');
+    try t.expectEqualStrings("a'b", m.lookup("alpha").?);
+    try t.expectEqualStrings("", m.lookup("empty").?);
+    try t.expectEqualStrings("zero", m.lookup("").?);
+    try t.expect(m.lookup("after") == null);
+    var w = Io.Writer.Allocating.init(arena.allocator());
+    try m.packAttrs(&w.writer);
+    try t.expectEqualStrings("alpha='a''b' empty= =zero", w.written());
+}
+
+test "plumbrecv keeps the first read atomic and completes only the missing payload" {
+    const t = std.testing;
+    const header = "s\nd\nw\ntext\na='b c'\n";
+    const small = header ++ "3\nx\x00z";
+    const payload: [8999]u8 = @splat('X');
+    const large = header ++ "9000\n" ++ &payload ++ "!";
+    for ([_]Str{ "", "s\n", small ++ small, small[0 .. small.len - 1], large[0 .. large.len - 1] }) |input| {
+        var r = Io.Reader.fixed(input);
+        try t.expect(try plumbrecv(t.allocator, &r) == null);
+        try t.expectEqual(0, r.bufferedLen());
+    }
+
+    // The same trailing record invalidates a frame one byte short
+    // of 8192 but is untouched at the exact read boundary.
+    var short = Io.Reader.fixed(header ++ "8167\n" ++ payload[0..8167] ++ small);
+    try t.expect(try plumbrecv(t.allocator, &short) == null);
+    try t.expectEqualStrings(small[1..], short.buffered());
+    var exact = Io.Reader.fixed(header ++ "8168\n" ++ payload[0..8168] ++ small);
+    var full = (try plumbrecv(t.allocator, &exact)).?;
+    defer plumbfree(&full);
+    try t.expectEqual(8168, full.message.data.len);
+    try t.expectEqualStrings(small, exact.buffered());
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "records", .data = large ++ small });
+    const file = try tmp.dir.openFile(t.io, "records", .{});
+    defer file.close(t.io);
+    var scratch: [8192]u8 = undefined;
+    var r = file.readerStreaming(t.io, &scratch);
+    var first = (try plumbrecv(t.allocator, &r.interface)).?;
+    defer plumbfree(&first);
+    try t.expectEqual(large.len, r.logicalPos());
+    var second = (try plumbrecv(t.allocator, &r.interface)).?;
+    defer plumbfree(&second);
+    try t.expectEqualStrings("x\x00z", second.message.data);
+    try t.expectEqualStrings("b c", first.message.lookup("a").?);
+    try t.expectEqualStrings(&payload ++ "!", first.message.data);
+    try t.expectEqual(0, first.message.data.ptr[first.message.data.len]);
+    try t.expect(try plumbrecv(t.allocator, &r.interface) == null);
 }
 
 fn usage() u8 {
