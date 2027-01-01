@@ -1736,16 +1736,23 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             if (open and b.anchor != 0) try b.warn("warning: nested <A> or missing </A>", .{});
             b.anchor = 0;
             if (!open) continue;
-            const name = tok.value("name");
+            var name = tok.value("name");
             if (try b.url(tok, "href")) |href| {
                 try b.link(name, href, try b.target(tok));
+                // The link takes ownership of the original name. _Strdup
+                // returns nil for a leading NUL when copying it for the dest.
+                if (name != null and name.?.len == 0) name = null;
                 b.lines.push(ULunder);
                 b.pushColor(doc.link);
             }
             if (name) |dest| {
                 const d = try a.create(DestAnchor);
                 b.shared.serial += 1;
-                d.* = .{ .next = doc.dests, .index = b.shared.serial, .name = dest, .item = try b.tagged(tok, .{ .spacer = .none }) };
+                const marker = try b.tagged(tok, .{ .spacer = .none });
+                // build.c records lastit after insertion. Skipping leaves it
+                // unchanged. Before the first item, keep a detached spacer in
+                // place of the C parser's temporary list head.
+                d.* = .{ .next = doc.dests, .index = b.shared.serial, .name = dest, .item = b.last orelse marker };
                 doc.dests = d;
             }
         } else if (tok.is("table")) {
@@ -2544,4 +2551,41 @@ test "libhtml rule shading uses the low byte of the parsed flag" {
         try t.expectEqual(expected, item.?.data.rule.noshade);
         item = item.?.next;
     }
+}
+
+test "libhtml skipped destinations refer to the previous item without adding spacers" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "before<noframes><a name=a href=x>skip</a><a name=b></a></noframes><a name=c>after</a>", "", .utf8);
+    defer doc.deinit();
+    const first = doc.items.?;
+    const c = doc.dests.?;
+    const b = c.next.?;
+    const a = b.next.?;
+    try t.expectEqualStrings("before", first.data.text.s);
+    try t.expectEqualStrings("after", first.next.?.next.?.data.text.s);
+    try t.expectEqual(4, c.index);
+    try t.expect(c.item == first.next.? and c.item.data.spacer == .none);
+    try t.expect(a.item == first and b.item == first);
+    try t.expectEqualStrings("a", doc.anchors.?.name.?);
+
+    var early = try parsehtml(t.allocator, "<noframes><a name=x></a></noframes>visible", "", .utf8);
+    defer early.deinit();
+    try t.expectEqualStrings("visible", early.items.?.data.text.s);
+    try t.expect(early.dests.?.item != early.items.?);
+    try t.expectEqual(.none, early.dests.?.item.data.spacer);
+}
+
+test "libhtml destination names decoded from NUL depend on link ownership" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<a name='&#0;'>alone</a><a name='&#0;' href=u>both</a><a name=f href=v>end</a>", "", .utf8);
+    defer doc.deinit();
+    const dest = doc.dests.?;
+    try t.expectEqual(4, dest.index);
+    try t.expectEqual(1, dest.next.?.index);
+    try t.expectEqualStrings("", dest.next.?.name);
+    try t.expectEqualStrings("", doc.anchors.?.next.?.name.?);
+    const both = doc.items.?.next.?.next.?;
+    try t.expectEqualStrings("both", both.data.text.s);
+    try t.expectEqual(2, both.anchorid);
+    try t.expect(both.next.? == dest.item);
 }
