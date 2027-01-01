@@ -223,6 +223,15 @@ hidden-window restoration passed on both managers.
   until motion and canceled pulls across the far edge. A separate
   XLowerWindow request lowered the client in Zig while the reference
   ignored it. Both builds passed after the gesture and stacking fixes.
+* RIO-21 and 29. Run `python3 tests/rio-configure.py /path/to/rio` on
+  each manager. Both accepted Above without honoring the sibling and
+  already ignored the other four stack modes. Partial moves preserved
+  the unspecified axis. The reference gave a frame a one-pixel border
+  on CWBorderWidth, including a request of zero. It also raised a
+  remapped client without taking focus and reset its inset on the next
+  configure request. The port now tracks these offsets through
+  withdrawal, fullscreen changes and shutdown. The probe checks client
+  origins and the restored border even after a move before first map.
 * RIO-28 and 32. A 50-character hidden client name made the reference
   menu 458 pixels wide. Zig truncated at 30 bytes and 278 pixels.
   Shift-Control and button 2 displayed a 647×20 version popup in the
