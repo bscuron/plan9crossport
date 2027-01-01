@@ -269,6 +269,11 @@ reference was plan9port at `5eb5c9fa`.
   It repeats the X11 reverse sweep and corner pull above. Screen size
   uses the monitor rectangle. Native maximization keeps the existing
   work-area layout with all four handles available.
+* The `legacy-grid` case in `tests/rio-hints.py` checks Reshape with
+  15, 17 and 18 words of WM_NORMAL_HINTS. Xlib requires the full
+  18 words to expose PBaseSize. Zig used it at 17 words. Both now
+  apply the 100×60 minimum and round the larger sweep to 240×180
+  for short properties. The full property gives 75×47 and 255×182.
 * RIO-07 and 08. The `offgrid` probe checks an exception to the
   stationary border click rule. The C manager applies size hints even
   when the pointer has stayed put. A left-edge click on a 240×150

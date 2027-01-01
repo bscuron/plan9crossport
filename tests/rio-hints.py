@@ -1167,6 +1167,36 @@ def exercise(manager, kind=None):
                 s.drag(1, 182, 117, 1097, 682)
                 assert dimensions(b) == ([-60, -35, 1335, 830], True), dimensions(b)
                 return
+            if kind == "legacy-grid":
+                x, d = s.x, s.display
+                # XGetWMNormalHints only exposes PBaseSize for a complete
+                # 18-word property, even when both base words are present.
+                for words in (15, 17, 18):
+                    w = x.XCreateSimpleWindow(d, x.XDefaultRootWindow(d), 200, 200, 240, 150, 1, 0, 0xeeeeee)
+                    hints = (C.c_ulong * 18)(8 | 16 | 64 | 256, 0, 0, 240, 150,
+                                            100, 60, 0, 0, 20, 15, 0, 0, 0, 0, 75, 47, 0)
+                    x.XChangeProperty(d, w, 40, 41, 32, 0, hints, words)
+                    x.XMapWindow(d, w)
+                    x.XSync(d, 0)
+                    time.sleep(.3)
+                    s.move(900, 240)
+                    s.button(3, True)
+                    if words == 15:
+                        s.move(900, 256)
+                    s.button(3, False)
+                    s.click(3, 250, 250)
+                    s.drag(3, 400, 300, 30, 20)
+                    minimum = [75, 47] if words == 18 else [100, 60]
+                    assert dimensions(hex(w)) == ([404, 304, *minimum], True), (words, dimensions(hex(w)))
+                    s.click(3, 900, 240)
+                    s.click(3, 430, 330)
+                    s.drag(3, 400, 300, 263, 199)
+                    snapped = [255, 182] if words == 18 else [240, 180]
+                    assert dimensions(hex(w)) == ([404, 304, *snapped], True), (words, dimensions(hex(w)))
+                    x.XDestroyWindow(d, w)
+                    x.XSync(d, 0)
+                    time.sleep(.2)
+                return
             if kind == "offgrid":
                 a = probe("gravity", 400, 300)
                 s.click(1, 398, 350)
@@ -1305,5 +1335,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("reshape-cancel", "menu-unmap", "menu-destroy", "duplicates", "scroll", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multirestore", "multihover", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("legacy-grid", "reshape-cancel", "menu-unmap", "menu-destroy", "duplicates", "scroll", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multirestore", "multihover", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)
