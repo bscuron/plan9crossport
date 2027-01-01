@@ -75,9 +75,13 @@ fn number(tok: Token, attr: Str, default: u32) u32 {
 
 // A bare flag is 1. With an explicit value libhtml uses decimal conversion.
 fn flag(tok: Token, key: Str) i64 {
-    var value = tok.attribute(key) orelse return 0;
+    const value = tok.attribute(key) orelse return 0;
     if (value.len == 0) return 1;
-    value = std.mem.trimStart(u8, value, white);
+    return signedDecimal(value);
+}
+
+fn signedDecimal(input: Str) i64 {
+    var value = std.mem.trimStart(u8, input, white);
     const minus = std.mem.startsWith(u8, value, "-");
     if (minus or std.mem.startsWith(u8, value, "+")) value = value[1..];
     const n: i64 = digits(&value) orelse 0;
@@ -108,6 +112,10 @@ pub const IFnobrk = 0x20000000;
 pub const IFcleft = 0x10000000;
 pub const IFcright = 0x08000000;
 pub const IFwrap = 0x04000000;
+pub const IFhang = 0x02000000;
+pub const IFindentshift = 8;
+pub const IFindentmask = 255 << IFindentshift;
+pub const IFhangmask = 255;
 pub const IFrjust = 0x01000000;
 pub const IFcjust = 0x00800000;
 pub const IFsmap = 0x00400000;
@@ -245,6 +253,81 @@ pub const Docinfo = struct {
     }
 };
 
+// build.c maintains independent, bounded stacks for list types, counters
+// and definition-list hanging indents. Each LI pushes its successor count.
+fn ListStack(comptime T: type) type {
+    return struct {
+        entries: [40]T = undefined,
+        len: usize = 0,
+
+        fn top(s: *const @This()) ?T {
+            return if (s.len == 0) null else s.entries[s.len - 1];
+        }
+        fn push(s: *@This(), value: T) void {
+            if (s.len == s.entries.len) return;
+            s.entries[s.len] = value;
+            s.len += 1;
+        }
+        fn pop(s: *@This()) void {
+            s.len -|= 1;
+        }
+    };
+}
+
+const ListType = enum {
+    disc,
+    square,
+    circle,
+    decimal,
+    lower,
+    upper,
+    roman,
+    upper_roman,
+
+    fn fromToken(tok: Token, default: ListType) ListType {
+        const value = tok.attribute("type") orelse return default;
+        if (value.len == 1) return switch (value[0]) {
+            '1' => .decimal,
+            'a' => .lower,
+            'A' => .upper,
+            'i' => .roman,
+            'I' => .upper_roman,
+            else => default,
+        };
+        if (std.ascii.eqlIgnoreCase(value, "disc")) return .disc;
+        if (std.ascii.eqlIgnoreCase(value, "square")) return .square;
+        if (std.ascii.eqlIgnoreCase(value, "circle")) return .circle;
+        return default;
+    }
+
+    fn marker(kind: ListType, a: std.mem.Allocator, value: i64) !Str {
+        return switch (kind) {
+            .disc => "•",
+            .square => "∎",
+            .circle => "∘",
+            .decimal => try std.fmt.allocPrint(a, "{d}.", .{value}),
+            .lower, .upper => blk: {
+                // Preserve listmark's conditional precedence. In upper case
+                // only a zero digit produces 'A', all other digits yield 'a'.
+                const n = @max(value - 1, 0);
+                if (n <= 25) break :blk if (kind == .upper and n == 0) "A." else "a.";
+                break :blk if (kind == .upper and n % 26 == 0) "Aa." else "aa.";
+            },
+            .roman, .upper_roman => blk: {
+                const numbers = [_]Str{ "I.", "II.", "III.", "IV.", "V.", "VI.", "VII.", "VIII.", "IX.", "X.", "XI.", "XII.", "XIII.", "XIV.", "XV." };
+                // Bound nonpositive values too, avoiding the C table underflow.
+                const numeral = numbers[@intCast(std.math.clamp(value, 1, numbers.len) - 1)];
+                break :blk if (kind == .roman) try std.ascii.allocLowerString(a, numeral) else numeral;
+            },
+        };
+    }
+};
+
+fn listNumber(tok: Token, key: Str, default: i64) i64 {
+    const value = tok.attribute(key) orelse return default;
+    return if (value.len == 0) default else signedDecimal(value);
+}
+
 const Builder = struct {
     doc: *Docinfo,
     a: std.mem.Allocator,
@@ -254,6 +337,10 @@ const Builder = struct {
     anchor: usize = 0,
     serial: usize = 0,
     state: u32 = IFwrap,
+    list_types: ListStack(ListType) = .{},
+    list_counts: ListStack(i64) = .{},
+    definitions: ListStack(bool) = .{},
+    skip_white: bool = false,
     fonts: std.ArrayList(u8) = .empty,
     sizes: std.ArrayList(i64) = .empty,
     colors: std.ArrayList(u32) = .empty,
@@ -270,8 +357,73 @@ const Builder = struct {
         item.* = .{ .anchorid = b.anchor, .state = b.state, .data = data };
         if (b.last) |prev| prev.next = item else b.doc.items = item;
         b.last = item;
-        b.state &= IFwrap | IFcjust | IFrjust;
+        b.state &= IFwrap | IFcjust | IFrjust | IFindentmask | IFhangmask;
         return item;
+    }
+
+    fn indent(b: *Builder, delta: i32) void {
+        const old: i32 = @intCast((b.state & IFindentmask) >> IFindentshift);
+        const next: u32 = @intCast(std.math.clamp(old + delta, 0, 255));
+        b.state = (b.state & ~@as(u32, IFindentmask)) | (next << IFindentshift);
+    }
+
+    fn hang(b: *Builder, delta: i32) void {
+        const old: i32 = @intCast(b.state & IFhangmask);
+        const next: u32 = @intCast(std.math.clamp(old + delta, 0, 255));
+        b.state = (b.state & ~@as(u32, IFhangmask)) | next;
+    }
+
+    fn list(b: *Builder, tok: Token) void {
+        b.block(true);
+        if (tok.kind == .start) {
+            b.indent(1);
+            b.list_types.push(ListType.fromToken(tok, if (tok.is("ol")) .decimal else .disc));
+            b.list_counts.push(listNumber(tok, "start", 1));
+        } else if (b.list_types.len > 0) {
+            b.list_types.pop();
+            b.list_counts.pop();
+            b.indent(-1);
+        }
+    }
+
+    fn listItem(b: *Builder, tok: Token) !void {
+        b.block(false);
+        if (tok.kind == .end) return;
+        const previous = b.list_types.top() orelse return;
+        const kind = ListType.fromToken(tok, previous);
+        if (kind != previous) b.list_types.push(kind);
+        const n = listNumber(tok, "value", b.list_counts.top() orelse 1);
+        const offset: i32 = switch (kind) {
+            .disc, .square, .circle => 7,
+            else => 9,
+        };
+        b.hang(offset);
+        try b.textItem(try kind.marker(b.a, n));
+        b.list_counts.push(n + 1);
+        b.hang(-offset);
+        b.skip_white = true;
+    }
+
+    fn definition(b: *Builder, tok: Token) void {
+        b.block(tok.is("dl"));
+        if (tok.is("dl")) {
+            if (tok.kind == .start) {
+                b.indent(1);
+                b.definitions.push(false);
+            } else if (b.definitions.top()) |hanging| {
+                b.indent(-1);
+                if (hanging) b.hang(-10);
+                b.definitions.pop();
+            }
+        } else if (tok.kind == .start) {
+            const hanging = b.definitions.top() orelse return;
+            if (hanging) b.hang(-10);
+            if (tok.is("dt")) {
+                b.definitions.pop();
+                b.hang(10);
+            }
+            b.definitions.push(tok.is("dt"));
+        }
     }
 
     fn lineBreak(b: *Builder, space: bool) void {
@@ -389,7 +541,13 @@ const Builder = struct {
     }
 
     fn text(b: *Builder, raw: Str) !void {
-        const s = try html.decode(b.a, raw, b.doc.chset);
+        var s = try html.decode(b.a, raw, b.doc.chset);
+        if (b.skip_white) {
+            const trimmed = std.mem.trimStart(u8, s, white);
+            if (trimmed.len == 0) return;
+            if (trimmed.len != s.len) s = std.mem.trimEnd(u8, trimmed, white);
+            b.skip_white = false;
+        }
         if (b.literal) return b.literalText(s);
         const buf = try b.a.alloc(u8, s.len);
         var i: usize = 0;
@@ -651,6 +809,7 @@ const Builder = struct {
         if (floating) {
             _ = try b.add(.{ .float = img });
         } else {
+            b.skip_white = false;
             if (img.ismap) b.state |= IFsmap;
             _ = try b.add(.{ .image = img });
         }
@@ -727,6 +886,15 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
                 d.* = .{ .next = doc.dests, .index = b.serial, .name = dest, .item = try b.add(.{ .spacer = .none }) };
                 doc.dests = d;
             }
+        } else if (tok.is("blockquote")) {
+            b.block(true);
+            b.indent(if (open) 1 else -1);
+        } else if (tok.is("ol") or tok.is("ul") or tok.is("dir") or tok.is("menu")) {
+            b.list(tok);
+        } else if (tok.is("li")) {
+            try b.listItem(tok);
+        } else if (tok.is("dl") or tok.is("dt") or tok.is("dd")) {
+            b.definition(tok);
         } else if (tok.is("form")) {
             b.block(true);
             if (open) {
@@ -737,6 +905,7 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             }
         } else if (open and tok.is("isindex")) {
             b.block(true);
+            b.skip_white = false;
             try b.textItem(try b.attr(tok, "prompt") orelse "Index search terms:");
             const f = try b.newForm(tok);
             const field = try f.newField(a, .text, "_ISINDEX_");
@@ -745,6 +914,7 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             _ = try b.add(.{ .formfield = field });
             b.lineBreak(true);
         } else if (open and tok.is("input")) {
+            b.skip_white = false;
             try b.inputField(tok);
         } else if (tok.is("select") or (open and (tok.is("option") or tok.is("textarea")))) {
             try b.control(tok, &scan);
@@ -771,6 +941,7 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         } else if (tok.is("pre")) {
             b.block(true);
             if (open) {
+                b.skip_white = false;
                 b.state &= ~@as(u32, IFwrap);
                 try b.fonts.append(a, 3);
             } else {
@@ -1026,4 +1197,5 @@ test "libhtml preformatted tabs and breaks" {
 
 test {
     _ = @import("htmlforms_test.zig");
+    _ = @import("htmllists_test.zig");
 }
