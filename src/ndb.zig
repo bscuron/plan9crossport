@@ -1,5 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
+const fmt = @import("format.zig");
 const Alloc = std.mem.Allocator;
 const Str = []const u8;
 const Args = []const [:0]const u8;
@@ -11,7 +12,7 @@ pub const Tuple = struct {
     value: Str,
     line: usize,
     fn print(t: Tuple, out: *Io.Writer) !void {
-        try out.print("{s}={s} ", .{ t.attr, t.value });
+        try fmt.fmtprint(out, "%s=%s ", &.{ .{ .str = t.attr }, .{ .str = t.value } });
     }
 };
 pub const Entry = struct {
@@ -255,6 +256,10 @@ fn parseBounded(a: Alloc, bytes: Str, line_limit: usize, offset: ?*usize) ![]con
 const Cursor = union(enum) { entry: usize, offset: usize };
 const ExtraEntry = struct { entry: Entry, next: usize };
 
+fn missingIndex(out: *Io.Writer, path: Str, key: Str) !void {
+    try fmt.fmtprint(out, "Missing or out of date hash file %s.%s.\n", &.{ .{ .str = path }, .{ .str = key } });
+}
+
 const Source = struct {
     path: Str,
     entries: []const Entry,
@@ -343,7 +348,7 @@ const Source = struct {
             return matches.items;
         }
         if (src.bytes.len <= 128 * 1024) return src.entries;
-        try out.print("Missing or out of date hash file {s}.{s}.\n", .{ src.path, key });
+        try missingIndex(out, src.path, key);
         return &.{};
     }
 };
@@ -538,7 +543,7 @@ pub const FileSearch = struct {
         }
         s.position = .{ .offsets = if (index) |h| h.lookup(s.value) else null };
         const hit = if (index == null and db.source.bytes.len > 128 * 1024) blk: {
-            try s.log.print("Missing or out of date hash file {s}.{s}.\n", .{ db.path, s.key });
+            try missingIndex(s.log, db.path, s.key);
             break :blk null;
         } else try s.position.advance(db, s.key, s.value);
         const key = try db.gpa.dupe(u8, s.key);
@@ -731,7 +736,7 @@ fn flatten(a: Alloc, files: []const Source) ![]const Entry {
 pub fn query(db: []const Entry, key: Str, val: Str, result: ?Str, out: *Io.Writer) !void {
     if (result) |attr| {
         const value = ndbgetvalue(db, null, key, val, attr, null) orelse return;
-        return out.print("{s}\n", .{value});
+        return fmt.fmtprint(out, "%s\n", &.{.{ .str = value }});
     }
     var search: Search = undefined;
     var hit = ndbsearch(db, &search, key, val);
@@ -781,7 +786,7 @@ pub fn run(io: Io, gpa: Alloc, root: ?Str, argv: Args, out: *Io.Writer, ip: bool
         for (0..count) |_| {
             var matches = db.search(args[0], args[1], out);
             if (args.len >= 3) {
-                if (try matches.nextValue(args[2])) |value| try out.print("{s}\n", .{value});
+                if (try matches.nextValue(args[2])) |value| try fmt.fmtprint(out, "%s\n", &.{.{ .str = value }});
             } else while (try matches.next()) |entry| {
                 for (entry.fields) |field| try field.print(out);
                 try out.writeByte('\n');
@@ -1148,7 +1153,7 @@ fn printGroup(fields: []const Tuple, out: *Io.Writer) !void {
     var primary: ?usize = null;
     for (fields, 0..) |t, i| {
         if (!eq(t.attr, "sys")) continue;
-        try out.print("sys = {s}\n", .{t.value});
+        try fmt.fmtprint(out, "sys = %s\n", &.{.{ .str = t.value }});
         primary = i;
         break;
     }
@@ -1164,7 +1169,7 @@ fn printGroup(fields: []const Tuple, out: *Io.Writer) !void {
             if (pos < t.value.len and (t.value[pos] == 'C' or t.value[pos] == 'R') and
                 std.mem.startsWith(u8, "nj/astro/", t.value[0..pos])) try out.writeAll("flavor=console ");
         }
-        try out.print("{s}={s}\n", .{ t.attr, t.value });
+        try fmt.fmtprint(out, "%s=%s\n", &.{ .{ .str = t.attr }, .{ .str = t.value } });
     }
 }
 pub fn mkdb(io: Io, gpa: Alloc, out: *Io.Writer) !u8 {

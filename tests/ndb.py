@@ -37,6 +37,7 @@ def mkhash(db, key):
 
 for data in (b"nj/R1 nj/astro/R1 nj/astro/R1/path nj/astro/R1/C1 nj/astro/\n",
              b"x y\0 ignored\nz\n",
+             b"a\xffbcde 10.0.0.1 tail\xff\n",
              b"a " * 63 + b"last tail\n",
              b"prefix\n" + b" " * 8191 + b"\nafter\n",
              b"prefix\n" + b" " * 8192 + b"\nafter\n",
@@ -152,6 +153,20 @@ with tempfile.TemporaryDirectory() as d:
     db.write_text("database file=child file=data\nsys=a n=main\n")
     query(db, "sys", "a")
     query(db, "sys", "a", "n")
+
+    # lib9 formats each string separately. Interior bad bytes produce
+    # Runeerror and incomplete tails end that field, even before '='.
+    malformed = Path(d) / "malformed"
+    malformed.write_bytes(b"sys=x ip=192.0.2.1 tag=a\xffbcde odd\xff=tail\xff\n"
+                          b"sys=y ip=192.0.2.2 tag=last\xe2\x82\n")
+    for indexed in (False, True):
+        if indexed:
+            mkhash(malformed, "sys")
+        for name in ("x", "y"):
+            query(malformed, "sys", name)
+            query(malformed, "sys", name, "tag")
+            params = ("ndbipquery", "-f", malformed, "sys", name, "tag")
+            assert run(True, *params) == run(False, *params)
 
     # strncpy ends the visible name or value at an embedded NUL, while
     # the parser still advances past the remainder of the field.
