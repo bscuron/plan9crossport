@@ -1173,8 +1173,8 @@ const Context = struct {
         while (p.calls.items.len != 0) {
             const call = p.calls.items[0];
             if (call.rest.len != 0) break;
-            try d.endCall(call.args, call.following);
-            p.calls.items = p.calls.items[1..];
+            try d.resumeEvents(call.events);
+            _ = p.calls.orderedRemove(0);
         }
         const tail = if (p.calls.items.len != 0) &p.calls.items[0].rest else &p.tail;
         var ahead = Lexer{ .rest = tail.* };
@@ -1182,6 +1182,8 @@ const Context = struct {
             const consumed = tail.*[0 .. tail.len - ahead.rest.len];
             try d.scan(consumed);
             if (p.calls.items.len == 0) p.lookahead_lines = std.mem.countScalar(u8, consumed, '\n');
+            const events = if (p.calls.items.len != 0) p.calls.items[0].events else p.pending;
+            for (events) |*event| event.offset -|= consumed.len;
             tail.* = ahead.rest;
         }
     }
@@ -1302,7 +1304,7 @@ const Context = struct {
                 return error.CopyFailed;
             }
             if (c.debug) |d| try d.through(0);
-            const p = c.defs.pause orelse break;
+            var p = c.defs.pause orelse break;
             if (p.stream) |stream| {
                 const parent = c.defs.source.?;
                 defer c.defs.source = parent;
@@ -1316,7 +1318,7 @@ const Context = struct {
                             try d.thruReturn(true);
                             continue;
                         }
-                        c.defs.row_events = row.events;
+                        c.defs.input_events = row.events;
                     }
                     c.defs.source.?.line = row.line;
                     c.runParts(graph, row.text, depth + 1, picture_state) catch |err| {
@@ -1342,11 +1344,20 @@ const Context = struct {
                 if (stream.return_line) |line| try c.out.print(".lf {d} {s}\n", .{ line, parent.file });
                 if (c.debug) |d| try d.copyEnd(stream.return_line != null, stream.template != null, stream.stop, p.tail);
             }
-            for (p.calls.items) |call| {
-                if (call.rest.len != 0) try c.runParts(graph, call.rest, depth + 1, null);
-                if (c.debug) |d| try d.endCall(call.args, call.following);
+            if (p.calls.items.len != 0) {
+                const frame = try p.resumeCalls(a);
+                if (frame.rest.len == 0) {
+                    if (c.debug) |d| try d.resumeEvents(frame.events);
+                } else {
+                    c.defs.input_events = frame.events;
+                    try c.runParts(graph, frame.rest, depth + 1, null);
+                }
             }
-            if (p.tail.len == 0) break;
+            if (p.tail.len == 0) {
+                if (c.debug) |d| try d.resumeEvents(p.pending);
+                break;
+            }
+            c.defs.input_events = p.pending;
             if (c.defs.source) |*src| src.line += p.lookahead_lines;
             remaining = p.tail;
         }
@@ -1882,4 +1893,28 @@ test "grap copy thru executes each conditional row before resuming the caller" {
         \\
     ;
     try t.expect(std.mem.find(u8, out.written(), resumed) != null);
+}
+
+test "grap takes arguments for a suspended macro's final name from its caller" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var out = Writer.Allocating.init(arena.allocator());
+    var c = Context{ .io = t.io, .alloc = arena.allocator(), .out = &out.writer, .lib = null };
+    try c.process(
+        \\.G1
+        \\define show {plot $1 at 1,1}
+        \\define pick {if $1 then {define mark @2@}
+        \\show}
+        \\pick(1)(4)
+        \\pick(0)(mark)
+        \\.G2
+        \\
+    , "-");
+    const points =
+        \\"4" at xy_gg(1,1)
+        \\"2" at xy_gg(1,1)
+        \\
+    ;
+    try t.expect(std.mem.find(u8, out.written(), points) != null);
 }

@@ -221,6 +221,28 @@ with tempfile.TemporaryDirectory() as cwd:
     ):
         for flags in (("-l",), ("-d", "-l")):
             comparisons.append((f".G1\n{case}\n.G2\n", flags))
+    # The final name of a suspended macro may read its arguments from
+    # a caller after the branch installs a new definition.
+    for case in (
+        'define foo {if $1 then {define mark @2@}\nprint mark}\nfoo(1)\nprint mark',
+        'define foo {if 1 then {define mark @2@}}\nfoo\nprint mark',
+        'define foo {if 1 then {define mark @2@}\nprint mark}\nfoo\nprint mark',
+        'define foo {if 1 then {define mark @print $1@}\nmark}\nfoo(1)(2)',
+        'define foo {if 1 then {define mark @2@}\nprint $1}\nfoo(4)',
+        'define show {print $1}\ndefine foo {if 1 then {define mark @2@}\nshow}\nfoo(1)(4)',
+        'define foo {if 1 then {define mark @2@} else {define mark @3@}}\nfoo\nprint mark',
+        'define foo {if 1 then {define mark @2@}\nprint mark+1}\nfoo\nprint mark',
+        'define foo {if 1 then {define mark @2@}\nprint 3}\nfoo(1)\nprint mark',
+        'define foo {if 1 then {define mark @2@}\nprint mark}\ndefine outer {foo(1)}\nouter(2)\nprint mark',
+        'define foo {if 1 then {define mark @2@}\nprint mark}\ndefine outer {foo(1)}\nouter\nprint mark',
+        'define show {print $1}\ndefine foo {if 1 then {define mark @2@}\nshow}\nfoo(1)(4); print 7',
+        'define show {print $1}\ndefine foo {if 1 then {define mark @2@}\nshow}\nfoo(1)(4)+3',
+        'define foo {if 1 then {define mark @2@}\nif 1 then {define mark @3@}\nprint $1+mark}\nfoo(4)',
+        'define foo {if 1 then {define mark @2@}\nprint mark}\nfor i=1 to 2 do {foo(i)}',
+        'define show {print $1}\ndefine foo {if 1 then {define mark @2@}\nshow}\nfoo(1)("abc")',
+    ):
+        for flags in (("-l",), ("-d", "-l")):
+            comparisons.append((f".G1\n{case}\n.G2\n", flags))
     Path(cwd, "simple").write_text("print 2\n")
     Path(cwd, "chain").write_text('copy "simple"\nprint 3\n')
     Path(cwd, "rows").write_text("3\n")

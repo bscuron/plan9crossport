@@ -222,30 +222,66 @@ const ThruRow = struct {
     events: []Expansion = &.{},
 };
 
+const Frame = struct { rest: Str, events: []Expansion };
+const Pause = struct {
+    offset: usize,
+    tail: Str,
+    lookahead_lines: usize = 0,
+    stream: ?struct {
+        origin: mapping.Origin,
+        return_line: ?usize,
+        rows: []const ThruRow = &.{},
+        row_source: mapping.Origin,
+        header: Str,
+        template: ?Str,
+        stop: []const Str,
+    } = null,
+    // Finish post-conditional text from the innermost macro first.
+    calls: std.ArrayList(Frame) = .empty,
+    pending: []Expansion = &.{},
+
+    // A replacement ending in a macro name can consume arguments from
+    // its caller. Rejoin the suspended frames through the caller's next
+    // statement boundary, preserving the order of scanner transitions.
+    pub fn resumeCalls(p: *Pause, a: Alloc) !Frame {
+        var joined: std.ArrayList(u8) = .empty;
+        var events: Events = .empty;
+        for (p.calls.items) |call| {
+            for (call.events) |event| {
+                var shifted = event;
+                shifted.offset += joined.items.len;
+                try events.append(a, shifted);
+            }
+            try joined.appendSlice(a, call.rest);
+        }
+        if (joined.items.len != 0) {
+            var next = Lexer{ .rest = p.tail };
+            while (next.rest.len != 0) {
+                const word = next.take();
+                if (word.len == 0 or std.mem.eql(u8, word, ";")) break;
+            }
+            const consumed = p.tail[0 .. p.tail.len - next.rest.len];
+            var pending = Pending{ .rest = p.pending };
+            try pending.emit(a, &events, consumed.len, joined.items.len + consumed.len);
+            p.pending = pending.rest;
+            for (p.pending) |*event| event.offset -= consumed.len;
+            try joined.appendSlice(a, consumed);
+            p.tail = next.rest;
+            p.lookahead_lines += std.mem.countScalar(u8, consumed, '\n');
+        }
+        return .{ .rest = joined.items, .events = events.items };
+    }
+};
+
 pub const Definitions = struct {
     trace: ?*mapping.Trace = null,
     events: ?*Events = null,
-    row_events: []Expansion = &.{},
+    input_events: []Expansion = &.{},
     failed_copy: ?struct { header: Str, template: ?Str } = null,
     grap: bool = false,
     // Stop at a control body that can change the input stream. Grap resumes
     // expansion after it has run the selected arm or all loop iterations.
-    pause: ?struct {
-        offset: usize,
-        tail: Str,
-        lookahead_lines: usize = 0,
-        stream: ?struct {
-            origin: mapping.Origin,
-            return_line: ?usize,
-            rows: []const ThruRow = &.{},
-            row_source: mapping.Origin,
-            header: Str,
-            template: ?Str,
-            stop: []const Str,
-        } = null,
-        // Finish post-conditional text from the innermost macro first.
-        calls: std.ArrayList(struct { rest: Str, args: bool, following: Str }) = .empty,
-    } = null,
+    pause: ?Pause = null,
     map: std.StringHashMapUnmanaged(Str) = .empty,
     source: ?struct { out: *std.Io.Writer, file: Str, line: usize, resume_at: ?usize = null } = null,
     pub fn expand(self: *Definitions, io: std.Io, a: Alloc, input: Str, depth: usize) anyerror!Str {
@@ -255,8 +291,8 @@ pub const Definitions = struct {
         if (self.trace) |trace| {
             if (origin) |loc| if (loc.resume_at != null) try trace.record(a, 0, loc, 0, null);
         }
-        const events = self.row_events;
-        self.row_events = &.{};
+        const events = self.input_events;
+        self.input_events = &.{};
         return self.expandAt(io, a, input, depth, 0, origin, events, null);
     }
     fn expandAt(self: *Definitions, io: std.Io, a: Alloc, input: Str, depth: usize, base: usize, origin: ?mapping.Origin, inputs: []Expansion, caller: ?*const MacroInput) anyerror!Str {
@@ -545,7 +581,8 @@ pub const Definitions = struct {
                     change.replacement_end = base + result.items.len;
                 }
                 if (self.pause) |*pause| {
-                    try pause.calls.append(a, .{ .rest = pause.tail, .args = n != 0, .following = following });
+                    try pause.calls.append(a, .{ .rest = pause.tail, .events = pause.pending });
+                    pause.pending = &.{};
                     pause.tail = l.rest;
                     break;
                 }
@@ -556,12 +593,13 @@ pub const Definitions = struct {
             if (self.trace.?.failure == null) h.add(input[recorded..]);
         }
         if (self.events) |e| {
-            if (self.pause != null) {
-                // The caller pops a suspended macro after replaying its tail.
-                // A bare invocation normally pops on its final byte.
-                if (pending.rest.len >= 2 and pending.rest[pending.rest.len - 1].kind == .resume_char)
-                    pending.rest = pending.rest[0 .. pending.rest.len - 2];
-                try pending.emit(a, e, input.len - l.rest.len, base + result.items.len);
+            if (self.pause) |*pause| {
+                // Keep argument and return events with their suspended input
+                // frame. A bare string pops just before its final byte.
+                const consumed = input.len - l.rest.len;
+                try pending.emit(a, e, consumed, base + result.items.len);
+                pause.pending = pending.rest;
+                for (pause.pending) |*event| event.offset -= consumed;
             } else try pending.emit(a, e, input.len + 1, base + result.items.len + 1);
         }
         return result.items;

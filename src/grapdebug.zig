@@ -215,14 +215,11 @@ fn call(d: *Debug, event: Expansion) !void {
     for (args, 1..) |arg, i| try d.out.print("arg {d}.{d} = <{s}>\n", .{ d.macro_depth, i, arg });
     try d.push("macro", body);
 }
-pub fn endCall(d: *Debug, args: bool, following: Str) !void {
-    if (args) {
-        try d.pop("macro");
-        d.macro_depth -= 1;
-    } else {
-        try d.pop("string");
-        try d.popChar(if (following.len != 0) following[0] else '\n');
-    }
+pub fn resumeEvents(d: *Debug, events: []const Expansion) !void {
+    const saved = d.events;
+    defer d.events = saved;
+    d.events = events;
+    try d.transitions(d.base);
 }
 fn transitions(d: *Debug, pos: usize) anyerror!void {
     while (d.events.len > 0 and d.base + d.events[0].offset == pos) {
