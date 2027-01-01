@@ -1,4 +1,4 @@
-"""Compare pic file transitions, nested includes and diagnostic context."""
+"""Compare pic layouts, file transitions and diagnostics across all three devices."""
 from pathlib import Path
 import os
 import subprocess
@@ -6,6 +6,21 @@ import tempfile
 
 reference = Path(os.environ["PLAN9"]).resolve() / "bin"
 nine = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute()
+# Standalone strings stack using textht. The explicit ht attribute sets
+# the whole stack height. Intervening placement changes how flags combine.
+labels = [
+    '"one" "two"', '"one" "two" ht 1', '"one" ljust "two" rjust "three"',
+    '"one" above below', '"one" below above', '"one" ljust rjust',
+    '"one" rjust ljust', '"one" ljust center', '"one" spread',
+    '"one" above at 0,0 ljust', '"one" above at 0,0 ljust rjust',
+    '"one" ljust at 0,0 above', '"one" invis', '"one" "two" invis',
+    '"one" above "two" below with .nw at 0,0',
+    '"one" above "two" below ht .5 with .ne at 0,0',
+    '"one" at 1,1 "two"', 'box "one" above below',
+    'box "one" ljust center', 'box "one" ljust at 0,0 above',
+    '"one" "" "three"', '"one" rjust spread "two" ljust',
+]
+
 # Scalar attributes can omit the direction. Explicit directions are
 # applied when the primitive is built, after attributes have been read.
 lengths = [
@@ -18,7 +33,10 @@ lengths = [
     "box wid ht", "box size 3", "ellipse down 1", "circle left 1",
     "up\nbox right 1\nline 1", "arc up 1", "arc clockwise", "arc cw ccw",
 ]
-documents = [f".PS\n{body}\nprint Here\n.PE\n" for body in lengths] + [
+documents = [
+    "".join(f".PS\ntextht=.25\ntextwid=1\nup\nA: {body}\nprint A.ht\nprint Here\n.PE\n"
+            for body in labels),
+    "".join(f".PS\n{body}\nprint Here\n.PE\n" for body in lengths),
     # Place aliases retain geometry. Corners and offsets are fresh points.
     """.PS
 A: B: box wid 2 ht 1

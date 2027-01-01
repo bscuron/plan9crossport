@@ -110,6 +110,7 @@ fn primitive(d: Device, o: Object, previous: P) !void {
     }
     if (o.kind == .text and o.invis) return;
     for (o.labels, 0..) |t, i| {
+        if (t.missing) continue;
         const half = @as(i64, @intCast(o.labels.len)) - 1 - 2 * @as(i64, @intCast(i)) + t.offset;
         try move(d, o.center);
         try out.writeAll("\\v'.2m'");

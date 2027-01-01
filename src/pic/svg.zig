@@ -91,6 +91,7 @@ fn primitive(d: Device, o: Object) !void {
     try arrow(d, o, true);
     if (o.kind == .text and o.invis) return;
     for (o.labels, 0..) |t, i| {
+        if (t.missing) continue;
         const half = device.real(o.labels.len) - 1 - 2 * device.real(i) + device.real(t.offset);
         try out.print("<text x=\"{f}\" y=\"{f}\"", .{ fixed(c.x), fixed(c.y - (half - 0.4) * 12) });
         if (t.just != .left) try out.print(" text-anchor=\"{s}\"", .{if (t.just == .right) "end" else "middle"});
