@@ -127,10 +127,24 @@ test "libdraw initdraw selects explicit, environment and built-in fonts" {
         try t.expectEqual(3, screen.id);
         const f = d.default_font.?;
         try t.expectEqual(draw.Pt(18, case.height), try f.measure(.{ .utf8 = "AA" }, 2));
+        const first: @TypeOf(f.pair.?) = @fieldParentPtr("node", d.fonts.first.?);
+        try t.expect(first != f.pair.?);
+        try t.expect(first.node.next == &f.pair.?.node);
+        try t.expect(f.pair.?.node.prev == &first.node);
+        try t.expect(d.fonts.last == &f.pair.?.node);
+        try t.expectEqualStrings("*default*", first.spec);
+        try t.expect(first.active.cache == null);
+        try t.expectEqual(15, first.active.font.height);
+        first.active.loadHiDpi();
+        try t.expectEqual(30, first.active.font.height);
+        try t.expectEqual(case.height, f.font.height);
         try t.expect(screen == try d.getWindow(.backup));
         try t.expect(f == d.default_font.?);
+        try t.expect(d.fonts.first == &first.node);
+        try t.expectEqual(15, first.active.font.height);
         f.deinit();
         try t.expect(d.default_font == null);
+        try t.expect(d.fonts.last == &first.node);
     }
 }
 

@@ -1537,8 +1537,15 @@ void main(int argc, char **argv) {
     if(!height || font!=display->defaultfont || font->height!=height ||
        stringwidth(font,"AA")!=18 || screen->id!=3)
       sysfatal("initdraw font height=%d image=%d",font->height,screen->id);
-    Font *before=font;
-    if(getwindow(display,Refbackup)<0 || before!=display->defaultfont)
+    Font *before=font, *builtinface=display->firstfont;
+    if(!builtinface || builtinface==font || builtinface->height!=15 ||
+       builtinface->next!=font || font->prev!=builtinface || display->lastfont!=font ||
+       builtinface->cacheimage || strcmp(builtinface->namespec,"*default*"))
+      sysfatal("initdraw font list");
+    loadhidpi(builtinface);
+    if(builtinface->height!=30 || font->height!=height)sysfatal("independent startup fonts");
+    if(getwindow(display,Refbackup)<0 || before!=display->defaultfont ||
+       builtinface!=display->firstfont || builtinface->height!=15)
       sysfatal("initdraw reattach: %r");
     closedisplay(display);
     exits(nil);
