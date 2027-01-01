@@ -3232,7 +3232,7 @@ const View = struct {
     pointer_window: ?u32 = null,
     click_time: ?u32 = null,
     double_drag: ?struct { point: draw.Point, at: usize } = null,
-    last_click: ?struct { id: u32, time: u32, tag: bool, header: ?usize } = null,
+    last_click: ?struct { id: u32, time: u32, tag: bool, header: ?usize, retry_at: ?usize = null } = null,
     chord: bool = false,
     chord_op: u32 = 0,
     chord_change: ?struct { id: u32, generation: u64 } = null,
@@ -6886,19 +6886,31 @@ const View = struct {
     // textselect records the end of an empty selection, not button-down.
     // Dragging a range or using a chord cannot start a double-click.
     fn finishClick(v: *View, time: u32) void {
+        const previous_click = v.last_click;
         v.last_click = null;
         if (v.chord or v.double_drag != null or (v.anchor == null and !v.tagging)) return;
         const id = if (v.header != null) 0 else v.selection_owner orelse return;
-        const dot = if (v.header) |index| v.host.headers[index].dot else blk: {
-            const w = v.host.get(id) orelse return;
-            break :blk if (v.tagging) w.tag_dot else w.dot;
-        };
-        if (dot.start == dot.end) v.last_click = .{ .id = id, .time = time, .tag = v.tagging, .header = v.header };
+        const w = if (v.header == null) v.host.get(id) orelse return else null;
+        const dot = if (v.header) |index| &v.host.headers[index].dot else if (v.tagging) &w.?.tag_dot else &w.?.dot;
+        if (dot.start != dot.end) return;
+        // After frselect collapses a drag, textselect retries the double
+        // click at release only at the start of its original expansion.
+        if (previous_click) |c| {
+            if (c.retry_at == dot.start and c.id == id and c.tag == v.tagging and c.header == v.header and time -% c.time < 500) {
+                const text = if (v.header) |i| v.host.headers[i].contents(i) else if (v.tagging) w.?.tag.items else w.?.doc.body.items;
+                dot.* = doubleClick(text, dot.start);
+                if (v.tagging) {
+                    v.tag_anchor = dot.start;
+                    v.cursor = dot.end;
+                }
+                return;
+            }
+        }
+        v.last_click = .{ .id = id, .time = time, .tag = v.tagging, .header = v.header };
     }
     fn secondClick(v: *View, id: u32, is_tag: bool, header: ?usize, pos: usize, dot: Range) bool {
         const time = v.click_time orelse return false;
         const c = v.last_click orelse return false;
-        v.last_click = null;
         if (c.id != id or c.tag != is_tag or c.header != header or time -% c.time >= 500) return false;
         // textselect compares the next press with the current dot,
         // which may have moved since the first click due to typing.
@@ -7289,6 +7301,7 @@ const View = struct {
                 // press coordinates before frselect reads its first move.
                 m.x = start.point.x;
                 m.y = start.point.y;
+                if (v.last_click) |*c| c.retry_at = if (v.tagging) v.tag_anchor else v.anchor;
                 if (v.tagging) v.tag_anchor = start.at else v.anchor = start.at;
             }
             v.double_drag = null;
@@ -8365,6 +8378,32 @@ test "Acme chord changes follow the held buttons, including releases and modifie
     try v.mouse(.{ .buttons = 0, .x = 190, .y = y, .time = 8 });
     try t.expect(v.sweep == null);
     try t.expectEqual(0, h.active_commands);
+}
+
+test "Acme double-click rechecks a collapsed drag at the expansion start on release" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const w = try v.newWindow();
+    try w.replace(&h, zero, "(alpha [beta])");
+    const rect = v.bodyArea(0, w);
+    for ([_]Str{ "(", "(a", "(" }, [_]u32{ 499, 499, 500 }, 0..) |prefix, delay, i| {
+        const x = rect.min.x + try font.stringWidth(prefix) + 1;
+        const y = rect.min.y + 2;
+        const base: u32 = @intCast(1000 * i);
+        for ([_]u32{ 1, 0, 1 }, 0..) |buttons, j|
+            try v.mouse(.{ .buttons = buttons, .x = x, .y = y, .time = base + @as(u32, @intCast(j)) * 25 });
+        try v.mouse(.{ .buttons = 1, .x = x + 5, .y = y, .time = base + 75 });
+        try t.expectEqual(w.dot.start, w.dot.end);
+        try v.mouse(.{ .buttons = 0, .x = x + 5, .y = y, .time = base + 25 + delay });
+        try t.expectEqualStrings(if (i == 0) "alpha [beta]" else "", w.doc.body.items[w.dot.start..w.dot.end]);
+    }
 }
 
 test "Acme double-click checks the insertion point after intervening typing" {
