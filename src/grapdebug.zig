@@ -31,7 +31,7 @@ pub fn lookup(d: *Debug, name: Str, install_name: bool, found: bool) !void {
     try d.out.print("lookup({s},{d}) = {d}\n", .{ name, @intFromBool(install_name), @intFromBool(found) });
 }
 pub fn initDefaults(d: *Debug) !void {
-    for (defaults) |name| try d.lookup(name, true, false);
+    for (defaults) |name| try d.install(name, .variable);
 }
 pub fn symbol(d: *Debug, name: Str, kind: Kind) !void {
     try d.out.print("print: name = <{s}>, type = {d}\n", .{ name, @backingInt(kind) });
@@ -43,12 +43,16 @@ pub fn printSymbols(d: *Debug) !void {
         const s = d.symbols.items[i];
         try d.symbol(s.name, s.kind);
     }
-    for (defaults) |name| try d.symbol(name, .variable);
+    d.resetSymbols();
+}
+// print.c reset() prepends each surviving variable and definition to
+// a fresh list after printing a graph and again at each .G1.
+pub fn resetSymbols(d: *Debug) void {
+    std.mem.reverse(Symbol, d.symbols.items);
 }
 fn install(d: *Debug, name: Str, kind: Kind) !void {
     const def = kind == .definition;
     for (d.symbols.items) |s| if (std.mem.eql(u8, s.name, name)) return d.lookup(name, !def, true);
-    for (defaults) |s| if (std.mem.eql(u8, s, name)) return d.lookup(name, !def, true);
     if (def) try d.lookup(name, false, false);
     try d.lookup(name, true, false);
     try d.symbols.append(d.alloc, .{ .name = name, .kind = kind });
@@ -292,7 +296,7 @@ fn scanPart(d: *Debug, text: Str, tail: Str) !void {
     while (l.rest.len != 0) {
         const start = l.rest;
         const ch = start[0];
-        if (ch == '#' or std.mem.startsWith(u8, start, "pic ") or std.mem.startsWith(u8, start, "graph ")) {
+        if (ch == '#' or std.mem.startsWith(u8, start, "pic ") or std.mem.startsWith(u8, start, "graph ") or std.mem.startsWith(u8, start, "graph\t")) {
             const line = std.mem.sliceTo(start, '\n');
             try d.chars(line);
             l.rest = start[line.len..];
@@ -332,6 +336,15 @@ pub fn advance(d: *Debug, input: Lexer, lookahead: bool) !void {
     const n = pos - start;
     try d.scanPart(d.rest[0..n], d.rest[n..]);
     d.rest = d.rest[n..];
+}
+pub fn graphLine(d: *Debug, rest: Str) !void {
+    try d.through(rest.len);
+    // The graph reduction flushes its predecessor before the scanner
+    // retrieves the newline pushed back by the GRAPH rule.
+    if (rest.len != 0) {
+        try d.look(rest[0..1]);
+        d.held = rest[0];
+    }
 }
 pub fn endStatement(d: *Debug) !void {
     if (d.statement_end) |end| try d.through(end);
