@@ -584,3 +584,23 @@ file containing `Undo`, `Redo`, `start` and a long wrapped line.
   The wrapped insertion point already agreed at offset 1204. Typing
   `ab`, expanding the window and typing `c` also kept `abc` selectable
   with Escape in both editors.
+
+### 9P addresses, selection and typing
+
+On a private 800×600 Xvfb display with one column, use a temporary
+file beginning with lines `Undo`, `Redo`, `abcλ` and several `row` lines.
+Compare the reference and port on a fresh line for each sequence.
+
+- Type `xy`, write `#1` to `1/addr`, type `z` and middle-click Undo.
+  The reference leaves `xy`. Writing `limit=addr` to `1/ctl` or reading
+  `1/body` has the same effect. Writing `addr=dot` or reading `1/ctl`
+  or `1/rdsel` leaves all three letters in one Undo group.
+- Type `xy` at the end of `abcλ`, set `1/addr` to `#11`, write
+  `dot=addr` to `1/ctl` and press Escape. Read `bcλ` from `1/rdsel`.
+  On a `row` line, append `xy`, then insert `ξ` via `1/data` after
+  the `r`. Escape selects `wxy`. Replacing `ow` with `ξ` instead
+  selects `y`. Making `ro` the selection with `dot=addr` and pressing
+  Escape cuts it and leaves `wxy` with an empty selection.
+- Type `xy`, write `clean` to `1/ctl`, then type `z`. Escape selects
+  only `z`. Repeating with Undo instead of Escape removes all three
+  letters. Reading `1/body` immediately after `clean` keeps `xy` on Undo.
