@@ -230,3 +230,26 @@ with tempfile.TemporaryDirectory() as tmp:
     (root / "roget").write_bytes(b"1. head -- entry\n2. incomplete -- last")
     for cmd in ("#0p", "#0+a", "#0++a"):
         compare("roget", "-c", cmd)
+
+    # Webster uses the OED's accent and expansion rules, with semicolons.
+    first = (b"<p><hw>Cafe&acute;</hw> <hw>&ffilig;ne</hw><sn>1</sn>"
+             b"<u>ref</u><BR>other<br>same<blockquote>q</blockquote>"
+             b"<col>more&par;&and; &ifilig;&ifflig; &unknown;</p>\n")
+    second = (b"<p>{<hw>n&tilde;o</hw>}<b>bold</b><p>text\n"
+              b"\xc1\x7f>\tQ&acute; t&hacek; &aonq; &alenis; &es; &frL;</p>\n")
+    last = b"<p><hw>end</hw><sn num=2>no closing tag"
+    (root / "pgw").write_bytes(first + second + last)
+    (root / "pgwindex").write_text(f"cafe\t0\nno\t{len(first)}\n")
+    exercise("pgw", f"0\tCafé ffine \n{len(first)}\tño \n{len(first)+len(second)}\tend \n".encode())
+    compare("pgw", "-D", "-c", "/.*/P")
+    compare("pgw", "-D", "-c", "#0++h")
+    compare("pgw", "-c", "#0++++a")
+    for text in (b"&eacute;" * 59 + b" &and;", b"\x80" * 50 + b" wrap",
+                 b"<<p><hw>not a boundary</hw><p><p><hw>nor this</hw>"):
+        (root / "pgw").write_bytes(b"<p><hw>start</hw>" + text + b"</p>" + last)
+        compare("pgw", "-c", "#0p")
+        compare("pgw", "-c", "#0r")
+        compare("pgw", "-c", "#0+a")
+    for end in (b"&acuteX", b"<unknown", b"&" + b"a" * 1001 + b";tail"):
+        (root / "pgw").write_bytes(b"<p><hw>cafe" + end)
+        compare("pgw", "-D", "-c", "#0h")

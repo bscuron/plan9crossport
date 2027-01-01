@@ -1,11 +1,29 @@
-// Oxford English Dictionary, second edition. See plan9port src/cmd/dict/oed.c.
+// Shared markup printer for plan9port src/cmd/dict/oed.c and pgw.c.
 const std = @import("std");
+const dictionary = @import("dictdata.zig");
 const data = @import("dictoeddata.zig");
 const utf = @import("utf.zig");
 const Str = []const u8;
 const Table = ?*const [95]u21;
 
-pub fn next(book: Str, start: usize) usize {
+// Bgetc consumes the mismatching byte of each partial marker.
+pub fn nextWebster(book: Str, start: usize) usize {
+    var pos = start + 1;
+    while (pos < book.len) {
+        const begin = std.mem.findScalarPos(u8, book, pos, '<') orelse break;
+        pos = begin + 1;
+        for ("p><hw>", 0..) |expected, i| {
+            if (pos == book.len) return pos;
+            const c = book[pos];
+            pos += 1;
+            if (i == 2 and c == '{') return begin;
+            if (c != expected) break;
+        } else return begin;
+    }
+    return book.len;
+}
+
+pub fn nextOed(book: Str, start: usize) usize {
     var pos = start + 1;
     while (pos < book.len) {
         const begin = pos + (std.mem.findScalar(u8, book[pos..], '<') orelse break);
@@ -20,12 +38,12 @@ pub fn next(book: Str, start: usize) usize {
     return book.len;
 }
 
-fn special(name: Str) ?data.Special {
+fn special(name: Str, table: []const struct { Str, data.Special }) ?data.Special {
     var low: usize = 0;
-    var high: usize = data.specials.len;
+    var high: usize = table.len;
     while (low < high) {
         const mid = (low + high - 1) / 2;
-        const pair = data.specials[mid];
+        const pair = table[mid];
         switch (std.mem.order(u8, name, pair[0])) {
             .lt => high = mid,
             .gt => low = mid + 1,
@@ -42,7 +60,20 @@ fn take(text: *Str, end: u8, limit: usize) Str {
     return std.mem.sliceTo(prefix[0..n], 0);
 }
 
+// pgw.c reads the initial tag byte separately and tests for the end
+// of the record before storing each subsequent byte into its buffer.
+fn websterName(text: *Str, end: u8) Str {
+    const first: usize = @intFromBool(end == '>' and text.len != 0);
+    const limit = first + 999;
+    const prefix = text.*[0..@min(text.len, limit)];
+    const n = std.mem.findScalarPos(u8, prefix, first, end) orelse prefix.len;
+    const truncated = n == text.len and n > first;
+    text.* = text.*[n + @as(usize, @intFromBool(n != prefix.len)) ..];
+    return std.mem.sliceTo(prefix[0 .. n - @intFromBool(truncated)], 0);
+}
+
 const State = struct {
+    webster: bool,
     hidden: bool,
     pending: ?u21 = null,
     table: Table = null,
@@ -52,7 +83,12 @@ const State = struct {
     size: usize,
 
     fn diagnostic(s: *State, kind: Str, value: Str) void {
-        if (s.offset) |off| std.debug.print("dict: {s} {d} {d} {f}\n", .{ kind, off, s.size, utf.fmtString(value) });
+        const off = s.offset orelse return;
+        // utils.c formats into a 1000-byte buffer including the final NUL.
+        var buf: [999]u8 = undefined;
+        var message = std.Io.Writer.fixed(&buf);
+        message.print("{s} {d} {d} {f}", .{ kind, off, s.size, utf.fmtString(value) }) catch {};
+        std.debug.print("dict: {f}\n", .{utf.fmtString(message.buffered())});
     }
 
     fn flush(s: *State, p: anytype) !void {
@@ -61,7 +97,7 @@ const State = struct {
     }
 
     fn entity(s: *State, p: anytype, name: Str) !void {
-        const value = special(name) orelse blk: {
+        const value = special(name, if (s.webster) &dictionary.entities else &data.specials) orelse blk: {
             s.diagnostic("spec", name);
             break :blk data.Special{ .single = 0xfffd };
         };
@@ -106,6 +142,30 @@ const State = struct {
             .xref => return,
         };
         if (!s.hidden) try p.rune(r);
+    }
+
+    fn websterTag(s: *State, p: anytype, text: Str, head: bool) !void {
+        const open = text.len == 0 or text[0] != '/';
+        const name = if (open) text else text[1..];
+        // Uppercase BR follows b and blockquote in pgw.c. Its binary
+        // search therefore fails for both of those lowercase names.
+        const Tag = enum { BR, cd, col, def, hw, i, p, pos, sn, u, wf };
+        const t = std.meta.stringToEnum(Tag, name) orelse {
+            s.diagnostic("tag", name);
+            return;
+        };
+        if (head and t == .hw) {
+            if (!open and !s.hidden) try p.byte(' ');
+            s.hidden = !open;
+        }
+        if (s.hidden) return;
+        switch (t) {
+            .sn => if (open) try p.nl(2),
+            .p => try p.nl(@intFromBool(open)),
+            .col, .BR => if (open) try p.nl(1),
+            .u => try p.byte('/'),
+            else => {},
+        }
     }
 
     fn tag(s: *State, p: anytype, text: Str, head: bool) !void {
@@ -172,24 +232,29 @@ const State = struct {
     }
 };
 
-pub fn print(p: anytype, entry: Str, cmd: u8) !void {
+pub fn print(p: anytype, entry: Str, cmd: u8, webster: bool) !void {
     if (cmd == 'r') {
         for (entry) |b| try p.byte(b);
         return;
     }
     const head = cmd == 'h';
-    var s = State{ .hidden = head, .offset = p.debug_offset, .size = entry.len };
+    var s = State{ .webster = webster, .hidden = head, .offset = p.debug_offset, .size = entry.len };
     var text = entry;
     while (text.len != 0) {
-        const b = text[0] & 0x7f;
+        const raw = text[0] & 0x7f;
+        const b = if (webster and raw == '\n') @as(u8, ' ') else raw;
         text = text[1..];
         if (!std.ascii.isPrint(b) or b == '>') continue;
         const r: u21 = if (s.table) |tab| tab[b - 32] else b;
         if (r == '&') {
-            try s.entity(p, take(&text, '.', 999));
+            try s.entity(p, if (webster) websterName(&text, ';') else take(&text, '.', 999));
         } else {
             try s.flush(p);
-            if (r == '<') try s.tag(p, take(&text, '>', 9000), head) else s.pending = r;
+            if (r != '<') {
+                s.pending = r;
+            } else if (webster) {
+                try s.websterTag(p, websterName(&text, '>'), head);
+            } else try s.tag(p, take(&text, '>', 9000), head);
         }
     }
     // The C printer relies on the closing tag to flush the last character.
