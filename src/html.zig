@@ -26,20 +26,23 @@ pub const Item = struct {
         return .{ .rest = item.attrs, .decoded = item.decoded };
     }
 
-    pub fn attribute(item: Item, name: Str) ?Str {
+    pub fn attributeEntry(item: Item, name: Str) ?Attributes.Entry {
         // gettag prepends each attribute. _tokaval therefore sees the
         // final occurrence, including an empty or boolean attribute.
         var attrs_it = item.attributes();
-        var found: ?Str = null;
+        var found: ?Attributes.Entry = null;
         while (attrs_it.next()) |entry| {
-            if (std.ascii.eqlIgnoreCase(name, entry.key)) found = entry.value;
+            if (std.ascii.eqlIgnoreCase(name, entry.key)) found = entry;
         }
         return found;
     }
 
+    pub fn attribute(item: Item, name: Str) ?Str {
+        return (item.attributeEntry(name) orelse return null).value;
+    }
+
     pub fn value(item: Item, name: Str) ?Str {
-        const val = item.attribute(name) orelse return null;
-        return if (val.len == 0) null else val;
+        return (item.attributeEntry(name) orelse return null).string();
     }
 
     // The document arena holds decoded values so every consumer sees
@@ -50,7 +53,10 @@ pub const Item = struct {
         var it = item.attributes();
         while (it.next()) |entry| {
             const val = try decodeToken(arena, entry.value, .attribute);
-            try entries.append(arena, .{ .key = entry.key, .value = val });
+            // gettag discards CR before storing runes. A leading NUL,
+            // including &#0;, instead creates a non-null, empty string.
+            const nul = val.len == 0 and std.mem.trimStart(u8, entry.value, "\r").len != 0;
+            try entries.append(arena, .{ .key = entry.key, .value = val, .leading_nul = nul });
         }
         var result = item;
         result.attrs = "";
@@ -63,7 +69,15 @@ pub const Item = struct {
 pub const Attributes = struct {
     rest: Str,
     decoded: []const Entry = &.{},
-    pub const Entry = struct { key: Str, value: Str };
+    pub const Entry = struct {
+        key: Str,
+        value: Str,
+        leading_nul: bool = false,
+
+        pub fn string(entry: Entry) ?Str {
+            return if (entry.value.len != 0 or entry.leading_nul) entry.value else null;
+        }
+    };
 
     pub fn next(it: *Attributes) ?Entry {
         if (it.decoded.len != 0) {
