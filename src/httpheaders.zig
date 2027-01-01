@@ -77,16 +77,47 @@ fn unfold(buf: []u8) Str {
 const Fields = struct {
     rest: Str,
 
-    fn next(it: *Fields) ?struct { Name, Str } {
+    fn next(it: *Fields) !?struct { Name, Str } {
         while (std.mem.cutScalar(u8, it.rest, '\n')) |pair| {
             it.rest = pair[1];
-            const field = std.mem.cutScalar(u8, pair[0], ':') orelse continue;
-            const name = Name.from(std.mem.trim(u8, field[0], " \t")) orelse continue;
-            return .{ name, field[1] };
+            var lexer = Lexer{ .rest = pair[0] };
+            if (lexer.word(false)) |key| {
+                if (lexer.take(':')) {
+                    const name = Name.from(key) orelse continue;
+                    return .{ name, lexer.rest };
+                }
+            }
+            try validateTokens(lexer.rest);
         }
         return null;
     }
 };
+
+// lex1 reports a syntax failure for delimiters that cannot start a word
+// or a punctuation token. The parser also lexes unused field suffixes.
+fn validateTokens(input: Str) !void {
+    var l = Lexer{ .rest = input };
+    while (true) {
+        const c = l.peek();
+        if (l.rest.len == 0) return;
+        if (std.mem.findScalar(u8, ")<>[]@/,;:?=", c) != null) {
+            l.rest = l.rest[1..];
+        } else if (l.word(true) == null) return error.HeaderSyntax;
+    }
+}
+
+fn tokenized(name: Name, value: Str) bool {
+    return switch (name) {
+        .host, .@"user-agent", .fresh, .@"if-modified-since", .@"if-unmodified-since" => false,
+        .@"if-range" => isRangeTag(value),
+        else => true,
+    };
+}
+
+fn isRangeTag(value: Str) bool {
+    const s = std.mem.trimStart(u8, value, " \t");
+    return std.mem.startsWith(u8, s, "\"") or std.mem.startsWith(u8, s, "W/");
+}
 
 fn lexhead(a: Alloc, input: Str) ![]u8 {
     const buf = try a.alloc(u8, input.len);
@@ -177,33 +208,43 @@ fn transfer(a: Alloc, l: *Lexer) ![]const HFields {
 pub fn parse(a: Alloc, raw: []u8, modern: bool) !HttpHead {
     const data = unfold(raw);
     var head = HttpHead{};
+    var seen = std.EnumSet(Name).empty;
     var ignored = std.EnumSet(Name).empty;
-    // Collect HTTP/1.0 hop-by-hop exclusions before decoding any fields.
-    var fields = Fields{ .rest = data };
-    while (fields.next()) |field| {
-        if (field[0] != .connection) continue;
-        var l = Lexer{ .rest = field[1] };
-        while (true) {
-            while (l.take(',')) {}
-            const token = l.word(false) orelse break;
-            if (eq(token, "keep-alive")) {
-                head.persist = true;
-            } else if (eq(token, "close")) {
-                head.closeit = true;
-            } else if (!modern) {
-                if (Name.from(token)) |name| ignored.insert(name);
-            }
-            if (!l.take(',')) break;
-        }
-    }
     var byte_ranges: std.ArrayList(HRange) = .empty;
-    fields.rest = data;
-    while (fields.next()) |field| {
+    var fields = Fields{ .rest = data };
+    while (try fields.next()) |field| {
         const name, const value = field;
         if (ignored.contains(name)) continue;
+        seen.insert(name);
+        if (tokenized(name, value)) try validateTokens(value);
         var l = Lexer{ .rest = value };
         switch (name) {
-            .connection => {},
+            .connection => {
+                var reparse = false;
+                while (true) {
+                    while (l.take(',')) {}
+                    const token = l.word(false) orelse break;
+                    if (eq(token, "keep-alive")) {
+                        head.persist = true;
+                    } else if (eq(token, "close")) {
+                        head.closeit = true;
+                    } else if (!modern) {
+                        if (Name.from(token)) |skip| {
+                            // mimeconnection assigns this for each known
+                            // name. Only the last assignment triggers replay.
+                            reparse = seen.contains(skip) and !ignored.contains(skip);
+                            ignored.insert(skip);
+                        }
+                    }
+                    if (!l.take(',')) break;
+                }
+                if (reparse) {
+                    // Each restart adds at least one ignored field.
+                    fields.rest = data;
+                    head = .{};
+                    byte_ranges.clearRetainingCapacity();
+                }
+            },
             .host => {
                 const host = std.mem.trimStart(u8, try lexhead(a, value), " \t");
                 head.host = try std.ascii.allocLowerString(a, host);
@@ -233,8 +274,7 @@ pub fn parse(a: Alloc, raw: []u8, modern: bool) !HttpHead {
             .@"if-match" => try etags(a, &l, &head.ifmatch),
             .@"if-none-match" => try etags(a, &l, &head.ifnomatch),
             .@"if-range" => {
-                const s = std.mem.trimStart(u8, value, " \t");
-                if (std.mem.startsWith(u8, s, "\"") or std.mem.startsWith(u8, s, "W/")) {
+                if (isRangeTag(value)) {
                     try etags(a, &l, &head.ifrangeetag);
                 } else {
                     head.ifrangedate = h.hdate2sec(try lexhead(a, value));
