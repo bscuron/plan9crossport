@@ -22,7 +22,9 @@ fn common(a: Str, b: Str) Str {
     var i: usize = 0;
     while (i < a.len and i < b.len) {
         const r = utf.decode(a[i..]).?;
-        if (r.width > b.len - i or !std.mem.eql(u8, a[i..][0..r.width], b[i..][0..r.width])) break;
+        // longestprefixlength compares runes, including Runeerror, and
+        // advances both names by the width in the first name.
+        if (r.value != utf.decode(b[i..]).?.value) break;
         i += r.width;
     }
     return a[0..i];
@@ -54,7 +56,8 @@ pub fn complete(gpa: std.mem.Allocator, io: Io, base: Io.Dir, path: Str, prefix:
         }
         const directory = switch (entry.kind) {
             .directory => true,
-            .sym_link, .unknown => if (dir.statFile(io, entry.name, .{})) |info| info.kind == .directory else |_| false,
+            // lib9 marks a symbolic link DMSYMLINK even for a directory target.
+            .unknown => if (dir.statFile(io, entry.name, .{ .follow_symlinks = false })) |info| info.kind == .directory else |_| false,
             else => false,
         };
         const name = if (directory) try std.mem.concat(a, u8, &.{ entry.name, "/" }) else try a.dupe(u8, entry.name);
@@ -109,5 +112,25 @@ test "completion distinguishes empty, unmatched, shared and unique names" {
             try t.expectEqualStrings("cabin", result.filename[0]);
             try t.expectEqualStrings("dir/", result.filename[3]);
         }
+    }
+}
+
+test "completion advances through equivalent malformed runes" {
+    try std.testing.expectEqualStrings("x\x80a", common("x\x80a1", "x\xffa2"));
+    try std.testing.expectEqualStrings("x", common("xé", "xè"));
+}
+
+test "completion leaves links to directories and broken links unsuffixed in listings" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.symLink(t.io, ".", "good", .{ .is_directory = true });
+    try tmp.dir.symLink(t.io, "absent", "bad", .{});
+    for ([_]Str{ "good", "bad" }) |name| {
+        var result = (try complete(t.allocator, t.io, tmp.dir, ".", name)).?;
+        defer result.deinit();
+        try t.expectEqualStrings(" ", result.string.?);
+        try t.expectEqualStrings(name, result.filename[0]);
     }
 }
