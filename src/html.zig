@@ -34,22 +34,33 @@ pub const Attributes = struct {
     pub const Entry = struct { key: Str, value: Str };
 
     pub fn next(it: *Attributes) ?Entry {
-        var rest = std.mem.trimStart(u8, it.rest, whitespace ++ "/");
-        if (rest.len == 0) return null;
-        const n = std.mem.findAny(u8, rest, whitespace ++ "=") orelse rest.len;
-        const key = rest[0..n];
-        rest = std.mem.trimStart(u8, rest[n..], whitespace);
+        // gettag recovers at the next alphabetic attribute name or
+        // bracket. A '<' inside an unquoted value is still data.
+        while (it.rest.len != 0 and !std.ascii.isAlphabetic(it.rest[0])) {
+            if (it.rest[0] == '<' or it.rest[0] == '>') return null;
+            it.rest = it.rest[1..];
+        }
+        if (it.rest.len == 0) return null;
+        var n: usize = 1;
+        while (n < it.rest.len and nameChar(it.rest[n])) n += 1;
+        const key = it.rest[0..n];
+        var rest = std.mem.trimStart(u8, it.rest[n..], whitespace);
         var value: Str = "";
         if (rest.len != 0 and rest[0] == '=') {
             rest = std.mem.trimStart(u8, rest[1..], whitespace);
             if (rest.len != 0 and (rest[0] == '"' or rest[0] == '\'')) {
                 const q = rest[0];
                 rest = rest[1..];
-                const end = std.mem.findScalar(u8, rest, q) orelse rest.len;
+                var end = std.mem.findScalar(u8, rest, q) orelse rest.len;
+                // A '>' is literal only if the quote closes on its line.
+                if (std.mem.findScalar(u8, rest[0..end], '>')) |gt| {
+                    if (std.mem.findScalar(u8, rest[gt..end], '\n') != null) end = gt;
+                }
                 value = rest[0..end];
-                rest = rest[@min(end + 1, rest.len)..];
+                rest = rest[end..];
+                if (rest.len != 0 and rest[0] == q) rest = rest[1..];
             } else {
-                const end = std.mem.findAny(u8, rest, whitespace) orelse rest.len;
+                const end = std.mem.findAny(u8, rest, whitespace ++ ">") orelse rest.len;
                 value = rest[0..end];
                 rest = rest[end..];
             }
@@ -104,39 +115,45 @@ pub const Scanner = struct {
         if (s.script) return s.scriptText();
         while (s.rest.len > 0) {
             const input = s.rest;
-            if (std.mem.startsWith(u8, input, "<!--")) {
-                const end = std.mem.find(u8, input[4..], "-->") orelse {
-                    s.rest = "";
-                    return null;
-                };
-                s.rest = input[end + 7 ..];
-                continue;
-            }
-            if (input[0] != '<' or input.len == 1 or (!std.ascii.isAlphabetic(input[1]) and std.mem.findScalar(u8, "/!?", input[1]) == null)) {
-                const n = 1 + (std.mem.findScalar(u8, input[1..], '<') orelse input.len - 1);
+            if (input[0] != '<') {
+                const n = std.mem.findScalar(u8, input, '<') orelse input.len;
                 s.rest = input[n..];
                 return .{ .kind = .text, .text = input[0..n] };
             }
-            var quote: u8 = 0;
-            var end: usize = 1;
-            while (end < input.len) : (end += 1) {
-                const c = input[end];
-                if (quote != 0) {
-                    if (c == quote) quote = 0;
-                } else if (c == '"' or c == '\'') quote = c else if (c == '>') break;
+
+            // On incomplete markup gettag backs up to just after '<'
+            // without publishing a token. The next pass reads the rest.
+            s.rest = input[1..];
+            const closing = std.mem.startsWith(u8, s.rest, "/");
+            const inside = s.rest[@intFromBool(closing)..];
+            if (inside.len == 0) continue;
+            if (inside[0] == '!') {
+                if (std.mem.startsWith(u8, inside, "!--")) {
+                    if (std.mem.find(u8, inside[3..], "-->")) |end| {
+                        s.rest = inside[end + 6 ..];
+                        continue;
+                    }
+                }
+                // Without a complete comment terminator, comment()
+                // falls back to the first '>' like other declarations.
+                if (std.mem.findScalar(u8, inside, '>')) |end| s.rest = inside[end + 1 ..];
+                continue;
             }
-            if (end == input.len) {
-                s.rest = "";
-                return .{ .kind = .text, .text = input };
-            }
-            s.rest = input[end + 1 ..];
-            if (input[1] == '!' or input[1] == '?') continue;
-            const closing = input[1] == '/';
-            const inside = std.mem.trim(u8, input[if (closing) @as(usize, 2) else 1..end], whitespace);
-            var size: usize = 0;
+            if (!std.ascii.isAlphabetic(inside[0])) return .{ .kind = .text, .text = input[0..1] };
+            var size: usize = 1;
             while (size < inside.len and nameChar(inside[size])) size += 1;
-            if (size == 0) continue;
-            const tag = Item{ .kind = if (closing) .end else .start, .text = inside[0..size], .attrs = inside[size..], .self_closing = inside[inside.len - 1] == '/' };
+            var attrs = Attributes{ .rest = inside[size..] };
+            while (attrs.next() != null) {}
+            if (attrs.rest.len == 0) continue;
+            // A second '<' implicitly closes the tag and starts the next.
+            s.rest = attrs.rest[@intFromBool(attrs.rest[0] == '>')..];
+            const tail = inside[size .. inside.len - attrs.rest.len];
+            const tag = Item{
+                .kind = if (closing) .end else .start,
+                .text = inside[0..size],
+                .attrs = tail,
+                .self_closing = std.mem.endsWith(u8, std.mem.trimEnd(u8, tail, whitespace), "/"),
+            };
             s.script = !closing and tag.is("script");
             return tag;
         }
@@ -460,6 +477,34 @@ test "HTML tags, quoted attributes, comments and raw script text" {
     try std.testing.expectEqualStrings("a<b", s.next().?.text);
     try std.testing.expect(s.next().?.is("script"));
     try std.testing.expect(s.next() == null);
+}
+
+test "libhtml malformed comments and incomplete markup resume at the reference boundary" {
+    const t = std.testing;
+    for ([_]Str{ "<!--skip>shown", "<!--skip>hidden-->shown", "<!doctype>shown", "</!ignore>shown", "<!--incomplete", "<unfinished", "</" }, [_]Str{ "shown", "shown", "shown", "shown", "!--incomplete", "unfinished", "/" }) |input, expected| {
+        var scan = Scanner{ .rest = input };
+        try t.expectEqualStrings(expected, scan.next().?.text);
+        try t.expect(scan.next() == null);
+    }
+    var scan = Scanner{ .rest = "<?xml?></ b><" };
+    for ([_]Str{ "<", "?xml?>", "<", "/ b>" }) |expected| try t.expectEqualStrings(expected, scan.next().?.text);
+    try t.expect(scan.next() == null);
+}
+
+test "libhtml tag recovery distinguishes attribute values from unclosed tags" {
+    const t = std.testing;
+    var scan = Scanner{ .rest = "<b<i !!title='a>b' id=x<y>yes" };
+    try t.expect(scan.next().?.is("b"));
+    const italic = scan.next().?;
+    try t.expect(italic.is("i"));
+    try t.expectEqualStrings("a>b", italic.attribute("title").?);
+    try t.expectEqualStrings("x<y", italic.attribute("id").?);
+    try t.expectEqualStrings("yes", scan.next().?.text);
+    scan = .{ .rest = "<a href='path>visible\nnext" };
+    try t.expectEqualStrings("path", scan.next().?.attribute("href").?);
+    try t.expectEqualStrings("visible\nnext", scan.next().?.text);
+    scan = .{ .rest = "<a href='path>visible" };
+    try t.expectEqualStrings("a href='path>visible", scan.next().?.text);
 }
 
 test "libhtml scripts match complete tag names and skip declaration lines" {
