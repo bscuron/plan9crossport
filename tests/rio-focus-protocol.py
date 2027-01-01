@@ -35,11 +35,23 @@ int main(void) {
     fflush(stdout);
     char line[20];
     while (fgets(line,sizeof line,stdin)) {
-        if (line[0] == 'd') {
+        if (line[0] == 'd' || line[0] == 't') {
             w[3] = XCreateSimpleWindow(d,root,145,90,280,150,1,0,0xeeeeee);
             XSelectInput(d,w[3],ExposureMask);
-            XSetWMProtocols(d,w[3],proto,2);
+            if (line[0] == 't') {
+                XClassHint klass = {"probe","HeldTerm"};
+                XWMHints hints = {.flags=InputHint,.input=True};
+                XSetClassHint(d,w[3],&klass);
+                XSetWMHints(d,w[3],&hints);
+            }
+            XSetWMProtocols(d,w[3],proto,line[0] == 't' ? 1 : 2);
             XMapWindow(d,w[3]);
+        }
+        if (line[0] == 'u' || line[0] == 'i') {
+            Window client = w[line[0] == 'u' ? 3 : 0];
+            XWMHints hints = {.flags=InputHint,.input=False};
+            XSetWMHints(d,client,&hints);
+            XSetWMProtocols(d,client,proto+1,1);
         }
         if (line[0] == 'x') XDestroyWindow(d,w[3]);
         if (line[0] == 'h') XIconifyWindow(d,w[1],DefaultScreen(d));
@@ -130,12 +142,28 @@ with fixture["private_display"](Path(os.environ["PLAN9"])) as (s, env, cwd):
         window = read()
         log = cwd / "manager.log"
         with log.open("w") as f:
-            rio = sp.Popen([str(Path(sys.argv[1]).resolve()), "-virtuals", "2"], env=env, cwd=cwd, stderr=f)
+            rio = sp.Popen([str(Path(sys.argv[1]).resolve()), "-virtuals", "2", "-term", "true"], env=env, cwd=cwd, stderr=f)
         time.sleep(.8)
         # Each state records focus, B's map_state and rio state, then
         # B's client origin. Only A and B match sendcmessage's event mask.
         check("start", "-21/450/180 A- B-")
+        # A is already managed. Clearing InputHint.input and removing
+        # WM_TAKE_FOCUS must still leave both kinds of focus intact.
+        check("i", "-21/450/180")
         check("A", "A21/450/180 A+")
+        # New reads WM_PROTOCOLS before the sweep. Replacing take with
+        # lose and clearing the input flag while it waits do not change
+        # the focus messages or prevent X input focus on the terminal.
+        s.click(3, 1000, 500)
+        check("t", "A21/450/180")
+        check("u", "A21/450/180")
+        s.move(130, 450)
+        s.button(3, True)
+        s.move(530, 660)
+        s.button(3, False)
+        check("start", "D21/450/180 A- D+")
+        check("A", "A21/450/180 A+")
+        check("x", "A21/450/180")
         check("B", "B21/450/180 A- B+")
         check("B", "B21/450/180")
         check("C", "C21/450/180 B-")
