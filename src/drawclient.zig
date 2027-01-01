@@ -1322,7 +1322,7 @@ pub const TextFont = struct {
         try f.cache.?.load(slot, bits, r, y, left, advance);
     }
 
-    fn nextAge(f: *TextFont) void {
+    pub fn ageFont(f: *TextFont) void {
         if (f.age == 65535) {
             for (f.entries[0 .. f.capacity + look]) |*e| {
                 if (e.age != 0) e.age = (e.age >> 2) + 1;
@@ -1352,15 +1352,26 @@ pub const TextFont = struct {
         }
     };
 
-    const Batch = struct { count: usize, next: ?*TextFont };
+    pub const CachedChars = struct { count: usize, width: i32, subfont: ?Str };
+
+    /// Consume a prefix and return its cache slots in indexes. When a
+    /// subfont is requested, its name belongs to the font. Load it with
+    /// getSubfont and retry the pending rune before releasing that reference.
+    pub fn cacheChars(f: *TextFont, input: *Text, indexes: []u16) !CachedChars {
+        const batch = try f.cacheBatch(input, indexes, .manual);
+        return .{ .count = batch.count, .width = batch.width, .subfont = batch.subfont };
+    }
+
+    const Batch = struct { count: usize, next: ?*TextFont, width: i32, subfont: ?Str = null };
 
     // cachechars leaves the next rune pending if it would displace
     // a glyph already referenced by this batch.
-    fn cacheChars(f: *TextFont, input: *Text, indexes: []u16, purpose: enum { measure, paint }) !Batch {
+    fn cacheBatch(f: *TextFont, input: *Text, indexes: []u16, purpose: enum { measure, paint, manual }) !Batch {
         if (f.pair != null or f.owned == .descriptor) {
             f.font.subfont_depth = if (f.display.window) |w| draw.chantodepth(w.image.chan) else 0;
         }
         var n: usize = 0;
+        var total: i32 = 0;
         while (n < indexes.len) {
             const rune = input.peek() orelse break;
             if (rune.value == 0) break;
@@ -1381,17 +1392,21 @@ pub const TextFont = struct {
                 if (entry.age != 0 and f.age - entry.age < 500 and f.capacity < 1024) {
                     if (n != 0) break;
                     try f.resize(f.capacity * 2, cell, depth);
+                    if (purpose == .manual) break;
                     continue;
                 }
                 if (entry.age == f.age) break;
                 // C cachechars returns the current batch before loading
                 // a new subfont. The foreground restarts on the next draw.
-                const found = f.font.cachedGlyphAt(rune.value, &f.display.subfont_cache, f.age) catch |err| switch (err) {
+                var pending_name: ?Str = null;
+                const found = f.font.cacheLookup(rune.value, &f.display.subfont_cache, f.age, if (purpose == .manual) &pending_name else null) catch |err| switch (err) {
+                    error.SubfontNeeded => return .{ .count = n, .width = total, .next = null, .subfont = pending_name },
                     // Flush the valid prefix with its original font, then
                     // retry this rune and the rest of the call in the
                     // default font. Stop if the default itself failed.
                     error.UnreadableSubfont => return .{
                         .count = n,
+                        .width = total,
                         .next = if (f.display.default_font == f) null else f.display.default_font,
                     },
                     else => return err,
@@ -1417,11 +1432,12 @@ pub const TextFont = struct {
                 entry.rune = rune.value;
             }
             entry.age = f.age;
+            total +%= f.cache.?.widths[slot];
             indexes[n] = slot;
             n += 1;
             input.advance(rune.width);
         }
-        return .{ .count = n, .next = if (n == 0) null else f };
+        return .{ .count = n, .width = total, .next = if (n == 0) null else f };
     }
 
     pub const all = 1 << 24;
@@ -1435,11 +1451,11 @@ pub const TextFont = struct {
         var current: ?*TextFont = f;
         while (current) |font| {
             if (remaining == 0) break;
-            const batch = try font.cacheChars(&input, indexes[0..@min(remaining, indexes.len)], .measure);
+            const batch = try font.cacheBatch(&input, indexes[0..@min(remaining, indexes.len)], .measure);
             current = batch.next;
             if (batch.count == 0) continue;
-            for (indexes[0..batch.count]) |slot| width += font.cache.?.widths[slot];
-            font.nextAge();
+            width +%= batch.width;
+            font.ageFont();
             remaining -= batch.count;
         }
         return draw.Pt(width, f.font.height);
@@ -1457,10 +1473,10 @@ pub const TextFont = struct {
         var current: ?*TextFont = f;
         while (current) |font| {
             if (remaining == 0) break;
-            const batch = try font.cacheChars(&input, indexes[0..@min(remaining, indexes.len)], .paint);
+            const batch = try font.cacheBatch(&input, indexes[0..@min(remaining, indexes.len)], .paint);
             current = batch.next;
             if (batch.count == 0) continue;
-            defer font.nextAge();
+            defer font.ageFont();
             remaining -= batch.count;
             var background = bg;
             if (background) |*b| b.point.x += p.x - origin.x;
