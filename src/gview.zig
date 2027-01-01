@@ -56,6 +56,41 @@ const Path = struct {
             p.* = .{ .x = center.x + cos * v.x - sin * v.y, .y = center.y + sin * v.x + cos * v.y };
         }
     }
+    fn outputName(path: Path, buf: *[255]u8) Str {
+        const orig = Path.init(path.points, path.name);
+        if (orig.color == path.color and orig.thick == path.thick) return path.name;
+        var n: usize = @min(path.name.len, buf.len);
+        @memcpy(buf[0..n], path.name[0..n]);
+        if (orig.color != path.color) _ = removeWord(buf, &n, colorName(orig.color));
+        if (orig.thick and !path.thick) while (removeWord(buf, &n, "Thick")) {};
+        if (Path.init(path.points, buf[0..n]).color != path.color) prepend(buf, &n, colorName(path.color));
+        if (!orig.thick and path.thick) prepend(buf, &n, "Thick");
+        return buf[0..n];
+    }
+    fn colorName(color: u32) Str {
+        for (palette) |item| if (item[1] == color) return item[0];
+        unreachable;
+    }
+    fn removeWord(buf: []u8, n: *usize, word: Str) bool {
+        const i = std.mem.find(u8, buf[0..n.*], word) orelse return false;
+        const end = i + word.len;
+        // Keep the rest of a longer word intact (e.g. Blueberry).
+        if (end < n.* and std.ascii.isLower(buf[end])) {
+            buf[i] = std.ascii.toLower(buf[i]);
+        } else {
+            std.mem.copyForwards(u8, buf[i..], buf[end..n.*]);
+            n.* -= word.len;
+        }
+        return true;
+    }
+    fn prepend(buf: []u8, n: *usize, word: Str) void {
+        const offset = word.len + 1;
+        const keep = @min(n.*, buf.len - offset);
+        std.mem.copyBackwards(u8, buf[offset..][0..keep], buf[0..keep]);
+        @memcpy(buf[0..word.len], word);
+        buf[word.len] = ' ';
+        n.* = offset + keep;
+    }
     fn init(points: []Point, name: Str) Path {
         var path = Path{ .points = points, .name = name, .thick = std.mem.find(u8, name, "Thick") != null };
         var first = name.len;
@@ -179,6 +214,36 @@ const Graph = struct {
             points = .empty;
         }
         return 0;
+    }
+    fn load(g: *Graph, io: Io, a: Alloc, path: Str) !usize {
+        const data = if (std.mem.eql(u8, path, "-")) blk: {
+            var buf: [8192]u8 = undefined;
+            var stream = Io.File.stdin().readerStreaming(io, &buf);
+            break :blk try stream.interface.allocRemaining(a, .unlimited);
+        } else try Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited);
+        return g.read(a, data);
+    }
+    fn write(g: Graph, out: *Io.Writer) !void {
+        // C temporarily reverses the linked list to recover input order.
+        for (g.paths.items) |path| {
+            var buf: [600]u8 = undefined;
+            for (path.points) |p| {
+                try out.writeAll(try number(&buf, p.x, 12));
+                try out.writeByte('\t');
+                try out.writeAll(try number(&buf, p.y, 12));
+                try out.writeByte('\n');
+            }
+            var name: [255]u8 = undefined;
+            try out.print("\"{s}\"\n", .{path.outputName(&name)});
+        }
+    }
+    fn save(g: Graph, io: Io, path: Str) !void {
+        const file = try Io.Dir.cwd().createFile(io, path, .{});
+        defer file.close(io);
+        var buf: [8192]u8 = undefined;
+        var output = file.writerStreaming(io, &buf);
+        try g.write(&output.interface);
+        try output.interface.flush();
     }
     fn fit(g: Graph) Bounds {
         return .{ .x = g.bounds.x.fit(), .y = g.bounds.y.fit() };
@@ -496,6 +561,7 @@ const Viewer = struct {
     view: Bounds,
     selected: ?Selection = null,
     previous: ?Point = null,
+    top_right: i32 = 0,
     history: std.ArrayList(Edit) = .empty,
     preview: std.ArrayList(Point) = .empty,
     fn startPreview(v: *Viewer, a: Alloc, path: *Path) !void {
@@ -574,6 +640,7 @@ const Viewer = struct {
         try out.writeAll("; y");
         try y.info(&out, v.view.slope);
         const right = tr.frame.max.x - try font.stringWidth(out.buffered());
+        v.top_right = right;
         try text(s, font, Pt(right, 1), out.buffered());
         // rd_fpolys prepends each path. The first input path is on top.
         var i = v.graph.paths.items.len;
@@ -628,8 +695,48 @@ const Viewer = struct {
     }
 };
 const EditAction = enum { recolor, thick, delete, undo, rotate };
-const Action = enum { zoom_in, zoom_out, unzoom, slant, unslant, square, recenter, recolor, restack, exit };
-const labels = [_]Str{ "zoom in", "zoom out", "unzoom", "slant", "unslant", "square up", "recenter", "recolor", "restack", "exit" };
+const Action = enum { zoom_in, zoom_out, unzoom, slant, unslant, square, recenter, recolor, restack, read, write, exit };
+const labels = [_]Str{ "zoom in", "zoom out", "unzoom", "slant", "unslant", "square up", "recenter", "recolor", "restack", "read", "write", "exit" };
+
+const Prompt = struct {
+    action: Action,
+    buf: [200]u8 = undefined,
+    len: usize = 0,
+
+    fn key(p: *Prompt, ch: u32) bool {
+        if (ch == '\n' or ch == '\r') return true;
+        if (ch == 8) {
+            if (p.len > 0) {
+                p.len -= 1;
+                while (p.len > 0 and p.buf[p.len] & 0xc0 == 0x80) p.len -= 1;
+            }
+        } else if (ch != 0) {
+            const utf = @import("utf.zig");
+            p.len += utf.runetochar(p.buf[p.len..][0..utf.UTFmax], ch);
+        }
+        return p.len >= p.buf.len - 1 - @import("utf.zig").UTFmax;
+    }
+    fn draw(p: Prompt, s: Image, font: *Font, left: i32, right: i32, status: Str) !void {
+        const width = @max(1, @divTrunc(try font.stringWidth("MMMg") + 3, 4));
+        const prompt = "File:";
+        const start = left + try font.stringWidth(prompt);
+        var x = start;
+        var shown: usize = 0;
+        // Continue collecting the path even after the echoed name
+        // reaches the axis labels at the right of the header.
+        while (right - x >= width) {
+            const rune = @import("utf.zig").decode(p.buf[shown..p.len]) orelse break;
+            const glyph = try font.glyph(rune.value);
+            if (glyph) |g| x += g.advance;
+            shown += rune.width;
+        }
+        const end = @max(right, x + try font.stringWidth(status));
+        paintRect(s, d.Rect(left, 1, end, 1 + font.height), 0xffffff);
+        try text(s, font, Pt(left, 1), prompt);
+        try text(s, font, Pt(start, 1), p.buf[0..shown]);
+        try text(s, font, Pt(x, 1), status);
+    }
+};
 
 fn paintRect(s: Image, area: d.Rectangle, rgb: u32) void {
     var r = area;
@@ -773,16 +880,12 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, arg
     defer arena.deinit();
     const storage = arena.allocator();
     const path = if (args.len == 0) "-" else args[0];
-    const data = if (std.mem.eql(u8, path, "-")) blk: {
-        var buf: [8192]u8 = undefined;
-        var stream = Io.File.stdin().readerStreaming(io, &buf);
-        break :blk try stream.interface.allocRemaining(storage, .unlimited);
-    } else Io.Dir.cwd().readFileAlloc(io, path, storage, .unlimited) catch {
+    var graph = Graph{};
+    const bad = graph.load(io, storage, path) catch |err| {
+        if (err == error.OutOfMemory or err == error.Canceled) return err;
         std.debug.print("Cannot read input file {s}\n", .{path});
         return 1;
     };
-    var graph = Graph{};
-    const bad = try graph.read(storage, data);
     if (bad != 0) {
         std.debug.print("Bad syntax at line {d} in input file\n", .{bad});
         return 1;
@@ -796,6 +899,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, arg
     defer s.deinit();
     var font = try Font.open(io, a, "*default*");
     defer font.deinit();
+    var prompt: ?Prompt = null;
     var menu: ?Popup = null;
     var last: usize = 0;
     var edit_last: usize = 0;
@@ -813,6 +917,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, arg
         if (dirty) {
             transform = try v.draw(s, &font);
             if (paint != null) if (transform) |tr| Paint.draw(s, tr.frame);
+            if (prompt) |entry| if (transform) |tr| try entry.draw(s, &font, tr.frame.min.x, v.top_right, "");
             if (menu) |popup| try popup.draw(s, &font);
             if (pending) |g| g.draw(s);
             try win.present(s);
@@ -837,7 +942,37 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, arg
                 held = null;
                 dirty = true;
             },
+            .key => |ch| if (prompt) |*entry| {
+                var msg: [80]u8 = undefined;
+                var status: Str = "";
+                const done = entry.key(ch);
+                if (done) {
+                    const filename = entry.buf[0..entry.len];
+                    if (entry.action == .read) {
+                        if (v.graph.load(io, storage, filename)) |line| {
+                            if (line == 0) {
+                                prompt = null;
+                                dirty = true;
+                                continue;
+                            }
+                            status = try std.fmt.bufPrint(&msg, " - error line {d}", .{line});
+                        } else |err| switch (err) {
+                            error.OutOfMemory, error.Canceled => return err,
+                            else => status = " - can't read",
+                        }
+                    } else {
+                        v.graph.save(io, filename) catch |err| switch (err) {
+                            error.Canceled => return err,
+                            else => status = " - can't write",
+                        };
+                    }
+                }
+                if (transform) |tr| try entry.draw(s, &font, tr.frame.min.x, v.top_right, status);
+                try win.present(s);
+                if (done) prompt = null;
+            },
             .mouse => |m| {
+                if (prompt != null) continue;
                 const p = Pt(m.x, m.y);
                 if (wait_release) {
                     wait_release = m.buttons != 0;
@@ -914,6 +1049,10 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, arg
                                     .square => if (transform) |tr| v.square(tr),
                                     .recolor => paint = .all,
                                     .restack => std.mem.reverse(*Path, v.graph.paths.items),
+                                    .read, .write => {
+                                        v.unselect();
+                                        prompt = .{ .action = action };
+                                    },
                                     .exit => return 0,
                                 }
                             }
@@ -964,7 +1103,6 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, arg
                     }
                 }
             },
-            else => {},
         }
     }
 }
@@ -1127,4 +1265,50 @@ test "gview undo preserves selection after move but clears it after rotation" {
     try t.expect(v.selected == null);
     try t.expectApproxEqAbs(5, path.points[1].x, 1e-12);
     try t.expectApproxEqAbs(3, path.points[1].y, 1e-12);
+}
+
+test "gview saves edited labels in input order without mutating the displayed names" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var graph = Graph{};
+    try t.expectEqual(0, try graph.read(a, "-0.125 0.3333333333333333\n\"Blueberry Thick Thick\"\n12 3\nRed\n0 0\n"));
+    const paths = graph.paths.items;
+    paths[0].color = 0xff0000ff;
+    paths[0].thick = false;
+    paths[1].color = 0x0000ffff;
+    paths[1].thick = true;
+    var out = Io.Writer.Allocating.init(a);
+    try graph.write(&out.writer);
+    try t.expectEqualStrings("-0.125\t0.333333333333\n\"Red blueberry  \"\n12\t3\n\"Thick Blue \"\n0\t0\n\"\"\n", out.written());
+    try t.expectEqualStrings("Blueberry Thick Thick", paths[0].name);
+    var copy = Graph{};
+    try t.expectEqual(0, try copy.read(a, out.written()));
+    for (paths, copy.paths.items) |path, reloaded| {
+        try t.expectEqual(path.thick, reloaded.thick);
+        try t.expectEqual(path.color, reloaded.color);
+    }
+}
+test "gview retains long unmodified labels and bounds rewritten names" {
+    const t = std.testing;
+    const name: [300]u8 = @splat('a');
+    var path = Path.init(&.{}, &name);
+    var buf: [255]u8 = undefined;
+    try t.expectEqualStrings(&name, path.outputName(&buf));
+    path.thick = true;
+    const changed = path.outputName(&buf);
+    try t.expectEqualStrings("Thick ", changed[0..6]);
+    try t.expectEqualStrings(name[0..249], changed[6..]);
+}
+test "gview prompt accepts UTF-8 names and backs up by a full character" {
+    const t = std.testing;
+    var p = Prompt{ .action = .read };
+    for ([_]u32{ 'a', '地', 'Ω', 8, 'x' }) |c| try t.expect(!p.key(c));
+    try t.expect(p.key('\n'));
+    try t.expectEqualStrings("a地x", p.buf[0..p.len]);
+    p.len = 0;
+    for (0..194) |_| try t.expect(!p.key('a'));
+    try t.expect(p.key('地'));
+    try t.expectEqual(197, p.len);
 }
