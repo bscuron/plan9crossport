@@ -252,6 +252,13 @@ const Equiv = struct {
         return false;
     }
 
+    fn keyword(name: Str) bool {
+        if (addressField(name)) return true;
+        for ([_]Str{ "date", "resent-date", "remote", "subject", "precedence", "mime-version", "content-type", "message-id", "received", "mailer" }) |key|
+            if (std.ascii.eqlIgnoreCase(name, key)) return true;
+        return false;
+    }
+
     const Token = struct {
         start: usize,
         end: usize,
@@ -397,14 +404,14 @@ const Equiv = struct {
         var out = Io.Writer.Allocating.init(a);
         var next: usize = 0;
         var consumed: usize = 0;
-        while (next < raw.len) {
+        fields: while (next < raw.len) {
             const start = next;
             if (raw[start] == '\n' and consumed < start) {
                 // yacc error recovery skips newlines until the next field.
                 next += 1;
                 continue;
             }
-            if (std.ascii.isWhitespace(raw[start])) break;
+            if (std.ascii.isWhitespace(raw[start]) or raw[start] == '(') break;
             const end = std.mem.findScalarPos(u8, raw, start, '\n') orelse raw.len;
             next = @min(end + 1, raw.len);
             while (next < raw.len and (raw[next] == ' ' or raw[next] == '\t')) {
@@ -414,22 +421,36 @@ const Equiv = struct {
             const bytes = raw[start..next];
             // yylex and yywhite discard NUL bytes in header tokens only.
             const field = if (std.mem.findScalar(u8, bytes, 0) != null) try std.mem.replaceOwned(u8, a, bytes, "\x00", "") else bytes;
-            const colon = std.mem.findScalar(u8, field, ':') orelse continue;
-            const key = std.mem.trimEnd(u8, field[0..colon], " \t\r");
-            if (key.len == 0 or std.mem.findAny(u8, key, " \t\r\n") != null) break;
-            var value = field[colon + 1 ..];
+            if (std.mem.findScalar(u8, field, ':') == null) continue;
+            const tokens = try tokenize(a, field);
+            const colon = for (tokens, 0..) |token, i| {
+                if (token.kind == ':') break i;
+            } else continue;
+            if (colon == 0) continue;
+            // The lexer attaches comments, folds and other whitespace to
+            // the preceding token. Only the first word selects a production.
+            const key = field[tokens[0].start..tokens[0].end];
+            if (std.ascii.eqlIgnoreCase(key, "remote")) continue;
+            if (colon > 1) {
+                if (keyword(key)) continue;
+                // badfieldname stops parsing optional fields containing
+                // whitespace between name tokens. Trailing space is legal.
+                for (tokens[0 .. colon - 1], tokens[1..colon]) |left, right| {
+                    if (left.end != right.start) break :fields;
+                }
+            }
+            var normalized_field = field;
             var field_end = next;
-            const body = std.mem.trim(u8, value, " \t\r\n");
+            const values = tokens[colon + 1 ..];
             const from = std.ascii.eqlIgnoreCase(key, "from");
             const date = std.ascii.eqlIgnoreCase(key, "date");
-            const address = addressField(key);
-            if ((date or std.ascii.eqlIgnoreCase(key, "resent-date")) and body.len == 0) continue;
-            if (address) {
+            if ((date or std.ascii.eqlIgnoreCase(key, "resent-date")) and values.len == 0) continue;
+            if (addressField(key)) {
                 var normalized = Io.Writer.Allocating.init(a);
-                var parser = AddressParser{ .value = value, .tokens = try tokenize(a, value), .equiv = e, .out = &normalized.writer };
+                var parser = AddressParser{ .value = field, .tokens = values, .equiv = e, .out = &normalized.writer };
                 const end_offset = try parser.parse(key) orelse continue;
-                if (end_offset != value.len) field_end = next - (value.len - end_offset) + 1;
-                value = normalized.written();
+                if (end_offset != field.len) field_end = next - (field.len - end_offset) + 1;
+                normalized_field = normalized.written();
             }
 
             // smtp/rfc822.y missing() restores a skipped run just once.
@@ -441,10 +462,7 @@ const Equiv = struct {
             headers.from = headers.from or from;
             headers.date = headers.date or date;
             headers.mime = headers.mime or std.ascii.eqlIgnoreCase(key, "mime-version");
-            if (address) {
-                try out.writer.writeAll(field[0 .. colon + 1]);
-                try out.writer.writeAll(value);
-            } else try out.writer.writeAll(field);
+            try out.writer.writeAll(normalized_field);
             if (field_end != next or field[field.len - 1] != '\n') try out.writer.writeByte('\n');
             consumed = field_end;
         }
@@ -782,4 +800,29 @@ test "filter rejects incomplete routes and treats Sender as one mailbox" {
     const raw = "From: <a b>\nTo: x@@y\nSubject: hi\nSender: a @ b, c\n\n";
     try std.testing.expectEqualStrings("BadHeader: From: <a b>\nTo: x@@y\nSubject: hi\nSender: a@b  \n\n c\n\n", try equiv.rewrite(a, raw, &headers));
     try std.testing.expect(!headers.from);
+}
+
+test "filter reads the field separator after nested comments and folds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const equiv = try Equiv.load(a, "outer\n");
+    var msg = Envelope{ .sender = "sender", .date = null, .raw = "From(note: (x)) : outer!alice @ site\n" ++
+        "Date\n (stamp): Fri\nMIME-Version(version): 1.0\n\ncafé\n" };
+    msg.raw = try equiv.rewrite(a, msg.raw, &msg.headers);
+    try std.testing.expect(msg.headers.from and msg.headers.date and msg.headers.mime);
+    try std.testing.expectEqualStrings("From(note: (x)) : alice@site  \nDate\n (stamp): Fri\nMIME-Version(version): 1.0\n\ncafé\n", msg.raw);
+    try std.testing.expectEqualStrings("match", try destination(a, &msg, &.{ "reader", "main", "alice@site", "match" }, true, false));
+}
+
+test "filter recovers malformed keywords but stops on whitespace inside an optional field name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const equiv = try Equiv.load(a, "outer\n");
+    var headers: Headers = .{};
+    const raw = "Date: (missing date)\nSubject note: hello\nTo: outer!bob\nBad field: hi\nFrom: outer!alice\n\nbody\n";
+    const expected = "BadHeader: Date: (missing date)\nSubject note: hello\nTo: bob\n\nBad field: hi\nFrom: outer!alice\n\nbody\n";
+    try std.testing.expectEqualStrings(expected, try equiv.rewrite(a, raw, &headers));
+    try std.testing.expect(!headers.date and !headers.from);
 }
