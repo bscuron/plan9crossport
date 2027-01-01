@@ -813,3 +813,16 @@ image, n 32, height 4, ascent 3 and 33 zeroed Fontchars. For count
 counts in a stub respond. They are 60, 1, 4, 1, 234, 1, 0 and 0.
 The header goes through readstr. Bitmap and metrics go through
 separate readbuf calls, each with its own relative offset.
+
+### lib9p control commands
+
+In a private C fixture include src/lib9p/parse.c with respond renamed
+to a stub that captures the error string. Install the quote formatter
+and pass a four-field set command followed by a variadic wildcard in
+the Cmdtab. The quoted set command in the Zig test resolves to the
+first entry and preserves the empty final field. A two-field set fails
+without trying the wildcard, whitespace alone reports an empty message,
+and an unterminated quoted field loses its final newline. With the
+format string failed, a hi command followed by twelve repetitions of
+long word in a single quoted argument yields 118 bytes ending in
+lon, a closing single quote and a closing double quote.

@@ -724,3 +724,103 @@ test "lib9p server lifecycle keeps deferred write bytes and processes the follow
     }
     try t.expectEqual(0, response.bufferedLen());
 }
+
+/// Control commands count the verb as an argument. Zero accepts any arity.
+pub const Cmdtab = struct {
+    index: i32,
+    cmd: []const u8,
+    narg: usize = 0,
+};
+
+pub const Cmdbuf = struct {
+    allocator: std.mem.Allocator,
+    buf: []u8,
+    storage: [][]const u8,
+    fields: []const []const u8,
+    diagnostic: [128]u8 = undefined,
+
+    pub fn deinit(cb: *Cmdbuf) void {
+        cb.allocator.free(cb.storage);
+        cb.allocator.free(cb.buf);
+        cb.* = undefined;
+    }
+
+    pub const Lookup = union(enum) { command: *const Cmdtab, reason: []const u8 };
+
+    pub fn lookupcmd(cb: *const Cmdbuf, table: []const Cmdtab) Lookup {
+        if (cb.fields.len == 0) return .{ .reason = "empty control message" };
+        for (table) |*entry| {
+            if (!std.mem.eql(u8, entry.cmd, "*") and !std.mem.eql(u8, entry.cmd, cb.fields[0])) continue;
+            if (entry.narg != 0 and entry.narg != cb.fields.len) return .{ .reason = "bad # args to command" };
+            return .{ .command = entry };
+        }
+        return .{ .reason = "unknown control message" };
+    }
+
+    /// Return an Rerror borrowing this command's scratch space. As in
+    /// respondcmderror, reserve ten bytes before appending the final quote.
+    pub fn respondcmderror(cb: *Cmdbuf, fmt: []const u8, args: []const @import("format.zig").Arg) !Msg {
+        const snprint = @import("format.zig").snprint;
+        const buf = cb.diagnostic[0 .. cb.diagnostic.len - 10];
+        var pos = try snprint(buf, fmt, args);
+        pos += try snprint(buf[pos..], ": \"", &.{});
+        for (cb.fields, 0..) |field, i| {
+            if (pos == buf.len - 1) break;
+            if (i != 0) pos += try snprint(buf[pos..], " ", &.{});
+            pos += try snprint(buf[pos..], "%q", &.{.{ .str = field }});
+        }
+        cb.diagnostic[pos] = '"';
+        return .{ .kind = .Rerror, .ename = cb.diagnostic[0 .. pos + 1] };
+    }
+};
+
+/// Copy a control write, strip one final newline and tokenize in place.
+/// Counting words before interpreting quotes gives the upper bound from parse.c.
+pub fn parsecmd(a: std.mem.Allocator, input: []const u8) !Cmdbuf {
+    const text = if (std.mem.endsWith(u8, input, "\n")) input[0 .. input.len - 1] else input;
+    const buf = try a.dupe(u8, std.mem.sliceTo(text, 0));
+    errdefer a.free(buf);
+    var words = std.mem.tokenizeAny(u8, buf, " \t\r\n");
+    var count: usize = 0;
+    while (words.next() != null) count += 1;
+    const storage = try a.alloc([]const u8, count);
+    const n = @import("fields.zig").tokenize(buf, storage);
+    return .{ .allocator = a, .buf = buf, .storage = storage, .fields = storage[0..n] };
+}
+
+test "lib9p control message tokenization, ordered lookup and quoted diagnostics" {
+    const t = std.testing;
+    const commands = [_]Cmdtab{
+        .{ .index = 1, .cmd = "set", .narg = 4 },
+        .{ .index = 2, .cmd = "*" },
+    };
+    var input = "  set 'a b' 'x''y' ''\n".*;
+    var cb = try parsecmd(t.allocator, &input);
+    defer cb.deinit();
+    @memset(&input, 0);
+    try t.expectEqual(1, cb.lookupcmd(&commands).command.index);
+    try t.expectEqualStrings("x'y", cb.fields[2]);
+    const reply = try cb.respondcmderror("%s", &.{.{ .str = "failed" }});
+    try t.expectEqual(.Rerror, reply.kind);
+    try t.expectEqualStrings("failed: \"set 'a b' 'x''y' ''\"", reply.ename);
+
+    var bad = try parsecmd(t.allocator, "set a\x00 b c");
+    defer bad.deinit();
+    try t.expectEqualStrings("bad # args to command", bad.lookupcmd(&commands).reason);
+    var empty = try parsecmd(t.allocator, "\t  \n");
+    defer empty.deinit();
+    try t.expectEqualStrings("empty control message", empty.lookupcmd(&commands).reason);
+    var other = try parsecmd(t.allocator, "'a b\n");
+    defer other.deinit();
+    try t.expectEqualStrings("a b", other.fields[0]);
+    try t.expectEqualStrings("unknown control message", other.lookupcmd(commands[0..1]).reason);
+    try t.expectEqual(2, other.lookupcmd(&commands).command.index);
+}
+
+test "lib9p command errors bound quotes within ERRMAX" {
+    const words = "long word long word long word long word long word ";
+    var cb = try parsecmd(std.testing.allocator, "hi '" ++ words ++ words ++ "long word long word'\n");
+    defer cb.deinit();
+    const reply = try cb.respondcmderror("failed", &.{});
+    try std.testing.expectEqualStrings("failed: \"hi '" ++ words ++ words ++ "lon'\"", reply.ename);
+}
