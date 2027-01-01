@@ -100,6 +100,17 @@ with tempfile.TemporaryDirectory() as d:
         mkhash(longline, "sys")
         query(longline, "sys", "two")
 
+    # Replacing the input buffer after a buffered seek changes the first
+    # counting pass of mkhash. The last database entry can also hit EOF.
+    config = Path(d) / "config"
+    for contents in (b"database file=missing\nsys=a\nsys=b\n",
+                     b"sys=a\ndatabase\n", b"sys=a\ndatabase\n\n",
+                     b"database\nsys=a\n" + b"#" * 8176 + b"\n",
+                     b"database\nsys=a\n" + b"#" * 8177 + b"\n",
+                     b"database\nsys=a\n" + b"#\n" * 5000 + b"sys=b\n"):
+        config.write_bytes(contents)
+        mkhash(config, "sys")
+
     # Files above 128 KiB require a current index, even for database=.
     for size in (131072, 131073):
         large = Path(d) / str(size)

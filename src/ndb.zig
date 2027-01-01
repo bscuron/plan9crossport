@@ -262,6 +262,7 @@ const Source = struct {
     mtime: u32,
     indexes: std.StringHashMapUnmanaged(?Index) = .empty,
     extra: std.AutoHashMapUnmanaged(usize, ExtraEntry) = .empty,
+    read_ahead: usize = 0,
 
     fn load(io: Io, a: Alloc, path: Str) !Source {
         const cwd = Io.Dir.cwd();
@@ -310,6 +311,25 @@ const Source = struct {
         return hit[0];
     }
 
+    // ndbopen searches for database= and seeks back to zero. If the
+    // following entry already starts in the first Brdline buffer, Bseek
+    // only adjusts the buffer cursor. The underlying descriptor stays
+    // ahead, which matters when ndbmkhash replaces that buffer.
+    fn configReadAhead(src: Source, config: Entry) usize {
+        const end = @min(src.bytes.len, @import("bio.zig").buffer_size);
+        if (config.offset >= end) return 0;
+        if (config.offset != 0 and (src.indexes.get("database") orelse null) != null) return 0;
+        const first = config.fields[0].line;
+        var pos = first;
+        if (pos >= end) return 0;
+        while (std.mem.indexOfScalar(u8, src.bytes[pos..end], '\n')) |n| {
+            const line = src.bytes[pos..][0..n];
+            if (pos != first and (line.len == 0 or std.mem.indexOfScalar(u8, " #\t\r", line[0]) == null)) return end;
+            pos += n + 1;
+        }
+        return 0;
+    }
+
     fn candidates(src: *Source, io: Io, a: Alloc, key: Str, val: Str, out: *Io.Writer) ![]const Entry {
         const slot = try src.indexes.getOrPut(a, key);
         if (!slot.found_existing) slot.value_ptr.* = try src.indexFor(io, a, key);
@@ -332,10 +352,9 @@ const Source = struct {
 /// are resolved against the opening file and are never recursive.
 /// A null path marks an exact spelling of the original file name. A
 /// relative name resolving to the same file opens a second copy.
-fn configuredPaths(a: Alloc, path: Str, config: []const Entry) ![]const ?Str {
+fn configuredPaths(a: Alloc, path: Str, config: ?Entry) ![]const ?Str {
     var paths: std.ArrayList(?Str) = .empty;
-    for (config) |entry| {
-        if (entry.match("database", "") == null) continue;
+    if (config) |entry| {
         for (entry.fields) |f| {
             if (!eq(f.attr, "file")) continue;
             if (eq(f.value, path)) {
@@ -345,7 +364,6 @@ fn configuredPaths(a: Alloc, path: Str, config: []const Entry) ![]const ?Str {
             const name = if (std.fs.path.isAbsolute(f.value) or std.fs.path.dirname(path) == null) f.value else try std.fs.path.join(a, &.{ std.fs.path.dirname(path).?, f.value });
             try paths.append(a, name);
         }
-        break;
     }
     return paths.items;
 }
@@ -353,7 +371,11 @@ fn configuredPaths(a: Alloc, path: Str, config: []const Entry) ![]const ?Str {
 fn sources(io: Io, a: Alloc, path: Str, out: *Io.Writer) ![]Source {
     var main = try Source.load(io, a, path);
     var files: std.ArrayList(Source) = .empty;
-    const paths = try configuredPaths(a, path, try main.candidates(io, a, "database", "", out));
+    const config = try main.candidates(io, a, "database", "", out);
+    var search: Search = undefined;
+    const hit = ndbsearch(config, &search, "database", "");
+    if (hit) |entry| main.read_ahead = main.configReadAhead(entry);
+    const paths = try configuredPaths(a, path, hit);
     try files.append(a, main);
     for (paths) |name| {
         if (name == null) {
@@ -567,8 +589,7 @@ pub fn ndbopen(io: Io, gpa: Alloc, path: Str, out: *Io.Writer) !*Ndb {
     var config = main.search("database", "", out);
     const hit = try config.next();
     main.cursor = .{ .entry = 0 };
-    const entry = hit orelse return main;
-    for (try configuredPaths(main.arena.allocator(), main.path, &.{entry})) |name| {
+    for (try configuredPaths(main.arena.allocator(), main.path, hit)) |name| {
         if (name == null) {
             if (first == main and main.next != null) {
                 first = main.next.?;
@@ -951,6 +972,14 @@ pub fn hash(value: Str, length: usize) usize {
     for (std.mem.sliceTo(value, 0)) |ch| h = h *% 13 +% ch -% 'a';
     return @intCast(h % length);
 }
+fn hashLength(entries: []const Entry, key: Str) usize {
+    var length: usize = 1;
+    for (entries) |entry| for (entry.fields) |t| {
+        if (eq(t.attr, key)) length += 2;
+    };
+    return length;
+}
+
 pub fn mkhash(io: Io, gpa: Alloc, args: Args) !u8 {
     var discard = Io.Writer.Discarding.init(&.{});
     return mkhashOutput(io, gpa, args, &discard.writer);
@@ -980,19 +1009,24 @@ pub fn mkhashOutput(io: Io, gpa: Alloc, args: Args, out: *Io.Writer) !u8 {
     }
     // ndbmkhash uses Binits with a 16 KiB buffer, including unget space.
     const bio = @import("bio.zig");
-    const entries = blk: {
+    const limit = 16 * 1024 - bio.unget_size;
+    const suffix = files[0].bytes[files[0].read_ahead..];
+    const entries: []const Entry = blk: {
+        // A count pass that consumes no line leaves Bseek at the same
+        // descriptor offset for the write pass too.
+        if (std.mem.indexOfScalar(u8, suffix[0..@min(suffix.len, limit)], '\n') == null) break :blk &.{};
         var lines = std.mem.splitScalar(u8, files[0].bytes, '\n');
         while (lines.next()) |line| {
-            if (line.len >= bio.buffer_size) break :blk try parseBounded(a, files[0].bytes, 16 * 1024 - bio.unget_size, null);
+            if (line.len >= bio.buffer_size) break :blk try parseBounded(a, files[0].bytes, limit, null);
         }
         break :blk files[0].entries;
     };
-    var length: usize = 1;
-    for (entries) |entry| for (entry.fields) |t| {
-        if (eq(t.attr, args[1])) length += 2;
-    };
+    const counted = if (files[0].read_ahead == 0 or entries.len == 0) entries else try parseBounded(a, suffix, limit, null);
+    const length = hashLength(counted, args[1]);
     if (length * 3 >= chain) return error.FileTooBig;
-    const slots = try a.alloc(u24, length * 2);
+    // A shortened count pass can underestimate the number of collisions.
+    const capacity = if (files[0].read_ahead == 0) length * 2 else length + hashLength(entries, args[1]);
+    const slots = try a.alloc(u24, capacity);
     @memset(slots, empty);
     const tails = try a.alloc(usize, length);
     for (tails, 0..) |*tail, i| tail.* = i;
