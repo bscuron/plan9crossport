@@ -94,6 +94,8 @@ int main(int argc, char **argv) {
 
 def exercise(manager, kind=None):
     size = "160x96" if kind == "small" else "1280x800"
+    if kind == "duplicates":
+        size = "1280x2304"
     with fixture["private_display"](Path(os.environ["PLAN9"]), second=kind in ("multinew", "multigrab", "multipull"), size=size) as (s, env, cwd):
         src = cwd / "hints.c"
         src.write_text(client)
@@ -557,6 +559,44 @@ def exercise(manager, kind=None):
             rio = run(manager, "-virtuals", "2")
             time.sleep(.6)
             assert rio.poll() is None
+            if kind == "duplicates":
+                x, d = s.x, s.display
+                root = C.c_ulong(x.XDefaultRootWindow(d))
+                hints = (C.c_ulong * 9)(2, 0, 3)  # StateHint, IconicState
+                # All titles display identically after truncation at the colon.
+                ids = []
+                for i in range(128):
+                    w = x.XCreateSimpleWindow(d, root, 80, 80, 200, 100, 1, 0, 0)
+                    ids.append(hex(w))
+                    x.XChangeProperty(d, w, 35, 35, 32, 0, hints, len(hints))
+                    x.XSetIconName(d, w, f"duplicate-title:{i}".encode())
+                    x.XMapWindow(d, w)
+                # Wait for the last MapRequest before opening the full menu.
+                marker = x.XCreateSimpleWindow(d, root, 80, 80, 200, 100, 1, 0, 0)
+                x.XMapWindow(d, marker)
+                x.XSync(d, 0)
+                for _ in range(100):
+                    if focus() == hex(marker):
+                        break
+                    time.sleep(.1)
+                assert focus() == hex(marker)
+                s.move(640, 100)
+                s.button(3, True)
+                popup = s.pointer_state()[2]
+                geom = [C.c_int() for _ in range(6)]
+                assert popup and x.XGetGeometry(d, popup, C.byref(root), *(C.byref(v) for v in geom))
+                # Five operations precede all 128 entries, newest first.
+                assert (geom[2].value, geom[3].value) == (139, 133 * 16)
+                s.move(640, 100 + 132 * 16)
+                s.button(3, False)
+                time.sleep(.25)
+                assert focus() == ids[0] and dimensions(ids[0])[1]
+                assert not dimensions(ids[1])[1]
+                # The remembered row clamps to the new last entry.
+                s.click(3, 640, 100 + 132 * 16)
+                time.sleep(.25)
+                assert focus() == ids[1] and dimensions(ids[1])[1]
+                return
             if kind in ("renames", "menu-rename"):
                 w = int(probe("hidden-window", 250, 300), 0)
                 s.drag(3, 640, 380, 0, 64)
@@ -1072,5 +1112,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("duplicates", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)

@@ -4,6 +4,7 @@ const Window = @import("xwindow.zig");
 const X = @import("xclient.zig");
 const Str = []const u8;
 const desktops = [_]Str{ "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten", "Eleven", "Twelve" };
+const hidden = @import("riohidden.zig");
 const operations = [_]Str{ "New", "Reshape", "Move", "Delete", "Hide" };
 pub const Action = enum { new, reshape, move, delete, hide, restore, desktop, version };
 const label_limit = 400;
@@ -49,7 +50,7 @@ const Metrics = struct {
 
 pub const Menu = struct {
     w: *Window,
-    items: [128]Item = undefined,
+    items: [operations.len + hidden.capacity]Item = undefined,
     n: usize = 0,
     selected: ?usize = null,
     draining: bool = false,
