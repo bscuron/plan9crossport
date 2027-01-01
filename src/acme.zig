@@ -68,9 +68,48 @@ pub const Event = struct {
     pub fn target(e: *const Event) *const Record {
         return if (e.original.q0 == e.original.q1) &e.expanded else &e.original;
     }
-    pub fn reply(e: *const Event, w: *Io.Writer) !void {
+    /// The fields returned by winreadevent. Text slices borrow the Event.
+    pub const Interpreted = struct {
+        origin: u8,
+        op: u8,
+        q0: u32,
+        q1: u32,
+        oq0: u32,
+        oq1: u32,
+        flag: u32,
+        nr: u32,
+        nb: usize,
+        text: Str,
+        arg: Str,
+        loc: Str,
+    };
+
+    pub fn interpret(e: *const Event) Interpreted {
         const b = e.target();
+        return .{
+            .origin = b.origin,
+            .op = b.op,
+            .q0 = b.q0,
+            .q1 = b.q1,
+            .oq0 = e.original.q0,
+            .oq1 = e.original.q1,
+            .flag = e.original.flag,
+            .nr = b.nr,
+            .nb = b.text.len,
+            .text = b.text.bytes(),
+            .arg = e.arg.bytes(),
+            .loc = e.loc.bytes(),
+        };
+    }
+    pub fn reply(e: *const Event, w: *Io.Writer) !void {
+        const b = e.interpret();
         try w.print("{c}{c}{d} {d} \n", .{ b.origin, b.op, b.q0, b.q1 });
+    }
+    /// libacme eventfmt prints the interpreted record with plain Plan 9 %q.
+    pub fn format(e: *const Event, w: *Io.Writer) Io.Writer.Error!void {
+        const b = e.interpret();
+        try w.print("{c}{c} {d} {d} {d} {d} ", .{ b.origin, b.op, b.q0, b.q1, b.flag, b.nr });
+        (@import("quote.zig").Format{}).quotestrfmt(w, b.text) catch return error.WriteFailed;
     }
     pub fn print(e: *const Event, w: *Io.Writer) !void {
         const a = &e.original;
@@ -103,6 +142,22 @@ pub fn run(io: Io, w: *Io.Writer) !u8 {
     }
     return 0;
 }
+test "libacme winreadevent preserves click flags and eventfmt shares reply coordinates" {
+    var input = Io.Reader.fixed("MX3 3 10 0 \nMx1 6 1 5 a λ'b\nMA0 2 0 2 λδ\nML0 4 0 4 x:#0\n" ++
+        "ML2 3 2 1 λ\nML0 3 5 3 xyλ\nKI0 0 0 0 \nML5 5 2 0 \nML1 4 0 3 #λ*\n");
+    var out = Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    while (try Event.read(&input)) |event| {
+        const b = event.interpret();
+        try out.writer.print("{f}\n{d} {d} {d} <{s}> <{s}>\n", .{ event, b.oq0, b.oq1, b.nb, b.arg, b.loc });
+        try event.reply(&out.writer);
+    }
+    try std.testing.expectEqualStrings("Mx 1 6 10 5 'a λ''b'\n3 3 6 <λδ> <x:#0>\nMx1 6 \n" ++
+        "ML 2 3 2 1 λ\n2 3 2 <> <>\nML2 3 \n" ++
+        "KI 0 0 0 0 ''\n0 0 0 <> <>\nKI0 0 \n" ++
+        "ML 1 4 2 3 #λ*\n5 5 4 <> <>\nML1 4 \n", out.written());
+}
+
 test "expanded event reply" {
     var r = Io.Reader.fixed("MX1 1 2 0 \nMX0 2 0 2 λx\n");
     const e = (try Event.read(&r)).?;
