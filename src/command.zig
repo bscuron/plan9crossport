@@ -25,6 +25,7 @@ pub const Command = enum {
     dhcpleases,
     ndbquery,
     ndbmkdb,
+    ndbmkhosts,
     ndbmkhash,
     ndbipquery,
     plumb,

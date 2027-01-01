@@ -144,6 +144,11 @@ fn sources(io: Io, a: Alloc, path: Str, out: *Io.Writer) ![]const Source {
     return files.items;
 }
 
+/// ndbparse reads the first file in the database's configured order.
+pub fn firstFile(io: Io, a: Alloc, path: Str, out: *Io.Writer) ![]const Entry {
+    return (try sources(io, a, path, out))[0].entries;
+}
+
 pub fn open(io: Io, a: Alloc, path: Str) ![]const Entry {
     var discard = Io.Writer.Discarding.init(&.{});
     return flatten(a, try sources(io, a, path, &discard.writer));

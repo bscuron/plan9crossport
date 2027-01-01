@@ -266,6 +266,7 @@ are separate processes and require an installation of their own.
 | `dhcpleases` | Show active leases from local `$PLAN9/ndb/dhcp` binding files |
 | `ndbquery`, `ndbipquery` | Look up local network attributes and inherited subnet settings |
 | `ndbmkdb`, `ndbmkhash` | Convert host lists to network database records and build attribute indexes |
+| `ndbmkhosts` | Generate domain, equivalence, and host listings in `/lib/ndb` |
 | `acme [-ar] [-l session] [-c columns] [-W size] [-f font] [-F alternate] [files ...]` | [Edit files in stacked windows and resizable columns](#acme). Serve window files over 9P when a namespace is available. |
 | `adict` | Browse installed dictionaries in Acme windows |
 | `readcons`, `auxclog` | Prompt on the controlling terminal and append timestamped console records |
