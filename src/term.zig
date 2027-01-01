@@ -213,7 +213,10 @@ const Text = struct {
                 bytes = bytes[r.width..];
             }
             try t.output.insertSlice(t.a, here, runes.items);
-            if (here <= t.cursor) t.cursor += runes.items.len;
+            // showcandidates selects the old q0 plus the listing length,
+            // even when completing an earlier line above the host prompt.
+            t.cursor += runes.items.len;
+            if (here < t.last_input) t.last_input += runes.items.len;
         }
         t.anchor = 0;
         t.end = 0;
@@ -1532,6 +1535,27 @@ test "9term OSC directories and hold, completion and nested double clicks" {
     defer t.allocator.free(input);
     try t.expectEqualStrings("hello ", input);
 }
+test "9term ambiguous completion at a transcript line ending advances the caret" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]Str{ "ab1", "ab2" }) |name| try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = "" });
+
+    var text = Text{ .a = t.allocator };
+    defer text.deinit();
+    try text.receive("ab\n012345678901234567890123456789\n% ");
+    try text.insert('x');
+    text.last_input = text.cursor;
+    text.cursor = 2;
+    try text.complete(t.io, tmp.dir);
+    try t.expectEqual(text.len(), text.last_input);
+    try text.insert('z');
+    const snapshot_text = try text.encode(0, text.len());
+    defer t.allocator.free(snapshot_text);
+    try t.expectEqualStrings("ab\n012345678z901234567890123456789\n[ab1 ab2]\n% x", snapshot_text);
+    try t.expectEqualSlices(u21, &.{'x'}, text.input.items);
+}
+
 test "terminal selection search, cut, paste, partial line submission and send" {
     const t = std.testing;
     const a = t.allocator;
