@@ -26,6 +26,8 @@ const Client = struct {
     hold: bool = false,
     protocols: Protocols = .{},
     transient_for: u32 = 0,
+    // CWWidth and CWHeight still unset after a canceled menu sweep.
+    unset_size: u16 = 0,
     // C rio keeps a separate frame. Track the difference between
     // c->x,y and our native client origin across configure and remap.
     frame_border: bool = false,
@@ -321,6 +323,10 @@ const Manager = struct {
             if (button != 3 or id == 0 or id != child) return m.cancel();
             const i = m.find(id) orelse return m.cancel();
             if (action == .reshape) {
+                // grab.c:sweep clears dx and dy before waiting for a
+                // button. Cancellation leaves the native window intact
+                // but sweepdrag sees zero dimensions on the next Move.
+                m.clients.items[i].unset_size = 4 | 8;
                 try m.w.request(30, 0, &.{ m.w.id + 13, 0, 0x200c }, "");
                 return;
             }
@@ -358,6 +364,7 @@ const Manager = struct {
             // A queued UnmapNotify can withdraw the client before the
             // server reports this configure. Keep the completed gesture.
             const c = &m.clients.items[i];
+            c.unset_size = 0;
             c.origin = .{ .x = r.x + drag.border, .y = r.y + drag.border };
             // A resize returns a remapped child from BORDER-1 to BORDER.
             // A move alone leaves it in its original place in the frame.
@@ -378,6 +385,8 @@ const Manager = struct {
         // border. C calculates pulls and outlines from inside it.
         m.drag.?.original.?.x -= c.client_offset;
         m.drag.?.original.?.y -= c.client_offset;
+        if (c.unset_size & 4 != 0) m.drag.?.original.?.width = 2 * drag.border;
+        if (c.unset_size & 8 != 0) m.drag.?.original.?.height = 2 * drag.border;
         m.drag.?.hints = c.hints;
         try m.drag.?.motion(m.w, drag.from);
         m.target = c.id;
@@ -917,6 +926,7 @@ const Manager = struct {
         const frame: u16 = if (width >= m.w.root_width and height >= m.w.root_height) 0 else m.frame.thickness;
         if (m.findAny(id)) |i| {
             const c = &m.clients.items[i];
+            c.unset_size &= ~mask;
             c.border = frame;
             // CWBorderWidth sets a one-pixel border on the frame, even
             // for a request of zero. Subsequent requests retain it.

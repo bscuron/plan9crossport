@@ -861,6 +861,37 @@ def exercise(manager, kind=None):
                 # The canceled menu must also release deferred maps.
                 probe("later", 300, 390)
                 return
+            if kind == "reshape-cancel":
+                a = probe("move", 220, 170)
+                b = probe("other", 630, 170)
+                s.move(830, 450)
+                s.button(3, True)
+                s.move(830, 466)
+                s.button(3, False)
+                s.click(3, 320, 210)
+                s.click(1, 510, 310)
+                assert dimensions(a) == ([220, 170, 240, 150], True) and focus() == b
+                s.move(830, 450)
+                s.button(3, True)
+                s.move(830, 466)
+                s.button(3, False)
+                s.drag(3, 320, 210, 70, 100)
+                time.sleep(.25)
+                # A canceled sweep leaves the client visible, but its
+                # logical size is zero and a subsequent Move is rejected.
+                assert dimensions(a) == ([220, 170, 240, 150], True), dimensions(a)
+                assert focus() == b and not (cwd / "config").exists()
+
+                # A client resize supplies a valid logical size again.
+                s.x.XResizeWindow(s.display, int(a, 0), 260, 160)
+                s.x.XSync(s.display, 0)
+                time.sleep(.3)
+                s.click(3, 830, 450)
+                s.drag(3, 320, 210, 70, 100)
+                time.sleep(.25)
+                assert dimensions(a) == ([290, 270, 260, 160], True), dimensions(a)
+                assert focus() == a and (cwd / "config").exists()
+                return
             if kind == "move-chord":
                 a = probe("move", 220, 170)
                 b = probe("other", 630, 170)
@@ -1274,5 +1305,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("menu-unmap", "menu-destroy", "duplicates", "scroll", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multirestore", "multihover", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("reshape-cancel", "menu-unmap", "menu-destroy", "duplicates", "scroll", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multirestore", "multihover", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)
