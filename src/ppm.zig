@@ -548,7 +548,7 @@ fn show(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, n
             const gif = @import("gif.zig");
             var frames = Io.Writer.Allocating.init(a);
             defer frames.deinit();
-            var anim = gif.Animation{ .out = &frames.writer, .first_frame_bounds = true };
+            var anim = gif.Animation{ .out = &frames.writer, .viewer_frames = true };
             defer anim.delays.deinit(a);
             {
                 const data = try input.contents(file, &reader.interface);

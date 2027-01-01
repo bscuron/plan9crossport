@@ -35,9 +35,9 @@ pub const Winsize = struct { name: Str, spec: ?Str = null };
 
 // eresized(0) asks devdraw to resize to each new image. A window
 // manager resize (eresized(1)) only repaints the existing image.
-fn resizeToImage(win: *Window, im: Image) !void {
-    const width = d.Dx(im.r);
-    const height = d.Dy(im.r);
+fn resizeToImage(win: *Window, bounds: d.Rectangle) !void {
+    const width = d.Dx(bounds);
+    const height = d.Dy(bounds);
     if (width > 8192 or height > 8192) return;
     try win.requestResize(@intCast(width), @intCast(height));
 }
@@ -117,7 +117,10 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
     const inset: ?i32 = if (size == null) null else if (std.mem.eql(u8, title, "yuv")) 7 else 0;
     defer win.close();
     const auto_resize = if (size) |request| request.spec == null and inset == 0 else false;
-    if (auto_resize) try resizeToImage(&win, im);
+    const first = im.r;
+    const gif = delays.len != 0 and std.mem.eql(u8, title, "gif");
+    var native_gif = gif;
+    if (auto_resize) try resizeToImage(&win, first);
     var canvas = try Image.init(a, d.Rect(0, 0, dims.w, dims.h), d.XRGB32);
     defer canvas.deinit();
     var view = View{};
@@ -146,9 +149,19 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
     };
     var started = Io.Timestamp.now(io, .awake).toMilliseconds();
     var dirty = true;
+    var clear = true;
     while (true) {
         if (dirty) {
-            view.draw(canvas, im);
+            if (native_gif) {
+                // gif.c draws with S at the offset from frame zero. Each
+                // drawresizewindow replaces the backing store, whereas
+                // -W retains pixels outside the new frame until a resize.
+                if (clear or auto_resize) canvas.fill(0xffffffff);
+                clear = false;
+                const offset = d.subpt(im.r.min, first.min);
+                const area = d.Rect(offset.x, offset.y, offset.x + d.Dx(first), offset.y + d.Dy(first));
+                try mem.memimagedraw(canvas, area, im, im.r.min, null, d.ZP, .S);
+            } else view.draw(canvas, im);
             try win.present(canvas);
             dirty = false;
         }
@@ -174,7 +187,7 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
                 im = next;
                 // Each incoming field pair invokes eresized(0), even when
                 // its dimensions match the previous frame.
-                if (auto_resize) try resizeToImage(&win, im);
+                if (auto_resize) try resizeToImage(&win, im.r);
                 if (changed) view.reset(canvas, im, inset);
                 dirty = true;
                 stepping = false;
@@ -200,7 +213,7 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
             const next = try mem.readmemimage(a, &src);
             im.deinit();
             im = next;
-            if (auto_resize) try resizeToImage(&win, im);
+            if (auto_resize) try resizeToImage(&win, if (gif) first else im.r);
             dirty = true;
             started = Io.Timestamp.now(io, .awake).toMilliseconds();
             continue;
@@ -210,8 +223,11 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
                 const next = try Image.init(a, d.Rect(0, 0, s.w, s.h), d.XRGB32);
                 canvas.deinit();
                 canvas = next;
+                clear = true;
+                native_gif = gif;
                 view.reset(canvas, im, inset);
                 dirty = true;
+                continue;
             },
             .close => return true,
             .expose => try win.present(canvas),
@@ -267,6 +283,8 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
                 if (m.buttons & 16 != 0) direction = 1;
             },
         }
+        // A zoom or pan switches to the shared interactive drawing path.
+        if (dirty) native_gif = false;
         if (direction == 0) continue;
         if (live) {
             if (direction > 0) stepping = true;
@@ -292,7 +310,7 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
         const next = try mem.readmemimage(a, &src);
         im.deinit();
         im = next;
-        if (auto_resize) try resizeToImage(&win, im);
+        if (auto_resize) try resizeToImage(&win, if (gif) first else im.r);
         view.reset(canvas, im, inset);
         dirty = true;
     }

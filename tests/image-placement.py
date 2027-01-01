@@ -161,6 +161,21 @@ for geometry in (None, "320x240@20,30"):
     a, b = (check(directory / "gif", partial, geometry) for directory in (source, ported))
     assert a == b, geometry
 
+# A second frame with a transparent pixel uses drawop S, painting
+# black. With -W, the previous image survives outside the new tile
+# until the window is resized. Otherwise each image starts on white.
+assert partial[-1] == ord(";")
+tile = b",\014\0\013\0\1\0\1\0\x80" + bytes(6) + b"\2\2\x44\1\0"
+strip = partial[:-1] + b"!\xf9\4\1\0\0\0\0" + tile + b";"
+for geometry in (None, "320x240@20,30"):
+    a, b = (check(directory / "gif", strip, geometry) for directory in (source, ported))
+    assert a == b, geometry
+    width = 320 if geometry else 16
+    off = 3 * (2 * width + 2)
+    assert a[1][off:off+3] == bytes(3)
+    assert a[1][:3] == (b"\xff\0\0" if geometry else b"\xff\xff\xff")
+    assert a[1][-217*93*3:][:3] == b"\xff\xff\xff"
+
 # Formats converted without a display must not parse -W.
 for flag in ("-9", "-c", "-d"):
     a, b = (sp.run([directory / "ppm", flag, "-Wbad"], input=ppm, capture_output=True, timeout=5)
