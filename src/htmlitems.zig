@@ -68,9 +68,15 @@ fn digits(rest: *Str) ?u32 {
 }
 
 fn number(tok: Token, attr: Str, default: u32) u32 {
-    var value = std.mem.trimStart(u8, tok.attribute(attr) orelse return default, white);
-    if (value.len == 0) return default;
-    if (value[0] == '+') value = value[1..];
+    const value = tok.value(attr) orelse return default;
+    return @intCast(@max(0, signedDecimal(value)));
+}
+
+// Keep the grid allocation guard effective even when a large positive
+// column count would wrap to a small or negative C int.
+fn columnSpan(tok: Token) u32 {
+    var value = std.mem.trimStart(u8, tok.value("colspan") orelse return 1, white);
+    if (std.mem.startsWith(u8, value, "+")) value = value[1..];
     return digits(&value) orelse 0;
 }
 
@@ -81,12 +87,32 @@ fn flag(tok: Token, key: Str) i64 {
     return signedDecimal(value);
 }
 
-fn signedDecimal(input: Str) i64 {
+// utils.c _Strtol accumulates a signed long and checks each step for
+// overflow. build.c then narrows to int before testing sign or range.
+fn integer(input: Str, comptime base: u8) ?i32 {
     var value = std.mem.trimStart(u8, input, white);
-    const minus = std.mem.startsWith(u8, value, "-");
-    if (minus or std.mem.startsWith(u8, value, "+")) value = value[1..];
-    const n: i64 = digits(&value) orelse 0;
-    return if (minus) -n else n;
+    const neg = std.mem.startsWith(u8, value, "-");
+    if (neg or std.mem.startsWith(u8, value, "+")) value = value[1..];
+    if (base == 16 and std.ascii.startsWithIgnoreCase(value, "0x")) value = value[2..];
+    var n: i64 = 0;
+    var overflow = false;
+    var count: usize = 0;
+    for (value) |c| {
+        const digit = std.fmt.charToDigit(c, base) catch break;
+        const next = n *% base +% digit;
+        if (next < n) overflow = true;
+        n = next;
+        count += 1;
+    }
+    // Only color() checks that the full suffix was consumed.
+    if (base == 16 and count != value.len) return null;
+    if (count == 0 and input.len != 0) return null;
+    if (overflow) return if (neg) 0 else -1;
+    return @truncate(if (neg) -%n else n);
+}
+
+fn signedDecimal(input: Str) i32 {
+    return integer(input, 10) orelse 0;
 }
 
 fn inputType(tok: Token) FieldType {
@@ -448,6 +474,27 @@ fn BuildStack(comptime T: type) type {
     };
 }
 
+// For foreground, line decoration and offset, build.c keeps the new
+// current value even if push() has no room. A pop restores the saved top.
+fn CurrentStack(comptime T: type) type {
+    return struct {
+        saved: BuildStack(T) = .{},
+        current: ?T = null,
+
+        fn push(s: *@This(), value: T) void {
+            s.saved.push(value);
+            s.current = value;
+        }
+
+        fn pop(s: *@This()) ?T {
+            const old = s.current;
+            s.saved.pop();
+            s.current = s.saved.top();
+            return old;
+        }
+    };
+}
+
 const ListType = enum {
     disc,
     square,
@@ -497,7 +544,7 @@ const ListType = enum {
     }
 };
 
-fn signedNumber(tok: Token, key: Str, default: i64) i64 {
+fn signedNumber(tok: Token, key: Str, default: i32) i32 {
     const value = tok.attribute(key) orelse return default;
     return if (value.len == 0) default else signedDecimal(value);
 }
@@ -506,7 +553,7 @@ fn signedNumber(tok: Token, key: Str, default: i64) i64 {
 // rule that each LI pushes its successor count and closing a list pops one counter.
 pub const ListState = struct {
     types: BuildStack(ListType) = .{},
-    counts: BuildStack(i64) = .{},
+    counts: BuildStack(i32) = .{},
 
     pub fn enter(l: *ListState, tok: Token) void {
         l.types.push(ListType.fromToken(tok, if (tok.is("ol")) .decimal else .disc));
@@ -527,7 +574,7 @@ pub const ListState = struct {
         const kind = ListType.fromToken(tok, previous);
         if (kind != previous) l.types.push(kind);
         const n = signedNumber(tok, "value", l.counts.top() orelse 1);
-        l.counts.push(n + 1);
+        l.counts.push(n +% 1);
         return .{
             .text = try kind.marker(a, n),
             .hang = switch (kind) {
@@ -565,14 +612,14 @@ const Builder = struct {
     skip_white: bool = false,
     skipping: bool = false,
     fonts: BuildStack(u8) = .{},
-    sizes: BuildStack(i64) = .{},
-    colors: std.ArrayList(u32) = .empty,
-    offsets: std.ArrayList(u8) = .empty,
-    justify: std.ArrayList(Align) = .empty,
-    size_adjust: i64 = 0,
+    sizes: BuildStack(i32) = .{},
+    colors: CurrentStack(u32) = .{},
+    offsets: CurrentStack(u8) = .{},
+    justify: BuildStack(Align) = .{},
+    size_adjust: i32 = 0,
     in_paragraph: bool = false,
     literal: bool = false,
-    lines: std.ArrayList(u8) = .empty,
+    lines: CurrentStack(u8) = .{},
 
     fn add(b: *Builder, data: Item.Data) !*Item {
         const item = try b.a.create(Item);
@@ -715,7 +762,7 @@ const Builder = struct {
     fn block(b: *Builder, space: bool) void {
         b.lineBreak(space);
         if (b.in_paragraph) {
-            _ = b.justify.pop();
+            b.justify.pop();
             b.in_paragraph = false;
             b.updateJustification();
         }
@@ -723,14 +770,14 @@ const Builder = struct {
 
     fn updateJustification(b: *Builder) void {
         b.state &= ~@as(u32, IFcjust | IFrjust);
-        switch (b.justify.getLastOrNull() orelse .left) {
+        switch (b.justify.top() orelse .left) {
             .center => b.state |= IFcjust,
             .right => b.state |= IFrjust,
             else => {},
         }
     }
 
-    fn formattedBlock(b: *Builder, tok: Token, level: ?u8) !void {
+    fn formattedBlock(b: *Builder, tok: Token, level: ?u8) void {
         const open = tok.kind == .start;
         b.block(tok.is("p") or level != null);
         if (level) |h| {
@@ -745,10 +792,10 @@ const Builder = struct {
             }
         }
         if (open) {
-            const inherited = b.justify.getLastOrNull() orelse .left;
-            try b.justify.append(b.a, if (tok.is("center")) .center else alignment(tok, inherited));
+            const inherited = b.justify.top() orelse .left;
+            b.justify.push(if (tok.is("center")) .center else alignment(tok, inherited));
             b.in_paragraph = tok.is("p");
-        } else if (!tok.is("p")) _ = b.justify.pop();
+        } else if (!tok.is("p")) b.justify.pop();
         b.updateJustification();
     }
 
@@ -766,9 +813,9 @@ const Builder = struct {
         return .{ .text = .{
             .s = s,
             .fnt = (if (b.header_bold) @as(u8, 2) else b.fonts.top() orelse 0) * 5 + @as(u8, @intCast(std.math.clamp(b.sizes.top() orelse 2, 0, 4))),
-            .fg = b.colors.getLastOrNull() orelse b.doc.text,
-            .voff = b.offsets.getLastOrNull() orelse 128,
-            .ul = b.lines.getLastOrNull() orelse 0,
+            .fg = b.colors.current orelse b.doc.text,
+            .voff = b.offsets.current orelse 128,
+            .ul = b.lines.current orelse 0,
         } };
     }
 
@@ -1181,23 +1228,7 @@ fn color(tok: Token, key: Str, default: u32) u32 {
     if (std.mem.startsWith(u8, value, "#")) value = value[1..];
     // color() accepts _Strtol(..., 16) only when it consumes the whole
     // suffix. A bare '#' leaves an empty suffix and therefore gives zero.
-    if (value.len == 0) return 0;
-    value = std.mem.trimStart(u8, value, white);
-    const neg = std.mem.startsWith(u8, value, "-");
-    if (neg or std.mem.startsWith(u8, value, "+")) value = value[1..];
-    if (std.ascii.startsWithIgnoreCase(value, "0x")) value = value[2..];
-    if (value.len == 0) return default;
-    var n: i64 = 0;
-    var overflow = false;
-    for (value) |c| {
-        const digit = std.fmt.charToDigit(c, 16) catch return default;
-        const next = n *% 16 +% digit;
-        if (next < n) overflow = true;
-        n = next;
-    }
-    if (overflow) return if (neg) 0 else 0xffffffff;
-    const bits: u64 = @bitCast(if (neg) -%n else n);
-    return @truncate(bits);
+    return @bitCast(integer(value, 16) orelse return default);
 }
 
 fn font(tok: Token) ?u8 {
@@ -1260,7 +1291,7 @@ const TableContext = struct {
                 ctx.table.caption_place = alignment(tok, .top);
                 ctx.saved = b.*;
                 b.* = .{ .doc = b.doc, .a = b.a, .shared = b.shared };
-                try b.colors.append(b.a, 0);
+                b.colors.push(0);
             } else if (ctx.active == null) ctx.finishContent(b);
             return;
         }
@@ -1291,7 +1322,7 @@ const TableContext = struct {
             .nextinrow = row.cells,
             .cellid = if (ctx.table.cells) |prev| prev.cellid + 1 else 1,
             .rowspan = number(tok, "rowspan", 1),
-            .colspan = number(tok, "colspan", 1),
+            .colspan = columnSpan(tok),
             .alignment = .{ .halign = alignment(tok, halign), .valign = alignAttr(tok, "valign", valign) },
             .flags = TFparsing,
             .wspec = Dimen.parse(tok.attribute("width") orelse ""),
@@ -1315,7 +1346,7 @@ const TableContext = struct {
             .state = if (nowrap) 0 else IFwrap,
             .fonts = outer.fonts,
             .sizes = outer.sizes,
-            .colors = try outer.colors.clone(outer.a),
+            .colors = outer.colors,
             .size_adjust = outer.size_adjust,
             .header_bold = header or outer.header_bold,
         };
@@ -1337,12 +1368,12 @@ const TableContext = struct {
         } else {
             b.block(false);
             if (side == .center) {
-                try b.justify.append(b.a, .center);
+                b.justify.push(.center);
                 b.updateJustification();
             }
             _ = try b.add(.{ .table = table });
             if (side == .center) {
-                _ = b.justify.pop();
+                b.justify.pop();
                 b.updateJustification();
             }
         }
@@ -1428,8 +1459,8 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             const name = tok.value("name");
             if (try b.url(tok, "href")) |href| {
                 try b.link(name, href, try b.target(tok));
-                try b.lines.append(a, 1);
-                try b.colors.append(a, doc.link);
+                b.lines.push(1);
+                b.colors.push(doc.link);
             }
             if (name) |dest| {
                 const d = try a.create(DestAnchor);
@@ -1498,7 +1529,7 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             } });
             b.lineBreak(false);
         } else if (tok.is("p") or tok.is("div") or tok.is("center") or heading(tok) != null) {
-            try b.formattedBlock(tok, heading(tok));
+            b.formattedBlock(tok, heading(tok));
         } else if (tok.is("pre")) {
             b.header_bold = false;
             b.block(true);
@@ -1521,44 +1552,44 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             doc.background.color = color(tok, "bgcolor", doc.background.color);
             try b.backgroundImage(tok);
             b.background = doc.background;
-            const current_fg = b.colors.getLastOrNull() orelse doc.text;
+            const current_fg = b.colors.current orelse doc.text;
             doc.text = color(tok, "text", doc.text);
             doc.link = color(tok, "link", doc.link);
             doc.vlink = color(tok, "vlink", doc.vlink);
             doc.alink = color(tok, "alink", doc.alink);
-            if (doc.text != current_fg) b.colors.clearRetainingCapacity();
+            if (doc.text != current_fg) b.colors = .{};
         } else if (open and tok.is("basefont")) {
-            b.size_adjust = signedNumber(tok, "size", 3) - 3;
+            b.size_adjust = signedNumber(tok, "size", 3) -% 3;
         } else if (tok.is("font")) {
             b.header_bold = false;
             if (open) {
                 var sz = b.sizes.top() orelse 2;
                 if (tok.value("size")) |input| {
                     sz = switch (input[0]) {
-                        '+' => 2 + b.size_adjust + signedDecimal(input[1..]),
-                        '-' => 2 + b.size_adjust - signedDecimal(input[1..]),
-                        else => signedDecimal(input) - 1,
+                        '+' => 2 +% b.size_adjust +% signedDecimal(input[1..]),
+                        '-' => 2 +% b.size_adjust -% signedDecimal(input[1..]),
+                        else => signedDecimal(input) -% 1,
                     };
                 }
                 b.sizes.push(sz);
-                try b.colors.append(a, color(tok, "color", b.colors.getLastOrNull() orelse doc.text));
+                b.colors.push(color(tok, "color", b.colors.current orelse doc.text));
             } else if (b.colors.pop() != null) b.sizes.pop();
         } else if (tok.is("big") or tok.is("small")) {
             b.header_bold = false;
-            if (open) b.sizes.push(b.size_adjust + @as(i64, if (tok.is("big")) 3 else 1)) else b.sizes.pop();
+            if (open) b.sizes.push(b.size_adjust +% @as(i32, if (tok.is("big")) 3 else 1)) else b.sizes.pop();
         } else if (tok.is("sup") or tok.is("sub")) {
             b.header_bold = false;
             if (open) {
-                const offset = b.offsets.getLastOrNull() orelse 128;
-                try b.offsets.append(a, if (tok.is("sup")) offset -% 6 else offset +% 4);
-                b.sizes.push((b.sizes.top() orelse 2) - 1);
+                const offset = b.offsets.current orelse 128;
+                b.offsets.push(if (tok.is("sup")) offset -% 6 else offset +% 4);
+                b.sizes.push((b.sizes.top() orelse 2) -% 1);
             } else if (b.offsets.pop() != null) b.sizes.pop();
         } else if (font(tok)) |style| {
             b.header_bold = false;
             if (tok.is("address")) b.block(true);
             if (open) b.fonts.push(style) else b.fonts.pop();
         } else if (tok.is("u") or tok.is("strike") or tok.is("s")) {
-            if (open) try b.lines.append(a, if (tok.is("u")) 1 else 2) else _ = b.lines.pop();
+            if (open) b.lines.push(if (tok.is("u")) 1 else 2) else _ = b.lines.pop();
         }
     }
     while (shared.table) |ctx| try ctx.close(&b, true);
@@ -1970,6 +2001,52 @@ test "libhtml font style and size stacks stop independently at Nestmax" {
     var item = doc.items;
     for ([_]u8{ 12, 7, 7, 6, 8, 8 }) |fnt| {
         try t.expectEqual(fnt, item.?.data.text.fnt);
+        item = item.?.next;
+    }
+    try t.expect(item == null);
+}
+
+test "libhtml decimal attributes narrow to int before range checks and font adjustments" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<img src=x width=2147483648 height=4294967299 hspace=-4294967297 vspace=-4294967295>" ++
+        "<img src=y width=99999999999999999999 height=' '>" ++
+        "<font size=2147483648>a</font><font size=2147483649>b</font><font size=4294967299>c</font><basefont size=4294967299><big>d</big>" ++
+        "<ol start=2147483647><li><li><li value=4294967298><li></ol>", "", .utf8);
+    defer doc.deinit();
+    const img = doc.items.?.data.image;
+    try t.expectEqual(0, img.imwidth);
+    try t.expectEqual(3, img.imheight);
+    try t.expectEqual(0, img.hspace);
+    try t.expectEqual(1, img.vspace);
+    const second = doc.items.?.next.?;
+    try t.expectEqual(0, second.data.image.imwidth);
+    try t.expectEqual(0, second.data.image.imheight);
+    var item = second.next;
+    for ([_]u8{ 4, 0, 2, 3 }) |fnt| {
+        try t.expectEqual(fnt, item.?.data.text.fnt);
+        item = item.?.next;
+    }
+    for ([_]Str{ "2147483647.", "-2147483648.", "2.", "3." }) |marker| {
+        try t.expectEqualStrings(marker, item.?.data.text.s);
+        item = item.?.next;
+    }
+}
+
+test "libhtml current decoration, color and offset survive an overflowing push until the next pop" {
+    const t = std.testing;
+    const nest = "<font color=green><u><sup><center>";
+    const layers: [39][nest.len]u8 = @splat(nest.*);
+    const input = std.mem.asBytes(&layers) ++ "<font color=red><strike><sub><div align=right>" ++
+        "<font color=blue><u><sup><div align=left>x</div></sup></u></font>y</div></sub></strike></font>z";
+    var doc = try parsehtml(t.allocator, input, "", .utf8);
+    defer doc.deinit();
+    var item = doc.items;
+    for ([_]u32{ 0xcc, 0x8000, 0x8000 }, [_]u8{ 148, 150, 156 }, [_]u32{ 0x85000000, 0x84800000, 0x84800000 }) |fg, offset, state| {
+        const text = item.?.data.text;
+        try t.expectEqual(fg, text.fg);
+        try t.expectEqual(1, text.ul);
+        try t.expectEqual(offset, text.voff);
+        try t.expectEqual(state, item.?.state);
         item = item.?.next;
     }
     try t.expect(item == null);
