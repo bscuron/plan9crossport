@@ -156,7 +156,9 @@ pub const Stat = struct {
                 const end = pos + field.len;
                 @memmove(dest[pos..end], field.*);
                 dest[end] = 0;
-                field.* = dest[pos..end];
+                // Preserve the whole counted field in storage but expose
+                // the NUL-terminated value used by C callers.
+                field.* = std.mem.sliceTo(dest[pos..end], 0);
                 pos = end + 1;
             } else field.* = "";
         }
