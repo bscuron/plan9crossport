@@ -3327,6 +3327,9 @@ const View = struct {
     // openfile and successful searches set seltext to the body without changing
     // argtext, the previous selection used by B2-B1 chords.
     lookup_owner: ?u32 = null,
+    // exec.c Snarf redirects argtext without changing seltext. Resolve
+    // its live selection only when button 1 joins an Execute sweep.
+    snarf_source: ?struct { id: u32, tag: bool } = null,
     selection_owner: ?u32 = null,
     selection_tag: bool = false,
     selection_header: ?usize = null,
@@ -3372,14 +3375,18 @@ const View = struct {
         header: ?usize,
 
         fn capture(v: *View) ?Argument {
+            if (v.snarf_source) |src| return captureWindow(v, src.id, src.tag);
             if (v.selection_header) |i| {
                 const state = &v.host.headers[i];
                 return .{ .id = 0, .dot = state.dot, .generation = std.hash.Wyhash.hash(0, state.contents(i)), .tag = true, .header = i };
             }
             // textselect2 supplies argtext only after an argument
             // selection. The executing window is not a default argument.
-            const w = v.host.get(v.selection_owner orelse return null) orelse return null;
-            return .{ .id = w.id, .dot = if (v.selection_tag) w.tag_dot else w.dot, .generation = Sweep.version(w, v.selection_tag), .tag = v.selection_tag, .header = null };
+            return captureWindow(v, v.selection_owner orelse return null, v.selection_tag);
+        }
+        fn captureWindow(v: *View, id: u32, in_tag: bool) ?Argument {
+            const w = v.host.get(id) orelse return null;
+            return .{ .id = w.id, .dot = if (in_tag) w.tag_dot else w.dot, .generation = Sweep.version(w, in_tag), .tag = in_tag, .header = null };
         }
         const Value = struct {
             text: Str,
@@ -4359,6 +4366,7 @@ const View = struct {
                 std.debug.print("acme: Snarf: {s}\n", .{@errorName(err)});
                 return;
             };
+            if (op == .snarf) v.snarf_source = .{ .id = w.id, .tag = false };
             if (op == .cut) {
                 if (marked) try w.replace(v.host, where, "") else try w.editFrom(v.host, where, "", v.host.event_origin);
             }
@@ -4376,7 +4384,10 @@ const View = struct {
         const dot = w.tag_dot;
         if (dot.start == dot.end) return;
         try v.clip.write(v.host.a, w.tag.items[dot.start..dot.end]);
-        if (!cut) return;
+        if (!cut) {
+            v.snarf_source = .{ .id = w.id, .tag = true };
+            return;
+        }
         _ = v.commandMark();
         _ = try w.replaceTagSelection(v.host, dot.start, dot.end, "");
     }
@@ -4384,7 +4395,10 @@ const View = struct {
         // Acme Send pastes into the same window at EOF.
         const a = v.host.a;
         const body = w.doc.body.items;
-        if (w.dot.start != w.dot.end) try v.clip.write(a, body[w.dot.start..w.dot.end]);
+        if (w.dot.start != w.dot.end) {
+            try v.clip.write(a, body[w.dot.start..w.dot.end]);
+            v.snarf_source = .{ .id = w.id, .tag = false };
+        }
         const text = try v.clip.read(a);
         const marked = v.commandMark();
         try v.paste(w, .{ .start = body.len, .end = body.len }, text, marked);
@@ -6097,7 +6111,10 @@ const View = struct {
                 switch (k) {
                     3, 24, 0xf100 + 'c', 0xf100 + 'x' => {
                         v.clip.write(v.host.a, text[selection.start..selection.end]) catch return;
-                        if (k == 3 or k == 0xf100 + 'c') return;
+                        if (k == 3 or k == 0xf100 + 'c') {
+                            v.snarf_source = if (v.header == null) .{ .id = w.?.id, .tag = true } else null;
+                            return;
+                        }
                         return v.changeEntry(w, selection.start, selection.end, "");
                     },
                     27, 127 => return v.changeEntry(w, selection.start, selection.end, ""),
@@ -7223,6 +7240,7 @@ const View = struct {
         return true;
     }
     fn selectTag(v: *View, id: u32, header: ?usize, text: Str, at: usize, dot: *Range) void {
+        v.snarf_source = null;
         if (v.secondClick(id, true, header, at, dot.*)) {
             dot.* = doubleClick(text, at);
             v.tag_anchor = dot.start;
@@ -7760,6 +7778,7 @@ const View = struct {
                 return;
             }
             if (pressed & 1 != 0) {
+                v.snarf_source = null;
                 v.lookup_owner = null;
                 v.selection_owner = w.id;
                 v.selection_tag = false;
@@ -11281,6 +11300,47 @@ test "Acme restores a Zerox as a second view of a single unsaved document" {
     try t.expectEqualStrings(peer.tag.items, second.tag.items);
     try second.replace(&restored, second.dot, "new");
     try t.expectEqualStrings("αnew", first.doc.body.items);
+}
+
+test "Acme Snarf redirects the next chord to the live source selection without changing seltext" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, 800, 400), draw.XRGB32) };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    try w.rename(a, "lines");
+    try w.doc.body.appendSlice(a, "Snarf Tab\nalpha beta\n");
+    try w.write(&h, .tag, " TOKEN");
+    const start = w.tag.items.len - 5;
+    w.tag_dot = .{ .start = start, .end = start + 5 };
+    v.selection_owner = w.id;
+    v.selection_tag = true;
+    w.dot = .{ .start = 10, .end = 15 };
+    try w.write(&h, .event, "MX0 5\n");
+    try v.replay();
+    try t.expect(v.selection_tag);
+    const first = View.Argument.capture(&v).?;
+    const value = try first.resolve(&v);
+    defer value.deinit(a);
+    try t.expectEqualStrings("alpha", value.text);
+    try t.expectEqualStrings("lines:#10,#15", value.location);
+    try w.write(&h, .addr, "#16,#20");
+    try w.control(&h, "dot=addr");
+    try t.expectError(error.SelectionChanged, first.resolve(&v));
+    const other = try v.newWindow();
+    try other.doc.body.appendSlice(a, "Tab");
+    other.readers = 1;
+    try v.actionWithArg(other, 'X', .{ .start = 0, .end = 3 }, false, View.Argument.capture(&v));
+    try t.expectEqualStrings("MX0 3 9 3 Tab\nMX0 0 0 4 beta\nMX0 0 0 13 lines:#16,#20\n", other.events.items);
+    v.tag_anchor = start;
+    v.selectTag(w.id, null, w.tag.items, start + 5, &w.tag_dot);
+    try t.expect(View.Argument.capture(&v).?.tag);
 }
 
 test "Acme 9P Cut and Snarf distinguish the executing tag from the body" {
