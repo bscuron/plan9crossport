@@ -291,6 +291,10 @@ pub const Layout = struct {
     out: ?*std.Io.Writer = null,
     source_trace: ?*@import("trace.zig").Trace = null,
     expanded: Str = "",
+    macros: ?*@import("expand.zig").Definitions = null,
+    part_source: Str = "",
+    part_offset: usize = 0,
+    failure_tail: ?Str = null,
     io: ?std.Io = null,
     grap: bool = false,
     tex: bool = false,
@@ -1011,6 +1015,80 @@ pub const Layout = struct {
         }
         return result;
     }
+    fn expandPart(self: *Layout, input: Str) !Lexer {
+        const defs = self.macros.?;
+        const trace = defs.trace.?;
+        trace.* = .{ .history = trace.history };
+        self.part_source = input;
+        self.expanded = try defs.expand(self.io.?, self.a, input, 0);
+        return .{ .rest = self.expanded, .pic_words = true };
+    }
+
+    // A selected arm or iteration is a pushed input string. Its definitions
+    // survive the return, but the enclosing scanner resumes at its delimiter.
+    fn pushed(self: *Layout, text: Str, level: usize, lookahead: bool) !void {
+        const defs = self.macros.?;
+        const saved = defs.pause.?;
+        const trace = defs.trace.?;
+        if (self.source_trace != null) try trace.emit(self.out.?, self.expanded.len);
+        const parent = trace.*;
+        const loc = defs.source;
+        const source = self.part_source;
+        const expanded = self.expanded;
+        const offset = self.part_offset;
+        if (defs.source) |*src| {
+            src.line += std.mem.countScalar(u8, source[0 .. source.len - saved.tail.len], '\n');
+            if (!lookahead) src.line -|= 1;
+        }
+        if (trace.history) |history| history.add("\n");
+        var inner = try self.expandPart(text);
+        try self.parse(&inner, level);
+        if (self.source_trace != null) try trace.emit(self.out.?, self.expanded.len);
+        if (trace.failure != null) {
+            var tail = saved.tail;
+            if (lookahead and std.mem.startsWith(u8, tail, "\n")) tail = tail[1..];
+            self.failure_tail = tail;
+            return error.CopyFailed;
+        }
+        self.part_source = source;
+        self.part_offset = offset;
+        self.expanded = expanded;
+        defs.source = loc;
+        trace.* = parent;
+        defs.pause = saved;
+    }
+
+    fn controlBody(self: *Layout, text: Str, level: usize, lookahead: bool) !void {
+        if (self.macros) |defs| if (defs.pause) |pause| {
+            const pos = @intFromPtr(text.ptr) -% @intFromPtr(self.expanded.ptr);
+            if (pos >= pause.offset and pos < self.expanded.len) {
+                return self.pushed(try std.mem.concat(self.a, u8, &.{ text, "\n" }), level, lookahead);
+            }
+        };
+        var inner = Lexer{ .rest = text };
+        try self.parse(&inner, level);
+    }
+
+    // Continue inside the current block, retaining its local variables,
+    // coordinates and object list while expanding the following statements.
+    fn resumeInput(self: *Layout, l: *Lexer, level: usize) !bool {
+        const defs = self.macros orelse return false;
+        var pause = defs.pause orelse return false;
+        if (@intFromPtr(l.rest.ptr) + l.rest.len != @intFromPtr(self.expanded.ptr) + self.expanded.len) return false;
+        if (self.source_trace) |trace| try trace.emit(self.out.?, self.expanded.len);
+        if (pause.calls.items.len != 0) {
+            const frame = try pause.resumeCalls(self.a);
+            if (frame.rest.len != 0) try self.pushed(frame.rest, level + 1, true);
+        }
+        defs.pause = null;
+        if (pause.tail.len == 0) return false;
+        const consumed = self.part_source.len - pause.tail.len;
+        self.part_offset += consumed;
+        if (defs.source) |*src| src.line += std.mem.countScalar(u8, self.part_source[0..consumed], '\n');
+        l.* = try self.expandPart(pause.tail);
+        return true;
+    }
+
     pub fn control(self: *Layout, ctx: anytype, l: *Lexer, word: Str, level: usize, consumed: bool) anyerror!bool {
         if (!consumed and (eq(word, "for") or eq(word, "if"))) _ = l.take();
         if (eq(word, "for")) {
@@ -1032,8 +1110,7 @@ pub const Layout = struct {
             while (n <= stop * 1.001) : (count += 1) {
                 if (count >= 100000) return error.IterationLimit;
                 try self.vars.map.put(self.a, index, n);
-                var inner = Lexer{ .rest = body };
-                if (comptime @TypeOf(ctx) == *Layout) try ctx.parse(&inner, level + 1) else try ctx.parseBody(body, level + 1, count);
+                if (comptime @TypeOf(ctx) == *Layout) try ctx.controlBody(body, level + 1, false) else try ctx.parseBody(body, level + 1, count);
                 // The loop body may assign the control variable.
                 const current = self.vars.get(index);
                 const next = switch (op) {
@@ -1060,8 +1137,7 @@ pub const Layout = struct {
                 try ctx.branch(condition, yes, no, level + 1);
                 return true;
             }
-            var inner = Lexer{ .rest = if (cond) yes else no orelse "" };
-            try ctx.parse(&inner, level + 1);
+            try ctx.controlBody(if (cond) yes else no orelse return true, level + 1, no == null);
             return true;
         }
         return false;
@@ -1072,7 +1148,11 @@ pub const Layout = struct {
         while (true) {
             if (self.warning_input != null) return error.PictureWarning;
             while (l.accept(";")) {}
-            if (l.peek().len == 0 or l.accept("]") or l.accept("}")) break;
+            if (l.peek().len == 0) {
+                if (try self.resumeInput(l, level)) continue;
+                break;
+            }
+            if (l.accept("]") or l.accept("}")) break;
             var saved = l.*;
             var word = l.take();
             if (self.source_trace) |trace| {

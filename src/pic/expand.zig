@@ -279,6 +279,7 @@ pub const Definitions = struct {
     input_events: []Expansion = &.{},
     failed_copy: ?struct { header: Str, template: ?Str } = null,
     grap: bool = false,
+    pic_controls: bool = false,
     // Stop at a control body that can change the input stream. Grap resumes
     // expansion after it has run the selected arm or all loop iterations.
     pause: ?Pause = null,
@@ -320,7 +321,7 @@ pub const Definitions = struct {
         var pending = Pending{ .rest = inputs };
         if (depth >= 40) return error.RecursionLimit;
         var l = Lexer{ .rest = input };
-        const frame = MacroInput{ .lexer = &l, .parent = caller, .can_pause = if (caller) |parent| parent.can_pause else self.grap and depth == 0 };
+        const frame = MacroInput{ .lexer = &l, .parent = caller, .can_pause = if (caller) |parent| parent.can_pause else (self.grap or self.pic_controls) and depth == 0 };
         const history = if (self.trace) |trace| trace.history else null;
         var recorded: usize = 0;
         var result: std.ArrayList(u8) = .empty;
@@ -436,7 +437,7 @@ pub const Definitions = struct {
                     }
                 }
                 const debug_stream = frame.can_pause and parent != null and self.events != null;
-                const defer_stream = debug_stream or (frame.can_pause and parent != null and mentions(self, template orelse data, &.{ "then", "do", "copy", "include" }));
+                const defer_stream = debug_stream or (self.grap and frame.can_pause and parent != null and mentions(self, template orelse data, &.{ "then", "do", "copy", "include" }));
                 var stop_args: []const Str = &.{};
                 var rows: std.ArrayList(ThruRow) = .empty;
                 var row_line: usize = if (file != null) 1 else if (parent) |loc| loc.line + std.mem.countScalar(u8, input[0..resume_at], '\n') else 1;
@@ -615,7 +616,7 @@ pub const Definitions = struct {
             if (result.items.len > 64 * 1024 * 1024) return error.ExpansionLimit;
         }
         if (history) |h| {
-            if (self.trace.?.failure == null) h.add(input[recorded..]);
+            if (self.trace.?.failure == null) h.add(input[recorded..if (self.pause != null) input.len - l.rest.len else input.len]);
         }
         if (self.events) |e| {
             if (self.pause) |*pause| {

@@ -271,6 +271,39 @@ with tempfile.TemporaryDirectory() as tmp:
     Path(tmp, "nested").write_text('copy "bad"\nprint 7\n')
     Path(tmp, "bad_eof").write_text('copy "missing"\n')
     Path(tmp, "nested_eof").write_text('print 2\ncopy "bad_eof"\n')
+    # Branch definitions affect only the selected arm and subsequent
+    # statements. Each loop iteration sees the previous definitions.
+    Path(tmp, "branchcopy").write_text("define mark {print 4}\nmark\n")
+    for case in (
+        'define mark {print 1}\nif 0 then {define mark {print 2}}\nmark',
+        'define mark {print 1}\nif 1 then {define mark {print 2}} else {define mark {print 3}}\nmark',
+        'if 0 then {copy "missing"}\nprint 2',
+        'if 1 then {copy "branchcopy"}\nmark',
+        'define mark {print 1}\nif 0 then {copy "branchcopy"}\nmark',
+        'if 1 then {copy "missing"}\nprint 2',
+        'if 1 then {define mark {print 2}\nmark}\nmark',
+        'for i=1 to 2 do {if i==1 then {define mark {print 1}} else {define mark {print 2}}\nmark}\nmark',
+        'define pick {if $1 then {define mark {print 1}} else {define mark {print 2}}\nmark}\npick(1)\nmark',
+        'define mark {print 2}\nif 0 then {undef mark}\nmark',
+        'define mark {print 2}\nfor i=3 to 2 do {define mark {print 4}}\nmark',
+        'define mark {print 1}\n[box; if 1 then {define mark {print 2}}\nmark]\nmark',
+        'define mark {print 1}\n[box; if 0 then {define mark {print 2}}\nmark]\nmark',
+        'if 1 then {copy "branchcopy"} else {copy "missing"}\nmark',
+        'if 1 then {copy "missing"} else {print 4}',
+        'if 0 then {print 4} else {copy "missing"}',
+        'if 0 then {copy "missing"}\ncopy "missing"',
+        'if 0 then {copy "missing"}\nprint 1/0',
+        'if 1 then {define foo {print 3}}\nprint 1/0',
+        'for i=1 to 2 do {copy "branchcopy"}\nmark',
+        'if 1 then {copy "branchcopy"}\ncopy "branchcopy"\nmark',
+        'define mark {print 1}\nif 1 then {define mark {print 2}}\n.PE\n.PS\nmark',
+        'if 0 then {copy "missing"}\nbox',
+        'define foo {if 1 then {define mark {print 4}}\nmark}\nfoo\nmark',
+        'if 0 then {copy "missing"} else {copy "branchcopy"}\nmark',
+        'if 1 then {if 0 then {copy "missing"} else {define mark {print 1}}}\nmark',
+        'define mark {print 1}\nif 0 then {define mark {print 2}}; mark',
+    ):
+        documents.append(f"before\n.PS\n{case}\nprint 7\n.PE\nafter\n")
     # The first diagnostic consumes a physical line. A copied file then
     # resumes after the corresponding template row, even if it was blank.
     for i, data in enumerate(("0\n2\n3\n4\n", "0\n\n3\n", "0\n2\n", "0\n", "2\n0\n", "1\n\n0\n",

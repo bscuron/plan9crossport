@@ -17,7 +17,7 @@ const Context = struct {
     variables: layout.Variables = .{},
     previous: layout.Previous = .{},
     format_args: [5]f64 = @splat(0),
-    macros: @import("pic/expand.zig").Definitions = .{},
+    macros: @import("pic/expand.zig").Definitions = .{ .pic_controls = true },
     fn report(c: *Context, pushed_newline: bool, file: Str, line: usize, rest: ?Str, err: ?anyerror, comptime fmt: Str, args: anytype) !void {
         try c.out.flush();
         std.debug.print("{s}: ", .{c.program});
@@ -94,13 +94,15 @@ const Context = struct {
             var trace = mapping.Trace{ .history = &c.history };
             c.macros.trace = &trace;
             defer c.macros.trace = null;
-            const expanded = try c.macros.expand(c.io, c.a, body[0..count], 0);
+            var expanded = try c.macros.expand(c.io, c.a, body[0..count], 0);
             var l = layout.Lexer{ .rest = expanded };
             const directives = !c.svg and !c.tex;
-            var drawing = layout.Layout{ .tex = c.tex, .format_args = c.format_args, .previous = c.previous, .a = c.a, .vars = &c.variables, .io = c.io, .out = c.out, .source_trace = if (directives) &trace else null, .expanded = expanded };
+            var drawing = layout.Layout{ .tex = c.tex, .format_args = c.format_args, .previous = c.previous, .a = c.a, .vars = &c.variables, .io = c.io, .out = c.out, .source_trace = if (directives) &trace else null, .expanded = expanded, .part_source = body[0..count], .macros = &c.macros };
             defer c.format_args = drawing.format_args;
             while (true) {
                 drawing.parse(&l, 0) catch |err| {
+                    expanded = drawing.expanded;
+                    if (err == error.CopyFailed) break;
                     if (drawing.recovering and (err == error.PictureWarning or err == error.Syntax or err == error.UnknownStatement)) break;
                     // A warning can discard a closing parenthesis or the
                     // rest of a coordinate pair. Keep the original diagnostic.
@@ -121,13 +123,15 @@ const Context = struct {
                     var offset = consumed -| 1;
                     if (directives) try trace.emit(c.out, offset);
                     const change = trace.locate(&offset);
-                    const origin = if (change) |event| event.origin else mapping.Origin{ .file = name, .first = first, .input = body };
+                    const active = body[@min(drawing.part_offset, body.len)..];
+                    const origin = if (change) |event| event.origin else mapping.Origin{ .file = name, .first = c.macros.source.?.line, .input = active };
                     offset = @min(offset + @as(usize, @intFromBool(consumed > 0)), origin.input.len);
                     const prefix = origin.input[0..offset];
                     const at = origin.first + std.mem.countScalar(u8, prefix, '\n');
-                    const tail = if (origin.resume_at != null) origin.input[offset..] else body[offset..];
+                    const tail = if (origin.resume_at != null) origin.input[offset..] else active[@min(offset, active.len)..];
                     c.history = history;
-                    if (origin.resume_at) |pos| c.history.add(body[0..pos]);
+                    c.history.add(body[0 .. body.len - active.len]);
+                    if (origin.resume_at) |pos| c.history.add(active[0..@min(active.len, pos)]);
                     if (tail.len == 0 and change != null and change.?.thru != null) {
                         c.history = trace.thruHistory(change.?.thru.?, expanded, consumed);
                     } else if (change != null and change.?.replacement_end != null) {
@@ -173,6 +177,7 @@ const Context = struct {
                 };
                 break;
             }
+            expanded = drawing.expanded;
             c.previous = drawing.previous;
             if (directives) try trace.emit(c.out, expanded.len);
             if (trace.failure) |failure| {
@@ -180,7 +185,12 @@ const Context = struct {
                 const change = trace.locate(&offset) orelse return failure.err;
                 const origin = change.origin;
                 const line_number = origin.first + std.mem.countScalar(u8, origin.input[0..offset], '\n');
-                const source_tail = if (origin.resume_at == null) body[offset..] else origin.input[offset..];
+                const source_tail = if (drawing.failure_tail) |tail|
+                    (if (tail.len == 0) body[count..] else tail)
+                else if (origin.resume_at == null)
+                    body[@min(body.len, drawing.part_offset + offset)..]
+                else
+                    origin.input[offset..];
                 return c.diagnose(origin.file, line_number, source_tail, failure.err, "can't open file {s}", .{failure.path});
             }
             c.history.add(body[count .. body.len - rest.len]);
@@ -388,4 +398,25 @@ test "picture macros take arguments from the caller after nested name expansion"
         const expected = "<left>|<right>\n< spaced >|<(x,y)>\n<end>|<yes>\n<>|<>\n<three>|<frames>\n";
         try std.testing.expectEqualStrings(if (mode == 0) ".lf 1 -\n" ++ expected ++ ".lf 12\n" else expected, out.written());
     }
+}
+
+test "pic skips input changes in inactive branches and resumes macro expansion in loops" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var out = Io.Writer.Allocating.init(arena.allocator());
+    var c = Context{ .io = t.io, .a = arena.allocator(), .out = &out.writer, .svg = false };
+    try c.process(
+        \\.PS
+        \\define mark {print 1}
+        \\if 0 then {copy "missing-pic-file"}
+        \\if 0 then {define mark {print 99}}
+        \\mark
+        \\for i=1 to 2 do {if i==1 then {define mark {print 2}} else {define mark {print 3}}
+        \\mark}
+        \\mark
+        \\.PE
+        \\
+    , "-", 0);
+    try t.expectEqualStrings(".lf 1 -\n1\n2\n3\n3\n.lf 10\n", out.written());
 }
