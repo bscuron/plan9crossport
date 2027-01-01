@@ -326,6 +326,11 @@ hidden-window restoration passed on both managers.
   407×267 body. A terminal sweep only 70 pixels wide was canceled.
   Previously Zig launched no program before the gesture and accepted
   the undersized rectangle. Both managers now pass these cases.
+  Adding an iconic WM_HINTS while New waited for the sweep hid
+  `Term` in Zig. Removing the hint made `HiddenTerm` visible. C read
+  initial_state before waiting. Both managers now keep the initial
+  visibility and give each client the same 407×267 body. Both already
+  ignored iconic hints set after mapping or during withdrawal.
   The `PlacedTerm` and `IconTerm` cases skip the sweep with USPosition
   and an iconic PPosition respectively. Both managers now report the
   initial 240×150 geometry at (245,150) with a synthetic ConfigureNotify

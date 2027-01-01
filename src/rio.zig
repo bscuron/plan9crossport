@@ -145,6 +145,7 @@ const Manager = struct {
     chord_end: ?Point = null,
     frame: Frame = .{},
     terminal_hints: Drag.Hints = .{},
+    terminal_iconic: bool = false,
     restarting: bool = false,
     tabcode: u8 = 0,
     fn stringProperty(m: *Manager, id: u32, atom: u32) !Str {
@@ -698,7 +699,12 @@ const Manager = struct {
         // scanwins defers unread initial hints until MapRequest. A
         // hidden client retained across rio restart already has state.
         if (already and attr[26] != 2 and (state.len < 4 or X.word(state, 0) != 3)) return m.register(id);
-        const iconic = if (prior != null) false else if (state.len >= 4) X.word(state, 0) == 3 else blk: {
+        // manage.c decides whether to hide before it waits for the New
+        // sweep. Later WM_HINTS changes do not affect initial visibility.
+        const iconic = blk: {
+            if (placement != null) break :blk m.terminal_iconic;
+            if (prior != null) break :blk false;
+            if (state.len >= 4) break :blk X.word(state, 0) == 3;
             // XGetWMHints accepts the eight-word pre-ICCCM layout too.
             const hints = try m.hint(id, 35, 35, 9); // WM_HINTS
             break :blk hints.len >= 8 * 4 and X.word(hints, 8) == 3;
@@ -725,6 +731,7 @@ const Manager = struct {
                 if (resize.terminal and flags & (16 | 256) == 0) resize.min = .{ .x = 100, .y = 50 };
                 if (resize.terminal and place and m.pending == null) {
                     m.terminal_hints = resize;
+                    m.terminal_iconic = iconic;
                     m.pending = .new;
                     m.target = id;
                     try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, 0, m.w.id + 13, 0 }, "");
