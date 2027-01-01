@@ -31,7 +31,81 @@ pub fn dialService(io: Io, address: Str, default: Str) !Io.net.Stream {
     return addr.connect(io, .{ .mode = .stream });
 }
 
-// Single outstanding request. The result borrows frame until the next call.
+/// Share an already negotiated 9P connection between concurrent callers.
+/// Keep the multiplexer and session at stable addresses until deinit. During
+/// that time, use a separate client() per caller instead of the base client.
+/// The allocator must support concurrent calls from these clients.
+pub const Multiplexer = struct {
+    const Packet = struct { tag: u16, bytes: []u8 };
+    const Dispatcher = @import("mux.zig").Mux(Msg, Packet, Transport);
+    const Transport = struct {
+        base: *Client,
+        allocator: std.mem.Allocator,
+
+        pub fn send(t: *Transport, tag: u32, request: Msg) !void {
+            var msg = request;
+            msg.tag = @intCast(tag);
+            try @import("lib9p.zig").send(t.base.writer, try msg.encode(t.base.frame[0..t.base.limit]));
+        }
+        pub fn receive(t: *Transport, block: bool) !?Packet {
+            if (!block) return null;
+            var buf: [capacity]u8 = undefined;
+            const frame = try @import("lib9p.zig").receiveFrame(t.base.reader, buf[0..t.base.limit]) orelse return null;
+            return .{
+                .tag = std.mem.readInt(u16, frame[5..7], .little),
+                .bytes = try t.allocator.dupe(u8, frame),
+            };
+        }
+        pub fn discard(t: *Transport, reply: Packet) void {
+            t.allocator.free(reply.bytes);
+        }
+    };
+
+    transport: Transport,
+    dispatcher: Dispatcher,
+
+    pub fn init(m: *Multiplexer, io: Io, allocator: std.mem.Allocator, base: *Client) !void {
+        if (base.shared != null) return error.Busy;
+        m.transport = .{ .base = base, .allocator = allocator };
+        m.dispatcher = try Dispatcher.init(io, allocator, &m.transport, 0, 256);
+    }
+    /// Join all callers first. The original session retains the connection.
+    pub fn deinit(m: *Multiplexer) void {
+        m.dispatcher.deinit(m.transport.allocator);
+        m.* = undefined;
+    }
+    /// Each caller supplies its own fid. The root fid is shared.
+    pub fn client(m: *Multiplexer, fid: u32) Client {
+        const base = m.transport.base;
+        return .{
+            .reader = base.reader,
+            .writer = base.writer,
+            .limit = base.limit,
+            .unit = base.unit,
+            .root_fid = base.root_fid,
+            .fid = fid,
+            .debug = base.debug,
+            .quiet = base.quiet,
+            .shared = m,
+        };
+    }
+
+    fn exchange(m: *Multiplexer, c: *Client, request: Msg) !Msg {
+        // Tversion uses NOTAG and requires exclusive access to the session.
+        if (request.kind == .Tversion) return error.Busy;
+        if (c.debug) {
+            var trace_msg = request;
+            trace_msg.tag = 0;
+            Client.trace("<-", &trace_msg);
+        }
+        const reply = try m.dispatcher.rpc(request);
+        defer m.transport.discard(reply);
+        @memcpy(c.frame[0..reply.bytes.len], reply.bytes);
+        return Msg.decode(c.frame[0..reply.bytes.len]);
+    }
+};
+
+// Single outstanding request per client. The result borrows frame until the next call.
 pub const Client = struct {
     reader: *Io.Reader,
     writer: *Io.Writer,
@@ -43,6 +117,7 @@ pub const Client = struct {
     fid: u32 = 2,
     debug: bool = false,
     quiet: bool = false,
+    shared: ?*Multiplexer = null,
     remote_error: Str = "", // Rerror text, valid until the next request.
 
     fn nextTag(c: *Client, pending: ?u16) u16 {
@@ -71,10 +146,10 @@ pub const Client = struct {
     }
     /// Forward a request preserving an Rerror for a downstream 9P client.
     pub fn exchange(c: *Client, request: Msg) !Msg {
-        const tag = try c.send(request, null);
-        const r = try receive(c.reader, c.frame[0..c.limit]);
+        const tag = if (c.shared == null) try c.send(request, null) else null;
+        const r = if (c.shared) |m| try m.exchange(c, request) else try receive(c.reader, c.frame[0..c.limit]);
         if (c.debug) trace("->", &r);
-        if (r.tag != tag) return error.InvalidTag;
+        if (tag != null and r.tag != tag.?) return error.InvalidTag;
         if (r.kind != .Rerror and @as(u16, @backingInt(r.kind)) != @as(u16, @backingInt(request.kind)) + 1) return error.UnexpectedReply;
         return r;
     }
@@ -185,7 +260,7 @@ pub const File = struct {
     /// caller's Rerror text when cleaning up a failed path operation.
     pub fn close(f: File) void {
         const c = f.client;
-        var cleanup = Client{ .reader = c.reader, .writer = c.writer, .limit = c.limit, .debug = c.debug, .quiet = true };
+        var cleanup = Client{ .reader = c.reader, .writer = c.writer, .limit = c.limit, .debug = c.debug, .quiet = true, .shared = c.shared };
         _ = cleanup.call(.{ .kind = .Tclunk, .fid = f.fid }) catch {};
     }
     pub fn statInto(f: File, storage: []u8) !p.Stat {
@@ -1104,6 +1179,87 @@ test "lib9pclient walk clunks only after a successful first batch" {
         const request = try receive(&wire, &frame);
         try t.expectEqual(kind, request.kind);
         try t.expectEqual(id, request.fid);
+    }
+    try t.expectEqual(0, wire.bufferedLen());
+}
+
+test "lib9pclient multiplexes concurrent reads and retains independently owned replies" {
+    const t = std.testing;
+    const io = t.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+    var rb: [capacity]u8 = undefined;
+    var wb: [capacity]u8 = undefined;
+    var reader = stream.reader(io, &rb);
+    var writer = stream.writer(io, &wb);
+    var base = Client{ .reader = &reader.interface, .writer = &writer.interface, .quiet = true };
+    var shared: Multiplexer = undefined;
+    try shared.init(io, t.allocator, &base);
+    defer shared.deinit();
+    var left = shared.client(2);
+    var right = shared.client(3);
+    try t.expectError(error.Busy, left.mount("tester", ""));
+    var peer_rb: [256]u8 = undefined;
+    var peer_wb: [256]u8 = undefined;
+    var in = peer.reader(io, &peer_rb);
+    var out = peer.writer(io, &peer_wb);
+    var buf: [256]u8 = undefined;
+    var first = try io.concurrent(Client.read, .{ &left, 0 });
+    defer _ = first.cancel(io) catch {};
+    const a = try receive(&in.interface, &buf);
+    var second = try io.concurrent(Client.read, .{ &right, 0 });
+    defer _ = second.cancel(io) catch {};
+    const b = try receive(&in.interface, &buf);
+    try t.expectEqual(0, a.tag);
+    try t.expectEqual(1, b.tag);
+    try t.expectEqual(2, a.fid);
+    try t.expectEqual(3, b.fid);
+    for ([_]Msg{
+        .{ .kind = .Rread, .tag = b.tag, .data = "b" },
+        .{ .kind = .Rread, .tag = a.tag, .data = "a" },
+    }) |reply| try @import("lib9p.zig").send(&out.interface, try reply.encode(&buf));
+    const l = try first.await(io);
+    const r = try second.await(io);
+    try t.expectEqualStrings("a", l);
+    try t.expectEqualStrings("b", r);
+}
+
+test "lib9pclient mux isolates remote and reply type errors while reusing the tag" {
+    const t = std.testing;
+    var replies: [256]u8 = undefined;
+    var len: usize = 0;
+    for ([_]Msg{
+        .{ .kind = .Rread, .tag = 99, .data = "unmatched" },
+        .{ .kind = .Rerror, .ename = "denied" },
+        .{ .kind = .Rwrite, .count = 1 },
+        .{ .kind = .Rread, .data = "ok" },
+        .{ .kind = .Rclunk },
+    }) |msg| len += (try msg.encode(replies[len..])).len;
+    var input = Io.Reader.fixed(replies[0..len]);
+    var requests = Io.Writer.Allocating.init(t.allocator);
+    defer requests.deinit();
+    var base = Client{ .reader = &input, .writer = &requests.writer, .quiet = true };
+    var shared: Multiplexer = undefined;
+    try shared.init(t.io, t.allocator, &base);
+    defer shared.deinit();
+    var left = shared.client(2);
+    var right = shared.client(3);
+    try t.expectError(error.Remote, left.read(0));
+    try t.expectError(error.UnexpectedReply, right.read(0));
+    try t.expectEqualStrings("ok", try right.read(0));
+    right.file().close();
+    try t.expectEqualStrings("denied", left.remote_error);
+    var wire = Io.Reader.fixed(requests.written());
+    var frame: [64]u8 = undefined;
+    for ([_]u32{ 2, 3, 3, 3 }) |fid| {
+        const request = try receive(&wire, &frame);
+        try t.expectEqual(0, request.tag);
+        try t.expectEqual(fid, request.fid);
     }
     try t.expectEqual(0, wire.bufferedLen());
 }
