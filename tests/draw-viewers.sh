@@ -86,6 +86,13 @@ int main(int argc, char **argv){
     }
     if(!w) return 2;
     if(argc==3){
+        XWindowAttributes a;
+        XSizeHints hints;
+        long supplied;
+        usleep(150000);
+        XGetWindowAttributes(d,w,&a);
+        if(!XGetWMNormalHints(d,w,&hints,&supplied)) return 6;
+        printf("%d %d %d %d %ld\n",a.x,a.y,a.width,a.height,hints.flags);
         if(!capture(d,w,300,40,2) || !capture(d,w,420,80,2)) return 5;
         XEvent e={0};
         e.xkey.type=KeyPress;
@@ -165,8 +172,8 @@ for program in ("colors", "tcolors"):
                 trace = log.read()
                 for msg in (b"Tinit", b"Rinit", b"Twrdraw", b"Rwrdraw", b"Trdmouse", b"Rrdmouse"):
                     assert msg in trace, (path, msg, trace[:300])
-def bar(path):
-    p = subprocess.Popen([path,"-W","300x40","copy"],stdin=subprocess.PIPE)
+def bar(path,args):
+    p = subprocess.Popen([path,*args,"copy"],stdin=subprocess.PIPE)
     try:
         p.stdin.write(b"1 2\n")
         p.stdin.flush()
@@ -189,9 +196,16 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["9c","ref.c"],cwd=tmp,check=True)
     subprocess.run(["9l","-o","ref","ref.o","-lpthread"],cwd=tmp,check=True)
     ref = pathlib.Path(tmp)/"ref"
-    expected = bar(ref)
-    actual = bar(nine.with_name("statusbar"))
-    assert expected == actual, sum(a!=b for a,b in zip(expected,actual))
+    for args, bounds in (([], (100,100,300,40)), (["-W","300x40"], (0,0,300,40)),
+                         (["-W320x70@20,30"], (20,30,320,70)),
+                         (["-W","20 30 340 100"], (20,30,320,70))):
+        expected = bar(ref,args)
+        actual = bar(nine.with_name("statusbar"),args)
+        assert tuple(map(int, expected.split(b"\n",1)[0].split()[:4])) == bounds
+        assert expected == actual, (args, sum(a!=b for a,b in zip(expected,actual)))
+    for cmd in (ref, nine.with_name("statusbar")):
+        result = subprocess.run([cmd, "-W300x40@bad", "copy"], capture_output=True, timeout=5)
+        assert result.returncode == 1 and b"bad syntax in window size '300x40@bad'" in result.stderr
 
     data = (b"0 10\n1 10\n1 10\n'010' 0x10 extra\n1 0\ninvalid\n-1 4\n"
             b"10 10\n2 10\n3 10\n" + b"X"*8192 + b"\n9 10\n")

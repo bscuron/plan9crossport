@@ -9,7 +9,6 @@ const mem = @import("memdraw.zig");
 const Font = @import("font.zig").Font;
 const window = @import("window.zig");
 const Menu = @import("memmenu.zig");
-const Size = @import("imageview.zig").Size;
 
 const Metric = enum {
     @"802.11",
@@ -465,32 +464,8 @@ pub fn run(io: Io, a: Alloc, env: *const Env, name: Str, args: []const [:0]const
     var stats = Stats{ .a = a, .opt = &opt, .machines = machines[0..n] };
     defer stats.deinit();
     try stats.configure();
-    const x11 = window.Window == @import("xwindow.zig") or std.mem.eql(u8, env.get("PLAN9_DISPLAY") orelse "", "x11");
-    var placement: @import("xwindow.zig").Placement = .{};
-    var size: Size = if (opt.winsize.len != 0) explicit: {
-        const target = @import("xshove.zig").windowSize(opt.winsize) catch {
-            std.debug.print("{s}: bad syntax in window size '{s}'\n{s}: initdraw: muxrpc: unexpected eof\n", .{ name, opt.winsize, name });
-            return 1;
-        };
-        if (target.width < 1 or target.height < 1 or target.width > 8192 or target.height > 8192) return error.InvalidSize;
-        placement = .{ .mode = .explicit, .x = target.x, .y = target.y };
-        break :explicit .{ .w = @intCast(target.width), .h = @intCast(target.height) };
-    } else if (@hasDecl(window.Window, "openDevdraw") and x11) defaults: {
-        const initial = try window.xDefaults(io, a, env, "stats");
-        placement = initial.placement;
-        break :defaults initial.size;
-    } else try window.initialSize(io, a, env);
     var win: window.Window = undefined;
-    // A coordinate separator distinguishes an explicit origin (including
-    // 0,0) from a size-only request, which retains automatic placement.
-    const positioned = std.mem.indexOfAny(u8, opt.winsize, ", ") != null;
-    if (@hasDecl(window.Window, "openCocoaFrame") and !x11 and positioned) {
-        size = try win.openCocoaFrame(env, "stats", size.w, size.h, d.Pt(placement.x, placement.y));
-    } else if (@hasDecl(window.Window, "openDevdraw")) {
-        try win.openDevdraw(io, a, env, "stats", size.w, size.h, placement);
-    } else if (positioned) {
-        try win.openResizableAt(a, "stats", size.w, size.h, d.Pt(placement.x, placement.y));
-    } else try win.openResizable(io, a, env, "stats", size.w, size.h);
+    const size = try window.openSized(&win, io, a, env, name, "stats", opt.winsize) orelse return 1;
     defer win.close();
     var screen = try mem.Image.init(a, d.Rect(0, 0, size.w, size.h), d.XRGB32);
     defer screen.deinit();

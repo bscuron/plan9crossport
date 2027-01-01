@@ -133,11 +133,11 @@ fn usage() u8 {
     return 1;
 }
 
-pub fn run(io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+pub fn run(io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, name: Str, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
     var args = argv;
     var text = false;
     var nokill = false;
-    var size: Str = "300x40";
+    var size: Str = "300x40@100,100";
     while (args.len != 0 and args[0].len > 1 and args[0][0] == '-') {
         const flags = args[0];
         args = args[1..];
@@ -162,8 +162,7 @@ pub fn run(io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, ar
     var t = Text{};
     var dims: Size = undefined;
     if (!text) {
-        dims = Size.parse(std.mem.sliceTo(size, '@')) catch return usage();
-        try v.win.openResizable(io, a, env, "bar", dims.w, dims.h);
+        dims = try @import("window.zig").openSized(&v.win, io, a, env, name, "bar", size) orelse return 1;
     }
     defer if (!text) v.win.close();
     if (!text) v.im = try mem.Image.init(a, d.Rect(0, 0, dims.w, dims.h), d.XRGB32);
