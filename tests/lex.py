@@ -104,3 +104,20 @@ compare('%%\na ECHO; ECHO;\nb { ECHO; } ECHO;\nc printf(\n  ";}%s", yytext);\n'
         "-t", scan=b"abcdefghi!\n")
 for action in ("ECHO", "/* open", 'printf("open', 'printf(\n "open\n', "putchar('a\n"):
     compare("%%\na " + action)
+
+# Terminal states do not look ahead. Extensible matches push back the
+# first nonmatching byte, including the scanner's zero EOF sentinel.
+for pattern in (".", "a+", "a", "ab+"):
+    compare("%%\n" + pattern + ' {printf("[%s:%d:%d:%d]",yytext,yytchar,'
+            '(int)(yysptr-yysbuf),yylineno);}' + trailer, "-t", scan=b"abca\naabbaa")
+compare('%%\na { int c=input(); printf("[%d:%d:%d]",c,yytchar,yylineno); }' + trailer,
+        "-t", scan=b"a\na\x00ba")
+compare('%%\n.+ ECHO;' + trailer, "-t", scan=b"abc\x00def")
+compare('%%\na\nb ;' + trailer, "-t", scan=b"abca")
+compare('%{\nint yyinput(void);\nvoid yyunput(int);\nvoid yyoutput(int);\n%}\n'
+        '%%\na { int c=yyinput(); yyoutput(c); yyunput(c); output(YYNEWLINE); }\n'
+        'b { yymore(); printf("%d:%d",yymorfg,YYLMAX); }\n. ECHO;' + trailer,
+        "-t", scan=b"a!a\nbc")
+compare('%s BODY\n%%\na { BEGIN BODY; printf("%d", (int)YYSTATE); }\n'
+        '<BODY>b { BEGIN INITIAL; printf("%d", (int)YYSTATE); }' + trailer,
+        "-t", scan=b"abab\n")

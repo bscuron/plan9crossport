@@ -509,13 +509,17 @@ const Generator = struct {
         if (section == 0) return error.NoRules;
         // The reference scanner consumes input silently for an empty
         // rules section. A negated empty class includes newlines in lex.
-        if (g.rules.items.len == 0) try g.rule("[^]", "");
+        if (g.rules.items.len == 0) try g.rule("[^]", ";");
         try g.tables(w);
         if (std.mem.find(u8, input, "yywrap") == null) try w.writeAll("#define yywrap() 1\n");
         try w.writeAll(scanner_start);
         try w.writeAll(local.written());
         try w.writeAll(scanner_loop);
         for (g.rules.items, 1..) |r, id| {
+            if (r.action.len == 0) {
+                try w.print("case {d}: fprintf(yyout,\"bad switch yylook {d}\"); break;\n", .{ id, id });
+                continue;
+            }
             try w.print("case {d}:\n", .{id});
             if (eq(r.action, "|")) continue;
             try w.print("{s}\nbreak;\n", .{r.action});
@@ -528,31 +532,35 @@ const preamble =
     \\#include <stdio.h>
     \\#include <string.h>
     \\#ifndef YYLMAX
-    \\#define YYLMAX 8192
+    \\#define YYLMAX 200
     \\#endif
     \\#define INITIAL 0
-    \\static int yysvec[129], *yybgin=yysvec+1;
+    \\static int yysvec[129], *yybgin=yysvec+1, *yyestate=yysvec+1;
     \\#define BEGIN yybgin = yysvec + 1 +
-    \\#define YYSTATE ((int)(yybgin-yysvec-1))
-    \\#define ECHO fwrite(yytext,1,yyleng,yyout)
-    \\#define yymore() (yy_more=1)
+    \\#define YYSTATE (yyestate-yysvec-1)
+    \\#define ECHO fprintf(yyout,"%s",yytext)
+    \\#define yymore() (yymorfg=1)
     \\#define REJECT goto yy_reject
-    \\#define NLSTATE (yyprevious='\n')
+    \\#define YYNEWLINE 10
+    \\#define NLSTATE (yyprevious=YYNEWLINE)
+    \\#define output(c) putc(c,yyout)
+    \\typedef unsigned char Uchar;
     \\FILE *yyin, *yyout;
     \\char yytext[YYLMAX+1];
     \\int yyleng, yylineno=1, yyprevious='\n';
-    \\static int yy_more, yy_push;
-    \\static unsigned char yy_saved[YYLMAX];
+    \\int yymorfg, yytchar;
+    \\Uchar yysbuf[YYLMAX], *yysptr=yysbuf;
     \\int yywrap(void);
     \\static int yy_input(void) {
-    \\    int ch=yy_push ? yy_saved[--yy_push] : fgetc(yyin);
-    \\    if(ch=='\n') yylineno++;
-    \\    return ch;
+    \\    yytchar=yysptr>yysbuf ? *--yysptr : fgetc(yyin);
+    \\    if(yytchar=='\n') yylineno++;
+    \\    return yytchar==EOF ? 0 : yytchar;
     \\}
     \\static void yy_unput(int ch) {
-    \\    if(ch==EOF || yy_push>=YYLMAX) return;
+    \\    if(yysptr>=yysbuf+YYLMAX) return;
+    \\    yytchar=ch;
     \\    if(ch=='\n') yylineno--;
-    \\    yy_saved[yy_push++]=(unsigned char)ch;
+    \\    *yysptr++=(Uchar)ch;
     \\}
     \\#define input() yy_input()
     \\#define unput(c) yy_unput(c)
@@ -560,6 +568,9 @@ const preamble =
 ;
 const scanner_start =
     \\/* After the user declarations, which can replace input and unput. */
+    \\int yyinput(void) { if(!yyin) yyin=stdin; return input(); }
+    \\void yyoutput(int c) { if(!yyout) yyout=stdout; output(c); }
+    \\void yyunput(int c) { unput(c); }
     \\static void yyless(int n) {
     \\    if(n<0 || n>yyleng) return;
     \\    while(yyleng>n) unput((unsigned char)yytext[--yyleng]);
@@ -600,18 +611,18 @@ const scanner_start =
     \\int yylex(void) {
     \\    static int yy_a[YY_NODES],yy_b[YY_NODES];
     \\    int yy_i,yy_ch,yy_n,yy_m,yy_best,yy_end,yy_base;
-    \\    int yy_limit,yy_skipped,yy_full,yy_prev,yy_mode;
+    \\    int yy_limit,yy_skipped,yy_full,yy_prev,yy_mode,yy_canread;
     \\    if(!yyin) yyin=stdin;
     \\    if(!yyout) yyout=stdout;
     \\
 ;
 const scanner_loop =
     \\    for(;;) {
-    \\        yy_base=yy_more ? yyleng : 0;
+    \\        yy_base=yymorfg ? yyleng : 0;
     \\        yy_limit=YYLMAX+1; yy_skipped=0;
-    \\        yy_prev=yyprevious; yy_mode=YYSTATE/2;
+    \\        yyestate=yybgin; yy_prev=yyprevious; yy_mode=(int)YYSTATE/2;
     \\yy_retry:
-    \\        yyleng=yy_base; yy_more=0; yy_n=0;
+    \\        yyleng=yy_base; yymorfg=0; yy_n=0;
     \\        for(yy_i=0;yy_i<YY_RULES;yy_i++) {
     \\            const struct yyentry *r=&yyentries[yy_i];
     \\            if((r->mask & (1ULL << (yy_mode&63))) && (!r->bol || yy_prev=='\n')) {
@@ -620,20 +631,26 @@ const scanner_loop =
     \\        }
     \\        yy_best=0; yy_end=yy_base+1; yy_full=yy_base;
     \\        for(;;) {
+    \\            yy_canread=0;
     \\            yy_n=yy_closure(yy_a,yy_b,yy_n);
     \\            for(yy_i=0;yy_i<yy_n;yy_i++) {
     \\                int pc=yy_a[yy_i],id=-yynodes[pc].next;
     \\                int end=yy_tag[pc]==1 ? yyleng : yy_tag[pc]-2;
+    \\                if(id<=0 && yynodes[pc].branch==-1) yy_canread=1;
     \\                if(id<=0 || end<=yy_base) continue;
     \\                if(yyleng==yy_limit && id<=yy_skipped) continue;
     \\                if(yyleng>yy_full || id<yy_best) {
     \\                    yy_best=id; yy_end=end; yy_full=yyleng;
     \\                }
     \\            }
-    \\            if((!yy_n && yyleng>yy_base) || yyleng==yy_limit) break;
+    \\            if((!yy_canread && yyleng>yy_base) || yyleng==yy_limit) break;
     \\            if(yyleng==YYLMAX) { fputs("lex: token too long\n",stderr); return 0; }
     \\            yy_ch=input();
-    \\            if(yy_ch<0) break;
+    \\            /* Preserve the zero sentinel for input() after a match. */
+    \\            if(yy_ch<=0) {
+    \\                if(yyleng>yy_base) yytext[yyleng++]=0;
+    \\                break;
+    \\            }
     \\            yy_ch=(unsigned char)yy_ch;
     \\            yytext[yyleng++]=(char)yy_ch;
     \\            yy_m=0;
@@ -646,13 +663,13 @@ const scanner_loop =
     \\            }
     \\            yy_n=yy_m;
     \\        }
-    \\        if(yyleng==yy_base) { if(yywrap()) return 0; continue; }
+    \\        if(yyleng==yy_base) { yysptr=yysbuf; if(yywrap()) return 0; continue; }
     \\        yyless(yy_end);
     \\        switch(yy_best) {
     \\
 ;
 const scanner_end =
-    \\        default: ECHO; break;
+    \\        default: output((Uchar)yytext[yy_base]); break;
     \\        }
     \\        continue;
     \\yy_reject:
