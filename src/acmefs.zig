@@ -2495,6 +2495,8 @@ const Command = struct {
         job.env = try parent.clone(a);
         for ([_]Str{ "acmeaddr", "winid", "samfile", "%" }) |key| _ = job.env.swapRemove(key);
         if (chord_address) |value| try job.env.put("acmeaddr", value);
+        // exec.c exports the numeric sentinel when no window is active.
+        if (context == .header and owner == null) try job.env.put("winid", "0");
         const cwd = try std.process.currentPathAlloc(h.io, a);
         job.dir = if (directory) |dir| try std.fs.path.resolve(a, &.{ cwd, dir }) else cwd;
         if (owner) |w| {
@@ -4560,6 +4562,15 @@ const View = struct {
             // includename falls back to the spelling between the brackets,
             // relative to Acme's working directory, not the source file.
             if (try v.lookupExists(name)) return try a.dupe(u8, name);
+            return null;
+        }
+        // dirname on a row or column tag only cleans the spelling.
+        // Chorded arguments retain relative paths until openfile.
+        if (w == null and !std.fs.path.isAbsolute(name)) {
+            const buf = try a.dupe(u8, name);
+            defer a.free(buf);
+            const clean = @import("path.zig").cleanname(buf);
+            if (try v.lookupExists(clean)) return try a.dupe(u8, clean);
             return null;
         }
         const path = try v.editPath(w, a, name);
@@ -6705,10 +6716,12 @@ const View = struct {
         const sep = addressSeparator(needle);
         const file = needle[0 .. sep orelse needle.len];
         if (file.len == 0) return;
-        if (v.existingPath(file)) |other| {
+        const name = try v.resolvedPath(null, file, false) orelse return;
+        defer v.host.a.free(name);
+        if (v.existingPath(name)) |other| {
             v.activate(other.id);
         } else {
-            const path = try v.resolvedPath(null, file, false) orelse return;
+            const path = try v.editPath(null, v.host.a, name);
             defer v.host.a.free(path);
             _ = try v.openPathFrom(path, null, v.selected, false);
         }
@@ -11980,6 +11993,39 @@ test "Acme 2-1 expands an empty body dot and passes tag selections without an ad
     try t.expectEqualStrings("", value.location);
     w.tag_dot = zero;
     try t.expectError(error.SelectionChanged, tag.resolve(&v));
+}
+
+test "Acme 2-1 header arguments keep relative paths without a body address" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("one");
+    try w.doc.body.appendSlice(a, "echo\n");
+    w.readers = 1;
+    for (0..2) |i| {
+        try h.headers[i].init(a, "./src/utf.zig:2");
+        h.headers[i].dot = .{ .start = 3, .end = 3 };
+        v.selection_header = i;
+        try v.actionWithArg(w, 'X', .{ .start = 1, .end = 1 }, false, View.Argument.capture(&v, w));
+        try t.expectEqualStrings("MX1 1 10 0 \nMX0 4 0 4 echo\nMX0 0 0 11 src/utf.zig\nMX0 0 0 0 \n", w.events.items);
+        w.events.clearRetainingCapacity();
+    }
+}
+
+test "Acme external header commands export winid zero without an active window" {
+    const t = std.testing;
+    const a = t.allocator;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("winid", "inherited");
+    var h = Host{ .io = t.io, .a = a, .user = "test", .command_env = &env };
+    defer h.deinit();
+    const job = try Command.prepare(&h, null, "echo", null, null, null, .header, &.{}, null);
+    defer job.discard();
+    try t.expectEqualStrings("0", job.env.get("winid").?);
+    try t.expect(job.env.get("samfile") == null);
 }
 
 test "Acme 2-1 passes resolved filenames with addresses in the original rune range" {
