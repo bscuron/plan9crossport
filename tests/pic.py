@@ -271,6 +271,24 @@ with tempfile.TemporaryDirectory() as tmp:
     Path(tmp, "nested").write_text('copy "bad"\nprint 7\n')
     Path(tmp, "bad_eof").write_text('copy "missing"\n')
     Path(tmp, "nested_eof").write_text('print 2\ncopy "bad_eof"\n')
+    # The first diagnostic consumes a physical line. A copied file then
+    # resumes after the corresponding template row, even if it was blank.
+    for i, data in enumerate(("0\n2\n3\n4\n", "0\n\n3\n", "0\n2\n", "0\n", "2\n0\n", "1\n\n0\n",
+                              "0\n2\nEND\nprint 8\n", "0\nEND\nprint 8\n",
+                              "0\nEND\n3\nEND\nprint 8\n", "0\nEND\n3\n4\n")):
+        Path(tmp, f"rows{i}").write_text(data)
+        for template in ("print 1/$1", "print $1/0", "circle rad $1", "print 1/$1;print 42"):
+            documents.append(f'before\n.PS\ncopy "rows{i}" thru {{{template}}} until "END"\nprint 4\n.PE\nafter\n')
+    for i, case in enumerate((
+        "print 1/0 + 7", "print 1/0; print 10", "define val {0}\nprint 3/val + 7",
+        "print 1/0\nprint 8\nprint 3/0\nprint 6",
+        'define bad {print $1/0}\ncopy thru bad until "END"\n4\nEND',
+        'copy thru {print $1/0} until "END"\n1\n2\n3\nEND',
+        'copy thru {circle rad $1} until "END"\n0\n2\n3\nEND',
+        'copy thru {print $1} until "END"\n1/0\n2\n3\nEND',
+    )):
+        Path(tmp, f"recover{i}").write_text(f"print 1\n{case}\nprint 8\nprint 7\n")
+        documents.append(f'before\n.PS\ncopy "recover{i}"\nprint 4\n.PE\nafter\n')
     for name in ("pic", "svgpic", "tpic"):
         # Only tpic bounds the result of sprintgen with snprintf.
         extra = ['.PS\nprint sprintf("%1000g",2)\n.PE\n'] if name == "tpic" else [

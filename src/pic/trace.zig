@@ -10,6 +10,7 @@ pub const Origin = struct {
     resume_at: ?usize = null,
 };
 
+pub const Thru = struct { text: Str, until: ?Str, history: History, first: usize };
 pub const Trace = struct {
     const Change = struct {
         expanded: usize,
@@ -19,6 +20,7 @@ pub const Trace = struct {
         // A macro occupies a span of output but a single point in the
         // caller's input, just after the invocation.
         replacement_end: ?usize = null,
+        thru: ?*const Thru = null,
     };
     history: ?*History = null,
     changes: std.ArrayList(Change) = .empty,
@@ -63,6 +65,34 @@ pub const Trace = struct {
             if (event.expanded > through) break;
             if (event.directive) |line| try out.print(".lf {d} {s}\n", .{ line, event.origin.file });
         }
+    }
+
+    // At EOF fgets leaves the diagnostic buffer intact. The scanner read
+    // the template delimiter twice, then returned an extra newline between
+    // each pair of pushed rows.
+    pub fn thruHistory(t: Trace, thru: *const Thru, expanded: Str, consumed: usize) History {
+        var history = thru.history;
+        var previous = thru.first;
+        for (t.changes.items) |event| {
+            if (event.expanded >= consumed) break;
+            if (event.thru != thru) continue;
+            const lines = std.mem.countScalar(u8, event.origin.input[previous..event.offset], '\n');
+            for (0..lines) |_| history.add("\n");
+            previous = event.offset;
+            history.add(expanded[event.expanded..@min(event.replacement_end.?, consumed)]);
+        }
+        return history;
+    }
+
+    // eprint reads one physical line for its context. A thru template can
+    // turn that line into many bytes, or no bytes for a blank line.
+    pub fn afterRow(t: Trace, thru: *const Thru, consumed: usize, physical_end: usize) usize {
+        for (t.changes.items) |event| {
+            if (event.expanded < consumed or event.thru != thru) continue;
+            if (event.offset >= physical_end) break;
+            return event.replacement_end.?;
+        }
+        return consumed;
     }
 
     pub fn locate(t: Trace, position: *usize) ?Change {

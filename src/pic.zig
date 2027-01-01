@@ -34,6 +34,15 @@ const Context = struct {
         return error.PictureFailed;
     }
 
+    fn recoverStatements(drawing: *layout.Layout, text: Str) !bool {
+        var input = layout.Lexer{ .rest = text };
+        drawing.parse(&input, 0) catch |err| switch (err) {
+            error.PictureWarning, error.Syntax, error.UnknownStatement => return false,
+            else => return err,
+        };
+        return true;
+    }
+
     fn process(c: *Context, source: Str, path_name: Str, depth: usize) anyerror!void {
         var name = path_name;
         if (depth >= 32) return error.IncludeDepth;
@@ -92,6 +101,7 @@ const Context = struct {
             defer c.format_args = drawing.format_args;
             while (true) {
                 drawing.parse(&l, 0) catch |err| {
+                    if (drawing.recovering and (err == error.PictureWarning or err == error.Syntax or err == error.UnknownStatement)) break;
                     // A warning can discard a closing parenthesis or the
                     // rest of a coordinate pair. Keep the original diagnostic.
                     if (err != error.PictureWarning and !(err == error.Syntax and drawing.warning_input != null)) return err;
@@ -103,9 +113,8 @@ const Context = struct {
                     // eprint consumes the rest of that physical input line,
                     // then the injected .PE returns control to the roff reader.
                     const pushed_newline = drawing.warning_lookahead == .character and std.mem.startsWith(u8, l.rest, "\n");
-                    if (drawing.warning_lookahead == .token) _ = l.take() else if (pushed_newline) {
-                        l.rest = l.rest[1..];
-                    }
+                    const lookahead = if (drawing.warning_lookahead == .token) l.take() else "";
+                    if (pushed_newline) l.rest = l.rest[1..];
                     drawing.warning_lookahead = .token;
                     // Locate the terminator itself, before any return from copy.
                     const consumed = expanded.len - l.rest.len;
@@ -119,7 +128,9 @@ const Context = struct {
                     const tail = if (origin.resume_at != null) origin.input[offset..] else body[offset..];
                     c.history = history;
                     if (origin.resume_at) |pos| c.history.add(body[0..pos]);
-                    if (change != null and change.?.replacement_end != null) {
+                    if (tail.len == 0 and change != null and change.?.thru != null) {
+                        c.history = trace.thruHistory(change.?.thru.?, expanded, consumed);
+                    } else if (change != null and change.?.replacement_end != null) {
                         // The scanner remembers both a macro invocation and
                         // its replacement. A thru row contributes just the
                         // expanded template. Recovery still uses the file.
@@ -136,9 +147,23 @@ const Context = struct {
                     c.warnings +|= 1;
                     const skip = @min(std.mem.sliceTo(tail, '\n').len + 1, tail.len, 199);
                     if (origin.resume_at != null) {
-                        // .PE in a copied file is ignored. Keep parsing the
-                        // remaining statements, including print and .lf.
-                        l.rest = l.rest[@min(skip, l.rest.len)..];
+                        // An injected .PE is ignored in a copy. Only a
+                        // complete statement can resume parsing, and yyerror
+                        // suppresses later warnings in this picture.
+                        if (lookahead.len != 0 and !std.mem.eql(u8, lookahead, ";")) break;
+                        drawing.recovering = true;
+                        if (change.?.thru) |thru| {
+                            // The physical line read by eprint is already
+                            // ahead of any pending statements in this row.
+                            const row_end = change.?.replacement_end.?;
+                            if (row_end > consumed and !try recoverStatements(&drawing, expanded[consumed..row_end])) break;
+                            var remaining = tail[skip..];
+                            if (try c.macros.swallowedStop(c.io, c.a, thru, tail[0..skip], &remaining)) |rows| {
+                                if (!try recoverStatements(&drawing, rows)) break;
+                                const replayed = tail.len - skip - remaining.len;
+                                l.rest = expanded[@min(expanded.len, row_end + replayed)..];
+                            } else l.rest = expanded[trace.afterRow(thru, row_end, offset + skip)..];
+                        } else l.rest = l.rest[@min(skip, l.rest.len)..];
                         continue;
                     }
                     n = at -| 1;
