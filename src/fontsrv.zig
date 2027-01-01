@@ -10,6 +10,7 @@ const mem = @import("memdraw.zig");
 const font = @import("font.zig");
 const lib = @import("lib9p.zig");
 const p = @import("ninep.zig");
+const strtol = @import("strtol.zig");
 const Msg = p.Message;
 const sizes = [_]u8{ 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 24, 28 };
 
@@ -129,12 +130,17 @@ const Path = struct {
     face: u16 = 0,
     size: u8 = 0,
     aa: bool = false,
-    lo: u21 = 0,
+    block: u35 = 0,
+
+    fn firstRune(path: Path) u32 {
+        // QRANGE uses only the low 24 bits of the field.
+        return @as(u32, @truncate(path.block & 0xffffff)) * 32;
+    }
     fn isDir(path: Path) bool {
         return @backingInt(path.kind) < 3;
     }
     fn qid(path: Path) p.Qid {
-        return .{ .kind = if (path.isDir()) 128 else 0, .path = @as(u64, @backingInt(path.kind)) | (@as(u64, path.face) << 4) | (@as(u64, path.size) << 20) | (@as(u64, @intFromBool(path.aa)) << 28) | (@as(u64, path.lo / 32) << 29) };
+        return .{ .kind = if (path.isDir()) 128 else 0, .path = @as(u64, @backingInt(path.kind)) | (@as(u64, path.face) << 4) | (@as(u64, path.size) << 20) | (@as(u64, @intFromBool(path.aa)) << 28) | (@as(u64, path.block) << 29) };
     }
     fn stat(path: Path, faces: []Face, buf: *[16]u8) p.Stat {
         const name: Str = switch (path.kind) {
@@ -142,7 +148,7 @@ const Path = struct {
             .face => faces[path.face].name,
             .size => std.fmt.bufPrint(buf, "{d}{s}", .{ path.size, if (path.aa) @as(Str, "a") else "" }) catch unreachable,
             .descriptor => "font",
-            .subfont => std.fmt.bufPrint(buf, "x{x:0>6}.bit", .{path.lo}) catch unreachable,
+            .subfont => std.fmt.bufPrint(buf, "x{x:0>6}.bit", .{path.firstRune()}) catch unreachable,
         };
         return .{ .qid = path.qid(), .name = name, .uid = "font", .gid = "font", .mode = if (path.isDir()) 0x80000000 | 0o555 else 0o444, .length = if (path.kind == .descriptor) 24 + 30 * faces[path.face].blocks.len else 0 };
     }
@@ -162,10 +168,21 @@ const Path = struct {
                 if (eq(name, f.name)) return .{ .kind = .face, .face = @intCast(i) };
             },
             .face => {
-                const aa = std.mem.endsWith(u8, name, "a");
-                const n = try std.fmt.parseInt(u8, name[0 .. name.len - @as(usize, @intFromBool(aa))], 10);
+                const parsed = strtol.signedDecimal(name);
+                const n: u32 = @truncate(parsed.value);
+                if (n == 0 or (parsed.rest.len != 0 and !eq(parsed.rest, "a"))) return error.FileNotFound;
                 try faces[path.face].load();
-                if (n != 0) return .{ .kind = .size, .face = path.face, .size = n, .aa = aa };
+                // qpath shifts the signed int before widening to vlong.
+                // Preserve bits that spill into the antialias and range fields.
+                const shifted: i32 = @bitCast(n << 20);
+                const high: u64 = @bitCast(@as(i64, shifted));
+                return .{
+                    .kind = .size,
+                    .face = path.face,
+                    .size = @truncate(n),
+                    .aa = n & 0x100 != 0 or parsed.rest.len != 0,
+                    .block = @truncate(high >> 29),
+                };
             },
             .size => {
                 var dest = path;
@@ -173,11 +190,16 @@ const Path = struct {
                     dest.kind = .descriptor;
                     return dest;
                 }
-                if (name.len == 11 and name[0] == 'x' and eq(name[7..], ".bit")) {
-                    dest.lo = try std.fmt.parseInt(u21, name[1..7], 16);
-                    dest.kind = .subfont;
-                    if (std.mem.findScalar(u21, faces[path.face].blocks, dest.lo) != null) return dest;
-                }
+                if (name.len < 11 or name[0] != 'x') return error.FileNotFound;
+                const parsed = strtol.unsignedHex(name[1..]);
+                const width = name.len - 1 - parsed.rest.len;
+                if (width < 6 or (width > 6 and name[1] == '0') or !eq(parsed.rest, ".bit")) return error.FileNotFound;
+                const lo: u32 = @truncate(parsed.value);
+                if (lo >= 0x110000 or lo % 32 != 0) return error.FileNotFound;
+                if (std.mem.findScalar(u21, faces[path.face].blocks, @intCast(lo)) == null) return error.FileNotFound;
+                dest.block +%= lo / 32;
+                dest.kind = .subfont;
+                return dest;
             },
             else => unreachable,
         }
@@ -196,7 +218,11 @@ const Path = struct {
     fn write(path: Path, faces: []Face, a: Alloc, w: *Io.Writer) !void {
         switch (path.kind) {
             .descriptor => try faces[path.face].descriptor(w, path.size),
-            .subfont => try faces[path.face].subfont(a, w, path.size, path.aa, path.lo),
+            .subfont => {
+                const lo = path.firstRune();
+                if (lo >= 0x110000 or path.size == 0) return error.BadSubfont;
+                try faces[path.face].subfont(a, w, path.size, path.aa, @intCast(lo));
+            },
             else => unreachable, // directory reads use Directory.next
         }
     }
@@ -223,7 +249,7 @@ const Directory = struct {
                 const blocks = d.faces[child.face].blocks;
                 if (i > blocks.len) return null;
                 child.kind = if (i == 0) .descriptor else .subfont;
-                if (i > 0) child.lo = blocks[i - 1];
+                if (i > 0) child.block +%= blocks[i - 1] / 32;
             },
             else => return null,
         }
@@ -504,7 +530,7 @@ pub const Generator = struct {
         var dest = Path{};
         var parts = std.mem.tokenizeScalar(u8, path, '/');
         while (parts.next()) |part| dest = try dest.walk(faces, part);
-        if (dest.kind != .descriptor) return error.BadFont;
+        if (dest.kind != .descriptor or dest.size == 0) return error.BadFont;
         const g = try a.create(Generator);
         g.* = .{ .face = &faces[dest.face], .size = dest.size, .aa = dest.aa };
         return g;
@@ -720,4 +746,43 @@ test "fontsrv fake reads concatenate header, bitmap and metrics" {
     try t.expectEqual(0, try h.dump("//Fixed/./31a/x000040.bit/.", false, &output.writer, &errors.writer));
     try t.expectEqual(0, errors.written().len);
     try t.expectEqualSlices(u8, expected.written(), output.written());
+}
+
+test "fontsrv xwalk1 uses decimal size prefixes and signed qpath packing" {
+    const t = std.testing;
+    var faces = [_]Face{.{ .name = "Face" }};
+    const face = Path{ .kind = .face };
+    for ([_]struct { Str, u64, Str }{
+        .{ "009", 0x900002, "9" },
+        .{ "+009a", 0x10900002, "9a" },
+        .{ " 11", 0xb00002, "11" },
+        .{ "256", 0x10000002, "0a" },
+        .{ "257", 0x10100002, "1a" },
+        .{ "276a", 0x11400002, "20a" },
+        .{ "513", 0x20100002, "1" },
+        .{ "-1", 0xfffffffffff00002, "255a" },
+        .{ "-8a", 0xffffffffff800002, "248a" },
+        .{ "1000", 0x3e800002, "232a" },
+        .{ "65537", 0x100002, "1" },
+    }) |case| {
+        const path = try face.walk(&faces, case[0]);
+        try t.expectEqual(case[1], path.qid().path);
+        var buf: [16]u8 = undefined;
+        try t.expectEqualStrings(case[2], path.stat(&faces, &buf).name);
+    }
+    for ([_]Str{ "12_3", "12a ", "0x10", "0", "0a" }) |name|
+        try t.expectError(error.FileNotFound, face.walk(&faces, name));
+}
+
+test "fontsrv xwalk1 validates subfont spelling after strtoul" {
+    const t = std.testing;
+    var faces = [_]Face{.{ .name = "Face", .blocks = &.{64} }};
+    const size = Path{ .kind = .size, .size = 12 };
+    for ([_]Str{ "x000040.bit", "x0x0040.bit", "x+00040.bit", "x +00040.bit", "x 00040.bit" }) |name| {
+        const path = try size.walk(&faces, name);
+        var buf: [16]u8 = undefined;
+        try t.expectEqualStrings("x000040.bit", path.stat(&faces, &buf).name);
+    }
+    for ([_]Str{ "x000_40.bit", "x0000040.bit", "x000040.BIT", "x00040.bit", "x000041.bit", "x000060.bit" }) |name|
+        try t.expectError(error.FileNotFound, size.walk(&faces, name));
 }
