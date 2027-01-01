@@ -219,6 +219,14 @@ hidden-window restoration passed on both managers.
   and the probe checks visible glyphs after 255 leading spaces.
   The Zig renderer uses PolyText8 runs like XDrawString.
 
+* Run `python3 tests/rio-fonts.py /path/to/rio` to compare menu bounds
+  and pixels with `$PLAN9/bin/rio` before and after highlighting an icon
+  label. Four missing glyphs left the Zig menu 24 pixels narrower with
+  fixed and 48 pixels narrower with variable. The C manager measured the
+  default glyph in both cases. Both now agree for fixed, variable,
+  9x15bold and lucidasans-14. The cursor font already matched. Separate
+  runs with olcursor, 5x7, 12x24 and nil2 also matched.
+
 * RIO-30 and 33. `tests/rio.sh` checks separate New commands on both
   Xvfb screens, shared desktop changes, and restart requested through
   the second screen. New no longer needs an artificial sweep for
