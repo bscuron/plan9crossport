@@ -4226,13 +4226,21 @@ const View = struct {
         return v.openPathFrom(path, v.host.get(v.focus), v.selected, false);
     }
     fn existingPath(v: *View, path: Str) ?*Window {
-        for (v.host.windows.items) |other| {
-            if (other.deleted) continue;
+        return v.namedWindow(path, false);
+    }
+    fn namedWindow(v: *View, name: Str, exact: bool) ?*Window {
+        // lookfile checks window names in column order and then follows
+        // curtext. Edit b (alltofile) only considers curtext itself.
+        const path = if (!exact and name.len > 1 and name[name.len - 1] == '/') name[0 .. name.len - 1] else name;
+        var found: ?*Window = null;
+        for (v.host.order.items) |other| {
+            if (other.deleted or (found != null and found.?.column <= other.column)) continue;
+            if (exact and (other.isdir or other.scratch() or other.doc.indexed() != other)) continue;
             const tagged = other.tag.items[0..other.name_len];
-            const existing = if (other.isdir and tagged.len > 1) tagged[0 .. tagged.len - 1] else tagged;
-            if (eq(existing, path) or (@import("builtin").os.tag == .windows and std.ascii.eqlIgnoreCase(existing, path))) return other;
+            const existing = if (!exact and other.isdir and tagged.len > 1) tagged[0 .. tagged.len - 1] else tagged;
+            if (eq(existing, path) or (!exact and @import("builtin").os.tag == .windows and std.ascii.eqlIgnoreCase(existing, path))) found = other;
         }
-        return null;
+        return if (found) |win| win.doc.indexed() else null;
     }
     fn openPathFrom(v: *View, path: Str, source: ?*Window, column: usize, allow_missing: bool) !void {
         const h = v.host;
@@ -4726,14 +4734,15 @@ const View = struct {
             else => return false,
         }
         if (line[0] == 'b') {
-            for (h.windows.items) |other| {
-                if (other.deleted or other.isdir or other.scratch()) continue;
-                if (!eq(other.tag.items[0..other.name_len], arg)) continue;
-                try v.editStatus(other, w);
-                v.activate(other.id);
-                return true;
-            }
-            return error.FileNotFound;
+            w.doc.current = w;
+            const other = v.namedWindow(arg, true) orelse {
+                try h.warn("Edit: no such file\"{s}\"\n", .{arg});
+                v.edit_reported = true;
+                return error.FileNotFound;
+            };
+            try v.editStatus(other, w);
+            v.activate(other.id);
+            return true;
         }
         if (arg.len != 0) {
             const path = try v.editPath(w, h.a, arg);
@@ -4877,7 +4886,11 @@ const View = struct {
     fn editFiles(v: *View, w: *Window, op: u8, list: Str) !void {
         const h = v.host;
         if (list.len == 0) {
-            if (op == 'B') return error.NoName;
+            if (op == 'B') {
+                try h.output(0, "Edit: no file name given\n");
+                v.edit_reported = true;
+                return error.NoName;
+            }
             return v.execute(w, "Del");
         }
         // D can remove its source window before processing the next name.
@@ -4895,16 +4908,15 @@ const View = struct {
             defer h.a.free(path);
             if (op == 'B') {
                 try v.openPathFrom(path, w, w.column, true);
+                const opened = v.activeWindow() orelse return error.NoFile;
+                v.selection_owner = opened.id;
+                v.selection_tag = false;
+                v.selection_header = null;
+                try v.reveal(opened);
             } else {
                 const wanted: Str = if (item == null) "" else path;
-                for (h.windows.items) |other| {
-                    if (other.deleted) continue;
-                    const tagged = other.tag.items[0..other.name_len];
-                    const file = if (other.isdir and tagged.len > 1) tagged[0 .. tagged.len - 1] else tagged;
-                    if (!eq(file, wanted) and !(@import("builtin").os.tag == .windows and std.ascii.eqlIgnoreCase(file, wanted))) continue;
-                    try other.control(h, if (other.readers != 0) "delete" else "del");
-                    break;
-                } else return error.FileNotFound;
+                const other = v.existingPath(wanted) orelse return error.FileNotFound;
+                try other.control(h, if (other.readers != 0) "delete" else "del");
             }
             item = names.next();
             if (item == null) break;
@@ -5031,8 +5043,17 @@ const View = struct {
         if (rename) try w.changeName(h, path);
         w.join_next = rename;
         defer w.join_next = false;
+        // e_cmd logs deletion followed by insertion at the old range
+        // end. elogapply runs those operations backwards. Points inside
+        // the deleted range land at its start, including in Zerox views.
+        const select = w.dot.start == where.end and w.dot.end == where.end;
         try w.replaceFrom(h, where, contents, 'K');
-        w.dot = .{ .start = where.start, .end = where.start + n };
+        for (w.doc.views.items) |peer| {
+            if (peer.deleted) continue;
+            if (peer.dot.start == where.start + n) peer.dot.start = where.start;
+            if (peer.dot.end == where.start + n) peer.dot.end = where.start;
+        }
+        if (select) w.dot.end = where.start + n;
         w.origin = backLines(w.doc.body.items, w.dot.start, 1);
         if (whole and (same or rename)) {
             w.doc.stamp = file.state;
@@ -5048,23 +5069,34 @@ const View = struct {
         if (v.prompt == .run) return Command.start(h, w, v.entry.items, null, null);
         if (v.prompt == .look) return search(w, v.entry.items, w.dot.end);
         if (v.prompt == .edit) {
-            const script = std.mem.trimStart(u8, v.entry.items, " \t");
+            var target = w;
+            var script = std.mem.trimStart(u8, v.entry.items, " \t");
+            // b changes curtext for the remaining lines of this Edit.
+            // Consume only leading selections before resolving addresses.
+            while (eq(commandWord(script), "b")) {
+                const end = std.mem.findScalar(u8, script, '\n') orelse break;
+                _ = try v.editFileCommand(target, std.mem.trimEnd(u8, script[0..end], "\r"));
+                target = v.activeWindow() orelse return error.NoFile;
+                script = std.mem.trimStart(u8, script[end + 1 ..], " \t");
+                if (script.len == 0) return;
+                v.prompt = .edit;
+            }
             if (script.len != 0 and (script[0] == 'B' or script[0] == 'D') and (script.len == 1 or std.ascii.isWhitespace(script[1]) or script[1] == '<')) {
                 const arg = std.mem.trimStart(u8, script[1..], " \t");
-                if (arg.len != 0 and arg[0] == '<') return Command.start(h, w, arg, null, script[0]);
-                return v.editFiles(w, script[0], arg);
+                if (arg.len != 0 and arg[0] == '<') return Command.start(h, target, arg, null, script[0]);
+                return v.editFiles(target, script[0], if (script[0] == 'B') script[1..] else arg);
             }
             // Local B2 selections and submitted GUI prompts can launch
             // filters. Event replies and the in-memory evaluator cannot.
             var arena = std.heap.ArenaAllocator.init(h.a);
             defer arena.deinit();
-            if (try @import("sam.zig").editorIO(arena.allocator(), h.a, w.doc.body.items, w.dot, v.entry.items)) |filter| {
+            if (try @import("sam.zig").editorIO(arena.allocator(), h.a, target.doc.body.items, target.dot, script)) |filter| {
                 switch (filter.command[0]) {
-                    'e', 'r', 'w' => return v.editFileIO(w, filter.where, filter.command),
-                    else => return Command.start(h, w, filter.command, filter.where, null),
+                    'e', 'r', 'w' => return v.editFileIO(target, filter.where, filter.command),
+                    else => return Command.start(h, target, filter.command, filter.where, null),
                 }
             }
-            return v.editCommand(w, v.entry.items);
+            return v.editCommand(target, script);
         }
         if (v.entry.items.len == 0) return error.BadName;
         const cwd = try std.process.currentPathAlloc(h.io, h.a);
@@ -9366,6 +9398,81 @@ test "Acme root editout collects UTF-8 names until command and 9P writer finish"
     try t.expectEqual(w, try v.current());
 }
 
+test "Acme Edit b and B select the current Zerox view and keep the source directory" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const name = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "source" });
+    defer a.free(name);
+    try tmp.dir.createDir(t.io, "sub", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "sub/file", .data = "first" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "other", .data = "second" });
+    const source = try h.create(name);
+    try v.submitLocal(source, .edit, "B sub/file other");
+    const file = h.get(2).?;
+    try t.expectEqualStrings("second", (try v.current()).doc.body.items);
+    const peer = try h.zerox(file);
+    peer.dot = .{ .start = 1, .end = 4 };
+    const command = try std.mem.concat(a, u8, &.{ "b ", try file.path() });
+    defer a.free(command);
+    try v.submitLocal(source, .edit, command);
+    try t.expectEqual(peer, try v.current());
+    try v.submitLocal(source, .edit, "B sub/file");
+    try t.expectEqual(peer.id, v.selection_owner.?);
+    try t.expectEqual(peer, try v.current());
+    try t.expectEqual(Range{ .start = 1, .end = 4 }, peer.dot);
+    try v.submitLocal(source, .edit, "b sub/file");
+    try t.expect(std.mem.endsWith(u8, h.get(h.error_window.?).?.doc.body.items, "Edit: no such file\"sub/file\"\n"));
+    const sequence = try std.mem.concat(a, u8, &.{ command, "\ne ../other" });
+    defer a.free(sequence);
+    try v.submitLocal(source, .edit, sequence);
+    try t.expectEqualStrings("second", peer.doc.body.items);
+    try t.expectEqualStrings("", source.doc.body.items);
+    try peer.history(&h, false);
+    try t.expectEqualStrings("first", peer.doc.body.items);
+    try peer.control(&h, "del");
+    try v.submitLocal(source, .edit, command);
+    try t.expectEqual(file, try v.current());
+}
+
+test "Acme Edit e adjusts each selection and only selects inserted text at the old end" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "file" });
+    defer a.free(path);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "first" });
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    defer v.entry.deinit(a);
+    const w = try h.create(path);
+    try w.getFile(&h);
+    const peer = try h.zerox(w);
+    w.dot = .{ .start = 1, .end = 3 };
+    peer.dot = .{ .start = 5, .end = 5 };
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "λ" });
+    try v.submitLocal(w, .edit, "e");
+    try t.expectEqual(zero, w.dot);
+    try t.expectEqual(zero, peer.dot);
+    peer.dot = .{ .start = 2, .end = 2 };
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "other" });
+    try v.submitLocal(peer, .edit, "e");
+    try t.expectEqual(Range{ .start = 0, .end = 5 }, peer.dot);
+    try t.expectEqual(zero, w.dot);
+    try w.history(&h, false);
+    try t.expectEqualStrings("λ", peer.doc.body.items);
+}
+
 test "Edit b f and counted u use Acme files, status marks and persistent history" {
     const t = std.testing;
     const a = t.allocator;
@@ -9424,6 +9531,7 @@ test "Acme Edit writes exact rune ranges and confirms overwrites through relativ
     try t.expectEqualStrings("ψ", try tmp.dir.readFile(t.io, "part", &buf));
     try v.submitLocal(w, .edit, "$w empty");
     try t.expectEqualStrings("", try tmp.dir.readFile(t.io, "empty", &buf));
+    w.dot = .{ .start = 2, .end = 2 };
     try v.submitLocal(w, .edit, "#1r part");
     try t.expectEqualStrings("λψψ  \nend\t", w.doc.body.items);
     try t.expectEqual(Range{ .start = 2, .end = 4 }, w.dot);
