@@ -34,87 +34,30 @@ fn baseUrl(url: Str) ?Str {
     return url[0..@max(end, slash)];
 }
 
-fn validInput(item: html.Item) bool {
-    const kind = item.attribute("type") orelse return true;
-    if (std.ascii.eqlIgnoreCase(kind, "checkbox")) return item.attribute("name") != null;
-    if (std.ascii.eqlIgnoreCase(kind, "radio")) return item.attribute("name") != null and item.attribute("value") != null;
-    if (std.ascii.eqlIgnoreCase(kind, "image")) return item.attribute("src") != null;
-    return true;
-}
-
-fn floating(item: html.Item) bool {
-    const alignment = item.attribute("align") orelse "";
-    return std.ascii.eqlIgnoreCase(alignment, "left") or std.ascii.eqlIgnoreCase(alignment, "right");
-}
-
-// libhtml collects the cell contents separately, then places the entire
-// table at its closing tag. Text outside cells stays in the parent flow.
-const Table = struct {
-    const Cell = struct {
-        output: Io.Writer.Allocating,
-        content: Render,
-    };
-    parent: *Render,
-    aligned: bool,
-    caption: bool = false,
-    cells: std.ArrayList(*Cell) = .empty,
-
-    fn beginCell(t: *Table) !*Render {
-        const parent = t.parent;
-        const cell = try parent.a.create(Cell);
-        cell.output = Io.Writer.Allocating.init(parent.a);
-        cell.content = .{ .a = parent.a, .out = &cell.output.writer, .opts = parent.opts, .anchor = parent.anchor };
-        try t.cells.append(parent.a, cell);
-        return &cell.content;
-    }
-
-    fn finish(t: Table, closed: bool) !*Render {
-        const parent = t.parent;
-        if (t.cells.items.len == 0) return parent;
-        // Floats and tables implicitly closed at EOF omit the initial break.
-        if (closed and !t.aligned) parent.newline(1);
-        for (t.cells.items) |cell| {
-            const text = cell.output.written();
-            if (text.len == 0) {
-                parent.newline(1);
-                continue;
-            }
-            if (cell.content.leading_break) parent.breaks = @min(2, parent.breaks + 1);
-            try parent.flushBreaks();
-            try parent.out.writeAll(text);
-            parent.column = cell.content.column;
-            parent.newline(1);
-        }
-        if (parent.anchor != null) {
-            try parent.link();
-            parent.newline(1);
-        } else if (closed) parent.newline(2);
-        return parent;
-    }
-};
-
+const h = html.items;
 const Render = struct {
     a: Allocator,
     out: *Io.Writer,
     opts: Options,
     column: usize = 0,
+    // The output is shared by recursive render calls. Each call resets
+    // its column counter, but consults the same trailing bytes for breaks.
+    started: bool = false,
     breaks: usize = 0,
-    pre: bool = false,
-    leading_break: bool = false,
-    anchor: ?Str = null,
-    lists: @import("htmlitems.zig").ListState = .{},
+    space: bool = false,
 
-    fn newline(r: *Render, n: usize) void {
-        r.breaks = @max(n, r.breaks);
-    }
-    fn flushBreaks(r: *Render) !void {
-        if (r.breaks == 0) return;
-        if (r.column != 0) {
-            try r.out.splatByteAll('\n', r.breaks);
-        } else r.leading_break = true;
-        r.breaks = 0;
+    fn newline(r: *Render) !void {
         r.column = 0;
+        if (!r.started or r.breaks == 2) return;
+        try r.out.writeByte('\n');
+        r.breaks += 1;
+        r.space = true;
     }
+
+    fn finish(r: *Render) !void {
+        if (r.breaks == 0) try r.newline();
+    }
+
     fn word(r: *Render, text: Str) !void {
         if (text.len == 0) return;
         var width: usize = 0;
@@ -123,151 +66,87 @@ const Render = struct {
             rest = rest[c.width..];
             width += 1;
         }
-        const spacing = std.mem.findScalar(u8, ".,:;'\") ]}>!?", text[0]) == null;
-        if (r.column > 0 and r.column + @as(usize, @intFromBool(spacing)) + width > r.opts.width) r.newline(1);
-        try r.flushBreaks();
+        // closingpunct uses strchr, comparing the low byte of a rune.
+        const first: u8 = @truncate(utf.decode(text).?.value);
+        const spacing = r.started and !r.space and first != 0 and std.mem.findScalar(u8, ".,:;'\")]}>!?", first) == null;
+        if (r.column > 0 and r.column + @as(usize, @intFromBool(spacing)) + width > r.opts.width) try r.newline();
         if (r.column > 0 and spacing) {
             try r.out.writeByte(' ');
             r.column += 1;
         }
         try r.out.writeAll(text);
         r.column += width;
+        r.started = true;
+        r.breaks = 0;
+        r.space = std.ascii.isWhitespace(text[text.len - 1]);
     }
+
     fn textRun(r: *Render, s: Str) !void {
         var start: usize = 0;
-        var i: usize = 0;
-        while (i < s.len) {
-            const c = utf.decode(s[i..]).?;
-            if (c.value == 160 or (c.value < 128 and std.ascii.isWhitespace(@intCast(c.value)))) {
+        for (s, 0..) |c, i| {
+            if (c == ' ' or c == '\n') {
                 try r.word(s[start..i]);
-                if (c.value == '\n' and r.pre) r.newline(1);
-                start = i + c.width;
+                if (c == '\n') try r.newline();
+                start = i + 1;
             }
-            i += c.width;
         }
         try r.word(s[start..]);
     }
-    fn url(r: *Render, value: Str) !Str {
-        const href = try html.decode(r.a, value, r.opts.encoding);
+
+    fn url(r: *Render, href: Str) !Str {
         const base = baseUrl(r.opts.base) orelse return href;
         if (baseUrl(href) != null) return href;
         const separator: Str = if (base[base.len - 1] == '/' or std.mem.startsWith(u8, href, "/")) "" else "/";
         return std.mem.concat(r.a, u8, &.{ base, separator, href });
     }
-    fn link(r: *Render) !void {
-        if (r.anchor) |href| {
-            r.anchor = null;
-            try r.textRun(try std.fmt.allocPrint(r.a, "[{s}]", .{try r.url(href)}));
+
+    fn items(r: *Render, doc: *const html.Docinfo, head: ?*const h.Item, inherited: usize) (Allocator.Error || Io.Writer.Error)!void {
+        r.column = 0;
+        var anchor = inherited;
+        var current = head;
+        while (current) |item| : (current = item.next) {
+            if (item.state & h.IFbrk != 0) try r.newline();
+            if (item.state & h.IFbrksp != 0) try r.newline();
+            switch (item.data) {
+                .text => |text| try r.textRun(text.s),
+                .rule => {
+                    try r.finish();
+                    try r.textRun("=======\n");
+                },
+                .image, .float => |img| {
+                    if (item.data == .float) r.column = 0;
+                    if (r.opts.links) try r.textRun(try std.fmt.allocPrint(r.a, "[image {s}]", .{try r.url(img.imsrc)}));
+                    if (item.data == .float) try r.finish();
+                },
+                .formfield => if (r.opts.links) try r.word("[formfield]"),
+                .table, .float_table => |table| {
+                    if (item.data == .float_table) r.column = 0;
+                    var cell = table.cells;
+                    while (cell) |c| : (cell = c.next) try r.items(doc, c.content, anchor);
+                    try r.finish();
+                },
+                .spacer => {},
+            }
+            if (r.opts.links and item.anchorid != 0 and item.anchorid != anchor) {
+                var link = doc.anchors;
+                while (link) |entry| : (link = entry.next) {
+                    if (entry.index == item.anchorid) {
+                        const href = if (entry.href) |value| try r.url(value) else "NULL URL";
+                        try r.textRun(try std.fmt.allocPrint(r.a, "[{s}]", .{href}));
+                        break;
+                    }
+                }
+                anchor = item.anchorid;
+            }
         }
+        try r.finish();
     }
-    fn render(root: *Render, data: Str) !void {
-        var r = root;
-        if (utf.cistrstr(data, "<meta") != null and utf.cistrstr(data, "charset=") != null) r.opts.encoding = .utf8;
-        // libhtml discards the page when the outer frameset closes.
-        // Only buffer the document when that can actually happen.
-        var pending = Io.Writer.Allocating.init(root.a);
-        const destination = root.out;
-        if (std.ascii.findIgnoreCase(data, "</frameset") != null) root.out = &pending.writer;
-        defer root.out = destination;
-        var framesets: usize = 0;
-        var scanner = html.Scanner{ .rest = data };
-        var hidden: ?Str = null;
-        var tables: std.ArrayList(Table) = .empty;
-        var form = false;
-        while (scanner.next()) |item| {
-            const end = item.kind == .end;
-            if (hidden) |name| {
-                if (end and item.is(name)) hidden = null;
-                continue;
-            }
-            if (item.kind == .text) {
-                const decoded = try html.decode(r.a, item.text, r.opts.encoding);
-                try r.textRun(decoded);
-                if (std.mem.trim(u8, decoded, " \t\r\n").len != 0) try r.link();
-                continue;
-            }
-            if (item.is("frameset")) {
-                if (!end) {
-                    framesets += 1;
-                } else if (framesets > 0) {
-                    framesets -= 1;
-                    if (framesets == 0) return;
-                }
-            } else if (item.is("table")) {
-                if (end) {
-                    if (tables.pop()) |t| r = try t.finish(true);
-                } else try tables.append(root.a, .{ .parent = r, .aligned = floating(item) });
-            } else if (item.is("tr") or item.is("td") or item.is("th")) {
-                if (tables.items.len == 0) continue;
-                const t = &tables.items[tables.items.len - 1];
-                r = if (end or item.is("tr")) t.parent else try t.beginCell();
-            } else if (item.is("caption")) {
-                if (tables.items.len == 0 or end) continue;
-                const t = &tables.items[tables.items.len - 1];
-                if (!t.caption and !item.self_closing) hidden = item.text;
-                t.caption = true;
-            } else if (item.is("script") or item.is("style") or item.is("title") or item.is("noframes")) {
-                if (!end and !item.self_closing) hidden = item.text;
-            } else if (item.is("a")) {
-                if (end) r.anchor = null else if (r.opts.links) {
-                    r.anchor = item.attribute("href");
-                }
-            } else if (item.is("img") and !end) {
-                const float = floating(item);
-                const src = item.attribute("src") orelse continue;
-                // Floating content runs through a nested render call, with
-                // its own line width but sharing the outer text buffer.
-                if (float and r.opts.links and r.breaks == 0) r.column = 0;
-                if (r.opts.links) try r.textRun(try std.fmt.allocPrint(r.a, "[image {s}]", .{try r.url(src)}));
-                try r.link();
-                if (float) r.newline(1);
-            } else if (item.is("isindex")) {
-                r.newline(2);
-                if (!end) {
-                    const prompt = item.attribute("prompt") orelse "Index search terms:";
-                    try r.textRun(try html.decode(r.a, prompt, r.opts.encoding));
-                    try r.link();
-                    if (r.opts.links) try r.word("[formfield]");
-                    r.newline(2);
-                }
-            } else if (item.is("form")) {
-                form = !end;
-                r.newline(2);
-            } else if (item.is("input") or item.is("select") or item.is("textarea")) {
-                if (!end and form) {
-                    if (!item.is("input") and !item.self_closing) hidden = item.text;
-                    if (r.opts.links and (!item.is("input") or validInput(item))) {
-                        try r.word("[formfield]");
-                        try r.link();
-                    }
-                }
-            } else if (item.is("hr")) {
-                r.newline(1);
-                if (!end) {
-                    try r.word("=======");
-                    r.newline(2);
-                }
-            } else if (item.is("ol") or item.is("ul") or item.is("dir") or item.is("menu")) {
-                if (end) _ = r.lists.leave() else r.lists.enter(item);
-                r.newline(2);
-            } else if (item.is("li")) {
-                r.newline(1);
-                if (!end) {
-                    if (try r.lists.next(r.a, item)) |marker| {
-                        try r.word(marker.text);
-                        try r.link();
-                    }
-                }
-            } else if (item.is("pre")) {
-                r.pre = !end;
-                r.newline(2);
-            } else if (item.is("p") or item.is("blockquote") or item.is("dl") or item.is("address") or (item.text.len == 2 and std.ascii.toLower(item.text[0]) == 'h' and item.text[1] >= '1' and item.text[1] <= '6')) {
-                r.newline(2);
-            } else if ((item.is("br") and !end) or item.is("center") or item.is("div") or item.is("dt") or item.is("dd")) r.newline(1);
-        }
-        while (tables.pop()) |t| r = try t.finish(false);
-        if (r.column > 0) try r.out.writeByte('\n');
-        if (root.out != destination) try destination.writeAll(pending.written());
+
+    fn render(r: *Render, data: Str) !void {
+        const encoding = if (utf.cistrstr(data, "<meta") != null and utf.cistrstr(data, "charset=") != null) html.Encoding.utf8 else r.opts.encoding;
+        var doc = try html.parsehtml(r.a, data, r.opts.base, encoding);
+        defer doc.deinit();
+        try r.items(&doc, doc.items, 0);
     }
 };
 
