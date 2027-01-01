@@ -188,6 +188,17 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     run(nine, ["fmt", "-l", "010"], b"one two three\n", output=b"one two\nthree\n")
     run(nine, ["grep", "-n", "abc"], b"abc\nxyz\n", output=b"1: abc\n")
     run(nine, ["tr", "a", "A"], b"abc\n", output=b"Abc\n")
+    (cwd / "netdb").write_bytes(
+        b"sys=one sys=one ip=192.0.2.7 gw=router\r\n"
+        b"sys=router ip=192.0.2.1\n"
+        b"ipnet=local ip=192.0.2.0 ipmask=255.255.255.0\n")
+    for key in ("sys", "ip"):
+        run(nine, ["ndbmkhash", "netdb", key])
+    run(prefix / "bin" / ("ndbquery" + ext), ["-f", "netdb", "sys", "one"],
+        output=b"sys=one sys=one ip=192.0.2.7 gw=router \n" * 2)
+    run(nine, ["ndbipquery", "-f", "netdb", "ip", "192.0.2.7", "@gw", "ipnet"],
+        output=b"gw=192.0.2.1 ipnet=local \n")
+    run(prefix / "bin" / ("ndbmkhosts" + ext), ["example", "absent.ndb"], status=1)
     (cwd / "dictionary").write_bytes(b"apple\nberry\ncherry\n")
     run(nine, ["look", "be", "dictionary"], output=b"berry\n")
     run(nine, ["delatex"], b"ab\\-lower O'Neil $$hidden$$ done\n", output=b"ablower\nO'Neil\nhidden\ndone\n")

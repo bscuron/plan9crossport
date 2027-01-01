@@ -79,6 +79,7 @@ const Source = struct {
     entries: []const Entry,
     size: usize,
     mtime: u32,
+    indexes: std.StringHashMapUnmanaged(?Index) = .empty,
 
     fn load(io: Io, a: Alloc, path: Str) !Source {
         const cwd = Io.Dir.cwd();
@@ -104,8 +105,10 @@ const Source = struct {
         return null;
     }
 
-    fn candidates(src: Source, io: Io, a: Alloc, key: Str, val: Str, out: *Io.Writer) ![]const Entry {
-        if (try src.indexFor(io, a, key)) |index| {
+    fn candidates(src: *Source, io: Io, a: Alloc, key: Str, val: Str, out: *Io.Writer) ![]const Entry {
+        const slot = try src.indexes.getOrPut(a, key);
+        if (!slot.found_existing) slot.value_ptr.* = try src.indexFor(io, a, key);
+        if (slot.value_ptr.*) |index| {
             var matches: std.ArrayList(Entry) = .empty;
             var offsets = index.lookup(val);
             while (offsets.next()) |off| {
@@ -120,11 +123,12 @@ const Source = struct {
     }
 };
 
-fn sources(io: Io, a: Alloc, path: Str, out: *Io.Writer) ![]const Source {
-    const main = try Source.load(io, a, path);
+fn sources(io: Io, a: Alloc, path: Str, out: *Io.Writer) ![]Source {
+    var main = try Source.load(io, a, path);
     var files: std.ArrayList(Source) = .empty;
+    const config = try main.candidates(io, a, "database", "", out);
     try files.append(a, main);
-    for (try main.candidates(io, a, "database", "", out)) |entry| {
+    for (config) |entry| {
         if (entry.match("database", "") == null) continue;
         for (entry.fields) |f| {
             if (!eq(f.attr, "file")) continue;
@@ -203,12 +207,14 @@ pub fn run(io: Io, gpa: Alloc, root: ?Str, argv: Args, out: *Io.Writer, ip: bool
         return 1;
     };
     if (ip) {
-        try ipQuery(a, try flatten(a, files), args, out);
+        var data = Io.Writer.Allocating.init(a);
+        try ipQuery(.{ .io = io, .a = a, .files = files, .log = out }, args, &data.writer);
+        try out.writeAll(data.written());
     } else {
         const count = if (args.len == 4) @max(0, @import("strtol.zig").atoi(args[3])) else 1;
         if (count == 0) return 0;
         const result = if (args.len >= 3) args[2] else null;
-        for (files) |file| {
+        for (files) |*file| {
             // ndbopen has already reported a missing database index.
             var discard = Io.Writer.Discarding.init(&.{});
             const log = if (eq(file.path, path.?) and eq(args[0], "database") and args[1].len == 0) &discard.writer else out;
@@ -237,10 +243,49 @@ test "ndb lookup chooses same-line values before entry defaults" {
 }
 
 const net = @import("ip.zig");
+/// libndb distinguishes names from numeric addresses before an @ lookup.
+pub fn ipattr(name: Str) Str {
+    var dot = false;
+    var alpha = false;
+    var colon = false;
+    var hex = false;
+    for (name) |c| switch (c) {
+        '0'...'9' => {},
+        'a'...'f', 'A'...'F' => hex = true,
+        'g'...'z', 'G'...'Z', '-' => alpha = true,
+        '.' => dot = true,
+        ':' => colon = true,
+        else => return "sys",
+    };
+    if (alpha) return if (dot) "dom" else "sys";
+    return if (colon or (dot and !hex)) "ip" else "sys";
+}
+
+const Lookup = struct {
+    io: Io,
+    a: Alloc,
+    files: []Source,
+    log: *Io.Writer,
+
+    fn find(db: Lookup, key: Str, value: Str, first_ip: bool) ![]const Entry {
+        var matches: std.ArrayList(Entry) = .empty;
+        for (db.files) |*file| {
+            const entries = try file.candidates(db.io, db.a, key, value, db.log);
+            for (entries) |e| {
+                const i = e.match(key, value) orelse continue;
+                if (first_ip and e.lookup(i, "ip") == null) continue;
+                try matches.append(db.a, e);
+                if (first_ip) return matches.items;
+            }
+        }
+        return matches.items;
+    }
+};
+
 const Selection = struct {
     requested: Args,
     found: []bool,
-    db: []const Entry,
+    db: Lookup,
     out: *Io.Writer,
     fn emit(s: Selection, t: Tuple, ignore: []const bool) !void {
         for (s.requested, 0..) |request, i| {
@@ -248,26 +293,27 @@ const Selection = struct {
             if (ignore[i] or !eq(if (expand) request[1..] else request, t.attr)) continue;
             s.found[i] = true;
             if (expand) {
-                _ = net.parseip(t.value) catch {
-                    for (s.db) |e| {
-                        if (e.match("sys", t.value) == null and e.match("dom", t.value) == null) continue;
+                const key = ipattr(t.value);
+                if (!eq(key, "ip")) {
+                    for (try s.db.find(key, t.value, true)) |e| {
                         for (e.fields) |field| if (eq(field.attr, "ip")) try s.out.print("{s}={s} ", .{ t.attr, field.value });
                     }
                     return;
-                };
+                }
             }
             try t.print(s.out);
             return;
         }
     }
 };
-fn ipQuery(a: Alloc, db: []const Entry, args: Args, out: *Io.Writer) !void {
+fn ipQuery(db: Lookup, args: Args, out: *Io.Writer) !void {
+    const a = db.a;
     const found = try a.alloc(bool, args.len - 2);
     @memset(found, false);
     const ignore = try a.dupe(bool, found);
     const sel = Selection{ .requested = args[2..], .found = found, .out = out, .db = db };
     var ip: ?Str = null;
-    for (db) |e| {
+    for (try db.find(args[0], args[1], false)) |e| {
         const i = e.match(args[0], args[1]) orelse continue;
         if (ip == null) ip = e.lookup(i, "ip") orelse continue;
         var first = i;
@@ -285,15 +331,15 @@ fn ipQuery(a: Alloc, db: []const Entry, args: Args, out: *Io.Writer) !void {
         var bits: usize = if (net.isv4(address)) 128 else 65;
         const min: usize = if (net.isv4(address)) 100 else 2;
         while (bits > min) : (bits -= 1) {
+            if (std.mem.indexOfScalar(bool, found, false) == null) break;
             const prefix: u8 = @intCast(bits - 1);
             if ((prefix != 64 or net.isv4(address)) and address[prefix / 8] & (@as(u8, 128) >> @intCast(prefix % 8)) == 0) continue;
             const subnet = net.maskip(address, net.mask(prefix));
-            for (db) |e| {
+            var buf: [40]u8 = undefined;
+            for (try db.find("ip", net.formatAddress(&buf, subnet), false)) |e| {
                 if (e.lookup(0, "ipnet") == null) continue;
-                const ipnet = net.parseip(e.lookup(0, "ip") orelse continue) catch continue;
-                if (!std.mem.eql(u8, &ipnet, &subnet)) continue;
-                const m = if (e.lookup(0, "ipmask")) |s| net.parseipmask(s) catch continue else net.mask(net.defmask(ipnet));
-                if (!std.mem.eql(u8, &net.maskip(address, m), &ipnet)) continue;
+                const m = if (e.lookup(0, "ipmask")) |s| net.parseipmask(s) catch continue else net.mask(net.defmask(subnet));
+                if (!std.mem.eql(u8, &net.maskip(m, net.mask(prefix)), &m)) continue;
                 @memcpy(ignore, found);
                 for (e.fields) |t| try sel.emit(t, ignore);
             }
@@ -504,4 +550,13 @@ pub fn mkdb(io: Io, gpa: Alloc, out: *Io.Writer) !u8 {
     }
     try printGroup(group.items, out);
     return 0;
+}
+
+test "ipattr treats hexadecimal-only names differently from alphabetic domains" {
+    const t = std.testing;
+    try t.expectEqualStrings("sys", ipattr("abc.def"));
+    try t.expectEqualStrings("sys", ipattr("label_1.test"));
+    try t.expectEqualStrings("dom", ipattr("a.example"));
+    try t.expectEqualStrings("ip", ipattr("2001:db8::1"));
+    try t.expectEqualStrings("ip", ipattr("192.0.2.12"));
 }

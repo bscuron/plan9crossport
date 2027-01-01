@@ -76,3 +76,36 @@ with tempfile.TemporaryDirectory() as d:
         query(large, "sys", "a", "n", "3")
         idx.write_bytes(bytes(4) + idx.read_bytes()[4:])
         query(large, "sys", "a")
+
+    hosts = Path(d) / "hosts"
+    hosts.write_text(
+        "sys=one ip=192.0.2.13 gw=router dns=some.test dns=198.51.100.1\n"
+        "sys=router ip=192.0.2.1 ip=192.0.2.2\n"
+        "sys=router ip=192.0.2.3\n"
+        "sys=some.test ip=198.51.100.10\n"
+        "dom=some.test ip=198.51.100.11\n"
+        "ipnet=v4 ip=192.0.2.0 ipmask=255.255.255.0 tag=v4\n"
+        "sys=six ip=2001:db8::4\n"
+        "ipnet=v6 ip=2001:db8:: ipmask=/64 tag=v6\n"
+    )
+    for stage in range(3):
+        if stage == 1:
+            for key in ("sys", "ip", "dom", "database"):
+                mkhash(hosts, key)
+        if stage == 2:
+            with hosts.open("ab") as f:
+                f.write(b"# comment\n" * 14000)
+            mkhash(hosts, "sys")
+            mkhash(hosts, "database")
+            # Force a stale subnet index independently of the clock.
+            ipidx = Path(f"{hosts}.ip")
+            ipidx.write_bytes(bytes(4) + ipidx.read_bytes()[4:])
+        for args in (("sys", "one", "ip", "@gw", "@dns"),
+                     ("sys", "one", "tag", "ipmask"),
+                     ("sys", "six", "ip", "tag", "ipmask"),
+                     ("ip", "192.0.2.19", "ip", "ipmask", "tag"),
+                     ("sys", "missing", "ip")):
+            params = ("ndbipquery", "-f", hosts, *args)
+            expected = run(False, *params)
+            actual = run(True, *params)
+            assert actual == expected, (stage, params, expected, actual)
