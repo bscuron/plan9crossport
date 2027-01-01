@@ -12,24 +12,17 @@ pub fn germanEnd(book: Str, start: usize) ?usize {
     return start + 2 + last;
 }
 
-// Pairs from dict/utils.c ligtab, indexed by the German overstrike.
 fn accent(mark: u21, base: u21) ?u21 {
-    var pairs: Str = switch (mark) {
-        '/' => "AÁaáCĆcćEÉeégģIÍiíıíLĹlĺNŃnńOÓoóRŔrŕSŚsśUÚuúYÝyýZŹzź",
-        '\\' => "AÀaàEÈeèIÌiìıìOÒoòUÙuù",
-        ':' => "AÄaäEËeëIÏiïOÖoöUÜuüYŸyÿ",
-        ',' => "CÇcçGĢKĶkķLĻlļNŅnņRŖrŗSŞsşTŢtţ",
-        '~' => "AÃaãIĨiĩıĩNÑnñOÕoõUŨuũ",
-        '^' => "AÂaâCĈcĉEÊeêGĜgĝHĤhĥIÎiîıîJĴjĵOÔoôSŜsŝUÛuûWŴwŵYŶyŷ",
+    const a: @import("dictdata.zig").Accent = switch (mark) {
+        '/' => .acute,
+        '\\' => .grave,
+        ':' => .umlaut,
+        ',' => .cedilla,
+        '~' => .tilde,
+        '^' => .frown,
         else => return null,
     };
-    while (utf.decode(pairs)) |key| {
-        pairs = pairs[key.width..];
-        const composed = utf.decode(pairs).?;
-        if (key.value == base) return composed.value;
-        pairs = pairs[composed.width..];
-    }
-    return null;
+    return a.compose(base);
 }
 
 const State = struct {

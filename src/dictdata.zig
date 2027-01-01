@@ -1,9 +1,9 @@
 // Dictionary catalogue and character names from Plan 9 dict/utils.c and pgw.c.
 const Str = []const u8;
-pub const Format = enum { simple, roget, pgw, slang, movie, thesaurus, world, collins, german, robert, robertv, other };
+pub const Format = enum { simple, roget, pgw, slang, movie, thesaurus, world, collins, german, robert, robertv, oed, other };
 pub const Book = struct { name: Str, desc: Str, path: Str, index: Str, format: Format };
 pub const books = [_]Book{
-    .{ .name = "oed", .desc = "Oxford English Dictionary, 2nd Ed.", .path = "oed2", .index = "oed2index", .format = .other },
+    .{ .name = "oed", .desc = "Oxford English Dictionary, 2nd Ed.", .path = "oed2", .index = "oed2index", .format = .oed },
     .{ .name = "ahd", .desc = "American Heritage Dictionary, 2nd College Ed.", .path = "ahd/DICT.DB", .index = "ahd/index", .format = .other },
     .{ .name = "pgw", .desc = "Project Gutenberg Webster Dictionary", .path = "pgw", .index = "pgwindex", .format = .pgw },
     .{ .name = "thesaurus", .desc = "Collins Thesaurus", .path = "thesaurus", .index = "thesindex", .format = .thesaurus },
@@ -622,4 +622,51 @@ pub const world = [256]u16{
     0x03a6, 0x0398, 0x03a9, 0x03b4, 0x221e, 0x00d8, 0x03b5, 0x2229,
     0x2261, 0x00b1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00f7, 0x2248,
     0x00b0, 0x2219, 0x00b7, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+};
+
+// Accent pairs from dict/utils.c ligtab, shared by Collins and OED.
+pub const Accent = enum {
+    acute,
+    grave,
+    umlaut,
+    cedilla,
+    tilde,
+    breve,
+    ring,
+    dot,
+    dot_below,
+    frown,
+    frown_below,
+    ogonek,
+    macron,
+    hacek,
+    asper,
+    lenis,
+    breve_below,
+
+    pub fn compose(a: Accent, base: u21) ?u21 {
+        const utf = @import("utf.zig");
+        var pairs: Str = switch (a) {
+            .acute => "AÁaáCĆcćEÉeégģIÍiíıíLĹlĺNŃnńOÓoóRŔrŕSŚsśUÚuúYÝyýZŹzź",
+            .grave => "AÀaàEÈeèIÌiìıìOÒoòUÙuù",
+            .umlaut => "AÄaäEËeëIÏiïOÖoöUÜuüYŸyÿ",
+            .cedilla => "CÇcçGĢKĶkķLĻlļNŅnņRŖrŗSŞsşTŢtţ",
+            .tilde => "AÃaãIĨiĩıĩNÑnñOÕoõUŨuũ",
+            .breve => "AĂaăEĔeĕGĞgğIĬiĭıĭOŎoŏUŬuŭ",
+            .ring => "AÅaåUŮuů",
+            .dot => "CĊcċEĖeėGĠgġIİLĿlŀZŻzż",
+            .frown => "AÂaâCĈcĉEÊeêGĜgĝHĤhĥIÎiîıîJĴjĵOÔoôSŜsŝUÛuûWŴwŵYŶyŷ",
+            .ogonek => "AĄaąEĘeęIĮiįıįUŲuų",
+            .macron => "AĀaāEĒeēIĪiīıīOŌoōUŪuū",
+            .hacek => "CČcčDĎdďEĚeěLĽlľNŇnňRŘrřSŠsšTŤtťZŽzž",
+            else => return null,
+        };
+        while (utf.decode(pairs)) |key| {
+            pairs = pairs[key.width..];
+            const composed = utf.decode(pairs).?;
+            if (key.value == base) return composed.value;
+            pairs = pairs[composed.width..];
+        }
+        return null;
+    }
 };
