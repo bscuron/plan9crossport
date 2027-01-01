@@ -42,6 +42,13 @@ pub fn deinit(p: *Packet) void {
     p.* = undefined;
 }
 
+/// The caller must keep bytes alive until all packet references are released.
+pub fn borrow(a: Allocator, bytes: Str) !Packet {
+    return foreign(a, bytes, .{ .context = null, .release = struct {
+        fn release(_: ?*anyopaque) void {}
+    }.release });
+}
+
 /// The release callback transfers to the packet on success. It runs once
 /// when the last range referencing the foreign bytes is discarded.
 pub fn foreign(a: Allocator, bytes: Str, f: Foreign) !Packet {

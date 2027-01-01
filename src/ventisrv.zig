@@ -5,26 +5,6 @@ const Str = []const u8;
 const vt = @import("venti.zig");
 const Score = vt.Score;
 
-const Response = struct {
-    out: *Io.Writer,
-    version: vt.Version,
-    tag: u8,
-    fn send(r: Response, op: u8, body: Str) !void {
-        try vt.putLength(r.out, r.version, 2 + body.len);
-        try r.out.writeAll(&.{ op, r.tag });
-        try r.out.writeAll(body);
-        try r.out.flush();
-    }
-    fn fail(r: Response, text: Str) !void {
-        const n = @min(text.len, 1024);
-        try vt.putLength(r.out, r.version, n + 4);
-        try r.out.writeAll(&.{ 1, r.tag });
-        try r.out.writeInt(u16, @intCast(n), .big);
-        try r.out.writeAll(text[0..n]);
-        try r.out.flush();
-    }
-};
-
 /// A synchronous Venti 02/04 service. The store implements read(link, kind,
 /// buf) ![]const u8, write(kind, data) !Score and sync() !void. A returned
 /// read slice must remain valid until the reply has been sent.
@@ -33,37 +13,23 @@ pub fn serve(a: Alloc, in: *Io.Reader, out: *Io.Writer, store: anytype, max_bloc
     conn.debug = verbose;
     try vt.vtversion(&conn);
     try vt.vtsrvhello(&conn, a);
-    const version = conn.version;
-    var packet: std.ArrayList(u8) = .empty;
-    defer packet.deinit(a);
     var data: std.ArrayList(u8) = .empty;
     defer data.deinit(a);
-    while (true) {
-        _ = in.peekByte() catch |err| if (err == error.EndOfStream) return else return err;
-        const n = try vt.getLength(in, version);
-        if (n < 2 or n > max_block +| 4096) return error.InvalidPacket;
-        const op = try in.takeByte();
-        const response = Response{ .out = out, .version = version, .tag = try in.takeByte() };
-        if (verbose) std.debug.print("venti: request {d} tag {d}, {d} bytes\n", .{ op, response.tag, n - 2 });
-        try packet.resize(a, n - 2);
-        const body = packet.items;
-        try in.readSliceAll(body);
-        switch (op) {
-            2 => try response.send(3, ""),
-            6 => return,
-            12 => {
-                if (body.len != 24 and body.len != 26) return error.InvalidPacket;
-                const link = body[0..20].*;
-                const kind = vt.fromDisk(body[20]);
+    while (try vt.vtgetreq(&conn, a, max_block +| 4096)) |request| {
+        var r = request;
+        defer r.deinit();
+        switch (r.tx.msgtype) {
+            .Tping => r.rx.msgtype = .Rping,
+            .Tread => {
+                const kind = r.tx.blocktype;
                 if (kind == vt.corrupt) {
-                    try response.fail("invalid block type");
+                    try r.fail("invalid block type");
                     continue;
                 }
-                const count = if (body.len == 24) std.mem.readInt(u16, body[22..24], .big) else std.mem.readInt(u32, body[22..26], .big);
-                const limit = if (version == .v02) @min(max_block, 65533) else max_block;
-                try data.resize(a, @min(limit, count));
-                const bytes = store.read(link, kind, data.items) catch |err| {
-                    try response.fail(switch (@as(anyerror, err)) {
+                const limit = if (conn.version == .v02) @min(max_block, 65533) else max_block;
+                try data.resize(a, @min(limit, r.tx.count));
+                const bytes = store.read(r.tx.score, kind, data.items) catch |err| {
+                    try r.fail(switch (@as(anyerror, err)) {
                         error.NotFound => "no such block",
                         error.BlockTooLarge => "read too small",
                         else => @errorName(err),
@@ -71,33 +37,44 @@ pub fn serve(a: Alloc, in: *Io.Reader, out: *Io.Writer, store: anytype, max_bloc
                     continue;
                 };
                 if (bytes.len > data.items.len) {
-                    try response.fail("read too large");
+                    try r.fail("read too large");
                     continue;
                 }
-                try response.send(13, bytes);
+                var payload = try vt.Packet.borrow(a, bytes);
+                defer payload.deinit();
+                r.rx.msgtype = .Rread;
+                r.rx.data = &payload;
+                try vt.vtrespond(&r);
+                continue;
             },
-            14 => {
-                if (body.len < 4) return error.InvalidPacket;
-                const kind = vt.fromDisk(body[0]);
-                if (kind == vt.corrupt or body.len - 4 > max_block) {
-                    try response.fail("invalid block");
+            .Twrite => {
+                const kind = r.tx.blocktype;
+                const payload = r.tx.data.?;
+                if (kind == vt.corrupt or payload.len > max_block) {
+                    try r.fail("invalid block");
                     continue;
                 }
-                const link = store.write(kind, body[4..]) catch |err| {
-                    try response.fail(if (err == error.ReadOnly) "read-only server" else @errorName(err));
+                try data.resize(a, payload.len);
+                const bytes = try payload.peek(0, data.items);
+                r.rx.msgtype = .Rwrite;
+                r.rx.score = store.write(kind, bytes) catch |err| {
+                    try r.fail(if (err == error.ReadOnly) "read-only server" else @errorName(err));
                     continue;
                 };
-                try response.send(15, &link);
             },
-            16 => {
+            .Tsync => {
                 store.sync() catch |err| {
-                    try response.fail(@errorName(err));
+                    try r.fail(@errorName(err));
                     continue;
                 };
-                try response.send(17, "");
+                r.rx.msgtype = .Rsync;
             },
-            else => try response.fail("unsupported request"),
+            else => {
+                try r.fail("unsupported request");
+                continue;
+            },
         }
+        try vt.vtrespond(&r);
     }
 }
 

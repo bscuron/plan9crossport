@@ -6,13 +6,54 @@ import subprocess as sp
 import tempfile
 
 reference = r"""
-#include <u.h>
-#include <libc.h>
-#include <thread.h>
-#include <venti.h>
+/* Access the reference server's private queue without creating a listener. */
+#include "@SERVER@"
 void threadmain(int argc, char **argv){
     VtConn *z = vtconn(0,1);
     Packet *p;
+    if(argc>1 && strcmp(argv[1],"serve")==0){
+        VtSrv srv = {0};
+        VtSconn sc = {0};
+        VtReq *r;
+        sc.ref = 1;
+        sc.c = z;
+        srv.q = _vtqalloc();
+        if(vtversion(z)<0 || vtsrvhello(z)<0)
+            threadexitsall("server");
+        while((p=vtrecv(z))!=nil){
+            r = vtmallocz(sizeof *r);
+            if(vtfcallunpack(&r->tx,p)<0){
+                packetfree(p);
+                vtfree(r);
+                continue;
+            }
+            packetfree(p);
+            if(r->tx.msgtype==VtTgoodbye){
+                vtfree(r);
+                break;
+            }
+            r->rx.tag = r->tx.tag;
+            r->sc = &sc;
+            scincref(&sc);
+            _vtqsend(srv.q,r);
+            r = vtgetreq(&srv);
+            r->rx.msgtype = r->tx.msgtype+1;
+            if(r->tx.msgtype==VtTwrite)
+                packetsha1(r->tx.data,r->rx.score);
+            if(r->tx.msgtype==VtTread){
+                if(r->tx.count<3){
+                    r->rx.msgtype = VtRerror;
+                    r->rx.error = vtstrdup("read too small");
+                }else{
+                    r->rx.data = packetalloc();
+                    packetappend(r->rx.data,(uchar*)"abc",3);
+                }
+            }
+            vtrespond(r);
+        }
+        _vtqdecref(srv.q);
+        threadexitsall(nil);
+    }
     if(argc>1 && strcmp(argv[1],"blocks")==0){
         uchar buf[16], link[VtScoreSize], other[VtScoreSize];
         if(vtconnect(z)<0)
@@ -64,6 +105,19 @@ pub fn main(init: std.process.Init) !void {
     var out = std.Io.File.stdout().writerStreaming(init.io,&wb);
     var conn = vt.vtconn(&in.interface,&out.interface);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len>1 and std.mem.eql(u8,args[1],"serve")) {
+        const Store = struct {
+            pub fn write(_: @This(), _: u8, bytes: []const u8) !vt.Score {
+                return vt.score(bytes);
+            }
+            pub fn read(_: @This(), _: vt.Score, _: u8, buf: []u8) ![]const u8 {
+                if (buf.len<3) return error.BlockTooLarge;
+                return "abc";
+            }
+            pub fn sync(_: @This()) !void {}
+        };
+        return @import("plan9").serveVenti(init.gpa,&in.interface,&out.interface,Store{},65535,false);
+    }
     if (args.len>1 and std.mem.eql(u8,args[1],"blocks")) {
         const a = init.gpa;
         try vt.vtconnect(&conn,a);
@@ -116,7 +170,7 @@ def fixture(version, line, payload, tag=0, extra=b""):
 plan9 = Path(os.environ.get("PLAN9", "../plan9port")).resolve()
 with tempfile.TemporaryDirectory() as name:
     tmp = Path(name)
-    (tmp / "check.c").write_text(reference)
+    (tmp / "check.c").write_text(reference.replace("@SERVER@", str(plan9 / "src/libventi/server.c")))
     (tmp / "probe.zig").write_text(probe)
     env = dict(os.environ, PLAN9=str(plan9))
     sp.run([plan9 / "bin/9c", "check.c"], cwd=tmp, env=env, check=True)
@@ -165,6 +219,17 @@ with tempfile.TemporaryDirectory() as name:
                     assert result.stderr == b"sid", (exe, result.stderr)
                 results.append(result.stdout)
             assert results[0] == results[1], (args, results)
+        # Unknown, truncated and trailing-data calls must not desynchronize the next valid request.
+        read = b"\x0c\x81" + bytes(20) + b"\x0d\0"
+        requests = [b"", b"\x01", b"\xfe\x08", b"\x02\x03extra", b"\x02\x82", read,
+                    read + b"\0\x02", b"\x0e\x01\x0d\0\0\0" + bytes(range(256)) * 48,
+                    read + b"\0\0\0\x03", b"\x10\xff", b"\x06\x09", b"\x02\x89"]
+        data = fixture(version, b"venti-" + version, requests[0])
+        data += b"".join(frame(version, msg) for msg in requests[1:])
+        results = [sp.check_output([tmp / exe, "serve"], cwd=tmp, input=data, timeout=5)
+                   for exe in ("check", "probe")]
+        assert results[0] == results[1] and results[0].endswith(frame(version, b"\x11\xff")), results
+
         written = b"\x0f\0" + hashlib.sha1(b"abc").digest()
         read = b"\x0d\0abc"
         for i, replies in enumerate([

@@ -591,6 +591,70 @@ pub fn vtsrvhello(z: *VtConn, a: Alloc) !void {
     try vtsend(z, &reply);
 }
 
+/// One request on a synchronous server connection. vtrespond consumes both
+/// calls. Call deinit when abandoning a request without sending a reply.
+pub const VtReq = struct {
+    tx: VtFcall,
+    rx: VtFcall,
+    conn: ?*VtConn,
+    allocator: Alloc,
+
+    pub fn deinit(r: *VtReq) void {
+        vtfcallclear(&r.tx);
+        vtfcallclear(&r.rx);
+        r.conn = null;
+    }
+
+    pub fn fail(r: *VtReq, text: Str) !void {
+        r.rx.msgtype = .Rerror;
+        r.rx.@"error" = text[0..@min(text.len, 1024)];
+        try vtrespond(r);
+    }
+};
+
+/// Like libventi's connproc, discard malformed calls at frame boundaries
+/// and do not deliver Tgoodbye to the service.
+pub fn vtgetreq(z: *VtConn, a: Alloc, max_packet: usize) !?VtReq {
+    if (z.state != .connected) return error.NotConnected;
+    while (true) {
+        _ = z.in.peekByte() catch |err| {
+            vthangup(z);
+            if (err == error.EndOfStream) return null;
+            return err;
+        };
+        var frame = try vtrecv(z, a, max_packet);
+        defer frame.deinit();
+        const n = frame.len;
+        var tx = vtfcallunpack(&frame) catch |err| switch (err) {
+            error.BadPacketSize, error.BadPacket, error.UnknownPacketType => continue,
+            else => return err,
+        };
+        if (z.debug) std.debug.print("venti: request {d} tag {d}, {d} bytes\n", .{ @backingInt(tx.msgtype), tx.tag, n - 2 });
+        if (tx.msgtype == .Tgoodbye) {
+            vtfcallclear(&tx);
+            vthangup(z);
+            return null;
+        }
+        return .{
+            .tx = tx,
+            .rx = .{ .msgtype = @fromBackingInt(0), .tag = tx.tag },
+            .conn = z,
+            .allocator = a,
+        };
+    }
+}
+
+pub fn vtrespond(r: *VtReq) !void {
+    const conn = r.conn orelse return error.AlreadyResponded;
+    defer r.deinit();
+    if (r.rx.tag != r.tx.tag) return error.InvalidTag;
+    if (r.rx.msgtype != .Rerror and @backingInt(r.rx.msgtype) != @backingInt(r.tx.msgtype) + 1)
+        return error.InvalidReply;
+    var frame = try vtfcallpack(r.allocator, &r.rx);
+    defer frame.deinit();
+    try vtsend(conn, &frame);
+}
+
 /// Single-outstanding RPCs always receive the first free tag (zero).
 /// Replace the header rather than writing into shared packet fragments.
 pub fn vtrpc(z: *VtConn, a: Alloc, p: *Packet, max_reply: usize) !Packet {
@@ -692,10 +756,7 @@ pub fn vtwritepacket(z: ?*VtConn, kind: u8, data: *Packet) !Score {
 }
 
 pub fn vtwrite(z: ?*VtConn, a: Alloc, kind: u8, bytes: Str) !Score {
-    // The synchronous call cannot retain a reference to the caller's slice.
-    var data = try Packet.foreign(a, bytes, .{ .context = null, .release = struct {
-        fn release(_: ?*anyopaque) void {}
-    }.release });
+    var data = try Packet.borrow(a, bytes);
     defer data.deinit();
     return vtwritepacket(z, kind, &data);
 }
@@ -1537,4 +1598,32 @@ test "Venti block transfers avoid empty requests and preserve buffers on rejecte
     try t.expectError(error.ScoreMismatch, vtread(&conn, t.allocator, score("abc"), data_type, &data));
     try t.expectError(error.InvalidReply, vtread(&conn, t.allocator, score("abc"), data_type, &data));
     try t.expectEqualStrings("!!!", &data);
+}
+
+test "Venti server validates reply tags and types and consumes malformed packets" {
+    const t = std.testing;
+    var in = Io.Reader.fixed("venti-02\n" ++
+        "\x00\x03\x02\x01x\x00\x02\x02\x02" ++
+        "\x00\x07\x0e\x03\x0d\x00\x00\x00x" ++
+        "\x00\x02\x10\x04\x00\x02\x06\x05\x00\x02\x02\x06");
+    var bytes: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&bytes);
+    var conn = vtconn(&in, &out);
+    try vtversion(&conn);
+    var ping = (try vtgetreq(&conn, t.allocator, 32)).?;
+    try t.expectEqual(2, ping.rx.tag);
+    ping.rx.tag = 1;
+    ping.rx.msgtype = .Rping;
+    try t.expectError(error.InvalidTag, vtrespond(&ping));
+    try t.expectError(error.AlreadyResponded, vtrespond(&ping));
+    var write = (try vtgetreq(&conn, t.allocator, 32)).?;
+    write.rx.msgtype = .Rsync;
+    try t.expectError(error.InvalidReply, vtrespond(&write));
+    try t.expect(write.tx.data == null);
+    var sync = (try vtgetreq(&conn, t.allocator, 32)).?;
+    try sync.fail("closed");
+    try t.expectEqualStrings("venti-04:02-libventi\n\x00\x0a\x01\x04\x00\x06closed", out.buffered());
+    try t.expect(try vtgetreq(&conn, t.allocator, 32) == null);
+    try t.expect(conn.state == .closed);
+    try t.expectEqual(4, in.bufferedLen());
 }
