@@ -43,6 +43,7 @@ pub const serveVenti = @import("ventisrv.zig").serve;
 pub const venti = @import("venti.zig");
 pub const flate = @import("flate.zig");
 pub const utf = @import("utf.zig");
+pub const calendar = @import("calendar.zig");
 pub const lib9p = @import("lib9p.zig");
 pub const post9p = @import("post9p.zig");
 pub const ninep = @import("ninep.zig");

@@ -342,3 +342,44 @@ test "lib9 Fcall and directory diagnostic formats" {
     try compareFcall(.{ .kind = .Rread, .data = &@as([90]u8, @splat(0xff)) });
     try compareFcall(.{ .kind = .Rerror, .ename = &@as([600]u8, @splat('a')) });
 }
+
+const CTm = extern struct {
+    sec: c_int,
+    min: c_int,
+    hour: c_int,
+    mday: c_int,
+    mon: c_int,
+    year: c_int,
+    wday: c_int,
+    yday: c_int,
+    zone: [4]u8,
+    tzoff: c_int,
+};
+extern fn p9gmtime(c_long) *CTm;
+extern fn p9localtime(c_long) *CTm;
+extern fn p9asctime(*CTm) Cstr;
+extern fn p9ctime(c_long) Cstr;
+extern fn p9tm2sec(*CTm) c_long;
+
+test "lib9 GMT, local wall time, date strings and reverse conversions" {
+    const cal = p9.calendar;
+    const path = if (std.c.getenv("timezone")) |p| std.mem.span(p) else null;
+    for ([_]c_long{ -2208988800, -86401, -1, 0, 1, 86400, 951782400, 978307199, 1234567890, 1583650799, 1583650800, 1583650801, 1604210399, 1604210400, 1604210401, 1700000000, 2000000000 }) |stamp| {
+        for ([_]bool{ false, true }) |local| {
+            var expected = if (local) p9localtime(stamp).* else p9gmtime(stamp).*;
+            var actual = if (local) cal.localtime(t.io, path, stamp) else cal.gmtime(stamp);
+            inline for (.{ "sec", "min", "hour", "mday", "mon", "year", "wday", "yday" }) |key| {
+                try t.expectEqual(@field(expected, key), @field(actual, key));
+            }
+            try t.expectEqualSlices(u8, &expected.zone, &actual.zone);
+            var buf: [30]u8 = undefined;
+            try t.expectEqualStrings(std.mem.span(p9asctime(&expected)), cal.asctime(&buf, actual));
+            try t.expectEqual(p9tm2sec(&expected), try cal.tm2sec(t.io, path, actual));
+            expected.mday = 0;
+            actual.mday = 0;
+            try t.expectEqual(p9tm2sec(&expected), try cal.tm2sec(t.io, path, actual));
+        }
+        var buf: [30]u8 = undefined;
+        try t.expectEqualStrings(std.mem.span(p9ctime(stamp)), cal.ctime(t.io, path, &buf, stamp));
+    }
+}

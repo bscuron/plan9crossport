@@ -12,17 +12,29 @@ pub const Zone = struct {
     name: [3]u8 = "GMT".*,
 
     pub fn local(io: Io, path: ?Str, seconds: i64) Zone {
+        return resolve(io, path, seconds, false);
+    }
+    fn resolve(io: Io, path: ?Str, seconds: i64, wall: bool) Zone {
         if (@import("builtin").os.tag == .windows and path == null) {
             const zone = @import("winzone.zig").localTime(seconds) orelse return .{};
+            if (wall) return local(io, path, seconds -| zone.offset);
             return .{ .offset = zone.offset, .name = zone.name };
         }
         var buf: [65536]u8 = undefined;
         const data = Io.Dir.cwd().readFile(io, path orelse "/etc/localtime", &buf) catch return .{};
-        return lookup(data, seconds);
+        return lookupTime(data, seconds, wall);
     }
 
     // Like lib9, use the initial block of 32-bit transitions in TZif v1 and v2.
     pub fn lookup(data: Str, seconds: i64) Zone {
+        return lookupTime(data, seconds, false);
+    }
+
+    fn transition(data: Str, i: usize) i64 {
+        return @max(0, std.mem.readInt(i32, data[44 + 4 * i ..][0..4], .big));
+    }
+
+    fn lookupTime(data: Str, seconds: i64, wall: bool) Zone {
         // lib9 gett4 maps all pre-epoch transitions to time zero.
         if (seconds < 0) return .{};
         if (data.len < 44 or !std.mem.startsWith(u8, data, "TZif") or (data[4] != 0 and data[4] != '2')) return .{};
@@ -33,8 +45,16 @@ pub const Zone = struct {
         const records = data[44 + times * 5 ..];
         if (types > records.len / 6 or chars > records.len - types * 6) return .{};
         var i: usize = 0;
-        while (i < times and std.mem.readInt(i32, data[44 + 4 * i ..][0..4], .big) <= seconds) i += 1;
+        while (i < times and transition(data, i) <= seconds) i += 1;
         if (i == 0) return .{};
+        // tm2sec starts from the unadjusted wall time, then checks the
+        // adjacent transition using the current offset and strict bounds.
+        if (wall) {
+            const initial: usize = data[44 + 4 * times + i - 1];
+            if (initial >= types) return .{};
+            const offset = std.mem.readInt(i32, records[initial * 6 ..][0..4], .big);
+            if (offset > 0 and i > 1 and transition(data, i - 1) + offset > seconds) i -= 1 else if (offset < 0 and i < times and transition(data, i) + offset < seconds) i += 1;
+        }
         const index: usize = data[44 + 4 * times + i - 1];
         if (index >= types) return .{};
         const record = records[index * 6 ..][0..6];
@@ -169,6 +189,7 @@ pub const Civil = struct {
     month: usize,
     day: u8,
     weekday: usize,
+    yearday: u9,
     time: epoch.DaySeconds,
 
     pub fn localTime(io: Io, path: ?Str, stamp: i64) Civil {
@@ -186,6 +207,7 @@ pub const Civil = struct {
             .year = @intCast(@divFloor(local, cycle) * 400 + yd.year),
             .month = md.month.numeric(),
             .day = md.day_index + 1,
+            .yearday = yd.day,
             .weekday = @intCast((within.getEpochDay().day + 4) % 7),
             .time = within.getDaySeconds(),
         };
@@ -222,22 +244,95 @@ pub fn writeDate(io: Io, zone_path: ?Str, now: i64, out: *Io.Writer) !void {
     _ = try formatDate(now, Zone.local(io, zone_path, now), out);
 }
 
-pub fn formatDate(now: i64, zone: Zone, out: *Io.Writer) !u8 {
-    const civil = Civil.fromSeconds(now, zone);
-    const label = std.mem.sliceTo(&zone.name, 0);
-    try out.print("{s} {s} {d:>2} {d:0>2}:{d:0>2}:{d:0>2} {s}", .{
-        weekdays[civil.weekday], months[civil.month - 1][0..3], civil.day, civil.time.getHoursIntoDay(), civil.time.getMinutesIntoHour(), civil.time.getSecondsIntoMinute(), label,
-    });
-    // asctime copies three bytes from zone. A shorter name puts a NUL
-    // before the year and terminates the string printed by date.
-    if (label.len == 3) {
-        // ct_numb writes the two low digits of tm.year+100 and pads with
-        // a space for values below ten, including dates before 1800.
-        const n = civil.year - 1800;
-        const tens: u8 = if (n < 10) ' ' else @intCast('0' + @rem(@divTrunc(n, 10), 10));
-        const units: u8 = @intCast('0' + @rem(n, 10));
-        try out.print(" {s}{c}{c}\n", .{ if (civil.year >= 2000) "20" else "19", tens, units });
+/// lib9 uses zero-based months and days of year, and years since 1900.
+pub const Tm = struct {
+    sec: i32 = 0,
+    min: i32 = 0,
+    hour: i32 = 0,
+    mday: i32 = 0,
+    mon: i32 = 0,
+    year: i64 = 0,
+    wday: i32 = 0,
+    yday: i32 = 0,
+    zone: [4]u8 = "GMT\x00".*,
+    tzoff: i32 = 0,
+
+    pub fn fromSeconds(stamp: i64, zone: Zone) Tm {
+        const civil = Civil.fromSeconds(stamp, zone);
+        return .{
+            .sec = civil.time.getSecondsIntoMinute(),
+            .min = civil.time.getMinutesIntoHour(),
+            .hour = civil.time.getHoursIntoDay(),
+            .mday = civil.day,
+            .mon = @intCast(civil.month - 1),
+            .year = civil.year - 1900,
+            .wday = @intCast(civil.weekday),
+            .yday = civil.yearday,
+            .zone = zone.name ++ .{0},
+            .tzoff = zone.offset,
+        };
     }
+};
+
+pub fn gmtime(stamp: i64) Tm {
+    return Tm.fromSeconds(stamp, .{});
+}
+
+pub fn localtime(io: Io, path: ?Str, stamp: i64) Tm {
+    return Tm.fromSeconds(stamp, Zone.local(io, path, stamp));
+}
+
+fn leapsThrough(year: i128) i128 {
+    return @divFloor(year, 4) - @divFloor(year, 100) + @divFloor(year, 400);
+}
+
+/// lib9 counts forward from 1970 even if the supplied year is earlier.
+/// A zero mday selects yday. Only the literal zone GMT skips local lookup.
+pub fn tm2sec(io: Io, path: ?Str, tm: Tm) !i64 {
+    const year = @as(i128, tm.year) + 1900;
+    var days: i128 = if (year > 1970) (year - 1970) * 365 + leapsThrough(year - 1) - leapsThrough(1969) else 0;
+    if (tm.mday != 0) {
+        if (tm.mon > 12) return error.InvalidMonth;
+        const lengths = [_]u8{ 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+        for (lengths[0..@intCast(@max(0, tm.mon))]) |n| days += n;
+        if (tm.mon > 1) days += leapsThrough(year) - leapsThrough(year - 1);
+        days += @as(i128, tm.mday) - 1;
+    } else days += tm.yday;
+    var seconds = days * 86400 + @as(i128, tm.hour) * 3600 + @as(i128, tm.min) * 60 + tm.sec;
+    if (!std.mem.eql(u8, std.mem.sliceTo(&tm.zone, 0), "GMT")) {
+        const stamp = std.math.cast(i64, seconds) orelse return error.Overflow;
+        seconds -= Zone.resolve(io, path, stamp, true).offset;
+    }
+    return std.math.cast(i64, @max(0, seconds)) orelse error.Overflow;
+}
+
+fn ctNumber(pair: *[2]u8, n: i64) void {
+    pair[0] = if (n < 10) ' ' else @intCast('0' + @rem(@divTrunc(n, 10), 10));
+    pair[1] = @intCast('0' + @rem(n, 10));
+}
+
+/// Copy the fixed 30-byte lib9 record, including bytes after a short zone.
+pub fn asctime(buf: *[30]u8, tm: Tm) Str {
+    buf.* = "Thu Jan 01 00:00:00 GMT 1970\n\x00".*;
+    if (tm.wday >= 0 and tm.wday < 7) @memcpy(buf[0..3], weekdays[@intCast(tm.wday)]) else @memcpy(buf[0..3], "???");
+    if (tm.mon >= 0 and tm.mon < 12) @memcpy(buf[4..7], months[@intCast(tm.mon)][0..3]) else @memcpy(buf[4..7], "???");
+    ctNumber(buf[8..10], tm.mday);
+    ctNumber(buf[11..13], @as(i64, tm.hour) + 100);
+    ctNumber(buf[14..16], @as(i64, tm.min) + 100);
+    ctNumber(buf[17..19], @as(i64, tm.sec) + 100);
+    @memcpy(buf[20..23], tm.zone[0..3]);
+    if (tm.year >= 100) @memcpy(buf[24..26], "20");
+    ctNumber(buf[26..28], tm.year +% 100);
+    return std.mem.sliceTo(buf, 0);
+}
+
+pub fn ctime(io: Io, path: ?Str, buf: *[30]u8, stamp: i64) Str {
+    return asctime(buf, localtime(io, path, stamp));
+}
+
+pub fn formatDate(now: i64, zone: Zone, out: *Io.Writer) !u8 {
+    var buf: [30]u8 = undefined;
+    try out.writeAll(asctime(&buf, Tm.fromSeconds(now, zone)));
     return 0;
 }
 
@@ -459,4 +554,18 @@ pub fn mailDate(io: Io, now: i64, out: *Io.Writer) !void {
     try out.print("{s}, {d} {s} {d} {d:0>2}:{d:0>2}:{d:0>2} {c}{d:0>2}{d:0>2}\n", .{
         weekdays[civil.weekday], civil.day, months[civil.month - 1][0..3], civil.year, civil.time.getHoursIntoDay(), civil.time.getMinutesIntoHour(), civil.time.getSecondsIntoMinute(), if (zone.offset < 0) @as(u8, '-') else '+', offset / 60, offset % 60,
     });
+}
+
+test "lib9 Tm handles year days, pre-epoch years and leap centuries" {
+    const t = std.testing;
+    for ([_]i64{ 0, 1, 86400, 951782400, 2147483647, 4107542400, 13574563200 }) |stamp| {
+        var tm = gmtime(stamp);
+        try t.expectEqual(stamp, try tm2sec(t.io, null, tm));
+        tm.mday = 0;
+        try t.expectEqual(stamp, try tm2sec(t.io, null, tm));
+    }
+    try t.expectEqual(365 * 86400 - 1, try tm2sec(t.io, null, gmtime(-1)));
+    var buf: [30]u8 = undefined;
+    try t.expectEqualStrings("Thu Jan  1 00:00:00 GMT 1970\n", asctime(&buf, gmtime(0)));
+    try t.expectEqual(0, try tm2sec(t.io, null, .{ .year = 70, .sec = -1 }));
 }
