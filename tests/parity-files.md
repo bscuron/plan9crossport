@@ -406,3 +406,15 @@ Immediately issue two 48-byte reads of `data`. The first returns
 `λa🦊βz` and the second returns `abc`. Repeat on a fresh file with the
 click at the start. The reads return `abcλa` and `🦊βz`. The first
 read ends at the old rune count in the newly committed body.
+
+### Live selections during wrsel writes
+
+Open `Zerox\nabcλdef` and execute Zerox. Set both selections to
+`#7,#10` and hold both `rdsel` handles open. Open `wrsel` in the first
+window, write `Ω` and use `addr=dot` to inspect both selections.
+Both stay at `#7`. Set the first selection to `#6,#8` and write `abc`
+on the same handle. The first selection remains `#6,#8` until clunk,
+then becomes `#7,#11`. The second selection stays at `#7`.
+
+The original handles read `bcλ` at offset zero throughout. Reopen both
+after clunk to read `Ωabc` and the empty string respectively.
