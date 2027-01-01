@@ -575,6 +575,21 @@ fn waitForTarget(window: HWND, x: i32, y: i32) !void {
     return error.UnexpectedInputTarget;
 }
 
+// The client can be in position before rio has placed the frame strips,
+// especially during restart. Wait for the actual mouse hit target.
+fn waitForEdge(host: HWND, manager_pid: u32, x: i32, y: i32) !HWND {
+    for (0..60) |_| {
+        if (WindowFromPoint(.{ .x = x, .y = y })) |edge| {
+            var pid: u32 = 0;
+            _ = GetWindowThreadProcessId(edge, &pid);
+            if (pid == manager_pid and edge != host) return edge;
+        }
+        Sleep(50);
+    }
+    std.debug.print("rio border missing at ({d},{d})\n", .{ x, y });
+    return error.MissingEdge;
+}
+
 fn moveTo(window: HWND, x: i32, y: i32) !void {
     // Popup creation precedes its first show. Wait for the right HWND
     // both before moving and after the resulting restack.
@@ -717,10 +732,7 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool, startup: ?
         // buttons 2 and 3. Test releasing the initiating button both
         // first and last, with a wheel tick before the final release.
         for ([_][3]u32{ .{ 16, 0x40, 4 }, .{ 4, 0x40, 16 } }) |order| {
-            const edge = WindowFromPoint(.{ .x = before[0].left - 2, .y = 315 }) orelse return error.MissingEdge;
-            var owner: u32 = 0;
-            _ = GetWindowThreadProcessId(edge, &owner);
-            if (owner != manager_pid or edge == host) return error.MissingEdge;
+            const edge = try waitForEdge(host, manager_pid, before[0].left - 2, 315);
             try moveTo(edge, before[0].left - 2, 315);
             mouse_event(2, 0, 0, 0, 0);
             {
@@ -870,10 +882,7 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool, startup: ?
             if (!(try restart.wait(init.io)).success()) return error.RestartFailed;
             try expectBox(terminal, original);
         }
-        const corner = WindowFromPoint(.{ .x = 598, .y = 253 }) orelse return error.MissingEdge;
-        var owner: u32 = 0;
-        _ = GetWindowThreadProcessId(corner, &owner);
-        if (owner != manager_pid or corner == host) return error.MissingEdge;
+        const corner = try waitForEdge(host, manager_pid, 598, 253);
         try moveTo(corner, 598, 253);
         {
             mouse_event(2, 0, 0, 0, 0);
@@ -971,10 +980,7 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool, startup: ?
     for ([_]Gesture{ .menu, .missed, .border, .left_pull, .middle_pull }) |start| {
         const on_border = start != .menu and start != .missed;
         if (on_border) {
-            const edge = WindowFromPoint(.{ .x = 162, .y = 310 }) orelse return error.MissingEdge;
-            var pid_edge: u32 = 0;
-            _ = GetWindowThreadProcessId(edge, &pid_edge);
-            if (pid_edge != manager_pid or edge == host) return error.MissingEdge;
+            const edge = try waitForEdge(host, manager_pid, 162, 310);
             try moveTo(edge, 162, 310);
         } else {
             try beginPick(manager_pid, host, top[1], buttons[0], 2);
