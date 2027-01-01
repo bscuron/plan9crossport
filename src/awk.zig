@@ -615,7 +615,12 @@ const Engine = struct {
                     const pipe = eq(n.text, "|");
                     if (pipe and e.safe) return error.UnsafeCommand;
                     const path = try e.string(source);
-                    const reader = e.streams.reader(pipe, path) catch return Value.num(-1);
+                    const reader = e.streams.reader(pipe, path, e.stdinReader()) catch |err| switch (err) {
+                        error.EmptyFilename => return e.runtimeError(source, "null file name in print or getline", .{}),
+                        error.TooManyStreams => return e.runtimeError(source, "{s} makes too many open files", .{path}),
+                        error.OutOfMemory, error.Canceled => return err,
+                        else => return Value.num(-1),
+                    };
                     break :blk try e.readRecord(reader);
                 } else try e.nextRecord();
                 const record_bytes = row orelse {
@@ -1077,6 +1082,39 @@ const Engine = struct {
         try out.writeAll(try e.setting("ORS"));
     }
 
+    fn printStatement(e: *Engine, n: *Node) anyerror!void {
+        if (n.y != null and e.safe) return error.UnsafeCommand;
+        // awkprintf formats all arguments before redirect(), whereas
+        // printstat opens the destination before evaluating the first.
+        const formatted = if (eq(n.text, "printf")) try e.format(n.args) else null;
+        const path = n.y orelse {
+            if (formatted) |data| return e.out.writeAll(data);
+            return e.print(e.out, n.args);
+        };
+        const name = try e.string(path);
+        const op = n.x.?.text;
+        try e.out.flush();
+        var buffer: [4096]u8 = undefined;
+        var writer: Io.File.Writer = undefined;
+        const out = if (!eq(op, "|") and eq(name, "/dev/stdout")) e.out else blk: {
+            const file = e.streams.output(op, name) catch |err| switch (err) {
+                error.EmptyFilename => return e.runtimeError(path, "null file name in print or getline", .{}),
+                error.TooManyStreams => return e.runtimeError(path, "{s} makes too many open files", .{name}),
+                error.OutOfMemory, error.Canceled => return err,
+                else => return e.runtimeError(path, "can't open file {s}", .{name}),
+            };
+            writer = file.writerStreaming(e.io, &buffer);
+            break :blk &writer.interface;
+        };
+        const result = if (formatted) |data| out.writeAll(data) else e.print(out, n.args);
+        // Preserve the prefix if a later argument exits or fails.
+        out.flush() catch return e.runtimeError(path, "write error on {s}", .{name});
+        result catch |err| {
+            if (err == error.WriteFailed) return e.runtimeError(path, "write error on {s}", .{name});
+            return err;
+        };
+    }
+
     fn exec(e: *Engine, n: *Node) anyerror!Flow {
         e.last_line = n.line;
         switch (n.kind) {
@@ -1140,19 +1178,7 @@ const Engine = struct {
                     if (n.args.len > 0) e.status = @truncate(@as(u64, @bitCast(integer(try e.number(n.args[0])))));
                     return .stop;
                 }
-                if (eq(s, "print") or eq(s, "printf")) {
-                    if (n.y != null and e.safe) return error.UnsafeCommand;
-                    var redirected = Io.Writer.Allocating.init(e.scratch);
-                    const dest = if (n.y != null) &redirected.writer else e.out;
-                    if (eq(s, "print")) try e.print(dest, n.args) else try dest.writeAll(try e.format(n.args));
-                    if (n.y) |path| {
-                        try e.out.flush();
-                        const name = try e.string(path);
-                        if (e.embedded != null and eq(name, "/dev/stderr")) {
-                            try Io.File.stderr().writeStreamingAll(e.io, redirected.written());
-                        } else try e.streams.write(n.x.?.text, name, redirected.written());
-                    }
-                }
+                if (eq(s, "print") or eq(s, "printf")) try e.printStatement(n);
                 if (eq(s, "delete")) {
                     if (n.args.len != 1) return error.Syntax;
                     const target = n.args[0];
@@ -1230,8 +1256,7 @@ const Engine = struct {
         e.arg_index += 1;
     }
 
-    fn inputReader(e: *Engine) *Io.Reader {
-        if (e.input) |*file| return &file.interface;
+    fn stdinReader(e: *Engine) *Io.Reader {
         if (e.embedded) |embedded| if (embedded.input) |reader| return reader;
         // nextfile can leave buffered bytes for a later "-" argument.
         if (e.stdin_reader == null) e.stdin_reader = Io.File.stdin().readerStreaming(e.io, &e.stdin_buf);
@@ -1275,7 +1300,8 @@ const Engine = struct {
                 }
                 try e.set("FNR", Value.num(0));
             }
-            if (try e.readRecord(e.inputReader())) |bytes| {
+            const reader = if (e.input) |*file| &file.interface else e.stdinReader();
+            if (try e.readRecord(reader)) |bytes| {
                 errdefer e.gpa.free(bytes);
                 try e.set("NR", Value.num(e.get("NR").number + 1));
                 try e.set("FNR", Value.num(e.get("FNR").number + 1));

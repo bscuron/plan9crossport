@@ -61,6 +61,9 @@ pub const Streams = struct {
     fn open(ss: *Streams, mode: Mode, name: Str, append: bool) !*Stream {
         if (name.len == 0) return error.EmptyFilename;
         for (ss.files.items) |s| if (s.mode == mode and eq(s.name, name)) return s;
+        // The pinned awk reserves three of its 20 FOPEN_MAX slots for
+        // the standard streams. Reusing an open name consumes no slot.
+        if (ss.files.items.len >= 17) return error.TooManyStreams;
         try ss.files.ensureUnusedCapacity(ss.a, 1);
         const s = try ss.a.create(Stream);
         errdefer ss.a.destroy(s);
@@ -83,11 +86,15 @@ pub const Streams = struct {
         ss.files.appendAssumeCapacity(s);
         return s;
     }
-    pub fn write(ss: *Streams, op: Str, name: Str, data: Str) !void {
-        const s = try ss.open(if (eq(op, "|")) .pipe_out else .file_out, name, eq(op, ">>"));
-        try s.file.writeStreamingAll(ss.io, data);
+    pub fn output(ss: *Streams, op: Str, name: Str) !Io.File {
+        if (!eq(op, "|") and eq(name, "/dev/stderr")) return .stderr();
+        return (try ss.open(if (eq(op, "|")) .pipe_out else .file_out, name, eq(op, ">>"))).file;
     }
-    pub fn reader(ss: *Streams, pipe: bool, name: Str) !*Io.Reader {
-        return &(try ss.open(if (pipe) .pipe_in else .file_in, name, false)).reader.interface;
+    pub fn reader(ss: *Streams, pipe: bool, name: Str, stdin: *Io.Reader) !*Io.Reader {
+        if (!pipe and eq(name, "/dev/stdin")) return stdin;
+        const stream = try ss.open(if (pipe) .pipe_in else .file_in, name, false);
+        // "-" occupies a separate slot but shares stdin's buffered data.
+        if (!pipe and eq(name, "-")) return stdin;
+        return &stream.reader.interface;
     }
 };
