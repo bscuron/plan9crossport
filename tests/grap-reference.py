@@ -20,8 +20,8 @@ cases = [
 ]
 
 
-def run(exe, prefix, source):
-    with subprocess.Popen([exe, *prefix, "-l"], cwd=cwd, text=True, stdin=subprocess.PIPE,
+def run(exe, prefix, source, flags=("-l",)):
+    with subprocess.Popen([exe, *prefix, *flags], cwd=cwd, text=True, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         try:
             out, err = proc.communicate(source, timeout=5)
@@ -34,6 +34,12 @@ def run(exe, prefix, source):
     if source.startswith(".G1\nprint pid\n"):
         assert err.startswith(f"\t{proc.pid:g}\n"), err
         err = err.replace(f"\t{proc.pid:g}\n", "\tPID\n", 1)
+    if "-d" in flags:
+        digits = "".join(f" <{ch}>" for ch in str(proc.pid))
+        out = out.replace(f"define pid /{proc.pid}/", "define pid /PID/")
+        out = out.replace(f"{digits} </>delimstr definition / <{proc.pid}>",
+                          " PID </>delimstr definition / <PID>")
+        out = out.replace(f"installing pid as \x60{proc.pid}'", "installing pid as \x60PID'")
     return proc.returncode, out, err
 
 
@@ -64,10 +70,18 @@ with tempfile.TemporaryDirectory() as cwd:
         "define trouble { print tan(5) }\ntrouble\nprint 4",
     ):
         documents.append(f"before\n.G1\n{case}\n.G2\nafter\n")
-    for source in documents:
-        expected = run(reference, [], source)
+    comparisons = [(source, ("-l",)) for source in documents]
+    comparisons.append(("text only\n", ("-d",)))
+    for case in ("", "print 1+2*3\nprint \"hello\"", "a=2\nprint a", "1 2\n3 4",
+                 "frame ht 2 wid 4", "ticks off\n1 2", "# test\nprint 3; print 4",
+                 "print 2\n.G2\n.G1\nprint 4", 'label left "abc"', "print -1.3e-2",
+                 "1 2 3", "frame"):
+        comparisons.append((f".G1\n{case}\n.G2\n", ("-d", "-l")))
+    comparisons.append((".G1\n1 2\n3 4\n.G2\n", ("-d",)))
+    for source, flags in comparisons:
+        expected = run(reference, [], source, flags)
         for exe, prefix in ((tools / "grap", []), (tools / "9", ["grap"])):
-            actual = run(exe, prefix, source)
+            actual = run(exe, prefix, source, flags)
             if expected != actual:
-                raise AssertionError((source, exe, expected, actual))
-    print(f"grap matched {len(documents)} documents")
+                raise AssertionError((source, flags, exe, expected, actual))
+    print(f"grap matched {len(comparisons)} documents")
