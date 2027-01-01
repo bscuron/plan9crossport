@@ -2,11 +2,11 @@ const std = @import("std");
 const Writer = std.Io.Writer;
 const Str = []const u8;
 
-fn field(s: Str, i: *usize) !usize {
+fn field(s: Str, i: *usize, comptime T: type) !usize {
     const start = i.*;
     while (i.* < s.len and std.ascii.isDigit(s[i.*])) i.* += 1;
     if (start == i.*) return 0;
-    return try std.fmt.parseInt(u16, s[start..i.*], 10);
+    return try std.fmt.parseInt(T, s[start..i.*], 10);
 }
 
 pub const Format = struct {
@@ -24,14 +24,20 @@ pub const Format = struct {
     precision: usize = 6,
 
     pub fn parse(s: Str) !Format {
-        return parseFlags(s, false);
+        return parseFlags(s, .standard);
     }
 
     pub fn parsePlan9(s: Str) !Format {
-        return parseFlags(s, true);
+        return parseFlags(s, .plan9);
     }
 
-    fn parseFlags(s: Str, comptime plan9: bool) !Format {
+    /// awk writes to a dynamic buffer and supports C length modifiers.
+    pub fn parseAwk(s: Str) !Format {
+        return parseFlags(s, .awk);
+    }
+
+    fn parseFlags(s: Str, comptime mode: enum { standard, plan9, awk }) !Format {
+        const plan9 = mode == .plan9;
         var fmt: Format = .{};
         var i: usize = 0;
         while (i < s.len) : (i += 1) {
@@ -54,7 +60,7 @@ pub const Format = struct {
                     if (!precision) fmt.precision = 0;
                     precision = true;
                 } else if (std.ascii.isDigit(c) and (width or c != '0')) {
-                    const value = try field(s, &i);
+                    const value = try field(s, &i, if (mode == .awk) u31 else u16);
                     i -= 1;
                     if (width) {
                         precision = true;
@@ -79,8 +85,9 @@ pub const Format = struct {
                     }
                 }
             }
-            if (fmt.precision > 200) return error.InvalidFormat;
-            if (i >= s.len or std.mem.findScalar(u8, "efgEG", s[i]) == null) return error.InvalidFormat;
+            if (mode != .awk and fmt.precision > 200) return error.InvalidFormat;
+            if (mode == .awk and i < s.len and s[i] == 'l') i += 1;
+            if (i >= s.len or std.mem.findScalar(u8, if (mode == .awk) "efgEFG" else "efgEG", s[i]) == null) return error.InvalidFormat;
             fmt.verb = s[i];
             fmt.after = s[i + 1 ..];
             var tail = fmt.after;
@@ -136,7 +143,7 @@ pub const Format = struct {
         return std.mem.trimEnd(u8, std.mem.trimEnd(u8, s, "0"), ".");
     }
 
-    fn literal(out: *Writer, s: Str) !void {
+    pub fn literal(out: *Writer, s: Str) !void {
         var it = std.mem.splitSequence(u8, s, "%%");
         try out.writeAll(it.first());
         while (it.next()) |piece| {
