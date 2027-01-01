@@ -18,36 +18,53 @@ fn eq(a: Str, b: Str) bool {
 fn starts(a: Str, b: Str) bool {
     return std.mem.startsWith(u8, a, b);
 }
-fn simpleEnd(book: Str, start: usize) ?usize {
-    const rest = book[start + 1 ..];
-    const n = std.mem.findScalar(u8, rest[0..@min(rest.len, 8192)], '\n') orelse return null;
-    return start + 2 + n;
+fn lineEnd(format: data.Format, book: Str, start: usize) ?usize {
+    // Each nextoff function is called with the current offset plus one.
+    // Brdline leaves an oversized or unterminated line unconsumed.
+    var reader = Io.Reader.fixed(book);
+    reader.seek = start + 1;
+    var input = @import("bio.zig").Biobuf{ .reader = &reader };
+    const marker: Str = switch (format) {
+        .simple => {
+            _ = (input.rdline('\n') catch unreachable) orelse return null;
+            return reader.seek;
+        },
+        .roget => return roget.next(&input),
+        .collins => ">H<",
+        .thesaurus => "*L",
+        .slang => "me ",
+        .movie => "$$",
+        else => unreachable,
+    };
+    // Even the first fragment can be a header after an absolute seek.
+    while (input.rdline('\n') catch unreachable) |line| {
+        if (starts(line, marker)) return reader.seek - line.len;
+    }
+    return null;
 }
+
+fn recordEnd(format: data.Format, book: Str, start: usize) ?usize {
+    if (start >= book.len) return switch (format) {
+        // These readers return the seek position at EOF, yielding an empty record.
+        .oed, .pgw, .roget => start +| 1,
+        else => null,
+    };
+    return switch (format) {
+        .roget, .simple, .collins, .thesaurus, .slang, .movie => lineEnd(format, book, start),
+        .ahd => ahd.next(book, start),
+        .oed => markup.nextOed(book, start),
+        .robert => if (book.len - start >= 16) @min(book.len, ((start + 1) & ~@as(usize, 15)) + 16) else null,
+        .robertv => robert.flexEnd(book, start),
+        .german => collins.germanEnd(book, start),
+        .world => if (book.len - start >= 6) start + world.size(book[start..]) else null,
+        .pgw => markup.nextWebster(book, start),
+    };
+}
+
+// mkindex uses the remaining bytes as a final record when nextoff fails.
 fn nextEntry(format: data.Format, book: Str, start: usize) usize {
     if (start >= book.len) return book.len;
-    if (format == .roget) return roget.next(book, start);
-    if (format == .simple) return simpleEnd(book, start) orelse book.len;
-    if (format == .ahd) return ahd.next(book, start) orelse book.len;
-    if (format == .oed) return markup.nextOed(book, start);
-    if (format == .robert) return @min(book.len, ((start + 1) & ~@as(usize, 15)) + 16);
-    if (format == .robertv) return robert.flexEnd(book, start) orelse book.len;
-    if (format == .german) return collins.germanEnd(book, start) orelse book.len;
-    if (format == .world) return start + world.size(book[start..]);
-    if (format == .pgw) return markup.nextWebster(book, start);
-    var pos = start;
-    while (std.mem.findScalar(u8, book[pos..], '\n')) |e| {
-        pos += e + 1;
-        if (pos >= book.len) break;
-        const line = book[pos..][0 .. std.mem.findScalar(u8, book[pos..], '\n') orelse (book.len - pos)];
-        if (switch (format) {
-            .collins => starts(line, ">H<") and pos + line.len < book.len,
-            .thesaurus => starts(line, "*L") and pos + line.len < book.len,
-            .slang => starts(line, "me ") and pos + line.len < book.len,
-            .movie => starts(line, "$$") and pos + line.len < book.len,
-            else => false,
-        }) return pos;
-    }
-    return book.len;
+    return recordEnd(format, book, start) orelse book.len;
 }
 
 const Printer = struct {
@@ -180,24 +197,7 @@ const Session = struct {
         try s.offsets.append(s.a, pos);
     }
     fn entryEnd(s: *Session, pos: usize) ?usize {
-        // OED, Webster and Roget return the current seek position on EOF. A read
-        // past the last entry therefore yields an empty record.
-        if ((s.format == .oed or s.format == .pgw or s.format == .roget) and pos >= s.book.len) return pos +| 1;
-        if (pos >= s.book.len) return null;
-        if (s.format == .simple) return simpleEnd(s.book, pos);
-        if (s.format == .ahd) return ahd.next(s.book, pos);
-        if (s.format == .robertv) return robert.flexEnd(s.book, pos);
-        if (s.format == .german) return collins.germanEnd(s.book, pos);
-        const end = nextEntry(s.format, s.book, pos);
-        if (s.format == .robert and end - pos < 16) return null;
-        // These tagged formats require a following header. Only mkindex falls
-        // back to EOF when the marker is missing.
-        if (end == s.book.len) switch (s.format) {
-            .thesaurus, .collins, .movie, .slang => return null,
-            else => {},
-        };
-        if (s.format == .world and end - pos < 6) return null;
-        return end;
+        return recordEnd(s.format, s.book, pos);
     }
     fn previous(s: *Session, here: usize) !void {
         // setdotprev searches successively larger windows, with byte
@@ -544,6 +544,19 @@ test "dictionary prefix lookup preserves or clears the current address like loca
     try std.testing.expectEqualSlices(usize, &.{ 2, 4 }, offsets.items);
     try std.testing.expectError(error.NoMatch, index_search.search(a, index, "CAFE", false, false, &offsets));
     try std.testing.expectEqual(0, offsets.items.len);
+}
+
+test "dictionary Brdline seeks, buffer limits and mkindex fallback" {
+    const padding: [@import("bio.zig").buffer_size - 1]u8 = @splat('x');
+    const exact = padding ++ "\n";
+    const prefix = "*Lone\n";
+    const over = prefix ++ "x" ++ exact ++ "*Ltwo\n";
+    try std.testing.expectEqual(1, recordEnd(.thesaurus, "x*Lone\n", 0).?);
+    try std.testing.expectEqual(prefix.len + exact.len, recordEnd(.thesaurus, prefix ++ exact ++ "*Ltwo\n", 0).?);
+    try std.testing.expect(recordEnd(.thesaurus, over, 0) == null);
+    try std.testing.expectEqual(over.len, nextEntry(.thesaurus, over, 0));
+    try std.testing.expectEqual(prefix.len, recordEnd(.roget, over, 0).?);
+    try std.testing.expectEqual(1, recordEnd(.roget, "xx" ++ exact, 0).?);
 }
 
 test "movie and slang lookup require a complete following header" {

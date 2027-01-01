@@ -294,3 +294,26 @@ with tempfile.TemporaryDirectory() as tmp:
     for end in (b"&acuteX", b"<unknown", b"&" + b"a" * 1001 + b";tail"):
         (root / "pgw").write_bytes(b"<p><hw>cafe" + end)
         compare("pgw", "-D", "-c", "#0h")
+
+    # The four Brdline tag readers test the first fragment at offset+1.
+    # Probe addresses only, since a missing header leaves no printable record.
+    for name, path, marker in (("thesaurus", "thesaurus", b"*L"),
+                               ("fe", "fe", b">H<"), ("slang", "slang", b"me "),
+                               ("movie", "movie/data", b"$$")):
+        for data in (b"x" + marker + b"one\n", b"x\n" + b"a" * 8191 + b"\n",
+                     b"x\n" + b"a" * 8192 + b"\n", b"x\n" + marker + b"b" * 8192 + b"\n"):
+            (root / path).write_bytes(data + marker + b"end\n")
+            compare(name, "-c", "#0+a")
+
+    # Roget skips one fragment and returns the start of an unread line.
+    for size in (8191, 8192):
+        for prefix in (b"1", b"1. head -- body\n"):
+            (root / "roget").write_bytes(prefix + b"a" * size + b"\n2. test -- last\n")
+            compare("roget", "-c", "#0+a")
+        (root / "re").write_bytes(b"x" + b"a" * size + b"\nend\n")
+        compare("re", "-c", "#0+a")
+
+    # German consumes mismatching font bytes before resuming its scan.
+    for tail in (b"tail\rfooter", b"tail\x05h\x06other\r"):
+        (root / "ge").write_bytes(b"\x05h\x06first\x05\x05h\x06" + tail)
+        compare("ge", "-c", "#0+a")

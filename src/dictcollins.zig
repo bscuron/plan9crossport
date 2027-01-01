@@ -6,10 +6,17 @@ const none: u21 = 0xe800;
 
 pub fn germanEnd(book: Str, start: usize) ?usize {
     if (start >= book.len) return null;
-    const rest = book[start + 1 ..];
-    if (std.mem.find(u8, rest, "\x05h\x06")) |i| return start + 1 + i;
-    const last = std.mem.findScalarLast(u8, rest, '\r') orelse return null;
-    return start + 2 + last;
+    var fallback: ?usize = null;
+    var matched: usize = 0;
+    // pcollgnextoff consumes a mismatching byte without reconsidering
+    // it as the start of a second, overlapping font switch.
+    const marker = "\x05h\x06";
+    for (book[start + 1 ..], start + 1..) |b, pos| {
+        if (b == '\r') fallback = pos + 1;
+        matched = if (b == marker[matched]) matched + 1 else 0;
+        if (matched == marker.len) return pos + 1 - marker.len;
+    }
+    return fallback;
 }
 
 fn accent(mark: u21, base: u21) ?u21 {
