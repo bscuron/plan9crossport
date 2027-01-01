@@ -188,17 +188,31 @@ const Grammar = struct {
         var sym = Symbol{ .name = s };
         if (s.len > 1 and has("'\"", s[0])) {
             const raw = s[1 .. s.len - 1];
+            // The reference interns a literal by its contents, without
+            // distinguishing single and double quotes.
+            const alias = try g.a.dupe(u8, s);
+            alias[0] = if (s[0] == '\'') '"' else '\'';
+            alias[alias.len - 1] = alias[0];
+            try g.map.put(g.a, alias, id);
             if (raw.len == 0) return error.InvalidLiteral;
             if (raw[0] == '\\' and raw.len > 1) {
-                sym.code = switch (raw[1]) {
-                    'n' => '\n',
-                    'b' => 8,
-                    'r' => '\r',
-                    't' => '\t',
-                    'f' => 12,
-                    '0'...'7' => try std.fmt.parseInt(u32, raw[1..], 8),
-                    else => raw[1],
-                };
+                if (raw.len == 2) {
+                    sym.code = switch (raw[1]) {
+                        'n' => '\n',
+                        'b' => 8,
+                        'r' => '\r',
+                        't' => '\t',
+                        'f' => 12,
+                        '\\', '\'', '"' => raw[1],
+                        else => return g.fail("invalid escape", .{}),
+                    };
+                } else {
+                    if (raw[1] < '0' or raw[1] > '7') return g.fail("unknown escape", .{});
+                    if (raw.len != 4 or raw[2] < '0' or raw[2] > '7' or raw[3] < '0' or raw[3] > '7')
+                        return g.fail("illegal \\nnn construction", .{});
+                    sym.code = try std.fmt.parseInt(u32, raw[1..], 8);
+                    if (sym.code == 0) return g.fail("'\\000' is illegal", .{});
+                }
             } else {
                 const r = @import("utf.zig").decode(raw).?;
                 if (r.width == raw.len) sym.code = r.value else {
@@ -865,7 +879,40 @@ fn debugRuntime(g: *const Grammar, options: Options, out: *Io.Writer) !void {
     );
 }
 
-fn generate(m: *const Machine, options: Options, filename: Str, w: *Io.Writer) !void {
+fn tokenName(g: *const Grammar, id: usize, w: *Io.Writer) !void {
+    if (id == 2) return w.writeAll("$unk");
+    const name = g.symbols.items[id].name;
+    if (has("'\"", name[0])) try w.writeByte(' ');
+    try w.writeAll(debugName(name));
+}
+
+fn translation(g: *const Grammar, w: *Io.Writer, warnings: *Io.Writer) !void {
+    // The two dense lookup tables overwrite earlier entries and warn
+    // in table order. The sparse pair list returns the first match.
+    var codes: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+    try codes.put(g.a, 0xe001, 2); // reserved $unk, absent from our grammar
+    for ([_]u32{ 0, 0xe000 }) |base| {
+        for (g.symbols.items, 0..) |sym, id| {
+            const code = sym.code orelse continue;
+            if (code < base or code >= base + 256) continue;
+            if (try codes.fetchPut(g.a, code, id)) |old| {
+                try warnings.writeAll("yacc bug -- cant have 2 different Ts with same value\n\t");
+                try tokenName(g, id, warnings);
+                try warnings.writeAll(" and ");
+                try tokenName(g, old.value, warnings);
+                try warnings.writeByte('\n');
+            }
+        }
+    }
+    try w.print("static int yytranslate(int t) {{\nif(t<=0) return {d};\nswitch(t){{\n", .{codes.get(0) orelse 0});
+    for (g.symbols.items[1..], 1..) |sym, id| if (sym.code) |code| {
+        const entry = try codes.getOrPutValue(g.a, code, id);
+        if (entry.value_ptr.* == id) try w.print("case {d}: return {d};\n", .{ code, id });
+    };
+    try w.writeAll("default: return -1;\n}\n}\n");
+}
+
+fn generate(m: *const Machine, options: Options, filename: Str, w: *Io.Writer, warnings: *Io.Writer) !void {
     const g = m.g;
     if (options.stdio) try w.writeAll("#include <stdio.h>\n");
     try w.writeAll(g.prologue);
@@ -906,11 +953,8 @@ fn generate(m: *const Machine, options: Options, filename: Str, w: *Io.Writer) !
     for (g.rules.items) |r| try w.print("{d},", .{r.rhs.len});
     try w.writeAll("};\nstatic const int yylhs[] = {");
     for (g.rules.items) |r| try w.print("{d},", .{r.lhs});
-    try w.writeAll("};\nstatic int yytranslate(int t) {\nif(t<=0) return 0;\nswitch(t){\n");
-    for (g.symbols.items[1..], 1..) |sym, id| if (sym.code) |code| {
-        try w.print("case {d}: return {d};\n", .{ code, id });
-    };
-    try w.writeAll("default: return -1;\n}\n}\n");
+    try w.writeAll("};\n");
+    try translation(g, w, warnings);
     try debugRuntime(g, options, w);
     if (options.argument) try w.writeAll("#define yylval yyarg->yylval\n#define yyval yyarg->yyval\n#define yyerrflag yyarg->yyerrflag\n#define yynerrs yyarg->yynerrs\n#define YYLEX() yylex(yyarg)\nint yyparse(struct Yyarg *yyarg)\n") else try w.writeAll("#define YYLEX() yylex()\nint yyparse(void)\n");
     try w.writeAll(parser_start);
@@ -1084,7 +1128,8 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
     var w = Io.Writer.Allocating.init(a);
     const fn1 = try std.mem.replaceOwned(u8, a, path_name, "\\", "\\\\");
     const filename = try std.mem.replaceOwned(u8, a, fn1, "\"", "\\\"");
-    try generate(&m, opts, filename, &w.writer);
+    var warnings = Io.Writer.Allocating.init(a);
+    try generate(&m, opts, filename, &w.writer, &warnings.writer);
     const path = opts.path orelse try std.mem.concat(a, u8, &.{ opts.stem, ".tab.c" });
     try cwd.writeFile(io, .{ .sub_path = path, .data = w.written() });
     if (opts.header) {
@@ -1112,5 +1157,6 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
         if (m.rr != 0) try out.print("{d} reduce/reduce", .{m.rr});
         try out.writeByte(10);
     }
+    try out.writeAll(warnings.written());
     return 0;
 }

@@ -178,3 +178,26 @@ int main(void) {
 """
     compare(prologue + "%token N\n%nonassoc '<'\n%%\n" + rules + "\n" +
             scanner.replace("TOKENS", tokens), execute=True)
+
+# Quoting style does not distinguish literals, but different spellings
+# with the same numeric code meet only in the scanner translation tables.
+for literal in (r"'\0'", r"'\00'", r"'\000'", r"'\1234'", r"'\198'", r"'\a'",
+                r"'\9'", r"'\x20'", r"'\n1'", r"'\777'", r"'\101'", r"'\\'"):
+    compare("%%\ns: " + literal + "\n ;\n")
+    compare("%token " + literal + "\n%%\ns: ;\n")
+compare("""%%\ns: "x" | 'x';\n""", ("-d", "-D4", "-S", "-v", "test.y"))
+compare("""%left 'x'\n%%\ns: "x" %prec "x";\n""", ("-d", "-D4", "-S", "test.y"))
+compare("%token A 57345 B 57344 C 65 D 65\n%%\ns: A | B | C | D | D;\n")
+for code in (65, 57350, 1024):
+    compare(prologue + f"%token A {code} B {code}\n%%\n" +
+            "s: A {puts(\"first\");} | B {puts(\"last\");};\n%%\n" +
+            "int yylex(void) { static int i; return i++ ? 0 : A; }\n"
+            "void yyerror(char *s) { puts(s); }\nint main(void) { return yyparse(); }\n",
+            execute=True)
+compare(prologue + r"""%%
+s: '\101' 'π' '\t' '\\' {puts("matched");};
+%%
+int yylex(void) { static int i, t[] = {65, 960, 9, 92, 0}; return t[i++]; }
+void yyerror(char *s) { puts(s); }
+int main(void) { return yyparse(); }
+""", execute=True)
