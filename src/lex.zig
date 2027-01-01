@@ -38,7 +38,6 @@ fn escaped(s: *Str) !u8 {
         't' => '\t',
         'b' => 8,
         'f' => 12,
-        'a' => 7,
         else => c,
     };
 }
@@ -184,10 +183,45 @@ const Generator = struct {
         return true;
     }
 
+    fn classByte(s: *Str) !u8 {
+        if (s.len == 0) return error.InvalidPattern;
+        const c = s.*[0];
+        s.* = s.*[1..];
+        return if (c == '\\') try escaped(s) else c;
+    }
+
+    fn characterClass(g: *Generator, w: *Io.Writer, s: *Str) !void {
+        try w.writeByte('[');
+        if (starts(s.*, "^")) {
+            s.* = s.*[1..];
+            try w.writeByte('^');
+        }
+        while (!starts(s.*, "]")) {
+            const first = try classByte(s);
+            if (!starts(s.*, "-") or starts(s.*, "-]")) {
+                try literal(w, first);
+                continue;
+            }
+            s.* = s.*[1..];
+            const last = try classByte(s);
+            const lo = @min(first, last);
+            const hi = @max(first, last);
+            if (!(('A' <= lo and hi <= 'Z') or ('a' <= lo and hi <= 'z') or ('0' <= lo and hi <= '9'))) {
+                try g.diagnostic("{d}: (Warning) Non-portable Character Class", .{g.line});
+            }
+            // parser.y marks the original first byte, swaps reversed
+            // endpoints, then fills from lo+1 through hi inclusively.
+            try literal(w, if (first > last) lo + 1 else lo);
+            try w.writeByte('-');
+            try literal(w, hi);
+        }
+        s.* = s.*[1..];
+        try w.writeByte(']');
+    }
+
     fn translate(g: *Generator, w: *Io.Writer.Allocating, input: Str, boundary: *?Context, depth: u8) anyerror!void {
         if (depth >= 32) return error.RecursiveDefinition;
         var s = input;
-        var cls = false;
         var quote = false;
         const begin = w.written().len;
         var sequence = begin;
@@ -198,7 +232,7 @@ const Generator = struct {
             if (w.written().len > 1024 * 1024) return error.PatternTooLarge;
             const c = s[0];
             s = s[1..];
-            if (c == '"' and !cls) {
+            if (c == '"') {
                 quote = !quote;
                 if (quote) {
                     quote_start = w.written().len;
@@ -211,12 +245,12 @@ const Generator = struct {
                 }
                 continue;
             }
-            if (!cls and !quote and c == '/') {
+            if (!quote and c == '/') {
                 try g.mark(boundary, if (group == 0) begin else groups[group - 1].begin, w.written().len, false);
                 sequence = w.written().len;
                 continue;
             }
-            if (!cls and !quote and c == '{' and s.len > 0) {
+            if (!quote and c == '{' and s.len > 0) {
                 const close = std.mem.findScalar(u8, s, '}') orelse return error.BadDefinition;
                 const key = s[0..close];
                 s = s[close + 1 ..];
@@ -239,13 +273,10 @@ const Generator = struct {
                 try literal(&w.writer, c);
                 continue;
             }
-            if (cls) {
-                if (c == ']') cls = false;
-                if (c == '-' and (starts(s, "]") or std.mem.endsWith(u8, w.written(), "[") or std.mem.endsWith(u8, w.written(), "[^"))) try w.writer.writeByte('\\');
-                try @import("utf.zig").write(&w.writer, c);
+            if (c == '[') {
+                try g.characterClass(&w.writer, &s);
                 continue;
             }
-            if (c == '[') cls = true;
             if (c == '(') {
                 if (group == groups.len) return error.TooManyGroups;
                 groups[group] = .{ .begin = w.written().len + 1, .sequence = sequence };
@@ -266,7 +297,7 @@ const Generator = struct {
             if (c == '^' or c == '$') try w.writer.writeByte('\\');
             try @import("utf.zig").write(&w.writer, c);
         }
-        if (quote or cls) return error.InvalidPattern;
+        if (quote) return error.InvalidPattern;
         try Context.close(boundary, begin, w, g.a);
     }
     fn rule(g: *Generator, pattern: Str, action: Str) !void {
@@ -427,7 +458,12 @@ const Generator = struct {
                     action = more.written();
                 }
             }
+            // Pattern diagnostics refer to the opening line even when
+            // collecting the action consumed more physical lines.
+            const continuation = std.mem.countScalar(u8, action, '\n');
+            g.line -= continuation;
             try g.rule(line[0..i], action);
+            g.line += continuation;
         }
         if (embedded) return error.PrematureEof;
         if (section == 0) return error.NoRules;
