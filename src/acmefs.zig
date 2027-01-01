@@ -14030,7 +14030,10 @@ test "Acme Delcol acknowledges only the dirty Zerox views it would close" {
     const a = t.allocator;
     var h = Host{ .io = t.io, .a = a, .user = "test", .visible_columns = 2 };
     defer h.deinit();
-    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16, .ncol = 2 };
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 1000, 400), draw.XRGB32), .top = font.height + 1, .ncol = 2 };
+    defer v.target.deinit();
     const w = try h.create("file");
     try w.write(&h, .body, "Delete");
     const peer = try h.zerox(w);
@@ -14046,6 +14049,9 @@ test "Acme Delcol acknowledges only the dirty Zerox views it would close" {
     try w.reply(&h, "MX0 6\n");
     w.readers = 0;
     try v.deleteColumn(0);
+    try t.expectEqual(1, v.ncol);
+    try t.expectEqual(0, peer.column);
+    try t.expectEqual(1000, draw.Dx(v.pane(0)));
     try v.replay();
     try t.expect(w.deleted and !peer.deleted);
     try t.expectEqualStrings("Delete", peer.doc.body.items);
