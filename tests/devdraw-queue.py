@@ -6,6 +6,7 @@ import runpy
 import select
 import struct
 import subprocess as sp
+import time
 
 private_display = runpy.run_path(str(Path(__file__).with_name("rio-reference.py")))["private_display"]
 
@@ -16,6 +17,39 @@ def packet(tag, kind, data=b""):
 
 def string(data):
     return struct.pack(">I", len(data)) + data
+
+
+def check_bounce(screen, stream, expect):
+    class ButtonEvent(C.Structure):
+        _fields_ = [
+            ("type", C.c_int), ("serial", C.c_ulong), ("sent", C.c_int),
+            ("display", C.c_void_p), ("window", C.c_ulong), ("root", C.c_ulong),
+            ("child", C.c_ulong), ("time", C.c_ulong), ("x", C.c_int),
+            ("y", C.c_int), ("root_x", C.c_int), ("root_y", C.c_int),
+            ("state", C.c_uint), ("button", C.c_uint), ("same_screen", C.c_int),
+        ]
+
+    # Subscribe in place of the window manager, on a private server only.
+    x, d = screen.x, screen.display
+    x.XDefaultRootWindow.restype = C.c_ulong
+    root = x.XDefaultRootWindow(d)
+    x.XSelectInput(d, root, 4)  # ButtonPressMask
+    x.XSync(d, 0)
+    event = (C.c_long * 24)()
+    for mask, button in ((4, 3), (6, 2), (7, 1), (8, 0)):
+        stream.write(packet(8, 8, struct.pack(">iiI", -5, 12, mask)))
+        expect(8, 9, b"")
+        deadline = time.monotonic() + 3
+        while not x.XCheckTypedWindowEvent(d, root, 4, C.byref(event)):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("no bounced ButtonPress on root")
+            time.sleep(.01)
+        e = ButtonEvent.from_buffer(event)
+        actual = (e.sent, e.root, e.child, e.time, e.x, e.y, e.root_x, e.root_y,
+                  e.state, e.button, e.same_screen)
+        expected = (1, root, 0, 0, 24, 43, 24, 43, 0, button, 1)
+        if actual != expected:
+            raise AssertionError((mask, actual, expected))
 
 
 def exercise(server, plan9, fullscreen=False):
@@ -82,6 +116,7 @@ def exercise(server, plan9, fullscreen=False):
                 # Also remember ConfigureNotify when only the position changes.
                 screen.x.XMoveWindow(screen.display, focus, 29, 31)
                 screen.x.XSync(screen.display, 0)
+                check_bounce(screen, proc.stdin, expect)
                 toggle((0, 0, 1280, 800))
                 # Changes while fullscreen must leave the saved rectangle intact.
                 screen.x.XMoveResizeWindow(screen.display, focus, 9, 11, 503, 401)

@@ -292,10 +292,36 @@ pub fn warp(w: *Window, p: @import("draw.zig").Point) void {
 // Tmoveto allows points outside the window. XWarpPointer encodes the
 // destination as two signed 16-bit coordinates relative to the window.
 pub fn warpPointer(w: *Window, p: @import("draw.zig").Point) !void {
+    try w.request(41, 0, &.{ 0, w.id, 0, 0, packedPoint(p) }, "");
+    try w.output.interface.flush();
+}
+fn packedPoint(p: @import("draw.zig").Point) u32 {
     const x: u32 = @bitCast(p.x);
     const y: u32 = @bitCast(p.y);
-    const xy = (x & 0xffff) | (y << 16);
-    try w.request(41, 0, &.{ 0, w.id, 0, 0, xy }, "");
+    return (x & 0xffff) | (y << 16);
+}
+// Return a press to the window manager, as 9term does for rio's button-3 menu.
+pub fn bounceMouse(w: *Window, a: Alloc, env: *const Env, p: @import("draw.zig").Point, buttons: u32) !void {
+    // Keep synchronous TranslateCoordinates off the event stream, where it
+    // could consume queued input or a pending fullscreen geometry reply.
+    var aux: Window = undefined;
+    try aux.openHidden(w.io, a, env);
+    defer aux.close();
+    const query = @import("xclient.zig").Query{ .w = &aux, .a = a };
+    const reply = try query.ask(40, &.{ w.id, w.root, packedPoint(p) }, "");
+    defer a.free(reply.data);
+    const xy = u32le(reply.msg[12..]);
+    const button: u32 = if (buttons & 1 != 0) 1 else if (buttons & 2 != 0) 2 else if (buttons & 4 != 0) 3 else 0;
+    // UngrabPointer must be sent on the owning connection. Tbouncemouse
+    // carries no timestamp, so use CurrentTime.
+    try w.request(27, 0, &.{0}, "");
+    try w.request(25, 1, &.{
+        w.root,            4, // SendEvent, propagate ButtonPressMask
+        4 | (button << 8), 0,
+        w.root,            w.root,
+        0,                 xy,
+        xy,                1 << 16,
+    }, "");
     try w.output.interface.flush();
 }
 pub fn setCursor(w: *Window, shape: ?@import("cursor.zig").Cursor2) !void {
