@@ -704,6 +704,11 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
     const solid_masked = op == .SoverD and !source_alias and dst.depth >= 8 and
         stencil != null and !stencil.?.repl and stencil.?.depth == 1 and
         src.repl and draw.Dx(src.r) == 1 and draw.Dy(src.r) == 1 and src.rgba(src.r.min) & 255 == 255;
+    // _memimagedrawsetup preserves the complete destination pixel
+    // with a zero-valued mask tile and an operator containing DoutS.
+    // A zero sample inside a larger mask still goes through repacking.
+    const zero_tile = if (stencil) |m| @backingInt(op) & @backingInt(Op.DoutS) != 0 and
+        m.repl and draw.Dx(m.r) == 1 and draw.Dy(m.r) == 1 and m.pixel(m.r.min) == 0 else false;
     const full_mask = stencil == null or fullMask(stencil.?);
     const raw_copy = same_format and (boolean_copy or (full_mask and (op == .S or op == .SoverD)));
     // Unlike an opaque memmove, boolcopy reads left to right from
@@ -729,7 +734,7 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
                 const v = if (live_mask or (mask_alias and at.y != y)) mask.?.rgba(at) else m.rgba(at);
                 break :blk @truncate(if (use_alpha) v else encode(draw.GREY8, v));
             } else 255;
-            if ((boolean_copy or solid_masked) and coverage == 0) continue;
+            if ((boolean_copy or solid_masked or zero_tile) and coverage == 0) continue;
             if (raw_copy) {
                 dst.put(p, if (live_copy and source_point.y == y) source.pixel(source_point) else src.pixel(source_point));
                 continue;
@@ -754,6 +759,40 @@ test "all twelve compositing operations match libmemdraw at partial coverage" {
     const expected = [_]u32{ 0x00000000, 0x0a283a58, 0x19100825, 0x2438427c, 0x040f1620, 0x0e375078, 0x1d1e1d45, 0x2747589d, 0x170e0721, 0x21364178, 0x301d0e45, 0x3a45499d };
     for (expected, 0..) |color, i| try std.testing.expectEqual(color, composite(0x5a371b82, 0x0e375078, 136, @fromBackingInt(@intCast(i))));
 }
+test "GREY1 and GREY2 mask tiles preserve ignored XRGB bits only at zero coverage" {
+    const a = std.testing.allocator;
+    const r = draw.Rect(0, 0, 1, 1);
+    var dst = try Image.init(a, r, draw.XRGB32);
+    defer dst.deinit();
+    var src = try Image.init(a, r, draw.RGBA32);
+    defer src.deinit();
+    src.put(draw.ZP, 0x1fa279c0);
+    const initial = 0x6c431af1;
+    // C memimagedraw results for coverage 0, 85, 170 and 255.
+    const over = [_]u32{ initial, 0x003d49dd, 0x003679c9, 0x0030a8b5 };
+    const copy = [_]u32{ 0, 0x000a3628, 0x00156c51, 0x001fa279 };
+    for ([_]u32{ draw.GREY1, draw.GREY2 }) |chan| {
+        var mask = try Image.init(a, r, chan);
+        defer mask.deinit();
+        mask.repl = true;
+        const levels: usize = if (chan == draw.GREY1) 2 else 4;
+        for (0..levels) |value| {
+            mask.put(draw.ZP, @intCast(value));
+            const index = value * 3 / (levels - 1);
+            for ([_]Op{ .SoverD, .S }, [_]u32{ over[index], copy[index] }) |op, expected| {
+                dst.put(draw.ZP, initial);
+                try memimagedraw(dst, r, src, draw.ZP, mask, draw.ZP, op);
+                try std.testing.expectEqual(expected, dst.pixel(draw.ZP));
+            }
+        }
+        mask.put(draw.ZP, 0);
+        mask.repl = false;
+        dst.put(draw.ZP, initial);
+        try memimagedraw(dst, r, src, draw.ZP, mask, draw.ZP, .SoverD);
+        try std.testing.expectEqual(@as(u32, 0x00431af1), dst.pixel(draw.ZP));
+    }
+}
+
 test "clipped self-copy uses repeated masks" {
     var im = try Image.init(std.testing.allocator, draw.Rect(0, 0, 6, 1), draw.GREY8);
     defer im.deinit();
