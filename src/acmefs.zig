@@ -10592,6 +10592,32 @@ test "Acme selects nested markup and guillemets in either direction" {
     }
 }
 
+test "Acme releasing Ctrl over a held paste button restores the paste" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    defer v.clip.deinit(a);
+    const y = v.bodyArea(0, w).min.y + 4;
+    var buttons = @import("editorbuttons.zig").Buttons(XWindow.Mouse){};
+    try v.clip.write(a, "abc");
+    try v.mouse(buttons.track(.{ .buttons = 1, .x = View.gutter, .y = y, .time = 1 }));
+    try v.mouse(buttons.track(.{ .buttons = 5, .x = View.gutter, .y = y, .time = 2 }));
+    try t.expectEqualStrings("abc", w.doc.body.items);
+    try v.mouse(buttons.modifier(2, true).?);
+    try t.expectEqualStrings("", w.doc.body.items);
+    try v.mouse(buttons.modifier(2, false).?);
+    try t.expectEqualStrings("abc", w.doc.body.items);
+    try t.expect(v.sweep == null);
+    try v.mouse(buttons.track(.{ .buttons = 0, .x = View.gutter, .y = y, .time = 3 }));
+}
+
 test "Acme modifier taps chord during a held selection and never start Execute" {
     const t = std.testing;
     const a = t.allocator;

@@ -29,6 +29,7 @@ keys: [256][6]u32,
 level3: u16,
 num_lock: u16,
 editor_keys: bool,
+editor_buttons: @import("editorbuttons.zig").Buttons(Mouse),
 alt_down: bool,
 width: u16,
 height: u16,
@@ -92,6 +93,7 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
     const addr = try Io.net.UnixAddress.init(try std.fmt.allocPrint(a, "/tmp/.X11-unix/X{d}", .{n}));
     w.io = io;
     w.editor_keys = false;
+    w.editor_buttons = .{};
     w.alt_down = false;
     w.stream = try addr.connect(io);
     errdefer w.close();
@@ -359,15 +361,19 @@ pub fn event(w: *Window) !Event {
         2, 3 => {
             const sym = symbol(w.keys[msg[1]], state & 1 != 0, state & 2 != 0, state & w.num_lock != 0, state & w.level3 != 0);
             if (w.editor_keys) {
-                const held = state & (7 << 8) != 0;
+                const held = w.editor_buttons.held();
                 switch (sym) {
                     0xffe7...0xffea, 0xff20 => {
                         const tap = w.alt_down and op == 3;
                         w.alt_down = op == 2 and !held;
-                        if (tap or (op == 2 and held)) return .{ .key = keyboard.Kalt };
+                        if (w.editor_buttons.modifier(4, op == 2)) |m| return .{ .mouse = m };
+                        if (tap) return .{ .key = keyboard.Kalt };
                         return .ignored;
                     },
-                    0xffe3, 0xffe4 => if (held and op == 2) return .{ .key = keyboard.Kctl },
+                    0xffe3, 0xffe4 => {
+                        if (w.editor_buttons.modifier(2, op == 2)) |m| return .{ .mouse = m };
+                        return .ignored;
+                    },
                     else => if (op == 2) {
                         w.alt_down = false;
                     },
@@ -376,7 +382,10 @@ pub fn event(w: *Window) !Event {
             if (op == 3) return .ignored;
             return .{ .key = key(sym, state & 4 != 0) orelse return .ignored };
         },
-        10 => w.alt_down = false,
+        10 => {
+            w.alt_down = false;
+            w.editor_buttons = .{};
+        },
         4, 5, 6 => {
             if (op == 4) w.alt_down = false;
             var buttons: u32 = (state >> 8) & 31;
@@ -384,7 +393,8 @@ pub fn event(w: *Window) !Event {
                 const bit = @as(u32, 1) << @intCast(msg[1] - 1);
                 if (op == 4) buttons |= bit else buttons &= ~bit;
             }
-            return .{ .mouse = .{ .x = @as(i16, @bitCast(u16le(msg[24..]))), .y = @as(i16, @bitCast(u16le(msg[26..]))), .buttons = buttons, .time = u32le(msg[4..]), .shift = state & 1 != 0, .primary = if (state & 4 != 0) 2 else if (state & 8 != 0) 4 else 1 } };
+            const m = Mouse{ .x = @as(i16, @bitCast(u16le(msg[24..]))), .y = @as(i16, @bitCast(u16le(msg[26..]))), .buttons = buttons, .time = u32le(msg[4..]), .shift = state & 1 != 0, .primary = if (state & 4 != 0) 2 else if (state & 8 != 0) 4 else 1 };
+            return .{ .mouse = if (w.editor_keys) w.editor_buttons.track(m) else m };
         },
         12 => if (u16le(msg[16..]) == 0) return .expose,
         17 => return .close,
@@ -413,4 +423,44 @@ test "legacy X11 Cyrillic, Greek, AltGr and Num Lock keypad keys" {
     const keypad = [6]u32{ 0xff9c, 0xffb1, 0xff9c, 0xffb1, 0, 0 };
     try t.expectEqual(@as(?u32, '1'), key(symbol(keypad, false, false, true, false), false));
     try t.expectEqual(@as(?u32, keyboard.Kend), key(symbol(keypad, true, false, true, false), false));
+}
+
+test "Acme X11 modifier release reveals held secondary buttons" {
+    const t = std.testing;
+    var w: Window = undefined;
+    w.num_lock = 0;
+    w.level3 = 0;
+    w.editor_keys = true;
+    w.editor_buttons = .{};
+    w.alt_down = false;
+    w.keys[37] = .{ 0xffe3, 0, 0, 0, 0, 0 };
+    w.keys[64] = .{ 0xffe9, 0, 0, 0, 0, 0 };
+    const Input = struct { op: u8, detail: u8, state: u16, mask: u32 };
+    const packets = [_]Input{
+        .{ .op = 4, .detail = 1, .state = 0, .mask = 1 },
+        .{ .op = 4, .detail = 3, .state = 0x100, .mask = 5 },
+        .{ .op = 2, .detail = 37, .state = 0x500, .mask = 7 },
+        .{ .op = 6, .detail = 0, .state = 0x504, .mask = 7 },
+        .{ .op = 3, .detail = 37, .state = 0x504, .mask = 5 },
+        .{ .op = 5, .detail = 3, .state = 0x100, .mask = 1 },
+        .{ .op = 2, .detail = 64, .state = 0x100, .mask = 5 },
+        .{ .op = 2, .detail = 37, .state = 0x108, .mask = 7 },
+        .{ .op = 3, .detail = 37, .state = 0x10c, .mask = 5 },
+        .{ .op = 5, .detail = 1, .state = 0x108, .mask = 4 },
+        .{ .op = 3, .detail = 64, .state = 8, .mask = 0 },
+    };
+    for (packets) |packet| {
+        var msg: [32]u8 = @splat(0);
+        msg[0] = packet.op;
+        msg[1] = packet.detail;
+        msg[24] = 31;
+        msg[26] = 47;
+        std.mem.writeInt(u16, msg[28..30], packet.state, .little);
+        w.input.interface = .fixed(&msg);
+        const ev = try w.event();
+        try t.expect(ev == .mouse);
+        try t.expectEqual(packet.mask, ev.mouse.buttons);
+        try t.expectEqual(31, ev.mouse.x);
+        try t.expectEqual(47, ev.mouse.y);
+    }
 }

@@ -91,6 +91,7 @@ closing: bool = false,
 capturing: bool = false,
 notify_capture_loss: bool = false,
 editor_keys: bool = false,
+editor_buttons: @import("editorbuttons.zig").Buttons(Mouse) = .{},
 alt_down: bool = false,
 rio_pointers: bool = false,
 resizable: bool = false,
@@ -253,22 +254,30 @@ fn buttons(flags: usize) u32 {
 pub fn enableEditorKeys(self: *W) !void {
     self.editor_keys = true;
 }
+fn editorModifier(self: *W, code: usize, down: bool) void {
+    const alt = code == 0x12;
+    const tap = alt and !down and self.alt_down;
+    if (down or alt) self.alt_down = alt and down and !self.editor_buttons.held();
+    if (self.editor_buttons.modifier(if (alt) 4 else 2, down)) |m| {
+        self.push(.{ .mouse = m });
+    } else if (tap) self.push(.{ .key = keyboard.Kalt });
+}
 fn procedure(hwnd: HWND, id: u32, w: usize, l: isize) callconv(.winapi) isize {
     const self = active orelse return api.DefWindowProcW(hwnd, id, w, l);
     if (self.editor_keys) switch (id) {
-        0x100, 0x104 => { // WM_KEYDOWN, WM_SYSKEYDOWN
-            self.alt_down = w == 0x12 and !self.capturing;
-            if (w == 0x12 or (w == 0x11 and self.capturing)) {
-                if (self.capturing) self.push(.{ .key = if (w == 0x12) keyboard.Kalt else keyboard.Kctl });
+        0x100, 0x104, 0x101, 0x105 => { // WM_[SYS]KEYDOWN and WM_[SYS]KEYUP
+            const down = id == 0x100 or id == 0x104;
+            if (w == 0x11 or w == 0x12) {
+                self.editorModifier(w, down);
                 return 0;
             }
+            if (down) self.alt_down = false;
         },
-        0x101, 0x105 => if (w == 0x12) {
-            if (self.alt_down) self.push(.{ .key = keyboard.Kalt });
+        8 => { // WM_KILLFOCUS may leave us without the key release.
             self.alt_down = false;
-            return 0;
+            self.editor_buttons = .{};
         },
-        8, 0x201, 0x204, 0x207 => self.alt_down = false,
+        0x201, 0x204, 0x207 => self.alt_down = false,
         else => {},
     };
     switch (id) {
@@ -300,6 +309,7 @@ fn procedure(hwnd: HWND, id: u32, w: usize, l: isize) callconv(.winapi) isize {
         0x215 => { // WM_CAPTURECHANGED can arrive without button-up.
             if (self.capturing and @as(usize, @bitCast(l)) != @intFromPtr(hwnd)) {
                 self.capturing = false;
+                self.editor_buttons = .{};
                 if (self.notify_capture_loss) self.push(.{ .mouse = .{ .x = 0, .y = 0, .buttons = 0, .cancelled = true, .time = @bitCast(api.GetMessageTime()) } });
             }
         },
@@ -330,6 +340,7 @@ fn procedure(hwnd: HWND, id: u32, w: usize, l: isize) callconv(.winapi) isize {
                 }
             }
             var m = Mouse{ .x = pt.x, .y = pt.y, .buttons = b, .time = @bitCast(api.GetMessageTime()), .shift = w & 4 != 0, .primary = if (w & 8 != 0) 2 else if (api.GetKeyState(0x12) < 0) 4 else 1 };
+            if (self.editor_keys) m = self.editor_buttons.track(m);
             self.push(.{ .mouse = m });
             if (id == 0x20a) {
                 m.buttons &= 7;
@@ -404,4 +415,35 @@ test "only resizable Win32 clients consume coalesced sizes" {
     try t.expectEqual(Size{ .w = 400, .h = 250 }, w.takeResize().?);
     try t.expectEqual(400, w.width);
     try t.expect(w.takeResize() == null);
+}
+
+test "Acme Win32 modifier key-up keeps real buttons and only an idle Alt tap composes" {
+    const t = std.testing;
+    var w = W{ .a = t.allocator, .width = 200, .height = 150 };
+    _ = w.editor_buttons.track(.{ .x = 70, .y = 42, .buttons = 5, .time = 15 });
+    w.editorModifier(0x11, true);
+    w.editorModifier(0x11, false);
+    try t.expectEqual(7, w.pending[0].mouse.buttons);
+    try t.expectEqual(5, w.pending[1].mouse.buttons);
+    _ = w.editor_buttons.track(.{ .x = 60, .y = 12, .buttons = 3, .time = 16 });
+    w.editorModifier(0x12, true);
+    w.editorModifier(0x12, false);
+    try t.expectEqual(7, w.pending[2].mouse.buttons);
+    try t.expectEqual(3, w.pending[3].mouse.buttons);
+    try t.expectEqual(60, w.pending[3].mouse.x);
+    _ = w.editor_buttons.track(.{ .x = 60, .y = 12, .buttons = 0, .time = 17 });
+    w.editorModifier(0x12, true);
+    w.editorModifier(0x12, false);
+    try t.expectEqual(keyboard.Kalt, w.pending[4].key);
+    try t.expectEqual(5, w.count);
+
+    w.editorModifier(0x11, true);
+    const right = w.editor_buttons.track(.{ .x = 60, .y = 12, .buttons = 4, .time = 18 });
+    try t.expectEqual(4, right.buttons);
+    w.editorModifier(0x12, true);
+    w.editorModifier(0x12, false);
+    w.editorModifier(0x11, false);
+    try t.expectEqual(6, w.pending[5].mouse.buttons);
+    try t.expectEqual(6, w.pending[6].mouse.buttons);
+    try t.expectEqual(4, w.pending[7].mouse.buttons);
 }
