@@ -295,6 +295,8 @@ pub const Layout = struct {
     part_source: Str = "",
     part_offset: usize = 0,
     failure_tail: ?Str = null,
+    pushed_offset: ?usize = null,
+    copied_warning: ?struct { file: Str, line: usize, rest: Str, context: Str, newline: bool } = null,
     io: ?std.Io = null,
     grap: bool = false,
     tex: bool = false,
@@ -1028,7 +1030,7 @@ pub const Layout = struct {
     // survive the return, but the enclosing scanner resumes at its delimiter.
     fn pushed(self: *Layout, text: Str, level: usize, lookahead: bool) !void {
         const defs = self.macros.?;
-        const saved = defs.pause.?;
+        var saved = defs.pause.?;
         const trace = defs.trace.?;
         if (self.source_trace != null) try trace.emit(self.out.?, self.expanded.len);
         const parent = trace.*;
@@ -1036,20 +1038,50 @@ pub const Layout = struct {
         const source = self.part_source;
         const expanded = self.expanded;
         const offset = self.part_offset;
-        if (defs.source) |*src| {
-            src.line += std.mem.countScalar(u8, source[0 .. source.len - saved.tail.len], '\n');
-            if (!lookahead) src.line -|= 1;
+        const physical = self.pushed_offset;
+        if (physical == null and saved.stream == null) {
+            var next = Lexer{ .rest = saved.tail };
+            if (lookahead) _ = next.take();
+            self.pushed_offset = offset + source.len - next.rest.len;
         }
-        if (trace.history) |history| history.add("\n");
+        if (saved.stream == null) {
+            if (defs.source) |*src| {
+                src.line += std.mem.countScalar(u8, source[0 .. source.len - saved.tail.len], '\n');
+                if (!lookahead) src.line -|= 1;
+            }
+            if (trace.history) |history| history.add("\n");
+        }
         var inner = try self.expandPart(text);
-        try self.parse(&inner, level);
+        self.parse(&inner, level) catch |err| {
+            // A copy ignores the injected .PE. Skip the physical line
+            // read by eprint and continue the remaining iterations.
+            if (err != error.PictureWarning or saved.stream != null or physical != null or loc.?.resume_at == null or self.recovering) return err;
+            var pending = self.warning_input orelse inner;
+            const newline = self.warning_lookahead == .character and std.mem.startsWith(u8, pending.rest, "\n");
+            if (self.warning_lookahead == .token and !pending.accept(";")) return err;
+            const end = self.expanded.len - pending.rest.len;
+            const terminated = end > 0 and self.expanded[end - 1] == '\n';
+            const rest = source[self.pushed_offset.? - offset ..];
+            self.copied_warning = .{
+                .file = loc.?.file,
+                .line = loc.?.line + std.mem.countScalar(u8, source[0 .. source.len - rest.len], '\n'),
+                .rest = rest,
+                .context = try trace.context(self.a, self.expanded, end - @as(usize, @intFromBool(terminated))),
+                .newline = newline,
+            };
+            saved.tail = rest[@min(std.mem.sliceTo(rest, '\n').len + 1, rest.len, 199)..];
+            self.warning_input = null;
+            self.recovering = true;
+        };
         if (self.source_trace != null) try trace.emit(self.out.?, self.expanded.len);
         if (trace.failure != null) {
+            if (saved.stream != null) return error.CopyFailed;
             var tail = saved.tail;
             if (lookahead and std.mem.startsWith(u8, tail, "\n")) tail = tail[1..];
             self.failure_tail = tail;
             return error.CopyFailed;
         }
+        self.pushed_offset = physical;
         self.part_source = source;
         self.part_offset = offset;
         self.expanded = expanded;
@@ -1076,6 +1108,20 @@ pub const Layout = struct {
         var pause = defs.pause orelse return false;
         if (@intFromPtr(l.rest.ptr) + l.rest.len != @intFromPtr(self.expanded.ptr) + self.expanded.len) return false;
         if (self.source_trace) |trace| try trace.emit(self.out.?, self.expanded.len);
+        if (pause.stream) |stream| {
+            const loc = defs.source;
+            for (stream.rows) |row| {
+                defs.source = .{ .file = stream.row_source.file, .line = row.line, .out = self.out.? };
+                try self.pushed(row.text, level + 1, true);
+            }
+            if (stream.origin.input.len != 0) {
+                defs.source = .{ .file = stream.origin.file, .line = stream.origin.first, .resume_at = stream.origin.resume_at, .out = self.out.? };
+                try self.pushed(stream.origin.input, level + 1, true);
+            }
+            defs.source = loc;
+            if (self.source_trace != null) if (stream.return_line) |line|
+                try self.out.?.print(".lf {d} {s}\n", .{ line, loc.?.file });
+        }
         if (pause.calls.items.len != 0) {
             const frame = try pause.resumeCalls(self.a);
             if (frame.rest.len != 0) try self.pushed(frame.rest, level + 1, true);

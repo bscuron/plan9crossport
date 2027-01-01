@@ -273,8 +273,32 @@ with tempfile.TemporaryDirectory() as tmp:
     Path(tmp, "nested_eof").write_text('print 2\ncopy "bad_eof"\n')
     # Branch definitions affect only the selected arm and subsequent
     # statements. Each loop iteration sees the previous definitions.
+    Path(tmp, "warncircle").write_text("if 1 then {circle rad 0}\nprint 2\nprint 3\n")
+    Path(tmp, "warnif").write_text("if 1 then {print 1/0}\nprint 2\nprint 3\n")
+    Path(tmp, "warnelse").write_text("if 1 then {print 1/0} else {print 4}\nprint 2\nprint 3\n")
+    Path(tmp, "warnfor").write_text("for i=1 to 2 do {print 1/0}\nprint 2\nprint 3\n")
+    Path(tmp, "nestedif").write_text('if 0 then {copy "missing"} else {define mark {print 5}}\nmark\n')
+    Path(tmp, "nestedcopy").write_text('copy "nestedif"\nmark\n')
+    Path(tmp, "rows").write_text("0\n1\n0\n")
     Path(tmp, "branchcopy").write_text("define mark {print 4}\nmark\n")
     for case in (
+        'copy "warncircle"',
+        'copy "warnif"',
+        'copy "warnelse"',
+        'copy "warnfor"',
+        'copy "nestedif"\nmark',
+        'copy "nestedcopy"\nmark',
+        'if 1 then {copy "nestedif"}\nmark',
+        'copy "rows" thru {if $1 then {define mark {print 4}} else {define mark {print 2}}\nmark}\nmark',
+        'copy thru {if $1 then {print 1} else {copy "missing"}} until "END"\n1\n1\nEND',
+        'if 1 then {print 1/0}',
+        'if 1 then {print 1/0} else {print 6}',
+        'if 0 then {print 6} else {print 1/0}',
+        'for i=1 to 2 do {print 1/0}',
+        'if 1 then {if 1 then {print 1/0}}',
+        'define bad {print 1/0}\nif 1 then {bad}',
+        'if 1 then {circle rad 0}',
+        'if 1 then {print 1/0}; print 6',
         'define mark {print 1}\nif 0 then {define mark {print 2}}\nmark',
         'define mark {print 1}\nif 1 then {define mark {print 2}} else {define mark {print 3}}\nmark',
         'if 0 then {copy "missing"}\nprint 2',
