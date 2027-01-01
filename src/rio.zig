@@ -35,6 +35,7 @@ const Client = struct {
     frame_border: bool = false,
     client_offset: i32 = 0,
     origin: Point,
+    retained_cursor: ?Point = null,
     embedded: bool = false,
     unmaps: usize = 0,
     // A client remapped from WithdrawnState can be visible on a
@@ -44,6 +45,13 @@ const Client = struct {
     // unhidec diagnostics even if DestroyNotify has invalidated the ID.
     desktop_label: ?[401]u8 = null,
     class_label: ClassLabel,
+    fn framePoint(c: *const Client, p: Point) Point {
+        // borderorient measures from the parent. A remapped child
+        // sits one pixel closer to that origin until its next resize.
+        if (c.outer == null) return p;
+        const shift = c.client_offset - @as(i32, @intFromBool(c.frame_border));
+        return .{ .x = p.x + shift, .y = p.y + shift };
+    }
     fn returnToRoot(c: *const Client, w: *Window) !void {
         const xy = (@as(u32, @bitCast(c.origin.x)) & 0xffff) | (@as(u32, @bitCast(c.origin.y)) << 16);
         try w.request(7, 0, &.{ c.id, w.root, xy }, "");
@@ -402,6 +410,9 @@ const Manager = struct {
                 // Restore the native border in the same ConfigureWindow.
                 try m.w.request(12, 0, &.{ id, 31, @bitCast(r.x), @bitCast(r.y), @intCast(r.width), @intCast(r.height), @intCast(drag.border) }, "");
             } else if (!unchanged or borderless_move) try r.configure(m.w, id);
+            // The passive grab on an inactive frame keeps its cursor
+            // when the resized frame moves back under the pointer.
+            if (drag.original != null and !same_size and id != m.focused) c.retained_cursor = p;
             try m.focus(id, .raise);
             if (same_size) try m.sendConfig(id, r, if (borderless_move) 0 else drag.border);
         }
@@ -467,7 +478,9 @@ const Manager = struct {
                 try m.w.request(35, 2, &.{0}, "");
                 return err;
             };
-            const drag = Drag.begin(button, p, g);
+            var drag = Drag.begin(button, m.clients.items[i].framePoint(p), g);
+            const cursor = drag.cursor(m.w);
+            drag.from = p;
             if (drag.onBorder(target != m.focused)) {
                 if (button > 3) return m.w.request(35, 0, &.{0}, "");
                 try m.startDrag(drag, &m.clients.items[i]);
@@ -475,7 +488,7 @@ const Manager = struct {
                 // Replace the synchronous passive client grab with an
                 // asynchronous root grab for the whole gesture. Motion must
                 // continue when the pointer crosses another client or strip.
-                try m.grabPointer(drag.cursor(m.w));
+                try m.grabPointer(cursor);
                 try m.w.request(35, 0, &.{0}, "");
             } else {
                 if (target != m.focused) {
@@ -1178,11 +1191,13 @@ const Manager = struct {
                             try m.menu.motion(p.x, p.y);
                         } else if (m.drag) |*drag| {
                             if (m.chord_end == null) try drag.motion(m.w, p);
-                        } else if (m.pending == null and !(msg[0] & 127 == 7 and msg[30] == 2)) {
-                            // NotifyUngrab after a canceled menu is not
-                            // pointer motion. Wait for the next movement.
+                        } else if (m.pending == null and msg[0] & 127 == 6) {
+                            // event.c sets the cursor on motion. Simply
+                            // entering an active frame after a drag or a
+                            // canceled menu leaves the arrow in place.
                             if (m.find(m.frame.owner(m.w, target))) |i| {
-                                if (m.clients.items[i].outer) |r| try m.frame.motion(m.w, target, r, p);
+                                const c = &m.clients.items[i];
+                                if (c.outer) |r| try m.frame.motion(m.w, target, r, p, c.framePoint(p));
                             }
                         }
                     },
@@ -1213,11 +1228,18 @@ const Manager = struct {
             21 => if (msg[20] == 0 and X.word(msg, 4) == m.w.root) try m.reparent(id, X.word(msg, 12)),
             22 => if (m.find(id)) |i| {
                 const b: i32 = X.half(msg, 24);
-                if (m.frame.client == id) try m.frame.hide(m.w);
                 const c = &m.clients.items[i];
+                const previous = c.outer;
                 const delta = b - c.client_offset;
                 c.origin = .{ .x = X.signed(msg, 16) + delta, .y = X.signed(msg, 18) + delta };
                 c.outer = if (b == m.frame.thickness) .{ .x = X.signed(msg, 16), .y = X.signed(msg, 18), .width = X.half(msg, 20) + 2 * b, .height = X.half(msg, 22) + 2 * b } else null;
+                // Raising the resized client may report its new
+                // rectangle again without changing the frame.
+                if (m.frame.client == id and !std.meta.eql(previous, c.outer)) try m.frame.hide(m.w);
+                if (c.retained_cursor) |p| {
+                    c.retained_cursor = null;
+                    if (c.outer) |r| try m.frame.motion(m.w, id, r, p, c.framePoint(p));
+                }
             },
             23 => try m.configure(msg),
             27 => std.debug.print("It must be the warlock Krill!\n", .{}),

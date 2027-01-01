@@ -40,14 +40,14 @@ fn edge(r: X.Rect, p: Point, b: i32) ?X.Rect {
     if (x < b or x >= r.width - b) return .{ .x = if (x < b) r.x else r.x + r.width - b, .y = r.y + b, .width = b, .height = r.height - 2 * b };
     return null;
 }
-pub fn motion(f: *Frame, w: *Window, id: u32, r: X.Rect, p: Point) !void {
+pub fn motion(f: *Frame, w: *Window, id: u32, r: X.Rect, p: Point, frame_point: Point) !void {
     if (id != strip(w)) {
         const rect = edge(r, p, f.thickness) orelse return;
         f.outer = r;
         f.client = id;
         try w.request(12, 0, &.{ strip(w), 0x6f, @bitCast(rect.x), @bitCast(rect.y), @intCast(@min(65535, rect.width)), @intCast(@min(65535, rect.height)), id, 0 }, "");
     } else if (f.client == 0) return;
-    const value = Drag.borderCursor(w, f.outer, p, f.thickness);
+    const value = Drag.borderCursor(w, f.outer, frame_point, f.thickness);
     if (f.cursor != value) {
         try w.request(2, 0, &.{ strip(w), 1 << 14, value }, "");
         f.cursor = value;
