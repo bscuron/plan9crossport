@@ -59,21 +59,51 @@ pub const Attributes = struct {
     }
 };
 
+fn nameChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '-' or c == '.';
+}
+
 pub const Scanner = struct {
     rest: Str,
-    raw: ?Str = null,
+    script: bool = false,
+
+    // getscriptdata ignores the rest of a line after <!. Return adjacent
+    // borrowed text slices when an omitted line splits the script.
+    fn scriptText(s: *Scanner) Item {
+        var input = s.rest;
+        var pos: usize = 0;
+        if (std.mem.startsWith(u8, input, "<!")) {
+            const eol = std.mem.findAny(u8, input, "\r\n") orelse input.len;
+            input = input[eol..];
+            if (std.mem.startsWith(u8, input, "\r")) input = input[1..];
+            if (std.mem.startsWith(u8, input, "\n")) input = input[1..];
+            // The lexer copies the first rune following the line break
+            // before it checks for another opening angle bracket.
+            pos = @min(1, input.len);
+        }
+        while (std.mem.findScalarPos(u8, input, pos, '<')) |i| {
+            const tail = input[i..];
+            if (std.mem.startsWith(u8, tail, "<!")) {
+                s.rest = tail;
+                return .{ .kind = .text, .text = input[0..i] };
+            }
+            const close = "</script";
+            if (tail.len > close.len and std.ascii.startsWithIgnoreCase(tail, close) and !nameChar(tail[close.len])) {
+                s.script = false;
+                s.rest = tail;
+                return .{ .kind = .text, .text = input[0..i] };
+            }
+            pos = i + 1;
+        }
+        s.script = false;
+        s.rest = "";
+        return .{ .kind = .text, .text = input };
+    }
 
     pub fn next(s: *Scanner) ?Item {
+        if (s.script) return s.scriptText();
         while (s.rest.len > 0) {
             const input = s.rest;
-            if (s.raw) |name| {
-                s.raw = null;
-                const n = std.ascii.findIgnoreCase(input, name) orelse input.len;
-                if (n != 0) {
-                    s.rest = input[n..];
-                    return .{ .kind = .text, .text = input[0..n] };
-                }
-            }
             if (std.mem.startsWith(u8, input, "<!--")) {
                 const end = std.mem.find(u8, input[4..], "-->") orelse {
                     s.rest = "";
@@ -103,13 +133,11 @@ pub const Scanner = struct {
             if (input[1] == '!' or input[1] == '?') continue;
             const closing = input[1] == '/';
             const inside = std.mem.trim(u8, input[if (closing) @as(usize, 2) else 1..end], whitespace);
-            const size = std.mem.findAny(u8, inside, whitespace ++ "/") orelse inside.len;
+            var size: usize = 0;
+            while (size < inside.len and nameChar(inside[size])) size += 1;
             if (size == 0) continue;
             const tag = Item{ .kind = if (closing) .end else .start, .text = inside[0..size], .attrs = inside[size..], .self_closing = inside[inside.len - 1] == '/' };
-            if (!closing and !tag.self_closing) {
-                if (tag.is("script")) s.raw = "</script";
-                if (tag.is("style")) s.raw = "</style";
-            }
+            s.script = !closing and tag.is("script");
             return tag;
         }
         return null;
@@ -353,7 +381,7 @@ fn entity(input: Str, terminated: bool) ?Entity {
         var key: [10]u8 = undefined; // longest name is varepsilon
         while (end < input.len) : (end += 1) {
             const c = input[end];
-            if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '.') break;
+            if (!nameChar(c)) break;
             if (end < key.len) key[end] = std.ascii.toLower(c);
         }
         if (end == input.len and !terminated) return null;
@@ -432,6 +460,35 @@ test "HTML tags, quoted attributes, comments and raw script text" {
     try std.testing.expectEqualStrings("a<b", s.next().?.text);
     try std.testing.expect(s.next().?.is("script"));
     try std.testing.expect(s.next() == null);
+}
+
+test "libhtml scripts match complete tag names and skip declaration lines" {
+    const t = std.testing;
+    var scan = Scanner{ .rest = "<script/>a</scripted></script-x>&amp;<!ignored</script>\r\nx</ScRiPt>yes" };
+    try t.expect(scan.next().?.is("script"));
+    try t.expectEqualStrings("a</scripted></script-x>&amp;", scan.next().?.text);
+    try t.expectEqualStrings("x", scan.next().?.text);
+    try t.expectEqual(.end, scan.next().?.kind);
+    try t.expectEqualStrings("yes", scan.next().?.text);
+    try t.expect(scan.next() == null);
+
+    scan = .{ .rest = "<script><!--\n</script>still raw" };
+    _ = scan.next();
+    try t.expectEqualStrings("</script>still raw", scan.next().?.text);
+    try t.expect(scan.next() == null);
+
+    scan = .{ .rest = "<script></script><style>A<b>X</b></style>" };
+    _ = scan.next();
+    try t.expectEqualStrings("", scan.next().?.text);
+    try t.expectEqual(.end, scan.next().?.kind);
+    try t.expect(scan.next().?.is("style"));
+    try t.expectEqualStrings("A", scan.next().?.text);
+    try t.expect(scan.next().?.is("b"));
+
+    var doc = try parsehtml(t.allocator, "<script/>x</scripted></head>hidden</script><style/>hidden</style>visible", "", .utf8);
+    defer doc.deinit();
+    try t.expectEqualStrings("visible", doc.items.?.data.text.s);
+    try t.expect(doc.items.?.next == null);
 }
 
 /// Structured items are distinct from the scanner's borrowed tokens.

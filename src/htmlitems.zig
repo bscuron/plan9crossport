@@ -1344,7 +1344,7 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         } else if (open and tok.is("title")) {
             doc.doctitle = try b.pcdata(&scan);
         } else if (tok.is("script") or tok.is("style") or tok.is("noframes")) {
-            b.skipping = open and !tok.self_closing;
+            b.skipping = open;
         } else if (!open and tok.is("head")) {
             b.skipping = false;
         } else if (open and tok.is("meta")) {
