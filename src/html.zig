@@ -133,9 +133,127 @@ fn nameChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '-' or c == '.';
 }
 
+/// Run the diagnostic pass before building items. _gettoks reports all
+/// tokens, even those beyond a closing frameset or consumed by getpcdata.
+pub const LexTrace = struct {
+    out: *std.Io.Writer,
+    verbose: bool,
+    normalized: Str = "",
+    offsets: std.ArrayList(usize) = .empty,
+    failed: bool = false,
+    previous: Str = "",
+
+    pub fn offset(l: *const LexTrace, part: Str) usize {
+        return l.offsets.items[@intFromPtr(part.ptr) - @intFromPtr(l.normalized.ptr)];
+    }
+
+    pub fn tokenOffset(l: *const LexTrace, tok: Item, scan: Scanner) usize {
+        if (tok.raw) return l.offset(scan.script_start);
+        const prefix: usize = switch (tok.kind) {
+            .start => 1,
+            .end => 2,
+            .text => 0,
+        };
+        return l.offsets.items[@intFromPtr(tok.text.ptr) - @intFromPtr(l.normalized.ptr) - prefix];
+    }
+
+    fn backup(l: *LexTrace, now: Str, saved: Str) void {
+        if (l.failed) return;
+        l.out.print("lex: backup; i={d}, savei={d}\n", .{ l.offset(now), l.offset(saved) }) catch {
+            l.failed = true;
+        };
+    }
+
+    fn incomplete(l: *LexTrace, saved: Str) void {
+        l.backup(saved[saved.len..], saved);
+        // gettag rolls back without increasing the token count. _gettoks
+        // prints the preceding token again, if one exists.
+        if (!l.failed) l.out.writeAll(l.previous) catch {
+            l.failed = true;
+        };
+    }
+
+    fn comment(l: *LexTrace, after_bang: Str) void {
+        // findstr resumes after each '-' when its lookahead fails.
+        var rest = after_bang[2..];
+        while (std.mem.findScalar(u8, rest, '-')) |i| {
+            rest = rest[i + 1 ..];
+            if (std.mem.startsWith(u8, rest, "->")) return;
+            const probe = rest[@intFromBool(std.mem.startsWith(u8, rest, "-"))..];
+            const r = utf.decode(probe) orelse break;
+            l.backup(probe[r.width..], rest);
+        }
+        l.backup(after_bang[after_bang.len..], after_bang);
+    }
+
+    fn ampersands(l: *LexTrace, text: Str, terminated: bool) void {
+        var input = text;
+        while (std.mem.findScalar(u8, input, '&')) |i| {
+            input = input[i + 1 ..];
+            if (entity(input, terminated)) |e| {
+                input = input[e.size..];
+                continue;
+            }
+            var n: usize = 0;
+            if (input.len > 0 and std.ascii.isAlphabetic(input[0])) {
+                while (n < input.len and nameChar(input[n])) n += 1;
+            } else if (std.mem.startsWith(u8, input, "#")) {
+                n = input.len;
+            } else if (utf.decode(input)) |r| n = r.width;
+            l.backup(input[n..], input);
+        }
+    }
+
+    pub fn run(l: *LexTrace, a: std.mem.Allocator, data: Str, encoding: Encoding, markup: bool) !Str {
+        l.normalized = try source(a, data, encoding, markup, &l.offsets);
+        try l.out.print("_gettoks starts, ts.i=0, ts.edata={d}\n", .{data.len});
+        var count: usize = 0;
+        if (markup) {
+            var scan = Scanner{ .rest = l.normalized, .trace = l };
+            var buffer: [2064]u8 = undefined;
+            defer l.previous = "";
+            while (scan.next()) |raw| {
+                count += 1;
+                if (raw.kind == .text and !raw.raw) l.ampersands(raw.text, scan.rest.len != 0);
+                // getscriptdata runs before the per-token print in _gettoks.
+                if (raw.kind == .start and raw.is("script")) continue;
+                const tok = try scan.joinScript(a, raw);
+                if (tok.raw) scan.script = null;
+                if (l.verbose) {
+                    var line = std.Io.Writer.fixed(&buffer);
+                    try @import("htmlinspect.zig").traceToken(&line, null, l.tokenOffset(raw, scan), a, try tok.decodeAttributes(a), scan.rest.len != 0);
+                    l.previous = line.buffered();
+                    try l.out.writeAll(l.previous);
+                }
+            }
+        } else {
+            count = std.mem.countScalar(u8, l.normalized, '\n');
+            if (l.normalized.len != 0 and l.normalized[l.normalized.len - 1] != '\n') count += 1;
+            // The plain-text loop prints the next (zeroed) slot.
+            if (l.verbose) for (0..count) |_| try l.out.writeAll("lex: got token [0]<?>\n");
+        }
+        if (l.failed) return error.WriteFailed;
+        try l.out.print("lex: returning {d} tokens\n", .{count});
+        return l.normalized;
+    }
+};
+
 pub const Scanner = struct {
     rest: Str,
     script: ?Str = null,
+    script_start: Str = "",
+    trace: ?*LexTrace = null,
+
+    pub fn joinScript(scan: Scanner, a: std.mem.Allocator, tok: Item) !Item {
+        if (!tok.raw or scan.script == null) return tok;
+        var ahead = scan;
+        var joined: std.ArrayList(u8) = .empty;
+        try joined.appendSlice(a, tok.text);
+        while (ahead.script != null) try joined.appendSlice(a, ahead.next().?.text);
+        var shown = tok;
+        shown.text = joined.items;
+        return shown;
+    }
 
     // getscriptdata probes every possible tag, including nested markup.
     // If a probe fails to emit a token, C's token rollback also drops the
@@ -143,6 +261,7 @@ pub const Scanner = struct {
     fn beginScript(s: *Scanner) bool {
         const input = s.rest;
         var pos: usize = 0;
+        s.script_start = input;
         var complete = true;
         while (std.mem.findScalarPos(u8, input, pos, '<')) |i| {
             const tail = input[i..];
@@ -157,18 +276,25 @@ pub const Scanner = struct {
                 pos = input.len - after.len + @min(1, after.len);
                 continue;
             }
+            if (s.trace) |l| l.backup(tail[1 + @as(usize, utf.decode(tail[1..]).?.width) ..], tail[1..]);
             const closing = tail[1] == '/';
             const inside = tail[1 + @as(usize, @intFromBool(closing)) ..];
             if (inside.len == 0) {
                 complete = false;
             } else if (std.ascii.isAlphabetic(inside[0])) {
-                if (tagToken(inside, closing)) |tag| {
+                if (tagToken(inside, closing, s.trace)) |tag| {
+                    var end = inside[tag.text.len + tag.attrs.len ..];
+                    if (end[0] == '>') end = end[1..];
+                    if (s.trace) |l| l.backup(end, tail);
                     if (closing and tag.is("script")) {
                         s.script = input[0..i];
                         s.rest = tail;
                         return complete;
                     }
                 } else complete = false;
+            } else if (s.trace) |l| {
+                l.backup(inside[utf.decode(inside).?.width..], tail[1..]);
+                l.backup(tail[1..], tail);
             }
             pos = i + 1;
         }
@@ -249,9 +375,13 @@ pub const Scanner = struct {
             s.rest = input[1..];
             const closing = std.mem.startsWith(u8, s.rest, "/");
             const inside = s.rest[@intFromBool(closing)..];
-            if (inside.len == 0) continue;
+            if (inside.len == 0) {
+                if (s.trace) |l| l.incomplete(s.rest);
+                continue;
+            }
             if (inside[0] == '!') {
                 if (std.mem.startsWith(u8, inside, "!--")) {
+                    if (s.trace) |l| l.comment(inside[1..]);
                     if (std.mem.find(u8, inside[3..], "-->")) |end| {
                         s.rest = inside[end + 6 ..];
                         continue;
@@ -259,11 +389,17 @@ pub const Scanner = struct {
                 }
                 // Without a complete comment terminator, comment()
                 // falls back to the first '>' like other declarations.
-                if (std.mem.findScalar(u8, inside, '>')) |end| s.rest = inside[end + 1 ..];
+                if (std.mem.findScalar(u8, inside, '>')) |end| s.rest = inside[end + 1 ..] else if (s.trace) |l| l.incomplete(s.rest);
                 continue;
             }
-            if (!std.ascii.isAlphabetic(inside[0])) return .{ .kind = .text, .text = input[0..1] };
-            const tag = tagToken(inside, closing) orelse continue;
+            if (!std.ascii.isAlphabetic(inside[0])) {
+                if (s.trace) |l| l.backup(inside[utf.decode(inside).?.width..], s.rest);
+                return .{ .kind = .text, .text = input[0..1] };
+            }
+            const tag = tagToken(inside, closing, s.trace) orelse {
+                if (s.trace) |l| l.incomplete(s.rest);
+                continue;
+            };
             // A second '<' implicitly closes the tag and starts the next.
             s.rest = inside[tag.text.len + tag.attrs.len ..];
             if (s.rest[0] == '>') s.rest = s.rest[1..];
@@ -273,11 +409,21 @@ pub const Scanner = struct {
         return null;
     }
 
-    fn tagToken(inside: Str, closing: bool) ?Item {
+    fn tagToken(inside: Str, closing: bool, trace: ?*LexTrace) ?Item {
         var size: usize = 1;
         while (size < inside.len and nameChar(inside[size])) size += 1;
         var attrs = Attributes{ .rest = inside[size..] };
         while (attrs.next()) |entry| {
+            if (trace) |l| {
+                l.ampersands(entry.value, true);
+                var remaining = entry.value;
+                if (attrs.rest.len != 0) {
+                    while (std.mem.findScalar(u8, remaining, '>')) |gt| {
+                        remaining = remaining[gt + 1 ..];
+                        l.backup(attrs.rest, remaining);
+                    }
+                }
+            }
             // gettag treats exactly -1 from ampersand as end of
             // input. Back up to after '<', even for unknown keys.
             var value = entry.value;
@@ -374,26 +520,37 @@ fn nextRune(input: *Str, encoding: Encoding) ?u21 {
 
 /// Decode a document before tokenization, preserving literal ampersands.
 pub fn sourceText(a: std.mem.Allocator, s: Str, encoding: Encoding) !Str {
-    return source(a, s, encoding, false);
+    return source(a, s, encoding, false, null);
 }
 
 pub fn sourceMarkup(a: std.mem.Allocator, s: Str, encoding: Encoding) !Str {
-    return source(a, s, encoding, true);
+    return source(a, s, encoding, true, null);
 }
 
-fn source(a: std.mem.Allocator, s: Str, encoding: Encoding, markup: bool) !Str {
+fn source(a: std.mem.Allocator, s: Str, encoding: Encoding, markup: bool, offsets: ?*std.ArrayList(usize)) !Str {
     var result = std.Io.Writer.Allocating.init(a);
     errdefer result.deinit();
     var input = s;
     var cr = false;
+    var start: usize = 0;
     while (nextRune(&input, encoding)) |r| {
+        const end = s.len - input.len;
         const skip = cr and r == '\n';
         cr = !markup and r == '\r';
         // getdata discards controls only after tag and entity recognition.
         // gettag preserves them in attribute values.
-        if (skip or (!markup and r < ' ' and !std.ascii.isWhitespace(@intCast(r)))) continue;
+        if (skip) {
+            start = end;
+            continue;
+        }
+        if (!markup and r < ' ' and !std.ascii.isWhitespace(@intCast(r))) continue;
+        if (offsets) |map| {
+            try map.appendNTimes(a, start, utf.runelen(r));
+            start = end;
+        }
         try utf.write(&result.writer, if (cr) '\n' else r);
     }
+    if (offsets) |map| try map.append(a, s.len);
     return result.toOwnedSlice();
 }
 
@@ -832,6 +989,46 @@ test "libhtml build diagnostics validate the result and report empty framesets" 
     try t.expectEqualStrings("getitems returning:\n Text 'Hi', fnt=12, fg=0 w=0, h=0, a=0, anchor=0\n" ++
         "getitems returning nil\n", output.writer.buffered());
     try t.expectError(error.InvalidItems, parseDocument(t.allocator, "<img src=x width=10000>", "", .utf8, options));
+}
+
+test "libhtml lexer traces script lookahead and byte offsets before parsing" {
+    const t = std.testing;
+    var output = std.Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    var doc = try parseDocument(t.allocator, "<script>x</script>λ<b>z</b>", "", .utf8, .{ .debug_lex = &output.writer, .trace_tokens = true });
+    defer doc.deinit();
+    try t.expectEqualStrings("_gettoks starts, ts.i=0, ts.edata=28\n" ++
+        "lex: backup; i=11, savei=10\nlex: backup; i=18, savei=9\n" ++
+        "lex: got token [8]'x'\nlex: got token [9]</script>\nlex: got token [18]'λ'\n" ++
+        "lex: got token [20]<b>\nlex: got token [23]'z'\nlex: got token [24]</b>\n" ++
+        "lex: returning 7 tokens\n", output.writer.buffered());
+    try t.expectEqualStrings("λ", doc.items.?.data.text.s);
+}
+
+test "libhtml lexer summary includes backups without printing tokens" {
+    const t = std.testing;
+    var output = std.Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    var doc = try parseDocument(t.allocator, "a &foo; < 2", "", .utf8, .{ .debug_lex = &output.writer });
+    defer doc.deinit();
+    try t.expectEqualStrings("_gettoks starts, ts.i=0, ts.edata=11\nlex: backup; i=6, savei=3\n" ++
+        "lex: backup; i=10, savei=9\nlex: returning 3 tokens\n", output.writer.buffered());
+}
+
+test "libhtml combined traces preserve positions across CRLF and Latin-1 conversion" {
+    const t = std.testing;
+    var output = std.Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    var doc = try parseDocument(t.allocator, "\xe9\r\nb", "", .latin1, .{
+        .media = .plain,
+        .debug_build = &output.writer,
+        .debug_lex = &output.writer,
+        .trace_tokens = true,
+    });
+    defer doc.deinit();
+    try t.expect(std.mem.startsWith(u8, output.writer.buffered(), "_gettoks starts, ts.i=0, ts.edata=4\n" ++
+        "lex: got token [0]<?>\nlex: got token [0]<?>\nlex: returning 2 tokens\n" ++
+        "build: curstate 0, token [0]'é\n'\nbuild: curstate 80000000, token [3]'b'\n"));
 }
 
 test "libhtml level two build diagnostics follow the consumed tokens and state" {

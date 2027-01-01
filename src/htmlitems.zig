@@ -1518,7 +1518,9 @@ pub const ParseOptions = struct {
     targets: ?*TargetMap = null,
     /// Send the level-one dbgbuild checks and item dump to this writer.
     debug_build: ?*std.Io.Writer = null,
-    /// Include build state and tokens in debug_build, like dbgbuild = 2.
+    /// Send the lexer summary and backtracking diagnostics to this writer.
+    debug_lex: ?*std.Io.Writer = null,
+    /// Include tokens in the enabled diagnostics, like dbglex/dbgbuild = 2.
     trace_tokens: bool = false,
 };
 
@@ -1546,8 +1548,9 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
     doc.base = doc.src;
     var shared: Shared = .{};
     var b = Builder{ .doc = &doc, .a = a, .shared = &shared };
+    var lex: ?html.LexTrace = if (options.debug_lex) |out| .{ .out = out, .verbose = options.trace_tokens } else null;
+    const normalized = if (lex) |*l| try l.run(a, data, encoding, media == .html) else if (media == .html) try html.sourceMarkup(a, data, encoding) else try html.sourceText(a, data, encoding);
     if (media != .html) {
-        const normalized = try html.sourceText(a, data, encoding);
         b.state = 0;
         b.literal = true;
         b.fonts.push(3);
@@ -1556,14 +1559,14 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         while (rest.len != 0) {
             const end = if (std.mem.findScalar(u8, rest, '\n')) |i| i + 1 else rest.len;
             const line = rest[0..end];
-            if (trace) |out| try @import("htmlinspect.zig").traceToken(out, b.state, a, .{ .kind = .text, .text = line, .raw = true }, false);
+            if (trace) |out| try @import("htmlinspect.zig").traceToken(out, b.state, if (lex) |*l| l.offset(line) else null, a, .{ .kind = .text, .text = line, .raw = true }, false);
             try b.literalText(line);
             rest = rest[end..];
         }
         doc.items = b.first;
         return doc;
     }
-    var scan = html.Scanner{ .rest = try html.sourceMarkup(a, data, encoding) };
+    var scan = html.Scanner{ .rest = normalized };
     var previous: ?Token = null;
     while (scan.next()) |raw| {
         const tok = try raw.decodeAttributes(a);
@@ -1571,15 +1574,9 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             // getscriptdata emits a single token across skipped declarations.
             // The borrowed scanner can return several slices of that token.
             if (!tok.raw or previous == null or !previous.?.raw) {
-                var shown = tok;
-                if (tok.raw and scan.script != null) {
-                    var ahead = scan;
-                    var joined: std.ArrayList(u8) = .empty;
-                    try joined.appendSlice(a, tok.text);
-                    while (ahead.script != null) try joined.appendSlice(a, ahead.next().?.text);
-                    shown.text = joined.items;
-                }
-                try @import("htmlinspect.zig").traceToken(out, b.state, a, shown, scan.rest.len != 0);
+                const shown = try scan.joinScript(a, tok);
+                const offset = if (lex) |*l| l.tokenOffset(raw, scan) else null;
+                try @import("htmlinspect.zig").traceToken(out, b.state, offset, a, shown, scan.rest.len != 0);
             }
         }
         defer previous = raw;
