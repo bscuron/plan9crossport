@@ -218,6 +218,7 @@ const Device = struct {
         for (glyphs, 0..) |g, i| {
             motion += g.gap;
             if (!typeset) {
+                if (g.control) continue;
                 if (d.mode == .terminal) try repeat(w, ' ', motion) else if (motion != 0) try w.writeByte(' ');
                 try d.plain(g);
                 motion = 0;
@@ -1044,7 +1045,13 @@ const Formatter = struct {
                     '%' => {
                         if (f.word.items.len == 0) f.no_break = true else f.word.items[f.word.items.len - 1].optional = true;
                     },
-                    '&', '{', '}', '/', 'u', 'd' => {},
+                    '&' => {
+                        // A final zero-width character keeps preceding spaces
+                        // in the line measure without printing trailing blanks.
+                        if (f.terminal() and s.len == 0 and f.pending != 0 and f.word.items.len == 0 and f.line.items.len != 0)
+                            try f.word.append(f.d.a, .{ .style = f.style, .code = "", .width = 0, .control = true });
+                    },
+                    '{', '}', '/', 'u', 'd' => {},
                     ' ', '0', '|', '^' => {
                         const motion = switch (c) {
                             ' ' => try f.d.width(f.style, " ", false),

@@ -219,3 +219,15 @@ with tempfile.TemporaryDirectory() as tmp:
     next_table = ".TS\nl.\nT{\nsecond \\n+(XX\nT}\n.TE\n"
     for between in ("", "between \\n+(XX\n"):
         check("l", "first \\n+(XX", ".nr XX 1 1\n", after=between + next_table + "last \\n+(XX\n")
+
+    # SH and SS include the space before every unused argument in the
+    # adjustment width. A quoted multiword title uses only one argument.
+    for adjustment in (".ad r", ".ad c", ".na"):
+        for heading in ("SH", "SS"):
+            for title in ("A", "one two", '"one two"', "one two three four five six seven",
+                          "x" * 60, "x" * 61):
+                after = f"after\n.{heading} {title}\ntext\n.br\n.na\n"
+                check("lw(12)", "one two", adjustment + "\n", after=after)
+        for before in (".ll 24n\n", ".in 2n\n", ".ll 24n\n.in 2n\n"):
+            check("lw(12)", "one two", before + adjustment + "\n",
+                  after="after\n.SH NEXT\ntext\n.br\n.na\n")

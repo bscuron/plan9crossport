@@ -245,18 +245,20 @@ pub const Page = struct {
                 level = 0;
                 if (terminal) {
                     if (!heading) try w.writeAll(".fi\n.in 5n\n.sp\n") else try w.writeAll(".fi\n.in 5n\n");
-                    try w.print(".ti {d}n\n\\&{s}\n.br\n", .{ if (eq(cmd, "SS")) @as(usize, 3) else 0, try args(a, rest, " ") });
+                    try w.print(".ll 65n\n.ti {d}n\n\\&", .{if (eq(cmd, "SS")) @as(usize, 3) else 0});
                 } else {
                     try w.writeAll(".fi\n.in 3.6m\n");
                     if (!heading) try w.writeAll(".sp 0.4v\n");
                     try w.writeAll(".ne 1.1v\n");
                     try w.print(".ti {d}n\n.ft 3\n\\&\\X\x07html <H4>\x07", .{if (eq(cmd, "SS")) @as(usize, 3) else 0});
-                    for (0..6) |i| {
-                        if (i != 0) try w.writeAll(" \\|");
-                        try w.writeAll(macroArg(&rest));
-                    }
-                    try w.writeAll("\\X\x07html </H4>\x07\n.br\n.ft 1\n");
                 }
+                // SH and SS expand six arguments, including the spaces
+                // before empty ones. The closing tag takes no columns.
+                for (0..6) |i| {
+                    if (i != 0) try w.writeAll(" \\|");
+                    try w.writeAll(macroArg(&rest));
+                }
+                try w.writeAll(if (terminal) "\\&\n.br\n" else "\\X\x07html </H4>\x07\n.br\n.ft 1\n");
                 heading = true;
                 try w.writeAll(".ns\n");
                 continue;
