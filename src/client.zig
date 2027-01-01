@@ -207,6 +207,62 @@ pub const File = struct {
         f.offset +%= @intCast(n);
         return n;
     }
+
+    /// fsdirread expects one read containing only complete stat records.
+    pub fn dirRead(f: *File, a: std.mem.Allocator) !Directory {
+        return f.readDirectory(a, false);
+    }
+
+    /// fsdirreadall packages all bytes together, even across reply boundaries.
+    pub fn dirReadAll(f: *File, a: std.mem.Allocator) !Directory {
+        return f.readDirectory(a, true);
+    }
+
+    fn readDirectory(f: *File, a: std.mem.Allocator, all: bool) !Directory {
+        var data: std.ArrayList(u8) = .empty;
+        defer data.deinit(a);
+        const quiet = f.client.quiet;
+        defer f.client.quiet = quiet;
+        while (true) {
+            var buf: [capacity - 24]u8 = undefined;
+            const n = f.read(&buf) catch |err| {
+                if (data.items.len == 0) return err;
+                break;
+            };
+            if (n == 0) break;
+            try data.appendSlice(a, buf[0..n]);
+            if (!all) break;
+            // A subsequent read error ends the listing like EOF.
+            f.client.quiet = true;
+        }
+
+        const bytes = try data.toOwnedSlice(a);
+        errdefer a.free(bytes);
+        var entries: std.ArrayList(p.Stat) = .empty;
+        defer entries.deinit(a);
+        var rest = bytes;
+        while (rest.len != 0) {
+            if (rest.len < 2) return error.MalformedDirectory;
+            const size = 2 + @as(usize, std.mem.readInt(u16, rest[0..2], .little));
+            if (size > rest.len) return error.MalformedDirectory;
+            const entry = p.Stat.decode(rest[0..size]) catch return error.MalformedDirectory;
+            try entries.append(a, entry);
+            rest = rest[size..];
+        }
+        return .{ .entries = try entries.toOwnedSlice(a), .bytes = bytes };
+    }
+};
+
+/// All strings in entries borrow from bytes and survive subsequent RPCs.
+pub const Directory = struct {
+    entries: []p.Stat,
+    bytes: []u8,
+
+    pub fn deinit(dir: *Directory, a: std.mem.Allocator) void {
+        a.free(dir.entries);
+        a.free(dir.bytes);
+        dir.* = undefined;
+    }
 };
 
 fn printStat(out: *Io.Writer, d: p.Stat) !void {
@@ -285,23 +341,11 @@ fn list(io: Io, c: *Client, a: std.mem.Allocator, opts: Options, out: *Io.Writer
     const info = try c.stat();
     if (opts.directory or info.mode & 0x80000000 == 0) return listEntries(io, &.{info}, opts, out);
     try c.open(0);
-    var entries: std.ArrayList(p.Stat) = .empty;
-    var offset: u64 = 0;
-    while (true) {
-        const data = try c.read(offset);
-        if (data.len == 0) break;
-        offset += data.len;
-        var rest = try a.dupe(u8, data);
-        while (rest.len > 0) {
-            if (rest.len < 2) return error.InvalidLength;
-            const len = 2 + @as(usize, std.mem.readInt(u16, rest[0..2], .little));
-            if (len > rest.len) return error.InvalidLength;
-            try entries.append(a, try p.Stat.decode(rest[0..len]));
-            rest = rest[len..];
-        }
-    }
-    if (opts.sort) std.mem.sort(p.Stat, entries.items, opts.time, before);
-    try listEntries(io, entries.items, opts, out);
+    var file = c.file();
+    var dir = try file.dirReadAll(a);
+    defer dir.deinit(a);
+    if (opts.sort) std.mem.sort(p.Stat, dir.entries, opts.time, before);
+    try listEntries(io, dir.entries, opts, out);
 }
 // 9p con keeps a read in flight while writing to the same fid. A single
 // event loop serializes sends and advances the shared offset on each reply.
@@ -564,7 +608,11 @@ pub fn runWithZone(io: Io, a: std.mem.Allocator, user: Str, namespace: ?Str, dis
             remote = parts[1];
         }
         execute(io, arena.allocator(), user, options, remote, out) catch |err| {
-            if (err != error.Remote) std.debug.print("9p: {s}: {s}\n", .{ path, @errorName(err) });
+            switch (err) {
+                error.Remote => {},
+                error.MalformedDirectory => std.debug.print("dirreadall {s}: malformed directory contents\n", .{path}),
+                else => std.debug.print("9p: {s}: {s}\n", .{ path, @errorName(err) }),
+            }
             status = 1;
         };
     }
@@ -825,4 +873,87 @@ test "lib9pclient file cursor retries short transfers and preserves positional o
         if (off == 5) try t.expectEqualStrings("c", msg.data);
     }
     try t.expectEqual(0, wire.bufferedLen());
+}
+
+test "lib9pclient directory reads package records across replies and retain complete results on late errors" {
+    const t = std.testing;
+    const a = t.allocator;
+    var buf: [256]u8 = undefined;
+    var d = p.Stat{ .name = "abc", .uid = "x", .gid = "y", .muid = "z" };
+    const first = (try d.encode(&buf)).len;
+    d.name = "second";
+    const both = buf[0 .. first + (try d.encode(buf[first..])).len];
+    var replies: [1024]u8 = undefined;
+    var len: usize = 0;
+    for ([_]Msg{
+        .{ .kind = .Rread, .data = both[0..17] },
+        .{ .kind = .Rread, .data = both[17..] },
+        .{ .kind = .Rread },
+        .{ .kind = .Rread, .data = both[0..17] },
+        .{ .kind = .Rread, .data = both },
+        .{ .kind = .Rerror, .ename = "gone" },
+        .{ .kind = .Rerror, .ename = "gone" },
+        .{ .kind = .Rread, .data = both },
+        .{ .kind = .Rread, .data = "bad" },
+        .{ .kind = .Rread },
+        .{ .kind = .Rread, .data = both },
+        .{ .kind = .Rread },
+    }) |msg| len += (try msg.encode(replies[len..])).len;
+    var input = Io.Reader.fixed(replies[0..len]);
+    var requests = Io.Writer.Allocating.init(a);
+    defer requests.deinit();
+    var c = Client{ .reader = &input, .writer = &requests.writer, .unit = 1 };
+    var f = c.file();
+    var split = try f.dirReadAll(a);
+    defer split.deinit(a);
+    try t.expectEqual(@as(i64, @intCast(both.len)), f.offset);
+    try t.expectError(error.MalformedDirectory, f.dirRead(a));
+    try t.expectEqual(@as(i64, @intCast(both.len + 17)), f.offset);
+    var partial = try f.dirReadAll(a);
+    defer partial.deinit(a);
+    try t.expect(!c.quiet);
+    c.quiet = true;
+    try t.expectError(error.Remote, f.dirReadAll(a));
+    try t.expectError(error.MalformedDirectory, f.dirReadAll(a));
+    var single = try f.dirRead(a);
+    defer single.deinit(a);
+    var empty = try f.dirRead(a);
+    defer empty.deinit(a);
+    try t.expectEqual(0, empty.entries.len);
+    for ([_]Directory{ split, partial, single }) |dir| {
+        try t.expectEqual(2, dir.entries.len);
+        try t.expectEqualStrings("abc", dir.entries[0].name);
+        try t.expectEqualStrings("second", dir.entries[1].name);
+    }
+    var wire = Io.Reader.fixed(requests.written());
+    var frame: [capacity]u8 = undefined;
+    const read = try receive(&wire, &frame);
+    try t.expectEqual(c.limit - 24, read.count);
+    try t.expectEqual(17, (try receive(&wire, &frame)).offset);
+}
+
+test "9p ls sorts entries split across read replies" {
+    const t = std.testing;
+    var header: [64]u8 = undefined;
+    var buf: [128]u8 = undefined;
+    const first = try (p.Stat{ .name = "z" }).encode(&buf);
+    const second = try (p.Stat{ .name = "a" }).encode(buf[first.len..]);
+    var replies: [512]u8 = undefined;
+    var len: usize = 0;
+    for ([_]Msg{
+        .{ .kind = .Rstat, .stat = try (p.Stat{ .mode = 0x80000000 }).encode(&header) },
+        .{ .kind = .Ropen, .iounit = 1 },
+        .{ .kind = .Rread, .data = first },
+        .{ .kind = .Rread, .data = second[0..1] },
+        .{ .kind = .Rread, .data = second[1..] },
+        .{ .kind = .Rread },
+    }) |msg| len += (try msg.encode(replies[len..])).len;
+    var input = Io.Reader.fixed(replies[0..len]);
+    var requests = Io.Writer.Allocating.init(t.allocator);
+    defer requests.deinit();
+    var c = Client{ .reader = &input, .writer = &requests.writer };
+    var result = Io.Writer.Allocating.init(t.allocator);
+    defer result.deinit();
+    try list(t.io, &c, t.allocator, .{ .operation = .ls, .address = "" }, &result.writer);
+    try t.expectEqualStrings("a\nz\n", result.written());
 }
