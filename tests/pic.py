@@ -104,7 +104,18 @@ thru_reuse = [
     'define row {box wid $1}\ncopy thru row until "END"\n1\nEND\nrow(2) "label"',
     'copy thru {box wid $1} until "END"\n1\nEND\nnameless(2) "label"',
 ]
+# Scanner history includes a macro's name and the pushed replacement.
+# A thru row contributes only its expanded text to the diagnostic.
+macro_warnings = [
+    'define bad {circle rad $1}\nbad(0)', 'define bad {print $1/0}\nbad(2)',
+    'define bad {print 1/0}\nbad', 'define bad {print 1/0}\ndefine outer {bad}\nouter',
+    'define bad {print $1/0}\nbad(5); print 3', 'define val {0}\nprint 3/val',
+    'define val {0}\nprint 3/val + 7', 'define val {0}\ncircle rad val',
+    'define bad {print $1/0}\ncopy thru bad until "END"\n4\nEND',
+    'copy thru {print $1/0} until "END"\n4\nEND',
+]
 documents = [
+    *(f"before\n.PS\n{body}\nprint 4\n.PE\nafter\n" for body in macro_warnings),
     *(f"before\n.PS\n{body}\n.PE\nafter\n" for body in thru_reuse),
     *(f"before\n.PS\n{body}\n.PE\nafter\n" for body in formats),
     *(f"before\n.PS\n{body}\n.PE\nafter\n" for body in components),
