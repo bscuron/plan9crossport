@@ -1,0 +1,61 @@
+"""Compare lex diagnostics and compile both generators' synthetic C scanners."""
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+
+reference = Path(os.environ.get("PLAN9", "../plan9port")).resolve() / "bin/lex"
+nine = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute()
+commands = ((reference,), (nine, "lex"), (nine.with_name("lex"),))
+trailer = """
+%%
+int yywrap(void) { return 1; }
+int main(void) { yyin=stdin; yyout=stdout; return yylex(); }
+"""
+
+
+def compare(grammar, *options, scan=None, file="test.l"):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "test.l").write_text(grammar)
+
+        def run(cmd):
+            result = subprocess.run([*cmd, *options, file], cwd=root, timeout=10, capture_output=True)
+            source = root / "lex.yy.c"
+            stdout = result.stdout
+            if "-t" in options and scan is not None:
+                source.write_bytes(stdout)
+                stdout = b""
+            generated = source.exists()
+            output = None
+            if scan is not None:
+                subprocess.run(["cc", "-std=c99", "lex.yy.c", "-o", "scanner"], cwd=root,
+                               timeout=15, check=True)
+                scanner = subprocess.run(["./scanner"], cwd=root, input=scan, timeout=5,
+                                         check=True, capture_output=True)
+                output = scanner.stdout, scanner.stderr
+            if generated:
+                source.unlink()
+            return result.returncode, stdout, result.stderr, generated, output
+
+        expected = run(commands[0])
+        for cmd in commands[1:]:
+            actual = run(cmd)
+            assert expected == actual, (cmd, grammar, options, expected, actual)
+
+
+for pattern in ("(ab/c)d", "a(b/c)d", "a(b/c|d)e", "(ab/c)|x", "a/b/c", "a/(b/c)",
+                "(a/b)/c", "a/b$", "{D}c", "(xy|ab)/(cd|z)", r"a\/b", '"a/b"', "[a/]b"):
+    compare("D a/b\n%%\n" + pattern + ' { printf("<%s>",yytext); }\n. ECHO;' + trailer, "-t",
+            scan=b"abcde abc abde abce x xyz abcd abz a/b ab\n")
+
+for args in ((), ("-t",), ("--",), ("-x",), ("-tz",), ("-zt",)):
+    compare("", *args, file="missing")
+compare("")
+compare("", "-t")
+compare("foo\n%%\na ;\n%%\n")
+compare("%q Bad\n1test foo\nempty  \n%%\n<missing>a ;\n{unknown}b ;\n%%\n")
+compare("%%\na/b/c ;\n%%\n", "-Q")
+compare("%%" + trailer, "-t", scan=b"abc\nabc\n")
+for grammar in ("%%\na {\n", "%%\na { /*", '%%\na { "abc', '%%\na { "abc\n', "%{\nabc\n"):
+    compare(grammar)
