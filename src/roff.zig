@@ -17,7 +17,7 @@ const Form = struct {
         if (std.mem.find(u8, s, "|reference") != null) f.tags.insert(.prefer);
         if (!starts(s, ".")) return;
         if (std.mem.eql(u8, s, ".P")) f.tags.insert(.mm);
-        if (starts(s, ".TH") and s.len >= 6) f.tags.insert(.man);
+        if (starts(s, ".TH") and utf.utflen(s[3..]) >= 3) f.tags.insert(.man);
         if (starts(s, ".begin ") and starts(std.mem.trimStart(u8, s[7..], " "), "dformat")) f.tags.insert(.dformat);
         const requests = [_]struct { Str, Tag }{
             .{ ".[", .refer }, .{ ".PP", .ms }, .{ ".LP", .ms }, .{ ".EQ", .eqn }, .{ ".TS", .tbl }, .{ ".PS", .pic }, .{ ".IS", .ideal }, .{ ".GS", .tped }, .{ ".G1", .grap }, .{ ".GD", .dag }, .{ ".cstart", .chem }, .{ ".BM", .bits }, .{ ".BP", .pictures }, .{ ".PI", .pictures },
@@ -85,6 +85,19 @@ fn include(io: Io, a: std.mem.Allocator, out: *Io.Writer, source: Str, depth: us
             }
         }
         body = std.mem.trimStart(u8, line[1..], " \t");
+        if (body.len >= sed_limit - 2 and canonical(body)) {
+            // sed inserts a space between the control character and
+            // the request. Warn for each rune at or beyond its limit.
+            const size = utf.utflen(body) + 2;
+            for (0..size -| (sed_limit - 1)) |_| std.debug.print("sed: Output line too long.\n", .{});
+            if (size > sed_limit) {
+                // The final sed reads at most sed_limit runes, even
+                // when the first substitution added one to a full line.
+                var end = body.len - 1;
+                while (body[end] & 0xc0 == 0x80) end -= 1;
+                body = body[0..end];
+            }
+        }
     } else {
         // Even without a leading control character, awk can see a
         // standalone dot or apostrophe as the first whitespace field.
@@ -96,7 +109,7 @@ fn include(io: Io, a: std.mem.Allocator, out: *Io.Writer, source: Str, depth: us
     const nx = std.mem.eql(u8, cmd, "nx");
     if (nx or std.mem.eql(u8, cmd, "so")) {
         if (depth >= 64) return error.IncludeDepth;
-        if (parts.next()) |path| _ = try scan(io, a, out, path, null, depth + 1);
+        if (parts.next()) |path| _ = try scan(io, a, out, path, depth + 1, null);
         return nx;
     }
     if (request(line)) {
@@ -113,8 +126,10 @@ fn include(io: Io, a: std.mem.Allocator, out: *Io.Writer, source: Str, depth: us
     return false;
 }
 
+const sed_limit = 8192;
+
 fn sedLine(r: *Io.Reader, record: *Io.Writer.Allocating) !bool {
-    var left: usize = 8192;
+    var left: usize = sed_limit;
     while (utf.read(r) catch null) |rune| {
         if (rune.value == '\n') return true;
         if (rune.value == 0 or left == 0) continue;
@@ -124,9 +139,19 @@ fn sedLine(r: *Io.Reader, record: *Io.Writer.Allocating) !bool {
     return record.written().len != 0;
 }
 
-fn scan(io: Io, a: std.mem.Allocator, out: *Io.Writer, path: ?Str, form: ?*Form, depth: usize) anyerror!bool {
+fn expandPending(io: Io, a: std.mem.Allocator, out: *Io.Writer, pending: *Io.Writer.Allocating) !bool {
+    defer pending.clearRetainingCapacity();
+    var lines = std.mem.splitScalar(u8, pending.written(), '\n');
+    while (lines.next()) |line| {
+        if (lines.index == null) break;
+        if (try include(io, a, out, line, 0)) return true;
+    }
+    return false;
+}
+
+fn scan(io: Io, a: std.mem.Allocator, out: *Io.Writer, path: ?Str, depth: usize, pending: ?*Io.Writer.Allocating) anyerror!bool {
     const file = if (path) |name| Io.Dir.cwd().openFile(io, name, .{}) catch |err| {
-        if (form != null) return err;
+        if (err == error.IsDir) return false;
         std.debug.print("sed: Can't open {f}\n", .{utf.fmtString(name)});
         // awk ignores the status of recursive system() calls.
         if (depth != 0) return false;
@@ -140,45 +165,100 @@ fn scan(io: Io, a: std.mem.Allocator, out: *Io.Writer, path: ?Str, form: ?*Form,
     defer record.deinit();
     while (true) {
         record.clearRetainingCapacity();
-        if (form) |f| {
-            const n = try r.streamDelimiterEnding(&record.writer, '\n');
-            if (r.seek != r.end) r.toss(1) else if (n == 0) break;
-            f.add(record.written());
-        } else {
-            if (!try sedLine(r, &record)) break;
-            if (try include(io, a, out, record.written(), depth)) return true;
-        }
+        if (!try sedLine(r, &record)) break;
+        if (pending) |batch| {
+            try batch.writer.writeAll(record.written());
+            try batch.writer.writeByte('\n');
+            if (batch.written().len >= 8192 and try expandPending(io, a, out, batch)) return true;
+        } else if (try include(io, a, out, record.written(), depth)) return true;
     }
     return false;
 }
 
 pub fn run(io: Io, a: std.mem.Allocator, argv: Args, detect: bool, out: *Io.Writer) !u8 {
+    if (detect) return doctype(io, a, argv, out);
+    // The first sed buffers output across operands. It can report a
+    // missing file before awk sees an earlier .so or exits on .nx.
+    var batch = Io.Writer.Allocating.init(a);
+    defer batch.deinit();
+    const pending = if (argv.len > 1) &batch else null;
+    var status: u8 = 0;
+    for (0..@max(argv.len, 1)) |i| {
+        const path = if (argv.len > 0) argv[i] else null;
+        const stopped = scan(io, a, out, path, 0, pending) catch |err| switch (err) {
+            error.CannotOpenInput => {
+                status = 1;
+                break;
+            },
+            else => return err,
+        };
+        if (stopped) break;
+    }
+    if (pending) |lines| _ = try expandPending(io, a, out, lines);
+    return status;
+}
+
+// The tag set already ignores duplicates and input order, so we can
+// consume grep's output one record at a time instead of sorting it.
+// Keep a partial last record across file boundaries, as sort -u does.
+const Requests = struct {
+    form: Form = .{},
+    line: Io.Writer.Allocating,
+    writer: Io.Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+
+    fn commit(self: *Requests) void {
+        self.form.add(std.mem.sliceTo(self.line.written(), 0));
+        self.line.clearRetainingCapacity();
+    }
+
+    fn drain(w: *Io.Writer, data: []const Str, splat: usize) Io.Writer.Error!usize {
+        const self: *Requests = @fieldParentPtr("writer", w);
+        for (data, 0..) |slice, i| {
+            if (slice.len == 0 or (i == data.len - 1 and splat == 0)) continue;
+            if (std.mem.findScalar(u8, slice, '\n')) |n| {
+                try self.line.writer.writeAll(slice[0..n]);
+                self.commit();
+                return n + 1;
+            }
+            try self.line.writer.writeAll(slice);
+            return slice.len;
+        }
+        return 0;
+    }
+};
+
+fn doctype(io: Io, a: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var nroff = false;
     var dev: Str = "";
     var options: usize = 0;
-    while (detect and args.len > 0 and starts(args[0], "-")) {
+    while (args.len > 0 and starts(args[0], "-")) {
         if (std.mem.eql(u8, args[0], "-n")) nroff = true else if (std.mem.eql(u8, args[0], "-T")) dev = "-T" else options += 1;
         args = args[1..];
     }
-    var form = Form{};
-    for (0..@max(args.len, 1)) |i| {
-        const done = scan(io, a, out, if (args.len > 0) args[i] else null, if (detect) &form else null, 0) catch |err| switch (err) {
-            error.CannotOpenInput => return 1,
-            else => return err,
-        };
-        if (done) break;
+    // Use the script's grep expression and exit status. For instance,
+    // .begin without dformat matches grep but adds no preprocessor.
+    const pattern = "\\$LIST|\\|reference|^\\.(EQ|TS|\\[|PS|IS|GS|G1|GD|PP|BM|LP|BP|PI|cstart|begin|TH...)|^\\.P$";
+    const search = try a.alloc([:0]const u8, 2 + args.len);
+    defer a.free(search);
+    search[0] = "-h";
+    search[1] = pattern;
+    @memcpy(search[2..], args);
+    var records = Requests{ .line = .init(a) };
+    defer records.line.deinit();
+    const status = try @import("grep.zig").run(io, a, search, false, &records.writer);
+    if (records.line.written().len != 0) {
+        std.debug.print("sort: newline added\n", .{});
+        records.commit();
     }
-    if (detect) {
-        var names = Io.Writer.Allocating.init(a);
-        defer names.deinit();
-        for (args, 0..) |name, i| {
-            if (i > 0) try names.writer.writeByte(' ');
-            try names.writer.writeAll(name);
-        }
-        try form.print(out, names.written(), nroff, dev, options);
+    var names = Io.Writer.Allocating.init(a);
+    defer names.deinit();
+    for (args, 0..) |name, i| {
+        if (i > 0) try names.writer.writeByte(' ');
+        try names.writer.writeAll(name);
     }
-    return 0;
+    try records.form.print(out, names.written(), nroff, dev, options);
+    return status;
 }
 
 test "grap implies pic before tables and equations" {
@@ -335,4 +415,31 @@ test "tref literal separators retain empty fields and default whitespace collaps
     try std.testing.expectEqualStrings(".Rf", words.next().?);
     try std.testing.expectEqualStrings("key", words.next().?);
     try std.testing.expect(words.next() == null);
+}
+
+test "soelim keeps complete runes through the sed line limit" {
+    const a = std.testing.allocator;
+    var data = Io.Writer.Allocating.init(a);
+    defer data.deinit();
+    for (0..sed_limit) |_| try data.writer.writeAll("€");
+    try data.writer.writeAll("discarded\nnext\n");
+    var input = Io.Reader.fixed(data.written());
+    var record = Io.Writer.Allocating.init(a);
+    defer record.deinit();
+    try std.testing.expect(try sedLine(&input, &record));
+    try std.testing.expectEqual(sed_limit * "€".len, record.written().len);
+    record.clearRetainingCapacity();
+    try std.testing.expect(try sedLine(&input, &record));
+    try std.testing.expectEqualStrings("next", record.written());
+}
+
+test "doctype preserves partial records across grep output chunks" {
+    var records = Requests{ .line = .init(std.testing.allocator) };
+    defer records.line.deinit();
+    try records.writer.writeAll(".E");
+    try records.writer.writeAll("Q.PP\n.TH€a\n.G1\n");
+    try std.testing.expect(records.form.tags.contains(.eqn));
+    try std.testing.expect(records.form.tags.contains(.grap));
+    try std.testing.expect(!records.form.tags.contains(.man));
+    try std.testing.expect(!records.form.tags.contains(.ms));
 }

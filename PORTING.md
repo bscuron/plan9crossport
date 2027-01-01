@@ -64,7 +64,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/awd` | 1 | Partial (directory and sysname labels verified in a private Unix terminal, native Windows testing pending) |
 | `bin/bundle` | 1 | Partial (shell quoting added for special names, newline names rejected) |
 | `bin/disk` | 1 | Installed disk/mkfs and disk/mkext command aliases |
-| `bin/doctype` | 1 | Partial (also accepts standard input) |
+| `bin/doctype` | 1 | Partial (grep selection, no-match status, file errors, multi-file newline handling, Unicode .TH, options and preprocessor order compared. Also accepts standard input and treats file names literally) |
 | `bin/fossil` | 1 | Installed all six Fossil commands |
 | `bin/fs` | 1 | Installed fs/ command aliases for all eight tape and disk servers |
 | `bin/g` | 1 | Partial (native source discovery and /dev/null count and listing behavior. Filenames remain literal instead of shell word splitting) |
@@ -88,7 +88,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/samsave` | 1 | Partial (force and terminal confirmation) |
 | `bin/sig` | 1 | Partial (section 3 synopsis parser plus host man on Unix. Complex roff formatting differs) |
 | `bin/slay` | 1 | Partial (prints Unix signal commands for matching processes) |
-| `bin/soelim` | 1 | Partial (nested .so and .nx, short request spacing, rune input, directory reads and missing file diagnostics compared. Includes use literal paths and a depth limit of 64. Oversized lines and errors in operands following .nx can differ) |
+| `bin/soelim` | 1 | Partial (nested .so and .nx, short request spacing, rune input, directory reads and missing file diagnostics compared. Compared missing operands after .nx and bounded sed substitutions at 8192 runes. Includes use literal paths and a depth limit of 64. Oversized lines that crash the C tools and ordering of concurrent pipeline errors can differ) |
 | `bin/spell` | 1 | Partial (native deroff and unique sort pipeline. Compared deferred, repeated and trailing -f options. Shares deroff limitations) |
 | `bin/src` | 1 | Partial (scripts, PATH, -n and -s, embedded ELF, PE and Mach-O DWARF and B. PDB and external debug files pending) |
 | `bin/ssam` | 1 | Partial (stream editing, -n, -e, -f. Shares sam command limits) |
