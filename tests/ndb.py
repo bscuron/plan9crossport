@@ -70,6 +70,32 @@ with tempfile.TemporaryDirectory() as d:
     query(db, "sys", "a")
     index.unlink()
 
+    # Keep creation and write failures local to this test directory.
+    # With an eight-byte limit only the index header fits.
+    errors = Path(d) / "errors"
+    errors.write_bytes(b"sys=a\n")
+    blocked = Path(f"{errors}.sys")
+    blocked.mkdir()
+    for cmd in ([ref / "ndbmkhash"], [nine, "ndbmkhash"]):
+        p = subprocess.run([*cmd, errors, "sys"], capture_output=True, timeout=10)
+        assert (p.returncode, p.stderr) == (1, f"mkhash: can't create {blocked}\n".encode())
+    if os.name == "posix":
+        import resource
+        import signal
+
+        def header_only():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (8, 8))
+
+        short = Path(f"{errors}.tag")
+        for cmd in ([ref / "ndbmkhash"], [nine, "ndbmkhash"]):
+            p = subprocess.run([*cmd, errors, "tag"], capture_output=True, timeout=10,
+                               preexec_fn=header_only, umask=0)
+            assert (p.returncode, p.stderr) == (1, f"mkhash: writing {short}\n".encode()), p
+            assert short.stat().st_mode & 0o777 == 0o664
+            assert short.stat().st_size == 8
+            short.unlink()
+
     # A current header with one readable bucket is still an index.
     # A failed initial slot read ends the search, but a cached miss
     # advances to the child on subsequent queries.

@@ -1108,7 +1108,22 @@ pub fn mkhashOutput(io: Io, gpa: Alloc, args: Args, out: *Io.Writer) !u8 {
         return 1;
     }
     const path = try std.fmt.allocPrint(a, "{s}.{s}", .{ args[0], args[1] });
-    try cwd.writeFile(io, .{ .sub_path = path, .data = bytes });
+    const file = cwd.createFile(io, path, .{
+        .read = true,
+        .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o664),
+    }) catch {
+        std.debug.print("mkhash: can't create {s}\n", .{path});
+        return 1;
+    };
+    defer file.close(io);
+    // The original writes the header and hash table separately. A write
+    // failure leaves the successful prefix available to the reader.
+    for ([_]Str{ bytes[0..8], bytes[8..] }) |part| {
+        file.writeStreamingAll(io, part) catch {
+            std.debug.print("mkhash: writing {s}\n", .{path});
+            return 1;
+        };
+    }
     return 0;
 }
 
