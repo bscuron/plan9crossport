@@ -913,3 +913,34 @@ test "libip mapped addresses and unspecified address conversions" {
             try t.expectEqual(v4, try p9.ip.v6tov4(v6));
     }
 }
+
+extern fn hnputs([*]u8, u16) void;
+extern fn hnputl([*]u8, u32) void;
+extern fn hnputv([*]u8, u64) void;
+extern fn nhgets([*]const u8) u16;
+extern fn nhgetl([*]const u8) u32;
+extern fn nhgetv([*]const u8) u64;
+extern fn ptclbsum([*]const u8, c_int) u16;
+
+test "libip unaligned network byte order and protocol sums" {
+    const ip = p9.ip;
+    var expected: [80]u8 align(8) = @splat(0x55);
+    var actual = expected;
+    for ([_]u64{ 0, 1, 0x8090a0b0c0d0e0f0, 0xffffffffffffffff }) |number| {
+        for (0..8) |i| {
+            hnputs(expected[i..].ptr, @truncate(number));
+            ip.hnputs(actual[i..][0..2], @truncate(number));
+            try t.expectEqual(expected, actual);
+            try t.expectEqual(nhgets(expected[i..].ptr), ip.nhgets(actual[i..][0..2]));
+            hnputl(expected[i..].ptr, @truncate(number));
+            ip.hnputl(actual[i..][0..4], @truncate(number));
+            try t.expectEqual(expected, actual);
+            try t.expectEqual(nhgetl(expected[i..].ptr), ip.nhgetl(actual[i..][0..4]));
+            hnputv(expected[i..].ptr, number);
+            ip.hnputv(actual[i..][0..8], number);
+            try t.expectEqual(expected, actual);
+            try t.expectEqual(nhgetv(expected[i..].ptr), ip.nhgetv(actual[i..][0..8]));
+            for (0..65) |n| try t.expectEqual(ptclbsum(expected[i..].ptr, @intCast(n)), ip.ptclbsum(actual[i..][0..n]));
+        }
+    }
+}
