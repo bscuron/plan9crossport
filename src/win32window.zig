@@ -52,6 +52,7 @@ const api = struct {
     extern "user32" fn GetCursor() callconv(.winapi) ?Handle;
     extern "user32" fn LoadCursorW(?win.HINSTANCE, Wide) callconv(.winapi) ?Handle;
     extern "user32" fn CreateWindowExW(u32, Wide, Wide, u32, i32, i32, i32, i32, ?HWND, ?Handle, win.HINSTANCE, ?*anyopaque) callconv(.winapi) ?HWND;
+    extern "user32" fn SetWindowPos(HWND, ?HWND, i32, i32, i32, i32, u32) callconv(.winapi) i32;
     extern "user32" fn AdjustWindowRect(*Rect, u32, i32) callconv(.winapi) i32;
     extern "user32" fn DestroyWindow(HWND) callconv(.winapi) i32;
     extern "user32" fn DefWindowProcW(HWND, u32, usize, isize) callconv(.winapi) isize;
@@ -94,8 +95,15 @@ editor_keys: bool = false,
 alt_down: bool = false,
 rio_pointers: bool = false,
 resizable: bool = false,
+window_style: u32 = 0,
 pending_size: ?Size = null,
 const Size = struct { w: u16, h: u16 };
+pub fn requestResize(self: *W, width: u16, height: u16) !void {
+    var r = Rect{ .left = 0, .top = 0, .right = width, .bottom = height };
+    if (api.AdjustWindowRect(&r, self.window_style, 0) == 0) return error.InvalidRectangle;
+    // Keep the window position, stacking order and activation unchanged.
+    if (api.SetWindowPos(self.hwnd, null, 0, 0, r.right - r.left, r.bottom - r.top, 0x16) == 0) return error.ResizeFailed;
+}
 pub fn takeResize(self: *W) ?Size {
     const size = self.pending_size orelse return null;
     self.pending_size = null;
@@ -143,7 +151,7 @@ fn create(self: *W, a: Alloc, title: []const u8, width: u16, height: u16, resiza
             r = .{ .left = 0, .top = 0, .right = @intCast(startup.dwXSize), .bottom = @intCast(startup.dwYSize) };
         }
     }
-    self.* = .{ .a = a, .width = width, .height = height, .resizable = resizable };
+    self.* = .{ .a = a, .width = width, .height = height, .resizable = resizable, .window_style = style };
     active = self;
     errdefer active = null;
     self.hwnd = api.CreateWindowExW(0, class_name, name, style, x, y, r.right - r.left, r.bottom - r.top, null, null, instance, null) orelse return error.CreateWindowFailed;

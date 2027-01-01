@@ -542,11 +542,14 @@ pub fn verifyPixels(w: *Cocoa, x: usize, y: usize, expected: *const [3]u8) !void
     const row = w.o.msg(usize, w.rep, "bytesPerRow", .{});
     try std.testing.expectEqualSlices(u8, expected, data[row * y + x * 3 ..][0..3]);
 }
-pub fn verifyResize(w: *Cocoa, width: u16, height: u16) !void {
+pub fn requestResize(w: *Cocoa, width: u16, height: u16) !void {
     const pool = w.o.pool();
     defer w.o.drain(pool);
     w.o.msg(void, w.window, "setContentSize:", .{Size{ .width = @floatFromInt(width), .height = @floatFromInt(height) }});
     w.checkSize();
+}
+pub fn verifyResize(w: *Cocoa, width: u16, height: u16) !void {
+    try w.requestResize(width, height);
     const actual = w.takeResize() orelse return error.NoResize;
     try std.testing.expectEqual(width, actual.w);
     try std.testing.expectEqual(height, actual.h);

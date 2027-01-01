@@ -16,6 +16,11 @@ pub const Window = union(enum) {
     pub fn openResizable(w: *Window, io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, width: u16, height: u16) !void {
         return w.create(io, a, env, title, width, height, true);
     }
+    pub fn requestResize(w: *Window, width: u16, height: u16) !void {
+        switch (w.*) {
+            inline else => |*win| try win.requestResize(width, height),
+        }
+    }
     pub fn takeResize(w: *Window) ?X.Size {
         return switch (w.*) {
             .x11 => |*win| win.takeResize(),
