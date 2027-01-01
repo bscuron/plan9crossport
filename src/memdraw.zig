@@ -804,7 +804,7 @@ const PaletteRow = struct {
 fn expandedMaskSample(im: Image, at: P, grey: bool) u8 {
     const kind: u4 = if (grey) 3 else 4;
     var desc = im.chan;
-    var pixel = im.pixel(at);
+    var pixel: u32 = if (im.depth < 8) im.data[im.bit(at) / 8] else im.pixel(at);
     var sample: u8 = 0;
     while (desc != 0) : (desc >>= 8) {
         const n: u5 = @intCast(desc & 15);
@@ -941,11 +941,20 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
             const coverage: u8 = if (stencil) |m| blk: {
                 const at = samplePoint(m, wrappedAdd(mp, delta)) orelse continue;
                 const input = if (live_mask or (mask_alias and at.y != y)) mask.? else m;
-                if (grey_alpha) {
+                // readalphafn uses readbyte even for sub-byte masks.
+                // Its input step is depth/8, so the first clipped byte
+                // repeats unless it also holds the row's exclusive end.
+                // At that address readbyte wraps to the first byte.
+                if (grey_alpha or (use_alpha and m.depth < 8)) {
                     const mx = mask_x orelse at.x;
                     const sample = expandedMaskSample(input, draw.Pt(mx, at.y), grey_byte);
-                    mask_x = if (!grey_byte) mx else if (mx + 1 == m.r.max.x) m.r.min.x else mx + 1;
-                    grey_byte = !grey_byte;
+                    if (m.depth < 8) {
+                        const per_byte = 8 / m.depth;
+                        mask_x = if ((!grey_alpha or grey_byte) and @divFloor(mx, per_byte) == @divFloor(m.r.max.x, per_byte)) m.r.min.x else mx;
+                    } else {
+                        mask_x = if (!grey_byte) mx else if (mx + 1 == m.r.max.x) m.r.min.x else mx + 1;
+                    }
+                    grey_byte = grey_alpha and !grey_byte;
                     break :blk sample;
                 }
                 const v = if (palette_mask) mask_palette.next(input, at, false) else decode(mask_chan, input.pixel(at));
@@ -1477,6 +1486,51 @@ test "negative tiled pattern origins follow clipped source and mask rows" {
                     for (dst.data, 0..) |*b, i| b.* = @truncate(13 + 45 * i);
                     try memimagedraw(dst, draw.Rect(-14, -6, 13, 5), src, draw.Pt(-14 + q, -6 - q), m, draw.Pt(-11 - q, -8 + q), @fromBackingInt(@intCast(op)));
                     crc.update(dst.data);
+                }
+            }
+        }
+        try std.testing.expectEqual(expected, crc.final());
+    }
+}
+
+test "partial coverage from packed alpha mask scanlines follows clipped byte offsets" {
+    const a = std.testing.allocator;
+    const r = draw.Rect(0, 0, 16, 2);
+    // Pinned C unloadmemimage results for finite and repeated masks,
+    // with clips starting in different bytes of the packed rows.
+    const names = [_][]const u8{
+        "k2",   "k4",   "a1",   "a2",   "a4",
+        "k1a1", "a1k1", "k2a2", "a2k2", "r2a2",
+        "a2r2", "m2a2", "a2m2", "a4k4", "k4a4",
+    };
+    const checksums = [_]u32{
+        0x4fcd80e9, 0xb4365fb2, 0x7ab5c0c9, 0x77b13d59, 0xa32683ae,
+        0xcb851943, 0xa2293c3b, 0x89cd7f16, 0x6d038ac3, 0xb2233adc,
+        0x56edcf09, 0xb2233adc, 0x56edcf09, 0x581bab07, 0x49323213,
+    };
+    for (names, checksums) |name, expected| {
+        var crc = std.hash.Crc32.init();
+        for ([_]u32{ draw.GREY1, draw.GREY2, draw.GREY4, draw.GREY8 }) |channel| {
+            var dst = try Image.init(a, r, channel);
+            defer dst.deinit();
+            for ([_]u32{ draw.GREY4, draw.RGB16, draw.RGBA32 }) |source| {
+                var src = try Image.init(a, r, source);
+                defer src.deinit();
+                for (src.data, 0..) |*b, i| b.* = @intCast((43 + i * 37) % 128);
+                for ([_]bool{ false, true }) |repl| {
+                    var mask = try Image.init(a, if (repl) draw.Rect(0, 0, 7, 2) else r, draw.strtochan(name));
+                    defer mask.deinit();
+                    for (mask.data, 0..) |*b, i| b.* = @intCast((77 + i * 37) % 128);
+                    mask.repl = repl;
+                    mask.clipr = r;
+                    for ([_]i32{ 1, 5 }) |left| {
+                        dst.clipr = draw.Rect(left, 0, 15, 2);
+                        for (0..12) |op| {
+                            for (dst.data, 0..) |*b, i| b.* = @intCast((25 + i * 37) % 128);
+                            try memimagedraw(dst, r, src, draw.ZP, mask, draw.ZP, @fromBackingInt(@intCast(op)));
+                            crc.update(dst.data);
+                        }
+                    }
                 }
             }
         }
