@@ -219,13 +219,20 @@ pub const Device = struct {
         const target = try number(r);
         var dst = try d.drawable(target);
         defer d.syncScreen(target, .capture);
-        const src = try d.drawImage(try number(r), .source);
+        const source = try number(r);
+        const src = try d.drawImage(source, .source);
         const id = try number(r);
         const stencil = try d.drawable(id);
         const font = d.fonts.get(id) orelse return error.BadFont;
         var p = try point(r);
         p.y -= font.ascent;
-        dst.clipr = try clipRect(r);
+        // Text requests temporarily replace the logical clip. Each
+        // layer's clipping pass must see this rectangle as well.
+        const logical = try d.image(target);
+        const old_clip = logical.clipr;
+        logical.clipr = try clipRect(r);
+        defer logical.clipr = old_clip;
+        dst.clipr = logical.clipr;
         d.clipWindow(try d.resolve(target), &dst, .target);
         var sp = try point(r);
         const count = try r.takeInt(u16, .little);
@@ -234,14 +241,20 @@ pub const Device = struct {
         const op = d.op;
         d.op = .SoverD;
         if (background) {
-            const bg = try d.drawImage(try number(r), .source);
+            const background_id = try number(r);
+            const bg = try d.drawImage(background_id, .source);
             const bp = try point(r);
             const indexes = try r.peek(@as(usize, count) * 2);
             var width: i32 = 0;
             for (0..count) |i| width += (try font.get(std.mem.readInt(u16, indexes[2 * i ..][0..2], .little))).width;
             const rect = draw.Rpt(p, draw.addpt(p, draw.Pt(width, draw.Dy(stencil.r))));
-            try mem.memimagedraw(dst, rect, bg, bp, null, draw.ZP, op);
+            var bg_dst = dst;
+            var bg_spans: mem.LayerTarget = undefined;
+            if (bg.repl) try d.prepareSpans(&bg_spans, &bg_dst, target, background_id);
+            try mem.memimagedraw(bg_dst, rect, bg, bp, null, draw.ZP, op);
         }
+        var spans: mem.LayerTarget = undefined;
+        if (src.repl) try d.prepareSpans(&spans, &dst, target, source);
         for (0..count) |_| {
             const ch = try font.get(try r.takeInt(u16, .little));
             const offset = draw.Pt(ch.left, ch.rect.min.y);

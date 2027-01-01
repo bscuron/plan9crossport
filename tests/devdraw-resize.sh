@@ -488,7 +488,13 @@ void packedcopy(void) {
     }
 }
 void layerinputs(int nested,int covered) {
-    for(int mode=0;mode<52;mode++){
+    int fd=open("src/font/lucm/latin1.9",OREAD);
+    Subfont *subfont=readsubfont(display,nil,fd,0);
+    if(!subfont)sysfatal("layer subfont: %r");
+    close(fd);
+    Font *f=mkfont(subfont,0);
+    if(!f)sysfatal("layer font: %r");
+    for(int mode=0;mode<72;mode++){
         Image *base=allocimage(display,Rect(0,0,16,4),GREY1,0,DBlack);
         Screen *s=allocscreen(base,display->black,0);
         Image *win=_allocimage(nil,display,Rect(1,0,9,4),GREY1,0,DBlack,s->id,Refbackup);
@@ -524,7 +530,20 @@ void layerinputs(int nested,int covered) {
                 replclipr(tile,1,Rect(mode&2?5:0,0,12,1));
                 Image *stencil=mode<16?nil:mode<20?plain:mask;
                 if(mode<24)gendraw(win,Rect(1,1,9,2),tile,Pt(5,0),stencil,Pt(1,0));
-                else if(mode>=32){
+                else if(mode>=52){
+                    Point p=Pt(1,-4), tsp=Pt(5,0);
+                    replclipr(tile,1,Rect(mode&2?5:0,0,20,20));
+                    if(mode<56)string(win,p,tile,tsp,f,"A");
+                    else if(mode<60)stringbg(win,p,display->black,ZP,f,"A",tile,tsp);
+                    else if(mode>=68){
+                        replclipr(mask,1,Rect(0,0,20,20));
+                        stringbg(win,p,tile,tsp,f,"AB",mask,Pt(1,0));
+                    }else{
+                        Rectangle clip=Rect(4,0,7,4);
+                        if(mode<64)_string(win,p,tile,tsp,f,"A",nil,1,clip,nil,ZP,SoverD);
+                        else _string(win,p,display->black,ZP,f,"A",nil,1,clip,tile,tsp,SoverD);
+                    }
+                }else if(mode>=32){
                     Point center=Pt(5,1), origin=Pt(9,0);
                     if(mode<36)fillellipse(win,center,4,1,tile,origin);
                     else if(mode<40)ellipse(win,center,4,1,0,tile,origin);
@@ -550,6 +569,13 @@ void layerinputs(int nested,int covered) {
         uchar row[2];
         if(unloadimage(dst,Rect(0,1,16,2),row,sizeof row)!=2)sysfatal("mask read: %r");
         print("layer inputs %d %d %d %.2ux %.2ux\n",nested,covered,mode,row[0],row[1]);
+        if(mode>=60 && mode<68){
+            // The request's narrower clip must not persist after the draw.
+            draw(win,Rect(3,1,4,2),display->black,nil,ZP);
+            draw(win,Rect(7,1,8,2),display->white,nil,ZP);
+            if(unloadimage(base,Rect(0,1,16,2),row,sizeof row)!=2)sysfatal("text clip: %r");
+            print("text clip restored %.2ux %.2ux\n",row[0],row[1]);
+        }
         freeimage(mask);
         freeimage(dst);
         freeimage(win);
@@ -558,6 +584,7 @@ void layerinputs(int nested,int covered) {
         freescreen(s);
         freeimage(base);
     }
+    freefont(f);
 }
 void clippedbase(void) {
     Image *base,*a,*b;
