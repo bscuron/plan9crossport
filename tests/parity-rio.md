@@ -143,6 +143,15 @@ reference was plan9port at `5eb5c9fa`.
   before a sweep discards the terminal, but pressing it during a valid
   sweep keeps the rectangle reached at that press. C placed the
   terminal at (254,154) with a 300×105 body. Zig previously discarded it.
+* The `move` and `Term` cases in `tests/rio-hints.py` record synthetic
+  ConfigureNotify events. C sends one after Move, a same-size Reshape
+  or a New sweep, including a stationary Move and a drag to (-80,292).
+  Zig previously sent none. Both leave focus unchanged on cancellation
+  and skip synthetic events for canceled drags and actual resizes.
+  After a border request, a pull to x=642 produced width 258 in C and
+  257 in Zig. Both now use the logical client origin at x=380 even
+  though xwininfo reports 381. Native window moves in Zig can still
+  produce a separate server ConfigureNotify.
 * The `reshape` probe in `tests/rio-hints.py` picks a client by
   pressing on one child control, crossing another window and releasing
   on a second control of the original client. Both managers already

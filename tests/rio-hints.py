@@ -66,6 +66,14 @@ int main(int argc, char **argv) {
     for (;;) {
         XEvent e;
         XNextEvent(d, &e);
+        if (e.type == ConfigureNotify && e.xconfigure.send_event &&
+            (!strcmp(argv[1], "move") || !strcmp(argv[1], "Term"))) {
+            XConfigureEvent *c = &e.xconfigure;
+            FILE *out = fopen("config", "a");
+            fprintf(out, "%d %d %d %d %d %d\n", c->x, c->y, c->width, c->height,
+                    c->border_width, c->window == w && c->event == w && !c->above && !c->override_redirect);
+            fclose(out);
+        }
         if (e.type == ButtonPress && !strcmp(argv[1],"gravity")) {
             sz.base_width=101; sz.base_height=59;
             sz.width_inc=20; sz.height_inc=13;
@@ -343,6 +351,7 @@ def exercise(manager, kind=None):
                         assert dimensions(w) == ([104, 204, 398, 251], True), dimensions(w)
                     elif kind == "Term":
                         assert dimensions(w) == ([104, 204, 407, 267], True)
+                        assert (cwd / "config").read_text().splitlines() == ["104 204 407 267 1 1"]
                     else:
                         assert sp.run(["xwininfo", "-id", w], env=env, capture_output=True).returncode
                 return
@@ -432,6 +441,66 @@ def exercise(manager, kind=None):
                 check_size("long-label", 458, 100)
                 s.move(1000, 500)
                 s.button(3, False)
+                return
+            if kind == "move":
+                a = probe("move", 220, 170)
+                b = probe("other", 630, 170)
+                config = cwd / "config"
+
+                def check(x, y, *, canceled=False, offset=0, width=240):
+                    time.sleep(.25)
+                    assert dimensions(a) == ([x + offset, y + offset, width, 150], True), dimensions(a)
+                    assert focus() == (b if canceled else a), focus()
+                    events = config.read_text().splitlines() if config.exists() else []
+                    border = 4 if offset else 1
+                    expected = [] if canceled or width != 240 else [f"{x} {y} {width} 150 {border} 1"]
+                    assert events == expected, (events, expected)
+                    config.unlink(missing_ok=True)
+
+                def choose(offset=0):
+                    s.move(830, 450)
+                    s.button(3, True)
+                    s.move(830, 450 + 16*offset)
+                    s.button(3, False)
+
+                # Move without motion, then cancel a second drag with button 2.
+                choose(2)
+                s.click(3, 320, 210)
+                check(220, 170)
+                s.click(1, 705, 225)
+                choose()
+                s.move(320, 210)
+                s.button(3, True)
+                s.move(390, 310)
+                s.button(2, True)
+                s.button(2, False)
+                s.button(3, False)
+                check(220, 170, canceled=True)
+
+                # Move across the origin, then use the border for both buttons.
+                choose()
+                s.drag(3, 320, 210, -300, 122)
+                check(-80, 292)
+                s.click(3, 161, 340)
+                check(-80, 292)
+                s.drag(3, 161, 340, 233, -80)
+                check(153, 212)
+                s.click(1, 151, 250)
+                check(153, 212)
+
+                # Sweep the same size, request a border and move again.
+                choose(-1)
+                s.click(3, 200, 265)
+                s.drag(3, 310, 410, 248, 158)
+                check(314, 414)
+                s.x.XSetWindowBorderWidth(s.display, int(a, 0), 3)
+                s.x.XSync(s.display, 0)
+                time.sleep(.3)
+                choose(1)
+                s.drag(3, 400, 450, 66, 72)
+                check(380, 486, offset=1)
+                s.drag(1, 622, 562, 20, 0)
+                check(380, 486, offset=1, width=258)
                 return
             if kind == "aspect":
                 a = probe("aspect", 200, 200)
@@ -674,5 +743,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("aspect", "ChordTerm", "AbortTerm", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
+    for kind in sys.argv[2:] or ("move", "aspect", "ChordTerm", "AbortTerm", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)
