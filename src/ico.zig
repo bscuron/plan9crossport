@@ -18,13 +18,25 @@ fn sample(row: Str, x: usize, bits: usize) u8 {
     const shift: u3 = @intCast(8 - bits - x * bits % 8);
     return (row[x * bits / 8] >> shift) & @as(u8, @intCast((@as(usize, 1) << @intCast(bits)) - 1));
 }
-fn frame(a: Alloc, data: Str, entry: Str, mask: bool, debug: bool) !mem.Image {
+const Bitmap = struct {
+    img: Str,
+    w: usize,
+    h: usize,
+    n: usize,
+    bits: usize,
+    xor: usize,
+    andoff: usize,
+};
+
+// Bgeticon reports every bitmap once at startup, even when its tile is
+// outside the window. Inspect the directory without expanding those pixels.
+fn bitmap(data: Str, entry: Str, debug: bool) !?Bitmap {
     const len: usize = get(u32, entry, 8);
     const off: usize = get(u32, entry, 12);
     if (off > data.len or len > data.len - off or len < 40) return error.BadIcon;
     const img = data[off..][0..len];
     if (std.mem.startsWith(u8, img, "\x89PNG\r\n\x1a\n")) {
-        return @import("png.zig").readIcon(a, img, mask);
+        return null;
     }
     if (get(u32, img, 0) != 40 or get(u16, img, 12) != 1 or get(u32, img, 16) != 0) return error.BadIcon;
     const w: usize = get(u32, img, 4);
@@ -40,6 +52,21 @@ fn frame(a: Alloc, data: Str, entry: Str, mask: bool, debug: bool) !mem.Image {
     const andoff = xor + stride(w, bits) * h;
     if (andoff > len or (bits != 32 and andoff + stride(w, 1) * h > len)) return error.Truncated;
     if (debug) std.debug.print("w {d} h {d} ncolor {d} bits {d} len {d} offset {d}\n", .{ w, h, n, bits, len, off });
+    return .{ .img = img, .w = w, .h = h, .n = n, .bits = bits, .xor = xor, .andoff = andoff };
+}
+fn frame(a: Alloc, data: Str, entry: Str, mask: bool, debug: bool) !mem.Image {
+    const info = try bitmap(data, entry, debug) orelse {
+        const off: usize = get(u32, entry, 12);
+        return @import("png.zig").readIcon(a, data[off..][0..get(u32, entry, 8)], mask);
+    };
+    const img = info.img;
+    const len = img.len;
+    const w = info.w;
+    const h = info.h;
+    const n = info.n;
+    const bits = info.bits;
+    const xor = info.xor;
+    const andoff = info.andoff;
     var map: [256]u8 = undefined;
     for (0..n) |i| {
         const pos = 40 + 4 * i;
@@ -73,9 +100,13 @@ fn frame(a: Alloc, data: Str, entry: Str, mask: bool, debug: bool) !mem.Image {
     return result;
 }
 fn entries(data: Str) !usize {
-    if (data.len < 6 or get(u32, data, 0) != 65536) return error.BadHeader;
+    if (data.len < 6) return error.BadDirectory;
+    if (get(u32, data, 0) != 65536) return error.BadHeader;
     const count = get(u16, data, 4);
-    if (count == 0 or count > (data.len - 6) / 16) return error.BadDirectory;
+    for (0..count) |i| {
+        if (i >= (data.len - 6) / 16) return error.BadDirectory;
+        if (data[6 + 16 * i + 3] != 0) return error.BadHeader;
+    }
     return count;
 }
 pub fn read(a: Alloc, data: Str, mask: bool, debug: bool, out: *Io.Writer) !void {
@@ -155,6 +186,11 @@ fn write(icons: []const Icon, out: *Io.Writer) !void {
 }
 const viewer = @import("imageview.zig");
 const Env = std.process.Environ.Map;
+fn usage(name: Str) u8 {
+    std.debug.print("usage: {s} -W winsize [file]\n", .{name});
+    return 1;
+}
+
 pub fn run(io: Io, a: Alloc, env: *const Env, name: Str, args: Args, encode: bool, out: *Io.Writer) !u8 {
     var size: Str = "";
     var debug = false;
@@ -164,11 +200,11 @@ pub fn run(io: Io, a: Alloc, env: *const Env, name: Str, args: Args, encode: boo
         const flags = files[0][1..];
         files = files[1..];
         if (std.mem.eql(u8, flags, "-")) break;
-        if (encode) return error.Usage;
+        if (encode) continue;
         for (flags, 0..) |c, j| switch (c) {
             'W' => {
                 const spec = if (j + 1 < flags.len) flags[j + 1 ..] else blk: {
-                    if (files.len == 0) return error.Usage;
+                    if (files.len == 0) return usage(name);
                     const arg = files[0];
                     files = files[1..];
                     break :blk arg;
@@ -178,10 +214,11 @@ pub fn run(io: Io, a: Alloc, env: *const Env, name: Str, args: Args, encode: boo
             },
             'd' => debug = true,
             'm' => mask = true,
-            else => return error.Usage,
+            else => {},
         };
     }
-    if ((!encode and files.len > 1) or files.len > 65535) return error.Usage;
+    if (!encode and files.len > 1) return usage(name);
+    if (files.len > 65535) return error.Usage;
     var icons: std.ArrayList(Icon) = .empty;
     defer {
         for (icons.items) |icon| a.free(icon.data);
@@ -191,8 +228,9 @@ pub fn run(io: Io, a: Alloc, env: *const Env, name: Str, args: Args, encode: boo
     for (0..@max(files.len, 1)) |i| {
         const path = if (files.len == 0) "/dev/stdin" else files[i];
         const file = if (files.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
-            if (!encode) return err;
-            std.debug.print("{s}: opening {s}: {s}\n", .{ name, path, metadata.errorText(metadata.pathError(io, path, err)) });
+            if (err == error.Canceled) return err;
+            const why = metadata.errorText(metadata.pathError(io, path, err));
+            if (encode) std.debug.print("{s}: opening {s}: {s}\n", .{ name, path, why }) else std.debug.print("{s}: opening: {s}\n", .{ name, why });
             return 1;
         };
         defer if (files.len > 0) file.close(io);
@@ -201,8 +239,13 @@ pub fn run(io: Io, a: Alloc, env: *const Env, name: Str, args: Args, encode: boo
         if (!encode) {
             const data = try in.interface.allocRemaining(a, .unlimited);
             defer a.free(data);
+            const count = entries(data) catch |err| {
+                const reason: Str = if (err == error.BadHeader) "unknown header format" else "unexpected EOF";
+                std.debug.print("{s}: reading header: {s}\n", .{ name, reason });
+                return 1;
+            };
             if (viewer.enabled(env)) {
-                browse(io, a, env, data, mask, debug, name, size) catch |err| {
+                browse(io, a, env, data, count, mask, debug, name, size) catch |err| {
                     if (err == error.BadWindowSize) return 1;
                     return err;
                 };
@@ -290,13 +333,15 @@ fn save(io: Io, a: Alloc, data: Str, entry: Str, mask: bool, buf: []u8) !Str {
     try writer.interface.flush();
     return path;
 }
-fn browse(io: Io, a: Alloc, env: *const Env, data: Str, mask: bool, debug: bool, name: Str, size: Str) !void {
-    const n = try entries(data);
+fn browse(io: Io, a: Alloc, env: *const Env, data: Str, n: usize, mask: bool, debug: bool, name: Str, size: Str) !void {
     var font = try Font.open(io, a, "*default*");
     defer font.deinit();
     var win: Window = undefined;
     const dims = try @import("window.zig").openSized(&win, io, a, env, name, "ico", size) orelse return error.BadWindowSize;
     defer win.close();
+    if (debug) for (0..n) |i| {
+        _ = bitmap(data, data[6 + 16 * i ..], true) catch continue;
+    };
     var screen = try mem.Image.init(a, d.Rect(0, 0, dims.w, dims.h), d.XRGB32);
     defer screen.deinit();
     var thumbs: std.ArrayList(Thumb) = .empty;
@@ -322,7 +367,7 @@ fn browse(io: Io, a: Alloc, env: *const Env, data: Str, mask: bool, debug: bool,
                 for (first..n) |i| {
                     if (x >= screen.r.max.x) break;
                     const entry = data[6 + 16 * i ..][0..16];
-                    var im = frame(a, data, entry, mask, debug) catch |err| {
+                    var im = frame(a, data, entry, mask, false) catch |err| {
                         std.debug.print("ico: bad rectangle: {s}\n", .{@errorName(err)});
                         continue;
                     };
@@ -378,7 +423,7 @@ fn browse(io: Io, a: Alloc, env: *const Env, data: Str, mask: bool, debug: bool,
                         writing = null;
                         menu = null;
                     },
-                    'n', 0xf012 => first = @min(first + 1, n - 1),
+                    'n', 0xf012 => first = @min(first + 1, n -| 1),
                     'p', 0xf011 => first -|= 1,
                     else => continue,
                 }
@@ -410,7 +455,7 @@ fn browse(io: Io, a: Alloc, env: *const Env, data: Str, mask: bool, debug: bool,
                             break;
                         };
                     } else menu = Menu.open(screen, p, 4, 0, 0, &commands, &font);
-                } else if (buttons & 8 != 0) first -|= 1 else if (buttons & 16 != 0) first = @min(first + 1, n - 1) else if (buttons != 0) writing = null else {
+                } else if (buttons & 8 != 0) first -|= 1 else if (buttons & 16 != 0) first = @min(first + 1, n -| 1) else if (buttons != 0) writing = null else {
                     dirty = false;
                     for (thumbs.items) |t| if (d.ptinrect(p, t.rect) != d.ptinrect(pointer, t.rect)) {
                         dirty = true;
