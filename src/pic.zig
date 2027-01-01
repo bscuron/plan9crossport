@@ -92,7 +92,11 @@ const Context = struct {
                 drawing.parse(&l, 0) catch |err| {
                     if (err != error.PictureWarning) return err;
                     c.previous = drawing.previous;
-                    // circgen warns after reading the statement terminator.
+                    if (drawing.warning_input) |input| {
+                        l = input;
+                        drawing.warning_input = null;
+                    }
+                    // The warning includes one lookahead token.
                     // eprint consumes the rest of that physical input line,
                     // then the injected .PE returns control to the roff reader.
                     _ = l.take();
