@@ -228,6 +228,13 @@ hidden-window restoration passed on both managers.
   agree. In Wine the Windows manager also restored A after hiding
   C. The three-client test now checks B after both Hide and Delete
   and verifies that a missing menu font still permits startup.
+* Desktop focus. On one private Xvfb screen, focus A then B, switch
+  to an empty desktop and return. Closing B leaves focus on rio's
+  input window in the C reference. Closing B while away also leaves
+  A visible and inactive on return. Wine originally focused A after
+  closing B. The Windows controller now checks both sequences against
+  the manager's own input window, including after intervening Hide,
+  Restore and Delete operations.
 * X11 multiple screens. The dual test alternates clicks between A and
   B on separate Xvfb roots, then closes B. The reference tracked A,
   B, A, B, A. The port tracked A, B, B, B and no client. All roots
