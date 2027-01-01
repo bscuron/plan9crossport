@@ -119,6 +119,7 @@ fn ReferencePool(comptime kind: enum { fid, request }, comptime Value: type) typ
                 bytes: ?[]u8 = null,
                 input: Msg = undefined,
                 responded: bool = false,
+                queued: bool = false,
                 first: ?*Entry = null,
                 last: ?*Entry = null,
                 next: ?*Entry = null,
@@ -254,7 +255,9 @@ pub fn Responder(comptime Fid: type) type {
         /// Run the lib9p request loop. Optional start and end hooks receive
         /// (context, server). dispatch(context, server, request, message)
         /// returns a reply or null to take ownership of the pending request.
-        /// Like lib9p srv, handle version negotiation and flush internally.
+        /// The server handles negotiation and unknown flush tags. An optional
+        /// flush(context, server, request, old) hook may return Rflush or
+        /// take ownership by returning null. The old request is borrowed.
         /// The message and its strings remain valid until request.close().
         /// The end hook must join deferred handlers before deinit.
         pub fn serve(s: *Self, in: *Io.Reader, context: anytype, comptime hooks: anytype) !void {
@@ -267,7 +270,7 @@ pub fn Responder(comptime Fid: type) type {
                 var owned = true;
                 defer if (owned) s.requests.allocator.free(bytes);
                 const msg = try Msg.decode(bytes);
-                const req = try s.begin(&msg) orelse continue;
+                const req = try s.accept(&msg, @hasField(@TypeOf(hooks), "flush")) orelse continue;
                 req.value.bytes = bytes;
                 req.value.input = msg;
                 owned = false;
@@ -282,6 +285,14 @@ pub fn Responder(comptime Fid: type) type {
                     }
                     continue;
                 }
+                if (@hasField(@TypeOf(hooks), "flush") and msg.kind == .Tflush) {
+                    const reply = hooks.flush(context, s, req, req.value.old.?) catch |err| {
+                        req.close();
+                        return err;
+                    } orelse continue;
+                    try s.respond(req, reply);
+                    continue;
+                }
                 const reply = hooks.dispatch(context, s, req, &req.value.input) catch |err| {
                     req.close();
                     return err;
@@ -293,6 +304,18 @@ pub fn Responder(comptime Fid: type) type {
         /// Return null when the request was a duplicate or a flush, both
         /// handled here. Otherwise respond or close the caller's reference.
         pub fn begin(s: *Self, t: *const Msg) !?*Request {
+            return s.accept(t, false);
+        }
+
+        fn queueFlush(old: *Request, req: *Request) void {
+            // Map references keep these links live until the replies are
+            // written or the connection is torn down.
+            req.value.queued = true;
+            if (old.value.last) |last| last.value.next = req else old.value.first = req;
+            old.value.last = req;
+        }
+
+        fn accept(s: *Self, t: *const Msg, comptime has_flush: bool) !?*Request {
             if (@backingInt(t.kind) & 1 != 0) return error.BadType;
             const io = s.requests.io;
             try s.write_lock.lock(io);
@@ -304,17 +327,26 @@ pub fn Responder(comptime Fid: type) type {
             };
             req.value.kind = t.kind;
             if (t.kind != .Tflush) return req;
-            defer req.close();
-            if (t.oldtag != t.tag) {
-                if (s.requests.lookup(t.oldtag)) |old| {
-                    defer old.close();
-                    // Map references keep these links live until we send
-                    // the replies or tear down the connection.
-                    if (old.value.last) |last| last.value.next = req else old.value.first = req;
-                    old.value.last = req;
-                    return null;
-                }
+            if (t.oldtag == t.tag) {
+                // C queues a self-flush indefinitely. Keep the tag pending
+                // without creating a self-reference that would leak at EOF.
+                // Tflush has no strings or byte slices to retain.
+                req.value.input = t.*;
+                req.value.queued = true;
+                req.close();
+                return null;
             }
+            if (s.requests.lookup(t.oldtag)) |old| {
+                if (has_flush) {
+                    req.value.old = old;
+                    return req;
+                }
+                queueFlush(old, req);
+                old.close();
+                req.close();
+                return null;
+            }
+            defer req.close();
             try s.finish(req, .{ .kind = .Rflush });
             return null;
         }
@@ -326,7 +358,21 @@ pub fn Responder(comptime Fid: type) type {
             const io = s.requests.io;
             try s.write_lock.lock(io);
             defer s.write_lock.unlock(io);
-            if (req.value.responded) return;
+            if (req.value.responded or req.value.queued) return;
+            if (req.value.kind == .Tflush) {
+                if (reply.kind != .Rflush) return error.InvalidFlushReply;
+                if (req.value.old) |old| {
+                    // The handler may have completed the old request or its
+                    // tag may already have been reused. Check identity by
+                    // retaining the original request through this point.
+                    req.value.old = null;
+                    defer old.close();
+                    if (!old.value.responded) {
+                        queueFlush(old, req);
+                        return;
+                    }
+                }
+            }
             if (reply.kind == .Rversion) {
                 if (req.value.kind != .Tversion or reply.msize < 24 or reply.msize > max_frame) return error.InvalidLength;
                 s.limit = reply.msize;
@@ -1065,4 +1111,97 @@ test "lib9p tree callbacks bound file IO and only advance versions after success
         }
     }
     try t.expectEqual(0, replies.bufferedLen());
+}
+
+test "lib9p flush callback may cancel, queue, or delay past tag reuse" {
+    const t = std.testing;
+    const Server = Responder(FidPool(struct {}).Fid);
+    const Service = struct {
+        held: ?*Server.Request = null,
+        delayed: ?*Server.Request = null,
+        calls: usize = 0,
+        fn dispatch(s: *@This(), server: *Server, req: *Server.Request, msg: *const Msg) !?Msg {
+            switch (msg.kind) {
+                .Tattach => return .{ .kind = .Rattach },
+                .Topen => return .{ .kind = .Ropen },
+                .Tread => {
+                    if (req.id == 20) {
+                        try server.respond(s.delayed.?, .{ .kind = .Rflush });
+                        s.delayed = null;
+                        try server.respond(s.held.?, .{ .kind = .Rerror, .ename = "reused" });
+                        s.held = null;
+                        return .{ .kind = .Rread };
+                    }
+                    s.held = req;
+                    return null;
+                },
+                else => return error.UnexpectedMessage,
+            }
+        }
+        fn flush(s: *@This(), server: *Server, req: *Server.Request, old: *Server.Request) !?Msg {
+            try t.expectEqual(req.value.input.oldtag, old.id);
+            try t.expectEqual(old.id, old.value.input.tag);
+            s.calls += 1;
+            switch (req.id) {
+                8, 9, 15 => {},
+                12, 14 => {
+                    try t.expect(s.held.? == old);
+                    try server.respond(s.held.?, .{ .kind = .Rerror, .ename = if (req.id == 12) "cancelled" else "finished" });
+                    s.held = null;
+                    if (req.id == 14) {
+                        s.delayed = req;
+                        return null;
+                    }
+                },
+                else => return error.UnexpectedFlush,
+            }
+            return .{ .kind = .Rflush };
+        }
+    };
+    const read = Msg{ .kind = .Tread, .tag = 7, .fid = 1, .count = 20 };
+    var wire: [512]u8 = undefined;
+    var len: usize = 0;
+    for ([_]Msg{
+        .{ .kind = .Tversion, .tag = p.notag, .version = "9P2000", .msize = 256 },
+        .{ .kind = .Tattach, .tag = 1, .fid = 1 },
+        .{ .kind = .Topen, .tag = 2, .fid = 1 },
+        read,
+        .{ .kind = .Tflush, .tag = 8, .oldtag = 7 },
+        .{ .kind = .Tflush, .tag = 9, .oldtag = 8 },
+        .{ .kind = .Tflush, .tag = 10, .oldtag = 99 },
+        .{ .kind = .Tflush, .tag = 11, .oldtag = 11 },
+        .{ .kind = .Tflush, .tag = 15, .oldtag = 11 },
+        .{ .kind = .Tflush, .tag = 12, .oldtag = 7 },
+        read,
+        .{ .kind = .Tflush, .tag = 14, .oldtag = 7 },
+        read,
+        .{ .kind = .Tread, .tag = 20, .fid = 1, .count = 20 },
+    }) |msg| len += (try msg.encode(wire[len..])).len;
+    var input = Io.Reader.fixed(wire[0..len]);
+    var output = Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    var server = Server.init(t.io, t.allocator, &output.writer);
+    defer server.deinit();
+    var service = Service{};
+    try server.serve(&input, &service, .{ .dispatch = Service.dispatch, .flush = Service.flush });
+    try t.expectEqual(5, service.calls);
+    var response = Io.Reader.fixed(output.written());
+    const reasons = [_][]const u8{ "cancelled", "finished", "reused" };
+    var errors: usize = 0;
+    for ([_]u16{ p.notag, 1, 2, 10, 7, 8, 9, 12, 7, 14, 7, 20 }) |tag| {
+        const reply = (try receive(&response, &wire)).?;
+        try t.expectEqual(tag, reply.tag);
+        switch (tag) {
+            p.notag => try t.expectEqual(.Rversion, reply.kind),
+            1 => try t.expectEqual(.Rattach, reply.kind),
+            2 => try t.expectEqual(.Ropen, reply.kind),
+            7 => {
+                try t.expectEqualStrings(reasons[errors], reply.ename);
+                errors += 1;
+            },
+            20 => try t.expectEqual(.Rread, reply.kind),
+            else => try t.expectEqual(.Rflush, reply.kind),
+        }
+    }
+    try t.expectEqual(0, response.bufferedLen());
 }
