@@ -67,6 +67,12 @@ pub const Window = union(enum) {
             inline else => |*window| try window.setCursor(shape),
         }
     }
+    pub fn enableDevdrawKeys(w: *Window) !void {
+        switch (w.*) {
+            .cocoa => try w.enableEditorKeys(),
+            .x11 => |*window| try window.enableDevdrawKeys(),
+        }
+    }
     pub fn enableEditorKeys(w: *Window) !void {
         switch (w.*) {
             .cocoa => |*window| window.editor_keys = true,

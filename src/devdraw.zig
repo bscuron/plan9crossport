@@ -951,7 +951,7 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
                 const r = (try device.image(0)).r;
                 try window.openResizable(display.?.io, a, display.?.env, title, @intCast(r.max.x), @intCast(r.max.y));
                 active = true;
-                try window.enableEditorKeys();
+                try window.enableDevdrawKeys();
                 device.snarf.attach(display.?.io, display.?.env, &window);
             }
             if (@hasDecl(Window, "setCursor") and active and (kind == 6 or kind == 28)) {

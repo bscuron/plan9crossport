@@ -87,6 +87,44 @@ def exercise(server, plan9):
                 raise AssertionError((server, replies))
             proc.stdin.write(packet(1, 2) + packet(0, 2))
             expect(0, 1, string(b"too many queued mouse reads"))
+
+            # Mouse reads from tag 2 onward remain queued. Generate one
+            # gesture at a time and verify the server's logical button mask.
+            def modifier(symbol, down):
+                code = screen.x.XKeysymToKeycode(screen.display, C.c_ulong(symbol))
+                screen.xt.XTestFakeKeyEvent(screen.display, code, down, C.c_ulong(10))
+                screen.x.XSync(screen.display, 0)
+
+            def move(x):
+                screen.x.XWarpPointer(screen.display, 0, focus, 0, 0, 0, 0, x, 50)
+                screen.x.XSync(screen.display, 0)
+
+            ctrl, alt, shift = 0xffe3, 0xffe9, 0xffe1
+            move(40)
+            modifier(ctrl, True)
+            screen.button(1, True)
+            move(50)
+            modifier(ctrl, False)
+            screen.button(1, False)
+            modifier(alt, True)
+            screen.button(1, True)
+            screen.button(1, False)
+            modifier(alt, False)
+            screen.button(1, True)
+            modifier(shift, True)
+            modifier(ctrl, True)
+            modifier(shift, False)
+            modifier(ctrl, False)
+            screen.button(1, False)
+            modifier(shift, True)
+            screen.button(3, True)
+            screen.button(3, False)
+            modifier(shift, False)
+            for i, buttons in enumerate((0, 2, 2, 2, 0, 4, 0, 1, 32, 96, 3, 1, 0, 128, 0), start=2):
+                tag, kind, body = receive()
+                actual = struct.unpack_from(">I", body, 8)[0]
+                if (tag, kind, actual) != (i, 3, buttons):
+                    raise AssertionError((server, tag, kind, actual, i, buttons))
         finally:
             proc.stdin.close()
             try:
