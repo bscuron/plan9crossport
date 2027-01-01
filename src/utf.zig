@@ -289,3 +289,62 @@ test "rune string offsets, bounded copies, concatenation and padding" {
     try t.expectError(error.NoSpaceLeft, runestrcat(&buf, s));
     try t.expectEqualSlices(u32, &.{ 'λ', 'a', 'λ', 0, 0 }, try runestrncpy(&buf, s, 5));
 }
+
+/// The field width and precision in Plan 9 %s and %S conversions count
+/// runes. Padding uses the original count even when an incomplete final
+/// sequence cannot be printed.
+pub const StringFormat = struct {
+    width: usize = 0,
+    precision: ?usize = null,
+    left: bool = false,
+
+    pub fn fmtstrcpy(f: StringFormat, out: *Io.Writer, value: ?[]const u8) Io.Writer.Error!void {
+        const s = std.mem.sliceTo(value orelse "<nil>", 0);
+        var n: usize = 0;
+        var end: usize = 0;
+        while (end < s.len and n < (f.precision orelse s.len)) : (n += 1) {
+            end += decode(s[end..]).?.width;
+        }
+        if (!f.left) try out.splatByteAll(' ', f.width -| n);
+        try writeFmtString(out, s[0..end]);
+        if (f.left) try out.splatByteAll(' ', f.width -| n);
+    }
+
+    pub fn fmtrunestrcpy(f: StringFormat, out: *Io.Writer, value: ?[]const u32) Io.Writer.Error!void {
+        const runes = value orelse return f.fmtstrcpy(out, null);
+        const s = std.mem.sliceTo(runes[0..@min(runes.len, f.precision orelse runes.len)], 0);
+        if (!f.left) try out.splatByteAll(' ', f.width -| s.len);
+        for (s) |r| {
+            var buf: [UTFmax]u8 = undefined;
+            const n = runetochar(&buf, r);
+            try out.writeAll(buf[0..n]);
+        }
+        if (f.left) try out.splatByteAll(' ', f.width -| s.len);
+    }
+};
+
+test "lib9 string conversions pad and truncate in runes" {
+    var buf: [100]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var field = StringFormat{ .width = 5, .precision = 2 };
+    try field.fmtstrcpy(&out, "Aλ𐀀");
+    try out.writeByte('|');
+    field.left = true;
+    try field.fmtrunestrcpy(&out, &.{ 'A', 'λ', 0x10000, 0, 'X' });
+    try out.writeByte('|');
+    field = .{ .width = 6, .precision = 3 };
+    try field.fmtstrcpy(&out, null);
+    try out.writeByte('|');
+    field = .{ .precision = 0 };
+    try field.fmtstrcpy(&out, "ab");
+    try out.writeByte('|');
+    field = .{ .width = 4 };
+    try field.fmtstrcpy(&out, "x\xff");
+    try out.writeByte('|');
+    field.left = true;
+    try field.fmtstrcpy(&out, "\x80xy");
+    try out.writeByte('|');
+    field = .{ .width = 6 };
+    try field.fmtrunestrcpy(&out, null);
+    try std.testing.expectEqualStrings("   Aλ|Aλ   |   <ni||  x|�xy | <nil>", out.buffered());
+}
