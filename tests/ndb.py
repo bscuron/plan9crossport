@@ -70,6 +70,12 @@ with tempfile.TemporaryDirectory() as d:
         assert (p.returncode, p.stderr) == (1, f"mkhash: {db} changed underfoot\n".encode())
         assert not Path(f"{db}.database").exists()
 
+    # A relative spelling of the main file opens it again. Only a
+    # literal match of the original path moves it within the list.
+    db.write_text("database file=child file=data\nsys=a n=main\n")
+    query(db, "sys", "a")
+    query(db, "sys", "a", "n")
+
     # Files above 128 KiB require a current index, even for database=.
     for size in (131072, 131073):
         large = Path(d) / str(size)
