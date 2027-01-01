@@ -209,9 +209,32 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     run(nine, ["acid"], b'addsrcdir(".")\nprint(findsrc("source.txt")[1])\nprint(srcfiles)\n',
         output=b'acid; already in srcpath\nacid; second line\nacid; {"source.txt"}\nacid; \n')
     ascii_cmd = prefix / "bin" / ("ascii" + ext)
+    # Check every table cell, including control names, UTF-8 labels,
+    # eight columns per row and the trailing blank line.
+    labels = ("nul soh stx etx eot enq ack bel bs ht nl vt np cr so si "
+              "dle dc1 dc2 dc3 dc4 nak syn etb can em sub esc fs gs rs us sp").split()
+    labels += [f" {chr(i)} " for i in range(33, 127)] + ["del"]
+    labels += [f"x{i:02x}" for i in range(128, 161)]
+    labels += [f" {chr(i)} " for i in range(161, 256)]
+    for flags, count in (([], 128), (["-8"], 256)):
+        table = "".join("".join(f"|{i:02x} {labels[i]:3}" for i in range(row, row + 8)) + "|\n"
+                        for row in range(0, count, 8)) + "\n"
+        run(ascii_cmd, flags, output=table.encode())
+    if not windows:
+        bad_name = b"bad\xff/ascii"
+        for args, expected in [(["-z"], "usage: bad�/ascii [-8] [-xod | -b8] [-ncst] [--] [text]\n"),
+                               (["-c", "g"], "bad�/ascii: bad input char g\n")]:
+            result = subprocess.run([bad_name, *args], executable=ascii_cmd, cwd=cwd, env=env,
+                                    capture_output=True, timeout=10)
+            if (result.returncode, result.stdout, result.stderr) != (1, b"", expected.encode()):
+                raise RuntimeError(f"Unexpected ascii diagnostic {result.stderr!r}")
+            checks += 1
     run(ascii_cmd, ["-n", "é"], output=b"c3\na9\n\n")
     run(nine, ["ascii", "-dt", *map(str, range(256))], output=bytes(range(256)) + b"\n")
-    run(nine, ["ascii", "-b4294967312", "41"], output=b" A \n\n")
+    if struct.calcsize("P") == 4:
+        run(nine, ["ascii", "-b4294967312", "41"], status=1)
+    else:
+        run(nine, ["ascii", "-b4294967312", "41"], output=b" A \n\n")
     run(ascii_cmd, ["-b", "-4294967280", "41"], output=b" A \n\n")
     error = run(nine, ["ascii", "-c", "41", "g"], output=b" A \n", status=1)
     if error.stderr.strip() != b"ascii: bad input char g":

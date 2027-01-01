@@ -1,5 +1,6 @@
 const std = @import("std");
 const Writer = std.Io.Writer;
+const fmtString = @import("utf.zig").fmtString;
 
 const digits = "0123456789abcdefghijklmnopqrstuvwxyz";
 const names = [_]*const [3]u8{
@@ -40,8 +41,22 @@ fn number(out: *Writer, base: u8, byte: u8) !void {
 }
 
 fn usage(name: []const u8) u8 {
-    std.debug.print("usage: {s} [-8] [-xod | -b8] [-ncst] [--] [text]\n", .{name});
+    std.debug.print("usage: {f} [-8] [-xod | -b8] [-ncst] [--] [text]\n", .{fmtString(name)});
     return 1;
+}
+
+// ascii.c narrows strtoul to int before checking the base. Overflow
+// returns ULONG_MAX for either sign. Use the Unix unsigned long width
+// for the target architecture, including the 64-bit Windows port.
+fn parseBase(comptime Word: type, arg: []const u8) ?u8 {
+    const s = std.mem.trimStart(u8, arg, " \t\r\n\x0b\x0c");
+    const negative = std.mem.startsWith(u8, s, "-");
+    const magnitude = if (negative) s[1..] else s;
+    if (negative and (magnitude.len == 0 or !std.ascii.isDigit(magnitude[0]))) return null;
+    const value = @import("strtol.zig").number(magnitude, false).value;
+    if (value >= std.math.maxInt(Word)) return null; // ±ULONG_MAX narrows to ±1.
+    const base: u32 = @truncate(if (negative) -%value else value);
+    return if (base >= 2 and base <= 36) @intCast(base) else null;
 }
 
 pub fn run(name: []const u8, argv: []const [:0]const u8, out: *Writer) !u8 {
@@ -66,10 +81,7 @@ pub fn run(name: []const u8, argv: []const [:0]const u8, out: *Writer) !u8 {
                     args = args[1..];
                     break :blk arg;
                 };
-                // ascii.c assigns strtoul to an int before checking the base.
-                const b: u32 = @truncate(@import("strtol.zig").number(value, false).value);
-                if (b < 2 or b > 36) return usage(name);
-                base = @intCast(b);
+                base = parseBase(usize, value) orelse return usage(name);
                 break;
             },
             'n' => text = false,
@@ -93,9 +105,7 @@ pub fn run(name: []const u8, argv: []const [:0]const u8, out: *Writer) !u8 {
             var n: u8 = 0;
             for (arg) |c| {
                 const digit = std.mem.findScalar(u8, digits[0..base], c) orelse {
-                    // lib9 fmt drops an incomplete UTF-8 lead byte here.
-                    const bad = if (c >= 0x80) "" else &[_]u8{c};
-                    std.debug.print("{s}: bad input char {s}\n", .{ name, bad });
+                    std.debug.print("{f}: bad input char {f}\n", .{ fmtString(name), fmtString(&.{c}) });
                     return 1;
                 };
                 n = n *% base +% @as(u8, @intCast(digit));
@@ -129,5 +139,21 @@ test "ascii distinguishes byte values and labels" {
         var out = Writer.fixed(&buf);
         try std.testing.expectEqual(0, try run("ascii", case[0], &out));
         try std.testing.expectEqualStrings(case[1], out.buffered());
+    }
+}
+
+test "ascii -b limits the unsigned magnitude before narrowing" {
+    const t = std.testing;
+    for ([_][]const u8{ "4294967312", "0x100000010", " -8589934576" }) |arg| {
+        try t.expectEqual(null, parseBase(u32, arg));
+        try t.expectEqual(16, parseBase(u64, arg).?);
+    }
+    for ([_][]const u8{ "020", " -4294967280", "+16tail" }) |arg| {
+        try t.expectEqual(16, parseBase(u32, arg).?);
+        try t.expectEqual(16, parseBase(u64, arg).?);
+    }
+    for ([_][]const u8{ "-+4294967280", "- 4294967280", "-18446744073709551632", "18446744073709551632" }) |arg| {
+        try t.expectEqual(null, parseBase(u32, arg));
+        try t.expectEqual(null, parseBase(u64, arg));
     }
 }
