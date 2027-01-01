@@ -192,6 +192,10 @@ grep -q '^1.2: 2$' "$tmp/parts"
 grep -q '^2: 2$' "$tmp/parts"
 if grep -Eq '!address|!null address range' "$tmp/parts"; then exit 1; fi
 printf '1"\nq\n' | "$nine" upas/nedmail -r -f "$tmp/mbox" >"$tmp/quoted"
+printf '1"\nq\n' | "$nine" mail -rf"$tmp/mbox" -- >"$tmp/grouped"
+cmp "$tmp/quoted" "$tmp/grouped"
+printf '1"\nq\n' | "$nine" upas/nedmail -nrf "$tmp/mbox" >"$tmp/grouped"
+cmp "$tmp/quoted" "$tmp/grouped"
 grep -q '^> One message\.$' "$tmp/quoted"
 if grep -q 'other' "$tmp/quoted"; then exit 1; fi
 printf '1p\n2.2w %s\n2H\nq\n' "$tmp/body" | "$nine" mail -f "$tmp/mbox" >"$tmp/display"

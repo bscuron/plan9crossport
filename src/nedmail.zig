@@ -576,6 +576,14 @@ const Reader = struct {
         }
     }
 };
+// upas/misc/mail.rc matches prefixes on the first argument.
+// Keep the port's -S and -n reader shortcuts as well.
+pub fn readMail(args: []const [:0]const u8) bool {
+    if (args.len == 0) return true;
+    const first = args[0];
+    return first.len >= 2 and first[0] == '-' and std.mem.indexOfScalar(u8, "frcmSn", first[1]) != null;
+}
+
 pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]const u8, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -584,26 +592,41 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
     var service: ?Str = null;
     var reverse = true;
     var single = false;
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const opt = args[i];
-        if (eq(opt, "-r") or eq(opt, "-n")) reverse = false else if (eq(opt, "-f") or eq(opt, "-s") or eq(opt, "-S")) {
-            i += 1;
-            if (i == args.len) return error.Usage;
-            if (eq(opt, "-S")) service = args[i] else {
-                path = args[i];
-                single = eq(opt, "-s");
-            }
-        } else if (eq(opt, "-c")) {
-            const folder = if (i + 1 < args.len) args[i + 1] else try std.fs.path.join(a, &.{ env.get("HOME") orelse ".", "mail" });
-            try Io.Dir.cwd().createDirPath(io, folder);
-            const file = try std.fs.path.join(a, &.{ folder, "mbox" });
-            const f = try Io.Dir.cwd().createFile(io, file, .{ .exclusive = true, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
-            f.close(io);
-            std.debug.print("creating new mbox: {s}\n", .{file});
-            return 0;
-        } else return error.Usage;
+    var create = false;
+    var rest = args;
+    while (rest.len != 0 and rest[0].len > 1 and rest[0][0] == '-') {
+        const opt = rest[0];
+        rest = rest[1..];
+        if (eq(opt, "--")) break;
+        for (opt[1..], 2..) |flag, next| switch (flag) {
+            'r', 'n' => reverse = false,
+            'c' => create = true,
+            'S', 'f', 's' => {
+                const value = if (next < opt.len) opt[next..] else blk: {
+                    if (rest.len == 0) return error.Usage;
+                    const arg = rest[0];
+                    rest = rest[1..];
+                    break :blk arg;
+                };
+                if (flag == 'S') service = value else {
+                    path = value;
+                    single = flag == 's';
+                }
+                break;
+            },
+            else => return error.Usage,
+        };
     }
+    if (create) {
+        const folder = if (rest.len != 0) rest[0] else try std.fs.path.join(a, &.{ env.get("HOME") orelse ".", "mail" });
+        try Io.Dir.cwd().createDirPath(io, folder);
+        const file = try std.fs.path.join(a, &.{ folder, "mbox" });
+        const f = try Io.Dir.cwd().createFile(io, file, .{ .exclusive = true, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
+        f.close(io);
+        std.debug.print("creating new mbox: {s}\n", .{file});
+        return 0;
+    }
+    if (rest.len != 0) return error.Usage;
     if (path == null and service == null) {
         const local = try std.fs.path.join(a, &.{ env.get("HOME") orelse ".", "mail", "mbox" });
         if (Io.Dir.cwd().statFile(io, local, .{})) |_| path = local else |_| service = "mail";

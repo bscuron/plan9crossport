@@ -308,7 +308,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .msgcat => return @import("mail.zig").msgcat(io, alloc, env, args, out),
         .Mail => return @import("acmemail.zig").run(io, alloc, env, user, args),
         .nedmail => return @import("nedmail.zig").run(io, alloc, env, user, args, out),
-        .mail => if (args.len != 0 and !eq(args[0], "-f") and !eq(args[0], "-c") and !eq(args[0], "-r") and !eq(args[0], "-S") and !eq(args[0], "-n")) return @import("marshal.zig").run(io, alloc, env, user, args, out) else return @import("nedmail.zig").run(io, alloc, env, user, args, out),
+        .mail => if (!@import("nedmail.zig").readMail(args)) return @import("marshal.zig").run(io, alloc, env, user, args, out) else return @import("nedmail.zig").run(io, alloc, env, user, args, out),
         .spam, .unspam, .spambox, .unspambox, .isspam => return @import("mailfilter.zig").run(io, alloc, env, cmd, args, out),
         .msgtok => return @import("msgtok.zig").run(io, alloc, args, out),
         .addhash => return @import("bayes.zig").addhash(io, alloc, if (direct != null) self else argv[0], args, out),
