@@ -317,7 +317,13 @@ pub const Font = struct {
         next.* = .{ .arena = .init(c.a), .path = undefined, .sub = undefined, .scale = f.scale, .cache = c };
         errdefer next.arena.deinit();
         next.path = try next.arena.allocator().dupe(u8, file);
-        next.sub = try f.readFile(next.arena.allocator(), file);
+        next.sub = f.readFile(next.arena.allocator(), file) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => return err,
+            else => {
+                std.debug.print("getsubfont: can't read {s}: {s}\n", .{ file, @errorName(err) });
+                return error.UnreadableSubfont;
+            },
+        };
         c.clear();
         c.last = next;
         c.loaded = true;
