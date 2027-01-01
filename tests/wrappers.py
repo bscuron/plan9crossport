@@ -231,6 +231,14 @@ with tempfile.TemporaryDirectory() as home:
         data = "".join(f".EQ\ndefine Subbase !{amount}! define Supshift !{amount}! {x}\n.EN\n"
                        for x in scripts).encode()
         compare("eqn", data=data)
+    ordering = ["sum define sum_def !ALT! sum define sum_def !NEW! sum",
+                "x hat define hat_def !ALT! y hat", "int define int_def !II! int",
+                "x sub i define Subbase !.5! y sub j", "x sub i + define Subbase !.5! y sub j",
+                "x sup j + define Supshift !+.1! y sup 2 + define Supshift !-.2! z sup 2",
+                "x gfont B y gfont I z", "x gfont B {y + gfont I z} q",
+                "x gsize 14 y sub i gsize 10 z sup j", "x sup 2 gsize 14 y sup 2"]
+    for expression in ordering:
+        compare("eqn", data=f".EQ\n{expression}\n.EN\n".encode())
     (root / "eqdefs").write_text(".EQ\ndefine frac /{ $1 } over { $2 }/\n.EN\n")
     (root / "eq defs").write_text("define fun !y!\n")
     (root / "nested.eq").write_text('include eqdefs\ninclude "eq defs"\n')
