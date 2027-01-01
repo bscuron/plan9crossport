@@ -120,6 +120,7 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
     var index: usize = 0;
     var repeats: u16 = loops;
     var playing = live or delays.len > 1;
+    var loop_done = false;
     var stepping = false;
     var done: Io.Event = .unset;
     var task: ?Io.Future(anyerror!?Image) = null;
@@ -178,6 +179,7 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
             if (index + 1 == delays.len) {
                 if (repeats == 1) {
                     playing = false;
+                    loop_done = true;
                     continue;
                 }
                 if (repeats != 0) repeats -= 1;
@@ -205,7 +207,8 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
             },
             .close => return true,
             .expose => try win.present(canvas),
-            .key => |key| switch (key) {
+            // gif.c waits for one final key after the loop runs out.
+            .key => |key| if (loop_done) return false else switch (key) {
                 'q', 127, 4 => return true,
                 10 => {
                     if (live or delays.len > 0) return false;
@@ -215,9 +218,11 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
                     if (live or delays.len > 1) {
                         playing = !playing;
                         started = Io.Timestamp.now(io, .awake).toMilliseconds();
-                    } else direction = 1;
+                    } else if (delays.len == 0) direction = 1;
                 },
-                'n', 0xf012, 0xf013, 0x80 => direction = 1,
+                'n', 0xf012, 0xf013, 0x80 => if (delays.len != 1) {
+                    direction = 1;
+                },
                 'p', 8, 0xf011, 0xf00f, 0xf00e => direction = -1,
                 '+', '=' => {
                     view.factor = @min(512, view.factor * 2);
@@ -235,7 +240,11 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
                     view.fit(canvas, im);
                     dirty = true;
                 },
-                else => {},
+                // The static format viewers use ekbd() to advance on
+                // every unbound key. Keep the additional zoom controls.
+                else => if (size != null and !live and delays.len == 0) {
+                    direction = 1;
+                },
             },
             .mouse => |m| {
                 const p = d.Pt(m.x, m.y);

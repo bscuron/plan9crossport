@@ -188,6 +188,7 @@ fn decode(a: Alloc, bytes: Str, opt: ppm.Options, mode: Mode) !mem.Image {
     const width = std.mem.readInt(u32, header[0..4], .big);
     const height = std.mem.readInt(u32, header[4..8], .big);
     if (width == 0 or height == 0 or width > 0x7fffffff or height > 0x7fffffff) return error.BadDimensions;
+    if (opt.debug) std.debug.print("readpng nrow={d} ncol={d}\n", .{ height, width });
     if (mode != .normal and (width > 256 or height > 256)) return error.BadDimensions;
     const channels: usize = switch (header[9]) {
         0, 3 => 1,
