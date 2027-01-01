@@ -329,6 +329,7 @@ pub fn p9close(file: Io.File) !void {
 }
 
 pub const p9write = write;
+pub const readcons = @import("console.zig").readPrompt;
 
 /// Read exactly one 9P record without buffering bytes of the next frame.
 pub fn read9pmsg(io: Io, file: Io.File, buf: []u8) !usize {
