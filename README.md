@@ -163,6 +163,7 @@ are separate processes and require an installation of their own.
 | `lc [ls options] [file ...]` | List names in columns |
 | `mc [-] [-width] [-t] [file ...]` | Arrange lines in columns, defaulting to 80 characters |
 | `crop [-i n] [-x n] [-y n] [-r x0 y0 x1 y1] [-b r g b] [-c r g b] [-t x y] [file]` | Crop, pad or translate a Plan 9 image |
+| `img [-W winsize] [file]` | Display a Plan 9 image at native size from a file or standard input. Press q or Delete to quit. |
 | `resample [-x size] [-y size] [-a size] [file]` | Resize Plan 9 images using dimensions or percentages |
 | `nobs [file ...]` | Remove overstruck characters |
 | `file [-m] [file ...]` | Identify file formats, text and MIME types |

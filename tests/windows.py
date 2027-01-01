@@ -284,7 +284,7 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
         output=b"/b/-x\n/a\n/x\n/b\n")
     run(prefix / "bin" / ("cleanname" + ext), ["//", "./", "../x/..", "C:/../x", "//a/b/.."],
         output=b"/\n.\n..\nx\n/a\n")
-    for cmd, synopsis in [("basename", "[-d] string [suffix]"), ("cleanname", "[-d pwd] name...")]:
+    for cmd, synopsis in [("basename", "[-d] string [suffix]"), ("cleanname", "[-d pwd] name..."), ("img", "[-W winsize] [file]")]:
         invalid = run(nine, [cmd, "-d"], status=1)
         if invalid.stderr != f"usage: {cmd} {synopsis}\n".encode():
             raise RuntimeError(f"unexpected {cmd} usage: {invalid.stderr!r}")

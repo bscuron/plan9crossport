@@ -329,6 +329,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .ls => return @import("ls.zig").run(io, alloc, env.get("timezone"), args, out),
         .mc, .lc => return @import("columns.zig").run(io, alloc, env, cmd == .lc, args, out),
         .crop => return @import("crop.zig").run(io, alloc, if (direct != null) self else argv[0], args, out),
+        .img => return @import("img.zig").run(io, alloc, env, if (direct != null) self else argv[0], args),
         .toppm => return @import("ppm.zig").toppm(io, alloc, args, out),
         .snarfer => return @import("snarfer.zig").run(io, alloc, env, args, out),
         .xshove => return @import("xshove.zig").run(io, alloc, env, args, out),
