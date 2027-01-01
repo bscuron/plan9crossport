@@ -5,19 +5,15 @@ const whitespace = " \t\r\n\x0b\x0c";
 const digits = "0123456789";
 const separator = " -- ";
 
-pub fn next(book: Str, start: usize) usize {
-    // Brdline skips the partial line at start+1, and only advances
-    // Boffset for completed lines, even at an unterminated final entry.
-    var pos = start +| 1;
-    if (pos >= book.len) return pos;
-    const first = std.mem.findScalarPos(u8, book, pos, '\n') orelse return pos;
-    pos = first + 1;
-    while (std.mem.findScalarPos(u8, book, pos, '\n')) |end| {
-        const line = book[pos..end];
-        if (line.len > 0 and std.ascii.isDigit(line[0]) and std.mem.find(u8, line, separator) != null) break;
-        pos = end + 1;
+pub fn next(input: *@import("bio.zig").Biobuf) usize {
+    // Unlike the other tagged scanners, Roget discards the first
+    // fragment and returns Boffset even when no next header is found.
+    _ = input.rdline('\n') catch unreachable;
+    while (input.rdline('\n') catch unreachable) |line| {
+        if (std.ascii.isDigit(line[0]) and std.mem.find(u8, line, separator) != null)
+            return input.reader.seek - line.len;
     }
-    return pos;
+    return input.reader.seek;
 }
 
 fn head(p: anytype, entry: Str) !void {
