@@ -89,3 +89,24 @@ with tempfile.TemporaryDirectory() as cwd:
         return zlib.decompress(b"".join(blocks))
 
     assert rows(source) == rows(ported)
+
+    # readppm.c scans decimal digits rather than whitespace-separated
+    # tokens. Only one separator after the header is consumed in raw mode.
+    for data in [
+        b"P1;;5/1^2,1,0,2,1,0,1",
+        b"P1 3 1 1 # 1 ignored\n0x1",
+        b"P2 2x1 (3): 4,-5",
+        b"P2 2 1 100000 30000 70000",
+        b"P3#header\n2,1,10#max\n11,2;5 20,0,1",
+        b"P4 5x2#rows\n\x55\xaa",
+        b"P5 2 1 10#text\n\xff\x01",
+        b"P5 3 1 255 \n# ",
+        b"P6 1 1 3\n\x04\x05\x06",
+        b"P6 1x1 255#abc\n#\x00\xff",
+        b"P2 1 1 5 x",
+        b"P1 3 1 10#truncated",
+        b"P6 1 1 255#truncated",
+        b"P3 1 1 0 1 2 3",
+    ]:
+        for flags in ("-9k", "-3", "-9"):
+            check("ppm", [flags], data)
