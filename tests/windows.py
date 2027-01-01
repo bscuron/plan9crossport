@@ -314,6 +314,11 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
         invalid = run(nine, [cmd, "-d"], status=1)
         if invalid.stderr != f"usage: {cmd} {synopsis}\n".encode():
             raise RuntimeError(f"unexpected {cmd} usage: {invalid.stderr!r}")
+    # Preserve byte values that text-mode Windows streams can transform.
+    (cwd / "markers.jpg").write_bytes(b"\xff\xd8\xff\xfe\x00\x06\r\n\x1a\x00\xff\xd9")
+    report = b"SOI\nCOM len=6 '\r\n\x1a\x00'\nEOI\n"
+    run(nine, ["jpegdump", "markers.jpg"], output=report)
+    run(prefix / "bin" / ("jpegdump" + ext), ["-t", "markers.jpg"], output=report)
     run(nine, ["statusbar", "-t", "copy"], b"1 2\n1 2\n2 2\n", status=1,
         output=b"|" + b"#"*30 + b"-"*29 + b"|  50% " + b"\b"*36 + b"#"*29 + b"| 100% ")
     rect = b"%11d %11d %11d %11d " % (-1, 5, 3, 6)
