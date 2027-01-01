@@ -48,13 +48,23 @@ const marker = "\u{100}";
 const Context = struct {
     begin: usize,
     cut: usize,
-    end: ?usize = null,
+    closed: bool = false,
     dollar: bool = false,
 
-    fn close(ctx: *?Context, begin: usize, end: usize) void {
-        if (ctx.*) |*c| {
-            if (c.begin == begin and c.end == null) c.end = end;
-        }
+    // Finish the marker when its parenthesized expression closes, so
+    // counted repetition can duplicate the marker along with the operand.
+    fn close(ctx: *?Context, begin: usize, w: *Io.Writer.Allocating, a: Allocator) !void {
+        const c = if (ctx.*) |*value| value else return;
+        if (c.closed or c.begin != begin) return;
+        const body = try a.dupe(u8, w.written()[begin..]);
+        const cut = c.cut - begin;
+        w.writer.end = begin;
+        if (!c.dollar) try w.writer.writeByte('(');
+        try w.writer.writeAll(body[0..cut]);
+        try w.writer.writeAll(if (c.dollar) marker else ")" ++ marker ++ "(");
+        try w.writer.writeAll(body[cut..]);
+        if (!c.dollar) try w.writer.writeByte(')');
+        c.closed = true;
     }
 };
 const Rule = struct { re: regex.Regex, start: usize, states: u64, bol: bool, trailing: bool, action: Str };
@@ -115,9 +125,63 @@ const Generator = struct {
             try g.diagnostic("{d}: (Warning) Extra slash removed", .{g.line + 1});
             // Slash is left-associative and has lower precedence than
             // alternation, dollar and operations inside parentheses.
-            if (old.end != null or (begin <= old.begin and !dollar)) return;
+            if (old.closed or (begin <= old.begin and !dollar)) return;
         }
         ctx.* = .{ .begin = begin, .cut = cut, .dollar = dollar };
+    }
+
+    // ITER has lower precedence than implicit concatenation in parser.y.
+    // For example, ab{2} repeats ab, while ab+ repeats only b.
+    fn iterate(g: *Generator, w: *Io.Writer.Allocating, start: usize, key: Str, suffix: Str) !void {
+        const atoi = @import("strtol.zig").atoi;
+        var parts = std.mem.splitScalar(u8, key, ',');
+        const first = parts.next().?;
+        const second = parts.next();
+        if (parts.next() != null or !digits(first) or (second != null and !digits(second.?))) return error.InvalidRepetition;
+        var lo = atoi(first);
+        const unlimited = second != null and second.?.len == 0;
+        var hi = lo;
+        if (second != null and !unlimited) {
+            hi = atoi(second.?);
+            if (lo > hi) std.mem.swap(i32, &lo, &hi);
+            if (hi <= 0) {
+                try g.diagnostic("{d}: (Warning) Iteration range must be positive", .{g.line});
+                return;
+            }
+            // The finite-range production seeds its alternatives with
+            // one copy even when the lower endpoint is zero.
+            lo = @max(1, lo);
+        } else if (lo < 0) {
+            try g.diagnostic("{d}: (Warning) Can't have negative iteration", .{g.line});
+            return;
+        }
+        if (start == w.written().len) return error.InvalidRepetition;
+        if (hi > 1024) return error.InvalidRepetition;
+        const count: usize = @intCast(if (unlimited) @max(1, hi) else hi);
+        const atom = try g.a.dupe(u8, w.written()[start..]);
+        if (atom.len * count > 1024 * 1024) return error.InvalidRepetition;
+        w.writer.end = start;
+        if (count == 0) {
+            // An optional empty character class represents the empty word.
+            try w.writer.writeAll("[]?");
+            return;
+        }
+        const wrap = suffix.len != 0 and has("*+?", suffix[0]);
+        if (wrap) try w.writer.writeByte('(');
+        for (0..count) |i| {
+            const tail = unlimited and i + 1 == count;
+            if (tail or i >= lo) try w.writer.writeByte('(');
+            try w.writer.writeAll(atom);
+            if (tail) {
+                try w.writer.writeAll(if (lo == 0) ")*" else ")+");
+            } else if (i >= lo) try w.writer.writeAll(")?");
+        }
+        if (wrap) try w.writer.writeByte(')');
+    }
+
+    fn digits(text: Str) bool {
+        for (text) |ch| if (!std.ascii.isDigit(ch)) return false;
+        return true;
     }
 
     fn translate(g: *Generator, w: *Io.Writer.Allocating, input: Str, boundary: *?Context, depth: u8) anyerror!void {
@@ -126,8 +190,9 @@ const Generator = struct {
         var cls = false;
         var quote = false;
         const begin = w.written().len;
-        var last: usize = begin;
-        var groups: [128]usize = undefined;
+        var sequence = begin;
+        var quote_start: usize = 0;
+        var groups: [128]struct { begin: usize, sequence: usize } = undefined;
         var group: usize = 0;
         while (s.len > 0) {
             if (w.written().len > 1024 * 1024) return error.PatternTooLarge;
@@ -135,41 +200,37 @@ const Generator = struct {
             s = s[1..];
             if (c == '"' and !cls) {
                 quote = !quote;
+                if (quote) {
+                    quote_start = w.written().len;
+                } else if (quote_start == w.written().len) {
+                    try w.writer.writeAll("[]?");
+                } else if (s.len != 0 and has("*+?", s[0])) {
+                    const text = try g.a.dupe(u8, w.written()[quote_start..]);
+                    w.writer.end = quote_start;
+                    try w.writer.print("({s})", .{text});
+                }
                 continue;
             }
             if (!cls and !quote and c == '/') {
-                try g.mark(boundary, if (group == 0) begin else groups[group - 1] + 1, w.written().len, false);
+                try g.mark(boundary, if (group == 0) begin else groups[group - 1].begin, w.written().len, false);
+                sequence = w.written().len;
                 continue;
             }
             if (!cls and !quote and c == '{' and s.len > 0) {
                 const close = std.mem.findScalar(u8, s, '}') orelse return error.BadDefinition;
                 const key = s[0..close];
                 s = s[close + 1 ..];
-                if (g.defs.get(key)) |definition| {
-                    last = w.written().len;
+                if (key.len != 0 and std.ascii.isDigit(key[0])) {
+                    try g.iterate(w, sequence, key, s);
+                } else if (g.defs.get(key)) |definition| {
                     try w.writer.writeByte('(');
                     try g.translate(w, definition, boundary, depth + 1);
                     try w.writer.writeByte(')');
                 } else {
-                    if (key.len == 0 or !std.ascii.isDigit(key[0])) {
-                        try g.diagnostic("{d}: (Warning) Definition {s} not found", .{ g.line, key });
-                        continue;
-                    }
-                    var range = std.mem.splitScalar(u8, key, ',');
-                    const min = try std.fmt.parseInt(usize, range.next().?, 10);
-                    const top = range.next();
-                    const max = if (top) |v| if (v.len == 0) min +| 1 else try std.fmt.parseInt(usize, v, 10) else min;
-                    if (max > 1024 or max < min or max == 0) return error.InvalidRepetition;
-                    const atom = try g.a.dupe(u8, w.written()[last..]);
-                    if (atom.len == 0 or max * atom.len > 1024 * 1024) return error.InvalidRepetition;
-                    for (0..max) |n| {
-                        if (n != 0) try w.writer.writeAll(atom);
-                        if (n >= min) try w.writer.writeByte(if (top != null and top.?.len == 0) '*' else '?');
-                    }
+                    try g.diagnostic("{d}: (Warning) Definition {s} not found", .{ g.line, key });
                 }
                 continue;
             }
-            if (!cls) last = w.written().len;
             if (c == '\\') {
                 try literal(&w.writer, try escaped(&s));
                 continue;
@@ -187,24 +248,26 @@ const Generator = struct {
             if (c == '[') cls = true;
             if (c == '(') {
                 if (group == groups.len) return error.TooManyGroups;
-                groups[group] = last;
+                groups[group] = .{ .begin = w.written().len + 1, .sequence = sequence };
+                sequence = groups[group].begin;
                 group += 1;
             }
             if (c == ')' and group > 0) {
                 group -= 1;
-                last = groups[group];
-                Context.close(boundary, last + 1, w.written().len);
+                sequence = groups[group].sequence;
+                try Context.close(boundary, groups[group].begin, w, g.a);
             }
             if (c == '$' and (s.len == 0 or has("|/", s[0]))) {
-                try g.mark(boundary, if (group == 0) begin else groups[group - 1] + 1, w.written().len, true);
+                try g.mark(boundary, if (group == 0) begin else groups[group - 1].begin, w.written().len, true);
                 try w.writer.writeByte('\n');
                 continue;
             }
+            if (c == '|') sequence = w.written().len + 1;
             if (c == '^' or c == '$') try w.writer.writeByte('\\');
             try @import("utf.zig").write(&w.writer, c);
         }
         if (quote or cls) return error.InvalidPattern;
-        Context.close(boundary, begin, w.written().len);
+        try Context.close(boundary, begin, w, g.a);
     }
     fn rule(g: *Generator, pattern: Str, action: Str) !void {
         var s = pattern;
@@ -227,16 +290,7 @@ const Generator = struct {
         var pattern_out = Io.Writer.Allocating.init(g.a);
         var boundary: ?Context = null;
         try g.translate(&pattern_out, s, &boundary, 0);
-        const translated = pattern_out.written();
-        const expression = if (boundary) |ctx| blk: {
-            const cut = ctx.cut;
-            if (ctx.dollar) break :blk try std.mem.concat(g.a, u8, &.{ translated[0..cut], marker, translated[cut..] });
-            const end = ctx.end orelse return error.InvalidTrailingContext;
-            break :blk try std.mem.concat(g.a, u8, &.{
-                translated[0..ctx.begin], "(", translated[ctx.begin..cut], ")" ++ marker ++ "(", translated[cut..end], ")", translated[end..],
-            });
-        } else translated;
-        const re = try regex.compile(g.a, expression, .{});
+        const re = try regex.compile(g.a, pattern_out.written(), .{});
         try g.rules.append(g.a, .{ .re = re, .states = mask, .start = g.nodes, .bol = bol, .trailing = boundary != null, .action = action });
         g.nodes += re.code.items.len;
         if (g.nodes > 100000) return error.ScannerTooLarge;
@@ -633,4 +687,27 @@ test "nested trailing context emits a single marker and preserves literal slashe
     try std.testing.expectEqualStrings("4: (Warning) Extra slash removed\n", diagnostics.written());
     try std.testing.expectEqual(3, std.mem.count(u8, source.written(), ",-2,{0}}"));
     for (g.rules.items, 0..) |r, i| try std.testing.expectEqual(i < 3, r.trailing);
+}
+
+test "lex repeats the current concatenation and retains the finite range minimum" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var g = Generator{ .a = a };
+    const Case = struct { pattern: Str, input: Str, length: ?usize };
+    for ([_]Case{
+        .{ .pattern = "ab{2}", .input = "abb", .length = null },
+        .{ .pattern = "ab{2}", .input = "abab", .length = 4 },
+        .{ .pattern = "a(b{2})", .input = "abb", .length = 3 },
+        .{ .pattern = "a{0}b", .input = "b", .length = 1 },
+        .{ .pattern = "a{0,2}b", .input = "b", .length = null },
+        .{ .pattern = "a{0,}b", .input = "b", .length = 1 },
+        .{ .pattern = "a{3,1}", .input = "aaaa", .length = 3 },
+        .{ .pattern = "a{2}+", .input = "aaaaa", .length = 4 },
+        .{ .pattern = "\"ab\"+", .input = "abab", .length = 4 },
+    }) |case| {
+        try g.rule(case.pattern, "");
+        const found = try g.rules.getLast().re.find(case.input, 0);
+        try std.testing.expectEqual(case.length, if (found) |m| m.groups[0].?.end else null);
+    }
 }
