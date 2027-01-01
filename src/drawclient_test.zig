@@ -245,6 +245,7 @@ test "libdraw named attachment, public screen, stacking and window origins" {
         try t.expectEqual(cache_id, mixed.cache.?.image.id);
     }
     if (env.get("P9_TEST_FONT")) |spec| {
+        try checkLoadChar(&d);
         try checkManualCache(&d);
         try checkDirectSubfonts(&d);
         try checkSubfontPaths(&d, spec);
@@ -252,6 +253,37 @@ test "libdraw named attachment, public screen, stacking and window origins" {
         try checkDefaultSubfonts(&d);
         try checkDisplayFormats(&d, spec);
     }
+}
+
+fn checkLoadChar(d: *Display) !void {
+    const descriptor = "15 13\n65 65 65 4x6.0000\n66 66 66 8x13.0000\n";
+    var f = try d.buildFont(descriptor, "src/font/fixed/probe.font");
+    defer f.deinit();
+    try t.expectError(error.BadCharacter, f.loadChar('A', 65535, false));
+    try t.expect(try f.loadChar('Z', 13, false) == .missing);
+    const name = (try f.loadChar('A', 13, false)).retry.?;
+    try t.expectEqualStrings("src/font/fixed/4x6.0000", name);
+    var sf = try d.getSubfont(name);
+    try t.expect((try f.loadChar('A', 13, true)).retry == null);
+    try t.expect(f.cache == null);
+    sf.deinit();
+    try t.expect(try f.loadChar('A', 13, false) == .loaded);
+    try t.expectEqual('A', f.entries[13].rune);
+    try t.expectEqual(4, f.cache.?.widths[13]);
+    try t.expectEqual(0, f.entries[13].age);
+    const saved = f.cache.?.image.id;
+    sf = try d.getSubfont("src/font/fixed/8x13.0000");
+    try t.expect((try f.loadChar('B', 2, true)).retry == null);
+    try t.expectEqual(saved, f.cache.?.image.id);
+    try t.expectEqual(4, f.cache.?.widths[13]);
+    sf.deinit();
+    try t.expect(try f.loadChar('B', 2, false) == .loaded);
+    try t.expectEqual('B', f.entries[2].rune);
+    try t.expectEqual(8, f.cache.?.widths[2]);
+    try t.expectEqual(0, f.cache.?.widths[13]);
+    try t.expect(try f.loadChar('A', 13, true) == .loaded);
+    try t.expectEqual(4, f.cache.?.widths[13]);
+    try t.expectEqual(8, f.cache.?.widths[2]);
 }
 
 fn checkManualCache(d: *Display) !void {

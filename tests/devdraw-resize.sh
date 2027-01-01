@@ -928,6 +928,32 @@ void descriptors(void) {
         if(buildfont(nil,bad[i],"probe.font"))
             sysfatal("buildfont accepted invalid descriptor %d",i);
 }
+void directchar(void) {
+    char descriptor[]="15 13\n65 65 65 4x6.0000\n66 66 66 8x13.0000\n";
+    Font *f=buildfont(display,descriptor,"src/font/fixed/probe.font");
+    char *name=nil;
+    if(!f || loadchar(f,'Z',f->cache+13,13,0,&name)!=0 || name)
+        sysfatal("loadchar missing");
+    if(loadchar(f,'A',f->cache+13,13,0,&name)!=-1 || !name ||
+       strcmp(name,"src/font/fixed/4x6.0000"))sysfatal("loadchar name");
+    Subfont *sf=_getsubfont(display,name);
+    name=nil;
+    if(!sf || loadchar(f,'A',f->cache+13,13,1,&name)!=-1 || name || f->cacheimage)
+        sysfatal("loadchar first flush");
+    freesubfont(sf);
+    if(loadchar(f,'A',f->cache+13,13,0,&name)!=1 || f->cache[13].value!='A' ||
+       f->cache[13].width!=4 || f->cache[13].age)sysfatal("loadchar retry");
+    Image *saved=f->cacheimage;
+    sf=_getsubfont(display,"src/font/fixed/8x13.0000");
+    if(!sf || loadchar(f,'B',f->cache+2,2,1,&name)!=-1 || name ||
+       f->cacheimage!=saved || f->cache[13].width!=4)sysfatal("loadchar preserve");
+    freesubfont(sf);
+    if(loadchar(f,'B',f->cache+2,2,0,&name)!=1 || f->cache[2].value!='B' ||
+       f->cache[2].width!=8 || f->cache[13].width)sysfatal("loadchar grow");
+    if(loadchar(f,'A',f->cache+13,13,1,&name)!=1 || f->cache[13].width!=4 ||
+       f->cache[2].width!=8)sysfatal("loadchar reuse");
+    freefont(f);
+}
 void manualcache(void) {
     char descriptor[]="30 26\n65 65 65 4x6.0000\n233 233 66 8x13.0000\n";
     Font *f=buildfont(display,descriptor,"002*src/font/fixed/test.font");
@@ -1110,6 +1136,7 @@ void defaultsubfonts(void) {
     }
 }
 void displayformats(void) {
+    directchar();
     manualcache();
     directsubfonts();
     subfontpaths();

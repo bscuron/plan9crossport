@@ -1362,14 +1362,48 @@ pub const TextFont = struct {
         return .{ .count = batch.count, .width = batch.width, .subfont = batch.subfont };
     }
 
+    pub const LoadResult = union(enum) { loaded, missing, retry: ?Str };
+    const Purpose = enum { measure, paint, manual };
+
+    /// Load a chosen slot without marking it used. A retry supplies the
+    /// required subfont name, or null when pending slots must be flushed.
+    pub fn loadChar(f: *TextFont, rune: u21, slot: u16, no_flush: bool) !LoadResult {
+        if (slot >= f.capacity + look) return error.BadCharacter;
+        return f.loadGlyph(rune, slot, no_flush, .manual);
+    }
+
+    fn loadGlyph(f: *TextFont, rune: u21, slot: u16, no_flush: bool, purpose: Purpose) !LoadResult {
+        if (f.pair != null or f.owned == .descriptor) {
+            f.font.subfont_depth = if (f.display.window) |w| draw.chantodepth(w.image.chan) else 0;
+        }
+        var pending_name: ?Str = null;
+        const found = f.font.cacheLookup(rune, &f.display.subfont_cache, f.age, if (purpose == .manual) &pending_name else null) catch |err| switch (err) {
+            error.SubfontNeeded => return .{ .retry = pending_name },
+            else => return err,
+        };
+        if (f.display.subfont_cache.loaded) {
+            if (purpose == .paint) f.display.subfont_cache.retainLast();
+            if (no_flush and purpose != .manual) return .{ .retry = null };
+        }
+        const glyph = found orelse return .missing;
+        const width = std.math.cast(u16, draw.Dx(glyph.rect) * glyph.scale) orelse return error.BadCharacter;
+        const cell = if (f.cache) |cache| cache.cell else 0;
+        const depth = if (f.cache) |cache| draw.chantodepth(cache.image.chan) else 0;
+        const needed = @min(glyph.image.depth, 8);
+        if (cell == 0 or width > cell or needed > depth) {
+            if (no_flush) return .{ .retry = null };
+            try f.resize(f.capacity, @max(1, cell, width), @max(depth, needed));
+        }
+        try f.upload(slot, glyph, width);
+        f.entries[slot].rune = rune;
+        return .loaded;
+    }
+
     const Batch = struct { count: usize, next: ?*TextFont, width: i32, subfont: ?Str = null };
 
     // cachechars leaves the next rune pending if it would displace
     // a glyph already referenced by this batch.
-    fn cacheBatch(f: *TextFont, input: *Text, indexes: []u16, purpose: enum { measure, paint, manual }) !Batch {
-        if (f.pair != null or f.owned == .descriptor) {
-            f.font.subfont_depth = if (f.display.window) |w| draw.chantodepth(w.image.chan) else 0;
-        }
+    fn cacheBatch(f: *TextFont, input: *Text, indexes: []u16, purpose: Purpose) !Batch {
         var n: usize = 0;
         var total: i32 = 0;
         while (n < indexes.len) {
@@ -1387,20 +1421,15 @@ pub const TextFont = struct {
             }
             const entry = &f.entries[slot];
             if (entry.age == 0 or entry.rune != rune.value) {
-                const cell = if (f.cache) |cache| cache.cell else 0;
-                const depth = if (f.cache) |cache| draw.chantodepth(cache.image.chan) else 0;
                 if (entry.age != 0 and f.age - entry.age < 500 and f.capacity < 1024) {
                     if (n != 0) break;
-                    try f.resize(f.capacity * 2, cell, depth);
+                    const cache = f.cache.?;
+                    try f.resize(f.capacity * 2, cache.cell, draw.chantodepth(cache.image.chan));
                     if (purpose == .manual) break;
                     continue;
                 }
                 if (entry.age == f.age) break;
-                // C cachechars returns the current batch before loading
-                // a new subfont. The foreground restarts on the next draw.
-                var pending_name: ?Str = null;
-                const found = f.font.cacheLookup(rune.value, &f.display.subfont_cache, f.age, if (purpose == .manual) &pending_name else null) catch |err| switch (err) {
-                    error.SubfontNeeded => return .{ .count = n, .width = total, .next = null, .subfont = pending_name },
+                const result = f.loadGlyph(rune.value, slot, n != 0, purpose) catch |err| switch (err) {
                     // Flush the valid prefix with its original font, then
                     // retry this rune and the rest of the call in the
                     // default font. Stop if the default itself failed.
@@ -1411,25 +1440,14 @@ pub const TextFont = struct {
                     },
                     else => return err,
                 };
-                if (f.display.subfont_cache.loaded) {
-                    if (purpose == .paint) f.display.subfont_cache.retainLast();
-                    if (n != 0) break;
+                switch (result) {
+                    .loaded => {},
+                    .missing => {
+                        input.advance(rune.width);
+                        continue;
+                    },
+                    .retry => |name| return .{ .count = n, .width = total, .next = f, .subfont = name },
                 }
-                const glyph = found orelse {
-                    input.advance(rune.width);
-                    continue;
-                };
-                const width = std.math.cast(u16, draw.Dx(glyph.rect) * glyph.scale) orelse return error.BadCharacter;
-                // loadchar grows the cell and mask depth independently.
-                // Finish any pending string before discarding its slots.
-                const needed = @min(glyph.image.depth, 8);
-                if (cell == 0 or width > cell or needed > depth) {
-                    if (n != 0) break;
-                    try f.resize(f.capacity, @max(1, cell, width), @max(depth, needed));
-                    continue;
-                }
-                try f.upload(slot, glyph, width);
-                entry.rune = rune.value;
             }
             entry.age = f.age;
             total +%= f.cache.?.widths[slot];
