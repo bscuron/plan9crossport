@@ -238,6 +238,7 @@ pub const Command = enum {
     @"upas/deliver",
     @"upas/list",
     @"upas/token",
+    @"upas/unvf",
     @"upas/fs",
     msgcat,
     nedmail,

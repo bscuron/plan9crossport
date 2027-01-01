@@ -128,6 +128,7 @@ are separate processes and require an installation of their own.
 | `tpic [files ...]` | Translate pic diagrams to TeX graph boxes and drawing specials, sharing pic layout and macros. |
 | `lex [-tvn9] [files ...]` | Generate C scanners with ordered longest matches, named patterns, start conditions and C actions. |
 | `yacc [-advSl] [-o file] [-s stem] [-D level] grammar` | Build LALR parsing tables and C parser source with typed actions, precedence, error recovery, headers and state reports. |
+| `upas/unvf` | Decode one attachment from stdin using its transfer encoding and stop at a boundary for encoded parts. |
 | `upas/unesc` | Decode hexadecimal escapes inside encoded mail header words. |
 | `wmail [address]` | Open a mailto URL or invoke the configured MAILER in 9term. |
 | `upas/list check\|add patternfile addr [addr ...]` | Check address files against ordered patterns or append rules for unmatched addresses. |

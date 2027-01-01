@@ -304,6 +304,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .@"upas/deliver" => return @import("upasdeliver.zig").run(io, alloc, env, if (direct != null) self else "upas/deliver", args),
         .@"upas/list" => return @import("upaslist.zig").run(io, alloc, if (direct != null) self else "upas/list", args),
         .@"upas/token" => return @import("upastoken.zig").run(io, alloc, env, if (direct != null) self else "upas/token", args, out),
+        .@"upas/unvf" => return @import("unvf.zig").run(io, alloc, out),
         .@"upas/fs" => return @import("mailfs.zig").run(io, alloc, env, user, args, out),
         .msgcat => return @import("mail.zig").msgcat(io, alloc, env, args, out),
         .Mail => return @import("acmemail.zig").run(io, alloc, env, user, args),

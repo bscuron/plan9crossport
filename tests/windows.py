@@ -89,6 +89,8 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
         checks += 1
         return result
 
+    run(nine, ["upas/unvf"], b"Content-Transfer-Encoding: base64\n\nAAEC\nZg==\n--end\n", output=b"\0\1\2f")
+    run(nine, ["upas/unvf"], b"Content-Transfer-Encoding: quoted-printable\n\nA=3D=\nB=0a=\n", output=b"A=\nB\n")
     (cwd / "addresses").write_bytes(b"User@Sub.Ex.Org user@ex.org\n")
     rules = cwd / "address-rules"
     rules.write_bytes(b"!=blocked\n")
