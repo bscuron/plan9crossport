@@ -129,6 +129,7 @@ const Connection = struct {
     }
 
     fn respond(c: *Connection, t: *const Msg, _: Io) !Msg {
+        if (server.Image.isoRequestError(t.kind)) |reason| return reject(reason);
         switch (t.kind) {
             .Tversion => {
                 c.reset();
@@ -137,7 +138,6 @@ const Connection = struct {
                 c.limit = @min(t.msize, protocol.max_frame);
                 return .{ .kind = .Rversion, .msize = c.limit, .version = "9P2000" };
             },
-            .Tauth => return reject("9660srv: no authentication required"),
             .Tflush => return .{ .kind = .Rflush },
             .Tattach => {
                 if (c.find(t.fid) != null) return reject("bad fid");
@@ -173,7 +173,7 @@ const Image = struct {
     entries: std.ArrayList(Entry) = .empty,
 
     fn tree(self: *const Image, alloc: Allocator, debug: bool) server.Image {
-        return .{ .allocator = alloc, .disk = self.disk, .entries = self.entries.items, .fold = self.format != .plan9 and self.format != .ridge, .debug = debug };
+        return .{ .allocator = alloc, .iso9660 = true, .disk = self.disk, .entries = self.entries.items, .fold = self.format != .plan9 and self.format != .ridge, .debug = debug };
     }
 
     fn load(self: *Image, off: u64, buf: []u8) !void {
@@ -492,4 +492,53 @@ test "9660srv attach names isolate images and release them at last clunk or vers
     try t.expectEqual(1, c.mounts.items.len);
     try t.expectEqual(.Rversion, (try c.respond(&version, io)).kind);
     try t.expectEqual(0, c.mounts.items.len);
+}
+
+test "9660srv enforces opens and preserves open fids through walks and refused removes" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const data = highSierraFixture("xyz");
+    var image = Image{ .a = arena.allocator(), .disk = Disk.memory(t.io, &data) };
+    try image.index(.{});
+    const tree = image.tree(t.allocator, false);
+    var session = try server.ImageSession.init(&tree, 8192);
+    defer session.deinit();
+    _ = try session.respond(&.{ .kind = .Tattach, .fid = 1 });
+    const Case = struct { Msg, []const u8 };
+    for ([_]Case{
+        .{ .{ .kind = .Tread, .count = 100 }, "file not opened for reading" },
+        .{ .{ .kind = .Twrite }, "file not opened for writing" },
+        .{ .{ .kind = .Topen, .mode = 64 }, "no removes" },
+        .{ .{ .kind = .Topen }, "" },
+        .{ .{ .kind = .Topen }, "open on open file" },
+        .{ .{ .kind = .Tread, .offset = 1, .count = 100 }, "seek in directory not allowed" },
+        .{ .{ .kind = .Tcreate }, "no creates" },
+        .{ .{ .kind = .Twstat }, "no wstat" },
+        .{ .{ .kind = .Tremove }, "no removes" },
+        .{ .{ .kind = .Tstat }, "" },
+    }) |case| {
+        var request = case[0];
+        request.fid = 1;
+        const r = try session.respond(&request);
+        try t.expectEqual(case[1].len != 0, r.kind == .Rerror);
+        try t.expectEqualStrings(case[1], r.ename);
+    }
+    const dir = try session.respond(&.{ .kind = .Tread, .fid = 1, .count = 100 });
+    try t.expect(dir.data.len > 0);
+    try t.expectEqual(.Rwalk, (try session.respond(&.{ .kind = .Twalk, .fid = 1, .newfid = 2 })).kind);
+    const end = try session.respond(&.{ .kind = .Tread, .fid = 2, .offset = dir.data.len, .count = 100 });
+    try t.expectEqual(.Rread, end.kind);
+    try t.expectEqual(0, end.data.len);
+    var walk = Msg{ .kind = .Twalk, .fid = 1, .newfid = 3, .nwalk = 1 };
+    walk.names[0] = "test";
+    try t.expectEqual(.Rwalk, (try session.respond(&walk)).kind);
+    try t.expectEqualStrings("xyz", (try session.respond(&.{ .kind = .Tread, .fid = 3, .count = 3 })).data);
+    try t.expectEqualStrings("open on open file", (try session.respond(&.{ .kind = .Topen, .fid = 3 })).ename);
+    walk.newfid = 1;
+    try t.expectEqual(.Rwalk, (try session.respond(&walk)).kind);
+    try t.expectEqualStrings("walk in non-directory", (try session.respond(&walk)).ename);
+    for (1..4) |fid| try t.expectEqual(.Rclunk, (try session.respond(&.{ .kind = .Tclunk, .fid = @intCast(fid) })).kind);
+    try t.expect(session.empty());
+    try t.expectEqualStrings("no removes", (try session.respond(&.{ .kind = .Tremove, .fid = 1 })).ename);
 }
