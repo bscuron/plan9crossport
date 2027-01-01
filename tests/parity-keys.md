@@ -384,3 +384,29 @@ and selected `bad`. A nonexistent directory now reports
 For an empty directory plan9port printed OpenBSD's
 `Undefined error: 0`. The port reports `empty directory` for that
 case because there is no system error to translate.
+
+### KEY-01, KEY-02, KEY-06 recheck at 47188aa4
+
+The broad reports, including MOUSE-27 and CMD-27, no longer reproduced.
+Skipped replacing the existing pointer routing, flag parser, control bindings
+and unbounded history. In both editors the KEY-01 gesture above gave
+`yabcword abc` by default and `ytagabcword abc` with `-b`. Ctrl-E,
+Ctrl-W, Ctrl-A and typing `xyz` removed the last word and prefixed the
+line. One Undo removed all of `xyz`. The existing Zig test undoes 1025
+independent edits. The C source has no corresponding fixed limit.
+
+A private Xvfb comparison with plan9port found narrower differences. Use
+`abc`, a nonbreaking space and `def` on the first line, followed by
+`Undo` and `Redo` on separate lines. Check the body and selection with
+9P after each gesture. The patched port matched these reference results.
+
+- Ctrl-E and Ctrl-W leave `abc` and its nonbreaking space. After restoring
+  the line, type `xyz` at its end and press Ctrl-W. Undo restores `def`
+  without the discarded `xyz`.
+- Type `xy`, read the body through 9P, type `z` and Undo. Only `z`
+  disappears. The same holds when typing and erasing an extra character
+  between the read and `z`. Escape still selects across the read.
+- Type `ij`, move to the tag and back without clicking, then type `k`.
+  Undo removes just `k`.
+- Insert `uvw` at byte zero and press Escape, then Left. Reading
+  `rdsel` still returns `uvw`.
