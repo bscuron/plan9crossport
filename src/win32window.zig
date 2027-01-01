@@ -128,12 +128,15 @@ fn onSize(self: *W, width: u16, height: u16) void {
 threadlocal var active: ?*W = null;
 
 pub fn open(self: *W, _: Io, a: Alloc, _: *const std.process.Environ.Map, title: []const u8, width: u16, height: u16) !void {
-    return self.create(a, title, width, height, false, false);
+    return self.create(a, title, width, height, false, false, null);
 }
 pub fn openResizable(self: *W, _: Io, a: Alloc, env: *const std.process.Environ.Map, title: []const u8, width: u16, height: u16) !void {
-    return self.create(a, title, width, height, true, std.mem.eql(u8, title, "9term") and std.mem.eql(u8, env.get("PLAN9_RIO") orelse "", "1"));
+    return self.create(a, title, width, height, true, std.mem.eql(u8, title, "9term") and std.mem.eql(u8, env.get("PLAN9_RIO") orelse "", "1"), null);
 }
-fn create(self: *W, a: Alloc, title: []const u8, width: u16, height: u16, resizable: bool, rio: bool) !void {
+pub fn openResizableAt(self: *W, a: Alloc, title: []const u8, width: u16, height: u16, origin: @import("draw.zig").Point) !void {
+    return self.create(a, title, width, height, true, false, origin);
+}
+fn create(self: *W, a: Alloc, title: []const u8, width: u16, height: u16, resizable: bool, rio: bool, origin: ?@import("draw.zig").Point) !void {
     if (active != null) return error.WindowAlreadyOpen;
     const name = try std.unicode.wtf8ToWtf16LeAllocZ(a, title);
     defer a.free(name);
@@ -146,6 +149,12 @@ fn create(self: *W, a: Alloc, title: []const u8, width: u16, height: u16, resiza
     if (api.AdjustWindowRect(&r, style, 0) == 0) return error.InvalidRectangle;
     var x: i32 = std.math.minInt(i32);
     var y: i32 = std.math.minInt(i32);
+    // Devdraw coordinates describe the client area. CreateWindowExW
+    // takes the top-left corner of the surrounding frame instead.
+    if (origin) |p| {
+        x = p.x +| r.left;
+        y = p.y +| r.top;
+    }
     if (rio) {
         var startup: win.STARTUPINFOW = undefined;
         api.GetStartupInfoW(&startup);
