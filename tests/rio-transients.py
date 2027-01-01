@@ -69,16 +69,32 @@ with fixture["private_display"](Path(os.environ["PLAN9"]), second=True) as (s, e
         # visibility of its dialog. Hide and restore each independently.
         a = create("A")
         b = create("B")
-        create("C", a, active="B", twice=True)
+        other_dialog = create("C", a, active="B", twice=True)
         dialog = create("D", b, twice=True)
-        x.XIconifyWindow(d, b, 0)
-        check("D", "B")
-        x.XIconifyWindow(d, dialog, 0)
-        check("A", "BD")
-        x.XMapWindow(d, b)
-        check("B", "D")
-        x.XMapWindow(d, dialog)
-        check("D")
+        # Hiding D skips an iconic client on either side of the
+        # fallback in focus history. Withdrawing the skipped window
+        # and remapping it as an inactive dialog must not revive it.
+        for skipped, fallback in [(b, a), (a, b)]:
+            x.XIconifyWindow(d, skipped, 0)
+            check("D", names[skipped])
+            x.XIconifyWindow(d, dialog, 0)
+            check(names[fallback], names[skipped] + "D")
+            x.XSetTransientForHint(d, skipped, other_dialog)
+            x.XWithdrawWindow(d, skipped, 0)
+            check(names[fallback], names[skipped] + "D")
+            x.XMapWindow(d, skipped)
+            check(names[fallback], "D")
+            x.XIconifyWindow(d, fallback, 0)
+            check(None, names[fallback] + "D")
+            x.XDeleteProperty(d, skipped, transient)
+            x.XIconifyWindow(d, skipped, 0)
+            check(None, "ABD")
+            x.XMapWindow(d, a)
+            check("A", "BD")
+            x.XMapWindow(d, b)
+            check("B", "D")
+            x.XMapWindow(d, dialog)
+            check("D")
         # A withdrawn dialog follows its updated owner on the next map.
         for owner, active in [(a, "B"), (b, "D")]:
             x.XWithdrawWindow(d, dialog, 0)
