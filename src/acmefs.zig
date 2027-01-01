@@ -3332,7 +3332,7 @@ const View = struct {
     typed: ?struct { id: u32, generation: u64, tag: bool, header: ?usize, anchor: usize, caret: usize, len: usize, cache_start: usize } = null,
     focus: u32 = 1,
     scroll_hold: ?ScrollHold = null,
-    selection_scroll: ?struct { id: u32, in_tag: bool, generation: u64, lines: i32, due: i64 } = null,
+    selection_scroll: ?struct { id: u32, in_tag: bool, header: ?usize, generation: u64, lines: i32, due: i64 } = null,
     anchor: ?usize = null,
     sweep: ?Sweep = null,
     sweep_press: ?XWindow.Mouse = null,
@@ -3948,10 +3948,13 @@ const View = struct {
         const text = tagstate.contents(index);
         const active = v.tagging and v.header == index;
         if (active) v.clampTag(text);
-        if (active and v.cursor < tagstate.origin) tagstate.origin = 0;
+        // Keep a mouse selection on the page reached by frselect. Only
+        // a keyboard caret should shift the single-line frame sideways.
+        const follow = active and v.buttons == 0 and tagstate.dot.start == tagstate.dot.end;
+        if (follow and v.cursor < tagstate.origin) tagstate.origin = 0;
         try f.insert(0, text[tagstate.origin..]);
         const visible_end = advance(text, tagstate.origin, f.count());
-        if (active and (v.cursor > visible_end or (v.cursor == visible_end and f.end.x >= f.r.max.x))) {
+        if (follow and (v.cursor > visible_end or (v.cursor == visible_end and f.end.x >= f.r.max.x))) {
             // Row and column tags stay on one line. Scroll the text to the caret.
             var at = v.cursor;
             var room = draw.Dx(f.r) - 4;
@@ -3970,7 +3973,7 @@ const View = struct {
             if (v.header_sweep == null and !(active and v.buttons == 1) and !draw.ptinrect(point, f.r)) return;
             const at = tagstate.origin + advance(visible_text, 0, selectionPoint(f, point));
             if (v.buttons & 1 != 0) {
-                if (!active) v.tag_anchor = at;
+                if (active) v.selectionEdge(null, f, point, true) else v.tag_anchor = at;
                 v.cursor = at;
                 v.tagging = true;
                 v.header = index;
@@ -6112,17 +6115,17 @@ const View = struct {
     }
     // File tags use their own frame and insertion point. Unlike bodies,
     // textshow does not move a tag to the start or end of its file.
-    fn tagFrame(v: *View, w: *Window) !Frame {
-        var rect = v.area(w.column, .file, w);
+    fn tagFrame(v: *View, area_rect: draw.Rectangle, text: Str) !Frame {
+        var rect = area_rect;
         rect.min.x = @min(rect.max.x, rect.min.x + v.text_gutter);
         var f = try Frame.init(v.host.a, v.font, rect);
         errdefer f.deinit();
         f.maxtab = v.host.tabs[0];
-        try f.insert(0, w.tag.items[w.tag_origin..]);
+        try f.insert(0, text);
         return f;
     }
     fn scrollTag(v: *View, w: *Window, k: u32) !void {
-        var f = try v.tagFrame(w);
+        var f = try v.tagFrame(v.area(w.column, .file, w), w.tag.items[w.tag_origin..]);
         defer f.deinit();
         const rect = f.r;
         const text = w.tag.items;
@@ -6398,7 +6401,7 @@ const View = struct {
     }
     // libframe scrolls immediately when a selection crosses the edge
     // and calls framescroll(0) to pace each subsequent step at 100 ms.
-    fn selectionEdge(v: *View, w: *Window, f: *const Frame, m: draw.Point, in_tag: bool) void {
+    fn selectionEdge(v: *View, w: ?*Window, f: *const Frame, m: draw.Point, in_tag: bool) void {
         const pt = draw.Pt(m.x, std.math.clamp(m.y, v.target.r.min.y, v.target.r.max.y - 1));
         const lines = f.scrollLines(pt);
         if (lines == 0 or v.buttons != 1 or v.chord) {
@@ -6407,43 +6410,60 @@ const View = struct {
         }
         // scrsleep(100) wakes on mouse input as well as timeout. Each
         // motion past the edge triggers another step, even on the same side.
-        v.selection_scroll = .{ .id = w.id, .in_tag = in_tag, .generation = Sweep.version(w, in_tag), .lines = lines, .due = 0 };
+        const version = if (w) |file| Sweep.version(file, in_tag) else std.hash.Wyhash.hash(0, v.host.headers[v.header.?].contents(v.header.?));
+        v.selection_scroll = .{ .id = if (w) |file| file.id else 0, .in_tag = in_tag, .header = v.header, .generation = version, .lines = lines, .due = 0 };
+    }
+    fn scrollTagSelection(v: *View, rect: draw.Rectangle, text: Str, origin: *usize, dot: *Range, point: draw.Point, lines: i32) !bool {
+        const before = origin.*;
+        if (lines < 0) {
+            origin.* = backLines(text, before, @abs(lines));
+        } else {
+            var f = try v.tagFrame(rect, text[before..]);
+            defer f.deinit();
+            if (advance(text, before, f.count()) == text.len) return false;
+            const y = f.r.min.y + @min(lines, @as(i32, @intCast(f.maxlines))) * v.font.height;
+            origin.* = advance(text, before, f.charOfPoint(draw.Pt(f.r.min.x, y)));
+        }
+        if (origin.* == before) return false;
+        var f = try v.tagFrame(rect, text[origin.*..]);
+        defer f.deinit();
+        v.cursor = advance(text, origin.*, selectionPoint(&f, point));
+        dot.* = .{ .start = @min(v.tag_anchor, v.cursor), .end = @max(v.tag_anchor, v.cursor) };
+        return true;
     }
     fn repeatSelection(v: *View, now: i64) !bool {
         var held = v.selection_scroll.?;
         if (now < held.due) return false;
         v.selection_scroll = null;
-        const w = v.host.get(held.id) orelse return false;
         const point = v.pointer orelse return false;
-        const in_tag = held.in_tag;
-        if (v.focus != held.id or v.tagging != in_tag or v.header != null or v.buttons != 1 or v.chord or
-            Sweep.version(w, in_tag) != held.generation) return false;
-        const anchor = if (in_tag) v.tag_anchor else v.anchor orelse return false;
-        const down = held.lines > 0;
-        const text = if (in_tag) w.tag.items else w.doc.body.items;
-        const dot = if (in_tag) &w.tag_dot else &w.dot;
-        const origin = if (in_tag) &w.tag_origin else &w.origin;
-        // A selection anchored at EOF still ends there after scrolling
-        // upward. Check the moving endpoint before stopping on reversal.
-        const endpoint = if (anchor == dot.end) dot.start else dot.end;
-        if (down and endpoint == text.len) return false;
-        const before = origin.*;
-        if (!down) {
-            origin.* = backLines(text, before, @abs(held.lines));
-        } else if (in_tag) {
-            var f = try v.tagFrame(w);
-            defer f.deinit();
-            const y = f.r.min.y + @min(held.lines, @as(i32, @intCast(f.maxlines))) * v.font.height;
-            origin.* = advance(text, before, f.charOfPoint(draw.Pt(f.r.min.x, y)));
-        } else try v.scroll(w, true, @abs(held.lines));
-        if (origin.* == before) return false;
-        var f = if (in_tag) try v.tagFrame(w) else try v.bodyFrame(w, v.bodyArea(@min(w.column, v.visible() - 1), w));
-        defer f.deinit();
-        const pos = advance(text, origin.*, selectionPoint(&f, point));
-        dot.* = .{ .start = @min(anchor, pos), .end = @max(anchor, pos) };
-        if (in_tag) {
-            v.cursor = pos;
-            w.keep_tag_height = w.tag_height != 0;
+        if (v.tagging != held.in_tag or v.header != held.header or v.buttons != 1 or v.chord) return false;
+        if (held.header) |index| {
+            if (index > v.ncol) return false;
+            const state = &v.host.headers[index];
+            const text = state.contents(index);
+            if (std.hash.Wyhash.hash(0, text) != held.generation) return false;
+            const rect = if (index == 0) v.area(0, .row, null) else v.area(index - 1, .column, null);
+            if (!try v.scrollTagSelection(rect, text, &state.origin, &state.dot, point, held.lines)) return false;
+        } else {
+            const w = v.host.get(held.id) orelse return false;
+            if (v.focus != held.id or Sweep.version(w, held.in_tag) != held.generation) return false;
+            if (held.in_tag) {
+                if (!try v.scrollTagSelection(v.area(w.column, .file, w), w.tag.items, &w.tag_origin, &w.tag_dot, point, held.lines)) return false;
+                w.keep_tag_height = w.tag_height != 0;
+            } else {
+                const anchor = v.anchor orelse return false;
+                const text = w.doc.body.items;
+                // Check the moving endpoint when reversing a drag anchored at EOF.
+                const endpoint = if (anchor == w.dot.end) w.dot.start else w.dot.end;
+                if (held.lines > 0 and endpoint == text.len) return false;
+                const before = w.origin;
+                if (held.lines > 0) try v.scroll(w, true, @abs(held.lines)) else w.origin = backLines(text, before, @abs(held.lines));
+                if (w.origin == before) return false;
+                var f = try v.bodyFrame(w, v.bodyArea(@min(w.column, v.visible() - 1), w));
+                defer f.deinit();
+                const pos = advance(text, w.origin, selectionPoint(&f, point));
+                w.dot = .{ .start = @min(anchor, pos), .end = @max(anchor, pos) };
+            }
         }
         held.due = now + 100;
         v.selection_scroll = held;
@@ -12188,6 +12208,36 @@ test "Acme short sweeps crossing a character boundary collapse only below the cl
             try t.expectEqualStrings(if (dt < 2 and dx < 4) "word" else "w", event.target().text.bytes());
         }
     }
+}
+
+test "Acme row and column drags scroll through hidden commands without a file" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", "*default*");
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 160, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    defer v.clip.deinit(a);
+    for ([_]Str{ View.row_text, View.col_text }, 0..) |commands, index| {
+        const y: i32 = if (index == 0) 0 else v.headerHeight(0);
+        const state = &h.headers[index];
+        try v.mouse(.{ .buttons = 1, .x = 17, .y = y + 5, .time = 1 });
+        try v.mouse(.{ .buttons = 1, .x = 17, .y = y + 16, .time = 2 });
+        try t.expect(try v.repeatScroll(10));
+        try t.expectEqual(16, state.origin);
+        try v.paint();
+        try t.expectEqual(16, state.origin);
+        if (index == 1) try t.expect(try v.repeatScroll(110));
+        try t.expect(!try v.repeatScroll(210));
+        try t.expectEqual(Range{ .start = 0, .end = commands.len }, state.dot);
+        for ([_]u32{ 3, 1, 0 }) |buttons| try v.mouse(.{ .buttons = buttons, .x = 17, .y = y + 16, .time = 3 });
+        try t.expectEqualStrings(commands, try v.clip.read(a));
+        try t.expectEqualStrings("", state.contents(index));
+    }
+    try t.expectEqual(0, h.windows.items.len);
 }
 
 test "Acme file tag drags scroll collapsed commands before a cut chord" {
