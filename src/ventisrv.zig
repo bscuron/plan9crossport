@@ -5,21 +5,6 @@ const Str = []const u8;
 const vt = @import("venti.zig");
 const Score = vt.Score;
 
-fn string(in: *Io.Reader) !Str {
-    const n = try in.takeInt(u16, .big);
-    if (n > 1024) return error.StringTooLong;
-    return in.take(n);
-}
-
-fn hello(version: vt.Version, body: Str) !void {
-    var in = Io.Reader.fixed(body);
-    if (!std.mem.eql(u8, try string(&in), if (version == .v02) "02" else "04")) return error.InvalidVersion;
-    _ = try string(&in);
-    if (try in.takeByte() != 0) return error.UnsupportedEncoding;
-    for (0..2) |_| try in.discardAll(try in.takeByte());
-    if (in.bufferedLen() != 0) return error.InvalidHello;
-}
-
 const Response = struct {
     out: *Io.Writer,
     version: vt.Version,
@@ -44,8 +29,11 @@ const Response = struct {
 /// buf) ![]const u8, write(kind, data) !Score and sync() !void. A returned
 /// read slice must remain valid until the reply has been sent.
 pub fn serve(a: Alloc, in: *Io.Reader, out: *Io.Writer, store: anytype, max_block: u32, verbose: bool) !void {
-    const version = try vt.negotiate(in, out);
-    var connected = false;
+    var conn = vt.vtconn(in, out);
+    conn.debug = verbose;
+    try vt.vtversion(&conn);
+    try vt.vtsrvhello(&conn, a);
+    const version = conn.version;
     var packet: std.ArrayList(u8) = .empty;
     defer packet.deinit(a);
     var data: std.ArrayList(u8) = .empty;
@@ -60,13 +48,6 @@ pub fn serve(a: Alloc, in: *Io.Reader, out: *Io.Writer, store: anytype, max_bloc
         try packet.resize(a, n - 2);
         const body = packet.items;
         try in.readSliceAll(body);
-        if (!connected) {
-            if (op != 4 or response.tag != 0) return error.InvalidHello;
-            try hello(version, body);
-            try response.send(5, "\x00\x09anonymous\x00\x00");
-            connected = true;
-            continue;
-        }
         switch (op) {
             2 => try response.send(3, ""),
             6 => return,
