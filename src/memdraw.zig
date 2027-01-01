@@ -1137,6 +1137,7 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
         }
         var palette: PaletteRow = .{};
         var mask_palette: PaletteRow = .{};
+        var glyph_bits: ?u8 = null;
         var mask_x: ?i32 = null;
         var grey_byte = false;
         var ix = r.min.x;
@@ -1147,9 +1148,15 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
             const source_point = samplePoint(src, wrappedAdd(sp, delta)) orelse continue;
             const coverage: u8 = if (stencil) |m| blk: {
                 const at = samplePoint(m, wrappedAdd(mp, delta)) orelse continue;
+                // chardraw fetches one live mask byte, consuming its
+                // remaining bits before observing writes to the next.
+                if (solid_masked) {
+                    const bit = m.bit(at);
+                    if (glyph_bits == null or bit % 8 == 0) glyph_bits = mask.?.data[bit / 8];
+                    const flag = @as(u8, 0x80) >> @intCast(bit % 8);
+                    break :blk if (glyph_bits.? & flag != 0) 255 else 0;
+                }
                 const input = if (live_mask or (mask_alias and rowWasWritten(mask.?, dst, r, y, at, reverse))) mask.? else m;
-                // chardraw always consumes individual mask bits.
-                if (solid_masked) break :blk @intCast(255 * input.pixel(at));
                 // readalphafn uses readbyte even for sub-byte masks.
                 // Its input step is depth/8, so the first clipped byte
                 // repeats unless it also holds the row's exclusive end.
@@ -3351,5 +3358,40 @@ test "drawclip wraps both inputs after clipping including the implicit opaque ma
         @memset(dst.data, '.');
         try memimagedraw(dst, area, src, sp, null, mp, .SoverD);
         try std.testing.expectEqualStrings("................................", dst.data);
+    }
+}
+
+test "clipped character draws fetch aliased mask bits a byte at a time" {
+    const a = std.testing.allocator;
+    const r = draw.Rect(0, 0, 32, 4);
+    var src = try Image.init(a, draw.Rect(0, 0, 1, 1), draw.GREY8);
+    defer src.deinit();
+    src.fill(0xbbbbbbff);
+    src.repl = true;
+    src.clipr = draw.Rect(-100, -100, 100, 100);
+    // C unloadmemimage CRCs for a GREY1 view sharing the destination's
+    // Memdata and row width. S uses alphadraw, SoverD uses chardraw.
+    const channels = [_]u32{ draw.GREY8, draw.RGB16, draw.RGB24, draw.XRGB32 };
+    const checksums = [_]u32{ 0x1543b28c, 0x0e27b94f, 0x3669b050, 0x1584b726 };
+    for (channels, checksums) |chan, expected| {
+        var dst = try Image.init(a, r, chan);
+        defer dst.deinit();
+        var crc = std.hash.Crc32.init();
+        for (0..3) |offset| {
+            var mask = dst;
+            mask.data = dst.data[offset..];
+            mask.chan = draw.GREY1;
+            mask.depth = 1;
+            for ([_]i32{ 0, 1, 2, 3 }) |q| {
+                dst.clipr = draw.Rect(q & 1, 0, 30, 4);
+                mask.clipr = draw.Rect(q, 0, 32, 4);
+                for ([_]Op{ .S, .SoverD }) |op| {
+                    for (dst.data, 0..) |*b, i| b.* = @intCast((73 + i * 45 + i / 13) % 128);
+                    try memimagedraw(dst, r, src, draw.ZP, mask, draw.Pt(q * 2 - 2, @divTrunc(q, 2)), op);
+                    crc.update(dst.data);
+                }
+            }
+        }
+        try std.testing.expectEqual(expected, crc.final());
     }
 }
