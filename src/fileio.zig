@@ -795,6 +795,7 @@ pub const DirectoryReader = struct {
     options: StatOptions = .{},
     stream: if (native_dir) *std.c.DIR else Io.Dir.Iterator,
     index: i64 = 0,
+    save_start: bool = native_dir and @import("builtin").os.tag.isDarwin(),
 
     /// Takes ownership of the p9open descriptor on success.
     pub fn init(io: Io, file: Io.File) !DirectoryReader {
@@ -832,6 +833,13 @@ pub const DirectoryReader = struct {
 
     fn next(reader: *DirectoryReader, io: Io) !?[]const u8 {
         if (native_dir) {
+            // Darwin assigns cookie zero on the first telldir call. Save the
+            // start before reading so seekdir(0) works even without a tell,
+            // and later positions cannot take the reserved cookie.
+            if (reader.save_start) {
+                if (std.c.telldir(reader.stream) == -1) return error.ReadDirectoryFailed;
+                reader.save_start = false;
+            }
             std.c._errno().* = 0;
             const entry = std.c.readdir(reader.stream) orelse {
                 if (std.c._errno().* != 0) return error.ReadDirectoryFailed;
@@ -930,6 +938,33 @@ test "dirread counts ten raw entries and dirreadall resumes from a saved directo
         try t.expectEqual(3, entry.length);
         try t.expectEqual('M', entry.kind);
     }
+}
+
+test "directory seek to zero preserves the first position saved after reading" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "items");
+    for (0..13) |i| {
+        var buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "items/{d}", .{i});
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = "" });
+    }
+    var reader = try DirectoryReader.init(t.io, try p9open(t.io, tmp.dir, "items", OREAD));
+    defer reader.close(t.io);
+    var first = try reader.dirread(t.io, t.allocator);
+    defer first.deinit();
+    const saved = try reader.seek(t.io, 0, .current);
+    try t.expect(saved != 0);
+    try t.expectEqual(0, try reader.seek(t.io, 0, .start));
+    var all = try reader.dirreadall(t.io, t.allocator);
+    defer all.deinit();
+    try t.expectEqual(13, all.entries.len);
+    try t.expectEqual(0, try reader.seek(t.io, saved, .start));
+    var rest = try reader.dirreadall(t.io, t.allocator);
+    defer rest.deinit();
+    try t.expectEqual(all.entries.len - first.entries.len, rest.entries.len);
+    for (rest.entries, all.entries[first.entries.len..]) |a, b| try t.expectEqualStrings(a.name, b.name);
 }
 
 test "dirreadall retains link lengths, target qids and dangling links" {
