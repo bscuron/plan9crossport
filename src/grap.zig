@@ -1131,6 +1131,7 @@ const Context = struct {
     }
     const Picture = struct { template: *const Graph, body: *Writer.Allocating };
     fn runParts(c: *Context, graph: *Graph, source: Str, depth: usize, picture_state: ?Picture) anyerror!void {
+        if (depth > 40) return error.RecursionLimit;
         const a = c.alloc;
         const saved_trace = c.trace;
         const saved_events = c.defs.events;
@@ -1218,6 +1219,10 @@ const Context = struct {
             }
             if (c.debug) |d| try d.through(0);
             const p = pause orelse break;
+            for (p.calls.items) |call| {
+                if (call.rest.len != 0) try c.runParts(graph, call.rest, depth + 1, null);
+                if (c.debug) |d| try d.endCall(call.args, call.following);
+            }
             if (p.tail.len == 0) break;
             if (c.defs.source) |*src| src.line += std.mem.countScalar(u8, remaining[0 .. remaining.len - p.tail.len], '\n');
             remaining = p.tail;
@@ -1618,5 +1623,39 @@ test "grap expands definitions only inside executed branches and loop iterations
             try t.expectError(error.CopyFailed, c.picture("if 1 then {copy \"missing-grap-branch\"}\n", true));
             try t.expect(std.mem.startsWith(u8, c.fault.message, "can't open file missing-grap-branch"));
         }
+    }
+}
+
+test "grap resumes nested macros after the selected arm has updated definitions" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |trace| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out = Writer.Allocating.init(a);
+        var debug = Debug{ .alloc = a, .out = &out.writer };
+        if (trace) try debug.initDefaults();
+        var c = Context{ .io = t.io, .alloc = a, .out = &out.writer, .lib = null, .debug = if (trace) &debug else null };
+        try c.process(
+            \\.G1
+            \\define mark @"before" at 1,1@
+            \\define choose {if $1 then {define mark @"after" at 2,2@} else {define mark @"mid" at 3,3@}
+            \\mark}
+            \\define outer {choose($1)
+            \\mark}
+            \\define skip {if 0 then {copy "missing-grap-nested"}}
+            \\skip
+            \\if 0 then {outer(1)}
+            \\mark
+            \\for i=1 to 2 do {outer(i==2)}
+            \\mark
+            \\.G2
+            \\
+        , "-");
+        const text = out.written();
+        try t.expectEqual(1, std.mem.count(u8, text, "\"before\" at xy_gg(1,1)"));
+        try t.expectEqual(2, std.mem.count(u8, text, "\"mid\" at xy_gg(3,3)"));
+        try t.expectEqual(3, std.mem.count(u8, text, "\"after\" at xy_gg(2,2)"));
+        try t.expectEqual(0, debug.macro_depth);
     }
 }
