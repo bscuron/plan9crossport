@@ -141,3 +141,17 @@ script = b"".join(value + op + b"3pc\n"
                   for value in (b"", b"0", b"1", b"2", b"_3", b"1.0"))
 assert result(reference, script) == result(candidate, script)
 print("dc matched comparison underflow without consuming the register key")
+
+# The input radix is an ordinary dc block. A single A restores decimal
+# input, regardless of the previous radix, including zero and negatives.
+script = b""
+for sign in ("", "_"):
+    for base in (2**31-1, 2**31, 2**32, 2**63, 2**64, 10**100-13, 10**30-1):
+        script += f"{sign}{base}i Ipc 12pc 1.2pc 1.234pc AF12345pc Ai\n".encode()
+    for value in (".01", ".02", ".99", ".0001", ".0100", ".0101", "2.900",
+                  "2.999", "2.9999", "4294967296.998", "4294967296.99"):
+        script += f"{sign}{value}i Ipc Ai\n".encode()
+    for op in (":", ";"):
+        script += f"7 {sign}999999999999999999999999{op}3pc\n".encode()
+assert result(reference, script) == result(candidate, script)
+print("dc matched large input radices and signed base-100 scale removal")
