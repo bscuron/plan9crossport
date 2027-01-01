@@ -1,0 +1,50 @@
+"""Compare terminal manual block lines with the reference tbl and nroff pipeline."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+reference = Path(os.environ.get("PLAN9", "../plan9port")).resolve()
+man = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute().with_name("man")
+
+
+def check(spec, text, before=""):
+    source = (f".TH BLOCK 1\n.SH TABLE\n{before}.TS\n{spec}.\n"
+              f"T{{\n{text}\nT}}\n.TE\n.SH END\n").encode()
+    page.write_bytes(source)
+
+    def run(program, *args, data=None, root=reference):
+        return subprocess.run([program, *args], input=data, capture_output=True,
+                              env=dict(os.environ, PLAN9=str(root)),
+                              timeout=10, check=True).stdout
+
+    devices = run(reference / "bin/tbl", data=source)
+    original = run(reference / "bin/troff", "-N", "-man", "-rL1000i", data=devices)
+    actual = run(man, "-n", "1", "block", root=tmp)
+
+    def body(document):
+        # The reference prints diversions in a second pass after a reverse
+        # line feed. Compare the visible lines of the single populated cell.
+        section = document.split(b"     TABLE\n", 1)[1].split(b"     END\n", 1)[0]
+        return section.replace(b"\x1b7", b"").strip(b"\n")
+
+    if body(original) != body(actual):
+        raise AssertionError((spec, text, before, body(original), body(actual)))
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    page = Path(tmp, "man/man1/block.1")
+    page.parent.mkdir(parents=True)
+    for spec in ("l", "l l", "l l l", "l s l", "lw(12)", "lw8"):
+        check(spec, "one two three four five\nsix seven eight nine ten")
+        check(spec, "x " * 32 + "end")
+    check("l", "one\ntwo three.\nFour")
+    check("l", "one\n.br\ntwo\nthree")
+    check("l", "one two\n\nthree")
+    check("l", "one\n  indented\nmore")
+    check("l", ".nf\nraw\nlines\n.fi\nnow\njoined")
+    check("lw(8)", "one two three\nfour five", ".nf\n")
+    check("lw(12)", "one    two    three four")
+    check("l", "one two three four five six", ".ll 24n\n")
+    check("l", "one two\n.\\\" comment\nthree")
+    check("l", "short\\ word longer\\ word")
