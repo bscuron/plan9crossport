@@ -157,6 +157,13 @@ reference was plan9port at `5eb5c9fa`.
   before a sweep discards the terminal, but pressing it during a valid
   sweep keeps the rectangle reached at that press. C placed the
   terminal at (254,154) with a 300×105 body. Zig previously discarded it.
+* The `multipull` case cancels a border pull on screen 1 with a second
+  button and tests both release orders. Both managers already kept
+  focus on screen 0 and discarded the resize. Zig changed the active
+  border color too soon. Both now process hold changes after the last
+  release. The probe also checks that removing the red outline reveals
+  screen 1's custom root color. C runs xsetroot on the default screen,
+  while Zig had replaced the background on every screen.
 * The `multigrab` case in `tests/rio-hints.py` selects Reshape on
   screen 1. Both managers already canceled a press and release on
   different clients and kept a valid pick on that screen through

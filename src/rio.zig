@@ -21,7 +21,6 @@ const Client = struct {
     desktop: u8,
     border: u16,
     hints: Drag.Hints = .{},
-    pending_hints: ?Drag.Hints = null,
     outer: ?X.Rect = null,
     activation: u64 = 0,
     hold: bool = false,
@@ -975,15 +974,6 @@ const Manager = struct {
         if (m.clients.items[i].state == .mapped) try m.focus(window, true);
     }
     fn event(m: *Manager, msg: Str) !?Result {
-        const grabbed = m.menu.n != 0 or m.pending != null;
-        // menuhit, selectwin and sweepdrag leave PropertyNotify queued
-        // until the whole gesture finishes, including canceled picks.
-        defer if (grabbed and m.menu.n == 0 and m.pending == null) {
-            for (m.clients.items) |*c| {
-                c.hints = c.pending_hints orelse continue;
-                c.pending_hints = null;
-            }
-        };
         m.keyboard.timestamp = switch (msg[0] & 127) {
             2, 4, 5, 7 => X.word(msg, 4),
             else => 0,
@@ -1082,8 +1072,7 @@ const Manager = struct {
                 const window = X.word(msg, 4);
                 if (m.find(window)) |i| {
                     const c = &m.clients.items[i];
-                    const next = c.hints.updated(try m.hint(window, 40, 41, 18));
-                    if (grabbed) c.pending_hints = next else c.hints = next;
+                    c.hints = c.hints.updated(try m.hint(window, 40, 41, 18));
                 }
             } else if (id == 37 or id == 39) {
                 if (m.find(X.word(msg, 4))) |i| {
@@ -1117,7 +1106,7 @@ const Manager = struct {
         }
         return null;
     }
-    fn start(m: *Manager) !void {
+    fn start(m: *Manager, default_root: u32) !void {
         const w = m.w;
         errdefer m.clients.deinit(m.a);
         errdefer m.registered.deinit(m.a);
@@ -1137,8 +1126,11 @@ const Manager = struct {
             try w.request(2, 0, &.{ w.root, 1, tile }, "");
             try w.request(60, 0, &.{gc}, "");
             try w.request(54, 0, &.{tile}, "");
-        } else try w.request(2, 0, &.{ w.root, 2, 0x4d4d4d }, "");
-        try w.request(61, 0, &.{ w.root, 0, 0 }, "");
+        } else if (w.root == default_root) {
+            // main.c invokes xsetroot on DISPLAY, leaving other roots alone.
+            try w.request(2, 0, &.{ w.root, 2, 0x4d4d4d }, "");
+        }
+        if (m.grey or w.root == default_root) try w.request(61, 0, &.{ w.root, 0, 0 }, "");
         // A mapped InputOnly focus sink keeps typing out of other clients
         // while no window is active (PointerRoot would send it under the mouse).
         try w.request(1, 0, &.{ w.id + 32, w.root, 0xffffffff, 0x10001, 2 << 16, 0, 1 << 9, 1 }, "");
@@ -1193,8 +1185,8 @@ fn pointerGrabbed(screens: []const Screen) bool {
 
 fn dispatch(screens: []Screen, arena: *std.heap.ArenaAllocator) !Result {
     // In C, menuhit, selectwin and sweepdrag wait for pointer events
-    // on one display connection. Keep client requests and keyboard
-    // events in the same order across our separate screen connections.
+    // on one display connection. Defer property changes alongside client
+    // requests and keyboard events, even on screens without the grab.
     const Deferred = struct { manager: *Manager, msg: X.Message };
     const a = screens[0].manager.a;
     var queue: std.ArrayList(Deferred) = .empty;
@@ -1237,7 +1229,7 @@ fn dispatch(screens: []Screen, arena: *std.heap.ArenaAllocator) !Result {
             var msg: X.Message = undefined;
             try w.input.interface.readSliceAll(&msg);
             switch (msg[0] & 127) {
-                2, 9, 16, 17, 18, 20, 21, 23, 33 => if (pointerGrabbed(screens)) {
+                2, 9, 16, 17, 18, 20, 21, 23, 28, 33 => if (pointerGrabbed(screens)) {
                     try queue.append(a, .{ .manager = &screen.manager, .msg = msg });
                     continue;
                 },
@@ -1369,7 +1361,7 @@ fn runManager(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, self: S
             screen.manager = .{ .placement_state = &placement_state, .history = &history, .keyboard = &keyboard, .screens = screens, .a = a, .w = &screen.events, .q = .{ .w = &screen.queries, .a = arena.allocator() }, .atoms = atoms, .count = count, .grey = grey, .scrolling = scrolling, .term = term, .env = env, .screen = n, .menu = try Menu.init(&screen.events, arena.allocator(), &font) };
             screen.manager.debug = debug;
             if (nostalgia) screen.manager.frame.thickness = 3;
-            try screen.manager.start();
+            try screen.manager.start(conn.root);
             started += 1;
         }
         if (try dispatch(screens, &arena) == .exit) {
