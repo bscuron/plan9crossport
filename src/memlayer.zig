@@ -19,6 +19,9 @@ pub const Layer = struct {
     image: Image,
     screenr: R,
     clear: bool = false,
+    // The last saved pixels can differ from the current visible image.
+    // Keep the original coordinates across changes of logical origin.
+    saved: ?Image = null,
     refresh: ?Refresh = null,
     pub fn delta(l: *const Layer) P {
         return draw.subpt(l.screenr.min, l.image.r.min);
@@ -37,6 +40,7 @@ pub const Screen = struct {
     }
     pub fn deinit(s: *Screen) void {
         for (s.layers.items) |l| {
+            if (l.saved) |*saved| saved.deinit();
             l.image.deinit();
             s.a.destroy(l);
         }
@@ -45,6 +49,9 @@ pub const Screen = struct {
         s.* = undefined;
     }
     pub fn create(s: *Screen, r: R, color: u32) !*Layer {
+        return s.createWithRefresh(r, color, null);
+    }
+    pub fn createWithRefresh(s: *Screen, r: R, color: u32, refresh: ?Refresh) !*Layer {
         const l = try s.a.create(Layer);
         errdefer s.a.destroy(l);
         l.* = .{ .image = try Image.init(s.a, r, s.image.chan), .screenr = r };
@@ -56,10 +63,28 @@ pub const Screen = struct {
                 copy(l.image, visible, s.image, visible.min);
             }
         } else l.image.fill(color);
-        try s.layers.append(s.a, l);
+        l.refresh = refresh;
+        try s.layers.ensureUnusedCapacity(s.a, 1);
+        if (refresh == null) {
+            const saved = try Image.init(s.a, r, s.image.chan);
+            @memcpy(saved.data, l.image.data);
+            l.saved = saved;
+        }
+        for (s.layers.items) |below| s.saveArea(below, r);
+        s.layers.appendAssumeCapacity(l);
         s.updateClear();
         s.expose(r);
         return l;
+    }
+    // memlhide only copies pixels inside the screen clip. When a clear
+    // window is moved after the clip shrinks, the rest still comes from
+    // the previous save, not from the now inaccessible screen pixels.
+    fn saveArea(s: *Screen, l: *Layer, area: R) void {
+        const saved = l.saved orelse return;
+        var r = area;
+        if (!draw.rectclip(&r, l.screenr) or !draw.rectclip(&r, s.image.r) or !draw.rectclip(&r, s.image.clipr)) return;
+        const dest = draw.rectaddpt(r, draw.subpt(saved.r.min, l.screenr.min));
+        copy(saved, dest, l.image, draw.subpt(r.min, l.delta()));
     }
     fn index(s: *const Screen, layer: *Layer) ?usize {
         return std.mem.indexOfScalar(*Layer, s.layers.items, layer);
@@ -160,6 +185,7 @@ pub const Screen = struct {
         s.beforeUncover(r);
         _ = s.layers.orderedRemove(i);
         s.updateClear();
+        if (layer.saved) |*saved| saved.deinit();
         layer.image.deinit();
         s.a.destroy(layer);
         s.uncovered(0, i, r);
@@ -180,6 +206,11 @@ pub const Screen = struct {
         }
         if (i == target) return;
         s.beforeUncover(l.screenr);
+        if (front) {
+            for (s.layers.items[i + 1 .. target + 1]) |above| s.saveArea(above, l.screenr);
+        } else {
+            for (s.layers.items[target..i]) |below| s.saveArea(l, below.screenr);
+        }
         if (front and l.refresh != null) {
             // Only the topmost previously obscuring layer contributes each pixel.
             for (s.layers.items[i + 1 .. target + 1], i + 1..) |other, j| {
@@ -213,7 +244,13 @@ pub const Screen = struct {
         else
             null;
         s.restack(l, true, null);
+        s.updateClear();
         s.beforeUncover(old);
+        if (!draw.eqpt(old.min, physical)) {
+            s.saveArea(l, old);
+            const new = draw.Rpt(physical, draw.addpt(physical, size));
+            for (s.layers.items[0 .. s.layers.items.len - 1]) |below| s.saveArea(below, new);
+        }
         if (replacement) |*moved| {
             moved.clipr = draw.rectaddpt(l.image.clipr, draw.subpt(logical, l.image.r.min));
             // Changing the logical origin can change sub-byte row alignment.
@@ -246,7 +283,14 @@ pub const Screen = struct {
     // the base clip alone keeps a clear window mapped to the screen.
     pub fn updateClear(s: *Screen) void {
         for (s.layers.items, 0..) |l, i| {
-            l.clear = draw.rectinrect(l.screenr, s.image.r) and draw.rectinrect(l.screenr, s.image.clipr);
+            const inside = draw.rectinrect(l.screenr, s.image.r) and draw.rectinrect(l.screenr, s.image.clipr);
+            if (l.clear and !inside and l.refresh == null) {
+                if (l.saved) |saved| {
+                    s.saveArea(l, l.screenr);
+                    copy(l.image, l.image.r, saved, saved.r.min);
+                }
+            }
+            l.clear = inside;
             for (s.layers.items[i + 1 ..]) |above| {
                 if (draw.rectXrect(l.screenr, above.screenr)) {
                     l.clear = false;

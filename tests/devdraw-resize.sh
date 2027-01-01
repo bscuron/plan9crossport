@@ -211,6 +211,28 @@ void drawbase(void) {
     freeimage(base);
     freeimage(snapshot);
 }
+void moveclip(int restack) {
+    for(int ref=Refbackup;ref<=Refmesg;ref++){
+        Image *base=allocimage(display,Rect(0,0,8,8),XRGB32,0,0x555555ff);
+        Screen *s=allocscreen(base,display->black,0);
+        Image *win=allocwindow(s,Rect(0,1,4,6),ref,DWhite);
+        draw(win,Rect(0,1,1,6),display->black,nil,ZP);
+        Image *cover=allocwindow(s,Rect(0,1,1,6),Refbackup,DBlack);
+        freeimage(cover);
+        draw(win,win->r,display->white,nil,ZP);
+        draw(win,Rect(1,1,3,6),display->black,nil,ZP);
+        replclipr(base,0,Rect(2,0,8,8));
+        sample(base,"before clipped move");
+        if(restack)topwindow(win);
+        if(originwindow(win,Pt(-3,-1),Pt(4,1))<0)sysfatal("move: %r");
+        sample(base,"after clipped move");
+        replclipr(base,0,base->r);
+        sample(base,"expanded after move");
+        freeimage(win);
+        freescreen(s);
+        freeimage(base);
+    }
+}
 void clippedbase(void) {
     Image *base,*a,*b;
     Screen *first,*second;
@@ -607,6 +629,8 @@ void main(int argc, char **argv) {
   drawbase();
   sharedbase();
   clippedbase();
+  moveclip(0);
+  moveclip(1);
   freescreenbase();
   moveparent();
   attachscreen();

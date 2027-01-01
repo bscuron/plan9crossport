@@ -814,11 +814,10 @@ pub const Device = struct {
                         if (chan != stack.state.image.chan or repl) return error.BadWindow;
                         if (method > 2) return error.UnknownRefreshMethod;
                         try d.views.ensureUnusedCapacity(d.a, 1);
-                        const view = try stack.state.create(area, color);
-                        d.windowDamage(view.screenr);
                         // Refnone and Refmesg both leave exposed pixels in place.
                         // The devdraw wire protocol has no separate refresh reader.
-                        if (method != 0) stack.state.setRefresh(view, .{});
+                        const view = try stack.state.createWithRefresh(area, color, if (method == 0) null else .{});
+                        d.windowDamage(view.screenr);
                         view.image.clipr = clip;
                         _ = draw.rectclip(&view.image.clipr, area);
                         d.views.putAssumeCapacity(id, .{ .screen = screen, .window = view });
