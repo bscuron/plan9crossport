@@ -1,6 +1,7 @@
 // In-memory file trees from lib9p/file.c and uid.c.
 const std = @import("std");
 const Io = std.Io;
+const getuser = @import("environment.zig").getuser;
 const p = @import("ninep.zig");
 const lib = @import("lib9p.zig");
 const Stat = p.Stat;
@@ -112,12 +113,14 @@ pub const Tree = struct {
         created: ?*File = null,
     };
 
-    /// Supply the server's user for uid. A missing group defaults to uid.
-    pub fn init(io: Io, a: std.mem.Allocator, uid: Str, gid: ?Str, mode: u32, destroy: ?Destroy) !*Tree {
+    /// alloctree defaults the owner to getuser() and the group to the owner.
+    pub fn init(io: Io, a: std.mem.Allocator, uid: ?Str, gid: ?Str, mode: u32, destroy: ?Destroy) !*Tree {
         const tree = try a.create(Tree);
         errdefer a.destroy(tree);
         tree.* = .{ .io = io, .allocator = a, .root = undefined, .destroy = destroy };
-        const root = try tree.alloc("/", uid, gid orelse uid, uid, mode | directory);
+        var user_buf: [64]u8 = undefined;
+        const owner = uid orelse getuser(io, &user_buf);
+        const root = try tree.alloc("/", owner, gid orelse owner, owner, mode | directory);
         root.dir.qid.kind = 0x80;
         root.parent = root;
         tree.root = root;
@@ -164,7 +167,7 @@ pub const Tree = struct {
         f.* = .{ .tree = tree, .dir = .{ .mode = mode, .atime = now, .mtime = now } };
         errdefer for ([_]Str{ f.dir.name, f.dir.uid, f.dir.gid, f.dir.muid }) |text| a.free(text);
         inline for (.{ "name", "uid", "gid", "muid" }, .{ name, uid, gid, muid }) |field, text| {
-            @field(f.dir, field) = try a.dupe(u8, text);
+            @field(f.dir, field) = try a.dupe(u8, std.mem.sliceTo(text, 0));
         }
         return f;
     }
@@ -212,7 +215,8 @@ pub const File = struct {
         a.destroy(f);
     }
 
-    pub fn hasperm(f: *const File, uid: Str, perm: u32) bool {
+    pub fn hasperm(f: *const File, user: Str, perm: u32) bool {
+        const uid = std.mem.sliceTo(user, 0);
         const d = f.dir;
         var mask = d.mode & 7;
         if (std.mem.eql(u8, uid, d.uid)) mask |= (d.mode >> 6) & 7;
@@ -221,7 +225,8 @@ pub const File = struct {
     }
 
     /// The parent is borrowed. The caller owns one reference to the child.
-    pub fn createfile(parent: *File, name: Str, uid: ?Str, mode: u32, aux: ?*anyopaque) !*File {
+    pub fn createfile(parent: *File, filename: Str, uid: ?Str, mode: u32, aux: ?*anyopaque) !*File {
+        const name = std.mem.sliceTo(filename, 0);
         const tree = parent.tree;
         tree.mutex.lockUncancelable(tree.io);
         defer tree.mutex.unlock(tree.io);
@@ -273,7 +278,7 @@ pub const File = struct {
         tree.mutex.lockUncancelable(tree.io);
         defer tree.mutex.unlock(tree.io);
         var f = start;
-        var rest = path;
+        var rest = std.mem.sliceTo(path, 0);
         while (true) {
             const end = std.mem.findScalar(u8, rest, '/') orelse rest.len;
             const elem = rest[0..end];
@@ -992,4 +997,35 @@ test "tree destruction hooks see auxiliary state and C file release ordering" {
     defer output.deinit();
     try tree.serve("tree", &input, &output.writer);
     try t.expectEqualStrings("1aD34oO67xR8A9F", Hooks.log[0..Hooks.n]);
+}
+
+test "lib9p alloctree defaults missing owners and groups independently" {
+    const t = std.testing;
+    var buf: [64]u8 = undefined;
+    const user = getuser(t.io, &buf);
+    for ([_]?Str{ null, "staff", "" }) |group| {
+        const tree = try Tree.init(t.io, t.allocator, null, group, 0o755, null);
+        defer tree.deinit();
+        const d = tree.root.dir;
+        try t.expectEqualStrings(user, d.uid);
+        try t.expectEqualStrings(user, d.muid);
+        try t.expectEqualStrings(group orelse user, d.gid);
+    }
+}
+
+test "lib9p file helpers use C names for creation, permissions and walk" {
+    const t = std.testing;
+    const tree = try Tree.init(t.io, t.allocator, "ann\x00tail", "staff\x00tail", 0o755, null);
+    defer tree.deinit();
+    const file = try tree.root.createfile("report\x00suffix", "bob\x00tail", 0o640, null);
+    defer file.closefile();
+    try t.expectEqualStrings("ann", tree.root.dir.uid);
+    try t.expectEqualStrings("report", file.dir.name);
+    try t.expectEqualStrings("bob", file.dir.muid);
+    try t.expect(file.hasperm("bob\x00ignored", 6));
+    try t.expect(file.hasperm("staff", 4));
+    try t.expectError(error.FileAlreadyExists, tree.root.createfile("report\x00other", null, 0o600, null));
+    const walked = tree.root.retain().walkfile("report\x00/other") orelse return error.FileNotFound;
+    defer walked.closefile();
+    try t.expectEqual(file, walked);
 }
