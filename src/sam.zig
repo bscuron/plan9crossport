@@ -562,6 +562,15 @@ const Editor = struct {
         try e.change(d, text);
         if (e.changes.items.len > before) e.changes.items[before].replace = true;
     }
+    // elogapply adjusts the existing selection for each deletion and
+    // insertion. Only an empty dot at the requested point selects new text.
+    fn adjustAcmeSelection(dot: *Range, range: Range, bytes: usize, clipped: bool) void {
+        for ([_]*usize{ &dot.start, &dot.end }) |point| {
+            if (point.* > range.start) point.* -= @min(range.end, point.*) - range.start;
+            if (point.* > range.start) point.* += bytes;
+        }
+        if (!clipped and dot.start == range.start and dot.end == range.start) dot.end += bytes;
+    }
     // elogreplace coalesces nearby replacements. Although the resulting
     // text is identical, the combined deletion can collapse the selection.
     fn acmeSelection(e: *Editor) !Range {
@@ -586,15 +595,7 @@ const Editor = struct {
             try log.append(e.scratch, .{ .range = c.range, .bytes = c.text.len, .runes = runes, .replace = c.replace });
         }
         var dot = e.dot;
-        while (log.pop()) |entry| {
-            const lo = entry.range.start;
-            const hi = entry.range.end;
-            for ([_]*usize{ &dot.start, &dot.end }) |point| {
-                if (point.* > lo) point.* -= @min(hi, point.*) - lo;
-                if (point.* > lo) point.* += entry.bytes;
-            }
-            if (dot.start == lo and dot.end == lo) dot.end += entry.bytes;
-        }
+        while (log.pop()) |entry| adjustAcmeSelection(&dot, entry.range, entry.bytes, false);
         return dot;
     }
     fn beginChanges(e: *Editor) void {
@@ -613,10 +614,14 @@ const Editor = struct {
         while (i != 0) {
             i -= 1;
             const edit = e.changes.items[i];
-            const lo = offset(buf.items, runeCount(e.text[0..edit.range.start]));
+            const start = runeCount(e.text[0..edit.range.start]);
+            const lo = offset(buf.items, start);
             const hi = offset(buf.items, runeCount(e.text[0..edit.range.end]));
+            const clipped = lo == buf.items.len and start > runeCount(buf.items);
             try buf.replaceRange(e.a, lo, hi - lo, edit.text);
-            if (i == e.changes.items.len - 1) {
+            if (e.acme_edit) {
+                adjustAcmeSelection(&e.dot, span(lo, hi), edit.text.len, clipped);
+            } else if (i == e.changes.items.len - 1) {
                 e.dot = span(lo, lo + edit.text.len);
             } else {
                 for ([_]*usize{ &e.dot.start, &e.dot.end }) |point| {
