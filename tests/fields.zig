@@ -1050,3 +1050,31 @@ test "lib9 numeric file owners when libthread disables account lookup" {
     try t.expectEqualStrings(std.mem.span(expected.name), actual.entry.name);
     try t.expectEqual(expected.qid.path, actual.entry.qid.path);
 }
+
+extern fn dofmt(*anyopaque, Cstr) c_int;
+extern fn fmtnullinit(*anyopaque) c_int;
+extern fn runesprint([*]u32, Cstr, ...) c_int;
+
+test "lib9 dofmt null sink counts runes and stops after its scratch buffer fills" {
+    var cf: [512]u8 align(16) = undefined;
+    try t.expectEqual(0, fmtnullinit(&cf));
+    var scratch: [32]u32 = undefined;
+    var zf = p9.format.fmtnullinit(&scratch);
+    for ([_][:0]const u8{ "猫%%", "12345678901234567890123456789λ", "x", "later" }) |text| {
+        const n = dofmt(&cf, text);
+        if (n < 0) {
+            try t.expectError(error.WriteFailed, p9.format.dofmt(&zf.out, text, &.{}));
+        } else {
+            try t.expectEqual(@as(usize, @intCast(n)), try p9.format.dofmt(&zf.out, text, &.{}));
+        }
+    }
+}
+
+test "lib9 runesprint caps the destination at 256 even on larger buffers" {
+    var expected: [320]u32 = undefined;
+    var got: [320]u32 = undefined;
+    const text: [300:0]u8 = @splat('x');
+    const n: usize = @intCast(runesprint(&expected, "%s", &text));
+    try t.expectEqual(n, try p9.format.runesprint(&got, "%s", &.{.{ .str = &text }}));
+    try t.expectEqualSlices(u32, expected[0 .. n + 1], got[0 .. n + 1]);
+}

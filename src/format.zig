@@ -94,17 +94,22 @@ pub const Spec = struct {
     long: u2 = 0,
     short: u2 = 0,
 
-    fn parse(fmt: *Str, args: *[]const Arg, reg: ?*const Registry) !Spec {
+    fn parse(comptime T: type, fmt: *[]const T, args: *[]const Arg, reg: ?*const Registry) !Spec {
         var spec: Spec = .{};
         var width = false;
         while (fmt.len > 0) {
-            const ch = fmt.*[0];
-            if (ch >= 128) {
-                const r = utf.decode(fmt.*).?;
-                fmt.* = fmt.*[r.width..];
-                spec.rune = r.value;
+            if (fmt.*[0] >= 128) {
+                if (T == u8) {
+                    const r = utf.decode(fmt.*).?;
+                    fmt.* = fmt.*[r.width..];
+                    spec.rune = r.value;
+                } else {
+                    spec.rune = std.math.cast(u21, fmt.*[0]) orelse utf.Runeerror;
+                    fmt.* = fmt.*[1..];
+                }
                 return spec;
             }
+            const ch: u8 = @intCast(fmt.*[0]);
             fmt.* = fmt.*[1..];
             // __fmtdispatch handles numbers, dots and stars directly.
             // fmtinstall can replace any other flag with a conversion.
@@ -149,7 +154,7 @@ pub const Spec = struct {
                         value = @abs(n);
                     } else {
                         value = ch - '0';
-                        while (fmt.len > 0 and std.ascii.isDigit(fmt.*[0])) {
+                        while (fmt.len > 0 and fmt.*[0] >= '0' and fmt.*[0] <= '9') {
                             value = try std.math.mul(usize, value, 10);
                             value = try std.math.add(usize, value, fmt.*[0] - '0');
                             fmt.* = fmt.*[1..];
@@ -301,6 +306,14 @@ pub const Registry = struct {
         try render(out, format, args, reg);
     }
 
+    pub fn dofmt(reg: *const Registry, out: *Writer, format: Str, args: []const Arg) !usize {
+        return renderTyped(u8, out, format, args, reg, true);
+    }
+
+    pub fn dorfmt(reg: *const Registry, out: *Writer, format: []const u32, args: []const Arg) !usize {
+        return renderTyped(u32, out, format, args, reg, true);
+    }
+
     pub fn printBounded(reg: *const Registry, buf: []u8, format: Str, args: []const Arg) !usize {
         return bounded(buf, format, args, reg);
     }
@@ -358,24 +371,49 @@ pub fn encodefmt(out: *Writer, s: Spec, args: *[]const Arg) !void {
     try @import("encoding.zig").encodefmt(std.heap.page_allocator, out, s.field, s.verb, s.long != 0, a.str);
 }
 
+/// Count only this call's output, in bytes or runes according to the
+/// destination. %n still observes the formatter's cumulative count.
+pub fn dofmt(out: *Writer, format: Str, args: []const Arg) !usize {
+    return renderTyped(u8, out, format, args, null, true);
+}
+
+/// Read the format itself as a NUL-terminated sequence of runes.
+pub fn dorfmt(out: *Writer, format: []const u32, args: []const Arg) !usize {
+    return renderTyped(u32, out, format, args, null, true);
+}
+
 fn render(dest: *Writer, format: Str, values: []const Arg, reg: ?*const Registry) !void {
+    _ = try renderTyped(u8, dest, format, values, reg, false);
+}
+
+fn literal(comptime T: type, out: *Writer, text: []const T) !void {
+    if (T == u8) return out.writeAll(text);
+    for (text) |r| try fmtrune(out, r);
+}
+
+fn renderTyped(comptime T: type, dest: *Writer, format: []const T, values: []const Arg, reg: ?*const Registry, comptime report: bool) !usize {
     const runes = RuneWriter.fromWriter(dest);
     var counter: Counter = .{ .dest = dest };
     var out = dest;
     const drain = dest.vtable.drain;
     if (runes == null and drain != boundedDrain and drain != Counter.drain and drain != FileFormat.drain and drain != StringFormat.drain) {
-        for (values) |value| if (value == .count) {
+        if (report) {
             out = &counter.out;
-            break;
-        };
+        } else {
+            for (values) |value| if (value == .count) {
+                out = &counter.out;
+                break;
+            };
+        }
     }
+    const start = if (report) outputCount(out) else 0;
     const locale: Locale = if (reg) |r| r.locale else .{};
     var args = values;
     var fmt = std.mem.sliceTo(format, 0);
-    while (std.mem.cutScalar(u8, fmt, '%')) |parts| {
-        try out.writeAll(parts[0]);
+    while (std.mem.cutScalar(T, fmt, '%')) |parts| {
+        try literal(T, out, parts[0]);
         fmt = parts[1];
-        const s = try Spec.parse(&fmt, &args, reg);
+        const s = try Spec.parse(T, &fmt, &args, reg);
         if (reg) |registry| {
             if (registry.find(s.rune)) |entry| {
                 if (entry.convert) |convert| try convert(out, s, &args) else try badVerb(out, s);
@@ -476,7 +514,8 @@ fn render(dest: *Writer, format: Str, values: []const Arg, reg: ?*const Registry
             else => try badVerb(out, s),
         }
     }
-    try out.writeAll(fmt);
+    try literal(T, out, fmt);
+    return if (report) outputCount(out) - start else 0;
 }
 
 test "lib9 mixed formatting" {
@@ -531,6 +570,9 @@ fn bounded(buf: []u8, format: Str, args: []const Arg, reg: ?*const Registry) !us
 }
 pub const vsnprint = snprint;
 
+/// A slice supplies the actual output capacity for the legacy sprint API.
+pub const sprint = snprint;
+
 pub fn seprint(buf: []u8, format: Str, args: []const Arg) !?[*]u8 {
     if (buf.len == 0) return null;
     return buf.ptr + try snprint(buf, format, args);
@@ -568,6 +610,7 @@ pub const RuneWriter = struct {
 
     out: Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
     list: std.ArrayList(u32),
+    discard: bool = false,
     committed: usize = 0,
     allocator: ?std.mem.Allocator = null,
 
@@ -579,7 +622,12 @@ pub const RuneWriter = struct {
         if (self.allocator) |a| {
             self.list.append(a, value) catch return error.WriteFailed;
         } else {
-            if (self.remaining() == 0) return error.WriteFailed;
+            if (self.remaining() == 0) {
+                // __fmtnullflush resets nfmt and returns zero. __fmtflush
+                // then sets stop to the rewound cursor and stops formatting.
+                if (self.discard) self.list = .empty;
+                return error.WriteFailed;
+            }
             self.list.appendAssumeCapacity(value);
         }
     }
@@ -605,6 +653,12 @@ pub const RuneWriter = struct {
         return n;
     }
 };
+
+/// lib9 uses a static 32-rune scratch buffer. Caller storage keeps
+/// simultaneous null formatters independent.
+pub fn fmtnullinit(storage: *[32]u32) RuneWriter {
+    return .{ .list = .initBuffer(storage), .discard = true };
+}
 
 pub const fmtvprint = fmtprint;
 
@@ -682,6 +736,11 @@ fn runesBounded(buf: []u32, format: Str, args: []const Arg, reg: ?*const Registr
     return n;
 }
 pub const runevsnprint = runesnprint;
+
+/// lib9's runesprint always calls runevsnprint with a length of 256.
+pub fn runesprint(buf: []u32, format: Str, args: []const Arg) !usize {
+    return runesnprint(buf[0..@min(buf.len, 256)], format, args);
+}
 
 pub fn runeseprint(buf: []u32, format: Str, args: []const Arg) !?[*]u32 {
     if (buf.len == 0) return null;
@@ -783,6 +842,10 @@ pub fn fprint(io: std.Io, file: std.Io.File, format: Str, args: []const Arg) !us
 }
 pub const vfprint = fprint;
 
+pub fn print(io: std.Io, format: Str, args: []const Arg) !usize {
+    return fprint(io, .stdout(), format, args);
+}
+
 test "fmtfdflush counts bytes across flushes and rejects oversized runes" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -845,4 +908,46 @@ test "count persists across string flushes and rejects mismatched output types" 
     }
     try t.expectError(error.InvalidArgument, fmtprint(&bytes.writer, "%hn", &args));
     try t.expectError(error.InvalidArgument, fmtprint(&bytes.writer, "%n", &.{.{ .int = 1 }}));
+}
+
+test "dorfmt consumes runes directly and reports the current call's destination units" {
+    // Captured with fmt/dorfmt.c linked to the reference archive.
+    const t = std.testing;
+    var bytes = try fmtstrinit(t.allocator);
+    defer bytes.deinit();
+    var runes = try runefmtstrinit(t.allocator);
+    defer runes.deinit();
+    const pattern = [_]u32{ 'λ', '%', '0', '3', 'd', '%', 'n', '%', 's', '%', '%', 0, '!' };
+    var count: c_int = -1;
+    const args = [_]Arg{ .{ .int = 2 }, .{ .count = .{ .int = &count } }, .{ .str = "猫" } };
+    try t.expectEqual(3, try dofmt(&bytes.writer, "abc", &.{}));
+    try t.expectEqual(9, try dorfmt(&bytes.writer, &pattern, &args));
+    try t.expectEqual(8, count);
+    try t.expectEqualStrings("abcλ002猫%", try fmtstrflush(&bytes));
+    try t.expectEqual(3, try dofmt(&runes.out, "abc", &.{}));
+    try t.expectEqual(6, try dorfmt(&runes.out, &pattern, &args));
+    try t.expectEqual(7, count);
+    try t.expectEqualSlices(u32, &.{ 'a', 'b', 'c', 'λ', '0', '0', '2', '猫', '%' }, try runefmtstrflush(&runes));
+
+    // Rune literals bypass UTF-8 conversion when writing a rune buffer.
+    try t.expectEqual(1, try dorfmt(&runes.out, &.{0x110000}, &.{}));
+    try t.expectEqualSlices(u32, &.{0x110000}, try runefmtstrflush(&runes));
+    try t.expectError(error.InvalidFormat, dorfmt(&bytes.writer, &.{'%'}, &.{}));
+}
+
+test "registered rune verbs and dynamic fields share byte and rune dispatch" {
+    const t = std.testing;
+    const Custom = struct {
+        fn convert(out: *Writer, s: Spec, args: *[]const Arg) !void {
+            try s.field.fmtstrcpy(out, (try next(args)).str);
+        }
+    };
+    var reg: Registry = .{};
+    try reg.fmtinstall('λ', Custom.convert);
+    var buf: [64]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    const args = [_]Arg{ .{ .int = 4 }, .{ .str = "αβγ" } };
+    try t.expectEqual(6, try reg.dofmt(&out, "%*.2λ", &args));
+    try t.expectEqual(6, try reg.dorfmt(&out, &.{ '%', '*', '.', '2', 'λ' }, &args));
+    try t.expectEqualStrings("  αβ  αβ", out.buffered());
 }
