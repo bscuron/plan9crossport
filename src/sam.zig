@@ -37,6 +37,10 @@ fn lineStart(text: Str, pos: usize) usize {
 fn endLine(s: Str, i: usize) usize {
     return if (std.mem.indexOfScalar(u8, s[i..], '\n')) |n| i + n + 1 else s.len;
 }
+// The +0 address stops at the current line boundary, even at byte zero.
+fn lineSuffixEnd(text: Str, pos: usize) usize {
+    return if (pos == 0 or text[pos - 1] == '\n') pos else endLine(text, pos);
+}
 const Parser = struct {
     s: Str,
     strict_addr: bool = false,
@@ -471,7 +475,7 @@ const Editor = struct {
             } else {
                 const n = try p.num(1);
                 if (n == 0) {
-                    d = if (positive) span(d.end, if (d.end == 0 or e.text[d.end - 1] == '\n') d.end else endLine(e.text, d.end)) else span(lineStart(e.text, d.start), d.start);
+                    d = if (positive) span(d.end, lineSuffixEnd(e.text, d.end)) else span(lineStart(e.text, d.start), d.start);
                 } else if (positive) {
                     const from = if (d.end != 0 and e.text[d.end - 1] != '\n') d.end + (std.mem.findScalar(u8, e.text[d.end..], '\n') orelse return error.Address) + 1 else d.end;
                     d = try e.line(from, n);
@@ -650,6 +654,17 @@ const Editor = struct {
         var p = Parser{ .s = script };
         p.skip();
         if (e.acme_edit and depth > 0) e.dot = initial;
+        if (e.acme_edit and p.s.len == 0) {
+            // nl_cmd selects -0 through +0, or the next line if dot
+            // already covers complete lines. An addressed newline is exact.
+            const first = lineStart(e.text, initial.start);
+            const last = lineSuffixEnd(e.text, initial.end);
+            if (first == initial.start and last == initial.end) {
+                if (last != 0 and e.text[last - 1] != '\n') return error.Address;
+                e.dot = try e.line(last, 1);
+            } else e.dot = span(first, last);
+            return;
+        }
         if (p.peek() == '"') {
             const menu = e.owner orelse return error.Command;
             try p.checkFileAddress();
@@ -1039,9 +1054,17 @@ fn readCommandFrom(a: Alloc, r: *Io.Reader, depth: usize, acme: bool, first: ?St
         try script.writer.writeAll(line[0..end]);
         const tail = std.mem.trimStart(u8, line[end..], " \t");
         var pending: ?Str = if (tail.len != 0) tail else null;
+        var after_member = false;
         while (try readCommandFrom(a, r, depth + 1, acme, pending)) |part| {
             pending = null;
-            if (std.mem.eql(u8, std.mem.trim(u8, part, " \t"), "}")) break;
+            const member = std.mem.trim(u8, part, " \t");
+            if (std.mem.eql(u8, member, "}")) break;
+            // Acme parsecmd consumes one optional newline between members.
+            if (acme and after_member and member.len == 0) {
+                after_member = false;
+                continue;
+            }
+            after_member = true;
             try script.writer.print("{d}:", .{part.len});
             try script.writer.writeAll(part);
         }
@@ -1269,7 +1292,7 @@ const Menu = struct {
             // lines. Only an already complete selection advances a line.
             const dot = e.dot;
             const first = lineStart(e.text, dot.start);
-            const last = if (dot.end == 0 or e.text[dot.end - 1] == '\n') dot.end else endLine(e.text, dot.end);
+            const last = lineSuffixEnd(e.text, dot.end);
             if (first == dot.start and last == dot.end) return e.command("+p");
             e.dot = span(first, last);
             return e.out.writeAll(e.text[first..last]);

@@ -8448,6 +8448,32 @@ test "Acme Edit backward relative regexp addresses require a newline before doll
     try t.expectEqualStrings("last", result.output);
 }
 
+test "Acme Edit bare newline expands rune addresses and advances from line zero" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("source");
+    const text = "αβ\n🌟x\nlast";
+    try w.doc.body.appendSlice(h.a, text);
+    try v.editCommand(w, "0\n");
+    try t.expectEqual(zero, w.dot);
+    try v.editCommand(w, "\n");
+    try t.expectEqualStrings("αβ\n", text[w.dot.start..w.dot.end]);
+    try v.editCommand(w, "\n");
+    try t.expectEqualStrings("🌟x\n", text[w.dot.start..w.dot.end]);
+    try v.editCommand(w, "#1,#4\n\n");
+    try t.expectEqualStrings("αβ\n🌟x\n", text[w.dot.start..w.dot.end]);
+    try v.editCommand(w, "  \t\n");
+    try t.expectEqualStrings("last", text[w.dot.start..w.dot.end]);
+    try t.expectError(error.Address, v.editCommand(w, "\n"));
+    try t.expect(h.error_window == null);
+    try v.editCommand(w, "#4-0p\n#4+0p\n1{p\n\n}");
+    try t.expectEqualStrings("🌟x\nαβ\n", h.get(h.error_window.?).?.doc.body.items);
+    try t.expectEqualStrings("αβ\n", text[w.dot.start..w.dot.end]);
+    try t.expectEqual(0, w.doc.revision);
+}
+
 test "Acme Edit compound ranges associate to the right and semicolons reset dot" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
