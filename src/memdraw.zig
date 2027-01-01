@@ -926,10 +926,15 @@ const PaletteRow = struct {
 // readbyte expands grey and alpha directly from their bit fields.
 // A palette in the same pixel can replace grey in the decoded RGB
 // color, but it does not affect the mask samples.
-fn expandedMaskSample(im: Image, at: P, grey: bool) u8 {
+fn expandedMaskSample(im: Image, at: P, grey: bool, shared: ?SharedRead) u8 {
     const kind: u4 = if (grey) 3 else 4;
     var desc = im.chan;
-    var pixel: u32 = if (im.depth < 8) im.data[im.bit(at) / 8] else im.pixel(at);
+    // readbyte may repeat a packed byte or emit both grey and alpha
+    // from one pixel. Use the actual input address for aliased masks.
+    var pixel: u32 = if (im.depth < 8) blk: {
+        const index = im.bit(at) / 8;
+        break :blk if (shared) |read| read.byte(im, index) else im.data[index];
+    } else if (shared) |read| read.pixel(im, at) else im.pixel(at);
     var sample: u8 = 0;
     while (desc != 0) : (desc >>= 8) {
         const n: u5 = @intCast(desc & 15);
@@ -1149,9 +1154,20 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
     else
         false;
     // GREY1 aligned copies read the mask in byte traversal order.
-    // readbyte also uses a finite alpha mask directly when the source
-    // does not share the destination storage.
-    const live_mask = mask_alias and (aligned or (!source_alias and !mask.?.repl and use_alpha and byteChannels(mask.?.chan)));
+    // In alphadraw the mask sees same-row writes only when both
+    // readbyte calls use storage directly. Conversion to grey and
+    // palette expansion both buffer the destination scanline.
+    const direct_dst = !dst.repl and !hasChannel(dst.chan, 3) and !hasChannel(dst.chan, 5) and byteChannels(dst.chan);
+    const live_mask = mask_alias and (aligned or (direct_dst and !source_alias and !mask.?.repl and use_alpha and byteChannels(mask.?.chan)));
+    // With direct destination channels, writebyte discards ignored
+    // bytes after composing the entire row. Until then an overlapping
+    // alpha mask can still read their original contents.
+    const delay_padding = live_mask and !aligned and hasPadding(dst.chan) and !zero_tile;
+    const channels = if (delay_padding) encode(dst.chan, 0xffffffff) else 0xffffffff;
+    if (delay_padding) {
+        if (!clipInput(&r, src, wrappedSub(sp, rect.min))) return;
+        if (!clipInput(&r, stencil, wrappedSub(mp, rect.min))) return;
+    }
     // Preserve the packed indices before writebyte overwrites them
     // with wider pixels. Two-byte indexed alpha already reads in place.
     const mixed = palette_dst and (palette_grey or hasChannel(dst_chan, 0) or hasChannel(dst_chan, 1) or hasChannel(dst_chan, 2));
@@ -1201,7 +1217,7 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
                 // At that address readbyte wraps to the first byte.
                 if (grey_alpha or (use_alpha and m.depth < 8)) {
                     const mx = mask_x orelse at.x;
-                    const sample = expandedMaskSample(input, draw.Pt(mx, at.y), grey_byte);
+                    const sample = expandedMaskSample(m, draw.Pt(mx, at.y), grey_byte, shared_mask);
                     if (m.depth < 8) {
                         const per_byte = 8 / m.depth;
                         mask_x = if ((!grey_alpha or grey_byte) and @divFloor(mx, per_byte) == @divFloor(m.r.max.x, per_byte)) m.r.min.x else mx;
@@ -1253,7 +1269,15 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
                 decode(dst_chan, dst.pixel(p));
             const background = if (palette_grey) (encode(draw.GREY8, mapped) * 0x01010100) | (mapped & 255) else mapped;
             const color = compositeLayout(input, background, coverage, op, layout);
-            dst.put(p, encode(write_chan, color));
+            const padding = if (delay_padding) dst.pixel(p) & ~channels else 0;
+            dst.put(p, encode(write_chan, color) | padding);
+        }
+        if (delay_padding) {
+            var x = r.min.x;
+            while (x < r.max.x) : (x += 1) {
+                const p = draw.Pt(x, y);
+                dst.put(p, dst.pixel(p) & channels);
+            }
         }
     }
 }
@@ -3743,10 +3767,10 @@ test "overlapping RGB24 samples can span two destination rows" {
     }
 }
 
-test "shared palette views read packed bytes across destination scanlines" {
+test "shared palette and alpha views read packed bytes across destination scanlines" {
     // CRCs from plan9port memimagedraw, with a GREY8 backing image
     // and a palette view at byte offsets 0 and 1, finite and tiled.
-    const cases = [_]struct { []const u8, bool, [4]u32 }{
+    const cases = [_]PackedViewCase{
         .{ "x8m8", false, .{ 0x99e3a74c, 0xd42b82bf, 0xf45f4d55, 0x0b2b36cd } },
         .{ "x8m8", true, .{ 0xbc1b6f67, 0x1b1b5ccf, 0x1f64b057, 0x78998f64 } },
         .{ "x8x8m8", false, .{ 0xb87604da, 0xe8f55b0d, 0xeb022351, 0x42b4ec2c } },
@@ -3754,7 +3778,22 @@ test "shared palette views read packed bytes across destination scanlines" {
         .{ "x8m8a8", false, .{ 0xcb07e7bd, 0x9b6921ef, 0x70e490cc, 0x3b363d2f } },
         .{ "x8x8a8m8", false, .{ 0x0f2f746b, 0x75cfe25a, 0xf95f396b, 0xfae5be48 } },
     };
-    const origins = [_]P{ draw.ZP, draw.Pt(2, 0), draw.Pt(4, 0), draw.Pt(0, 1), draw.Pt(0, 3), draw.Pt(2, 1) };
+    try checkPackedViews(&cases, 8, 1);
+    // Expanded alpha masks advance differently from the logical pixel.
+    // A 13-byte offset puts the start of the view near a scanline end.
+    const masks = [_]PackedViewCase{
+        .{ "a2", true, .{ 0x75bd9113, 0x5ee57c97, 0x99c72692, 0x40431ca8 } },
+        .{ "a4", true, .{ 0xf496c882, 0x87c17e14, 0x0a025c0b, 0x81ed715b } },
+        .{ "a2k2", true, .{ 0x811c658e, 0x0aae50bf, 0x1d689904, 0xa67e7eeb } },
+        .{ "a4k4", true, .{ 0xf81439e8, 0xab692ef8, 0x1f50440f, 0x292ecc08 } },
+        .{ "k8a8", true, .{ 0x3b94fc7f, 0xcb608764, 0xcb6cdc62, 0x19a801f4 } },
+        .{ "a8k8", true, .{ 0x7b0704ea, 0xac33d90d, 0x339c9833, 0x21c6cd37 } },
+        .{ "k4a4x8", true, .{ 0xf89ea8c0, 0xa1668c84, 0xd177e4d3, 0x9d809858 } },
+    };
+    try checkPackedViews(&masks, 16, 13);
+}
+const PackedViewCase = struct { []const u8, bool, [4]u32 };
+fn checkPackedViews(cases: []const PackedViewCase, width: i32, offset: usize) !void {
     var dst = try Image.init(std.testing.allocator, draw.Rect(0, 0, 16, 16), draw.GREY8);
     defer dst.deinit();
     var grey = try Image.init(std.testing.allocator, dst.r, draw.GREY8);
@@ -3766,20 +3805,58 @@ test "shared palette views read packed bytes across destination scanlines" {
             var view = dst;
             view.chan = draw.strtochan(name);
             view.depth = draw.chantodepth(view.chan);
-            view.r = draw.Rect(0, 0, 8, 7);
-            view.stride = view.depth;
+            view.r = draw.Rect(0, 0, width, 7);
+            view.stride = @as(usize, @intCast(width)) * view.depth / 8;
             view.repl = mode & 1 != 0;
             view.clipr = if (view.repl) draw.Rect(-50, -50, 50, 50) else view.r;
-            view.data = dst.data[mode / 2 ..];
+            view.data = dst.data[(mode / 2) * offset ..];
             var crc = std.hash.Crc32.init();
-            for (origins, 0..) |sp, q| {
-                for (0..12) |op| {
-                    for (dst.data, 0..) |*b, i| b.* = @intCast((73 + i * 45 + i / 13) % 128);
-                    try memimagedraw(dst, draw.Rect(0, @intCast(q % 3), 16, 12), if (use_mask) grey else view, if (use_mask) draw.ZP else sp, if (use_mask) view else grey, if (use_mask) sp else draw.ZP, @fromBackingInt(@intCast(op)));
-                    crc.update(dst.data);
-                }
-            }
+            try updatePackedViews(&crc, dst, grey, view, use_mask);
             try std.testing.expectEqual(expected, crc.final());
         }
+    }
+}
+
+fn updatePackedViews(crc: *std.hash.Crc32, dst: Image, grey: Image, view: Image, use_mask: bool) !void {
+    const origins = [_]P{ draw.ZP, draw.Pt(2, 0), draw.Pt(4, 0), draw.Pt(0, 1), draw.Pt(0, 3), draw.Pt(2, 1) };
+    for (origins, 0..) |sp, q| {
+        for (0..12) |op| {
+            for (dst.data, 0..) |*b, i| b.* = @intCast((73 + i * 45 + i / 13) % 128);
+            try memimagedraw(dst, draw.Rect(0, @intCast(q % 3), 16, 12), if (use_mask) grey else view, if (use_mask) draw.ZP else sp, if (use_mask) view else grey, if (use_mask) sp else draw.ZP, @fromBackingInt(@intCast(op)));
+            crc.update(dst.data);
+        }
+    }
+}
+
+test "finite alpha masks observe writes only with direct destination scanlines" {
+    const cases = [_]struct { u32, u32 }{
+        .{ draw.GREY4, 0xac169bc0 },
+        .{ draw.CMAP8, 0xaee8b205 },
+        .{ draw.RGB16, 0x08c94156 },
+        .{ draw.RGB24, 0x059913b8 },
+        .{ draw.XRGB32, 0x4fdebf5a },
+        .{ draw.GREY8, 0x2b4c15b6 },
+    };
+    const r = draw.Rect(0, 0, 16, 32);
+    var grey = try Image.init(std.testing.allocator, r, draw.GREY8);
+    defer grey.deinit();
+    grey.fill(0xbbbbbbff);
+    for (cases) |case| {
+        var dst = try Image.init(std.testing.allocator, r, case[0]);
+        defer dst.deinit();
+        var crc = std.hash.Crc32.init();
+        for ([_][]const u8{ "a8", "k8a8", "a8k8" }) |name| {
+            var view = dst;
+            view.chan = draw.strtochan(name);
+            view.depth = draw.chantodepth(view.chan);
+            view.r = draw.Rect(0, 0, 16, 7);
+            view.stride = 2 * view.depth;
+            view.clipr = view.r;
+            for ([_]usize{ 0, 13 }) |offset| {
+                view.data = dst.data[offset..];
+                try updatePackedViews(&crc, dst, grey, view, true);
+            }
+        }
+        try std.testing.expectEqual(case[1], crc.final());
     }
 }
