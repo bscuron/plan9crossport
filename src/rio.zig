@@ -646,13 +646,33 @@ const Manager = struct {
         const entry = try m.registered.getOrPut(m.a, id);
         if (!entry.found_existing) entry.value_ptr.* = .{ .desktop = m.desktop };
     }
+    fn transientOwner(m: *Manager, id: u32) !u32 {
+        const value = try m.hint(id, 68, 33, 1); // WM_TRANSIENT_FOR, WINDOW
+        return if (value.len >= 4) X.word(value, 0) else 0;
+    }
+    fn ownerCurrent(m: *Manager, parent: u32) bool {
+        // current is global in rio, including across X screens.
+        const owner = m.keyboard.owner orelse return false;
+        return parent != 0 and parent == owner.focused;
+    }
     fn manage(m: *Manager, id: u32, already: bool, placement: ?X.Rect) !void {
         if (m.find(id)) |i| {
             // MapRequest on an iconic client uses unhidec. Only explicit
             // hides are on its list. EWMH activation still moves clients.
             const c = &m.clients.items[i];
             if (c.state == .off_desktop) return c.notHidden();
-            return m.activate(i);
+            if (c.state == .hidden) return m.activate(i);
+
+            // A second MapRequest may already be queued when the first
+            // maps the client. NormalState raises it without taking
+            // focus unless it is a transient of the current client.
+            const parent = try m.transientOwner(id);
+            try m.show(c, true);
+            const client = m.clients.orderedRemove(i);
+            m.clients.appendAssumeCapacity(client);
+            try m.w.request(12, 0, &.{ id, 64, 0 }, "");
+            if (m.ownerCurrent(parent)) try m.focus(id, false);
+            return;
         }
         const attr = try m.q.attributes(id);
         if (attr[27] != 0 or X.half(&attr, 12) != 1) return;
@@ -669,8 +689,7 @@ const Manager = struct {
             break :blk hints.len >= 8 * 4 and X.word(hints, 8) == 3;
         };
         const protocols = if (prior) |c| c.protocols else try m.getProtocols(id);
-        const transient_hint = try m.hint(id, 68, 33, 1); // WM_TRANSIENT_FOR, WINDOW
-        const parent = if (transient_hint.len >= 4) X.word(transient_hint, 0) else 0;
+        const parent = try m.transientOwner(id);
         const normal = try m.hint(id, 40, 41, 18); // WM_NORMAL_HINTS, WM_SIZE_HINTS
         const flags: u32 = if (normal.len >= 60 and X.word(normal, 0) != 0) X.word(normal, 0) else 8;
         const fixed = flags & (2 | 8) != 0 or (flags & (16 | 32) == (16 | 32) and X.word(normal, 20) == X.word(normal, 28) and X.word(normal, 24) == X.word(normal, 32));
@@ -754,9 +773,7 @@ const Manager = struct {
             if (attr[26] == 2) try m.show(hidden, false) else try m.setState(id, 3);
         } else {
             try m.show(&m.clients.items[m.clients.items.len - 1], true);
-            // current is global in rio, including across X screens.
-            const owner_current = if (m.keyboard.owner) |owner| parent != 0 and parent == owner.focused else false;
-            if ((prior == null and (m.frame.thickness == 3 or place)) or owner_current) {
+            if ((prior == null and (m.frame.thickness == 3 or place)) or m.ownerCurrent(parent)) {
                 try m.focus(id, true);
             } else if (prior == null) {
                 try m.focusProtocol(id, false);
