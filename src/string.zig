@@ -29,9 +29,10 @@ pub const String = struct {
         return .{ .storage = storage };
     }
     pub fn copy(a: Alloc, source: Str) !String {
-        var result = try init(a, source.len + 1);
-        errdefer result.deinit();
-        try result.append(source);
+        const value = std.mem.sliceTo(source, 0);
+        var result = try init(a, value.len + 1);
+        @memcpy(result.storage.bytes[0..value.len], value);
+        result.pos = value.len;
         return result;
     }
     pub fn deinit(s: *String) void {
@@ -49,9 +50,9 @@ pub const String = struct {
     pub fn unique(s: *String) !void {
         const b = s.storage;
         if (b.refs.load(.acquire) == 1) return;
-        var other = try init(b.alloc, b.bytes.len);
-        @memcpy(other.storage.bytes[0..b.bytes.len], b.bytes);
-        other.pos = s.pos;
+        // s_clone is s_copy(base). It stops at the first NUL and
+        // positions the new cursor at the end of that text.
+        const other = try copy(b.alloc, s.text());
         s.deinit();
         s.* = other;
     }
@@ -107,8 +108,8 @@ pub const String = struct {
         s.pos += src.len;
         try s.terminate();
     }
+    /// s_tolower edits the remaining text in place, including aliases.
     pub fn lower(s: *String) !void {
-        try s.unique();
         for (std.mem.sliceTo(s.storage.bytes[s.pos..], 0)) |*c| c.* = std.ascii.toLower(c.*);
     }
     /// Like s_parse, consume trailing whitespace only. Leading whitespace
@@ -127,6 +128,13 @@ pub const String = struct {
         s.pos += next;
         return rest[start..end];
     }
+    /// s_parse appends the next field to an existing destination.
+    pub fn parseInto(s: *String, dest: *String) !bool {
+        const field = s.parse() orelse return false;
+        try dest.append(field);
+        return true;
+    }
+
     fn whitespace(c: u8) bool {
         return c == ' ' or c == '\t' or c == '\n';
     }
@@ -328,4 +336,35 @@ test "plain comments do not need destination space" {
     var r = Io.Reader.fixed("# long ignored comment\nok\n# last");
     try t.expectEqualStrings("ok", (try s.getLine(&r)).?);
     try t.expect(try s.getLine(&r) == null);
+}
+
+test "s_unique clones text at the terminator and s_tolower changes aliases" {
+    const t = std.testing;
+    var s = try String.copy(t.allocator, "a HELLO");
+    defer s.deinit();
+    try s.restart();
+    var dest = try String.copy(t.allocator, "prefix:");
+    defer dest.deinit();
+    try t.expect(try s.parseInto(&dest));
+    try t.expectEqualStrings("prefix:a", dest.text());
+    var cloned = s.retain();
+    defer cloned.deinit();
+    try cloned.unique();
+    try t.expectEqualStrings("a HELLO", cloned.bytes());
+    try t.expectEqualStrings("a ", s.bytes());
+    var alias = s.retain();
+    defer alias.deinit();
+    try alias.lower();
+    try t.expectEqualStrings("a hello", s.text());
+    try t.expect(try s.parseInto(&dest));
+    try t.expect(!try s.parseInto(&dest));
+    try t.expectEqualStrings("prefix:ahello", dest.text());
+
+    try s.reset();
+    try s.appendBytes("a\x00b");
+    var text = s.retain();
+    defer text.deinit();
+    try text.unique();
+    try t.expectEqualStrings("a", text.bytes());
+    try t.expectEqualStrings("a\x00b", s.bytes());
 }
