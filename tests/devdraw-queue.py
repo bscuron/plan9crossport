@@ -18,7 +18,7 @@ def string(data):
     return struct.pack(">I", len(data)) + data
 
 
-def exercise(server, plan9):
+def exercise(server, plan9, fullscreen=False):
     with private_display(plan9) as (screen, env, cwd):
         screen.move(900, 600)
         env["PLAN9_DISPLAY"] = "x11"
@@ -49,6 +49,41 @@ def exercise(server, plan9):
             expect(0, 15, b"")
             proc.stdin.write(packet(0, 24))
             expect(0, 25, b"")
+            if fullscreen:
+                focus = C.c_ulong()
+                screen.x.XGetInputFocus(screen.display, C.byref(focus), C.byref(C.c_int()))
+
+                def resized(bounds):
+                    proc.stdin.write(packet(1, 2))
+                    tag, kind, body = receive()
+                    if (tag, kind, body[13]) != (1, 3, 1):
+                        raise AssertionError((server, tag, kind, body))
+                    windows = sp.check_output(["xshove"], env=env, cwd=cwd, timeout=3, text=True)
+                    actual = tuple(map(int, windows.split()[1].split(",")))
+                    if actual != bounds:
+                        raise AssertionError((server, actual, bounds))
+
+                def toggle(bounds):
+                    # F11 is consumed by devdraw, leaving the following key.
+                    proc.stdin.write(packet(1, 32))
+                    screen.type("\uffc8a")
+                    expect(1, 33, struct.pack(">I", ord("a")))
+                    resized(bounds)
+
+                screen.x.XMoveResizeWindow(screen.display, focus, 57, 63, 260, 190)
+                screen.x.XSync(screen.display, 0)
+                resized((57, 63, 317, 253))
+                # Also remember ConfigureNotify when only the position changes.
+                screen.x.XMoveWindow(screen.display, focus, 29, 31)
+                screen.x.XSync(screen.display, 0)
+                toggle((0, 0, 1280, 800))
+                # Changes while fullscreen must leave the saved rectangle intact.
+                screen.x.XMoveResizeWindow(screen.display, focus, 9, 11, 503, 401)
+                screen.x.XSync(screen.display, 0)
+                resized((9, 11, 512, 412))
+                toggle((29, 31, 289, 221))
+                return
+
             # An Alt tap starts Compose. Test a mnemonic, supplementary
             # Unicode, invalid input replay and a second tap cancelling.
             alt = "\uffe9"  # XK_Alt_L
@@ -139,5 +174,6 @@ def exercise(server, plan9):
 if __name__ == "__main__":
     plan9 = Path(os.environ["PLAN9"]).resolve()
     for server in (plan9 / "bin/devdraw", Path(os.environ.get("NINE", "zig-out/bin/9")).resolve().with_name("devdraw")):
+        exercise(server, plan9, fullscreen=True)
         exercise(server, plan9)
         print(server, "passed")

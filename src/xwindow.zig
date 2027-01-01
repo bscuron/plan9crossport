@@ -37,6 +37,8 @@ focus_lost: bool,
 width: u16,
 height: u16,
 pending_size: ?Size,
+fullscreen: bool,
+restore: struct { x: i32 = 0, y: i32 = 0, width: u16, height: u16 },
 pub const Size = struct { w: u16, h: u16 };
 
 /// A client can opt into resize by consuming the pending geometry before
@@ -111,6 +113,8 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
     errdefer w.close();
     w.input = w.stream.reader(io, &w.rb);
     w.output = w.stream.writer(io, &w.wb);
+    w.fullscreen = false;
+    w.restore = .{ .width = width, .height = height };
     w.width = width;
     w.height = height;
     w.pending_size = null;
@@ -324,9 +328,15 @@ pub fn setCursor(w: *Window, shape: ?@import("cursor.zig").Cursor2) !void {
     if (shape != null) try w.request(95, 0, &.{cursor_id}, "");
     try w.output.interface.flush();
 }
+fn validSize(w: *Window, width: u16, height: u16) bool {
+    return width > 0 and height > 0 and width <= 8192 and height <= 8192 and @as(usize, width) * 4 + 24 <= w.limit;
+}
 pub fn requestResize(w: *Window, width: u16, height: u16) !void {
     if (@as(usize, width) * 4 + 24 > w.limit) return error.BadSize;
-    try w.request(12, 0, &.{ w.id, 15, 0, 0, width, height }, ""); // ConfigureWindow
+    try w.configure(0, 0, width, height);
+}
+fn configure(w: *Window, x: i32, y: i32, width: u16, height: u16) !void {
+    try w.request(12, 0, &.{ w.id, 15, @bitCast(x), @bitCast(y), width, height }, ""); // ConfigureWindow
     try w.output.interface.flush();
 }
 pub fn foreground(w: *Window) !void {
@@ -473,6 +483,12 @@ pub fn event(w: *Window) !Event {
         // A window manager may defer mapping. In that case the focus
         // request can report BadMatch while the view is still hidden.
         0 => if (msg[1] != 8 or msg[10] != 42) return error.XRequestFailed,
+        // TranslateCoordinates is the only reply requested in the devdraw
+        // event loop. Read it asynchronously to preserve queued input.
+        1 => if (w.devdraw != null and msg[1] != 0) {
+            w.restore.x = @as(i16, @bitCast(u16le(msg[12..])));
+            w.restore.y = @as(i16, @bitCast(u16le(msg[14..])));
+        },
         2, 3 => {
             const sym = symbol(w.keys[msg[1]], state & 1 != 0, state & 2 != 0, state & w.num_lock != 0, state & w.level3 != 0);
             if (w.editor_keys) {
@@ -504,6 +520,17 @@ pub fn event(w: *Window) !Event {
                 }
             }
             if (op == 3) return .ignored;
+            if (w.devdraw != null and sym == 0xffc8) { // XK_F11
+                if (w.fullscreen) {
+                    const r = w.restore;
+                    try w.configure(r.x, r.y, r.width, r.height);
+                } else {
+                    if (!w.validSize(w.root_width, w.root_height)) return .ignored;
+                    try w.requestResize(w.root_width, w.root_height);
+                }
+                w.fullscreen = !w.fullscreen;
+                return .ignored;
+            }
             return .{ .key = key(sym, state & 4 != 0) orelse return .ignored };
         },
         10 => {
@@ -527,7 +554,15 @@ pub fn event(w: *Window) !Event {
         22 => {
             const width = u16le(msg[20..]);
             const height = u16le(msg[22..]);
-            if (width > 0 and height > 0 and width <= 8192 and height <= 8192 and @as(usize, width) * 4 + 24 <= w.limit) {
+            if (w.validSize(width, height)) {
+                if (w.devdraw != null and !w.fullscreen) {
+                    // A window manager can reparent the window. Save its
+                    // root coordinates even for a move without a resize.
+                    w.restore.width = width;
+                    w.restore.height = height;
+                    try w.request(40, 0, &.{ w.id, w.root, 0 }, "");
+                    try w.output.interface.flush();
+                }
                 w.pending_size = if (width != w.width or height != w.height) .{ .w = width, .h = height } else null;
             }
         },
@@ -598,4 +633,20 @@ test "Acme X11 modifier release reveals held secondary buttons" {
         try t.expectEqual(31, ev.mouse.x);
         try t.expectEqual(47, ev.mouse.y);
     }
+}
+
+test "direct editor windows still deliver F11" {
+    var w: Window = undefined;
+    w.num_lock = 0;
+    w.level3 = 0;
+    w.editor_keys = true;
+    w.editor_buttons = .{};
+    w.devdraw = null;
+    w.keys[95] = .{ 0xffc8, 0, 0, 0, 0, 0 };
+    var msg: [32]u8 = @splat(0);
+    msg[0] = 2;
+    msg[1] = 95;
+    w.input.interface = .fixed(&msg);
+    const ev = try w.event();
+    try std.testing.expectEqual(@as(u32, 0xf00b), ev.key);
 }
