@@ -736,7 +736,16 @@ pub fn serve(io: Io, a: Alloc, user: Str, in: *Io.Reader, out: *Io.Writer, debug
 
 fn serveLoop(io: Io, s: *Server, in: *Io.Reader, out: *Io.Writer, debug: bool) !void {
     const name = if (s.image) |image| image.name else "ramfs";
-    try lib9p.serve(io, in, out, .{ .debug_name = if (debug) name else null, .mutex = if (s.shared) |host| &host.mutex else null }, s, dispatch);
+    try lib9p.serve(io, in, out, .{
+        .decode = if (s.image == null and s.backend == null) decodeRequest else null,
+        .debug_name = if (debug) name else null,
+        .mutex = if (s.shared) |host| &host.mutex else null,
+    }, s, dispatch);
+}
+
+// ramfs io() continues after convM2S rejects a complete message.
+fn decodeRequest(frame: []u8) ?Msg {
+    return (Msg.convM2S(frame) catch return null).message;
 }
 
 fn dispatch(s: *Server, t: *const Msg, io: Io) !Msg {
@@ -906,4 +915,34 @@ test "ramfs only rejects open fids when walking to a new fid" {
     try t.expectEqual(.Rclunk, (try s.respond(&.{ .kind = .Tclunk, .fid = 1 }, 2)).kind);
     try t.expectEqual(0, s.nodes[0].?.opens);
     try t.expectEqual(0, s.nodes[2].?.opens);
+}
+
+test "ramfs skips a malformed walk and preserves binary data after a C filename" {
+    const t = std.testing;
+    var requests: [256]u8 = undefined;
+    var input = Io.Writer.fixed(&requests);
+    var buf: [128]u8 = undefined;
+    const version = Msg{ .kind = .Tversion, .msize = 8192, .version = "9P2000" };
+    try input.writeAll(try version.encode(&buf));
+    try input.writeAll("\x07\x00\x00\x00\x6e\x01\x00");
+    var walk = Msg{ .kind = .Twalk, .fid = 1, .newfid = 2, .nwalk = 1 };
+    walk.names[0] = "file\x00tail";
+    for ([_]Msg{
+        .{ .kind = .Tattach, .fid = 1, .uname = "u" },
+        walk,
+        .{ .kind = .Twrite, .fid = 2, .data = "x\x00y" },
+        .{ .kind = .Tread, .fid = 2, .count = 3 },
+    }) |msg| try input.writeAll(try msg.encode(&buf));
+
+    var in = Io.Reader.fixed(input.buffered());
+    var replies: [256]u8 = undefined;
+    var out = Io.Writer.fixed(&replies);
+    try serve(t.io, t.allocator, "u", &in, &out, false);
+    var reader = Io.Reader.fixed(out.buffered());
+    for ([_]p.Kind{ .Rversion, .Rattach, .Rwalk, .Rwrite, .Rread }) |kind| {
+        const reply = (try lib9p.receive(&reader, &buf)).?;
+        try t.expectEqual(kind, reply.kind);
+        if (kind == .Rread) try t.expectEqualStrings("x\x00y", reply.data);
+    }
+    try t.expect(try lib9p.receive(&reader, &buf) == null);
 }
