@@ -27,8 +27,9 @@ pub fn body(l: *Lexer) !Str {
     return error.UnterminatedDefinition;
 }
 fn arguments(l: *Lexer, args: *[32]Str, grap: bool) !usize {
-    if (grap and at(l.rest) != '(') return 0;
-    if (!l.accept("(")) return 0;
+    // The lexer looks ahead one character, before skipping whitespace.
+    if (at(l.rest) != '(') return 0;
+    l.rest = l.rest[1..];
     var n: usize = 0;
     var level: usize = 0;
     const s = l.rest;
@@ -36,7 +37,7 @@ fn arguments(l: *Lexer, args: *[32]Str, grap: bool) !usize {
     var quote = false;
     var i: usize = 0;
     while (i < s.len) : (i += 1) {
-        if (s[i] == '\\' and i + 1 < s.len) {
+        if (grap and s[i] == '\\' and i + 1 < s.len) {
             i += 1;
             continue;
         }
@@ -44,7 +45,7 @@ fn arguments(l: *Lexer, args: *[32]Str, grap: bool) !usize {
         if (quote) continue;
         if (level == 0 and (s[i] == ',' or s[i] == ')')) {
             if (n >= args.len) return error.TooManyArguments;
-            args[n] = if (grap) s[start..i] else std.mem.trim(u8, s[start..i], " \t");
+            args[n] = s[start..i];
             n += 1;
             if (s[i] == ')') {
                 l.rest = s[i + 1 ..];
@@ -339,7 +340,9 @@ pub const Definitions = struct {
                         .following = following,
                     });
                 }
-                const sub = try substitute(a, text, args[0..n], if (self.events != null) &local else null);
+                // A bare pic definition is pushed as a string. Only a
+                // parenthesized call creates a frame for $1, $2, ...
+                const sub = if (!self.grap and n == 0) text else try substitute(a, text, args[0..n], if (self.events != null) &local else null);
                 if (self.events != null) {
                     if (n == 0) try local.append(a, .{ .offset = sub.len -| 1, .kind = .end_string });
                     try local.append(a, .{ .offset = sub.len, .kind = if (n == 0) .resume_char else .end_macro, .text = following });
