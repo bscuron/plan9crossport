@@ -33,7 +33,7 @@ pub fn open(io: Io, a: Alloc, argv: []const Str, env: ?*const std.process.Enviro
 }
 
 fn openClient(io: Io, a: Alloc, argv: []const Str, env: ?*const std.process.Environ.Map, size: Str, title: Str, trace: bool) !Display {
-    var d = Display{ .io = io, .a = a, .trace = trace, .subfont_cache = .{ .a = a }, .child = try std.process.spawn(io, .{ .argv = argv, .environ_map = env, .stdin = .pipe, .stdout = .pipe }) };
+    var d = Display{ .io = io, .a = a, .trace = trace, .subfont_cache = .{ .a = a, .fit_ascent = fitSubfontAscent }, .child = try std.process.spawn(io, .{ .argv = argv, .environ_map = env, .stdin = .pipe, .stdout = .pipe }) };
     errdefer d.close();
     var buf = Io.Writer.Allocating.init(a);
     defer buf.deinit();
@@ -413,6 +413,11 @@ pub const Subfont = struct {
     name: ?Str = null,
     shared: ?*TextFont.LocalFont.Shared = null,
 
+    /// Named subfonts may be shifted after an earlier handle was returned.
+    pub fn currentAscent(f: Subfont) i32 {
+        return if (f.shared) |shared| shared.sub.ascent else f.ascent;
+    }
+
     fn releaseStorage(f: *Subfont) void {
         if (f.name) |name| f.bits.display.a.free(name);
         f.bits.display.a.free(f.table);
@@ -440,7 +445,7 @@ pub const Subfont = struct {
         var pixels = try mem.Image.init(d.a, f.bits.r, f.bits.chan);
         errdefer pixels.deinit();
         try d.unloadImage(f.bits.id, pixels);
-        local.* = try TextFont.LocalFont.fromSubfont(d.io, d.a, .{ .bits = pixels, .table = f.table, .height = f.height, .ascent = f.ascent }, min);
+        local.* = try TextFont.LocalFont.fromSubfont(d.io, d.a, .{ .bits = pixels, .table = f.table, .height = f.height, .ascent = f.currentAscent() }, min);
         return .{ .display = d, .font = local, .owned = .{ .synthetic = .{ .sub = f, .pixels = pixels } } };
     }
 
@@ -452,7 +457,7 @@ pub const Subfont = struct {
     // when producing a complete subfont file.
     pub fn writeMetrics(f: Subfont, out: *Io.Writer) !void {
         try out.print("{d:>11} ", .{f.count()});
-        for ([_]i32{ f.height, f.ascent }) |metric| {
+        for ([_]i32{ f.height, f.currentAscent() }) |metric| {
             var buf: [12]u8 = undefined;
             const decimal = std.fmt.bufPrint(&buf, "{d}", .{metric}) catch unreachable;
             try out.print("{s:>11} ", .{decimal});
@@ -498,7 +503,7 @@ pub const Subfont = struct {
         if (index >= f.count()) return error.BadCharacter;
         const c = f.table[6 * index ..];
         const r = glyphRect(c);
-        const baseline = try std.math.sub(i32, cache.ascent, f.ascent);
+        const baseline = try std.math.sub(i32, cache.ascent, f.currentAscent());
         try cache.load(slot, f.bits, r, baseline, @bitCast(c[4]), c[5]);
     }
 };
@@ -604,6 +609,31 @@ fn remoteSubfont(d: *Display, shared: *TextFont.LocalFont.Shared) !Subfont {
     }
     const stored: *Subfont = @ptrCast(@alignCast(shared.remote.?.ptr));
     return stored.*;
+}
+
+// loadchar permanently raises the shared bitmap the first time a range
+// attaches to a subfont with excess ascent. Leave the sentinel unchanged.
+fn fitSubfontAscent(cache: *TextFont.LocalFont.SubfontCache, shared: *TextFont.LocalFont.Shared, ascent: i32) !void {
+    const actual: i8 = @truncate(shared.sub.ascent *% shared.scale);
+    if (actual <= ascent) return;
+    if (ascent < 0) return error.BadFont;
+    const d: *Display = @fieldParentPtr("subfont_cache", cache);
+    const sub = try d.remoteSubfont(shared);
+    const delta: u8 = @intCast(sub.ascent - ascent);
+    const b = sub.bits;
+    const black = try d.constant(false);
+    const src = draw.Pt(b.r.min.x, try std.math.add(i32, b.r.min.y, delta));
+    const bottom = draw.Rect(b.r.min.x, b.r.max.y -| delta, b.r.max.x, b.r.max.y);
+    try b.genDraw(b.r, b, src, null, src, .SoverD);
+    try b.genDraw(bottom, black, b.r.min, null, b.r.min, .SoverD);
+    try d.unloadImage(b.id, shared.sub.bits);
+    for (0..sub.count()) |i| {
+        sub.table[6 * i + 2] -|= delta;
+        sub.table[6 * i + 3] -|= delta;
+    }
+    shared.sub.ascent = ascent;
+    const stored: *Subfont = @ptrCast(@alignCast(shared.remote.?.ptr));
+    stored.ascent = ascent;
 }
 
 /// Installation is weak. Replacing a name does not consume its owner's
@@ -1076,9 +1106,8 @@ pub const FontCache = struct {
         if (bits.display != f.image.display) return error.DifferentDisplays;
         if (index >= f.widths.len or !draw.rectinrect(r, bits.r) or draw.Dx(r) > f.cell or draw.Dx(r) < 0 or draw.Dy(r) < 0) return error.BadCharacter;
         const x = @as(i32, index) * f.cell;
-        // loadchar shifts a subfont with excess ascent upward and
-        // clamps both metrics at zero. Shift the source instead of
-        // modifying the shared bitmap. Even empty glyphs advance.
+        // Direct cache loads can also have a negative baseline.
+        // Clip both edges at zero. Even empty glyphs advance.
         const y0 = try std.math.add(i32, r.min.y, baseline);
         const y1 = try std.math.add(i32, r.max.y, baseline);
         const area = draw.Rect(x, @max(y0, 0), x + draw.Dx(r), @max(y1, 0));

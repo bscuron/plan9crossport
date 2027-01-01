@@ -928,6 +928,29 @@ void descriptors(void) {
         if(buildfont(nil,bad[i],"probe.font"))
             sysfatal("buildfont accepted invalid descriptor %d",i);
 }
+void sharedascent(void) {
+    char descriptor[]="12 5\n65 66 65 4x6.0000\n";
+    char *key="2*src/font/fixed/4x6.0000";
+    Subfont *sf=_getsubfont(display,key);
+    Font *f=buildfont(display,descriptor,"2*src/font/fixed/probe.font");
+    if(!sf || !f || sf->ascent!=8)sysfatal("shared ascent setup");
+    Fontchar before=sf->info['A'], end=sf->info[sf->n];
+    draw(sf->bits,sf->bits->r,display->white,nil,ZP);
+    draw(sf->bits,Rect(0,0,8,3),display->black,nil,ZP);
+    if(stringwidth(f,"A")!=8)sysfatal("shared ascent load");
+    Subfont *ref=lookupsubfont(display,key);
+    if(ref!=sf || ref->ascent!=5 || ref->info['A'].top!=(before.top<3?0:before.top-3) ||
+       ref->info['A'].bottom!=before.bottom-3 || ref->info[ref->n].bottom!=end.bottom)
+        sysfatal("shared ascent metrics");
+    uchar rows[12];
+    if(unloadimage(ref->bits,Rect(0,0,8,12),rows,sizeof rows)!=sizeof rows)
+        sysfatal("shared ascent read");
+    for(int i=0;i<12;i++)
+        if(rows[i]!=(i<9?255:0))sysfatal("shared ascent pixel %d",i);
+    freesubfont(ref);
+    freesubfont(sf);
+    freefont(f);
+}
 void editedsubfont(void) {
     char descriptor[]="12 10\n65 67 65 4x6.0000\n";
     Font *f=buildfont(display,descriptor,"2*src/font/fixed/probe.font");
@@ -1160,6 +1183,7 @@ void defaultsubfonts(void) {
     }
 }
 void displayformats(void) {
+    sharedascent();
     editedsubfont();
     directchar();
     manualcache();
