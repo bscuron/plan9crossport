@@ -733,7 +733,8 @@ fn closeDuringReshape(pid: u32, host: HWND, title: Wide, target: HWND, previous:
 }
 
 // Disposable desktop only. Exercise the native mouse queue from opening
-// the menu through the final release. No WM_COMMAND or forwarded clicks.
+// the menu through the final release. The startup case also uses
+// WM_COMMAND to set up hidden clients and check focus history.
 fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool, startup: ?usize) !void {
     const a = init.arena.allocator();
     const path = try std.process.executablePathAlloc(init.io, a);
@@ -785,7 +786,12 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool, startup: ?
     const name = try std.fmt.allocPrint(a, "rio-new-{d}-term", .{pid});
     const title = try std.unicode.wtf8ToWtf16LeAllocZ(a, name);
     const command = try std.fmt.allocPrint(a, "\"{s}\" --child {s}", .{ path, name });
-    const argv: []const []const u8 = if (live) &.{ rio_exe, "-live", "-term", command } else &.{ rio_exe, "-term", command };
+    const argv: []const []const u8 = if (live)
+        &.{ rio_exe, "-live", "-term", command }
+    else if (startup == 1)
+        &.{ rio_exe, "-font", "8**default*", "-term", command }
+    else
+        &.{ rio_exe, "-term", command };
     var rio = try std.process.spawn(init.io, .{ .environ_map = &env, .argv = argv });
     defer {
         _ = TerminateProcess(rio.id.?, 0);
@@ -802,6 +808,33 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool, startup: ?
         for (cycles[reverse]) |letter| {
             altTab(false);
             try expectFocus(windows[letter - 'A'], "startup Alt-Tab");
+        }
+        if (reverse == 1) {
+            // ABCA leaves A, C, B in focus order. A tall menu font
+            // puts the oldest hidden client below the screen cutoff
+            // unless rio aligns the last row with the bottom edge.
+            for ([_]HWND{ windows[0], windows[2], windows[1] }) |h| {
+                try expectFocus(h, "before Hide");
+                try desktopCommand(host, 5, h, false);
+            }
+            for ([_]HWND{ windows[0], windows[2] }) |h| {
+                try moveTo(host, 610, 90);
+                {
+                    mouse_event(8, 0, 0, 0, 0);
+                    defer mouse_event(16, 0, 0, 0, 0);
+                    const popup = try waitForWindow(manager_pid, wide("Plan9RioMenu"));
+                    var rect: Rect = undefined;
+                    if (GetWindowRect(popup, &rect) == 0) return error.MenuMissing;
+                    try moveTo(popup, @divTrunc(rect.left + rect.right, 2), rect.bottom - 50);
+                }
+                try expectFocus(h, "oldest client from tall hidden menu");
+                if (IsWindowVisible(windows[1]) != 0) return error.WrongHiddenOrder;
+            }
+            try desktopCommand(host, 6, windows[1], true);
+            try expectFocus(windows[1], "last hidden client");
+            try desktopCommand(host, 5, windows[1], false);
+            try expectFocus(windows[2], "Hide after restoring multiple clients");
+            std.debug.print("Tall hidden menu order and focus passed\n", .{});
         }
         std.debug.print("startup Alt-Tab after {d} reverse steps passed\n", .{reverse});
         return;

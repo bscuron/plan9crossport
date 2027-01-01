@@ -164,13 +164,14 @@ const State = struct {
     command: usize = 1,
     terminal: bool = false,
     button: u32 = 0,
-    items: [128]Item = undefined,
+    items: [labels.len + @import("riohidden.zig").capacity]Item = undefined,
     n: usize = 0,
     sel: ?usize = null,
     x: i32 = 0,
     y: i32 = 0,
     width: i32 = 8,
     height: i32 = 0,
+    clip_top: i32 = 0,
     start: Point = .{ .x = 0, .y = 0 },
     end: Point = .{ .x = 0, .y = 0 },
     fn add(s: *State, label: Wide, id: usize) void {
@@ -187,7 +188,8 @@ const State = struct {
         s.n += 1;
     }
     fn hit(s: *State, p: Point) ?usize {
-        const dy = p.y - s.y - 2;
+        if (s.clip_top != 0 and p.y < s.y) return null;
+        const dy = p.y - s.y - 2 + s.clip_top;
         if (p.x < s.x + 2 or p.x > s.x + s.width - 2 or dy < -3) return null;
         if (s.sel) |i| {
             const top = @as(i32, @intCast(i)) * row;
@@ -306,7 +308,8 @@ fn render(dc: HDC) void {
     _ = SetBkMode(dc, 1);
     fill(dc, .{ .left = 0, .top = 0, .right = state.width, .bottom = state.height }, 0x88cc88);
     for (state.items[0..state.n], 0..) |*item, i| {
-        const top = 2 + @as(i32, @intCast(i)) * row;
+        const top = 2 + @as(i32, @intCast(i)) * row - state.clip_top;
+        if (top + row <= 0) continue;
         var r = Rect{ .left = 2, .top = top, .right = state.width - 2, .bottom = top + row };
         fill(dc, r, if (state.sel == i) 0x448844 else 0xe9ffe9);
         const ink: u32 = if (state.sel == i) 0xe9ffe9 else 0;
@@ -349,7 +352,6 @@ fn open(host: HWND, button: u32, p: Point, ui: Ui, version: bool) void {
     } else {
         for (labels, ids) |name, id| state.add(name, id);
         for (ui.hidden, 0..) |h, i| {
-            if (@as(i32, @intCast(state.n + 1)) * row + 4 > area.bottom - area.top) break;
             var text: [2 * max_label:0]u16 = @splat(0);
             if (GetWindowTextW(h, &text, text.len + 1) <= 0) _ = GetClassNameW(h, &text, text.len);
             // manage.c chooses a fallback before truncating at a colon.
@@ -362,19 +364,21 @@ fn open(host: HWND, button: u32, p: Point, ui: Ui, version: bool) void {
     if (state.n == 0) return;
     state.height = @as(i32, @intCast(state.n)) * row + 4;
     // Wine can truncate a popup surface with a large negative origin.
-    // Keep the popup on this monitor and clip long text on the left,
-    // matching the visible tail of grab.c's right-aligned menu.
+    // Clip the top and left on this monitor. grab.c aligns oversized
+    // menus at the bottom right, keeping the oldest hidden rows visible.
+    state.clip_top = @max(0, state.height - (area.bottom - area.top));
+    state.height -= state.clip_top;
     state.width = @min(state.width, area.right - area.left);
     state.x = std.math.clamp(p.x - @divTrunc(state.width - 4, 2), area.left, area.right - state.width);
     // Like rio/grab.c, place the last selection under the mouse, even
     // when the screen edge forces the popup away from its usual origin.
     const index = @min(if (button == 0x207) last_desktop orelse @as(usize, ui.desktop) else last_action, state.n - 1);
-    const offset = @divTrunc(row, 2) + @as(i32, @intCast(index)) * row;
+    const offset = @divTrunc(row, 2) + @as(i32, @intCast(index)) * row - state.clip_top;
     state.y = std.math.clamp(p.y - offset, area.top, @max(area.top, area.bottom - state.height));
     state.sel = index;
     var pos = Point{ .x = state.x, .y = state.y };
     _ = ClientToScreen(host, &pos);
-    if (state.hit(p) != index) _ = SetCursorPos(pos.x + @divTrunc(state.width, 2), pos.y + offset);
+    if (state.hit(p) != index) _ = SetCursorPos(pos.x + @divTrunc(state.width, 2), pos.y + @max(0, offset));
     _ = SetCapture(host);
     state.mode = .menu;
     state.popup = CreateWindowExW(0x08000088, menu_class, wide(""), 0x80000000, pos.x, pos.y, state.width, state.height, null, null, instance, null) orelse {
