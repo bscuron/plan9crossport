@@ -591,14 +591,6 @@ const Shell = struct {
         }
         if (eq(args[0], "flag") and args.len == 2 and args[1].len == 1) {
             sh.status = @intFromBool(!sh.flags[args[1][0]]);
-        } else if (eq(args[0], "echo") and !sh.custom_path) {
-            const no_newline = args.len > 1 and eq(args[1], "-n");
-            for (args[if (no_newline) @as(usize, 2) else 1..], 0..) |arg, i| {
-                if (i != 0) try sh.out.writeByte(' ');
-                try sh.out.writeAll(arg);
-            }
-            if (!no_newline) try sh.out.writeByte('\n');
-            sh.status = 0;
         } else if (eq(args[0], "shift")) {
             const old = try sh.get("*");
             const n = if (args.len > 1) try std.fmt.parseInt(usize, args[1], 10) else 1;
@@ -711,6 +703,21 @@ const Shell = struct {
                 if (std.meta.stringToEnum(@import("command.zig").Command, program) != null) {
                     const name = try std.mem.concat(sh.a, u8, &.{ program, ext });
                     argv[0] = try std.fs.path.join(sh.a, &.{ bin, name });
+                    // Manifest-only builds have 9 but no sibling echo.
+                    // Keep echo in a child so its writes, diagnostics and
+                    // status are identical with and without redirections.
+                    if (eq(program, "echo")) {
+                        return std.process.spawn(sh.io, options) catch |err| {
+                            if (err != error.FileNotFound) return err;
+                            const args = try sh.a.alloc(Str, argv.len + 1);
+                            args[0] = try std.fs.path.join(sh.a, &.{ bin, if (windows) "9.exe" else "9" });
+                            args[1] = program;
+                            @memcpy(args[2..], argv[1..]);
+                            var fallback = options;
+                            fallback.argv = args;
+                            return std.process.spawn(sh.io, fallback);
+                        };
+                    }
                 }
             }
             return std.process.spawn(sh.io, options);
@@ -1120,9 +1127,9 @@ pub fn run(io: Io, alloc: Alloc, env: *const Env, argv: []const [:0]const u8, ou
 test "rc lists, quotes, control flow, functions and positional arguments" {
     var buf: [128]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
-    const code = "x=(a b); fn show { echo $1^'!' }; for(i in $x) show $i; if (~ $2 b*) echo $#x $x(2) 'it''s'";
+    const code = "x=(a b); fn show { result=$1^'!'; whatis result }; for(i in $x) show $i; if (~ $2 b*) { result=($#x $x(2) 'it''s'); whatis result }";
     try std.testing.expectEqual(0, try run(std.testing.io, std.testing.allocator, &Env.init(std.testing.allocator), &.{ "-c", code, "a", "bee" }, &out));
-    try std.testing.expectEqualStrings("a!\nb!\n2 b it's\n", out.buffered());
+    try std.testing.expectEqualStrings("result=a!\nresult=b!\nresult=(2 b 'it''s')\n", out.buffered());
 }
 
 test "rc descriptor redirects consume only an adjacent bracket specification" {
