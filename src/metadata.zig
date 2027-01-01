@@ -50,6 +50,14 @@ pub fn errorText(err: anyerror) []const u8 {
 // A write-only file handle excludes directories. Request just the
 // attribute right so Windows can timestamp both files and directories.
 pub fn openAttributes(dir: Io.Dir, name: []const u8, read: bool) !Io.File {
+    return openAttributesImpl(dir, name, read, true);
+}
+
+pub fn openAttributesNoFollow(dir: Io.Dir, name: []const u8) !Io.File {
+    return openAttributesImpl(dir, name, false, false);
+}
+
+fn openAttributesImpl(dir: Io.Dir, name: []const u8, read: bool, follow: bool) !Io.File {
     const w = std.os.windows;
     const wide = try Io.Threaded.sliceToPrefixedFileW(dir.handle, name, .{});
     const path = wide.span();
@@ -67,7 +75,7 @@ pub fn openAttributes(dir: Io.Dir, name: []const u8, read: bool) !Io.File {
         .{ .NORMAL = true },
         .VALID_FLAGS,
         .OPEN,
-        .{ .IO = .SYNCHRONOUS_NONALERT },
+        .{ .IO = .SYNCHRONOUS_NONALERT, .OPEN_REPARSE_POINT = !follow },
         null,
         0,
     )) {

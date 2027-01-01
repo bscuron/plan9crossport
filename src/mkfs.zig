@@ -165,7 +165,7 @@ fn metadata(io: Io, dest: *Destination, o: Options, h: Header) !void {
             try dir.setPermissions(io, perms(h.mode));
         }
     }
-    if (dest.file == null and o.times) try dest.dir.setTimestamps(io, ".", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, h.mtime) * std.time.ns_per_s } } });
+    if (dest.file == null and o.times) try dest.setExistingMtime(io, h.mtime);
 }
 
 fn unpack(io: Io, root: Io.Dir, o: Options, in: *Io.Reader, out: *Io.Writer) !u8 {
@@ -248,7 +248,7 @@ const Builder = struct {
                 if (previous) |info| if (info.kind == .file and info.mtime.toSeconds() >= e.mtime) {
                     if (opts.modes) {
                         if (!is_windows) try dest.?.dir.setFilePermissions(b.io, base, perms(e.mode), .{ .follow_symlinks = false });
-                        try dest.?.dir.setTimestamps(b.io, base, .{ .follow_symlinks = false, .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, h.mtime) * std.time.ns_per_s } } });
+                        try dest.?.setExistingMtime(b.io, h.mtime);
                     }
                     return;
                 };
@@ -347,4 +347,22 @@ test "mkfs quotes and parses words with blanks and apostrophes" {
     try t.expectEqualStrings(h.path, parsed.path);
     try t.expectEqual(0o640, parsed.mode);
     try t.expect(!selected("/dir2/a", &.{"/dir"}));
+}
+
+test "mkfs restores nested directory times and updates existing files without replacing data" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var in = Io.Reader.fixed("/a/dir 20000000755 u g 1234567890 0\n/a/file 644 u g 1234567891 3\nabcend of archive\n");
+    try t.expectEqual(0, try unpack(t.io, tmp.dir, .{ .times = true }, &in, &out));
+    try t.expectEqual(1234567890, (try tmp.dir.statFile(t.io, "a/dir", .{})).mtime.toSeconds());
+
+    var scratch: [32]u8 = undefined;
+    var builder = Builder{ .io = t.io, .a = t.allocator, .root = tmp.dir, .o = .{ .modes = true }, .out = &out, .err = &out, .buffer = &scratch };
+    var entry = proto.Entry{ .name = "file", .source = "unused", .mode = 0o644, .size = 0, .mtime = 1000000000, .uid = "u", .gid = "g" };
+    try builder.emit("/a/file", &entry);
+    try t.expectEqual(entry.mtime, (try tmp.dir.statFile(t.io, "a/file", .{})).mtime.toSeconds());
+    try t.expectEqualStrings("abc", try tmp.dir.readFile(t.io, "a/file", &scratch));
 }
