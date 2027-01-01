@@ -130,6 +130,10 @@ with TemporaryDirectory() as path:
     (tmp / "newline").write_bytes(b'BEGIN{print /abcdefghijk\n}')
     (tmp / "eof").write_bytes(b'/[')
     for options in [
+        ('BEGIN{print 1;next}END{print 3}',),
+        ('BEGIN{getline x;nextfile}END{print 3}', 'first', 'second'),
+        ('END{print 1;next;print 2}',), ('{next}END{print NR,FNR}',),
+        ('{print 1/0}', '-'), ('{NR=0; print 1/0}',), ('{FNR=0; print 1/0}',),
         # Existing arrays are shared, scalar promotions are copied back
         # on normal return, and omitted locals are private.
         ('function f(a){a[1]=5;print length(b)} BEGIN{f(b);print length(b)}',),

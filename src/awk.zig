@@ -222,9 +222,11 @@ const Engine = struct {
     embedded: ?Embedded = null,
     last_line: usize = 1,
     arg_index: usize = 1,
-    used_input: bool = false,
+    input_started: bool = false,
     input: ?Io.File.Reader = null,
     stdin: bool = false,
+    stdin_reader: ?Io.File.Reader = null,
+    stdin_buf: [8192]u8 = undefined,
     input_buf: [8192]u8 = undefined,
     // readrec retains FS for later resplitting of $0. Before any input
     // has been read, even in BEGIN, the saved separator is a space.
@@ -328,10 +330,12 @@ const Engine = struct {
     }
     fn diagnostic(e: *Engine, line: usize, comptime fmt: Str, args: anytype) void {
         std.debug.print("awk: " ++ fmt ++ "\n", args);
-        const record_number = natural(e.get("FNR").number);
-        if (record_number != 0) {
+        const nr = e.get("NR").number;
+        if (nr > 0) {
             const file = e.get("FILENAME").text orelse "";
-            std.debug.print(" input record {s}:{d}\n", .{ if (eq(file, "-")) "" else file, record_number });
+            if (eq(file, "-")) {
+                std.debug.print(" input record number {d}\n", .{integer(nr)});
+            } else std.debug.print(" input record {s}:{d}\n", .{ file, integer(e.get("FNR").number) });
         }
         std.debug.print(" source line {d}\n", .{line});
     }
@@ -538,11 +542,11 @@ const Engine = struct {
             .string => return Value.string(op),
             .regex => return Value.boolean(try e.match(try e.record(), op)),
             .getline => {
+                try e.out.flush();
                 const row = if (n.y) |source| blk: {
                     const pipe = eq(n.text, "|");
                     if (pipe and e.safe) return error.UnsafeCommand;
                     const path = try e.string(source);
-                    try e.out.flush();
                     const reader = e.streams.reader(pipe, path) catch return Value.num(-1);
                     break :blk try e.readRecord(reader);
                 } else try e.nextRecord();
@@ -554,7 +558,7 @@ const Engine = struct {
                 };
                 defer e.gpa.free(record_bytes);
                 const text = try e.scratch.dupe(u8, record_bytes);
-                if (n.x) |target| try e.assign(target, Value.input(text)) else try e.splitRecord(text);
+                if (n.x) |target| try e.assign(target, Value.string(text)) else try e.splitRecord(text);
                 return Value.num(1);
             },
             .call => return e.call(n),
@@ -1079,7 +1083,10 @@ const Engine = struct {
 
     fn phase(e: *Engine, which: @FieldType(syntax.Rule, "phase")) !Flow {
         // exit in a called function unwinds the entire expression.
-        return e.runRules(which) catch |err| if (err == error.FunctionExit) .stop else err;
+        const flow = e.runRules(which) catch |err| if (err == error.FunctionExit) return .stop else return err;
+        if (which != .record and (flow == .skip or flow == .nextfile))
+            return e.runtimeErrorAt(e.last_line, "illegal break, continue, next or nextfile from {s}", .{if (which == .begin) "BEGIN" else "END"});
+        return flow;
     }
 
     fn runRules(e: *Engine, which: @FieldType(syntax.Rule, "phase")) !Flow {
@@ -1127,32 +1134,58 @@ const Engine = struct {
         return try record_buf.toOwnedSlice();
     }
     fn finishInput(e: *Engine) void {
-        if (e.input) |r| if (!e.stdin) r.file.close(e.io);
+        if (e.input) |r| r.file.close(e.io);
         e.input = null;
+        e.stdin = false;
+        e.arg_index += 1;
     }
+
+    fn inputReader(e: *Engine) *Io.Reader {
+        if (e.input) |*file| return &file.interface;
+        if (e.embedded) |embedded| if (embedded.input) |reader| return reader;
+        // nextfile can leave buffered bytes for a later "-" argument.
+        if (e.stdin_reader == null) e.stdin_reader = Io.File.stdin().readerStreaming(e.io, &e.stdin_buf);
+        return &e.stdin_reader.?.interface;
+    }
+
     fn nextRecord(e: *Engine) !?[]u8 {
         while (true) {
-            if (e.input == null) {
-                var path: Str = "-";
-                if (e.arg_index < natural(e.get("ARGC").number)) {
-                    const index = try std.fmt.allocPrint(e.scratch, "{d}", .{e.arg_index});
-                    e.arg_index += 1;
-                    const arg = ((try e.array("ARGV")).getPtr(index) orelse continue).*;
-                    path = try arg.str(e.scratch);
-                    if (path.len == 0 or try e.option(path)) continue;
-                } else if (e.used_input) return null;
-                e.used_input = true;
-                try e.set("FILENAME", Value.string(path));
-                e.stdin = eq(path, "-");
-                const file = if (e.stdin) Io.File.stdin() else Io.Dir.cwd().openFile(e.io, path, .{}) catch |err| {
-                    if (err == error.Canceled) return err;
-                    return e.runtimeErrorAt(e.last_line, "can't open file {s}", .{path});
-                };
-                try e.set("FNR", Value.num(0));
-                e.input = file.readerStreaming(e.io, &e.input_buf);
+            // argno points to the open file until EOF or nextfile. The
+            // program may change ARGC or replace ARGV entries mid-stream.
+            if (!e.stdin and e.arg_index >= natural(e.get("ARGC").number)) {
+                if (e.input_started) return null;
+                // initgetrec defaults to stdin only when every argument
+                // was an assignment. It leaves FILENAME and FNR alone.
+                e.input_started = true;
+                e.stdin = true;
             }
-            const pipe = if (e.stdin and e.embedded != null) e.embedded.?.input else null;
-            if (try e.readRecord(pipe orelse &e.input.?.interface)) |bytes| {
+            if (!e.stdin and e.input == null) {
+                const index = try std.fmt.allocPrint(e.scratch, "{d}", .{e.arg_index});
+                const arg = try e.arrayCell("ARGV", index);
+                const path = try e.cellString(arg);
+                if (try e.option(path)) {
+                    // setclvar replaces '=' with NUL in the argument.
+                    try (try e.array("ARGV")).set(e.gpa, index, Value.string(path[0..std.mem.findScalar(u8, path, '=').?]));
+                    e.arg_index += 1;
+                    continue;
+                }
+                if (!e.input_started or path.len != 0) try e.set("FILENAME", Value.string(path));
+                e.input_started = true;
+                if (path.len == 0) {
+                    e.arg_index += 1;
+                    continue;
+                }
+                e.stdin = eq(path, "-");
+                if (!e.stdin) {
+                    const file = Io.Dir.cwd().openFile(e.io, path, .{}) catch |err| {
+                        if (err == error.Canceled) return err;
+                        return e.runtimeErrorAt(e.last_line, "can't open file {s}", .{path});
+                    };
+                    e.input = file.readerStreaming(e.io, &e.input_buf);
+                }
+                try e.set("FNR", Value.num(0));
+            }
+            if (try e.readRecord(e.inputReader())) |bytes| {
                 errdefer e.gpa.free(bytes);
                 try e.set("NR", Value.num(e.get("NR").number + 1));
                 try e.set("FNR", Value.num(e.get("FNR").number + 1));

@@ -54,6 +54,22 @@ compare 'BEGIN{s="abc";print split(s,t,/./),t[1],t[2];print split(s,t,"."),t[1];
 compare 'BEGIN{print split("x  y",t,/ /),t[2];print split("",t,/ /);print split("",t," ")}'
 compare 'BEGIN{print "\x41!", "\x0042c", "\101";print match("a.b",/\x2e/),RLENGTH}'
 
+# Input selection distinguishes implicit stdin, explicit "-" operands,
+# and empty ARGV entries. nextfile keeps stdin's unread buffer.
+printf '01\n02\n03\n' >"$tmp/inputs"
+compare 'BEGIN{FILENAME="custom";FNR=5}{print FILENAME,FNR,NR,$0}'
+compare 'BEGIN{FILENAME="custom";FNR=5}{print FILENAME,FNR,NR,$0}' -
+compare '{print FILENAME,FNR,NR,$0;nextfile}' - "$tmp/inputs" -
+compare '{print FILENAME,FNR,NR,$0;ARGC=1}' "$tmp/inputs" "$tmp/inputs"
+compare '{print FILENAME,FNR,NR,$0;ARGC=1}' -
+compare 'BEGIN{delete ARGV[1]}END{print NR,FILENAME,length(ARGV)}' "$tmp/inputs"
+compare 'BEGIN{ARGV[1]=""}END{print NR,FILENAME,x}' "$tmp/inputs" x=4
+compare 'BEGIN{ARGC=1}{print NR,FILENAME,$0}' "$tmp/inputs"
+compare '{print ARGV[1],ARGV[3],x,NR,FNR}END{print ARGV[1],ARGV[3],x}' x=5 "$tmp/inputs" x=6 "$tmp/inputs"
+compare '{print ARGV[1],x,FILENAME,NR,FNR}' x=3
+compare 'BEGIN{getline x;print x,(x==1),FILENAME,NR,FNR;getline;print $0,($0==2)}'
+compare 'BEGIN{getline x < ARGV[1];print x,(x==1),FILENAME,NR,FNR}' "$tmp/inputs"
+
 # Field splitting saves FS at read time. A later update affects split()
 # immediately, while assigning or substituting $0 uses the saved value.
 printf 'x:y z\nx:y z\n' >"$tmp/inputs"
