@@ -236,8 +236,16 @@ const Text = struct {
         t.anchor = 0;
         t.end = 0;
     }
-    fn rewindLine(t: *Text) void {
-        while (t.output.items.len != 0 and t.output.items[t.output.items.len - 1] != '\n') _ = t.output.pop();
+    fn rewindLine(t: *Text, floor: usize) void {
+        while (t.output.items.len > floor and t.output.items[t.output.items.len - 1] != '\n') _ = t.output.pop();
+    }
+    fn carriageWidth(t: *const Text, boundary: usize) usize {
+        // wbswidth measures backwards from q0 in the transcript as it
+        // stood before this write, stopping at qh for pending input.
+        const q0 = if (t.anchor == t.end) t.cursor else @min(t.anchor, t.end);
+        const prefix = if (q0 > boundary) t.input.items[0 .. q0 - boundary] else t.output.items[0..q0];
+        const start = if (std.mem.lastIndexOfScalar(u21, prefix, '\n')) |i| i + 1 else 0;
+        return prefix.len - start;
     }
     fn receive(t: *Text, data: Str) !void {
         return t.receiveHost(data, null);
@@ -280,7 +288,7 @@ const Text = struct {
                         // by cursor-forward. Keep that gap in the transcript.
                         if (byte == 'C') if (t.csi_count) |count| {
                             if (t.cr) {
-                                t.rewindLine();
+                                t.rewindLine(0);
                                 inserted_at = @min(inserted_at, t.output.items.len);
                             }
                             t.cr = false;
@@ -313,8 +321,13 @@ const Text = struct {
             // deciding whether the next rune replaces the line.
             if (t.cr and !t.conpty and byte == '\r') continue;
             if (t.cr and byte != '\n') {
-                t.rewindLine();
-                inserted_at = @min(inserted_at, t.output.items.len);
+                if (t.conpty) {
+                    t.rewindLine(0);
+                    inserted_at = @min(inserted_at, t.output.items.len);
+                } else {
+                    t.rewindLine(boundary);
+                    if (t.output.items.len == boundary) inserted_at = boundary -| t.carriageWidth(boundary);
+                }
             }
             t.cr = false;
             if (byte == '\r') {
@@ -322,7 +335,9 @@ const Text = struct {
                 continue;
             }
             if (byte == 8) {
-                if (t.output.items.len != 0 and (!t.conpty or t.output.items[t.output.items.len - 1] != '\n')) {
+                if (!t.conpty and t.output.items.len == boundary) {
+                    inserted_at -|= 1;
+                } else if (t.output.items.len != 0 and (!t.conpty or t.output.items[t.output.items.len - 1] != '\n')) {
                     _ = t.output.pop();
                     inserted_at = @min(inserted_at, t.output.items.len);
                 }
@@ -346,15 +361,21 @@ const Text = struct {
             try t.output.append(t.a, '\n');
             t.cr = false;
         }
-        // Incoming bytes precede queued input. Keep an active edit in
-        // the transcript fixed and move any input positions with qh.
+        // Unix WCwrite first reduces the current write, then deletes
+        // initial backspaces from qh and inserts the remaining runes.
+        if (!t.conpty and inserted_at < boundary)
+            t.output.replaceRangeAssumeCapacity(inserted_at, boundary - inserted_at, &.{});
         for ([_]*usize{ &t.cursor, &t.anchor, &t.end }) |pos| {
-            pos.* = if (pos.* >= boundary) t.output.items.len + (pos.* - boundary) else @min(pos.*, t.output.items.len);
+            if (pos.* >= boundary) {
+                pos.* = t.output.items.len + (pos.* - boundary);
+            } else if (!t.conpty and pos.* >= inserted_at) {
+                pos.* = t.output.items.len;
+            } else pos.* = @min(pos.*, t.output.items.len);
         }
         t.last_input = if (t.last_input > boundary)
             t.output.items.len + (t.last_input - boundary)
         else
-            @min(t.last_input, t.output.items.len);
+            @min(t.last_input, if (t.conpty) t.output.items.len else inserted_at);
         // wind.c checks qh inclusively after any initial backspaces and
         // before inserting the new output. Deleting into the visible page
         // brings qh back into view even if it was initially below it.
@@ -1609,6 +1630,60 @@ test "9term Unix carriage returns at and within write boundaries" {
     const encoded = try t.encode(0, t.len());
     defer a.free(encoded);
     try std.testing.expectEqualStrings("first\nsecond\nX\n", encoded);
+}
+
+test "9term Unix carriage returns measure q0 but erase at the host boundary" {
+    const t = std.testing;
+    const Case = struct { q0: usize, q1: usize, after: usize, result: Str };
+    for ([_]Case{
+        .{ .q0 = 8, .q1 = 8, .after = 5, .result = "abc\nZhij" },
+        .{ .q0 = 10, .q1 = 10, .after = 9, .result = "abc\ndeZhij" },
+        .{ .q0 = 6, .q1 = 7, .after = 7, .result = "abc\ndeZhij" },
+        .{ .q0 = 2, .q1 = 6, .after = 2, .result = "abc\ndeZhij" },
+        .{ .q0 = 4, .q1 = 4, .after = 4, .result = "abc\ndefgZhij" },
+        .{ .q0 = 11, .q1 = 11, .after = 9, .result = "abc\ndZhij" },
+    }) |case| {
+        var text = Text{ .a = t.allocator, .conpty = false };
+        defer text.deinit();
+        try text.receive("abc\ndefg");
+        try text.insertSlice(&.{ 'h', 'i', 'j' });
+        text.cursor = case.q0;
+        text.anchor = case.q1;
+        text.end = case.q0;
+        try text.receive("xy\rZ");
+        const bytes = try text.encode(0, text.len());
+        defer t.allocator.free(bytes);
+        try t.expectEqualStrings(case.result, bytes);
+        try t.expectEqual(case.after, text.cursor);
+        try t.expectEqual(if (case.q0 == case.q1) case.after else 7, text.anchor);
+    }
+}
+
+test "9term Unix CR replaces the initial backspace count and clamps it to qh" {
+    const t = std.testing;
+    for ([_]usize{ 4, 11 }, [_]Str{ "abZc\ndefghij", "Zc\ndefghij" }) |cursor, expected| {
+        var text = Text{ .a = t.allocator, .conpty = false };
+        defer text.deinit();
+        try text.receive("ab");
+        for ("c\ndefghij") |ch| try text.insert(ch);
+        text.cursor = cursor;
+        try text.receive("\x08\x08\rZ");
+        const bytes = try text.encode(0, text.len());
+        defer t.allocator.free(bytes);
+        try t.expectEqualStrings(expected, bytes);
+    }
+}
+
+test "9term ConPTY carriage returns still replace the host line with pending input" {
+    const t = std.testing;
+    var text = Text{ .a = t.allocator, .conpty = true };
+    defer text.deinit();
+    try text.receive("abc\ndefg");
+    try text.insertSlice(&.{ 'h', 'i', 'j' });
+    try text.receive("xy\rZ");
+    const bytes = try text.encode(0, text.len());
+    defer t.allocator.free(bytes);
+    try t.expectEqualStrings("abc\nZhij", bytes);
 }
 
 test "9term preserves ConPTY cursor-forward spaces across reads" {
