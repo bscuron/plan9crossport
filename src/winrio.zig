@@ -977,10 +977,13 @@ const Manager = struct {
     fn switchTo(m: *Manager, desktop: u8) void {
         if (desktop >= m.count or desktop == m.desktop) return;
         m.last_focus[m.desktop] = m.current;
-        // SW_HIDE can give the shell or another application the foreground.
-        // Park input first, preserving current for the revert chain below.
-        // If the destination has a saved client it receives focus after map.
-        m.focusSink();
+        // On Windows SW_HIDE can give the shell the foreground. Park
+        // input first, preserving current for the revert chain below.
+        // Wine loses activation on Restore if the sink was activated
+        // before hiding, so use the original unmap-then-nofocus order.
+        const ntdll = GetModuleHandleW(wide("ntdll.dll"));
+        const wine = if (ntdll) |dll| GetProcAddress(@ptrCast(dll), "wine_get_version") != null else false;
+        if (!wine) m.focusSink();
         for (m.clients.items) |*c| {
             if (c.frames[0] == null) continue;
             switch (c.state) {
