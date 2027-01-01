@@ -91,13 +91,28 @@ const Parser = struct {
         while (std.ascii.isDigit(p.peek())) n = try std.math.add(usize, try std.math.mul(usize, n, 10), p.take() - '0');
         return n;
     }
-    fn field(p: *Parser, a: Alloc, delim: u8, kind: enum { pattern, text, replace }) !Str {
-        if (delim == 0) return error.Delimiter;
+    fn delimiter(p: *Parser, acme: bool) Str {
+        if (p.peek() == 0) return "";
+        // Acme's getch consumes a full Rune, even for command delimiters.
+        const value = p.s[0..if (acme) next(p.s, 0) else 1];
+        p.s = p.s[value.len..];
+        return value;
+    }
+    fn field(p: *Parser, a: Alloc, delim: Str, kind: enum { pattern, text, replace }) !Str {
+        if (delim.len == 0) return error.Delimiter;
         var buf = Io.Writer.Allocating.init(a);
         while (p.s.len > 0) {
+            if (std.mem.startsWith(u8, p.s, delim)) {
+                p.s = p.s[delim.len..];
+                break;
+            }
             const ch = p.take();
-            if (ch == delim) break;
             if (ch == '\\' and p.s.len != 0) {
+                if (std.mem.startsWith(u8, p.s, delim)) {
+                    try buf.writer.writeAll(delim);
+                    p.s = p.s[delim.len..];
+                    continue;
+                }
                 const c = p.take();
                 if (c == 'n') {
                     try buf.writer.writeByte('\n');
@@ -105,7 +120,7 @@ const Parser = struct {
                 }
                 // sam names the full match with &, and reserves \1...\9
                 // for captures. Unlike regsub, \0 is the literal digit.
-                const unescape = c == delim or (kind == .text and c == '\\') or (kind == .replace and c == '0');
+                const unescape = (kind == .text and c == '\\') or (kind == .replace and c == '0');
                 if (!unescape) try buf.writer.writeByte('\\');
                 try buf.writer.writeByte(c);
             } else try buf.writer.writeByte(ch);
@@ -331,8 +346,8 @@ const Editor = struct {
             try out.writeAll(text);
         }
     }
-    fn regex(e: *Editor, p: *Parser, delim: u8) !re.Regex {
-        if (delim == 0) return error.PatternExpected;
+    fn regex(e: *Editor, p: *Parser, delim: Str) !re.Regex {
+        if (delim.len == 0) return error.PatternExpected;
         if (e.owner) |m| return m.regex(p, delim);
         const pat = try p.field(e.a, delim, .pattern);
         if (pat.len != 0) e.last = pat;
@@ -378,7 +393,7 @@ const Editor = struct {
     fn searchAddress(e: *Editor, p: *Parser, dot: Range, negative: bool) !Range {
         const delim = p.take();
         const reverse = negative != (delim == '?');
-        var r = re.EditorMatcher{ .re = try e.regex(p, delim) };
+        var r = re.EditorMatcher{ .re = try e.regex(p, &.{delim}) };
         defer r.deinit();
         const bounds = e.limit orelse span(0, e.text.len);
         const region = if (reverse) span(bounds.start, @min(dot.start, bounds.end)) else span(@max(bounds.start, dot.end), bounds.end);
@@ -724,8 +739,9 @@ const Editor = struct {
                 try e.change(d, "");
             },
             'a', 'i', 'c' => {
-                const delim = p.take();
-                if (std.ascii.isAlphanumeric(delim) or delim == '\\') return e.badDelimiter(delim);
+                const ch = p.peek();
+                if (std.ascii.isAlphanumeric(ch) or ch == '\\') return e.badDelimiter(ch);
+                const delim = p.delimiter(e.acme_edit);
                 const value = try p.field(e.a, delim, .text);
                 try p.finish();
                 if (cmd == 'c') {
@@ -810,8 +826,9 @@ const Editor = struct {
                 }
                 const nth = if (cmd == 's' and (!e.acme_edit or !blank)) @max(1, try p.num(1)) else 1;
                 if (cmd == 's' and e.acme_edit) p.skip();
-                const delim = p.take();
-                if (std.ascii.isAlphanumeric(delim) or delim == '\\') return e.badDelimiter(delim);
+                const ch = p.peek();
+                if (std.ascii.isAlphanumeric(ch) or ch == '\\') return e.badDelimiter(ch);
+                const delim = p.delimiter(e.acme_edit);
                 var r = re.EditorMatcher{ .re = try e.regex(&p, delim) };
                 defer r.deinit();
                 if (e.acme_edit and cmd != 's' and std.mem.trim(u8, p.s, " \t").len == 0) p.s = "p";
@@ -823,6 +840,10 @@ const Editor = struct {
                 const global = p.peek() == 'g';
                 if (cmd == 's') {
                     if (global) _ = p.take();
+                    if (e.acme_edit) {
+                        p.skip();
+                        if (p.s.len != 0) return e.acmeError("newline expected (saw {s})", .{p.s[0..next(p.s, 0)]});
+                    }
                     try p.finish();
                 }
                 var pos = d.start;
@@ -927,7 +948,7 @@ fn continuation(a: Alloc, line: Str) !Continuation {
     while (address.s.len != 0) {
         switch (address.take()) {
             ' ', '\t', '0'...'9', ',', ';', '.', '$', '\'', '+', '-', '#' => {},
-            '/', '?', '"' => |delim| _ = try address.field(a, delim, .pattern),
+            '/', '?', '"' => |delim| _ = try address.field(a, &.{delim}, .pattern),
             '!', '|', '<', '>', 'e', 'f', 'r', 'w', 'b', 'B', 'D' => return .done,
             else => break,
         }
@@ -951,12 +972,12 @@ fn acmeContinuation(a: Alloc, line: Str, end: *usize) !Continuation {
             },
             'a', 'i', 'c' => return if (std.mem.trim(u8, p.s, " \t").len == 0) .text else .done,
             ' ', '\t', '0'...'9', ',', ';', '.', '$', '\'', '+', '-', '#' => {},
-            '/', '?', '"' => |delim| _ = try p.field(a, delim, .pattern),
+            '/', '?', '"' => |delim| _ = try p.field(a, &.{delim}, .pattern),
             'x', 'X', 'y', 'Y', 'g', 'v' => |cmd| {
                 if ((cmd == 'x' or cmd == 'X') and std.ascii.isWhitespace(p.peek())) continue;
                 p.skip();
-                const delim = p.take();
-                if (delim == 0) return .done;
+                const delim = p.delimiter(true);
+                if (delim.len == 0) return .done;
                 _ = try p.field(a, delim, .pattern);
             },
             else => return .done,
@@ -1012,8 +1033,8 @@ const Menu = struct {
     files: std.ArrayList(*Editor) = .empty,
     current: ?*Editor = null,
     last_pattern: Str = "",
-    fn regex(m: *Menu, p: *Parser, delim: u8) !re.Regex {
-        if (delim == 0) return error.PatternExpected;
+    fn regex(m: *Menu, p: *Parser, delim: Str) !re.Regex {
+        if (delim.len == 0) return error.PatternExpected;
         const pattern = try p.field(m.a, delim, .pattern);
         if (pattern.len != 0) m.last_pattern = pattern;
         if (m.last_pattern.len == 0) return error.NoPattern;
@@ -1168,7 +1189,7 @@ const Menu = struct {
         if (target.loaded) m.display(target) else m.load(target);
     }
     fn fileAddress(m: *Menu, p: *Parser) !*Editor {
-        var filter = try m.regex(p, '"');
+        var filter = try m.regex(p, "\"");
         defer filter.deinit();
         var found: ?*Editor = null;
         for (m.files.items) |e| if (try m.matches(e, &filter)) {
@@ -1183,9 +1204,10 @@ const Menu = struct {
         if (group.file_loop) return error.NestedFileLoop;
         group.file_loop = true;
         defer group.file_loop = false;
-        var filter = if (op == 'Y' or has_pattern) m.regex(p, p.take()) catch |err| switch (err) {
+        const acme = if (m.current) |e| e.acme_edit else false;
+        var filter = if (op == 'Y' or has_pattern) m.regex(p, p.delimiter(acme)) catch |err| switch (err) {
             error.InvalidPattern, error.TooManyGroups => {
-                if (m.current) |e| if (e.acme_edit) return e.acmeError("bad regexp in file match", .{});
+                if (acme) return m.current.?.acmeError("bad regexp in file match", .{});
                 return err;
             },
             else => return err,
