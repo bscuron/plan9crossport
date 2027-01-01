@@ -64,6 +64,43 @@ void refreshwindows(void) {
         freeimage(base);
     }
 }
+void fillwindows(void) {
+    Image *base,*tile,*win;
+    Screen *s;
+    base=allocimage(display,Rect(0,0,8,8),XRGB32,0,DWhite);
+    tile=allocimage(display,Rect(0,0,2,1),XRGB32,1,DBlack);
+    if(!base || !tile)sysfatal("alloc: %r");
+    draw(tile,Rect(1,0,2,1),display->white,nil,ZP);
+    s=allocscreen(base,tile,0);
+    if(!s)sysfatal("screen: %r");
+    sample(base,"allocated");
+    win=allocwindow(s,Rect(1,1,4,5),Refbackup,DBlack);
+    if(!win)sysfatal("window: %r");
+    sample(base,"created");
+    if(originwindow(win,Pt(0,0),Pt(5,1))<0)sysfatal("move: %r");
+    sample(base,"moved");
+    freeimage(win);
+    sample(base,"deleted");
+    win=allocwindow(s,Rect(1,1,7,5),Refbackup,DWhite);
+    draw(tile,tile->r,display->black,nil,ZP);
+    freeimage(win);
+    sample(base,"fill changed");
+    win=allocwindow(s,Rect(1,1,6,5),Refbackup,DBlack);
+    draw(tile,tile->r,display->white,nil,ZP);
+    freeimage(tile);
+    freeimage(win);
+    sample(base,"fill freed");
+    freescreen(s);
+    tile=allocimage(display,Rect(3,2,5,6),XRGB32,0,DWhite);
+    s=allocscreen(base,tile,0);
+    win=allocwindow(s,Rect(0,0,8,8),Refbackup,DBlack);
+    if(!win)sysfatal("clipped window: %r");
+    freeimage(win);
+    sample(base,"clipped fill");
+    freeimage(tile);
+    freescreen(s);
+    freeimage(base);
+}
 void main(int argc, char **argv) {
   Mouse m;
   Rectangle r;
@@ -85,6 +122,7 @@ void main(int argc, char **argv) {
     if(flushimage(display,1)<0)sysfatal("flush %r");
   }
   refreshwindows();
+  fillwindows();
   closedisplay(display);
   exits(nil);
 }
