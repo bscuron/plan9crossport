@@ -747,6 +747,25 @@ const PaletteRow = struct {
     }
 };
 
+// readbyte expands grey and alpha directly from their bit fields.
+// A palette in the same pixel can replace grey in the decoded RGB
+// color, but it does not affect the mask samples.
+fn expandedMaskSample(im: Image, at: P, grey: bool) u8 {
+    const kind: u4 = if (grey) 3 else 4;
+    var desc = im.chan;
+    var pixel = im.pixel(at);
+    var sample: u8 = 0;
+    while (desc != 0) : (desc >>= 8) {
+        const n: u5 = @intCast(desc & 15);
+        if ((desc >> 4) & 15 == kind) {
+            const bits = pixel & ((@as(u32, 1) << n) - 1);
+            sample = @intCast(spread(bits, n));
+        }
+        pixel >>= n;
+    }
+    return sample;
+}
+
 fn tilePixel(im: Image) ?u32 {
     if (!im.repl or draw.Dx(im.r) != 1 or draw.Dy(im.r) != 1) return null;
     // _pixelbits uses signed remainder for packed single-pixel tiles.
@@ -876,11 +895,10 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
                 const input = if (live_mask or (mask_alias and at.y != y)) mask.? else m;
                 if (grey_alpha) {
                     const mx = mask_x orelse at.x;
-                    const color = input.rgba(draw.Pt(mx, at.y));
+                    const sample = expandedMaskSample(input, draw.Pt(mx, at.y), grey_byte);
                     mask_x = if (!grey_byte) mx else if (mx + 1 == m.r.max.x) m.r.min.x else mx + 1;
-                    const sample = if (grey_byte) color >> 8 else color;
                     grey_byte = !grey_byte;
-                    break :blk @truncate(sample);
+                    break :blk sample;
                 }
                 const v = if (palette_mask) mask_palette.next(input, at, false) else input.rgba(at);
                 break :blk @truncate(if (use_alpha) v else encode(draw.GREY8, v));
@@ -1196,6 +1214,49 @@ test "indexed alpha scanlines and solid tile draws match libmemdraw" {
         try std.testing.expectEqual(alpha, dst.pixel(draw.ZP));
         try memimagedraw(dst, r, src, draw.ZP, null, draw.ZP, .SoverD);
         try std.testing.expectEqual(alpha, dst.pixel(draw.Pt(1, 0)));
+    }
+}
+
+test "indexed alpha masks use the declared grey component on expanded scanlines" {
+    const a = std.testing.allocator;
+    const r = draw.Rect(0, 0, 16, 2);
+    var dst = try Image.init(a, r, draw.RGB16);
+    defer dst.deinit();
+    dst.clipr = draw.Rect(1, 0, 15, 2);
+    var src = try Image.init(a, draw.Rect(0, 0, 5, 2), draw.RGB16);
+    defer src.deinit();
+    for (src.data, 0..) |*b, i| b.* = @intCast((37 + 71 * i) % 128);
+    src.repl = true;
+    src.clipr = draw.Rect(-10, -7, 22, 6);
+
+    // C unloadmemimage CRCs, including palette-only color controls.
+    const names = [_][]const u8{
+        "m8a8",   "a8m8",   "a4m4",   "m4a4",   "m8a4x4", "x4a4m8",
+        "m8k8a8", "k8m8a8", "a8m8k8", "a8k8m8", "k8a8m8", "m8a8k8",
+        "m8k4a4", "k4a4m8", "m8a4k4", "a4k4m8",
+    };
+    const checksums = [_]u32{
+        0x855bc24a, 0x89fd9d52, 0x78cf2f86, 0x1d87a119, 0x677e6ed7, 0x4cee9dfe,
+        0x52481ca3, 0xf4de9f0b, 0xec87100a, 0x4def6f33, 0x98b3cfa4, 0x9f4d3335,
+        0x781b5bb1, 0xa4a5b922, 0xb9cdca0b, 0x3119cbd8,
+    };
+    for (names, checksums) |name, expected| {
+        var crc = std.hash.Crc32.init();
+        for ([_]bool{ false, true }) |repl| {
+            var m = try Image.init(a, if (repl) draw.Rect(-3, -2, 2, 1) else draw.Rect(-4, -2, 15, 3), draw.strtochan(name));
+            defer m.deinit();
+            for (m.data, 0..) |*b, i| b.* = @intCast((51 + 37 * i) % 128);
+            m.repl = repl;
+            m.clipr = draw.Rect(-2, -2, 14, 3);
+            for ([_]i32{ 0, 1, 2 }) |q| {
+                for (0..12) |op| {
+                    for (dst.data, 0..) |*b, i| b.* = @intCast((13 + 45 * i) % 128);
+                    try memimagedraw(dst, r, src, draw.Pt(-q, q), m, draw.Pt(-2 - q, q - 1), @fromBackingInt(@intCast(op)));
+                    crc.update(dst.data);
+                }
+            }
+        }
+        try std.testing.expectEqual(expected, crc.final());
     }
 }
 
