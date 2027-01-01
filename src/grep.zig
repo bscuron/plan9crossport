@@ -3,6 +3,7 @@ const Io = std.Io;
 const Str = []const u8;
 const Allocator = std.mem.Allocator;
 const errorText = @import("metadata.zig").errorText;
+const fmtString = @import("utf.zig").fmtString;
 const Matcher = @import("regexp.zig").Matcher;
 
 const Pattern = union(enum) {
@@ -145,7 +146,7 @@ const Grep = struct {
             }
             count += 1;
             if (!print) continue;
-            if (g.tag) try out.print("{s}:", .{name});
+            if (g.tag) try out.print("{f}:", .{fmtString(name)});
             if (flags['n']) try out.print("{d}: ", .{num});
             // The pinned scanner keeps the first 16 KiB of a partial line
             // and the bytes of the final read. Matching sees the full line.
@@ -155,10 +156,10 @@ const Grep = struct {
             if (flags['b'] != stdin or num % 512 == 0) try out.flush();
         }
         if (flags['c']) {
-            if (g.tag) try out.print("{s}:", .{name});
+            if (g.tag) try out.print("{f}:", .{fmtString(name)});
             try out.print("{d}\n", .{count});
         }
-        if (if (count == 0) flags['L'] else flags['l']) try out.print("{s}\n", .{name});
+        if (if (count == 0) flags['L'] else flags['l']) try out.print("{f}\n", .{fmtString(name)});
         try out.flush();
         return count != 0;
     }
@@ -220,7 +221,7 @@ fn patternError(g: *Grep, err: anyerror) !u8 {
         else => {
             const reason: Str = if (err == error.GrepStackOverflow) "yacc stack overflow" else "syntax error";
             if (g.pattern_file) |file| {
-                std.debug.print("grep: {s}:{d}: {s}\n", .{ file, g.pattern_line, reason });
+                std.debug.print("grep: {f}:{d}: {s}\n", .{ fmtString(file), g.pattern_line, reason });
             } else std.debug.print("grep: {s}\n", .{reason});
             return 1;
         },
@@ -235,11 +236,11 @@ fn usage() u8 {
 }
 
 fn openError(path: Str, err: anyerror) void {
-    std.debug.print("grep: can't open {s}: {s}\n", .{ path, errorText(err) });
+    std.debug.print("grep: can't open {f}: {s}\n", .{ fmtString(path), errorText(err) });
 }
 
 fn readError(path: Str, err: anyerror) void {
-    std.debug.print("grep: read error on {s}: {s}\n", .{ path, errorText(err) });
+    std.debug.print("grep: read error on {f}: {s}\n", .{ fmtString(path), errorText(err) });
 }
 
 pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, shorthand: bool, out: *Io.Writer) !u8 {
