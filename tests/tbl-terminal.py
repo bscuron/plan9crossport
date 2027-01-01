@@ -175,3 +175,26 @@ with tempfile.TemporaryDirectory() as tmp:
                  "one\n.ll 6n\n.br\ntwo three four five"):
         check("lw(12)", text)
         check("box; lw(12) l", f"T{{\n{text}\nT}}\tend\nx\ty", block=False)
+
+    # Each column's diversions execute together. State such as strings,
+    # registers and tab stops persists, while macro 35 resets alignment.
+    for first, second in (
+            (".ds XX first\nfoo", "key \\*(XX"), (".ds AA foo", "\\*(AA"),
+            (".nr XX 7 2\nfoo", "\\n+(XX then \\n(XX"),
+            (".nr ZZ 3\nfoo", ".if \\n(ZZ yes"), (".nr PD 3\nfoo", "\\n(PD"),
+            (".in 2n\nfoo", "one two three"), (".in 2n\nfoo", ".in\nbar"),
+            (".nf\nfoo", "one\ntwo"), (".ad r\nfoo", "one two"),
+            (".ll 5n\nfoo", "one two three"), (".ll 5n\nfoo", ".ll\none two three"),
+            (".ta 4n 8n\nfoo", "a\tb\tc"), (".ls 2\nfoo", "one\n.br\ntwo"),
+            (".hy 14\nfoo", "programming languages and explanations"),
+            (".tr xy\nfoo", "fox"), (".ce 3\nfoo", "one\ntwo\nthree")):
+        for spec, sep in (("lw(12)", "\n"), ("lw(12) lw(12)", "\t"), ("box; lw(12)", "\n")):
+            check(spec, f"T{{\n{first}\nT}}{sep}T{{\n{second}\nT}}", block=False)
+    counter = "T{\n\\n+(XX\nT}"
+    check("lw(12) lw(12)", f"T{{\n.nr XX 1 1\n\\n+(XX\nT}}\t{counter}\n{counter}\t{counter}", block=False)
+    for spec in ("lw(12) l", "box; lw(12) l", "allbox; lw(12) l"):
+        for spacing in (2, 3):
+            check(spec, f"T{{\n.ls {spacing}\nfoo\nT}}\tX\na\tb", block=False)
+    for spec in ("l l", "box; l l"):
+        check(spec, "T{\n.ds XX first\nfoo\nT}\tT{\n\\*(XX\nT}\n"
+                    "T{\n.as XX next\nbar\nT}\tT{\n\\*(XX\nT}", block=False)
