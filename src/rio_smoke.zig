@@ -752,21 +752,31 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8) !void {
             try expectBox(terminal, .{ .left = 496, .top = 201, .right = 596, .bottom = 251 });
         }
     }
-    // A corner pull below the same minimum must leave the frame intact.
-    const corner = WindowFromPoint(.{ .x = 598, .y = 253 }) orelse return error.MissingEdge;
-    var owner: u32 = 0;
-    _ = GetWindowThreadProcessId(corner, &owner);
-    if (owner != manager_pid or corner == host) return error.MissingEdge;
-    try moveTo(corner, 598, 253);
-    {
-        mouse_event(2, 0, 0, 0, 0);
-        defer mouse_event(4, 0, 0, 0, 0);
-        Sleep(100);
-        if (SetCursorPos(570, 235) == 0) return error.CursorMove;
-        Sleep(100);
+    // The same corner pull is rejected before restart and accepted
+    // afterwards. The C manager rescans an existing terminal as a normal
+    // client. Restart itself must leave the client and its frame in place.
+    const original = Rect{ .left = 496, .top = 201, .right = 596, .bottom = 251 };
+    for ([_]bool{ false, true }) |restarted| {
+        if (restarted) {
+            var restart = try std.process.spawn(init.io, .{ .environ_map = &env, .argv = &.{ rio_exe, "restart" } });
+            if (!(try restart.wait(init.io)).success()) return error.RestartFailed;
+            try expectBox(terminal, original);
+        }
+        const corner = WindowFromPoint(.{ .x = 598, .y = 253 }) orelse return error.MissingEdge;
+        var owner: u32 = 0;
+        _ = GetWindowThreadProcessId(corner, &owner);
+        if (owner != manager_pid or corner == host) return error.MissingEdge;
+        try moveTo(corner, 598, 253);
+        {
+            mouse_event(2, 0, 0, 0, 0);
+            defer mouse_event(4, 0, 0, 0, 0);
+            Sleep(100);
+            if (SetCursorPos(566, 231) == 0) return error.CursorMove;
+            Sleep(100);
+        }
+        Sleep(200);
+        try expectBox(terminal, if (restarted) .{ .left = 496, .top = 201, .right = 562, .bottom = 227 } else original);
     }
-    Sleep(200);
-    try expectBox(terminal, .{ .left = 496, .top = 201, .right = 596, .bottom = 251 });
     cleanup(title);
     try expectFrames(manager_pid, 8);
     std.debug.print("New cancellation and sweep over foreign controls passed\n", .{});
