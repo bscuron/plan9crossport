@@ -5,6 +5,8 @@ pub const Node = struct {
     parent: ?*Node = null,
     child: [2]?*Node = .{ null, null },
     height: u8 = 1,
+    /// libavl balance factor, right height minus left height.
+    bal: i32 = 0,
 
     fn link(n: *Node, side: u1, subtree: ?*Node) void {
         n.child[side] = subtree;
@@ -14,7 +16,10 @@ pub const Node = struct {
         return if (n) |node| node.height else 0;
     }
     fn update(n: *Node) void {
-        n.height = 1 + @max(depth(n.child[0]), depth(n.child[1]));
+        const left = depth(n.child[0]);
+        const right = depth(n.child[1]);
+        n.height = 1 + @max(left, right);
+        n.bal = @as(i32, right) - left;
     }
     fn extreme(n: *Node, side: u1) *Node {
         var current = n;
@@ -31,9 +36,11 @@ pub const Node = struct {
     }
 };
 
+pub const Compare = *const fn (*const Node, *const Node) std.math.Order;
+
 pub const Tree = struct {
     root: ?*Node = null,
-    compare: *const fn (*const Node, *const Node) std.math.Order,
+    compare: Compare,
     walks: ?*Walk = null,
 
     pub fn lookup(t: *const Tree, key: *const Node) ?*Node {
@@ -119,6 +126,7 @@ pub const Tree = struct {
             if (w.node != n) continue;
             w.node = n.neighbor(0);
             w.moved = true;
+            if (w.node == null) w.started = false;
         }
         var start = n.parent;
         if (n.child[0] != null and n.child[1] != null) {
@@ -168,16 +176,58 @@ pub const Walk = struct {
         return w.step(0);
     }
     fn step(w: *Walk, side: u1) ?*Node {
-        if (!w.started or (w.moved and w.node == null and side == 1)) {
+        if (!w.started) {
             w.node = if (w.tree.root) |root| root.extreme(~side) else null;
             w.started = true;
-        } else if (!(w.moved and side == 0)) {
-            if (w.node) |n| w.node = n.neighbor(side);
+        } else if (w.moved and side == 0) {
+            // Only avlprev consumes walkdel's marker. Even if avlnext
+            // intervened, the first reverse step returns the current node.
+            w.moved = false;
+        } else if (w.node) |n| {
+            w.node = n.neighbor(side);
         }
-        w.moved = false;
         return w.node;
     }
 };
+
+// Named libavl entry points. Nodes remain caller-owned. Use Tree.walk
+// for a stack cursor or pair avlwalk and endwalk with the same allocator.
+pub const Avl = Node;
+pub const Avltree = Tree;
+pub const Avlwalk = Walk;
+pub const avlnext = Walk.next;
+pub const avlprev = Walk.prev;
+pub const lookupavl = Tree.lookup;
+
+/// Destroy the tree with a.destroy(tree) after ending its walks.
+pub fn mkavltree(a: std.mem.Allocator, compare: Compare) !*Tree {
+    const tree = try a.create(Tree);
+    tree.* = .{ .compare = compare };
+    return tree;
+}
+
+pub fn insertavl(tree: *Tree, new: *Node, old: *?*Node) void {
+    old.* = tree.insert(new);
+}
+
+pub fn deleteavl(tree: *Tree, key: *const Node, old: *?*Node) void {
+    old.* = tree.remove(key);
+}
+
+pub fn searchavl(tree: *const Tree, key: *const Node, neighbor: i32) ?*Node {
+    return tree.search(key, std.math.order(neighbor, 0));
+}
+
+pub fn avlwalk(a: std.mem.Allocator, tree: *Tree) !*Walk {
+    const w = try a.create(Walk);
+    tree.walk(w);
+    return w;
+}
+
+pub fn endwalk(a: std.mem.Allocator, w: *Walk) void {
+    w.end();
+    a.destroy(w);
+}
 
 const Item = struct {
     key: usize,
@@ -198,6 +248,7 @@ fn verify(slot: ?*Node, parent: ?*Node, lo: usize, hi: usize) !u8 {
     const r = try verify(node.child[1], node, key + 1, hi);
     try std.testing.expect(l <= r + 1 and r <= l + 1);
     try std.testing.expectEqual(1 + @max(l, r), node.height);
+    try std.testing.expectEqual(@as(i32, r) - l, node.bal);
     return node.height;
 }
 test "rebalancing, replacement, neighbor lookup and deletion while walking" {
@@ -234,4 +285,48 @@ test "rebalancing, replacement, neighbor lookup and deletion while walking" {
         _ = try verify(tree.root, null, 0, 254);
     }
     try t.expect(tree.root == null);
+}
+
+test "libavl deletion restarts at either end and only prev consumes the moved marker" {
+    const t = std.testing;
+    const tree = try mkavltree(t.allocator, Item.compare);
+    defer t.allocator.destroy(tree);
+    var items = [_]Item{ .{ .key = 1 }, .{ .key = 3 }, .{ .key = 5 } };
+    var old: ?*Avl = undefined;
+    for (&items) |*item| {
+        insertavl(tree, &item.node, &old);
+        try t.expect(old == null);
+    }
+    const probe = Item{ .key = 4 };
+    try t.expect(lookupavl(tree, &probe.node) == null);
+    try t.expect(searchavl(tree, &probe.node, -1) == &items[1].node);
+    try t.expect(searchavl(tree, &probe.node, 1) == &items[2].node);
+    const forward = try avlwalk(t.allocator, tree);
+    defer endwalk(t.allocator, forward);
+    const reverse = try avlwalk(t.allocator, tree);
+    defer endwalk(t.allocator, reverse);
+    try t.expect(avlnext(forward) == &items[0].node);
+    try t.expect(avlnext(reverse) == &items[0].node);
+    deleteavl(tree, &items[0].node, &old);
+    try t.expect(old == &items[0].node);
+    try t.expect(avlnext(forward) == &items[1].node);
+    try t.expect(avlprev(forward) == &items[1].node);
+    try t.expect(avlprev(reverse) == &items[2].node);
+    try t.expect(avlprev(reverse) == &items[2].node);
+    try t.expect(avlprev(reverse) == &items[1].node);
+    deleteavl(tree, &items[0].node, &old);
+    try t.expect(old == null);
+}
+
+test "allocation failure leaves the walk list intact" {
+    const t = std.testing;
+    try t.expectError(error.OutOfMemory, mkavltree(t.failing_allocator, Item.compare));
+    var tree = Tree{ .compare = Item.compare };
+    const a = try avlwalk(t.allocator, &tree);
+    const b = try avlwalk(t.allocator, &tree);
+    endwalk(t.allocator, a);
+    defer endwalk(t.allocator, b);
+    try t.expectError(error.OutOfMemory, avlwalk(t.failing_allocator, &tree));
+    try t.expect(tree.walks == b and b.next_walk == null);
+    try t.expect(avlnext(b) == null);
 }
