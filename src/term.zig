@@ -1188,7 +1188,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     if (windows) text.local_echo = @import("conpty.zig").interactiveRc(args[i..]);
     var buttons: u32 = 0;
     var primary: u32 = 0;
-    var chord = false;
+    var chord: enum { none, edit, scroll } = .none;
     var selection: Selection = .{};
     var scrolling: ?Scroll = null;
     var dirty = true;
@@ -1329,16 +1329,17 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 // release, even when the user lets go of Control first.
                 if (m.buttons & 1 == 0) primary = 0 else if (primary == 0) primary = m.primary;
                 const mapped = (m.buttons & ~@as(u32, 1)) | primary;
+                const changed = mapped != buttons;
                 const pressed = mapped & ~buttons;
                 buttons = mapped;
                 const pos = d.Pt(m.x, m.y);
-                if (m.x >= 1 and m.x < 13 and (pressed == 1 or pressed == 2 or pressed == 4) and pressed == buttons) {
+                if (chord == .none and m.x >= 1 and m.x < 13 and (pressed == 1 or pressed == 2 or pressed == 4) and pressed == buttons) {
                     scrolling = .{ .button = pressed };
                 }
                 if (scrolling) |*hold| {
                     if (buttons & hold.button == 0) {
                         scrolling = null;
-                        chord = buttons != 0;
+                        chord = if (buttons != 0) .scroll else .none;
                     } else {
                         if (hold.move(pos, size.h, Io.Timestamp.now(io, .awake).toMilliseconds())) {
                             if (dirty) try grid.layout(&text);
@@ -1365,18 +1366,20 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 }
                 if (buttons == 0) {
                     selection.release(&text, m.time);
-                    chord = false;
+                    chord = .none;
                     continue;
                 }
                 // wselect owns the entire drag. Crossing into the margin
                 // or scrollbar does not disable the cut and paste chords.
-                if (buttons & 1 != 0 and pressed & 6 != 0) {
-                    chord = true;
+                // On each button change wselect uses the whole mask. Cut
+                // takes priority until B2 is released, even if B3 came last.
+                if (changed and (selection.start != null or chord == .edit) and buttons & 6 != 0) {
+                    chord = .edit;
                     selection = .{};
-                    editor.action(if (pressed & 2 != 0) .cut else .paste, &text, &grid, &session) catch |err| std.debug.print("9term: {s}\n", .{@errorName(err)});
+                    editor.action(if (buttons & 2 != 0) .cut else .paste, &text, &grid, &session) catch |err| std.debug.print("9term: {s}\n", .{@errorName(err)});
                     dirty = true;
                 }
-                if (chord) continue;
+                if (chord != .none) continue;
                 if (pressed & 24 != 0) {
                     const step = d.mousescrollsize(env.get("mousescrollsize"), grid.rows);
                     if (pressed & 8 != 0) text.back_lines = step else text.top +|= step;
