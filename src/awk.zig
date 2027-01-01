@@ -1170,6 +1170,7 @@ pub fn runProgram(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, a
     // The original installs -F after processing all -v assignments.
     if (separator) |fs| try e.set("FS", Value.string(if (eq(fs, "t")) "\t" else try syntax.argument(a, fs)));
     var code = Io.Writer.Allocating.init(a);
+    var starts: std.ArrayList(usize) = .empty;
     if (files.items.len == 0) {
         const program = takeArg(&args) orelse {
             if (debug) return 0;
@@ -1181,6 +1182,7 @@ pub fn runProgram(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, a
         // pgetc switches files at EOF without inserting a newline.
         var line: usize = 1;
         for (files.items) |path| {
+            try starts.append(a, code.written().len);
             const stdin = eq(path, "-");
             const file = if (stdin) Io.File.stdin() else Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
                 if (err == error.IsDir) continue;
@@ -1202,15 +1204,35 @@ pub fn runProgram(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, a
             line = 1 + std.mem.countScalar(u8, code.written()[start..], '\n');
         }
     }
-    var violation: syntax.Violation = .{};
+    var violation: syntax.Violation = .{ .safe = e.safe };
     const source = code.written();
     // Before the first action, the reference reports the program's end.
     e.last_line = 1 + std.mem.countScalar(u8, source, '\n');
-    e.program = syntax.parseChecked(a, source, if (e.safe) &violation else null) catch |err| {
-        if (err != error.UnsafeCommand) return err;
+    e.program = syntax.parseChecked(a, source, &violation) catch |err| {
+        if (err != error.UnsafeCommand and err != error.InvalidPattern) return err;
         const offset = source.len - violation.remaining;
         const before = source[0..offset];
         const after = source[offset..];
+        if (err == error.InvalidPattern) {
+            std.debug.print("awk: {s}\n source ", .{violation.operation});
+            var start: usize = 0;
+            if (starts.items.len != 0) {
+                var index = starts.items.len - 1;
+                while (index > 0 and starts.items[index] >= offset) index -= 1;
+                start = starts.items[index];
+                std.debug.print("{s}:", .{files.items[index]});
+            } else std.debug.print("line ", .{});
+            const lineno = 1 + std.mem.countScalar(u8, before[start..], '\n');
+            // lex.c wraps ebuf every 300 bytes. eprint only reads the
+            // rest of the line when the buffer has already wrapped.
+            const window = before[(offset - 1) / 300 * 300 ..];
+            const tail = window[0 .. window.len - @intFromBool(window[window.len - 1] == '\n')];
+            const context = if (std.mem.findScalarLast(u8, tail, '\n')) |i| window[i + 1 ..] else window;
+            const mark = std.mem.findLastAny(u8, context, " \t\n") orelse 0;
+            const suffix = if (offset > 300) after[0 .. std.mem.findScalar(u8, after, '\n') orelse after.len] else "";
+            std.debug.print("{d}\n context is\n\t{s} >>> {s} <<< {s}\n", .{ lineno, context[0..mark], context[mark..], suffix });
+            return 2;
+        }
         const line = std.mem.countScalar(u8, before, '\n') + 1;
         const first = if (std.mem.findScalarLast(u8, before, '\n')) |i| i + 1 else 0;
         const end = std.mem.findScalar(u8, after, '\n') orelse after.len;
