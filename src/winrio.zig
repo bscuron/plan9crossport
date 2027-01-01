@@ -375,7 +375,7 @@ const Client = struct {
     saved: Saved = undefined,
     box: Box = undefined,
     // Only a terminal created with a New sweep has a requested frame.
-    // Keep that distinction for later Reshape and border pulls.
+    // Keep that distinction for Reshape and border pulls until restart.
     requested: ?Box = null,
     // After a DPI change DWM can publish new margins one refresh later.
     placement: ?struct { frame: Rect, native: Rect } = null,
@@ -1040,7 +1040,12 @@ const Manager = struct {
                 ui.cancel(host);
                 placeDesktop(host);
                 m.refresh();
-                for (m.clients.items) |c| c.repaint();
+                for (m.clients.items) |*c| {
+                    // scanwins after exec sees existing clients with isNew
+                    // clear. Retain the startup frame for pending launches.
+                    if (c.hwnd != null) c.requested = null;
+                    c.repaint();
+                }
             },
             101...112 => m.switchTo(@intCast(id - 101)),
             201...65535 => if (id - 201 < m.hidden.items.len) m.restore(m.hidden.items[id - 201]),
