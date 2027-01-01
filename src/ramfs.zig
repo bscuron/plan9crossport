@@ -80,15 +80,7 @@ pub const Control = struct {
     run: *const fn (*anyopaque, ?State) anyerror!void,
 
     fn serve(c: Control, io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, name: Str, ctx: anytype, comptime session: anytype, state: ?State) !void {
-        const post = @import("post9p.zig");
-        const Worker = struct {
-            fn listen(service: *post.Service, task_io: Io, data: @TypeOf(ctx)) !void {
-                try service.run(task_io, data, session);
-            }
-        };
-        var service = try post.listen(io, a, user, env, name);
-        defer service.deinit(io);
-        var task = try io.concurrent(Worker.listen, .{ &service, io, ctx });
+        var task = try lib9p.postService(io, a, user, env, name, ctx, session);
         defer task.cancel(io) catch {};
         try c.run(c.context, state);
     }
@@ -838,4 +830,42 @@ test "ramfs consumes the unused mountpoint and honors private and service flags"
     try t.expectEqualStrings("name", (try Options.parse(&.{ "-im/path", "-S", "name" })).name);
     try t.expectError(error.Usage, Options.parse(&.{ "-i", "-S" }));
     try t.expectError(error.Usage, Options.parse(&.{"-x"}));
+}
+
+test "ramfs control can dial immediately and a failing console unposts the service" {
+    if (!Io.net.has_unix_sockets) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    const ns = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path });
+    defer t.allocator.free(ns);
+    try env.put("NAMESPACE", ns);
+    const path = try std.fs.path.join(t.allocator, &.{ ns, "testfs" });
+    defer t.allocator.free(path);
+    const Console = struct {
+        addr: Io.net.UnixAddress,
+        fn run(raw: *anyopaque, _: ?Control.State) !void {
+            const c: *@This() = @ptrCast(@alignCast(raw));
+            const stream = try c.addr.connect(t.io);
+            defer stream.close(t.io);
+            var rb: [128]u8 = undefined;
+            var wb: [128]u8 = undefined;
+            var frame: [128]u8 = undefined;
+            var input = stream.reader(t.io, &rb);
+            var out = stream.writer(t.io, &wb);
+            const attach = Msg{ .kind = .Tattach, .fid = 1, .uname = "u" };
+            try lib9p.send(&out.interface, try attach.encode(&frame));
+            try t.expectEqual(p.Kind.Rattach, (try lib9p.receive(&input.interface, &frame)).?.kind);
+            return error.ConsoleStopped;
+        }
+    };
+    var console = Console{ .addr = try Io.net.UnixAddress.init(path) };
+    const control = Control{ .context = &console, .run = Console.run };
+    var owner = try Server.init(t.allocator, "u", 1);
+    defer owner.deinit();
+    var host = Host{ .owner = &owner, .io = t.io, .debug = false };
+    try t.expectError(error.ConsoleStopped, control.serve(t.io, t.allocator, "u", &env, "testfs", &host, Host.session, null));
+    try t.expectError(error.FileNotFound, @import("post9p.zig").socketInode(t.io, path));
 }
