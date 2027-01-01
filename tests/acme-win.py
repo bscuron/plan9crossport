@@ -113,6 +113,11 @@ def exercise(prefix, mode="cooked"):
                 return
             if mode == "raw":
                 screen.click(2, 22, top + 5)
+                # A newline in the transcript must leave nocook active.
+                screen.click(1, 17 + 11 * 9, top + 5)
+                screen.type("\n")
+                initial += b"\n"
+                expect(initial)
                 screen.click(1, 18, 460)
                 screen.type("ab")
                 expect(initial)
