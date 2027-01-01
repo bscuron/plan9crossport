@@ -16,7 +16,7 @@ fn word(c: u8) bool {
 const Token = struct {
     text: Str,
     gap: Str,
-    kind: enum { atom, comment, directive, operator },
+    kind: enum { atom, comment, directive, operator, subscript, unfinished_comment, unfinished_quote, unfinished_subscript, unfinished_directive },
 };
 
 fn scan(a: Allocator, input: Str) ![]Token {
@@ -34,17 +34,36 @@ fn scan(a: Allocator, input: Str) ![]Token {
         if (c == '#' or std.mem.startsWith(u8, rest, "//")) {
             kind = if (c == '#') .directive else .comment;
             while (i < input.len) : (i += 1) {
-                if (input[i] == '\n' and input[i - 1] != '\\') break;
+                if (input[i] == '\n' and (c != '#' or input[i - 1] != '\\')) break;
             }
+            if (c == '#' and i == input.len) kind = .unfinished_directive;
+        } else if (c == '[') {
+            // cb copies subscripts literally, counting nested brackets.
+            var level: usize = 1;
+            while (i < input.len and level != 0) : (i += 1) {
+                if (input[i] == '[') level += 1;
+                if (input[i] == ']') level -= 1;
+            }
+            kind = if (level == 0) .subscript else .unfinished_subscript;
         } else if (std.mem.startsWith(u8, rest, "/*")) {
             kind = .comment;
-            i = if (std.mem.find(u8, rest[2..], "*/")) |end| begin + end + 4 else input.len;
+            if (std.mem.find(u8, rest[2..], "*/")) |end| {
+                i = begin + end + 4;
+            } else {
+                kind = .unfinished_comment;
+                i = input.len;
+            }
         } else if (c == '"' or c == '\'') {
-            kind = .atom;
+            kind = .unfinished_quote;
             while (i < input.len) {
                 const next = input[i];
                 i += 1;
-                if (next == c) break;
+                if (next == c) {
+                    // At physical EOF cb's getnl pushes back the closing
+                    // quote, which the scanner takes as another opening.
+                    if (i < input.len) kind = .atom;
+                    break;
+                }
                 if (next == '\\' and i < input.len) i += 1;
             }
         } else if (word(c)) {
@@ -73,7 +92,7 @@ fn typeKeyword(s: Str) bool {
     return dataType(s) or any(s, &.{ "extern", "register", "static", "typedef" });
 }
 fn binary(s: Str, prev: Str, in_expression: bool) bool {
-    if (any(s, &.{ "*", "&", "-" })) return in_expression and prev.len > 0 and (word(prev[0]) or any(prev, &.{ ")", "]" }));
+    if (any(s, &.{ "*", "&", "-" })) return in_expression and prev.len > 0 and (word(prev[0]) or (eq(prev, ")") or prev[0] == '['));
     return any(s, &.{ "+", "/", "%", "|", "^", "=", "<", ">", "?", "<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||" });
 }
 
@@ -100,13 +119,27 @@ const Style = struct {
         return @max(minimum, lines + @as(usize, @intFromBool(paired)));
     }
 
-    fn format(style: Style, a: Allocator, input: Str, w: *Io.Writer) !void {
+    fn format(style: Style, a: Allocator, input: Str, out: *Io.Writer) !?Str {
         const tokens = try scan(a, input);
         const leading = if (tokens.len == 0) input else tokens[0].gap;
-        try w.splatByteAll('\n', std.mem.countScalar(u8, leading, '\n'));
-        if (tokens.len == 0) return;
-        const trailing = input[std.mem.trimEnd(u8, input, &std.ascii.whitespace).len..];
+        try out.splatByteAll('\n', std.mem.countScalar(u8, leading, '\n'));
+        if (tokens.len == 0) return null;
+        const last = tokens[tokens.len - 1];
+        const trailing = input[@intFromPtr(last.text.ptr) - @intFromPtr(input.ptr) + last.text.len ..];
         const trailing_lines = std.mem.countScalar(u8, trailing, '\n');
+        // cb leaves an unfinished line in its local buffer at EOF. Only
+        // stage output for inputs that can end with such a partial line.
+        const diagnostic: ?Str = switch (last.kind) {
+            .unfinished_quote => "saw EOF while looking for \" or '\n",
+            .unfinished_subscript => "saw EOF while looking for ]\n",
+            .unfinished_directive => "saw EOF while looking for newline\n",
+            else => null,
+        };
+        const pending = diagnostic != null or last.kind == .unfinished_comment or
+            (trailing_lines == 0 and last.kind != .comment and !any(last.text, &.{ ";", "{", "}", ":" }));
+        var staging = Io.Writer.Allocating.init(a);
+        const w = if (pending) &staging.writer else out;
+        var committed: usize = 0;
         var blocks: std.ArrayList(Block) = .empty;
         var depth: usize = 0;
         // cb hides the second of two opening braces, then consumes
@@ -139,6 +172,12 @@ const Style = struct {
             const next = if (index + 1 < tokens.len) tokens[index + 1].text else "";
             const newlines = std.mem.countScalar(u8, t.gap, '\n');
             const gap = t.gap[0 .. std.mem.findScalar(u8, t.gap, '\n') orelse t.gap.len];
+            if (t.kind == .unfinished_directive and newlines != 0 and any(prev, &.{ ";", "}", ")" })) {
+                // getnext scans a following preprocessor line into its
+                // lookahead buffer before finishing the current line.
+                try out.writeAll(if (eq(prev, "}")) staging.written()[0..committed] else staging.written());
+                return "can't look past huge comment - quiting\n";
+            }
             const before = if (index >= 2) tokens[index - 2].text else "";
             const cast = eq(prev, ")") and dataType(before);
             const struct_type = any(before, &.{ "struct", "union", "enum" }) and prev.len != 0 and word(prev[0]);
@@ -179,6 +218,7 @@ const Style = struct {
                 if (!trimmed and (break_line or !style.strict) and !(index > 0 and tokens[index - 1].kind == .comment) and !any(prev, &.{ "else", "do" })) try w.writeAll(gap);
                 try w.splatByteAll('\n', lineBreaks(newlines, previous_function, paired_separator));
                 if (style.strict and closing and block == .initializer and eq(prev, ",") and eq(before, "}") and newlines != 0) try w.writeByte('\n');
+                committed = w.end;
                 column = 0;
             }
             if (more_tabs and !brace and !closing) extra += 1;
@@ -193,7 +233,7 @@ const Style = struct {
             previous_function = false;
             paired_separator = false;
             break_line = false;
-            const label = eq(next, ":") and !conditional and !in_case;
+            const label = eq(next, ":") and !conditional and !in_case and parent != .aggregate;
             const indent = if (t.kind == .directive) 0 else (depth + extra) -| @as(usize, @intFromBool(case or label));
             var spacing: Str = "";
             if (column != 0) {
@@ -236,15 +276,23 @@ const Style = struct {
             try w.writeAll(spacing);
             try w.writeAll(s);
             column += spacing.len + s.len;
+            if (pending and (t.kind == .unfinished_quote or t.kind == .unfinished_comment)) {
+                var escaped = false;
+                for (s, 0..) |byte, pos| {
+                    if (!escaped and byte == '\n') committed = w.end - s.len + pos + 1;
+                    escaped = t.kind == .unfinished_quote and !escaped and byte == '\\';
+                }
+            }
             if (case) in_case = true;
             if (eq(s, "?")) conditional = true;
             if (eq(s, "(")) {
                 if (parens == 0) cond = control(prev);
                 parens += 1;
             } else if (eq(s, ")")) {
+                committed = w.end;
                 parens -|= 1;
                 if (parens == 0) {
-                    if (style.strict and depth == 0 and eq(next, "{")) break_line = true;
+                    if (style.strict and depth == 0 and !any(next, &.{ ";", ",", "(" }) and !std.mem.startsWith(u8, next, "[")) break_line = true;
                     if (cond and !eq(next, "{") and !eq(next, ";") and (style.strict or (index + 1 < tokens.len and std.mem.findScalar(u8, tokens[index + 1].gap, '\n') != null))) {
                         break_line = true;
                         more_tabs = true;
@@ -283,7 +331,7 @@ const Style = struct {
                 break_line = true;
                 extra = 0;
             } else if (eq(s, ":")) {
-                if (!conditional) {
+                if (!conditional and parent != .aggregate) {
                     break_line = true;
                     in_case = false;
                 }
@@ -296,11 +344,17 @@ const Style = struct {
             prev = s;
             prev_binary = op and !in_case;
         }
+        if (pending) {
+            try out.writeAll(staging.written()[0..committed]);
+            if (break_line and eq(prev, ")")) try out.writeByte('\n');
+            return diagnostic;
+        }
         if (trailing_lines == 0 and break_line) try w.writeAll(trailing);
         // At EOF cb emits another line if strict initializer lookahead
         // runs out of newlines before the usual two blank lines.
         if (previous_function and eq(prev, ";") and trailing_lines < @as(usize, if (paired_separator) 2 else 3)) try w.writeByte('\n');
         try w.splatByteAll('\n', lineBreaks(trailing_lines, previous_function, paired_separator));
+        return null;
     }
 };
 
@@ -342,7 +396,10 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
         defer alloc.free(data);
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
-        try style.format(arena.allocator(), data, out);
+        if (try style.format(arena.allocator(), data, out)) |message| {
+            std.debug.print("{s}", .{message});
+            return 1;
+        }
     }
     return 0;
 }
@@ -352,6 +409,6 @@ test "cb preserves braces in string literals while indenting blocks" {
     defer arena.deinit();
     var buf: [256]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
-    try (Style{}).format(arena.allocator(), "void f(){puts(\"};\");return;}\n", &w);
+    _ = try (Style{}).format(arena.allocator(), "void f(){puts(\"};\");return;}\n", &w);
     try std.testing.expectEqualStrings("void f(){\n\tputs(\"};\");\n\treturn;\n}\n", w.buffered());
 }
