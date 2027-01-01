@@ -25,7 +25,11 @@ const Client = struct {
     activation: u64 = 0,
     hold: bool = false,
     protocols: Protocols = .{},
-    remapped: bool = false,
+    // C rio keeps a separate frame. Track the difference between
+    // c->x,y and our native client origin across configure and remap.
+    frame_border: bool = false,
+    client_offset: i32 = 0,
+    withdrawn_origin: Point = .{ .x = 0, .y = 0 },
     unmaps: usize = 0,
     // A client remapped from WithdrawnState can be visible on a
     // different desktop until the next switch_to.
@@ -105,6 +109,9 @@ const Manager = struct {
     q: X.Query,
     atoms: Atoms,
     clients: std.ArrayList(Client) = .empty,
+    // A ConfigureRequest can precede the first MapRequest. The server
+    // then reports a zero border, but rio remembers the computed width.
+    pending_borders: std.AutoHashMapUnmanaged(u32, u16) = .empty,
     focused: u32 = 0,
     desktop: u8 = 0,
     count: u8,
@@ -555,10 +562,7 @@ const Manager = struct {
         }
         const attr = try m.q.attributes(id);
         if (attr[27] != 0 or X.half(&attr, 12) != 1) return;
-        const prior = if (m.findAny(id)) |i| blk: {
-            const c = m.clients.orderedRemove(i);
-            break :blk .{ .desktop = c.desktop, .protocols = c.protocols, .class_label = c.class_label };
-        } else null;
+        const prior = if (m.findAny(id)) |i| m.clients.orderedRemove(i) else null;
         const net = m.atoms.net_state;
         const legacy = try m.q.ask(20, &.{ id, net, net, 0, 2 }, "");
         const state = if (legacy.msg[1] == 32 and legacy.data.len >= 4) legacy.data else try m.q.property(id, m.atoms.state);
@@ -603,9 +607,11 @@ const Manager = struct {
         var x = X.signed(&g, 12);
         var y = X.signed(&g, 14);
         // event.c remaps withdrawn clients at BORDER-1 inside the frame.
-        if (prior != null and frame != 0) {
-            x += @as(i32, border) - 1;
-            y += @as(i32, border) - 1;
+        var offset: i32 = 0;
+        if (prior) |c| {
+            offset = @as(i32, m.frame.thickness) - 1 - frame + @as(i32, @intFromBool(c.frame_border));
+            x = c.withdrawn_origin.x + offset;
+            y = c.withdrawn_origin.y + offset;
         }
         if (place and x == 0 and y == 0 and frame != 0 and placement == null) {
             x = 20 * m.placement_state.cascade + frame;
@@ -628,12 +634,13 @@ const Manager = struct {
         try m.clients.append(m.a, .{
             .id = id,
             .desktop = if (prior) |c| c.desktop else m.desktop,
-            .border = border,
+            .border = if (prior) |c| c.border else if (m.pending_borders.fetchRemove(id)) |saved| saved.value else border,
             .hints = if (placement != null) m.terminal_hints else Drag.Hints.parse(normal),
             .outer = if (thickness != 0) outer else null,
             .hold = try m.holdMode(id),
             .protocols = protocols,
-            .remapped = prior != null,
+            .client_offset = offset,
+            .frame_border = if (prior) |c| c.frame_border else false,
             .class_label = if (prior) |c| c.class_label else Client.classLabel(class),
         });
         if (iconic and m.history.push(id)) {
@@ -647,9 +654,15 @@ const Manager = struct {
         const owner_current = if (m.keyboard.owner) |owner| parent != 0 and parent == owner.focused else false;
         if ((prior == null and (m.frame.thickness == 3 or place)) or owner_current) {
             try m.focus(id, true);
-        } else if (prior == null) try m.focusProtocol(id, false);
+        } else if (prior == null) {
+            try m.focusProtocol(id, false);
+        } else {
+            // MapRaised in mapreq does not activate ordinary remaps.
+            try m.w.request(12, 0, &.{ id, 64, 0 }, "");
+        }
     }
     fn forget(m: *Manager, id: u32, unmap: bool) !void {
+        if (!unmap) _ = m.pending_borders.remove(id);
         if (m.target == id and m.pending == .new) return m.cancel();
         const i = m.findAny(id) orelse return;
         if (unmap and m.clients.items[i].state == .withdrawn) return;
@@ -674,10 +687,13 @@ const Manager = struct {
             try m.w.request(6, 1, &.{id}, "");
             try m.w.request(2, 0, &.{ id, 1 << 11, 0 }, "");
             try m.w.request(29, 0, &.{ id, 0x8000 }, "");
-            if (c.outer) |outer| {
-                const offset: i32 = m.frame.thickness + @as(i32, @intFromBool(c.remapped)) - c.border;
-                try m.w.request(12, 0, &.{ id, 19, @bitCast(outer.x + offset), @bitCast(outer.y + offset), c.border }, "");
-            } else try m.w.request(12, 0, &.{ id, 16, c.border }, "");
+            // Reparenting to the root leaves a borderless client at
+            // the logical origin. The old frame retains that position.
+            if (m.q.dimensions(id) catch null) |g| {
+                const delta = @as(i32, X.half(&g, 20)) - c.client_offset;
+                c.withdrawn_origin = .{ .x = X.signed(&g, 12) + delta, .y = X.signed(&g, 14) + delta };
+                try m.w.request(12, 0, &.{ id, 19 | 64, @bitCast(c.withdrawn_origin.x), @bitCast(c.withdrawn_origin.y), 0, 0 }, "");
+            }
             try m.setState(id, 0);
         } else _ = m.clients.orderedRemove(i);
         if (m.focused == id) try m.fallback(false);
@@ -687,26 +703,39 @@ const Manager = struct {
         var mask = X.half(msg, 26) & 127;
         var x = X.signed(msg, 16);
         var y = X.signed(msg, 18);
-        var border = X.half(msg, 24);
-        if (m.find(id)) |i| {
-            // rio accepts Above, ignoring LowerWindow and other stack
-            // modes. Relative sibling IDs refer to client windows.
-            if (mask & 64 != 0 and msg[1] != 0) mask &= ~@as(u16, 64);
-            mask &= ~@as(u16, 32);
-            if (mask & 16 != 0) m.clients.items[i].border = border;
-            mask &= ~@as(u16, 16);
-            const g = try m.q.dimensions(id);
-            const width = if (mask & 4 != 0) X.half(msg, 20) else X.half(&g, 16);
-            const height = if (mask & 8 != 0) X.half(msg, 22) else X.half(&g, 18);
-            const previous = X.half(&g, 20);
-            border = if (width >= m.w.root_width and height >= m.w.root_height) 0 else m.frame.thickness;
-            // Preserve the client origin even when resizing without moving.
-            if (mask & 1 == 0) x = X.signed(&g, 12) + previous;
-            if (mask & 2 == 0) y = X.signed(&g, 14) + previous;
-            x -= border;
-            y -= border;
-            if (border != previous) mask |= 19;
-        }
+        // event.c drops CWSibling and only raises for Above.
+        const raise = mask & 64 != 0 and msg[1] == 0;
+        var border: u16 = 0;
+        const g = try m.q.dimensions(id);
+        const width = if (mask & 4 != 0) X.half(msg, 20) else X.half(&g, 16);
+        const height = if (mask & 8 != 0) X.half(msg, 22) else X.half(&g, 18);
+        const frame: u16 = if (width >= m.w.root_width and height >= m.w.root_height) 0 else m.frame.thickness;
+        if (m.findAny(id)) |i| {
+            const c = &m.clients.items[i];
+            c.border = frame;
+            // CWBorderWidth sets a one-pixel border on the frame, even
+            // for a request of zero. Subsequent requests retain it.
+            if (mask & 16 != 0) c.frame_border = true;
+            if (c.state == .withdrawn) {
+                if (mask & 1 != 0) c.withdrawn_origin.x = x;
+                if (mask & 2 != 0) c.withdrawn_origin.y = y;
+                // The unmapped child is now on the root, but still
+                // receives the frame-relative ConfigureWindow request.
+                x = c.border;
+                y = c.border;
+            } else {
+                const delta = @as(i32, X.half(&g, 20)) - c.client_offset;
+                if (mask & 1 == 0) x = X.signed(&g, 12) + delta;
+                if (mask & 2 == 0) y = X.signed(&g, 14) + delta;
+                c.client_offset = @intFromBool(c.frame_border);
+                border = c.border;
+                x += c.client_offset - border;
+                y += c.client_offset - border;
+            }
+            mask |= 3;
+        } else try m.pending_borders.put(m.a, id, frame);
+        mask = (mask & 15) | 16;
+        if (raise and m.find(id) != null) mask |= 64;
         const values = [_]u32{ @bitCast(x), @bitCast(y), X.half(msg, 20), X.half(msg, 22), border, X.word(msg, 12), msg[1] };
         var req: [9]u32 = undefined;
         req[0] = id;
@@ -716,23 +745,33 @@ const Manager = struct {
             req[n] = v;
             n += 1;
         };
-        if (mask != 0) try m.w.request(12, 0, req[0..n], "");
-        if (mask & 64 != 0 and msg[1] == 0 and m.find(id) != null) try m.focus(id, false);
+        try m.w.request(12, 0, req[0..n], "");
+        if (mask & 64 != 0) try m.focus(id, false);
     }
     fn cleanup(m: *Manager) !void {
         try m.cancel();
-        for (m.clients.items) |c| {
-            if (c.state == .withdrawn) continue;
-            const keep_hidden = m.restarting and c.state == .hidden;
-            if (!keep_hidden and c.state != .mapped) try m.w.request(8, 0, &.{c.id}, "");
-            if (m.q.dimensions(c.id) catch null) |g| {
-                // Return the native border to the client's original outer
-                // origin. The next manager adopts that same origin.
-                const dx: i32 = X.half(&g, 20);
-                try m.w.request(12, 0, &.{ c.id, 19, @bitCast(X.signed(&g, 12) + dx), @bitCast(X.signed(&g, 14) + dx), c.border }, "");
+        var pending = m.pending_borders.iterator();
+        while (pending.next()) |entry| try m.w.request(12, 0, &.{ entry.key_ptr.*, 16, entry.value_ptr.* }, "");
+        // cleanup in main.c reparents iconic clients first, then normal
+        // clients. Both groups end up above withdrawn windows.
+        for ([_]bool{ false, true }) |mapped| {
+            for (m.clients.items) |c| {
+                if ((c.state == .mapped) != mapped) continue;
+                if (c.state == .withdrawn) {
+                    try m.w.request(12, 0, &.{ c.id, 16, c.border }, "");
+                    continue;
+                }
+                const keep_hidden = m.restarting and c.state == .hidden;
+                if (!keep_hidden and c.state != .mapped) try m.w.request(8, 0, &.{c.id}, "");
+                if (m.q.dimensions(c.id) catch null) |g| {
+                    // Return the native border to the client's original outer
+                    // origin. The next manager adopts that same origin.
+                    const dx = @as(i32, X.half(&g, 20)) - c.client_offset;
+                    try m.w.request(12, 0, &.{ c.id, 19 | 64, @bitCast(X.signed(&g, 12) + dx), @bitCast(X.signed(&g, 14) + dx), c.border, 0 }, "");
+                }
+                if (!keep_hidden) try m.w.request(19, 0, &.{ c.id, m.atoms.state }, "");
+                try m.w.request(6, 1, &.{c.id}, "");
             }
-            if (!keep_hidden) try m.w.request(19, 0, &.{ c.id, m.atoms.state }, "");
-            try m.w.request(6, 1, &.{c.id}, "");
         }
         try m.w.request(2, 0, &.{ m.w.root, 1 << 14, 0 }, "");
         for ([_]u32{ m.atoms.active, m.atoms.number, m.atoms.current }) |atom| try m.w.request(19, 0, &.{ m.w.root, atom }, "");
@@ -858,6 +897,7 @@ const Manager = struct {
     fn start(m: *Manager) !void {
         const w = m.w;
         errdefer m.clients.deinit(m.a);
+        errdefer m.pending_borders.deinit(m.a);
         // Only one client can select SubstructureRedirect on a root.
         try w.request(2, 0, &.{ w.root, 1 << 11, 0x18200c }, "");
         (X.Query{ .w = w, .a = m.a }).sync() catch return error.ManagerAlreadyRunning;
@@ -911,6 +951,7 @@ const Screen = struct {
     fn close(screen: *Screen) void {
         screen.manager.cleanup() catch {};
         screen.manager.clients.deinit(screen.manager.a);
+        screen.manager.pending_borders.deinit(screen.manager.a);
         screen.manager.queued_tabs.deinit(screen.manager.a);
         screen.events.close();
         screen.queries.close();
