@@ -123,6 +123,9 @@ pub const Violation = struct {
     safe: bool = true,
     operation: Str = "",
     remaining: usize = 0,
+    function: Str = "",
+    open: [3]usize = @splat(0),
+    eof: enum { none, slash, lookahead } = .none,
 };
 
 const Parser = struct {
@@ -132,15 +135,14 @@ const Parser = struct {
     depth: usize = 0,
     printing: usize = 0,
     pattern_depth: usize = 0,
-    violation: ?*Violation = null,
+    violation: *Violation,
     line: usize = 1,
 
     fn restricted(p: *Parser, operation: Str) !void {
-        if (p.violation) |v| {
-            if (!v.safe) return;
-            v.* = .{ .operation = operation, .remaining = p.rest.len };
-            return error.UnsafeCommand;
-        }
+        if (!p.violation.safe) return;
+        p.violation.operation = operation;
+        p.violation.remaining = p.rest.len;
+        return error.UnsafeCommand;
     }
 
     fn lex(p: *Parser) !Token {
@@ -183,6 +185,13 @@ const Parser = struct {
     fn advance(p: *Parser) !void {
         const before = p.rest;
         p.token = try p.lex();
+        // Like lex.c, count delimiters in tokens, excluding quoted
+        // text and regexp bodies consumed directly by primary().
+        if (p.token.kind == .symbol and p.token.text.len == 1) {
+            const c = p.token.text[0];
+            if (std.mem.findScalar(u8, "{[(", c)) |i| p.violation.open[i] += 1;
+            if (std.mem.findScalar(u8, "}])", c)) |i| p.violation.open[i] -|= 1;
+        }
         p.line += std.mem.countScalar(u8, before[0 .. before.len - p.rest.len], '\n');
     }
     fn is(p: *Parser, s: Str) bool {
@@ -220,10 +229,8 @@ const Parser = struct {
     }
 
     fn badPattern(p: *Parser, message: Str) error{InvalidPattern} {
-        if (p.violation) |v| {
-            v.operation = message;
-            v.remaining = p.rest.len;
-        }
+        p.violation.operation = message;
+        p.violation.remaining = p.rest.len;
         return error.InvalidPattern;
     }
 
@@ -257,16 +264,28 @@ const Parser = struct {
             while (n < p.rest.len) : (n += 1) {
                 const c = p.rest[n];
                 if (c == '/') break;
+                if (c == '\n') {
+                    // C's %.10s runs before the lexer terminates its
+                    // buffer. Never include bytes outside the pattern.
+                    p.violation.operation = p.rest[0..@min(10, n)];
+                    p.violation.remaining = p.rest.len - n - 1;
+                    return error.PatternNewline;
+                }
                 if (c == '\\') n += 1;
             }
-            if (n >= p.rest.len) return error.MissingSlash;
-            const s = p.rest[0..n];
-            p.rest = p.rest[n + 1 ..];
+            // regexpr() pushes a closing slash back even on EOF.
+            const eof = n >= p.rest.len;
+            const s = p.rest[0..@min(n, p.rest.len)];
+            p.line += std.mem.countScalar(u8, s, '\n');
+            p.rest = p.rest[if (eof) p.rest.len else n + 1..];
+            if (eof) p.violation.eof = .slash;
             if (p.depth != p.pattern_depth) try p.validateRegex(s);
             try p.advance();
+            if (eof) p.violation.eof = .lookahead;
             // An operator makes the literal a record match within an
             // expression, even in a pattern argument.
             if (p.depth == p.pattern_depth and !p.is(",") and !p.is(")")) try p.validateRegex(s);
+            if (eof and !std.mem.allEqual(usize, &p.violation.open, 0)) return error.PatternEof;
             return p.node(.{ .kind = .regex, .text = s });
         }
         try p.advance();
@@ -413,7 +432,10 @@ pub fn parse(a: Allocator, source: Str) !Program {
 }
 
 pub fn parseChecked(a: Allocator, source: Str, violation: ?*Violation) !Program {
-    var p = Parser{ .a = a, .rest = source, .violation = violation };
+    var local: Violation = .{ .safe = false };
+    const report = violation orelse &local;
+    report.* = .{ .safe = report.safe };
+    var p = Parser{ .a = a, .rest = source, .violation = report };
     var result = Program{};
     try p.advance();
     while (true) {
@@ -424,7 +446,9 @@ pub fn parseChecked(a: Allocator, source: Str, violation: ?*Violation) !Program 
             try p.advance();
             try p.need("(");
             const parameters = try p.list(")", "");
+            report.function = name;
             try result.functions.put(a, name, .{ .parameters = parameters, .body = try p.statement() });
+            report.function = "";
             continue;
         }
         var rule = Rule{};
