@@ -409,7 +409,7 @@ const Grammar = struct {
                 }
                 if (tok.len == 0 or has(";|%", tok[0]) or eq(try look.peek(), ":")) break;
                 if (rule.action.len != 0) {
-                    const aux = try g.intern(try std.fmt.allocPrint(g.a, "$act{d}", .{g.rules.items.len}));
+                    const aux = try g.intern(try std.fmt.allocPrint(g.a, "$${d}", .{g.rules.items.len}));
                     try g.rules.append(g.a, .{ .lhs = aux, .action = rule.action, .line = rule.line });
                     try rhs.append(g.a, aux);
                     rule.action = "";
@@ -540,7 +540,6 @@ const Machine = struct {
                 try items.append(a, .{ .rule = k });
             };
         }
-        std.mem.sort(Item, items.items, {}, Item.less);
         const table = try a.alloc(i32, n);
         @memset(table, 0);
         const look = try a.alloc(u64, items.items.len * ((n + 63) / 64));
@@ -566,6 +565,9 @@ const Machine = struct {
                 st.table[sym] = @intCast(try m.add(kernel.items));
             }
         }
+        // Original yacc visits the kernel before its closure when
+        // assigning state numbers. Sort only for the later binary searches.
+        for (m.states.items) |state| std.mem.sort(Item, state.items, {}, Item.less);
         try m.propagate();
         m.actions();
     }
@@ -702,7 +704,7 @@ const Options = struct {
     path: ?Str = null,
     header: bool = false,
     verbose: bool = false,
-    debug: ?u8 = null,
+    debug: ?Str = null,
     stdio: bool = false,
     argument: bool = false,
     lines: bool = true,
@@ -744,6 +746,93 @@ fn report(m: *const Machine, w: *Io.Writer) !void {
     }
     try w.print("\n{d} rules, {d} states\n{d} shift/reduce, {d} reduce/reduce conflicts\n", .{ g.rules.items.len, m.states.items.len, m.sr, m.rr });
 }
+// The debug file indexes terminals independently of nonterminals.
+// The implicit unknown token occupies slot 2 after EOF and error.
+fn debugName(name: Str) Str {
+    return if (has("'\"", name[0])) name[1 .. name.len - 1] else name;
+}
+
+fn debugItem(g: *const Grammar, it: Item, out: *Io.Writer) !void {
+    const rule = g.rules.items[it.rule];
+    try out.print("{s}: ", .{g.symbols.items[rule.lhs].name});
+    for (rule.rhs, 0..) |id, i| {
+        try out.writeByte(if (i == it.dot) '.' else ' ');
+        try out.writeAll(debugName(g.symbols.items[id].name));
+    }
+    if (it.rule == 0) {
+        // The internal automaton accepts directly on EOF.
+        try out.writeAll(if (it.dot == 1) ".$end " else " $end ");
+    } else if (it.dot == rule.rhs.len) {
+        try out.print(".    ({d})", .{it.rule});
+    } else try out.writeByte(' ');
+    try out.writeAll("\\n");
+}
+
+fn debugFile(m: *const Machine, out: *Io.Writer) !void {
+    const g = m.g;
+    try out.writeAll("static\tchar*\tyytoknames[] =\n{\n\t\"$end\",\n\t\"error\",\n\t\"$unk\",\n");
+    for (g.symbols.items[3..]) |sym| {
+        if (sym.code == null) continue;
+        try out.print("\t\"{s}{s}\",\n", .{ if (has("'\"", sym.name[0])) @as(Str, " ") else "", debugName(sym.name) });
+    }
+    try out.writeAll("};\nstatic\tconst\tchar*\tyystates[] =\n{\n");
+    for (m.states.items, 0..) |state, i| {
+        // wract omits strings for states with a default reduction.
+        // A shift on error suppresses that default.
+        var has_default = false;
+        if (state.table[1] <= 0) {
+            for (state.table) |action| if (action < 0) {
+                has_default = true;
+                break;
+            };
+        }
+        if (has_default) {
+            try out.writeAll("\t0");
+        } else {
+            try out.writeAll("\t\"");
+            for (state.items) |it| if (it.rule == 0 or it.dot != 0) try debugItem(g, it, out);
+            for (state.items) |it| if (it.dot == 0 and g.rules.items[it.rule].rhs.len == 0) try debugItem(g, it, out);
+            try out.writeByte('"');
+        }
+        try out.print(", /*{d}*/\n", .{i});
+    }
+    try out.writeAll("};\n");
+}
+
+fn debugRuntime(g: *const Grammar, options: Options, out: *Io.Writer) !void {
+    const level = options.debug orelse return out.writeAll("#define YYTRACE(level,...) ((void)0)\n");
+    try out.print("#define\tyydebug\t{s}\n#include \"{s}.debug\"\n", .{ level, std.fs.path.basename(options.stem) });
+    if (options.stdio) {
+        try out.writeAll("#define YYTRACE(level,...) do { if(yydebug >= (level)) printf(__VA_ARGS__); } while(0)\n#define YYDISCARD 1\n#define YYFMT(buf,fmt,val) snprintf(buf,sizeof(buf),fmt,val)\n#define YYHEX \"%.4lX\"\n");
+    } else {
+        try out.writeAll("extern int fprint(int, char*, ...);\nextern int sprint(char*, char*, ...);\n#define YYTRACE(level,...) do { if(yydebug >= (level)) fprint(2,__VA_ARGS__); } while(0)\n#define YYDISCARD 2\n#define YYFMT sprint\n#define YYHEX \"%.4lux\"\n");
+    }
+    try out.writeAll("static const int yydebugtok[]={0,1,2,");
+    var index: usize = 3;
+    for (g.symbols.items[3..]) |sym| {
+        if (sym.code == null) try out.writeAll("2,") else {
+            try out.print("{d},", .{index});
+            index += 1;
+        }
+    }
+    try out.writeAll(
+        \\};
+        \\static const char *yytokname(int token) {
+        \\    int id;
+        \\    if(token<0) return "<-1>";
+        \\    id=yytranslate(token);
+        \\    return yytoknames[id<0 ? 2 : yydebugtok[id]];
+        \\}
+        \\static const char *yystatname(int state) {
+        \\    static char fallback[24];
+        \\    if(yystates[state]) return yystates[state];
+        \\    YYFMT(fallback,"<%d>\n",state);
+        \\    return fallback;
+        \\}
+        \\
+    );
+}
+
 fn generate(m: *const Machine, options: Options, filename: Str, w: *Io.Writer) !void {
     const g = m.g;
     if (options.stdio) try w.writeAll("#include <stdio.h>\n");
@@ -787,11 +876,9 @@ fn generate(m: *const Machine, options: Options, filename: Str, w: *Io.Writer) !
         try w.print("case {d}: return {d};\n", .{ code, id });
     };
     try w.writeAll("default: return -1;\n}\n}\n");
+    try debugRuntime(g, options, w);
     if (options.argument) try w.writeAll("#define yylval yyarg->yylval\n#define yyval yyarg->yyval\n#define yyerrflag yyarg->yyerrflag\n#define yynerrs yyarg->yynerrs\n#define YYLEX() yylex(yyarg)\nint yyparse(struct Yyarg *yyarg)\n") else try w.writeAll("#define YYLEX() yylex()\nint yyparse(void)\n");
     try w.writeAll(parser_start);
-    if (options.debug) |level| if (level != 0) {
-        if (options.stdio) try w.writeAll("fprintf(stderr,\"reduce %d\\n\",yyrule);\n") else try w.writeAll("fprint(2,\"reduce %d\\n\",yyrule);\n");
-    };
     try w.writeAll("switch(yyrule) {\n");
     for (g.rules.items, 0..) |r, i| {
         if (r.action.len == 0) continue;
@@ -808,53 +895,66 @@ const parser_start =
     \\#define YYERROR goto yyrecover
     \\#define yyclearin (yychar=-1)
     \\#define yyerrok (yyerrflag=0)
-    \\    int yystates[YYMAXDEPTH]={0};
+    \\    int yystack[YYMAXDEPTH]={0};
     \\    YYSTYPE yyvalues[YYMAXDEPTH]={0};
     \\    int yytop=0, yychar=-1, yycode, yyact, yyrule;
     \\    yynerrs=yyerrflag=0;
     \\    for(;;) {
-    \\        yyact=yydefault[yystates[yytop]];
+    \\        YYTRACE(4,"char %s in %s",yytokname(yychar),yystatname(yystack[yytop]));
+    \\yynewstate:
+    \\        yyact=yydefault[yystack[yytop]];
     \\        if(!yyact) {
-    \\            if(yychar<0) { yychar=YYLEX(); if(yychar<0) yychar=0; }
+    \\            if(yychar<0) {
+    \\                yychar=YYLEX();
+    \\                YYTRACE(3,"lex " YYHEX " %s\n",(unsigned long)yychar,yytokname(yychar<=0 ? 0 : yychar));
+    \\                if(yychar<0) yychar=0;
+    \\            }
     \\            yycode=yytranslate(yychar);
-    \\            yyact=yycode<0 ? 0 : yytable[yystates[yytop]][yycode];
+    \\            yyact=yycode<0 ? 0 : yytable[yystack[yytop]][yycode];
     \\        }
     \\        if(yyact==2147483647) YYACCEPT;
     \\        if(yyact>0) {
     \\            if(++yytop>=YYMAXDEPTH) goto yyoverflow;
-    \\            yystates[yytop]=yyact;
+    \\            yystack[yytop]=yyact;
     \\            yyvalues[yytop]=yylval;
     \\            yychar=-1;
     \\            if(yyerrflag>0) yyerrflag--;
     \\            continue;
     \\        }
     \\        if(!yyact) {
-    \\            if(!yyerrflag) { yyerror("syntax error"); yynerrs++; }
+    \\            if(!yyerrflag) {
+    \\                yyerror("syntax error");
+    \\                YYTRACE(1,"%ssaw %s\n",yystatname(yystack[yytop]),yytokname(yychar));
+    \\                yynerrs++;
+    \\            }
     \\yyrecover:
     \\            if(yyerrflag==3) {
+    \\                YYTRACE(YYDISCARD,"error recovery discards %s\n",yytokname(yychar));
     \\                if(yychar<=0) YYABORT;
     \\                yychar=-1;
-    \\                continue;
+    \\                goto yynewstate;
     \\            }
     \\            yyerrflag=3;
-    \\            while((yyact=yytable[yystates[yytop]][1])<=0) {
+    \\            while((yyact=yytable[yystack[yytop]][1])<=0) {
     \\                if(yytop==0) YYABORT;
+    \\                YYTRACE(2,"error recovery pops state %d, uncovers %d\n",yystack[yytop],yystack[yytop-1]);
     \\                yytop--;
     \\            }
     \\            if(++yytop>=YYMAXDEPTH) goto yyoverflow;
-    \\            yystates[yytop]=yyact;
+    \\            yystack[yytop]=yyact;
     \\            continue;
     \\        }
     \\        yyrule=-yyact;
+    \\        YYTRACE(2,"reduce %d in:\n\t%s",yyrule,yystatname(yystack[yytop]));
     \\        if(yylength[yyrule]) yyval=yyvalues[yytop-yylength[yyrule]+1];
     \\
 ;
 const parser_end =
     \\        }
     \\        yytop-=yylength[yyrule];
-    \\        yyact=yytable[yystates[yytop]][yylhs[yyrule]];
+    \\        yyact=yytable[yystack[yytop]][yylhs[yyrule]];
     \\        if(++yytop>=YYMAXDEPTH) goto yyoverflow;
-    \\        yystates[yytop]=yyact;
+    \\        yystack[yytop]=yyact;
     \\        yyvalues[yytop]=yyval;
     \\    }
     \\yyoverflow:
@@ -889,7 +989,7 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
                     args = args[1..];
                     break :blk p;
                 } else return error.Usage;
-                if (flag == 'o') opts.path = param else if (flag == 's') opts.stem = param else opts.debug = try std.fmt.parseInt(u8, param, 10);
+                if (flag == 'o') opts.path = param else if (flag == 's') opts.stem = param else opts.debug = param;
                 break;
             },
             else => return fatal("<nil>", 1, try std.fmt.allocPrint(a, "illegal option: {c}", .{flag})),
@@ -935,11 +1035,15 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
         try declarations(&g, opts, &h.writer);
         try cwd.writeFile(io, .{ .sub_path = try std.mem.concat(a, u8, &.{ opts.stem, ".tab.h" }), .data = h.written() });
     }
-    if (opts.verbose or opts.debug != null) {
+    if (opts.verbose) {
         var log = Io.Writer.Allocating.init(a);
         try report(&m, &log.writer);
-        if (opts.verbose) try cwd.writeFile(io, .{ .sub_path = try std.mem.concat(a, u8, &.{ opts.stem, ".output" }), .data = log.written() });
-        if (opts.debug != null) try cwd.writeFile(io, .{ .sub_path = try std.mem.concat(a, u8, &.{ opts.stem, ".debug" }), .data = log.written() });
+        try cwd.writeFile(io, .{ .sub_path = try std.mem.concat(a, u8, &.{ opts.stem, ".output" }), .data = log.written() });
+    }
+    if (opts.debug != null) {
+        var log = Io.Writer.Allocating.init(a);
+        try debugFile(&m, &log.writer);
+        try cwd.writeFile(io, .{ .sub_path = try std.mem.concat(a, u8, &.{ opts.stem, ".debug" }), .data = log.written() });
     }
     if (m.sr != 0 or m.rr != 0) {
         try out.writeAll("\nconflicts: ");

@@ -16,19 +16,22 @@ def compare(grammar, args=("-d", "-S", "test.y"), execute=False):
 
         def run(command):
             result = subprocess.run([*command, *args], cwd=root, capture_output=True, timeout=10)
-            header = output = None
+            header = output = debug = None
             if result.returncode == 0:
                 header = (root / "y.tab.h").read_bytes()
+                if any(arg.startswith("-D") for arg in args):
+                    debug = (root / "y.debug").read_bytes()
                 if execute:
                     subprocess.run(["cc", "-std=c99", "y.tab.c", "-o", "parser"], cwd=root,
                                    timeout=20, check=True)
-                    output = subprocess.run(["./parser"], cwd=root, capture_output=True,
-                                            check=True, timeout=5).stdout
+                    parser = subprocess.run(["./parser"], cwd=root, capture_output=True,
+                                            check=True, timeout=5)
+                    output = parser.stdout, parser.stderr
             elif execute:
                 raise AssertionError((command, result.stderr))
-            for path in ("y.tab.c", "y.tab.h", "parser"):
+            for path in ("y.tab.c", "y.tab.h", "y.debug", "parser"):
                 (root / path).unlink(missing_ok=True)
-            return result.returncode, result.stdout, result.stderr, header, output
+            return result.returncode, result.stdout, result.stderr, header, debug, output
 
         expected = run(commands[0])
         for command in commands[1:]:
@@ -80,3 +83,44 @@ compare(prologue + "\\ToKen N 0101\n\\\\\npair: N N = answer = $N*10+$N#2;\n" + 
         execute=True)
 compare(prologue + "%0 N\n%%\ns: N N = { /* ; */ answer = $N#2*10+$N; }\n" + trailer,
         execute=True)
+
+# Compare debug token/state tables separately from verbose reports.
+for level in (0, 1, 2, 3, 4, "TRACE_LEVEL"):
+    grammar = prologue + "%token N\n%%\ns: list ; list: list N | N;\n" + trailer
+    compare(grammar.replace("int answer;", "#define TRACE_LEVEL 4\nint answer;"),
+            ("-d", "-S", "-D", str(level), "test.y"), execute=True)
+
+for body, tokens in (
+    ("%left '+'\n%%\ne: N | e '+' e | '(' e ')';", "N, '+', N"),
+    ("%%\ns: 'a' 'b' | ;", "'a', 'b'"),
+    ("%%\ns: 'a' { ; } 'b';", "'a', 'b'"),
+    ("%%\ns: N | error N;", "'x', N"),
+):
+    scanner = """
+%%
+int yylex(void) {
+    static int tokens[] = { TOKENS, 0 };
+    static int i;
+    return tokens[i++];
+}
+void yyerror(char *s) { puts(s); }
+int main(void) { return yyparse(); }
+"""
+    compare(prologue + "%token N\n" + body + scanner.replace("TOKENS", tokens),
+            ("-d", "-S", "-D4", "test.y"), execute=True)
+
+# Check state numbering and closure order on larger grammars too.
+for name in ("eqn/eqn", "pic/picy", "tpic/picy", "lex/parser", "awk/awkgram", "grap/grap"):
+    path = reference.parent.parent / "src/cmd" / (name + ".y")
+    if not path.is_file():
+        continue
+    with tempfile.TemporaryDirectory() as tmp:
+        debug = Path(tmp) / "sample.debug"
+        for command in commands:
+            subprocess.run([*command, "-s", "sample", "-D4", path], cwd=tmp,
+                           capture_output=True, check=True, timeout=15)
+            if command == commands[0]:
+                expected = debug.read_bytes()
+            else:
+                assert debug.read_bytes() == expected, (name, command)
+            debug.unlink()
