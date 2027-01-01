@@ -191,3 +191,18 @@ with tempfile.TemporaryDirectory() as tmp:
             except OSError:
                 continue
             check(b"f\nr\n,p\nw dest\nQ\n", name)
+
+    # compsub stores U+FFFF for an escape. A literal marker therefore
+    # quotes the following rune too, including a second escape marker.
+    src.write_bytes(b"aba\nbbb\nccc\n")
+    for rhs in ("\uffff1", "\uffff2", "\uffff&", "\uffffx", "\uffff", "\uffff\uffff",
+                "\\\uffff1", "\uffff\\1", "\uffff\\&", "\\\\1", "\uffffλ"):
+        check(("1s/(a)/" + rhs + "/p\n,n\nw dest\nQ\n").encode(), "src")
+
+    # getnum is shared by substitution counts, addresses and browse.
+    for count in (2147483648, 2147483649, 4294967295, 4294967296, 4294967297,
+                  4294967298, 18446744073709551618):
+        check(f"1s{count}/a/X/gp\n,n\nw dest\nQ\n".encode(), "src")
+    for cmd in ("4294967297p", "1+4294967295=", "2-4294967295p", "3+4294967295p",
+                "1b4294967297n", "1b1n\n1b4294967295"):
+        check((cmd + "\n.=\nQ\n").encode(), "src")
