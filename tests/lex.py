@@ -95,3 +95,12 @@ compare('X a\nX b\n%%\n{X} { printf("<%s>",yytext); }\n. ECHO;' + trailer,
 compare('%s ONE, TWO\n%%\n<INITIAL>a { printf("%d",ONE); BEGIN ONE; }\n'
         '<ONE>b { printf("%d",TWO); BEGIN TWO; }\n<TWO>c { BEGIN INITIAL; }\n. ECHO;' + trailer,
         "-t", scan=b"abcabc\n")
+
+# cpyact stops at the first top-level semicolon or matching closing brace.
+# A leading | or || hands the match to the next rule's action.
+compare('%%\na ECHO; ECHO;\nb { ECHO; } ECHO;\nc printf(\n  ";}%s", yytext);\n'
+        'd /* ; }\n */ putchar(\';\');\ne ||\nf \n |\ng printf("[%s]",yytext);\n'
+        'h if (1) { ECHO; } ECHO;\ni \n ECHO;\n. ECHO;' + trailer,
+        "-t", scan=b"abcdefghi!\n")
+for action in ("ECHO", "/* open", 'printf("open', 'printf(\n "open\n', "putchar('a\n"):
+    compare("%%\na " + action)

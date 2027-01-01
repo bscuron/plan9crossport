@@ -67,12 +67,14 @@ const Context = struct {
     }
 };
 const Rule = struct { re: regex.Regex, start: usize, states: u64, bol: bool, trailing: bool, action: Str };
-// Track braces while ignoring C strings and block comments.
-pub const Braces = struct {
+// cpyact accepts either a compound statement or a single statement.
+const Action = struct {
+    started: bool = false,
+    shared: bool = false,
     depth: i32 = 0,
     comment: bool = false,
     quote: u8 = 0,
-    pub fn scan(b: *Braces, s: Str) ?usize {
+    fn scan(b: *Action, s: Str) ?usize {
         var i: usize = 0;
         while (i < s.len) : (i += 1) {
             const c = s[i];
@@ -87,7 +89,13 @@ pub const Braces = struct {
                 if (c == '\\') i += 1 else if (c == b.quote) b.quote = 0;
                 continue;
             }
-            if (starts(s[i..], "//")) break;
+            if (has(" \t", c)) continue;
+            if (!b.started and c == '|') {
+                b.shared = true;
+                return i;
+            }
+            b.started = true;
+            if (c == ';' and b.depth == 0) return i;
             if (starts(s[i..], "/*")) {
                 b.comment = true;
                 i += 1;
@@ -461,33 +469,41 @@ const Generator = struct {
                 if (!quote and c == ']') cls = false;
                 if (!cls and !quote and has(" \t", c)) break;
             }
-            var action = std.mem.trim(u8, line[i..], " \t");
-            if (starts(action, "{")) {
-                var braces = Braces{};
-                if (braces.scan(action) == null) {
-                    var more = Io.Writer.Allocating.init(g.a);
-                    try more.writer.writeAll(action);
-                    var previous = action;
-                    while (lines.next()) |part| {
-                        if (braces.quote != 0 and !std.mem.endsWith(u8, previous, "\\")) return error.UnterminatedQuote;
-                        g.line += 1;
-                        previous = part;
-                        try more.writer.print("\n{s}", .{part});
-                        if (braces.scan(part) != null) break;
-                    } else {
-                        if (braces.comment) return error.IncompleteComment;
-                        if (braces.quote != 0) return error.IncompleteQuote;
-                        return error.IncompleteAction;
+            const opening = g.line;
+            var action: Str = "";
+            if (i < line.len) {
+                var state = Action{};
+                var part = line[i + 1 ..];
+                var more = Io.Writer.Allocating.init(g.a);
+                while (true) {
+                    if (state.scan(part)) |end| {
+                        if (state.shared) {
+                            action = "|";
+                        } else if (opening == g.line) {
+                            action = part[0 .. end + 1];
+                        } else {
+                            try more.writer.writeAll(part[0 .. end + 1]);
+                            action = more.written();
+                        }
+                        break;
                     }
-                    action = more.written();
+                    const next = lines.next() orelse {
+                        if (state.comment) return error.IncompleteComment;
+                        if (state.quote != 0) return error.IncompleteQuote;
+                        return error.IncompleteAction;
+                    };
+                    if (state.quote != 0) return error.UnterminatedQuote;
+                    try more.writer.print("{s}\n", .{part});
+                    g.line += 1;
+                    part = std.mem.trimEnd(u8, next, "\r");
                 }
             }
             // Pattern diagnostics refer to the opening line even when
             // collecting the action consumed more physical lines.
-            const continuation = std.mem.countScalar(u8, action, '\n');
-            g.line -= continuation;
+            const last = g.line;
+            g.line = opening;
             try g.rule(line[0..i], action);
-            g.line += continuation;
+            g.line = last;
         }
         if (embedded) return error.PrematureEof;
         if (section == 0) return error.NoRules;
