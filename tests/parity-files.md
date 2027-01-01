@@ -1024,3 +1024,12 @@ with fssetroot. Walk dir to fid 0 and replace the root with that fid.
 The C client issues no clunk for the replaced root and immediately reuses
 fid 1 to walk sub. Closing sub and unmounting clunk 1 then 0. A separate
 loopback test verifies that a borrowed session root survives mux cleanup.
+
+### lib9pclient version negotiation
+
+Run C fsinit against a private socket pair and return 9P2000.u at msize
+8192. Call fsversion with msize 4096 and an eight-byte buffer containing
+9Pext. Reply with 9P-extension at msize 2048. C returns 2048 and leaves
+9P-exte followed by a NUL in the buffer. Reuse the buffer at msize 1024
+and return Rerror. The buffer remains unchanged. Each version request
+uses NOTAG, then fsattach and fsclose both use tag zero.
