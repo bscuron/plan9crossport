@@ -36,19 +36,27 @@ for svc in local plumb acme; do retry test -S "$NAMESPACE/$svc"; done
 printf 'αβγ\n' | "$bin/netfileput" local message
 # A batch-only service alongside the posted 9P server. Keep the editor
 # isolated from the host's real SSH configuration.
+printf 'remote body' >"$NAMESPACE/message"
 cat >"$NAMESPACE/sftp" <<'SFTP'
 #!/bin/sh
 test "$3" = fixture || exit 1
-while read -r action remote localpath; do
+while read -r action src dst; do
     case "$action" in
     -cd) echo 'is not a directory' >&2 ;;
-    -get) echo 'remote body' >"$localpath" ;;
+    -get) test "$src" = /message && /bin/cat "$NAMESPACE/message" >"$dst" || exit 1 ;;
+    -put)
+        test "$dst" = /message || exit 1
+        if test -f "$NAMESPACE/deny"; then
+            echo "Permission denied" >&2
+        else
+            /bin/cat "$src" >"$NAMESPACE/message" || exit 1
+        fi ;;
     *) exit 1 ;;
     esac
 done
 SFTP
 chmod 700 "$NAMESPACE/sftp"
-PATH="$NAMESPACE" "$bin/Netfiles" -D >"$NAMESPACE/netfiles.log" &
+PATH="$NAMESPACE" "$bin/Netfiles" -D >"$NAMESPACE/netfiles.log" 2>"$NAMESPACE/netfiles.err" &
 pids="$! $pids"
 retry "$bin/plumb" -d netfileedit -a 'addr=#1,#2' /n/local/message 2>"$NAMESPACE/startup.log" || { cat "$NAMESPACE/startup.log" >&2; exit 1; }
 locate(){
@@ -133,14 +141,44 @@ if test -n "${2:-}"; then
     "$bin/plumb" -d netfileedit -a 'addr=#1,#2' '/n/local/a Del b'
     retry read_equals rdsel r
     test "$("$bin/9p" read acme/index | grep -c '/n/local/a Del b ')" -eq 1
+    printf 'delete\n' | "$bin/9p" write "acme/$id/ctl"
+    "$bin/plumb" -d netfileedit /n/fixture/message
+    retry locate /n/fixture/message
+    retry read_equals body 'remote body'
+    # The fake service rejects the first Put. The dirty flag and
+    # spelling of the edited tag must survive until a successful retry.
+    printf 'name /n/fixture/./message\n' | "$bin/9p" write "acme/$id/ctl"
+    printf ' edited α' | "$bin/9p" write "acme/$id/body"
+    tag=$("$bin/9p" read "acme/$id/tag")
+    put=${tag%%Put*}
+    touch "$NAMESPACE/deny"
+    "$2" acme "$((18+9*${#put}))" "$tag_y"
+    retry grep -q 'PutFailed' "$NAMESPACE/netfiles.err"
+    read_equals body 'remote body edited α'
+    test "$(cat "$NAMESPACE/message")" = 'remote body'
+    dirty(){ test "$("$bin/9p" read "acme/$id/ctl" | awk '{print $5}')" = "$1"; }
+    dirty 1
+    read_equals tag "$tag"
+    rm "$NAMESPACE/deny"
+    "$2" acme "$((18+9*${#put}))" "$tag_y"
+    retry dirty 0
+    "$bin/9p" read "acme/$id/tag" | grep -q '^/n/fixture/message '
+    test "$(cat "$NAMESPACE/message")" = 'remote body edited α'
+    printf 'remote update' >"$NAMESPACE/message"
+    printf 'name /n/fixture/./message\n' | "$bin/9p" write "acme/$id/ctl"
+    tag=$("$bin/9p" read "acme/$id/tag")
+    get=${tag%%Get*}
+    "$2" acme "$((18+9*${#get}))" "$tag_y"
+    retry read_equals body 'remote update'
+    retry dirty 0
+    "$bin/9p" read "acme/$id/tag" | grep -q '^/n/fixture/message '
 fi
 "$bin/plumb" -d netfileedit /n/local
 retry locate /n/local/
 "$bin/9p" read "acme/$id/body" | grep -q message
 if test -z "${2:-}"; then
     test "$("$bin/9p" read acme/index | grep -c '/n/local/message ')" -eq 1
+    "$bin/plumb" -d netfileedit /n/fixture/message
+    retry locate /n/fixture/message
+    retry read_equals body 'remote body'
 fi
-
-"$bin/plumb" -d netfileedit /n/fixture/message
-retry locate /n/fixture/message
-retry read_equals body 'remote body'
