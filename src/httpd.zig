@@ -764,6 +764,36 @@ pub const HConnect = struct {
         try c.send(reply.written());
     }
 
+    pub fn redirected(c: *HConnect, how: Str, uri: Str) !void {
+        const req = if (c.req) |*r| r else return error.NoRequest;
+        if (std.mem.findAny(u8, how, "\r\n") != null) return error.InvalidStatus;
+        var buf: [Hio.size - 1]u8 = undefined;
+        const reply = try redirectFrom(c.allocator, c.head.host orelse "", req.uri, uri, &buf);
+        defer c.allocator.free(reply.location);
+        var out = Io.Writer.Allocating.init(c.allocator);
+        defer out.deinit();
+        try redirectReply(&out.writer, c.reqtime, how, reply, c.connection(), std.mem.eql(u8, req.meth, "HEAD"));
+        try c.send(out.written());
+    }
+
+    pub fn moved(c: *HConnect, uri: Str) !void {
+        return c.redirected("301 Moved Permanently", uri);
+    }
+
+    pub fn unallowed(c: *HConnect, allowed: Str) !void {
+        const req = if (c.req) |*r| r else return error.NoRequest;
+        if (std.mem.findAny(u8, allowed, "\r\n") != null) return error.InvalidMethod;
+        var buf: [Hio.size - 1]u8 = undefined;
+        const html = methodBody(&buf, req.meth, req.uri);
+        var out = Io.Writer.Allocating.init(c.allocator);
+        defer out.deinit();
+        try out.writer.writeAll("HTTP/1.1 405 Method Not Allowed\r\nDate: ");
+        try hdatefmt(&out.writer, c.reqtime);
+        try out.writer.print("\r\nServer: Plan9\r\nContent-Type: text/html\r\nAllow: {s}\r\nContent-Length: {d}\r\n{s}\r\n", .{ allowed, html.len, c.connection() });
+        if (!std.mem.eql(u8, req.meth, "HEAD")) try out.writer.writeAll(html);
+        try c.send(out.written());
+    }
+
     pub fn requestAllocator(c: *HConnect) !Alloc {
         return if (c.req) |*req| req.arena.allocator() else error.NoRequest;
     }
@@ -997,25 +1027,26 @@ fn redirectHost(req: *const Request) !Str {
 const Redirect = struct { location: Str, body: Str };
 
 fn redirect(a: Alloc, req: *const Request, uri: Str, buf: *[Hio.size - 1]u8) !Redirect {
+    const host = try std.ascii.allocLowerString(a, try redirectHost(req));
+    defer a.free(host);
+    const path = try diagnosticPath(a, req);
+    defer a.free(path);
+    return redirectFrom(a, host, path, uri, buf);
+}
+
+fn redirectFrom(a: Alloc, host: Str, path: Str, uri: Str, buf: *[Hio.size - 1]u8) !Redirect {
     if (std.mem.findAny(u8, uri, "\r\n") != null) return error.InvalidLocation;
     var location = Io.Writer.Allocating.init(a);
     errdefer location.deinit();
     // redirected.c treats any colon as a complete URI. For a relative
     // destination, normalize only the request path and preserve the suffix.
     const absolute = std.mem.findScalar(u8, uri, ':') != null;
-    if (!absolute) {
-        const host = try redirectHost(req);
-        if (host.len != 0) {
-            try location.writer.writeAll("http://");
-            const lower = try std.ascii.allocLowerString(a, host);
-            defer a.free(lower);
-            try hurlfmt(&location.writer, lower);
-        }
+    if (!absolute and host.len != 0) {
+        try location.writer.writeAll("http://");
+        try hurlfmt(&location.writer, host);
     }
     const start = location.writer.end;
     if (!absolute and !std.mem.startsWith(u8, uri, "/")) {
-        const path = try diagnosticPath(a, req);
-        defer a.free(path);
         const slash = std.mem.findScalarLast(u8, path, '/').?;
         try hurlfmt(&location.writer, path[0 .. slash + 1]);
     }
@@ -1044,13 +1075,17 @@ pub fn hredirected(out: *Io.Writer, req: *const Request, a: Alloc, stamp: u32, h
     var buf: [Hio.size - 1]u8 = undefined;
     const reply = try redirect(a, req, uri, &buf);
     defer a.free(reply.location);
+    try redirectReply(out, stamp, how, reply, connectionLine(req), req.head.method == .HEAD);
+    try out.flush();
+}
+
+fn redirectReply(out: *Io.Writer, stamp: u32, how: Str, reply: Redirect, connection: Str, head_only: bool) !void {
     try out.print("HTTP/1.1 {s}\r\nDate: ", .{how});
     try hdatefmt(out, stamp);
     try out.print("\r\nServer: Plan9\r\nContent-type: text/html\r\nContent-Length: {d}\r\nLocation: {s}\r\n", .{ reply.body.len, reply.location });
-    try out.writeAll(connectionLine(req));
+    try out.writeAll(connection);
     try out.writeAll("\r\n");
-    if (req.head.method != .HEAD) try out.writeAll(reply.body);
-    try out.flush();
+    if (!head_only) try out.writeAll(reply.body);
 }
 
 pub fn hmoved(req: *Request, a: Alloc, uri: Str) !void {
@@ -1095,7 +1130,7 @@ fn absolutePath(a: Alloc, target: Str) !Str {
 fn methodBody(buf: *[Hio.size - 1]u8, method: Str, path: Str) Str {
     var w = Io.Writer.fixed(buf);
     w.print("<head><title>Method Not Allowed</title></head>\r\n" ++
-        "<body><h1>Method Not Allowed</h1>\r\nYou can't {s} on <a href=\"", .{method}) catch unreachable;
+        "<body><h1>Method Not Allowed</h1>\r\nYou can't {s} on <a href=\"", .{method}) catch return truncatedBody(&w);
     // Keep decoded quotes inside the href attribute.
     var parts = std.mem.splitScalar(u8, path, '"');
     while (parts.next()) |part| {
@@ -1864,4 +1899,52 @@ test "libhttpd MIME boundaries use Plan 9 srand and nrand" {
     try t.expectEqual(31, boundary.len);
     try t.expectEqualStrings("upas-", boundary[0..5]);
     for (boundary[5..]) |ch| try t.expect(std.ascii.isLower(ch));
+}
+
+test "libhttpd HConnect redirects and method replies use the parsed request and flush" {
+    const t = std.testing;
+    var reader = Io.Reader.fixed("GET /a/b?q HTTP/1.0\r\n\r\nHEAD /a/b HTTP/1.1\r\nHost: example\r\nConnection: close\r\n\r\n");
+    var buf: [1024]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var c = HConnect.init(t.allocator, &reader, &out);
+    defer c.deinit();
+    c.domain = "Local";
+    try t.expectError(error.NoRequest, c.moved("x"));
+    try c.parseReq(0);
+    try c.parseHeaders();
+    try t.expectError(error.InvalidLocation, c.moved("x\n"));
+    try c.moved("n e%");
+    try t.expectEqualStrings("HTTP/1.1 301 Moved Permanently\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nServer: Plan9\r\n" ++
+        "Content-type: text/html\r\nContent-Length: 141\r\nLocation: http://Local/a/n%20e%25\r\nConnection: Keep-Alive\r\n\r\n" ++
+        "<head><title>Redirection</title></head>\r\n<body><h1>Redirection</h1>\r\nYour selection can be found <a href=\"/a/n%20e%25\"> here</a>.<p></body>\r\n", out.buffered());
+    try c.cleanup();
+    out.end = 0;
+    try c.parseReq(0);
+    try c.parseHeaders();
+    try t.expectError(error.InvalidStatus, c.redirected("302\r", "/"));
+    try c.redirected("302 Found", "https://other/a");
+    try t.expectEqualStrings("HTTP/1.1 302 Found\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nServer: Plan9\r\n" ++
+        "Content-type: text/html\r\nContent-Length: 145\r\nLocation: https://other/a\r\nConnection: close\r\n\r\n", out.buffered());
+}
+
+test "libhttpd HConnect method reply preserves arbitrary verbs and suppresses HEAD body" {
+    const t = std.testing;
+    var reader = Io.Reader.fixed("PATCH /a/b HTTP/1.1\r\nHost: example\r\n\r\nHEAD /a/b HTTP/1.1\r\nHost: example\r\n\r\n");
+    var buf: [1024]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var c = HConnect.init(t.allocator, &reader, &out);
+    defer c.deinit();
+    try t.expectError(error.NoRequest, c.unallowed("GET"));
+    const prefix = "HTTP/1.1 405 Method Not Allowed\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nServer: Plan9\r\nContent-Type: text/html\r\nAllow: GET, HEAD\r\nContent-Length: ";
+    try c.parseReq(0);
+    try c.parseHeaders();
+    try t.expectError(error.InvalidMethod, c.unallowed("GET\r"));
+    try c.unallowed("GET, HEAD");
+    try t.expectEqualStrings(prefix ++ "139\r\n\r\n<head><title>Method Not Allowed</title></head>\r\n<body><h1>Method Not Allowed</h1>\r\nYou can't PATCH on <a href=\"/a/b\"> here</a>.<p></body>\r\n", out.buffered());
+    try c.cleanup();
+    out.end = 0;
+    try c.parseReq(0);
+    try c.parseHeaders();
+    try c.unallowed("GET, HEAD");
+    try t.expectEqualStrings(prefix ++ "138\r\n\r\n", out.buffered());
 }
