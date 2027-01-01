@@ -336,7 +336,8 @@ const Parser = struct {
                     return x;
                 }
                 if (eq(t.text, "$")) return p.node(.{ .kind = .field, .x = try p.expr(13) });
-                if (oneOf(t.text, &.{ "-", "+", "!", "++", "--" })) return p.node(.{ .kind = .unary, .text = t.text, .x = try p.expr(10) });
+                if (eq(t.text, "+")) return p.expr(10);
+                if (oneOf(t.text, &.{ "-", "!", "++", "--" })) return p.node(.{ .kind = .unary, .text = t.text, .x = try p.expr(10) });
             },
             else => {},
         }

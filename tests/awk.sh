@@ -70,6 +70,20 @@ compare '{print ARGV[1],x,FILENAME,NR,FNR}' x=3
 compare 'BEGIN{getline x;print x,(x==1),FILENAME,NR,FNR;getline;print $0,($0==2)}'
 compare 'BEGIN{getline x < ARGV[1];print x,(x==1),FILENAME,NR,FNR}' "$tmp/inputs"
 
+# getfval marks mutable numeric strings without discarding their text.
+compare 'BEGIN{getline x;print (x==1),x+1,(x==1),x}'
+compare 'BEGIN{x="01";print +x,(x==1),int(x),(x==1),x}'
+compare 'BEGIN{x="0";print !x,x+1,!x;x="01x";print x+0,(x==1)}'
+compare 'BEGIN{x="01";y+=x;print y,(x==1),x;x="02";print -x,(x==2)}'
+compare 'BEGIN{a[1]="01";print a[1]+1,(a[1]==1);$1="01";print $1+1,($1==1)}'
+compare 'BEGIN{x="01";print sprintf("%s",x),(x==1),sprintf("%d",x),(x==1)}'
+compare 'BEGIN{x="02";print sprintf("%*s",x,"a"),(x==2)}'
+compare 'BEGIN{x="01";z=substr("",x);print (x==1);z=substr("abc",x);print z,(x==1)}'
+compare 'BEGIN{x="01";z=substr("abcdef",x,x=3);print z,x;print atan2(x,x=1)}'
+compare '{x="01";print $x,(x==1);x="1abc";print $x}'
+printf '01\n01x\n1e-500\n0x10\n1_0\n0x01p0\n01\r\n\01301\n 01 \n 01\014\n-0\n0\n0x01\nNaN\nInf\n-Inf\n' >"$tmp/inputs"
+compare '{print ($0==1),($0==0),$0+0,($0==1),($0==0)}'
+
 # Field splitting saves FS at read time. A later update affects split()
 # immediately, while assigning or substituting $0 uses the saved value.
 printf 'x:y z\nx:y z\n' >"$tmp/inputs"
