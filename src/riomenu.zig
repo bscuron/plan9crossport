@@ -61,9 +61,9 @@ pub const Menu = struct {
     row: u32,
     ascent: u32,
     widths: [256]u16,
-    last: [2]usize = .{ 0, 0 },
+    last: *[2]usize,
 
-    pub fn init(w: *Window, a: std.mem.Allocator, preferred: *?Str) !Menu {
+    pub fn init(w: *Window, a: std.mem.Allocator, preferred: *?Str, last: *[2]usize) !Menu {
         const q = X.Query{ .w = w, .a = a };
         const name = try choose(q, preferred);
         try w.request(45, 0, &.{ w.id + 2, @intCast(name.len) }, name);
@@ -84,7 +84,7 @@ pub const Menu = struct {
             .chars = r.data[metrics..][0 .. count * 12],
         };
         const fallback = font.advance(X.half(r.data, 12)) orelse 0;
-        var menu = Menu{ .w = w, .ascent = @intCast(ascent), .row = @intCast(row), .widths = undefined };
+        var menu = Menu{ .w = w, .last = last, .ascent = @intCast(ascent), .row = @intCast(row), .widths = undefined };
         for (&menu.widths, 0..) |*advance, i| advance.* = font.advance(i) orelse fallback;
         try w.request(2, 0, &.{ w.id, 522 | (1 << 11), 0xe9ffe9, 0x88cc88, 1, 1 << 15 }, "");
         try w.request(12, 0, &.{ w.id, 16, 2 }, "");
@@ -219,7 +219,8 @@ pub const Menu = struct {
 test "menu release outside or below cancels" {
     var w: Window = undefined;
     w.root_height = 600;
-    var menu = Menu{ .w = &w, .row = 16, .ascent = 12, .widths = @splat(9) };
+    var last = [2]usize{ 0, 0 };
+    var menu = Menu{ .w = &w, .last = &last, .row = 16, .ascent = 12, .widths = @splat(9) };
     menu.start(3, 1);
     try std.testing.expectEqual(5, menu.n);
     try std.testing.expectEqual(67, menu.width);
@@ -236,7 +237,8 @@ test "menu release outside or below cancels" {
 test "desktop menu retains every row on a short screen" {
     var w: Window = undefined;
     w.root_height = 96;
-    var menu = Menu{ .w = &w, .row = 16, .ascent = 12, .widths = @splat(9) };
+    var last = [2]usize{ 0, 0 };
+    var menu = Menu{ .w = &w, .last = &last, .row = 16, .ascent = 12, .widths = @splat(9) };
     menu.start(2, 8);
     try std.testing.expectEqual(8, menu.n);
     menu.y = -32;

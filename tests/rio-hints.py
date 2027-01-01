@@ -96,7 +96,7 @@ def exercise(manager, kind=None):
     size = "160x96" if kind == "small" else "1280x800"
     if kind == "duplicates":
         size = "1280x2304"
-    with fixture["private_display"](Path(os.environ["PLAN9"]), second=kind in ("multinew", "multigrab", "multipull"), size=size) as (s, env, cwd):
+    with fixture["private_display"](Path(os.environ["PLAN9"]), second=kind in ("multinew", "multigrab", "multipull", "multirestore"), size=size) as (s, env, cwd):
         src = cwd / "hints.c"
         src.write_text(client)
         sp.run(["cc", "-I/usr/X11R6/include", str(src), "-L/usr/X11R6/lib", "-lX11",
@@ -261,7 +261,7 @@ def exercise(manager, kind=None):
                     s.xt.XTestFakeKeyEvent(s.display, code, 1, C.c_ulong(10))
                 assert menu(2, 60, 40) == (0, 40, -483, 32, 643, 16)
                 return
-            if kind in ("multinew", "multigrab", "multipull"):
+            if kind in ("multinew", "multigrab", "multipull", "multirestore"):
                 s.x.XRootWindow.restype = C.c_ulong
                 roots = [s.x.XRootWindow(s.display, i) for i in range(2)]
                 command = ('echo "$DISPLAY" >where; read kind dest <next; '
@@ -293,6 +293,45 @@ def exercise(manager, kind=None):
                     time.sleep(.3)
                     assert (cwd/"where").read_text().strip() == f"{env['DISPLAY']}.{screen}"
                     return w
+                if kind == "multirestore":
+                    a = launch(1, "icon")
+                    b = launch(0, "icon")
+                    c = launch(1, "icon")
+                    x, d = s.x, s.display
+
+                    def restore(screen, client, width, height, first=False):
+                        warp(screen, 420, 300)
+                        s.button(3, True)
+                        if first:
+                            warp(screen, 420, 396)
+                        root, child = C.c_ulong(), C.c_ulong()
+                        pos = [C.c_int() for _ in range(4)]
+                        buttons = C.c_uint()
+                        assert x.XQueryPointer(d, roots[screen], C.byref(root), C.byref(child),
+                                                *(C.byref(v) for v in pos), C.byref(buttons))
+                        geom = [C.c_int() for _ in range(6)]
+                        assert x.XGetGeometry(d, child, C.byref(root), *(C.byref(v) for v in geom))
+                        # The pointer starts on New, then on row 6 even
+                        # after the next menu opens on a different screen.
+                        top = 292 if first else 196
+                        assert [v.value for v in geom[1:4]] == [top, width, height]
+                        s.button(3, False)
+                        time.sleep(.3)
+                        assert focus() == client and dimensions(client)[1]
+
+                    # Initially C,B,A. Hiding B again makes it B,C,A.
+                    restore(0, b, 67, 128, first=True)
+                    x.XIconifyWindow(d, int(b, 0), 0)
+                    x.XSync(d, 0)
+                    time.sleep(.3)
+                    assert not dimensions(b)[1]
+                    x.XSetIconName(d, int(c, 0), b"changed-title:ignored")
+                    x.XSync(d, 0)
+                    time.sleep(.3)
+                    restore(1, c, 121, 128)
+                    restore(0, a, 67, 112)
+                    assert not dimensions(b)[1]
+                    return
                 a = launch(1, "App")
                 if kind == "multigrab":
                     b = launch(1, "App")
@@ -1112,5 +1151,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("duplicates", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("duplicates", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multirestore", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)
