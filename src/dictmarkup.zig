@@ -73,6 +73,7 @@ fn websterName(text: *Str, end: u8) Str {
 }
 
 const State = struct {
+    program: Str,
     webster: bool,
     hidden: bool,
     pending: ?u21 = null,
@@ -88,7 +89,7 @@ const State = struct {
         var buf: [999]u8 = undefined;
         var message = std.Io.Writer.fixed(&buf);
         message.print("{s} {d} {d} {f}", .{ kind, off, s.size, utf.fmtString(value) }) catch {};
-        std.debug.print("dict: {f}\n", .{utf.fmtString(message.buffered())});
+        std.debug.print("{s}: {f}\n", .{ s.program, utf.fmtString(message.buffered()) });
     }
 
     fn flush(s: *State, p: anytype) !void {
@@ -119,7 +120,7 @@ const State = struct {
     fn translate(s: *State, table: Table, open: bool) void {
         if (open) {
             if (s.depth == s.stack.len) {
-                if (s.offset != null) std.debug.print("dict: translation stack overflow\n", .{});
+                if (s.offset != null) std.debug.print("{s}: translation stack overflow\n", .{s.program});
                 return;
             }
             s.stack[s.depth] = s.table;
@@ -128,7 +129,7 @@ const State = struct {
         } else if (s.depth != 0) {
             s.depth -= 1;
             s.table = s.stack[s.depth];
-        } else if (s.offset != null) std.debug.print("dict: translation stack underflow\n", .{});
+        } else if (s.offset != null) std.debug.print("{s}: translation stack underflow\n", .{s.program});
     }
 
     fn status(s: *State, p: anytype, name: Str) !void {
@@ -238,7 +239,7 @@ pub fn print(p: anytype, entry: Str, cmd: u8, webster: bool) !void {
         return;
     }
     const head = cmd == 'h';
-    var s = State{ .webster = webster, .hidden = head, .offset = p.debug_offset, .size = entry.len };
+    var s = State{ .program = p.program, .webster = webster, .hidden = head, .offset = p.debug_offset, .size = entry.len };
     var text = entry;
     while (text.len != 0) {
         const raw = text[0] & 0x7f;

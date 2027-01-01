@@ -104,7 +104,7 @@ fn paperback(p: anytype, entry: Str, head: bool) !void {
                 .font => {},
             }
         } else if (!state.hidden) {
-            if (p.debug_offset) |offset| std.debug.print("dict: tag {d} {d} {f}\n", .{ offset, entry.len, utf.fmtString(name) });
+            if (p.debug_offset) |offset| std.debug.print("{s}: tag {d} {d} {f}\n", .{ p.program, offset, entry.len, utf.fmtString(name) });
         }
     }
     // pcollprintentry leaves the final pending rune (usually a line
