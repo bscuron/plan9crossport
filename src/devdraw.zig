@@ -125,6 +125,7 @@ fn drawError(err: anyerror) Str {
         error.ReadOutside => "readimage outside image",
         error.WriteOutside => "writeimage outside image",
         error.BadWriteImage => "bad writeimage call",
+        error.BadReadImage => "bad readimage call",
         error.DisplayFont => "can't use display as font",
         error.WindowFont => "can't use window as font",
         error.BadFontSize => "bad font size (4096 chars max)",
@@ -728,27 +729,63 @@ pub const Device = struct {
         }
         return null;
     }
+    const PackedTransfer = struct { stack: *Stack, area: Rect };
+    // Aligned clear layers share the screen's edge bytes. Unloads read
+    // those whole bytes and compressed loads replace them, including
+    // neighboring pixels outside the window.
+    fn packedScreen(d: *Device, id: StorageId, area: Rect) ?PackedTransfer {
+        var view = d.views.get(id) orelse return null;
+        var physical = area;
+        while (view.window.clear and view.window.byteAligned()) {
+            const stack = d.screens.getPtr(view.screen).?;
+            physical = draw.rectaddpt(physical, view.window.delta());
+            if (!draw.rectinrect(physical, stack.state.image.r)) return null;
+            view = stack.parent orelse {
+                d.syncStack(stack, .expose);
+                return .{ .stack = stack, .area = physical };
+            };
+        }
+        return null;
+    }
     fn transfer(d: *Device, r: *Io.Reader, op: u8) !void {
         const id = try number(r);
         const im = try d.drawable(id);
         const area = try rectangle(r);
         try imageRect(area);
         if (!draw.rectinrect(area, im.r)) return if (op == 'r') error.ReadOutside else error.WriteOutside;
+        const resolved = try d.resolve(id);
+        const screen = if (im.depth < 8) d.packedScreen(resolved, area) else null;
+        const storage_image = if (screen) |s| s.stack.state.image else im;
+        const region = if (screen) |s| s.area else area;
         if (op == 'r') {
-            const n = draw.bytesperline(area, im.depth) * @as(usize, @intCast(draw.Dy(area)));
+            // The client bounds its reply by the logical stride, but
+            // memunload returns the physical length after translation.
+            const stride = draw.bytesperline(region, im.depth);
+            if (stride > draw.bytesperline(area, im.depth)) {
+                d.discardReply();
+                return error.BadReadImage;
+            }
+            const n = stride * @as(usize, @intCast(draw.Dy(area)));
             const bytes = try d.newReply(n);
             errdefer d.discardReply();
-            _ = try mem.unloadmemimage(im, area, bytes);
-            if (d.views.get(try d.resolve(id))) |v| d.saveSource(v, area, true);
+            _ = try mem.unloadmemimage(storage_image, region, bytes);
+            if (screen == null) {
+                if (d.views.get(resolved)) |v| d.saveSource(v, area, true);
+            }
         } else {
-            const resolved = try d.resolve(id);
             const clip = d.loadClip(resolved);
             var temp: ?Image = if (clip != null) try Image.init(d.a, area, im.chan) else null;
             defer if (temp) |*tmp| tmp.deinit();
-            const target = temp orelse im;
-            const load = if (op == 'y') mem.loadmemimage(target, area, r.buffered()) else mem.cloadmemimage(target, area, r.buffered());
+            const target = temp orelse storage_image;
+            const load = if (op == 'y') mem.loadmemimage(target, region, r.buffered()) else mem.cloadmemimage(target, region, r.buffered());
             const consumed = load catch return error.BadWriteImage;
             r.toss(consumed);
+            if (screen) |s| {
+                d.syncStack(s.stack, .capture);
+                d.syncPeers(s.stack);
+                if (d.x11) d.windowChanged(d.views.get(resolved).?.screen);
+                return;
+            }
             if (clip) |bounds| {
                 var dst = im;
                 dst.clipr = bounds;
