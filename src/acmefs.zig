@@ -2356,9 +2356,10 @@ const Session = struct {
     }
     fn read(s: *Session, f: *Fid, t: *const Msg) !Str {
         const buf = s.buf[0..@min(t.count, s.limit - 11)];
-        if (buf.len == 0) return "";
         const h = s.h;
         const n = f.node;
+        // Even a zero-count QWdata read collapses addr to its start.
+        if (buf.len == 0 and n.kind != .data and n.kind != .xdata) return "";
         if (n.directory()) return f.dir.read(t.offset, buf, Listing{ .h = h, .node = n }, Listing.generate);
         if (n.kind == .cons or n.kind == .label) return "";
         if (n.kind == .log) {
@@ -2389,7 +2390,7 @@ const Session = struct {
             return s.reply.items;
         }
         const w = h.get(n.id) orelse return error.Deleted;
-        if (n.kind == .body or n.kind == .addr or n.kind == .data or n.kind == .xdata) {
+        if (n.kind == .body or n.kind == .addr) {
             if (h.editor) |v| v.commitTyping(w, 'F');
         }
         const body = w.doc.body.items;
@@ -2407,7 +2408,19 @@ const Session = struct {
             },
             .data, .xdata => {
                 const range = try w.dataAddress(false);
-                const end = if (n.kind == .data) body.len else range.end;
+                // xfidread passes the old file length to xfidruneread
+                // before it commits typing. The port already has those
+                // runes in the body, possibly in the middle of the file.
+                var file_end = body.len;
+                if (h.editor) |v| {
+                    if (v.hasTyping(w)) {
+                        const typed = v.typed.?;
+                        for (0..runes(body[typed.cache_start..typed.caret])) |_| file_end = previous(body, file_end);
+                        if (range.start > file_end) return error.Address;
+                    }
+                    v.commitTyping(w, 'F');
+                }
+                const end = if (n.kind == .data) file_end else range.end;
                 const text = body[range.start..end];
                 var len = @min(buf.len, text.len);
                 while (len != 0 and len < text.len and (text[len] & 0xc0) == 0x80) len -= 1;
@@ -14594,6 +14607,50 @@ test "Acme clean preserves the pending typing menu until a click or a body read"
     w.events.clearRetainingCapacity();
     try w.control(&h, "clean");
     try t.expectEqualStrings("Fd15 25 0 0 \nFi15 16 0 1 |\n", w.events.items);
+}
+
+test "Acme 9P data and xdata advance only by complete runes on short reads" {
+    const t = std.testing;
+    var h = Host{ .io = t.io, .a = t.allocator, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("");
+    try w.write(&h, .body, "λa🦊βz");
+    var s = Session{ .h = &h };
+    defer s.reset();
+    for ([_]Kind{ .data, .xdata }) |kind| {
+        var fid = Fid{ .node = .{ .kind = kind, .id = w.id } };
+        try w.write(&h, .addr, "#0,#3");
+        for ([_]u32{ 0, 1, 4, 3, 4, 3 }, [_]Str{ "", "", "λa", "", "🦊", if (kind == .data) "βz" else "" }) |size, expected| {
+            const before = w.address().start;
+            try t.expectEqualStrings(expected, try s.read(&fid, &.{ .kind = .Tread, .count = size, .offset = 333 }));
+            const at = before + expected.len;
+            try t.expectEqual(Range{ .start = at, .end = if (kind == .data) at else 7 }, w.address());
+        }
+    }
+}
+
+test "Acme 9P data reads retain the precommit rune count for the first read" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    h.editor = &v;
+    var s = Session{ .h = &h };
+    defer s.reset();
+    for ([_]bool{ false, true }) |at_end| {
+        const w = try v.newWindow();
+        try w.replace(&h, zero, "λa🦊βz");
+        if (!at_end) w.dot = zero;
+        for ("abc") |ch| try v.key(ch);
+        var fid = Fid{ .node = .{ .kind = .data, .id = w.id } };
+        const request = Msg{ .kind = .Tread, .count = 48 };
+        try t.expectEqualStrings(if (at_end) "λa🦊βz" else "abcλa", try s.read(&fid, &request));
+        try t.expectEqualStrings(if (at_end) "abc" else "🦊βz", try s.read(&fid, &request));
+    }
 }
 
 test "Acme 9P xdata rejects writes and stale data addresses survive errors" {
