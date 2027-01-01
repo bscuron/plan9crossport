@@ -50,9 +50,9 @@ fn putfd(dir: *[NETPATHLEN]u8, fd: Handle) void {
     _ = std.fmt.bufPrint(dir, "/dev/fd/{d}\x00", .{if (windows) @intFromPtr(fd) else fd}) catch unreachable;
 }
 
-fn announceTcp(io: std.Io, ip: net.IpAddress) !net.Socket {
-    if (windows or ip.getPort() == 0)
-        return (try ip.listen(io, .{ .kernel_backlog = 8, .reuse_address = ip.getPort() != 0 })).socket;
+fn announceTcp(io: std.Io, ip: net.IpAddress, reuse: bool) !net.Socket {
+    if (windows or !reuse)
+        return (try ip.listen(io, .{ .kernel_backlog = 8, .reuse_address = reuse })).socket;
 
     // Io's POSIX reuse_address also sets SO_REUSEPORT, allowing two
     // announcements on the same address to receive each other's calls.
@@ -68,8 +68,9 @@ fn announceTcp(io: std.Io, ip: net.IpAddress) !net.Socket {
 /// Caller owns the socket. Stream listeners publish a connection directory,
 /// while an announced datagram socket leaves dir untouched.
 pub fn p9announce(io: std.Io, addr: Str, dir: *[NETPATHLEN]u8) !net.Socket {
-    const listener = switch (try @import("dialparse.zig").parse(io, std.mem.sliceTo(addr, 0))) {
-        .tcp => |ip| try announceTcp(io, ip),
+    const parsed = try p9dialparse(io, addr);
+    const listener = switch (parsed.address) {
+        .tcp => |ip| try announceTcp(io, ip, parsed.port != 0),
         .udp => |ip| return ip.bind(io, .{ .mode = .dgram, .protocol = .udp }),
         .unix => |path| (try @import("post9p.zig").listenUnix(io, path, .{ .kernel_backlog = 8 })).socket,
     };
@@ -389,4 +390,19 @@ test "explicit TCP announcements reuse the address without sharing the port" {
     const listener = try p9announce(t.io, addr, &dir);
     defer listener.close(t.io);
     try t.expectError(error.AddressInUse, p9announce(t.io, addr, &dir));
+}
+
+test "announce tests the original service number before truncating the port" {
+    if (!@import("openfd.zig").supported) return error.SkipZigTest;
+    const t = std.testing;
+    for ([_]Str{ "tcp!127.0.0.1!65536", "tcp!127.0.0.1!-65536" }) |addr| {
+        var dir: [NETPATHLEN]u8 = undefined;
+        const listener = try p9announce(t.io, addr, &dir);
+        defer listener.close(t.io);
+        try t.expect(listener.address.getPort() != 0);
+        var enabled: i32 = 0;
+        var len: posix.socklen_t = @sizeOf(i32);
+        try t.expect(posix.system.getsockopt(listener.handle, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&enabled), &len) == 0);
+        try t.expect(enabled != 0);
+    }
 }

@@ -63,12 +63,13 @@ pub fn connectFrom(io: Io, endpoint: dial.Address, local: ?Str) !Io.net.Stream {
                 if (mode == .stream) try noDelay(io, stream.socket);
                 return stream;
             };
-            const bind_ip = switch (try dial.parse(io, source)) {
+            const parsed = try dial.p9dialparse(io, source);
+            const bind_ip = switch (parsed.address) {
                 .unix => return error.InvalidLocalAddress,
                 .tcp, .udp => |addr| addr,
             };
             if (std.meta.activeTag(ip) != std.meta.activeTag(bind_ip)) return error.AddressFamilyUnsupported;
-            const socket = if (@import("openfd.zig").supported and mode == .stream and bind_ip.getPort() != 0)
+            const socket = if (@import("openfd.zig").supported and mode == .stream and parsed.port != 0)
                 try @import("tcpbind.zig").bind(io, bind_ip)
             else
                 try bind_ip.bind(io, .{ .mode = mode, .allow_broadcast = mode == .dgram });
