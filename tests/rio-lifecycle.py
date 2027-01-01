@@ -98,7 +98,14 @@ def exercise(manager, mode):
 
         try:
             assert read() == "ready"
-            rio = sp.Popen([manager], env=env, cwd=cwd)
+            # Background shells can leave SIGINT ignored. Both managers
+            # preserve that disposition, so launch the signal probes with
+            # the foreground default in the child.
+            def reset_signals():
+                for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+                    signal.signal(sig, signal.SIG_DFL)
+
+            rio = sp.Popen([manager], env=env, cwd=cwd, preexec_fn=reset_signals)
             time.sleep(.8)
             assert rio.poll() is None
             assert request()[0] == 2
