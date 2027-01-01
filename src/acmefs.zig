@@ -1163,6 +1163,16 @@ const Window = struct {
         }
         return w.addr;
     }
+    // Unlike reading addr, data access must not silently clamp a
+    // stale address after an edit shortened the file. Reads only
+    // require a valid start, while a replacement needs both ends.
+    fn dataAddress(w: *Window, writing: bool) !Range {
+        if (w.addr_runes) |saved| {
+            const required = if (writing) saved.end else saved.start;
+            if (required > runes(w.doc.body.items)) return error.Address;
+        }
+        return w.address();
+    }
     fn setAddress(w: *Window, where: Range) void {
         w.addr = where;
         w.addr_runes = null;
@@ -1209,7 +1219,7 @@ const Window = struct {
     fn write(w: *Window, h: *Host, kind: Kind, bytes: Str) !void {
         h.changed = true;
         const anchor = switch (kind) {
-            .body, .data, .xdata => if (h.editor) |v| v.commitForWrite(w) else null,
+            .body, .data => if (h.editor) |v| v.commitForWrite(w) else null,
             else => null,
         };
         switch (kind) {
@@ -1230,8 +1240,8 @@ const Window = struct {
                     w.reveal_output = true;
                 }
             },
-            .data, .xdata => {
-                const current = w.address();
+            .data => {
+                const current = try w.dataAddress(true);
                 try w.edit(h, current, bytes, 'F');
                 const after = current.start + bytes.len;
                 w.setAddress(.{ .start = after, .end = after });
@@ -2216,7 +2226,7 @@ const Session = struct {
                 try out.print("{d:>11} {d:>11} ", .{ runes(body[0..range.start]), runes(body[0..range.end]) });
             },
             .data, .xdata => {
-                const range = w.address();
+                const range = try w.dataAddress(false);
                 const end = if (n.kind == .data) body.len else range.end;
                 const text = body[range.start..end];
                 var len = @min(buf.len, text.len);
@@ -2368,7 +2378,11 @@ const Session = struct {
             },
             .Tread => {
                 if (f.mode == null or f.mode == 1) return failure("permission denied");
-                return .{ .kind = .Rread, .data = s.read(f, t) catch |err| return failure(if (err == error.Deleted) "deleted window" else "read failed") };
+                return .{ .kind = .Rread, .data = s.read(f, t) catch |err| return failure(switch (err) {
+                    error.Deleted => "deleted window",
+                    error.Address => "address out of range",
+                    else => "read failed",
+                }) };
             },
             .Twrite => {
                 if (f.mode != 1 and f.mode != 2) return failure("permission denied");
@@ -2383,7 +2397,9 @@ const Session = struct {
                         }
                         s.writeText(f, t.data) catch |err| return failure(@errorName(err));
                     },
-                    .body, .tag, .wrsel, .errors, .cons, .data, .xdata => s.writeText(f, t.data) catch |err| return failure(@errorName(err)),
+                    // QWxdata is mode 0600 but has no xfidwrite case.
+                    .xdata => return failure(std.fmt.comptimePrint("unknown qid {d} in write", .{@backingInt(Kind.xdata)})),
+                    .body, .tag, .wrsel, .errors, .cons, .data => s.writeText(f, t.data) catch |err| return failure(if (err == error.Address) "address out of range" else @errorName(err)),
                     else => {
                         const w = h.get(n.id) orelse return failure("deleted window");
                         (if (n.kind == .ctl) s.control(f, w, t.data) else w.write(h, n.kind, t.data)) catch |err| return failure(switch (err) {
@@ -12675,6 +12691,38 @@ test "Acme clean preserves the pending typing menu until a click or a body read"
     w.events.clearRetainingCapacity();
     try w.control(&h, "clean");
     try t.expectEqualStrings("Fd15 25 0 0 \nFi15 16 0 1 |\n", w.events.items);
+}
+
+test "Acme 9P xdata rejects writes and stale data addresses survive errors" {
+    const t = std.testing;
+    var h = Host{ .io = t.io, .a = t.allocator, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("");
+    var s = Session{ .h = &h };
+    defer s.reset();
+    for ([_]Kind{ .data, .xdata }, 1..) |kind, i| {
+        const fid: u32 = @intCast(i);
+        try s.fids.put(h.a, fid, .{ .node = .{ .kind = kind, .id = w.id } });
+        try t.expectEqual(.Ropen, (try s.dispatch(&.{ .kind = .Topen, .fid = fid, .mode = 2 }, h.io)).kind);
+    }
+    try w.write(&h, .body, "abcλdef\n");
+    try w.write(&h, .addr, "#2,#5");
+    const rejected = try s.dispatch(&.{ .kind = .Twrite, .fid = 2, .data = "XYZ" }, h.io);
+    try t.expectEqualStrings("unknown qid 20 in write", rejected.ename);
+    try t.expectEqualStrings("abcλdef\n", w.doc.body.items);
+    try t.expectEqualStrings("cλd", (try s.dispatch(&.{ .kind = .Tread, .fid = 2, .count = 16 }, h.io)).data);
+
+    try w.write(&h, .addr, "#6,#7");
+    try w.write(&h, .body, "\x08\x08\x08\x08");
+    for ([_]u32{ 1, 2 }) |fid| {
+        const read = try s.dispatch(&.{ .kind = .Tread, .fid = fid, .count = 16 }, h.io);
+        try t.expectEqualStrings("address out of range", read.ename);
+    }
+    const write = try s.dispatch(&.{ .kind = .Twrite, .fid = 1, .data = "!" }, h.io);
+    try t.expectEqualStrings("address out of range", write.ename);
+    try t.expectEqualStrings("abcλ", w.doc.body.items);
+    try w.write(&h, .body, "def");
+    try t.expectEqualStrings("f", (try s.dispatch(&.{ .kind = .Tread, .fid = 2, .count = 16 }, h.io)).data);
 }
 
 test "Acme address stays at rune numbers across body edits and advances on data writes" {
