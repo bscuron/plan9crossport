@@ -744,6 +744,9 @@ test "libhtml scripts match complete tag names and skip declaration lines" {
 
 /// Structured items are distinct from the scanner's borrowed tokens.
 pub const items = @import("htmlitems.zig");
+pub const MediaType = items.MediaType;
+pub const ParseOptions = items.ParseOptions;
+pub const parseDocument = items.parseDocument;
 pub const parsehtml = items.parsehtml;
 pub const parseplain = items.parseplain;
 pub const parsehtmlWithTargets = items.parsehtmlWithTargets;
@@ -797,6 +800,38 @@ test "libhtml plain text and HTML lexical encodings" {
     var ascii = try parseplain(t.allocator, "\x80\xff", "", .ascii);
     defer ascii.deinit();
     try t.expectEqualStrings("\xc2\x80ÿ", ascii.items.?.data.text.s);
+}
+
+test "libhtml parseDocument retains the media type and treats non-HTML input literally" {
+    const t = std.testing;
+    try t.expectEqual(8, @backingInt(MediaType.unknown));
+    try t.expectEqual(27, @backingInt(MediaType.html));
+    try t.expectEqual(35, @backingInt(MediaType.video_quicktime));
+    for ([_]MediaType{ .unknown, .css, .javascript, .xml, .tab_separated_values, .appl_pdf }) |media| {
+        var doc = try parseDocument(t.allocator, "<b>text &amp;</b>\r\na\tb", "src", .utf8, .{ .media = media });
+        defer doc.deinit();
+        try t.expectEqual(media, doc.mediatype);
+        const first = doc.items.?;
+        try t.expectEqualStrings("<b>text &amp;</b>", first.data.text.s);
+        try t.expectEqual(17, first.data.text.fnt);
+        try t.expectEqual(0, first.state);
+        try t.expectEqualStrings("a       ", first.next.?.data.text.s);
+        try t.expectEqual(items.IFbrk, first.next.?.state);
+    }
+}
+
+test "libhtml build diagnostics validate the result and report empty framesets" {
+    const t = std.testing;
+    var output = std.Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    const options = ParseOptions{ .debug_build = &output.writer };
+    var doc = try parseDocument(t.allocator, "<b>Hi</b>", "", .utf8, options);
+    defer doc.deinit();
+    var set = try parseDocument(t.allocator, "<frameset><frame src=x></frameset>", "", .utf8, options);
+    defer set.deinit();
+    try t.expectEqualStrings("getitems returning:\n Text 'Hi', fnt=12, fg=0 w=0, h=0, a=0, anchor=0\n" ++
+        "getitems returning nil\n", output.writer.buffered());
+    try t.expectError(error.InvalidItems, parseDocument(t.allocator, "<img src=x width=10000>", "", .utf8, options));
 }
 
 test "libhtml printitems preserves the reference diagnostic format" {
