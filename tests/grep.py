@@ -172,3 +172,34 @@ with tempfile.TemporaryDirectory() as tmp:
         pair = chr(low) + "-" + chr(high)
         check("-n", "[" + pair + "]", data=data)
         check("-v", "^[x" + pair + "]+$", data=data)
+
+    # Keep the stream open. NUL ends yyparse, and a subsequent -e
+    # continues from the unread bytes of that same -f stream.
+    if os.name == "posix":
+        fifo = Path(tmp) / "stream"
+        os.mkfifo(fifo)
+        for data, args, expected in (
+            (b"a\0", (), (0, b"a\n", b"")),
+            (b"a\n\0", (), (0, b"a\n", b"")),
+            (b"a\0b\0", ("-e", "ignored"), (0, b"a\nb\n", b"")),
+            (b"a\\\0b\0", (), (0, b"a\0b\n", b"")),
+            (b"a\n(\n", (), (1, b"", b"grep: stream:3: syntax error\n")),
+            (b"[\nx]\n(\n", (), (1, b"", b"grep: stream:4: syntax error\n")),
+        ):
+            for cmd in ((reference,), (nine, "grep"), (nine.with_name("grep"),)):
+                fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+                try:
+                    os.write(fd, data)
+                    subject = b"a\0b\n" if b"\\\0" in data else b"a\nb\n"
+                    result = subprocess.run([*cmd, "-f", "stream", *args], cwd=tmp,
+                                            input=subject, capture_output=True, timeout=5)
+                    assert (result.returncode, result.stdout, result.stderr) == expected, (cmd, data)
+                finally:
+                    os.close(fd)
+
+    # Split a literal, an escaped NUL and a multiline class across reads.
+    for head, tail in ((b"*", b"hit"), (b"a\\", b"\0b"), (b"[x", b"\na]")):
+        (Path(tmp) / "patterns").write_bytes(b"z" + b"\n" * (8191 - len(head)) + head + tail + b"\0b")
+        check("-f", "patterns", "-e", "ignored", data=b"a\nb\na\0b\nhit\n")
+    (Path(tmp) / "second").write_bytes(b"x\0y")
+    check("-f", "patterns", "-f", "second", "-e", "ignored", data=b"a\nb\nx\ny\n")
