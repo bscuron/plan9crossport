@@ -881,6 +881,9 @@ const Manager = struct {
     }
     fn noFocus(m: *Manager) void {
         m.update(null);
+        m.focusSink();
+    }
+    fn focusSink(m: *Manager) void {
         // Windows may have activated another client automatically.
         // Use rio's input window like client.c's nofocus sink, leaving
         // an unrelated foreground application alone.
@@ -890,6 +893,16 @@ const Manager = struct {
             if (h != m.host and !m.ownsFrame(h)) {
                 const c = m.client(h) orelse return;
                 if (c.window() != h) return;
+                // Like focus(), transfer activation from the verified
+                // client while its input queue still owns the foreground.
+                const me = GetCurrentThreadId();
+                const thread = c.thread;
+                const attached = thread != me and AttachThreadInput(me, thread, 1) != 0;
+                defer if (attached) {
+                    _ = AttachThreadInput(me, thread, 0);
+                };
+                if (GetForegroundWindow() == h) _ = SetForegroundWindow(sink);
+                return;
             }
         }
         _ = SetForegroundWindow(sink);
@@ -964,6 +977,10 @@ const Manager = struct {
     fn switchTo(m: *Manager, desktop: u8) void {
         if (desktop >= m.count or desktop == m.desktop) return;
         m.last_focus[m.desktop] = m.current;
+        // SW_HIDE can give the shell or another application the foreground.
+        // Park input first, preserving current for the revert chain below.
+        // If the destination has a saved client it receives focus after map.
+        m.focusSink();
         for (m.clients.items) |*c| {
             if (c.frames[0] == null) continue;
             switch (c.state) {

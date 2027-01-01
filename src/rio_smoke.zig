@@ -1539,6 +1539,7 @@ pub fn main(init: std.process.Init) !void {
     try expectFocus(away, "client before desktop switch");
     try send(w, 102);
     try visible(first, away, 0);
+    try expectFocus(sink, "empty desktop before saved client closes");
     if (PostMessageW(away, 0x10, 0, 0) == 0) return error.PostFailed;
     for (0..100) |_| {
         if (IsWindow(away) == 0) break;
