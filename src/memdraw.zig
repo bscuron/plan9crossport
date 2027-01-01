@@ -3960,3 +3960,34 @@ test "SoverD rounds matching padded destination words with separate masks" {
         }
     }
 }
+
+test "packed sources and masks preserve padded display scanlines" {
+    // Plan9port memimagedraw CRCs include the unused byte of each
+    // pixel and the untouched edges of the destination.
+    const sources = [_][]const u8{ "k1", "k2", "k4", "r4g4b4a4", "a1r5g5b5", "a8r8g8b8" };
+    const cases = [_]struct { u32, [sources.len]u32 }{
+        .{ draw.XRGB32, .{ 0xba2563fd, 0x32029a91, 0xbcf8d9df, 0xccea1cd3, 0xf1df683d, 0xc66e9a32 } },
+        .{ draw.strtochan("r8g8b8x8"), .{ 0xd5e23d8b, 0x03029cd7, 0xe17212c0, 0xe9ae60e6, 0xe6a8bb57, 0x956ef163 } },
+    };
+    const r = draw.Rect(0, 0, 32, 16);
+    const a = std.testing.allocator;
+    for (cases) |case| {
+        var dst = try Image.init(a, r, case[0]);
+        defer dst.deinit();
+        for (sources, case[1]) |name, expected| {
+            var crc = std.hash.Crc32.init();
+            var source = try Image.init(a, r, draw.strtochan(name));
+            defer source.deinit();
+            for (source.data, 0..) |*byte, i| byte.* = @truncate(41 + i * 33 + i / 17);
+            for ([_]u32{ draw.GREY1, draw.GREY2, draw.GREY4, draw.strtochan("a2") }) |ch| {
+                var mask = try Image.init(a, r, ch);
+                defer mask.deinit();
+                for (mask.data, 0..) |*byte, i| byte.* = @truncate(i * 11 + i / 9);
+                for (dst.data, 0..) |*byte, i| byte.* = @truncate(73 + i * 45 + i / 13);
+                try memimagedraw(dst, draw.Rect(1, 1, 31, 14), source, draw.ZP, mask, draw.Pt(1, 0), .SoverD);
+                crc.update(dst.data);
+            }
+            try std.testing.expectEqual(expected, crc.final());
+        }
+    }
+}

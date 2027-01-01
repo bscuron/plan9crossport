@@ -1147,6 +1147,11 @@ test "paint finite canvas scanline conversion matches native and zoomed C displa
         .{ "m8a8", 0x21ff, 0x00eeee, 0 },
         .{ "k4a4", 0x48, 0xbbbbbb, 0xbbbbbb },
         .{ "r8g8b8a8", 0x32280a80, 0xb1a789, 0xb1a789 },
+        .{ "a8r8g8b8", 0x8032280a, 0xb1a789, 0xb1a789 },
+        .{ "r4g4b4a4", 0x1238, 0x8899aa, 0x8899aa },
+        .{ "a1r5g5b5", 0xa463, 0x4a1818, 0x4a1818 },
+        .{ "k2", 2, 0xaaaaaa, 0xaaaaaa },
+        .{ "k4", 1, 0x111111, 0x111111 },
     }) |case| {
         var e = Editor{ .a = t.allocator, .size = Pt(64, 60) };
         defer e.deinit();
