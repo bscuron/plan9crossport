@@ -3213,11 +3213,11 @@ const View = struct {
             const point = arg.dot.start == arg.dot.end;
             var r = trimUrl(text, if (point) lookupRange(text, arg.dot.start, true) else arg.dot);
             const token = text[r.start..r.end];
-            const include = r.start > 0 and r.end < text.len and text[r.start - 1] == '<' and text[r.end] == '>';
+            const include = isInclude(text, r, point);
             const end = addressSeparator(token) orelse token.len;
             const path = try v.resolvedPath(owner, token[0..end], include);
             errdefer if (path) |resolved| h.a.free(resolved);
-            if (point and path == null and (end != 0 or token.len == 0)) r = lookupRange(text, arg.dot.start, false);
+            if (point and path == null and (include or end != 0 or token.len == 0)) r = lookupRange(text, arg.dot.start, false);
             const value = if (point) lookupSource(text[r.start..r.end]) else text[r.start..r.end];
             const q0 = runes(text[0..r.start]);
             const q1 = q0 + runes(value);
@@ -4557,10 +4557,17 @@ const View = struct {
         }
         return expr;
     }
+    fn isInclude(text: Str, r: Range, point: bool) bool {
+        if (r.start == 0 or text[r.start - 1] != '<') return false;
+        // expandfile tests the closing bracket at q1, before parsing
+        // the rest of a regexp address beyond the clicked range.
+        const end = if (point) r.start + lookupSource(text[r.start..r.end]).len else r.end;
+        return end < text.len and text[end] == '>';
+    }
     fn canLookFile(v: *View, w: *Window, candidate: Str, include: bool) !bool {
         if (candidate.len == 0) return false;
         const file = candidate[0 .. addressSeparator(candidate) orelse candidate.len];
-        if (file.len == 0) return true;
+        if (file.len == 0) return !include;
         const path = try v.resolvedPath(w, file, include) orelse return false;
         v.host.a.free(path);
         return true;
@@ -4838,7 +4845,7 @@ const View = struct {
         }
         if (lookup and lo == hi) {
             const candidate = lookupRange(text, lo, true);
-            const include = candidate.start > 0 and candidate.end < text.len and text[candidate.start - 1] == '<' and text[candidate.end] == '>';
+            const include = isInclude(text, candidate, true);
             literal_word = !try v.canLookFile(w, text[candidate.start..candidate.end], include);
             const r = if (literal_word) lookupRange(text, lo, false) else candidate;
             lo = r.start;
@@ -4847,7 +4854,8 @@ const View = struct {
         if (hi == lo) return;
         if (lookup and !directory_entry) hi = trimUrl(text, .{ .start = lo, .end = hi }).end;
         const needle = text[lo..hi];
-        const bracketed = !directory_entry and lo > 0 and hi < text.len and text[lo - 1] == '<' and text[hi] == '>';
+        const bracketed = lookup and !directory_entry and isInclude(text, .{ .start = lo, .end = hi }, where.start == where.end and !selected_click);
+        if (bracketed and addressSeparator(needle) == 0) literal_word = true;
         const source = if (argument) |arg| try arg.resolve(v) else null;
         defer if (source) |src| src.deinit(v.host.a);
         const argtext = if (source) |src| src.path orelse src.text else "";
@@ -4861,7 +4869,7 @@ const View = struct {
             defer if (filename) |name| v.host.a.free(name);
             var flags: u8 = if (source != null) 8 else 0;
             if (lookup) {
-                if (filename != null) flags |= 5 else if (addressSeparator(needle) == 0) flags |= 1;
+                if (filename != null) flags |= 5 else if (!literal_word and addressSeparator(needle) == 0) flags |= 1;
             } else {
                 if (v.builtin(commandWord(needle))) flags |= 1;
             }
@@ -4915,10 +4923,15 @@ const View = struct {
         // there so repeated clicks can step through the body matches.
         const jump = !(in_tag and selected_click);
         if (isUrl(needle) and !directory_entry) return v.openUrl(w, needle, jump);
-        if (bracketed) {
-            if (try v.includePath(w, needle)) |path| {
+        if (bracketed and !literal_word) {
+            const sep = addressSeparator(needle);
+            if (try v.includePath(w, needle[0 .. sep orelse needle.len])) |path| {
                 defer v.host.a.free(path);
                 try v.openPath(path);
+                if (sep) |at| {
+                    const expr = lookupAddress(needle[at + 1 ..]);
+                    if (expr.len != 0) try v.applyAddress(expr);
+                }
                 return v.placeLook(jump);
             }
         }
@@ -9586,6 +9599,30 @@ test "Acme Incl resolves angle-bracket names most recent first and inherits sear
     const header = try v.current();
     try t.expectEqualStrings("second", header.doc.body.items);
     try t.expectEqual(2, header.includes.items.len);
+    // An include lookup resolves the filename before applying its
+    // address. Clicks stop at the regexp delimiter, explicit selections
+    // extend to the closing bracket.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "abc.h", .data = "local" });
+    const lines = "<abc.h:1.>\n<abc.h:/c/>\n<:2>\n";
+    try w.replace(&h, .{ .start = 0, .end = w.doc.body.items.len }, lines);
+    w.dot = zero;
+    v.activate(w.id);
+    try v.look(w, 3);
+    try t.expectEqual(header.id, v.focus);
+    try t.expectEqualStrings("second", header.doc.body.items[header.dot.start..header.dot.end]);
+    const pos = std.mem.find(u8, lines, "abc.h:/").?;
+    v.activate(w.id);
+    try v.look(w, pos + 1);
+    try t.expectEqualStrings("local", (try v.current()).doc.body.items);
+    v.activate(w.id);
+    w.dot = .{ .start = pos, .end = pos + "abc.h:/c/".len };
+    try v.look(w, pos + 1);
+    try t.expectEqual(header.id, v.focus);
+    try t.expectEqualStrings("c", header.doc.body.items[header.dot.start..header.dot.end]);
+    v.activate(w.id);
+    try v.look(w, std.mem.find(u8, lines, ":2").? + 1);
+    try t.expectEqual(w.id, v.focus);
+    try t.expectEqualStrings("2", lines[w.dot.start..w.dot.end]);
     const copy = try h.zerox(header);
     try t.expectEqual(2, copy.includes.items.len);
     try t.expectEqualStrings(w.includes.items[1], copy.includes.items[1]);
