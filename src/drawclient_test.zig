@@ -735,6 +735,20 @@ fn checkCurves(d: *Display, reference: ?[]const u8, font_spec: ?[]const u8) !voi
         try t.expectEqual(pt(3, 4), try measured.measure(.{ .utf8 = "E" }, 1));
         measured.deinit();
         _ = try observer.string(dst, pt(98, 57), dst.r, "AEA", tile_ink, null, .SoverD);
+        const fallback = try d.openFont("*default*");
+        defer fallback.deinit();
+        d.default_font = fallback;
+        const secondary = try d.openFont(try std.fmt.bufPrint(&path, "{s}.bad", .{spec}));
+        defer secondary.deinit();
+        const broken = Display.TextFont.Text{ .runes = &.{ 'B', 'C', 0 } };
+        try t.expectEqual(pt(21, 4), try secondary.measure(.{ .utf8 = "ABC" }, 3));
+        try t.expectEqual(pt(12, 4), try secondary.measure(.{ .utf8 = "ABC" }, 2));
+        try t.expectEqual(pt(18, 4), try secondary.measure(broken, 2));
+        try t.expectEqual(pt(3, 4), try secondary.measure(.{ .utf8 = "C" }, 1));
+        try t.expectEqual(pt(70, 19), try secondary.string(dst, pt(49, 19), dst.r, "ABC", tile_ink, .{ .image = ink, .point = pt(1, 0) }, .SoverD));
+        try t.expectEqual(pt(68, 40), try secondary.stringN(dst, pt(50, 40), dst.r, broken, 2, tile_ink, null, .SoverD));
+        d.default_font = secondary;
+        try t.expectEqual(pt(23, 30), try secondary.string(dst, pt(20, 30), dst.r, "ABC", tile_ink, null, .SoverD));
     }
     var pixels = try mem.Image.init(t.allocator, dst.r, dst.chan);
     defer pixels.deinit();

@@ -1076,6 +1076,24 @@ void curves(void) {
     string(dst,Pt(98,57),ink,ZP,observer,"AEA");
     freefont(observer);
     free(name);
+    name=smprint("%s.bad",getenv("P9_TEST_FONT"));
+    Font *secondary=openfont(display,name);
+    if(!secondary)sysfatal("secondary: %r");
+    Rune broken[]={'B','C',0};
+    Point size2=stringsize(secondary,"ABC");
+    if(size2.x!=21 || size2.y!=4 || stringnwidth(secondary,"ABC",2)!=12 ||
+       runestringwidth(secondary,broken)!=18 || stringwidth(secondary,"C")!=3)
+        sysfatal("secondary metrics %d,%d: %r",size2.x,size2.y);
+    if(stringbg(dst,Pt(49,19),ink,ZP,secondary,"ABC",ink,Pt(1,0)).x!=70 ||
+       runestring(dst,Pt(50,40),ink,ZP,secondary,broken).x!=68)
+        sysfatal("secondary pen: %r");
+    Font *saved=display->defaultfont;
+    display->defaultfont=secondary;
+    if(string(dst,Pt(20,30),ink,ZP,secondary,"ABC").x!=23)
+        sysfatal("unreadable default did not stop at prefix");
+    display->defaultfont=saved;
+    freefont(secondary);
+    free(name);
     if(unloadimage(dst,dst->r,pixels,sizeof pixels)!=sizeof pixels)
         sysfatal("read pixels: %r");
     freefont(font);
@@ -1264,6 +1282,8 @@ for depth in 1 2 4 8; do
         printf '\000\000\000\000\000'
     } >"$tmp/mask$depth"
 done
+printf '4 3\n65 65 mask1\n66 66 broken\n67 67 mask8\n' >"$P9_TEST_FONT.bad"
+printf 'bad' >"$tmp/broken"
 cp "$tmp/mask8" "$tmp/mask8b"
 mv "$tmp/mask8" "$tmp/mask8.3"
 cp src/font/fixed/4x6.0000 "$tmp/choices"
@@ -1271,8 +1291,18 @@ cp src/font/fixed/5x7.0000 "$tmp/choices.0"
 cp src/font/fixed/6x10.0000 "$tmp/choices.1"
 cp src/font/fixed/7x13.0000 "$tmp/choices.2"
 cp src/font/fixed/8x13.0000 "$tmp/choices.3"
-P9_TEST_CURVES="$tmp/ref.pixels" PLAN9_DISPLAY=x11 DEVDRAW="$PLAN9/bin/devdraw" timeout 10s "$tmp/client" >"$tmp/ref"
-P9_TEST_CURVES="$tmp/port.pixels" PLAN9_DISPLAY=x11 DEVDRAW="$bin/devdraw" timeout 10s "$tmp/client" >"$tmp/port"
+# Both clients report each failed subfont read. The OS-specific error
+# text after the file name depends on the input reader.
+check_subfont_reads() {
+    if ! "$@" 2>"$tmp/subfont.err" ||
+       [ "$(grep -Fc "getsubfont: can't read $tmp/broken:" "$tmp/subfont.err")" != 6 ]; then
+        cat "$tmp/subfont.err" >&2
+        return 1
+    fi
+    sed "s/getsubfont: can't read .*//; /^$/d" "$tmp/subfont.err" >&2
+}
+check_subfont_reads env P9_TEST_CURVES="$tmp/ref.pixels" PLAN9_DISPLAY=x11 DEVDRAW="$PLAN9/bin/devdraw" timeout 10s "$tmp/client" >"$tmp/ref"
+check_subfont_reads env P9_TEST_CURVES="$tmp/port.pixels" PLAN9_DISPLAY=x11 DEVDRAW="$bin/devdraw" timeout 10s "$tmp/client" >"$tmp/port"
 diff -u "$tmp/ref" "$tmp/port"
 cmp "$tmp/ref.pixels" "$tmp/port.pixels"
 # Compare startup and layer operations from both clients against
@@ -1287,5 +1317,5 @@ for drawserver in "$PLAN9/bin/devdraw" "$bin/devdraw"; do
     grep -q "can't open font" "$tmp/font.err"
     font=src/font/lucm/unicode.9.font timeout 5s "$tmp/client" 0 '' 2>"$tmp/font.err"
     grep -q "can't open font" "$tmp/font.err"
-    P9_TEST_CURVES="$tmp/ref.pixels" PLAN9_DISPLAY=x11 P9_TEST_DEVDRAW="$drawserver" timeout 15s "$tmp/layers"
+    check_subfont_reads env P9_TEST_CURVES="$tmp/ref.pixels" PLAN9_DISPLAY=x11 P9_TEST_DEVDRAW="$drawserver" timeout 15s "$tmp/layers"
 done
