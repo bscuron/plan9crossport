@@ -578,7 +578,7 @@ const Builder = struct {
             const raw = if (consumed) "" else entry.value;
             if (SEvent.lookup(entry.key)) |kind| {
                 const e = try b.a.create(SEvent);
-                e.* = .{ .type = kind, .script = if (raw.len == 0) null else try html.decodeData(b.a, raw, true) };
+                e.* = .{ .type = kind, .script = if (raw.len == 0) null else raw };
                 tail.* = e;
                 tail = &e.next;
                 continue;
@@ -587,7 +587,7 @@ const Builder = struct {
             // occurrence even when its value is empty.
             inline for (fields, 0..) |key, i| {
                 if (std.ascii.eqlIgnoreCase(key, entry.key)) {
-                    if (!seen[i] and raw.len != 0) @field(gen, key) = try html.decodeData(b.a, raw, true);
+                    if (!seen[i] and raw.len != 0) @field(gen, key) = raw;
                     seen[i] = true;
                     continue :attributes;
                 }
@@ -833,14 +833,8 @@ const Builder = struct {
         try b.textItem(buf[start..end]);
     }
 
-    fn attr(b: *Builder, tok: Token, key: Str) !?Str {
-        const value = tok.attribute(key) orelse return null;
-        if (value.len == 0) return null;
-        return try html.decodeData(b.a, value, true);
-    }
-
     fn url(b: *Builder, tok: Token, key: Str) !?Str {
-        const value = try b.attr(tok, key) orelse return null;
+        const value = tok.value(key) orelse return null;
         if (std.mem.findAny(u8, value, white) == null) return value;
         const buf = try b.a.alloc(u8, value.len);
         var n: usize = 0;
@@ -854,11 +848,11 @@ const Builder = struct {
 
     fn target(b: *Builder, tok: Token) !usize {
         if (tok.attribute("target") == null) return b.doc.target;
-        return b.doc.targetid(try b.attr(tok, "target") orelse "");
+        return b.doc.targetid(tok.value("target") orelse "");
     }
 
     fn dimensions(b: *Builder, tok: Token, key: Str, default: []const Dimen) ![]const Dimen {
-        const value = try b.attr(tok, key) orelse return default;
+        const value = tok.value(key) orelse return default;
         var dims: [240]Dimen = undefined; // SMALLBUFSIZE in setdimarray
         var count: usize = 0;
         var coords = std.mem.tokenizeAny(u8, value, "," ++ white);
@@ -894,7 +888,7 @@ const Builder = struct {
         const set = b.shared.frameset orelse return;
         const kid = try set.insert(b.a);
         kid.src = try b.url(tok, "src");
-        kid.name = try b.attr(tok, "name");
+        kid.name = tok.value("name");
         if (kid.name == null) {
             b.shared.unnamed_frames += 1;
             kid.name = try std.fmt.allocPrint(b.a, "_fr{d}", .{b.shared.unnamed_frames});
@@ -909,12 +903,12 @@ const Builder = struct {
     }
 
     fn meta(b: *Builder, tok: Token) !void {
-        const equiv = try b.attr(tok, "http-equiv") orelse return;
+        const equiv = tok.value("http-equiv") orelse return;
         const eq = std.ascii.eqlIgnoreCase;
         if (eq(equiv, "refresh")) {
-            b.doc.refresh = try b.attr(tok, "content");
+            b.doc.refresh = tok.value("content");
         } else if (eq(equiv, "content-script-type")) {
-            const content = try b.attr(tok, "content") orelse "";
+            const content = tok.value("content") orelse "";
             b.doc.scripttype = if (eq(content, "javascript") or eq(content, "jscript1.1") or eq(content, "jscript")) .javascript else .unknown;
         }
     }
@@ -962,7 +956,7 @@ const Builder = struct {
     fn area(b: *Builder, tok: Token) !void {
         // build.c prepends to the head map, even for a reopened older map.
         const map = b.doc.maps orelse return;
-        const shape = try b.attr(tok, "shape") orelse "";
+        const shape = tok.value("shape") orelse "";
         const eq = std.ascii.eqlIgnoreCase;
         const entry = try b.a.create(Area);
         entry.* = .{
@@ -993,7 +987,7 @@ const Builder = struct {
     fn newForm(b: *Builder, tok: Token) !*Form {
         const index = tok.is("isindex");
         const f = try b.a.create(Form);
-        const name = if (index) null else if (tok.attribute("name") != null) try b.attr(tok, "name") else try b.attr(tok, "id");
+        const name = if (index) null else if (tok.attribute("name") != null) tok.value("name") else tok.value("id");
         f.* = .{
             .next = b.doc.forms,
             .formid = if (b.doc.forms) |last| last.formid + 1 else 1,
@@ -1008,8 +1002,8 @@ const Builder = struct {
 
     fn inputField(b: *Builder, tok: Token) !void {
         const f = b.shared.current_form orelse return;
-        const field = try f.newField(b.a, inputType(tok), try b.attr(tok, "name"));
-        field.value = try b.attr(tok, "value");
+        const field = try f.newField(b.a, inputType(tok), tok.value("name"));
+        field.value = tok.value("value");
         field.size = number(tok, "size", 0);
         field.maxlength = number(tok, "maxlength", 1000);
         if (flag(tok, "checked") != 0) field.flags = FFchecked;
@@ -1033,7 +1027,7 @@ const Builder = struct {
                 const img = try b.a.create(Iimage);
                 img.* = .{
                     .imsrc = src,
-                    .altrep = if (tok.attribute("alt") != null) try b.attr(tok, "alt") else "Submit",
+                    .altrep = if (tok.attribute("alt") != null) tok.value("alt") else "Submit",
                     .alignment = alignment(tok, .bottom),
                     .imwidth = number(tok, "width", 0),
                     .imheight = number(tok, "height", 0),
@@ -1075,13 +1069,13 @@ const Builder = struct {
                 .next = field.options,
                 .selected = flag(tok, "selected"),
                 .display = display,
-                .value = try b.attr(tok, "value") orelse display,
+                .value = tok.value("value") orelse display,
             };
             field.options = option;
             return;
         }
         const select = tok.is("select");
-        const field = try f.newField(b.a, if (select) .select else .textarea, try b.attr(tok, "name"));
+        const field = try f.newField(b.a, if (select) .select else .textarea, tok.value("name"));
         if (select) {
             field.size = number(tok, "size", 0);
             if (flag(tok, "multiple") != 0) field.flags = FFmultiple;
@@ -1098,7 +1092,7 @@ const Builder = struct {
         const old = b.anchor;
         defer b.anchor = old;
         var map: ?*Map = null;
-        if (try b.attr(tok, "usemap")) |value| {
+        if (tok.value("usemap")) |value| {
             if (value[0] == '#') {
                 map = try b.getMap(value[1..]);
                 if (old == 0) try b.link(null, null, b.doc.target);
@@ -1110,7 +1104,7 @@ const Builder = struct {
         const img = try b.a.create(Iimage);
         img.* = .{
             .imsrc = src,
-            .altrep = try b.attr(tok, "alt"),
+            .altrep = tok.value("alt"),
             .alignment = side,
             .imwidth = number(tok, "width", 0),
             .imheight = number(tok, "height", 0),
@@ -1327,8 +1321,8 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
     doc.base = doc.src;
     var shared: Shared = .{};
     var b = Builder{ .doc = &doc, .a = a, .shared = &shared };
-    const normalized = try html.sourceText(a, data, encoding);
     if (media == .plain) {
+        const normalized = try html.sourceText(a, data, encoding);
         b.state = 0;
         b.literal = true;
         try b.fonts.append(a, 3);
@@ -1336,8 +1330,9 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         doc.items = b.first;
         return doc;
     }
-    var scan = html.Scanner{ .rest = normalized };
-    while (scan.next()) |tok| {
+    var scan = html.Scanner{ .rest = try html.sourceMarkup(a, data, encoding) };
+    while (scan.next()) |raw| {
+        const tok = try raw.decodeAttributes(a);
         const open = tok.kind == .start;
         if (tok.kind == .text) {
             if (!b.skipping) try b.text(tok.text, scan.rest.len != 0);
@@ -1376,7 +1371,7 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             }
             b.anchor = 0;
             if (!open) continue;
-            const name = try b.attr(tok, "name");
+            const name = tok.value("name");
             if (try b.url(tok, "href")) |href| {
                 try b.link(name, href, try b.target(tok));
                 try b.lines.append(a, 1);
@@ -1415,7 +1410,7 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             b.block(true);
             b.skip_white = false;
             // Keep an explicitly empty prompt distinct from the default.
-            const value = if (tok.attribute("prompt")) |text| try html.decodeData(a, text, true) else "Index search terms:";
+            const value = tok.attribute("prompt") orelse "Index search terms:";
             const prompt = try b.add(b.textData(value));
             prompt.genattr = try b.metadata(tok, false);
             const f = try b.newForm(tok);
@@ -1431,7 +1426,7 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             try b.control(tok, &scan);
         } else if (tok.is("map")) {
             if (open) {
-                if (try b.attr(tok, "name")) |name| b.shared.current_map = try b.getMap(name);
+                if (tok.value("name")) |name| b.shared.current_map = try b.getMap(name);
             } else if (b.shared.current_map) |map| reverseList(&map.areas);
         } else if (open and tok.is("area")) {
             try b.area(tok);
