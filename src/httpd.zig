@@ -8,6 +8,10 @@ const calendar = @import("calendar.zig");
 const utf = @import("utf.zig");
 const eq = std.ascii.eqlIgnoreCase;
 pub const Server = std.http.Server;
+pub const Hio = @import("hio.zig");
+test {
+    _ = Hio;
+}
 pub const Request = Server.Request;
 pub const Header = std.http.Header;
 pub const Query = struct { key: Str, value: Str };
