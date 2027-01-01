@@ -62,16 +62,56 @@ fn select(w: *acme.Window, addr: Str) !void {
 
 const Buffer = struct { name: Str, body: Str };
 
+const Debug = enum { off, minimal, chatty };
+
 const App = struct {
     io: Io,
     a: Alloc,
     user: Str,
     ns: Str,
     acme_addr: Str,
-    debug: bool,
+    debug: Debug,
+    debug_mutex: Io.Mutex = .init,
     workers: Io.Group = .init,
     mutex: Io.Mutex = .init,
     windows: std.StringHashMapUnmanaged(u32) = .empty,
+
+    // All windows share the debug level. Serialize changes and output
+    // independently of the registry lock used during file transfers.
+    fn debugEvent(app: *App, event: *const acme.Event) bool {
+        app.debug_mutex.lockUncancelable(app.io);
+        defer app.debug_mutex.unlock(app.io);
+        const e = event.original;
+        var buf: [4096]u8 = undefined;
+        if (app.debug == .chatty and e.origin != 'K') {
+            const line = std.fmt.bufPrint(&buf, "acme {f}\n", .{event}) catch unreachable;
+            Io.File.stdout().writeStreamingAll(app.io, line) catch {};
+        }
+        if (e.origin != 'M' or (e.op != 'x' and e.op != 'X') or !eq(event.target().text.bytes(), "Debug")) return false;
+        app.debug = switch (app.debug) {
+            .off => .minimal,
+            .minimal => .chatty,
+            .chatty => .off,
+        };
+        const notice = std.fmt.bufPrint(&buf, "Netfiles debug {s}\n", .{@tagName(app.debug)}) catch unreachable;
+        Io.File.stdout().writeStreamingAll(app.io, notice) catch {};
+        return true;
+    }
+
+    fn debugTransfer(app: *App, command: Str, target: Target) void {
+        app.debug_mutex.lockUncancelable(app.io);
+        defer app.debug_mutex.unlock(app.io);
+        if (app.debug == .off) return;
+        var buf: [4096]u8 = undefined;
+        var out = Io.Writer.fixed(&buf);
+        out.print("9 {s} ", .{command}) catch return;
+        const quote = @import("flags.zig").quote;
+        quote(&out, target.service) catch return;
+        out.writeByte(' ') catch return;
+        quote(&out, target.path) catch return;
+        out.writeByte('\n') catch return;
+        Io.File.stdout().writeStreamingAll(app.io, out.buffered()) catch {};
+    }
 
     fn address(app: *App, a: Alloc, target: Target) !Str {
         return std.fmt.allocPrint(a, "unix!{s}/{s}", .{ app.ns, target.service });
@@ -79,10 +119,10 @@ const App = struct {
     fn fetch(app: *App, a: Alloc, target: Target) !Buffer {
         var output = Io.Writer.Allocating.init(a);
         const dir = try client.fetchBuffer(app.io, a, app.user, try app.address(a, target), target.path, &output.writer);
+        app.debugTransfer(if (dir) "netfileget -d" else "netfileget", target);
         return .{ .name = if (dir) try std.mem.concat(a, u8, &.{ target.name, "/" }) else target.name, .body = output.written() };
     }
     fn show(app: *App, a: Alloc, target: Target, allow_new: bool) anyerror!void {
-        if (app.debug) std.debug.print("Netfiles: {s}\n", .{target.name});
         try app.mutex.lock(app.io);
         defer app.mutex.unlock(app.io);
         if (app.windows.get(target.name)) |id| {
@@ -133,7 +173,7 @@ const App = struct {
             if (err == error.Canceled) return error.Canceled;
             return;
         }) |event| {
-            if (event.original.origin != 'M') continue;
+            if (app.debugEvent(&event) or event.original.origin != 'M') continue;
             var arena = std.heap.ArenaAllocator.init(app.a);
             defer arena.deinit();
             const handled = app.handle(arena.allocator(), w, &name, event) catch |err| blk: {
@@ -189,6 +229,7 @@ const App = struct {
                         if (std.mem.endsWith(u8, name.*, "/")) return error.IsDir;
                         var body = Io.Writer.Allocating.init(a);
                         try w.read("body", &body.writer);
+                        app.debugTransfer("netfileput", target);
                         try client.putBuffer(app.io, app.user, try app.address(a, target), target.path, body.written());
                     }
                     try w.ctl("clean\n");
@@ -206,16 +247,17 @@ fn usage() u8 {
 }
 
 pub fn run(io: Io, gpa: Alloc, user: Str, env: *const std.process.Environ.Map, args: []const [:0]const u8) !u8 {
-    var debug = false;
+    var debug: Debug = .off;
     var trace = false;
     for (args) |arg| {
         if (arg.len < 2 or arg[0] != '-') return usage();
         for (arg[1..]) |flag| switch (flag) {
-            'D' => debug = true,
+            'D' => debug = .minimal,
             '9' => trace = true,
             else => return usage(),
         };
     }
+    if (debug != .off) try Io.File.stdout().writeStreamingAll(io, "netfiles starting\n");
     var setup = std.heap.ArenaAllocator.init(gpa);
     defer setup.deinit();
     const a = setup.allocator();
