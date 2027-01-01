@@ -335,6 +335,7 @@ const Input = struct {
     direct: bool,
     index: usize = 0,
     status: u8 = 0,
+    previous: Str = (mem.ReadDiagnostic{}).previous,
 
     fn path(self: Input) Str {
         return if (self.args.len == 0) "<stdin>" else self.args[self.index - 1];
@@ -348,7 +349,8 @@ const Input = struct {
             if (self.args.len == 0) return Io.File.stdin();
             const file = Io.Dir.cwd().openFile(self.io, self.path(), .{}) catch |err| {
                 if (err == error.Canceled) return err;
-                std.debug.print("{s}: can't open {s}: {s}\n", .{ @tagName(self.format), self.path(), metadata.errorText(metadata.pathError(self.io, self.path(), err)) });
+                self.previous = metadata.errorText(metadata.pathError(self.io, self.path(), err));
+                std.debug.print("{s}: can't open {s}: {s}\n", .{ @tagName(self.format), self.path(), self.previous });
                 self.status = 1;
                 continue;
             };
@@ -416,16 +418,29 @@ const Input = struct {
                 try self.jpegFailure(sequence, err);
                 return null;
             },
-            .yuv => @import("yuv.zig").read(self.a, data, self.opt) catch |err| {
-                if (err != error.BadFrameSize) return err;
-                self.failed((mem.ReadDiagnostic{}).previous);
-                return null;
+            .yuv => blk: {
+                const im = @import("yuv.zig").read(self.a, data, self.opt) catch |err| {
+                    if (err != error.BadFrameSize) return err;
+                    self.failed(self.previous);
+                    return null;
+                };
+                // torgbv and totruecolor clear %r on successful conversion.
+                self.previous = "unknown file size";
+                break :blk im;
             },
             .bmp => try @import("bmp.zig").readCommand(self.a, data, self.opt),
             .gif => @import("gif.zig").read(self.a, data, self.opt, if (self.output) self.path() else null) catch |err| {
                 try self.gifFailure(data, err);
                 return null;
             },
+        };
+    }
+
+    fn contents(self: Input, file: Io.File, reader: *Io.Reader) !Str {
+        return switch (self.format) {
+            .jpg => "",
+            .yuv => try @import("yuv.zig").frameBytes(self.io, self.a, file, reader),
+            else => try reader.allocRemaining(self.a, .unlimited),
         };
     }
 
@@ -439,7 +454,7 @@ const Input = struct {
             var buf: [8192]u8 = undefined;
             var reader = file.readerStreaming(self.io, &buf);
             var sequence = self.jpeg(&reader.interface);
-            const data = if (self.format == .jpg) "" else try reader.interface.allocRemaining(self.a, .unlimited);
+            const data = try self.contents(file, &reader.interface);
             defer self.a.free(data);
             var im = try self.decode(data, &sequence) orelse continue;
             defer im.deinit();
@@ -529,7 +544,7 @@ fn show(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, n
             if (quit) return 0;
             continue;
         }
-        const data = if (format == .jpg) "" else try reader.interface.allocRemaining(a, .unlimited);
+        const data = try input.contents(file, &reader.interface);
         defer a.free(data);
         if (format == .gif and display) {
             const gif = @import("gif.zig");
