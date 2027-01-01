@@ -191,6 +191,13 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     (cwd / "dictionary").write_bytes(b"apple\nberry\ncherry\n")
     run(nine, ["look", "be", "dictionary"], output=b"berry\n")
     run(nine, ["delatex"], b"ab\\-lower O'Neil $$hidden$$ done\n", output=b"ablower\nO'Neil\nhidden\ndone\n")
+    (cwd / "legacy.y").write_bytes(b"%0 A 0101\n%%\ns: A { $$=$A; };\n")
+    run(nine, ["yacc", "-d", "-S", "legacy.y"])
+    if (cwd / "y.tab.h").read_bytes() != b"#define\tA\t65\n":
+        raise RuntimeError("yacc did not decode the octal token value")
+    run(nine, ["cb", "-s"], b"typedef enum E{A,B,C} E;\n", output=b"typedef enum E {\n\tA, B, C} E;\n")
+    run(nine, ["htmlfmt"], b"alpha<table><tr><td>xx<td>yy</table>beta", output=b"alpha\nxx\nyy\n\nbeta\n")
+    run(nine, ["mnihongo"], b"H1e2V-2.7s+5.5\ncA\n", output=b"H100V-2s5\ncA\n")
     (cwd / "tune.eq").write_bytes(b"define Supshift /1.2/\n")
     tuned = run(nine, ["eqn"], b".EQ\ninclude tune.eq\nx sup 2\n.EN\n", output=None)
     if b".lf 1 tune.eq\n.lf 2 -\n" not in tuned.stdout or b"\\v'-1.2m'" not in tuned.stdout:
