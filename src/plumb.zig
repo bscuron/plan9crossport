@@ -4,6 +4,12 @@ const Str = []const u8;
 const Allocator = std.mem.Allocator;
 
 pub const Attribute = struct { name: Str, value: Str };
+const attr_size = 4096;
+
+fn cstr(text: Str) Str {
+    return std.mem.sliceTo(text, 0);
+}
+
 // Field slices borrow the input. Use an arena for the list and decoded values.
 pub const Message = struct {
     src: Str = "",
@@ -14,20 +20,33 @@ pub const Message = struct {
     data: Str = "",
 
     pub fn lookup(m: Message, key: Str) ?Str {
-        for (m.attrs.items) |attr| if (std.mem.eql(u8, attr.name, key)) return attr.value;
+        for (m.attrs.items) |attr| if (std.mem.eql(u8, cstr(attr.name), cstr(key))) return cstr(attr.value);
         return null;
     }
+    /// Append a list in order, retaining duplicates and borrowing its strings.
+    pub fn addAttr(m: *Message, a: Allocator, attrs: []const Attribute) !void {
+        try m.attrs.appendSlice(a, attrs);
+    }
+    /// Remove only the first matching attribute. Strings belong to the arena.
+    pub fn delAttr(m: *Message, key: Str) bool {
+        for (m.attrs.items, 0..) |attr, i| if (std.mem.eql(u8, cstr(attr.name), cstr(key))) {
+            _ = m.attrs.orderedRemove(i);
+            return true;
+        };
+        return false;
+    }
     pub fn addAttrs(m: *Message, a: Allocator, input: Str) !void {
-        var rest = input;
+        var rest = cstr(input);
         while (true) {
             rest = std.mem.trimStart(u8, rest, " \t");
             const n = std.mem.findAny(u8, rest, " \t\n=") orelse break;
             if (rest[n] != '=') break;
             const key = rest[0..n];
             rest = rest[n + 1 ..];
-            var val: std.ArrayList(u8) = .empty;
+            var val: [attr_size]u8 = undefined;
+            var len: usize = 0;
             var quoted = false;
-            while (rest.len > 0 and rest[0] != '\n') {
+            while (rest.len > 0 and rest[0] != '\n' and len < val.len) {
                 const ch = rest[0];
                 rest = rest[1..];
                 if (ch == '\'') {
@@ -36,48 +55,108 @@ pub const Message = struct {
                         continue;
                     }
                 } else if (!quoted and (ch == ' ' or ch == '\t')) break;
-                try val.append(a, ch);
+                val[len] = ch;
+                len += 1;
             }
-            try m.attrs.append(a, .{ .name = key, .value = val.items });
+            try m.attrs.append(a, .{ .name = key, .value = try a.dupe(u8, val[0..len]) });
         }
     }
     pub fn pack(m: Message, w: *Io.Writer) !void {
-        try w.print("{s}\n{s}\n{s}\n{s}\n", .{ m.src, m.dst, m.wdir, m.kind });
+        try w.print("{s}\n{s}\n{s}\n{s}\n", .{ cstr(m.src), cstr(m.dst), cstr(m.wdir), cstr(m.kind) });
         try m.packAttrs(w);
         try w.print("\n{d}\n{s}", .{ m.data.len, m.data });
     }
     pub fn packAttrs(m: Message, w: *Io.Writer) !void {
         for (m.attrs.items, 0..) |attr, i| {
             if (i > 0) try w.writeByte(' ');
-            try w.print("{s}=", .{attr.name});
-            if (std.mem.findAny(u8, attr.value, " '=\t") == null) {
-                try w.writeAll(attr.value);
+            try w.print("{s}=", .{cstr(attr.name)});
+            const value = cstr(attr.value);
+            if (std.mem.findAny(u8, value, " '=\t") == null) {
+                try w.writeAll(value);
                 continue;
             }
             try w.writeByte('\'');
-            for (attr.value) |ch| {
+            // The C quote buffer reserves space for the final quote
+            // and terminator. Unquoted strings bypass that buffer.
+            var used: usize = 1;
+            for (value) |ch| {
+                if (used >= attr_size - 2) break;
+                used += if (ch == '\'') @as(usize, 2) else 1;
                 try w.writeByte(ch);
                 if (ch == '\'') try w.writeByte(ch);
             }
             try w.writeByte('\'');
         }
     }
+    /// Consume one message from a stream, leaving further frames in input.
     pub fn unpack(a: Allocator, input: *Str) !Message {
+        return decode(a, input, null);
+    }
+
+    fn decode(a: Allocator, input: *Str, more: ?*usize) !Message {
+        if (more) |remaining| remaining.* = 0;
         var fields: [6]Str = undefined;
         var rest = input.*;
         for (&fields) |*f| {
             const n = std.mem.findScalar(u8, rest, '\n') orelse return error.Incomplete;
-            f.* = rest[0..n];
+            f.* = cstr(rest[0..n]);
             rest = rest[n + 1 ..];
         }
-        const len = try std.fmt.parseInt(usize, fields[5], 10);
-        if (len > rest.len) return error.Incomplete;
+        const count = @import("strtol.zig").atoi(fields[5]);
+        if (count < 0) return error.InvalidLength;
+        const len: usize = @intCast(count);
+        if (len > rest.len) {
+            if (more) |remaining| remaining.* = len - rest.len;
+            return error.Incomplete;
+        }
+        if (more != null and len != rest.len) return error.InvalidLength;
         var m = Message{ .src = fields[0], .dst = fields[1], .wdir = fields[2], .kind = fields[3], .data = rest[0..len] };
         try m.addAttrs(a, fields[4]);
         input.* = rest[len..];
         return m;
     }
 };
+
+pub const plumbpack = Message.pack;
+pub const plumbpackattr = Message.packAttrs;
+pub const plumbunpackattr = Message.addAttrs;
+pub const plumblookup = Message.lookup;
+pub const plumbaddattr = Message.addAttr;
+pub const plumbdelattr = Message.delAttr;
+
+/// Unlike Message.unpack, these entry points require exactly one frame
+/// and return a copy independent of the input. Release it with plumbfree.
+pub const OwnedMessage = struct {
+    message: Message,
+    arena: std.heap.ArenaAllocator,
+};
+
+pub fn plumbunpackpartial(a: Allocator, bytes: Str, more: ?*usize) !?OwnedMessage {
+    var remaining: usize = 0;
+    defer if (more) |p| {
+        p.* = remaining;
+    };
+    var arena = std.heap.ArenaAllocator.init(a);
+    var input: Str = arena.allocator().dupe(u8, bytes) catch |err| {
+        arena.deinit();
+        return err;
+    };
+    const msg = Message.decode(arena.allocator(), &input, &remaining) catch |err| {
+        arena.deinit();
+        if (err == error.Incomplete or err == error.InvalidLength) return null;
+        return err;
+    };
+    return .{ .message = msg, .arena = arena };
+}
+
+pub fn plumbunpack(a: Allocator, bytes: Str) !?OwnedMessage {
+    return plumbunpackpartial(a, bytes, null);
+}
+
+pub fn plumbfree(owned: *OwnedMessage) void {
+    owned.arena.deinit();
+    owned.* = undefined;
+}
 
 test "binary message framing, quoted attributes, duplicate keys and short reads" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -93,6 +172,40 @@ test "binary message framing, quoted attributes, duplicate keys and short reads"
     var w = Io.Writer.Allocating.init(a);
     try m.pack(&w.writer);
     try std.testing.expectEqualStrings(raw, w.written());
+}
+
+test "exact libplumb messages own the input and report missing payload bytes" {
+    const t = std.testing;
+    const header = "src\nedit\n/tmp\ntext\na=1 a=two\n0x3-bytes\n";
+    var more: usize = 99;
+    try t.expect(try plumbunpackpartial(t.allocator, "src\n", &more) == null);
+    try t.expectEqual(0, more);
+    try t.expect(try plumbunpackpartial(t.allocator, header ++ "x", &more) == null);
+    try t.expectEqual(2, more);
+    try t.expect(try plumbunpackpartial(t.allocator, header ++ "long", &more) == null);
+    try t.expectEqual(0, more);
+
+    var frame = (header ++ "x\x00y").*;
+    var owned = (try plumbunpack(t.allocator, &frame)).?;
+    defer plumbfree(&owned);
+    @memset(&frame, 0);
+    const m = &owned.message;
+    try t.expectEqualStrings("src", m.src);
+    try t.expectEqualStrings("x\x00y", m.data);
+    try t.expect(plumbdelattr(m, "a"));
+    try t.expect(!plumbdelattr(m, "absent"));
+    try t.expectEqualStrings("two", plumblookup(m.*, "a").?);
+}
+
+test "plumb attributes stop at NUL and parse another name after 4096 decoded bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var m = Message{};
+    const xs: [4096]u8 = @splat('x');
+    try plumbunpackattr(&m, arena.allocator(), "a=" ++ &xs ++ "b=2\x00 c=3");
+    try std.testing.expectEqual(4096, m.lookup("a").?.len);
+    try std.testing.expectEqualStrings("2", m.lookup("b").?);
+    try std.testing.expect(m.lookup("c") == null);
 }
 
 fn usage() u8 {
