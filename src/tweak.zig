@@ -382,6 +382,130 @@ fn line(screen: mem.Image, font: *Font, y: i32, text: Str) !void {
     }
 }
 
+// Masks and hotspots from draw/tweak.c. X11 takes the original
+// 16-pixel form, while the other backends use scalecursor.
+const cursors = @import("cursor.zig");
+const Pointer = enum {
+    arrow,
+    sweep,
+    box,
+    sight,
+    pixel,
+    busy,
+    skull,
+
+    fn shape(pointer: Pointer, x11: bool) ?cursors.Cursor2 {
+        const small: cursors.Cursor = switch (pointer) {
+            .arrow => return null,
+            .sweep => .{
+                .offset = d.Pt(-7, -7),
+                .clr = .{
+                    0x03, 0xc0, 0x03, 0xc0, 0x03, 0xc0, 0x03, 0xc0,
+                    0x03, 0xc0, 0x03, 0xc0, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0x03, 0xc0, 0x03, 0xc0,
+                    0x03, 0xc0, 0x03, 0xc0, 0x03, 0xc0, 0x03, 0xc0,
+                },
+                .set = .{
+                    0x00, 0x00, 0x01, 0x80, 0x01, 0x80, 0x01, 0x80,
+                    0x01, 0x80, 0x01, 0x80, 0x01, 0x80, 0x7f, 0xfe,
+                    0x7f, 0xfe, 0x01, 0x80, 0x01, 0x80, 0x01, 0x80,
+                    0x01, 0x80, 0x01, 0x80, 0x01, 0x80, 0x00, 0x00,
+                },
+            },
+            .box => .{
+                .offset = d.Pt(-7, -7),
+                .clr = .{
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xf8, 0x1f, 0xf8, 0x1f, 0xf8, 0x1f,
+                    0xf8, 0x1f, 0xf8, 0x1f, 0xf8, 0x1f, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                },
+                .set = .{
+                    0x00, 0x00, 0x7f, 0xfe, 0x7f, 0xfe, 0x7f, 0xfe,
+                    0x70, 0x0e, 0x70, 0x0e, 0x70, 0x0e, 0x70, 0x0e,
+                    0x70, 0x0e, 0x70, 0x0e, 0x70, 0x0e, 0x70, 0x0e,
+                    0x7f, 0xfe, 0x7f, 0xfe, 0x7f, 0xfe, 0x00, 0x00,
+                },
+            },
+            .sight => .{
+                .offset = d.Pt(-7, -7),
+                .clr = .{
+                    0x1f, 0xf8, 0x3f, 0xfc, 0x7f, 0xfe, 0xfb, 0xdf,
+                    0xf3, 0xcf, 0xe3, 0xc7, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xe3, 0xc7, 0xf3, 0xcf,
+                    0x7b, 0xdf, 0x7f, 0xfe, 0x3f, 0xfc, 0x1f, 0xf8,
+                },
+                .set = .{
+                    0x00, 0x00, 0x0f, 0xf0, 0x31, 0x8c, 0x21, 0x84,
+                    0x41, 0x82, 0x41, 0x82, 0x41, 0x82, 0x7f, 0xfe,
+                    0x7f, 0xfe, 0x41, 0x82, 0x41, 0x82, 0x41, 0x82,
+                    0x21, 0x84, 0x31, 0x8c, 0x0f, 0xf0, 0x00, 0x00,
+                },
+            },
+            .pixel => .{
+                .offset = d.Pt(-7, -7),
+                .clr = .{
+                    0x1f, 0xf8, 0x3f, 0xfc, 0x7f, 0xfe, 0xf8, 0x1f,
+                    0xf0, 0x0f, 0xe0, 0x07, 0xe0, 0x07, 0xfe, 0x7f,
+                    0xfe, 0x7f, 0xe0, 0x07, 0xe0, 0x07, 0xf0, 0x0f,
+                    0x78, 0x1f, 0x7f, 0xfe, 0x3f, 0xfc, 0x1f, 0xf8,
+                },
+                .set = .{
+                    0x00, 0x00, 0x0f, 0xf0, 0x31, 0x8c, 0x21, 0x84,
+                    0x41, 0x82, 0x41, 0x82, 0x41, 0x82, 0x40, 0x02,
+                    0x40, 0x02, 0x41, 0x82, 0x41, 0x82, 0x41, 0x82,
+                    0x21, 0x84, 0x31, 0x8c, 0x0f, 0xf0, 0x00, 0x00,
+                },
+            },
+            .busy => .{
+                .offset = d.Pt(-7, -7),
+                .clr = .{
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x0c, 0x00, 0x8e, 0x1d, 0xc7,
+                    0xff, 0xe3, 0xff, 0xf3, 0xff, 0xff, 0x7f, 0xfe,
+                    0x3f, 0xf8, 0x17, 0xf0, 0x03, 0xe0, 0x00, 0x00,
+                },
+                .set = .{
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x08, 0x00, 0x04, 0x00, 0x82,
+                    0x04, 0x41, 0xff, 0xe1, 0x5f, 0xf1, 0x3f, 0xfe,
+                    0x17, 0xf0, 0x03, 0xe0, 0x00, 0x00, 0x00, 0x00,
+                },
+            },
+            .skull => .{
+                .offset = d.Pt(-7, -7),
+                .clr = .{
+                    0x00, 0x00, 0x00, 0x00, 0xc0, 0x03, 0xe7, 0xe7,
+                    0xff, 0xff, 0xff, 0xff, 0x3f, 0xfc, 0x1f, 0xf8,
+                    0x0f, 0xf0, 0x3f, 0xfc, 0xff, 0xff, 0xff, 0xff,
+                    0xef, 0xf7, 0xc7, 0xe3, 0x00, 0x00, 0x00, 0x00,
+                },
+                .set = .{
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x03,
+                    0xe7, 0xe7, 0x3f, 0xfc, 0x0f, 0xf0, 0x0d, 0xb0,
+                    0x07, 0xe0, 0x06, 0x60, 0x37, 0xec, 0xe4, 0x27,
+                    0xc3, 0xc3, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                },
+            },
+        };
+        if (!x11) return cursors.scalecursor(small);
+        return cursors.decodeX11(&cursors.encode(small, null)) catch unreachable;
+    }
+};
+
+fn outline(screen: mem.Image, clip: R, r: R, w: i32, color: u32) void {
+    const outer = d.insetrect(r, -w);
+    for ([_]R{
+        d.Rect(outer.min.x, outer.min.y, outer.max.x, r.min.y),
+        d.Rect(outer.min.x, r.max.y, outer.max.x, outer.max.y),
+        d.Rect(outer.min.x, r.min.y, r.min.x, r.max.y),
+        d.Rect(r.max.x, r.min.y, outer.max.x, r.max.y),
+    }) |edge| {
+        var part = edge;
+        if (d.rectclip(&part, clip)) fill(screen, part, color);
+    }
+}
+
 const View = struct {
     doc: *Document,
     index: ?usize = null,
@@ -399,6 +523,39 @@ const View = struct {
     fn rect(v: View) R {
         if (v.index) |i| return v.doc.rect(i);
         return v.region orelse v.doc.image.r;
+    }
+
+    fn box(v: View) R {
+        return d.Rect(2, v.top + 1, 2 + @min(v.columns, d.Dx(v.rect())) * v.mag, v.labels - 2);
+    }
+
+    // Sweep edges can be exactly at the exclusive right or bottom
+    // boundary. Unlike point(), these transforms also work outside a view.
+    fn real(v: View, p: P) P {
+        const origin = v.box().min;
+        var q = d.subpt(p, origin);
+        if (v.columns < d.Dx(v.rect())) {
+            const h = d.Dy(v.rect()) *| v.mag +| 1;
+            const row = @divTrunc(q.y, h);
+            q.y -= row * h;
+            q.x += row * v.columns * v.mag;
+        }
+        const offset = d.divpt(q, v.mag);
+        return d.Pt(v.rect().min.x +| offset.x, v.rect().min.y +| offset.y);
+    }
+
+    fn screenPoint(v: View, p: P) P {
+        var q = d.subpt(p, v.rect().min);
+        if (v.columns < d.Dx(v.rect())) {
+            const row = @divTrunc(q.x, v.columns);
+            q.x -= row * v.columns;
+            q.y = q.y *| v.mag +| row *| (d.Dy(v.rect()) *| v.mag +| 1);
+        } else q.y *|= v.mag;
+        return d.Pt(2 +| q.x *| v.mag, v.top +| 1 +| q.y);
+    }
+
+    fn snap(v: View, p: P) P {
+        return v.screenPoint(v.real(p));
     }
 
     fn point(v: View, p: P) ?P {
@@ -509,10 +666,12 @@ const Editor = struct {
     message_len: usize = 0,
     message_visible: bool = false,
     previous: u32 = 0,
+    pos: P = d.ZP,
+    magnify: ?usize = null,
     painting: ?usize = null,
     paint_value: u8 = 0,
     sweep: ?struct { index: usize, start: P, copy: bool } = null,
-    source: ?struct { doc: *Document, r: R } = null,
+    source: ?struct { index: usize, doc: *Document, r: R } = null,
 
     fn deinit(e: *Editor) void {
         for (e.views.items) |v| if (v.root()) {
@@ -581,6 +740,7 @@ const Editor = struct {
         }, e.input[0..e.len] }) else e.message[0..e.message_len];
         fill(screen, d.Rect(1, bottom, screen.r.max.x, screen.r.max.y), 0xffffff);
         if (e.message_visible or e.prompt != null) try line(screen, font, bottom, msg);
+        e.preview(screen, font);
         if (e.menu) |m| try m.draw(screen, font, 0);
     }
 
@@ -753,6 +913,44 @@ const Editor = struct {
         return ok;
     }
 
+    fn pointer(e: *Editor) Pointer {
+        if (e.prompt != null) return .busy;
+        if (e.sweep != null or e.source != null) return .box;
+        if (e.magnify != null and e.previous == 0) return .sweep;
+        if (e.action) |a| return switch (a) {
+            .pixels => .pixel,
+            .copy => .sweep,
+            .exit => .skull,
+            else => .sight,
+        };
+        return .arrow;
+    }
+
+    fn destination(e: *Editor) ?struct { view: View, area: R } {
+        const src = e.source orelse return null;
+        for (e.views.items) |v| {
+            if (e.pos.y < v.top or e.pos.y >= v.end) continue;
+            const end = v.snap(e.pos);
+            const start = d.Pt(end.x -| d.Dx(src.r) *| v.mag, end.y -| d.Dy(src.r) *| v.mag);
+            const area = d.Rpt(start, end);
+            if (d.rectXrect(area, v.box())) return .{ .view = v, .area = area };
+        }
+        return null;
+    }
+
+    fn preview(e: *Editor, screen: mem.Image, font: *Font) void {
+        const clip = d.Rect(1, font.height + 2, screen.r.max.x - 1, screen.r.max.y - font.height - 2);
+        if (e.sweep) |sw| {
+            const v = e.views.items[sw.index];
+            outline(screen, clip, d.canonrect(d.Rpt(sw.start, v.snap(e.pos))), 4, 0xff0000);
+        }
+        if (e.source) |src| {
+            const v = e.views.items[src.index];
+            outline(screen, clip, d.Rpt(v.screenPoint(src.r.min), v.screenPoint(src.r.max)), 1, d.cmap2rgb(54));
+            if (e.destination()) |dst| outline(screen, clip, dst.area, 4, 0xff0000);
+        }
+    }
+
     fn paste(e: *Editor, v: View, p: P) !void {
         const src = e.source.?;
         const doc = v.doc;
@@ -779,6 +977,7 @@ const Editor = struct {
     }
 
     fn mouse(e: *Editor, s: mem.Image, font: *Font, p: P, buttons: u32) !bool {
+        e.pos = p;
         const down = e.previous == 0 and buttons != 0;
         e.previous = buttons;
         if (e.prompt != null) return false;
@@ -791,30 +990,47 @@ const Editor = struct {
             const action: Action = @fromBackingInt(@intCast(selection.?));
             if (action == .open) e.ask(.open, null) else if (action != .exit or e.confirm()) {
                 e.action = action;
-                e.say("{s}", .{@tagName(action)});
             }
             return false;
         }
-        if (e.sweep) |sweep| {
-            if (buttons != 0) return false;
+        if (e.magnify) |i| {
+            if (!down) return false;
+            e.magnify = null;
+            if (buttons == 1) e.sweep = .{ .index = i, .start = e.views.items[i].snap(p), .copy = false };
+            return false;
+        }
+        if (e.sweep) |sw| {
+            if (buttons == (if (sw.copy) @as(u32, 4) else 1)) return false;
             e.sweep = null;
-            const v = e.views.items[sweep.index];
-            const last = v.point(p) orelse return false;
-            var r = d.canonrect(d.Rpt(sweep.start, last));
-            if (sweep.copy) {
-                if (d.Dx(r) < 4 and d.Dy(r) < 4) r = v.rect();
-                e.source = .{ .doc = v.doc, .r = r };
-                e.say("copy", .{});
+            if (buttons != 0) return false;
+            const v = e.views.items[sw.index];
+            var sweep = d.canonrect(d.Rpt(sw.start, v.snap(p)));
+            if (sw.copy and d.Dx(sweep) < 4 and d.Dy(sweep) < 4) sweep = v.box();
+            if (!d.rectclip(&sweep, v.box())) return false;
+            const first = v.real(sweep.min);
+            if (first.x != v.real(d.Pt(sweep.min.x, sweep.max.y)).x) {
+                e.say("sweep spans a fold", .{});
+                return false;
+            }
+            var r = d.Rpt(first, v.real(sweep.max));
+            if (!d.rectclip(&r, v.rect())) return false;
+            if (sw.copy) {
+                e.source = .{ .index = sw.index, .doc = v.doc, .r = r };
             } else {
                 if (d.Dx(v.rect()) <= 8) {
                     r.min.x = v.rect().min.x;
                     r.max.x = v.rect().max.x;
+                } else if (d.Dx(r) < 4) {
+                    e.say("rectangle too small", .{});
+                    return false;
                 }
                 if (d.Dy(v.rect()) <= 8) {
                     r.min.y = v.rect().min.y;
                     r.max.y = v.rect().max.y;
+                } else if (d.Dy(r) < 4) {
+                    e.say("rectangle too small", .{});
+                    return false;
                 }
-                if (d.Dx(r) < 4 or d.Dy(r) < 4) return error.RectangleTooSmall;
                 try e.views.append(e.a, .{ .doc = v.doc, .region = r, .mag = e.mag });
             }
             return false;
@@ -828,7 +1044,6 @@ const Editor = struct {
         }
         if (e.action) |action| {
             if (buttons == 0 or (!down and action != .pixels)) return false;
-            e.message_len = 0;
             if (buttons != 4 or action != .pixels) e.action = null;
             if (buttons != 4) return false;
             if (action == .exit) return true;
@@ -839,7 +1054,7 @@ const Editor = struct {
                     if (action == .pixels) {
                         const value = v.doc.image.pixel(q);
                         e.say("[{d},{d}] = {d}=0x{x}", .{ q.x, q.y, value, value });
-                    } else e.sweep = .{ .index = i, .start = q, .copy = true };
+                    } else e.sweep = .{ .index = i, .start = v.snap(p), .copy = true };
                 } else try e.choose(action, i);
                 break;
             }
@@ -848,12 +1063,12 @@ const Editor = struct {
         if (!down) return false;
         if (e.source != null) {
             defer e.source = null;
-            e.message_len = 0;
-            if (buttons == 4) for (e.views.items) |v| {
-                if (v.point(p)) |q| {
-                    try e.paste(v, q);
-                    break;
+            if (buttons == 4) if (e.destination()) |dst| {
+                if (dst.view.real(dst.area.min).x != dst.view.real(d.Pt(dst.area.min.x, dst.area.max.y)).x) {
+                    e.say("sweep spans a fold", .{});
+                    return false;
                 }
+                try e.paste(dst.view, dst.view.real(dst.area.max));
             };
             return false;
         }
@@ -885,7 +1100,7 @@ const Editor = struct {
                     try e.views.append(e.a, .{ .doc = v.doc, .index = index, .mag = e.mag });
                 } else if (d.Dx(v.rect()) <= 16 and d.Dy(v.rect()) <= 16) {
                     try e.views.append(e.a, .{ .doc = v.doc, .region = v.rect(), .mag = e.mag });
-                } else e.sweep = .{ .index = i, .start = q, .copy = false };
+                } else e.magnify = i;
             }
             break;
         }
@@ -920,7 +1135,13 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, _: Str, argv: 
     var win: window.Window = undefined;
     try win.openResizable(io, a, env, "tweak", dims.w, dims.h);
     defer win.close();
-    try win.enableEditorKeys();
+    try win.enableDevdrawKeys();
+    const x11 = switch (@import("builtin").os.tag) {
+        .windows => false,
+        .macos => win == .x11,
+        else => true,
+    };
+    var pointer: Pointer = .arrow;
     var screen = try mem.Image.init(a, d.Rect(0, 0, dims.w, dims.h), d.XRGB32);
     defer screen.deinit();
     var font = try Font.open(io, a, "*default*");
@@ -931,6 +1152,11 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, _: Str, argv: 
     var dirty = true;
     while (true) {
         if (dirty) {
+            const next_pointer = e.pointer();
+            if (next_pointer != pointer) {
+                try win.setCursor(next_pointer.shape(x11));
+                pointer = next_pointer;
+            }
             try e.draw(screen, &font);
             try win.present(screen);
             dirty = false;
@@ -952,7 +1178,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, _: Str, argv: 
                 dirty = true;
             },
             .mouse => |m| {
-                dirty = m.buttons != 0 or e.previous != 0;
+                dirty = m.buttons != 0 or e.previous != 0 or e.source != null;
                 const exit = e.mouse(screen, &font, d.Pt(m.x, m.y), m.buttons) catch |err| {
                     e.say("{s}", .{@errorName(err)});
                     continue;
@@ -1055,4 +1281,37 @@ test "tweak cursor masks stay independent through doubling and text output" {
     try t.expectEqualSlices(u8, large.image.data, loaded.image.data);
     input = Io.Reader.fixed("0x01,0x02,0x03,");
     try t.expectError(error.InvalidCursor, Document.read(t.allocator, "short", &input));
+}
+
+test "tweak copy edges snap to magnified pixels and reject crossing a fold" {
+    const t = std.testing;
+    var input = Io.Reader.fixed(@embedFile("face/48x48x2/u/unknown.1"));
+    var doc = try Document.read(t.allocator, "face", &input);
+    defer doc.deinit();
+    var font = try Font.open(t.io, t.allocator, "*default*");
+    defer font.deinit();
+    var screen = try mem.Image.init(t.allocator, d.Rect(0, 0, 44, 400), d.XRGB32);
+    defer screen.deinit();
+    var e = Editor{ .io = t.io, .a = t.allocator };
+    defer e.deinit();
+    try e.views.append(t.allocator, .{ .doc = &doc, .region = d.Rect(3, 4, 23, 12), .mag = 4 });
+    try e.draw(screen, &font);
+    const v = e.views.items[0];
+    try t.expectEqual(10, v.columns);
+    const second = d.Pt(2, v.top + 34);
+    try t.expectEqual(d.Pt(13, 4), v.real(second));
+    try t.expectEqual(second, v.snap(d.addpt(second, d.Pt(3, 3))));
+    e.action = .copy;
+    _ = try e.mouse(screen, &font, d.Pt(5, v.top + 3), 4);
+    try t.expectEqual(Pointer.box, e.pointer());
+    _ = try e.mouse(screen, &font, d.Pt(20, second.y + 4), 0);
+    try t.expect(e.source == null);
+    try t.expectEqualStrings("sweep spans a fold", e.message[0..e.message_len]);
+    e.action = .copy;
+    _ = try e.mouse(screen, &font, d.Pt(8, second.y + 2), 4);
+    _ = try e.mouse(screen, &font, d.Pt(27, second.y + 19), 0);
+    try t.expectEqual(d.Rect(14, 4, 19, 8), e.source.?.r);
+    _ = try e.mouse(screen, &font, d.Pt(24, second.y + 18), 1);
+    try t.expect(e.source == null);
+    try t.expect(!doc.modified);
 }
