@@ -777,6 +777,9 @@ const Editor = struct {
                 for (e.changes.items) |edit| try plan.append(e.a, 'c', edit.range, edit.text);
                 e.changes.clearRetainingCapacity();
                 try plan.append(e.a, cmd, where, p.s);
+                // Deferred reads can fail after a later p, = or f has
+                // already staged output. Retain only earlier reports.
+                plan.ranges.items[plan.ranges.items.len - 1].output_end = e.out.end;
                 // Keep a shell command as the running job's label, even
                 // when the first operation in the group is file I/O.
                 if (plan.op == 0 or (!plan.hasShell() and std.mem.findScalar(u8, "<>|", cmd) != null)) {
@@ -1500,7 +1503,7 @@ pub fn editorIO(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: Str
 // The local Acme command dispatcher executes these ranges only after the
 // entire expression succeeds. Each offset refers to the original buffer.
 pub const AcmeNested = struct {
-    pub const Filter = struct { where: Range, command: Str, op: u8 };
+    pub const Filter = struct { where: Range, command: Str, op: u8, output_end: usize = 0 };
     fn append(plan: *AcmeNested, a: Alloc, op: u8, where: Range, operand: Str) !void {
         if (plan.op == 'e' or (op == 'e' and plan.ranges.items.len != 0)) return error.MixedCommands;
         try plan.ranges.append(a, .{ .op = op, .where = where, .command = operand });
