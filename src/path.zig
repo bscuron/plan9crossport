@@ -53,3 +53,77 @@ test "Plan 9 paths keep slash and prefix rules on every host" {
         try std.testing.expectEqualStrings(expected, got);
     }
 }
+
+const Str = []const u8;
+
+/// Like lib9 searchpath, search even when the name contains an internal
+/// slash. Pass PATH explicitly and free a successful result with a.
+pub fn searchpath(io: std.Io, a: std.mem.Allocator, dir: std.Io.Dir, path: ?Str, name: Str) !?[]u8 {
+    const file = std.mem.sliceTo(name, 0);
+    if (std.mem.startsWith(u8, file, "/") or std.mem.startsWith(u8, file, "./") or std.mem.startsWith(u8, file, "../")) {
+        dir.access(io, file, .{ .execute = true }) catch return null;
+        return try a.dupe(u8, file);
+    }
+    var rest = std.mem.sliceTo(path orelse return null, 0);
+    // Empty interior elements search the working directory. A final
+    // colon ends the C loop before it can start another iteration.
+    while (rest.len != 0) {
+        const end = std.mem.findScalar(u8, rest, ':') orelse rest.len;
+        const part = rest[0..end];
+        rest = if (end == rest.len) "" else rest[end + 1 ..];
+        const candidate = if (part.len == 0) try a.dupe(u8, file) else try std.mem.concat(a, u8, &.{ part, "/", file });
+        dir.access(io, candidate, .{ .execute = true }) catch {
+            a.free(candidate);
+            continue;
+        };
+        return candidate;
+    }
+    return null;
+}
+
+/// Complete a Plan 9 network address. The result borrows either linear
+/// or the caller's scratch buffer, replacing lib9's static 256 bytes.
+pub fn netmkaddr(io: std.Io, dir: std.Io.Dir, buf: *[256]u8, linear: Str, defnet: ?Str, defsrv: ?Str) !Str {
+    const print = @import("format.zig").snprint;
+    const addr = std.mem.sliceTo(linear, 0);
+    if (std.mem.cutScalar(u8, addr, '!')) |pair| {
+        if (defsrv == null or std.mem.eql(u8, pair[0], "unix") or std.mem.findScalar(u8, pair[1], '!') != null) return addr;
+        return buf[0..try print(buf, "%s!%s", &.{ .{ .str = addr }, .{ .str = defsrv } })];
+    }
+    const net = defnet orelse "net";
+    if (dir.access(io, addr, .{})) |_| {
+        return buf[0..try print(buf, "unix!%s", &.{.{ .str = addr }})];
+    } else |_| {}
+    if (std.mem.cutScalar(u8, addr, ':')) |pair| {
+        const width = @import("utf.zig").utfnlen(addr, pair[0].len);
+        return buf[0..try print(buf, "%s!%.*s!%s", &.{ .{ .str = net }, .{ .uint = width }, .{ .str = addr }, .{ .str = pair[1] } })];
+    }
+    if (defsrv) |srv| return buf[0..try print(buf, "%s!%s!%s", &.{ .{ .str = net }, .{ .str = addr }, .{ .str = srv } })];
+    return buf[0..try print(buf, "%s!%s", &.{ .{ .str = net }, .{ .str = addr } })];
+}
+
+test "searchpath preserves literal slashes and skips a trailing empty path element" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "bin/tools/name");
+    for ([_]Str{ "missing:bin/", ":missing", "missing::x" }, [_]Str{ "tools/name", "bin", "bin" }, [_]Str{ "bin//tools/name", "bin", "bin" }) |path, name, expected| {
+        const found = (try searchpath(t.io, t.allocator, tmp.dir, path, name)).?;
+        defer t.allocator.free(found);
+        try t.expectEqualStrings(expected, found);
+    }
+    try t.expect(try searchpath(t.io, t.allocator, tmp.dir, "missing:", "bin") == null);
+    try t.expect(try searchpath(t.io, t.allocator, tmp.dir, "bin", "./tools/name") == null);
+}
+
+test "netmkaddr checks the local filesystem before splitting a service" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    try t.expectEqualStrings("net!λ!9", try netmkaddr(t.io, tmp.dir, &buf, "λ:9", null, "default"));
+    try t.expectEqualStrings("tcp!host!9", try netmkaddr(t.io, tmp.dir, &buf, "tcp!host", null, "9"));
+    const local = if (@import("builtin").os.tag == .windows) "local" else "local:80";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = local, .data = "" });
+    try t.expectEqualStrings("unix!" ++ local, try netmkaddr(t.io, tmp.dir, &buf, local, "tcp", "9"));
+}

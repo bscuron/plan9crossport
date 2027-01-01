@@ -743,6 +743,45 @@ test "lib9 percent, byte, rune and unknown verb widths" {
     try t.expectEqualSlices(u32, c[0..@intCast(m)], d[0..try p9.format.runesnprint(&d, spec, &args)]);
 }
 
+extern fn p9netmkaddr(Cstr, ?Cstr, ?Cstr) Cstr;
+extern fn searchpath(Cstr) ?[*:0]u8;
+
+test "lib9 network defaults, service splitting and bounded address construction" {
+    var buf: [256]u8 = undefined;
+    const long_host = &@as([249]u8, @splat('x')) ++ "界界界";
+    const complete = "tcp!host!" ++ &@as([300]u8, @splat('x')) ++ "";
+    for ([_][:0]const u8{
+        "",            "host",
+        "λ:service",
+        "tcp!host",    "tcp!host!service",
+        "unix!socket", "!",
+        "!!",          "host:",
+        "::1",         "src/path.zig",
+        long_host,     complete,
+    }) |addr| {
+        for ([_]?[:0]const u8{ null, "", "udp" }) |net| {
+            for ([_]?[:0]const u8{ null, "", "domain" }) |srv| {
+                const want = p9netmkaddr(addr, if (net) |n| n.ptr else null, if (srv) |s| s.ptr else null);
+                const got = try p9.netmkaddr(t.io, .cwd(), &buf, addr, net, srv);
+                errdefer std.debug.print("address {s}\n", .{addr});
+                try t.expectEqualStrings(std.mem.span(want), got);
+            }
+        }
+    }
+}
+
+test "lib9 searchpath direct names, PATH and mid-name slashes" {
+    const path = if (std.c.getenv("PATH")) |p| std.mem.span(p) else null;
+    for ([_][:0]const u8{ "/bin/sh", "sh", "./src", "./src/path.zig", "../not-present", "prefix/not-present", "../bin/sh", "sh/../sh" }) |name| {
+        const want = searchpath(name);
+        defer if (want) |s| std.c.free(s);
+        const got = try p9.searchpath(t.io, t.allocator, .cwd(), path, name);
+        defer if (got) |s| t.allocator.free(s);
+        try t.expectEqual(want == null, got == null);
+        if (want) |s| try t.expectEqualStrings(std.mem.span(s), got.?);
+    }
+}
+
 // Install last since lib9's global table has no uninstall operation.
 test "lib9 fmtinstall can replace a length flag with a conversion" {
     const Custom = struct {
