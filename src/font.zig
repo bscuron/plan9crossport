@@ -74,6 +74,7 @@ pub const Font = struct {
     outline: ?*const @import("ttf.zig") = null,
     generated: ?*@import("fontsrv.zig").Generator = null,
     catalogue_arena: ?*std.heap.ArenaAllocator = null,
+    service: union(enum) { installed, disabled, root: Str } = .installed,
 
     pub fn open(io: Io, gpa: Alloc, path: Str) !Font {
         if (!alias(path) and std.mem.findAny(u8, path, "*,") == null) return openLocal(io, gpa, path);
@@ -158,6 +159,12 @@ pub const Font = struct {
         f.height = std.math.cast(i16, @as(i64, f.height) * factor) orelse return error.BadFont;
         f.ascent = std.math.cast(i16, @as(i64, f.ascent) * factor) orelse return error.BadFont;
         f.scale = factor;
+        for (f.ranges) |r| {
+            if (std.mem.startsWith(u8, r.path, "/mnt/font/")) {
+                f.service = .{ .root = try f.arena.allocator().dupe(u8, root) };
+                break;
+            }
+        }
         return f;
     }
     fn openBase(io: Io, gpa: Alloc, root: Str, path: Str) !Font {
@@ -312,14 +319,27 @@ pub const Font = struct {
             };
             return file;
         }
+        if (f.service != .disabled and std.mem.startsWith(u8, path, "/mnt/font/")) return path;
         return error.FileNotFound;
     }
 
     fn readFile(f: *Font, a: Alloc, file: Str) !Subfont {
-        const bytes = if (std.mem.eql(u8, file, "*default*"))
-            @embedFile("font/lucm/latin1.9")
-        else
-            try Io.Dir.cwd().readFileAlloc(f.io, file, a, .limited(1 << 25));
+        if (std.mem.eql(u8, file, "*default*")) return Subfont.load(a, @embedFile("font/lucm/latin1.9"));
+        const bytes = Io.Dir.cwd().readFileAlloc(f.io, file, a, .limited(1 << 25)) catch |err| {
+            if (!std.mem.startsWith(u8, file, "/mnt/font/") or
+                (err != error.FileNotFound and err != error.AccessDenied)) return err;
+            // _getsubfont tries the file before invoking fontsrv. Keep only
+            // the packed subfont in the caller's (possibly shared) arena.
+            var scratch = std.heap.ArenaAllocator.init(f.arena.child_allocator);
+            defer scratch.deinit();
+            const temp = scratch.allocator();
+            const root = switch (f.service) {
+                .disabled => return err,
+                .root => |root| root,
+                .installed => std.fs.path.dirname(try std.process.executableDirPathAlloc(f.io, temp)) orelse ".",
+            };
+            return @import("fontsrv.zig").Generator.readSubfont(f.io, temp, a, root, file[10..]);
+        };
         return Subfont.load(a, bytes);
     }
 
@@ -481,6 +501,31 @@ test "buildfont reads base-zero fields across lines and bounds rune ranges" {
 
     for ([_]Str{ "8 0 0 1 a", "32768 1 0 1 a", "8 7", "8 7 0 1\n", "8 7 1 0 a", "8 7 +1 2 a", "8 7 0 0x110000 a", "8 7 #comment\n0 1 a" }) |bad|
         try t.expectError(error.BadFont, Font.buildFont(t.io, t.allocator, bad, "probe.font"));
+}
+
+test "local descriptors can mix mounted font service paths and default glyphs" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "mixed.font", .data = "30 22\n65 66 1 /mnt/font/Fixed/30a/x000040.bit\n67 67 67 *default*\n" });
+    const path = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "mixed.font" });
+    defer t.allocator.free(path);
+    var cache = Font.SubfontCache{ .a = t.allocator };
+    defer cache.clear();
+    var other = try Font.openAt(t.io, t.allocator, "src", path);
+    defer other.deinit();
+    {
+        var root = "src".*;
+        var f = try Font.openAt(t.io, t.allocator, &root, path);
+        defer f.deinit();
+        @memset(&root, 'X');
+        const a = (try f.cachedGlyph('A', &cache)).?;
+        try t.expectEqual(draw.GREY8, a.image.chan);
+        try t.expectEqual(18, a.advance);
+        const b = (try other.cachedGlyph('B', &cache)).?;
+        try t.expectEqual(a.image.data.ptr, b.image.data.ptr);
+    }
+    try t.expectEqual(45, try other.stringWidth("ABC"));
 }
 
 test "shared named subfont survives either font closing first" {
