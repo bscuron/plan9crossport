@@ -122,7 +122,11 @@ reference was plan9port at `5eb5c9fa`.
   desktop and deferred initial hints on unmapped windows until their
   first map. Zig originally placed them on the desktop where they
   mapped, applied iconic hints too soon and diagnosed a valid iconify
-  request on a newly created client. The probe also changes hold mode
+  request on a newly created client. When E was created on desktop 1
+  and first mapped on desktop 2, switching back with C active left E
+  visible. The reference reverted to E as C went iconic. Zig discarded
+  E's focus history too early. Both now focus E, then C, then neither
+  client over three switches. The probe also changes hold mode
   during withdrawal and reparents a withdrawn client into a container
   and back to the root. Both managers now read the hold change and
   register the returning client at its new coordinates.
