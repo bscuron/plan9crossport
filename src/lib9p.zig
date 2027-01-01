@@ -123,3 +123,19 @@ test "directory reads resume only at record boundaries" {
     try t.expectEqualStrings("b", (try p.Stat.decode(second)).name);
     try t.expectEqual(0, (try d.read(d.offset, &buf, {}, Source.generate)).len);
 }
+
+test "an unbuffered frame leaves the descriptor control byte unread" {
+    const Source = struct {
+        bytes: Io.Reader,
+        reader: Io.Reader = .{ .vtable = &.{ .stream = stream }, .buffer = &.{}, .seek = 0, .end = 0 },
+        fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+            const source: *@This() = @fieldParentPtr("reader", r);
+            return source.bytes.stream(w, limit);
+        }
+    };
+    const frame = "\x07\x00\x00\x00\x63\x01\x00";
+    var source: Source = .{ .bytes = .fixed(frame ++ "\x00") };
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(frame, (try receiveFrame(&source.reader, &buf)).?);
+    try std.testing.expectEqualStrings("\x00", source.bytes.buffered());
+}
