@@ -641,6 +641,26 @@ cmp "$tmp/input" "$tmp/got"
 test "$("$nine" mtime "$tmp/input")" = "       4660 $tmp/input"
 compare mtime "$tmp/input" "$tmp/created"
 
+# Upstream forks a child. A pipe keeps the comparison waiting for its EOF.
+compare_ramfs() {
+    "$ref/ramfs" "$@" < "$tmp/input" 2>"$tmp/referr" | cat > "$tmp/ref"
+    "$nine" ramfs "$@" < "$tmp/input" > "$tmp/got" 2>"$tmp/err"
+    cmp "$tmp/ref" "$tmp/got"
+    # Normalize the reference executable path and both process ids.
+    sed -e 's|^.*/ramfs: |ramfs: |' -e 's/^ramfs [0-9][0-9]*://' "$tmp/referr" > "$tmp/lines"
+    sed 's/^ramfs [0-9][0-9]*://' "$tmp/err" | cmp - "$tmp/lines"
+}
+
+# Complete 5- and 6-byte frames fail conversion without ending io().
+# Incomplete headers and bodies are EOF, invalid lengths are read errors.
+printf '\005\000\000\000x\006\000\000\000xx\011\000\000\000l\001\000\000\000' > "$tmp/input"
+compare_ramfs -i
+test "$(wc -c < "$tmp/got")" -eq 7
+for request in '' 'abc' '\007\000\000\000x' '\004\000\000\000' '\377\377\000\000'; do
+    printf "$request" > "$tmp/input"
+    compare_ramfs -i
+done
+
 # A binary 9P2000 conversation. The attached user can read and write the
 # initial "file" regardless of the account running the comparison.
 {
@@ -654,28 +674,11 @@ compare mtime "$tmp/input" "$tmp/created"
     printf '\027\000\000\000t\005\000\002\000\000\000\000\000\000\000\000\000\000\000\005\000\000\000'
     printf '\013\000\000\000x\006\000\002\000\000\000'
 } > "$tmp/input"
-# Upstream forks a child. A pipe keeps the comparison waiting for its EOF.
-"$ref/ramfs" -i < "$tmp/input" 2>/dev/null | cat > "$tmp/ref"
-"$nine" ramfs -i < "$tmp/input" > "$tmp/got"
-cmp "$tmp/ref" "$tmp/got"
+compare_ramfs -i
 test "$(wc -c < "$tmp/got")" -eq 119
-
-# ramfs -D logs both sides of every transaction through %F. Ignore the
-# process id and the C child's separate EOF diagnostic.
-"$ref/ramfs" -iD < "$tmp/input" 2>"$tmp/referr" | cat > "$tmp/ref"
-"$nine" ramfs -iD < "$tmp/input" > "$tmp/got" 2>"$tmp/err"
-cmp "$tmp/ref" "$tmp/got"
-sed -n 's/^ramfs [0-9][0-9]*://p' "$tmp/referr" > "$tmp/ref"
-sed 's/^ramfs [0-9][0-9]*://' "$tmp/err" > "$tmp/got"
-test "$(wc -l < "$tmp/got")" -eq 14
-cmp "$tmp/ref" "$tmp/got"
-
-# ramfs -p warns once when the process control file is unavailable.
-# The C child also logs EOF on shutdown, independently of -p.
-"$ref/ramfs" -ipp -m "$tmp/unused" < "$tmp/input" 2>"$tmp/referr" | cat > "$tmp/ref"
-"$nine" ramfs -ipp -m "$tmp/unused" < "$tmp/input" > "$tmp/got" 2>"$tmp/err"
-cmp "$tmp/ref" "$tmp/got"
-sed -n "/^can't protect ramfs$/p" "$tmp/referr" | cmp - "$tmp/err"
+compare_ramfs -iD
+test "$(wc -l < "$tmp/err")" -eq 15
+compare_ramfs -ipp -m "$tmp/unused"
 test ! -e "$tmp/unused"
 
 compare cal sept 1752

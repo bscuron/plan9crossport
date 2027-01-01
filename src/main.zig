@@ -77,7 +77,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .@"dist/addsrclinks" => return @import("manweb.zig").links(io, alloc, args, env.get("PLAN9") orelse "", out),
         .soelim, .doctype => return @import("roff.zig").run(io, alloc, args, cmd == .doctype, out),
         .tref => return @import("roff.zig").tref(io, alloc, args, out),
-        .ramfs => return @import("ramfs.zig").run(io, alloc, user, env, args, out),
+        .ramfs => return @import("ramfs.zig").run(io, alloc, user, env, if (direct != null) self else argv[0], args, out),
         .namespace => return @import("namespace.zig").run(io, alloc, user, env, args, out),
         .plumb => return @import("plumb.zig").run(io, alloc, user, env, args),
         .B, .E => return @import("edit.zig").run(io, alloc, user, env, args, out, cmd == .E),
