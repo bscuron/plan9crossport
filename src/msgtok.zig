@@ -88,6 +88,11 @@ fn stem(word: *[]u8) bool {
     return false;
 }
 pub fn tokenize(a: Alloc, src: Str, program: Str, limit: usize, debug: bool, out: *Io.Writer) !void {
+    var input = Io.Reader.fixed(src);
+    try tokenizeReader(a, &input, program, limit, debug, out);
+}
+
+fn tokenizeReader(a: Alloc, input: *Io.Reader, program: Str, limit: usize, debug: bool, out: *Io.Writer) !void {
     var words = std.mem.tokenizeAny(u8, program, " \r\t\n");
     var dfa: [3]Dfa = undefined;
     for (&dfa) |*d| d.* = try Dfa.load(a, &words);
@@ -95,13 +100,30 @@ pub fn tokenize(a: Alloc, src: Str, program: Str, limit: usize, debug: bool, out
     var header = true;
     var tag: Str = "";
     var scratch = Io.Writer.Allocating.init(a);
-    while (pos < src.len) {
+    defer scratch.deinit();
+    // Preserve the preceding byte for bol checks. The DFA treats the
+    // window boundary as end of input, even in the middle of a word.
+    var src: [1024]u8 = undefined;
+    var end: usize = 0;
+    var eof = false;
+    while (true) {
+        if (end - pos < 512 and !eof) {
+            if (pos > 1) {
+                end -= pos - 1;
+                @memmove(src[0..end], src[pos - 1 ..][0..end]);
+                pos = 1;
+            }
+            const n = try input.readSliceShort(src[end..]);
+            eof = n == 0;
+            end += n;
+        }
+        if (pos == end) break;
         if (src[pos] == 0) {
             pos += 1;
             continue;
         }
         const bol = pos == 0 or src[pos - 1] == '\n';
-        const s = src[pos..@min(src.len, pos + 1024)];
+        const s = std.mem.sliceTo(src[pos..end], 0);
         if (header and pos != 0 and bol) {
             if (s[0] == '\n') header = false else {
                 tag = "";
@@ -127,39 +149,74 @@ pub fn tokenize(a: Alloc, src: Str, program: Str, limit: usize, debug: bool, out
             if (tag.len > 0) try scratch.writer.print("{s}*", .{tag});
             try scratch.writer.writeAll(s[0..n]);
             var token = scratch.written();
-            try out.print("{s}\n", .{token});
-            while (stem(&token)) try out.print("stem*{s}\n", .{token});
+            try utf.writeFmtString(out, token);
+            try out.writeByte('\n');
+            while (stem(&token)) {
+                try out.writeAll("stem*");
+                try utf.writeFmtString(out, token);
+                try out.writeByte('\n');
+            }
         }
         if (n == 0) return error.UnmatchedInput;
-        if (debug) std.debug.print("{s}¦", .{s[0..n]});
+        if (debug) {
+            var buf: [4096]u8 = undefined;
+            const count = try @import("format.zig").snprint(&buf, "%.*s¦", &.{
+                .{ .int = @intCast(utf.utfnlen(s, n)) }, .{ .str = s },
+            });
+            std.debug.print("{s}", .{buf[0..count]});
+        }
         pos += n;
     }
 }
 pub const program_data = @embedFile("upas/classify.re");
+fn usage() u8 {
+    std.debug.print("usage: msgtok [-D] [-r /mail/lib/classify.re] [file]\n", .{});
+    return 1;
+}
+
 pub fn run(io: Io, gpa: Alloc, args: []const [:0]const u8, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const a = arena.allocator();
     var debug = false;
     var limit: usize = 20;
-    var program: Str = program_data;
-    var i: usize = 0;
-    while (i < args.len and args[i].len > 1 and args[i][0] == '-') : (i += 1) {
-        switch (args[i][1]) {
+    var rest = args;
+    while (rest.len != 0 and rest[0].len > 1 and rest[0][0] == '-') {
+        const arg = rest[0];
+        rest = rest[1..];
+        if (std.mem.eql(u8, arg, "--")) break;
+        for (arg[1..], 2..) |op, i| switch (op) {
             'D' => debug = true,
-            'r', 'n' => |op| {
-                i += 1;
-                if (i == args.len) return error.Usage;
-                if (op == 'r') program = try Io.Dir.cwd().readFileAlloc(io, args[i], a, .unlimited) else limit = try std.fmt.parseInt(usize, args[i], 10);
+            'r', 'n' => {
+                const value = if (i < arg.len) arg[i..] else blk: {
+                    if (rest.len == 0) return usage();
+                    const value = rest[0];
+                    rest = rest[1..];
+                    break :blk value;
+                };
+                // C calls buildre before ARGBEGIN. -r consumes an
+                // argument but leaves the already loaded DFA in place.
+                if (op == 'n') limit = @intCast(@max(0, @import("strtol.zig").atoi(value)));
+                break;
             },
-            else => return error.Usage,
-        }
+            else => return usage(),
+        };
     }
-    if (args.len - i > 1) return error.Usage;
+    if (rest.len > 1) return usage();
+    const errorText = @import("metadata.zig").errorText;
+    const file = if (rest.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, rest[0], .{}) catch |err| {
+        std.debug.print("msgtok: open {s}: {s}\n", .{ rest[0], errorText(err) });
+        return 1;
+    };
+    defer if (rest.len != 0) file.close(io);
     var buf: [8192]u8 = undefined;
-    var r = Io.File.stdin().readerStreaming(io, &buf);
-    const data = if (i == args.len) try r.interface.allocRemaining(a, .unlimited) else try Io.Dir.cwd().readFileAlloc(io, args[i], a, .unlimited);
-    try tokenize(a, data, program, limit, debug, out);
+    var r = file.readerStreaming(io, &buf);
+    tokenizeReader(arena.allocator(), &r.interface, program_data, limit, debug, out) catch |err| switch (err) {
+        error.ReadFailed => {
+            std.debug.print("msgtok: read error: {s}\n", .{errorText(r.err orelse error.InputOutput)});
+            return 1;
+        },
+        else => return err,
+    };
     return 0;
 }
 test "upas/msgtok reference fixture including tags, punctuation and case" {
@@ -168,4 +225,23 @@ test "upas/msgtok reference fixture including tags, punctuation and case" {
     var data = Io.Writer.Allocating.init(arena.allocator());
     try tokenize(arena.allocator(), "From abc Wed\nTo: bob\nSubject: FREE!!!\n\nHello World! 123\n", program_data, 20, false, &data.writer);
     try std.testing.expectEqualStrings("*From*\nabc\nWed\nstem*wed\nTo*bob\nSubject*Subject\nstem*subject\nSubject*FREE!!!\nstem*FREE!\nstem*FREE\nstem*Free\nstem*free\nSubject*Hello\nstem*hello\nSubject*World!\nstem*World\nstem*world\nSubject*123\n", data.written());
+}
+
+test "msgtok refills below half a window and preserves the preceding byte" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var input: [1413]u8 = @splat(' ');
+    var output = Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    for ([_]usize{ 512, 513 }) |start| {
+        @memset(input[0..start], ' ');
+        @memset(input[start..][0..900], 'a');
+        output.clearRetainingCapacity();
+        try tokenize(arena.allocator(), input[0 .. start + 900], program_data, 1000, false, &output.writer);
+        var lines = std.mem.tokenizeScalar(u8, output.written(), '\n');
+        try t.expectEqualStrings(input[start..][0..if (start == 512) @as(usize, 512) else 900], lines.next().?);
+        if (start == 512) try t.expectEqualStrings(input[1024..1412], lines.next().?);
+        try t.expect(lines.next() == null);
+    }
 }
