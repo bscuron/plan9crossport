@@ -1,5 +1,8 @@
 // Geometry and pixel descriptors shared by the display and memory backends.
 const std = @import("std");
+pub const bezierpts = @import("bezier.zig").bezierpts;
+pub const bezsplinepts = @import("bezier.zig").bezsplinepts;
+
 pub const Point = struct {
     x: i32,
     y: i32,

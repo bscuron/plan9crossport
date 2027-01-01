@@ -495,6 +495,21 @@ pub const Image = struct {
     }
 
     pub const Polygon = union(enum) { stroke: Stroke, fill: i32 };
+    pub fn bezier(im: Image, controls: [4]draw.Point, style: Polygon, src: Image, sp: draw.Point, op: mem.Op) !void {
+        const pts = try draw.bezierpts(im.display.a, controls);
+        defer im.display.a.free(pts);
+        try im.poly(pts, style, src, sp, op);
+    }
+
+    pub fn bezspline(im: Image, controls: []const draw.Point, style: Polygon, src: Image, sp: draw.Point, op: mem.Op) !void {
+        if (controls.len < 3) return;
+        const pts = try draw.bezsplinepts(im.display.a, controls);
+        defer im.display.a.free(pts);
+        // The source tracks the first control, even on a periodic curve.
+        const at = draw.addpt(sp, draw.subpt(pts[0], controls[0]));
+        try im.poly(pts, style, src, at, op);
+    }
+
     pub fn poly(im: Image, points: []const draw.Point, style: Polygon, src: Image, sp: draw.Point, op: mem.Op) !void {
         if (points.len == 0) return;
         if (src.display != im.display) return error.DifferentDisplays;

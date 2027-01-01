@@ -173,6 +173,7 @@ test "libdraw named attachment, public screen, stacking and window origins" {
     try t.expectEqualSlices(u8, &want, rows.data);
     try target.free();
     try checkPrimitives(&d);
+    try checkCurves(&d, env.get("P9_TEST_CURVES"));
     try checkText(&d);
     try checkImageFiles(&d);
     for ([_]u32{ draw.XRGB32, draw.GREY8, draw.RGB24 }) |chan| {
@@ -433,4 +434,28 @@ fn checkImageFiles(d: *Display) !void {
     try d.unloadImage(mono.id, rows);
     try t.expectEqualSlices(u8, &.{ 0xff, 0xaa }, rows.data);
     try mono.free();
+}
+
+fn checkCurves(d: *Display, reference: ?[]const u8) !void {
+    const pt = draw.Pt;
+    const dst = try d.allocImage(draw.Rect(0, 0, 112, 64), draw.GREY8, false, 0xffffffff);
+    const ink = try d.allocImage(draw.Rect(0, 0, 4, 2), draw.GREY8, true, 0x000000ff);
+    var tile = try mem.Image.init(t.allocator, ink.r, ink.chan);
+    defer tile.deinit();
+    for (tile.data, 0..) |*v, i| v.* = @intCast(i * 33);
+    try d.loadImage(ink.id, tile);
+    try dst.bezier(.{ pt(2, 25), pt(20, -22), pt(23, 42), pt(51, 3) }, .{ .stroke = .{ .start = 1, .end = 1, .radius = 1 } }, ink, pt(3, 0), .S);
+    try dst.bezier(.{ pt(62, 24), pt(69, -5), pt(106, 0), pt(108, 26) }, .{ .fill = -1 }, ink, draw.ZP, .SoverD);
+    try dst.bezspline(&.{ pt(-7, 37), pt(20, 58), pt(38, 29), pt(56, 55) }, .{ .stroke = .{ .start = 1, .end = 1, .radius = 2 } }, ink, draw.ZP, .SoverD);
+    try dst.bezspline(&.{ pt(72, 34), pt(102, 39), pt(100, 60), pt(62, 54), pt(72, 34) }, .{ .fill = 1 }, ink, pt(1, 1), .S);
+    var pixels = try mem.Image.init(t.allocator, dst.r, dst.chan);
+    defer pixels.deinit();
+    try d.unloadImage(dst.id, pixels);
+    if (reference) |path| {
+        const expected = try std.Io.Dir.cwd().readFileAlloc(t.io, path, t.allocator, .limited(8192));
+        defer t.allocator.free(expected);
+        try t.expectEqualSlices(u8, expected, pixels.data);
+    }
+    try ink.free();
+    try dst.free();
 }

@@ -375,6 +375,27 @@ void drawreplies(void) {
     freeimage(tile);
     freeimage(base);
 }
+void curves(void) {
+    Point open[] = {{-7,37},{20,58},{38,29},{56,55}};
+    Point closed[] = {{72,34},{102,39},{100,60},{62,54},{72,34}};
+    uchar tile[] = {0,33,66,99,132,165,198,231};
+    uchar pixels[112*64];
+    Image *dst=allocimage(display,Rect(0,0,112,64),GREY8,0,DWhite);
+    Image *ink=allocimage(display,Rect(0,0,4,2),GREY8,1,DBlack);
+    if(!dst || !ink || loadimage(ink,ink->r,tile,sizeof tile)!=sizeof tile)
+        sysfatal("curve images: %r");
+    if(!bezierop(dst,Pt(2,25),Pt(20,-22),Pt(23,42),Pt(51,3),Enddisc,Enddisc,1,ink,Pt(3,0),S)
+    || !fillbezier(dst,Pt(62,24),Pt(69,-5),Pt(106,0),Pt(108,26),-1,ink,ZP)
+    || !bezspline(dst,open,4,Enddisc,Enddisc,2,ink,ZP)
+    || !fillbezsplineop(dst,closed,5,1,ink,Pt(1,1),S)
+    || unloadimage(dst,dst->r,pixels,sizeof pixels)!=sizeof pixels)
+        sysfatal("curves: %r");
+    int fd=create(getenv("P9_TEST_CURVES"),OWRITE,0600);
+    if(fd<0 || write(fd,pixels,sizeof pixels)!=sizeof pixels)sysfatal("save curves: %r");
+    close(fd);
+    freeimage(ink);
+    freeimage(dst);
+}
 void coverwindow(void);
 void checktop(void);
 void checkpointer(int,int);
@@ -398,6 +419,7 @@ void main(int argc, char **argv) {
     draw(screen,screen->r,display->black,nil,ZP);
     if(flushimage(display,1)<0)sysfatal("flush %r");
   }
+  curves();
   refreshwindows();
   fillwindows();
   drawbase();
@@ -476,12 +498,13 @@ Xvfb "$DISPLAY" -screen 0 800x600x24 -nolisten tcp -auth "$XAUTHORITY" &
 server=$!
 sleep 1
 kill -0 "$server"
-PLAN9_DISPLAY=x11 DEVDRAW="$PLAN9/bin/devdraw" timeout 10s "$tmp/client" >"$tmp/ref"
-PLAN9_DISPLAY=x11 DEVDRAW="$bin/devdraw" timeout 10s "$tmp/client" >"$tmp/port"
+P9_TEST_CURVES="$tmp/ref.pixels" PLAN9_DISPLAY=x11 DEVDRAW="$PLAN9/bin/devdraw" timeout 10s "$tmp/client" >"$tmp/ref"
+P9_TEST_CURVES="$tmp/port.pixels" PLAN9_DISPLAY=x11 DEVDRAW="$bin/devdraw" timeout 10s "$tmp/client" >"$tmp/port"
 diff -u "$tmp/ref" "$tmp/port"
+cmp "$tmp/ref.pixels" "$tmp/port.pixels"
 # Reverse the roles and check the Zig client's layer operations with
 # both the original and ported servers on this same private display.
 zig test src/drawclient_test.zig -lc --test-filter 'libdraw named attachment' --test-no-exec -femit-bin="$tmp/layers"
 for drawserver in "$PLAN9/bin/devdraw" "$bin/devdraw"; do
-    PLAN9_DISPLAY=x11 P9_TEST_DEVDRAW="$drawserver" timeout 15s "$tmp/layers"
+    P9_TEST_CURVES="$tmp/ref.pixels" PLAN9_DISPLAY=x11 P9_TEST_DEVDRAW="$drawserver" timeout 15s "$tmp/layers"
 done
