@@ -111,8 +111,8 @@ const Mail = struct {
 
     // mboxpath uses the user's mail directory when it exists, even if
     // the particular file is absent. Otherwise use the Plan 9 mail tree.
-    fn headers(mail: Mail, io: Io, a: Alloc, user: Str) !Str {
-        if (!@import("post9p.zig").validName(user) or std.mem.findScalar(u8, user, ':') != null) return "";
+    fn mailboxFile(mail: Mail, io: Io, a: Alloc, user: Str, name: Str) !?Str {
+        if (!@import("post9p.zig").validName(user) or std.mem.findScalar(u8, user, ':') != null) return null;
         const env = mail.env;
         const dir = blk: {
             if (eq(user, mail.user)) {
@@ -123,10 +123,14 @@ const Mail = struct {
                     }
                 }
             }
-            const root = (try plan9Root(io, a, env)) orelse return "";
+            const root = (try plan9Root(io, a, env)) orelse return null;
             break :blk try std.fs.path.join(a, &.{ root, "mail", "box", user });
         };
-        const path = try std.fs.path.join(a, &.{ dir, "headers" });
+        return try std.fs.path.join(a, &.{ dir, name });
+    }
+
+    fn headers(mail: Mail, io: Io, a: Alloc, user: Str) !Str {
+        const path = try mail.mailboxFile(io, a, user, "headers") orelse return "";
         return Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch "";
     }
 
@@ -183,18 +187,68 @@ fn attachment(io: Io, a: Alloc, item: Attachment, mail: ?Mail, types: *MimeTypes
         try w.writeByte('\n');
     }
 }
-// expand() calls unique independently for To and CC before folding.
-fn addresses(a: Alloc, w: *Io.Writer, label: Str, items: anytype) !void {
-    if (items.len == 0) return;
-    try w.print("{s}: ", .{label});
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen.deinit(a);
-    for (items) |item| {
-        const i = seen.count();
-        if ((try seen.getOrPut(a, item)).found_existing) continue;
+// The personal names file belongs to the login, even when upasname
+// overrides the sender. The first definition with a target wins.
+const Aliases = struct {
+    map: std.StringHashMapUnmanaged([]const Str) = .empty,
+
+    fn load(mail: Mail, io: Io, a: Alloc) !Aliases {
+        const path = try mail.mailboxFile(io, a, mail.user, "names") orelse return .{};
+        const strings = @import("string.zig");
+        var stack = strings.InputStack.init(a, io, Io.Dir.cwd(), path) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => return err,
+            else => return .{},
+        };
+        defer stack.deinit();
+        var aliases: Aliases = .{};
+        var line = try strings.String.init(a, 128);
+        defer line.deinit();
+        while (true) {
+            try line.restart();
+            _ = try stack.next(&line) orelse break;
+            try line.restart();
+            const key = line.parse() orelse continue;
+            if (aliases.map.contains(key)) continue;
+            var targets: std.ArrayList(Str) = .empty;
+            while (line.parse()) |target| try targets.append(a, try a.dupe(u8, target));
+            if (targets.items.len != 0) try aliases.map.put(a, try a.dupe(u8, key), targets.items);
+        }
+        return aliases;
+    }
+};
+
+// C rexpand performs up to 32 substitutions, then unique keeps the
+// first occurrence. Revisiting a subtree at the same depth cannot add
+// any new recipients, even for cyclic or branching definitions.
+const Recipients = struct {
+    aliases: *const Aliases,
+    expanded: std.StringHashMapUnmanaged(u32) = .empty,
+    seen: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn add(r: *Recipients, a: Alloc, w: *Io.Writer, item: Str, depth: u8) !void {
+        if (depth < 32) {
+            if (r.aliases.map.get(item)) |targets| {
+                const bit = @as(u32, 1) << @intCast(depth);
+                const entry = try r.expanded.getOrPutValue(a, item, 0);
+                if (entry.value_ptr.* & bit != 0) return;
+                entry.value_ptr.* |= bit;
+                for (targets) |target| try r.add(a, w, target, depth + 1);
+                return;
+            }
+        }
+        const i = r.seen.count();
+        if ((try r.seen.getOrPut(a, item)).found_existing) return;
+        try validate(item);
         if (i != 0) try w.writeAll(if (i % 8 == 0) ",\n\t" else ", ");
         try w.writeAll(item);
     }
+};
+
+fn addresses(a: Alloc, w: *Io.Writer, label: Str, items: anytype, aliases: *const Aliases) !void {
+    if (items.len == 0) return;
+    try w.print("{s}: ", .{label});
+    var recipients = Recipients{ .aliases = aliases };
+    for (items) |item| try recipients.add(a, w, item, 0);
     try w.writeByte('\n');
 }
 // mksubject uses a 1024-byte C string, reserving the last byte for NUL.
@@ -284,8 +338,9 @@ const Draft = struct {
             try @import("calendar.zig").mailDate(io, Io.Timestamp.now(io, .real).toSeconds(), w);
         }
         if (!h.from) try w.print("From: {s}\n", .{d.from});
-        if (!h.to) try addresses(a, w, "To", recipients);
-        if (!h.cc and !d.header_addresses) try addresses(a, w, "CC", d.cc.items);
+        const aliases: Aliases = if (d.mail != null and !d.header_addresses) try Aliases.load(d.mail.?, io, a) else .{};
+        if (!h.to) try addresses(a, w, "To", recipients, &aliases);
+        if (!h.cc and !d.header_addresses) try addresses(a, w, "CC", d.cc.items, &aliases);
         if (!h.subject) if (d.subject) |title| try w.print("Subject: {s}\n", .{title});
         if (d.reply) |file| {
             const id = if (d.mail != null and std.mem.startsWith(u8, file, "Mail/")) blk: {
@@ -550,4 +605,26 @@ test "marshal groups options and folds unique recipients in their original order
     try t.expectEqual(0, try run(t.io, t.allocator, &env, "dummy", &args, &w.writer));
     try t.expect(std.mem.endsWith(u8, w.written(), "To: a\nCC: z\nMIME-Version: 1.0\n\n"));
     try t.expectError(error.TooManyCc, run(t.io, t.allocator, &env, "dummy", &([_][:0]const u8{"-Cz"} ++ args), &w.writer));
+}
+
+test "marshal expands the login's personal names recursively before To and CC folding" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path });
+    var env = Env.init(a);
+    try env.put("HOME", root);
+    try env.put("PLAN9", root);
+    try tmp.dir.createDirPath(t.io, "mail");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "extra", .data = "team person Second\n" });
+    const names = try std.fmt.allocPrint(a, "#include {s}/extra\nteam ignored\nperson First First\npair \"A B\" 'C D'\none two\ntwo three\nthree one\nbranch branch branch\n", .{root});
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "mail/names", .data = names });
+    var w = Io.Writer.Allocating.init(a);
+    var d = Draft{ .mail = .{ .env = &env, .user = "login" }, .from = "author" };
+    try d.cc.append(a, "team");
+    try d.write(t.io, a, &.{ "team", "Person", "person", "pair", "one", "branch" }, "Date: fixed\n", &w.writer);
+    try t.expectEqualStrings("Date: fixed\nFrom: author\nTo: First, Second, Person, A B, C D, three, branch\nCC: First, Second\nMIME-Version: 1.0\n", w.written());
 }
