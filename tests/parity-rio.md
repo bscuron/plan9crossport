@@ -121,6 +121,14 @@ reference was plan9port at `5eb5c9fa`.
   during withdrawal and reparents a withdrawn client into a container
   and back to the root. Both managers now read the hold change and
   register the returning client at its new coordinates.
+* RIO-09 and 16. Run `python3 tests/rio-ownership.py /path/to/rio` on
+  both managers. Reparenting a live client to another window caused
+  the reference to withdraw it at its old root position. Zig left it
+  embedded. Transferring an iconic client kept it inside the new
+  parent until shutdown, when the reference returned it to the root.
+  The probe also checks direct transfers to the root, selection event
+  diagnostics and a CirculateRequest. Both managers already left a
+  replacement _9WM_RUNNING selection owner intact on exit.
 * RIO-07 and 13. The hints test also pulls the bottom right corner of
   a 240×150 client with minimum size 100×60, increments 20×15 and
   maximum size 330×240. The reference produced 280×195, 330×240 and

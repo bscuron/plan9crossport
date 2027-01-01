@@ -30,7 +30,8 @@ const Client = struct {
     // c->x,y and our native client origin across configure and remap.
     frame_border: bool = false,
     client_offset: i32 = 0,
-    withdrawn_origin: Point = .{ .x = 0, .y = 0 },
+    origin: Point,
+    embedded: bool = false,
     unmaps: usize = 0,
     // A client remapped from WithdrawnState can be visible on a
     // different desktop until the next switch_to.
@@ -39,6 +40,10 @@ const Client = struct {
     // unhidec diagnostics even if DestroyNotify has invalidated the ID.
     desktop_label: [401]u8 = @splat(0),
     class_label: [401]u8,
+    fn returnToRoot(c: *const Client, w: *Window) !void {
+        const xy = (@as(u32, @bitCast(c.origin.x)) & 0xffff) | (@as(u32, @bitCast(c.origin.y)) << 16);
+        try w.request(7, 0, &.{ c.id, w.root, xy }, "");
+    }
     fn classLabel(class: Str) [401]u8 {
         var result: [401]u8 = @splat(0);
         // XGetClassHint supplies the instance at manage time. Later
@@ -114,6 +119,9 @@ const Manager = struct {
     // getclient records the desktop at creation, before the first map.
     // A ConfigureRequest in between may also change the saved border.
     registered: std.AutoHashMapUnmanaged(u32, Registration) = .empty,
+    // A reparent of a mapped window generates UnmapNotify followed
+    // by ReparentNotify and possibly an automatic MapRequest.
+    transfer: ?struct { id: u32, sequence: u16, remap: bool = false } = null,
     focused: u32 = 0,
     desktop: u8 = 0,
     count: u8,
@@ -651,8 +659,8 @@ const Manager = struct {
         var offset: i32 = 0;
         if (prior) |c| {
             offset = @as(i32, m.frame.thickness) - 1 - frame + @as(i32, @intFromBool(c.frame_border));
-            x = c.withdrawn_origin.x + offset;
-            y = c.withdrawn_origin.y + offset;
+            x = c.origin.x + offset;
+            y = c.origin.y + offset;
         }
         if (place and x == 0 and y == 0 and frame != 0 and placement == null) {
             x = 20 * m.placement_state.cascade + frame;
@@ -683,6 +691,7 @@ const Manager = struct {
             .hold = if (prior) |c| c.hold else is_terminal and try m.holdMode(id),
             .protocols = protocols,
             .client_offset = offset,
+            .origin = .{ .x = x - offset, .y = y - offset },
             .frame_border = if (prior) |c| c.frame_border else false,
             .class_label = if (prior) |c| c.class_label else Client.classLabel(class),
         });
@@ -733,11 +742,11 @@ const Manager = struct {
             try m.w.request(29, 0, &.{ id, 0x8000 }, "");
             // Reparenting to the root leaves a borderless client at
             // the logical origin. The old frame retains that position.
-            if (m.q.dimensions(id) catch null) |g| {
-                const delta = @as(i32, X.half(&g, 20)) - c.client_offset;
-                c.withdrawn_origin = .{ .x = X.signed(&g, 12) + delta, .y = X.signed(&g, 14) + delta };
-                try m.w.request(12, 0, &.{ id, 19 | 64, @bitCast(c.withdrawn_origin.x), @bitCast(c.withdrawn_origin.y), 0, 0 }, "");
+            if (c.embedded) {
+                try c.returnToRoot(m.w);
+                c.embedded = false;
             }
+            try m.w.request(12, 0, &.{ id, 19 | 64, @bitCast(c.origin.x), @bitCast(c.origin.y), 0, 0 }, "");
             try m.setState(id, 0);
         } else _ = m.clients.orderedRemove(i);
         if (m.focused == id) try m.fallback(false);
@@ -761,8 +770,8 @@ const Manager = struct {
             // for a request of zero. Subsequent requests retain it.
             if (mask & 16 != 0) c.frame_border = true;
             if (c.state == .withdrawn) {
-                if (mask & 1 != 0) c.withdrawn_origin.x = x;
-                if (mask & 2 != 0) c.withdrawn_origin.y = y;
+                if (mask & 1 != 0) c.origin.x = x;
+                if (mask & 2 != 0) c.origin.y = y;
                 // The unmapped child is now on the root, but still
                 // receives the frame-relative ConfigureWindow request.
                 x = c.border;
@@ -812,7 +821,10 @@ const Manager = struct {
                 }
                 const keep_hidden = m.restarting and c.state == .hidden;
                 if (!keep_hidden and c.state != .mapped) try m.w.request(8, 0, &.{c.id}, "");
-                if (m.q.dimensions(c.id) catch null) |g| {
+                if (c.embedded) {
+                    try c.returnToRoot(m.w);
+                    try m.w.request(12, 0, &.{ c.id, 16, c.border }, "");
+                } else if (m.q.dimensions(c.id) catch null) |g| {
                     // Return the native border to the client's original outer
                     // origin. The next manager adopts that same origin.
                     const dx = @as(i32, X.half(&g, 20)) - c.client_offset;
@@ -832,6 +844,25 @@ const Manager = struct {
             if (reply[0] == 1) break;
         }
     }
+    fn reparent(m: *Manager, id: u32, parent: u32) !void {
+        if (parent == m.w.root) {
+            if (m.transfer) |*transfer| transfer.remap = true;
+            if (m.findAny(id)) |i| m.clients.items[i].embedded = false;
+            return m.register(id);
+        }
+        if (m.findAny(id)) |i| {
+            const c = &m.clients.items[i];
+            // An implicit unmap makes withdraw() put the window back
+            // at its saved root origin. An already withdrawn client
+            // may leave the root and register anew on its return.
+            if (m.transfer != null) return c.returnToRoot(m.w);
+            if (c.state != .withdrawn) {
+                c.embedded = true;
+                return m.w.request(12, 0, &.{ id, 16, 0 }, "");
+            }
+        }
+        try m.forget(id, false);
+    }
     fn event(m: *Manager, msg: Str) !?Result {
         const grabbed = m.menu.n != 0 or m.pending != null;
         // menuhit, selectwin and sweepdrag leave PropertyNotify queued
@@ -847,6 +878,16 @@ const Manager = struct {
             else => 0,
         };
         const id = X.word(msg, 8);
+        if (m.transfer) |transfer| {
+            // FocusOut may intervene before the server reports the
+            // change of parent. Ignore unrelated or synthetic events.
+            const related = switch (msg[0]) {
+                10 => true,
+                20, 21 => id == transfer.id,
+                else => false,
+            };
+            if (!related or X.half(msg, 2) != transfer.sequence) m.transfer = null;
+        }
         if (m.debug) std.debug.print("rio: screen {d} event {d} window 0x{x}\n", .{ m.screen, msg[0] & 127, id });
         switch (msg[0] & 127) {
             1 => if (msg[1] != 0) {
@@ -898,20 +939,43 @@ const Manager = struct {
                 };
             },
             16 => if (msg[22] == 0 and X.word(msg, 4) == m.w.root) try m.register(id),
-            17, 18 => try m.forget(id, msg[0] & 127 == 18),
-            20 => try m.manage(id, false, null),
-            21 => if (msg[20] == 0 and X.word(msg, 4) == m.w.root) {
-                // ReparentNotify moves registrations into and out of the root.
-                if (X.word(msg, 12) == m.w.root) {
-                    try m.register(id);
-                } else if (m.find(id) == null) try m.forget(id, false);
+            17 => try m.forget(id, false),
+            18 => {
+                if (m.find(id)) |i| {
+                    const c = &m.clients.items[i];
+                    if (msg[0] == 18 and c.state == .mapped and c.unmaps == 0)
+                        m.transfer = .{ .id = id, .sequence = X.half(msg, 2) };
+                }
+                try m.forget(id, true);
             },
+            20 => {
+                if (m.transfer != null and m.transfer.?.remap) {
+                    // A direct transfer to the root leaves the client
+                    // visible in WithdrawnState with no border to restore.
+                    if (m.findAny(id)) |i| m.clients.items[i].border = 0;
+                    try m.w.request(8, 0, &.{id}, "");
+                } else try m.manage(id, false, null);
+                m.transfer = null;
+            },
+            21 => if (msg[20] == 0 and X.word(msg, 4) == m.w.root) try m.reparent(id, X.word(msg, 12)),
             22 => if (m.find(id)) |i| {
                 const b: i32 = X.half(msg, 24);
                 if (m.frame.client == id) try m.frame.hide(m.w);
-                m.clients.items[i].outer = if (b == m.frame.thickness) .{ .x = X.signed(msg, 16), .y = X.signed(msg, 18), .width = X.half(msg, 20) + 2 * b, .height = X.half(msg, 22) + 2 * b } else null;
+                const c = &m.clients.items[i];
+                const delta = b - c.client_offset;
+                c.origin = .{ .x = X.signed(msg, 16) + delta, .y = X.signed(msg, 18) + delta };
+                c.outer = if (b == m.frame.thickness) .{ .x = X.signed(msg, 16), .y = X.signed(msg, 18), .width = X.half(msg, 20) + 2 * b, .height = X.half(msg, 22) + 2 * b } else null;
             },
             23 => try m.configure(msg),
+            27 => std.debug.print("It must be the warlock Krill!\n", .{}),
+            29, 30, 31 => {
+                const kind = switch (msg[0] & 127) {
+                    29 => "SelectionClear",
+                    30 => "SelectionRequest",
+                    else => "SelectionNotify",
+                };
+                std.debug.print("rio: {s} (this should not happen)\n", .{kind});
+            },
             28 => if (id == 40) {
                 const window = X.word(msg, 4);
                 if (m.find(window)) |i| {
