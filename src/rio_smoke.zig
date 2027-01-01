@@ -629,7 +629,7 @@ fn sweepNew(pid: u32, host: HWND, foreground: HWND, target: HWND, x: i32, y: i32
 
 // Disposable desktop only. Exercise the native mouse queue from opening
 // the menu through the final release. No WM_COMMAND or forwarded clicks.
-fn realPicks(init: std.process.Init, rio_exe: []const u8) !void {
+fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool) !void {
     const a = init.arena.allocator();
     const path = try std.process.executablePathAlloc(init.io, a);
     var helper = try std.process.spawn(init.io, .{ .argv = &.{ path, "--controls" } });
@@ -663,7 +663,8 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8) !void {
     const name = try std.fmt.allocPrint(a, "rio-new-{d}-term", .{pid});
     const title = try std.unicode.wtf8ToWtf16LeAllocZ(a, name);
     const command = try std.fmt.allocPrint(a, "\"{s}\" --child {s}", .{ path, name });
-    var rio = try std.process.spawn(init.io, .{ .environ_map = &env, .argv = &.{ rio_exe, "-term", command } });
+    const argv: []const []const u8 = if (live) &.{ rio_exe, "-live", "-term", command } else &.{ rio_exe, "-term", command };
+    var rio = try std.process.spawn(init.io, .{ .environ_map = &env, .argv = argv });
     defer {
         _ = TerminateProcess(rio.id.?, 0);
         _ = rio.wait(init.io) catch {};
@@ -679,6 +680,44 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8) !void {
     var before: [2]Rect = undefined;
     for (top, 0..) |h, i| if (GetWindowRect(h, &before[i]) == 0) return error.LostClient;
 
+    if (live) {
+        // Pull with button 1 across another application, then add
+        // buttons 2 and 3. Test releasing the initiating button both
+        // first and last, with a wheel tick before the final release.
+        for ([_][3]u32{ .{ 16, 0x40, 4 }, .{ 4, 0x40, 16 } }) |order| {
+            const edge = WindowFromPoint(.{ .x = before[0].left - 2, .y = 315 }) orelse return error.MissingEdge;
+            var owner: u32 = 0;
+            _ = GetWindowThreadProcessId(edge, &owner);
+            if (owner != manager_pid or edge == host) return error.MissingEdge;
+            try moveTo(edge, before[0].left - 2, 315);
+            mouse_event(2, 0, 0, 0, 0);
+            {
+                errdefer mouse_event(4, 0, 0, 0, 0);
+                Sleep(100);
+                if (SetCursorPos(310, 315) == 0) return error.CursorMove;
+                var shrinking = before[0];
+                shrinking.left = 314;
+                try expectBox(top[0], shrinking);
+                if (PostMessageW(top[1], activate_helper, manager_pid, 0) == 0) return error.HelperActivation;
+                try expectFocus(top[1], "foreign foreground during live resize");
+                if (SetCursorPos(920, 420) == 0) return error.CursorMove;
+                Sleep(150);
+            }
+            mouse_event(0x20, 0, 0, 0, 0);
+            mouse_event(8, 0, 0, 0, 0);
+            mouse_event(order[0], 0, 0, 0, 0);
+            mouse_event(order[1], 0, 0, 0, 0);
+            Sleep(100);
+            mouse_event(0x800, 0, 0, @bitCast(@as(i32, -120)), 0);
+            Sleep(100);
+            mouse_event(order[2], 0, 0, 0, 0);
+            Sleep(200);
+            if (GetPropW(top[1], leaked_button) != null) return error.LiveChordLeaked;
+            for (top, before) |h, box| try expectBox(h, box);
+        }
+        std.debug.print("live border cancellation passed\n", .{});
+        return;
+    }
     // New goes directly from the menu to a sweep. Like grab.c:sweep,
     // consume a different button at the first corner and cancel.
     defer cleanup(title);
@@ -1000,7 +1039,8 @@ pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     if (args.len == 2 and std.mem.eql(u8, args[1], "--controls")) return controls();
-    if (args.len == 3 and std.mem.eql(u8, args[1], "--reshape")) return realPicks(init, args[2]);
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--reshape")) return realPicks(init, args[2], false);
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--live-chord")) return realPicks(init, args[2], true);
     if (args.len == 3 and std.mem.eql(u8, args[1], "--child")) return child(init, args[2]);
     if (args.len != 2) return error.ExpectedRioExecutable;
     const path = try std.process.executablePathAlloc(init.io, a);

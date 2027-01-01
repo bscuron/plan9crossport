@@ -102,7 +102,7 @@ fn tabHook(code: i32, message: usize, data: isize) callconv(.winapi) isize {
 fn pickButton(code: i32, message: usize, data: isize) callconv(.winapi) isize {
     if (code == 0 and message >= 0x201 and message <= 0x20e) {
         if (active) |m| if (m.host) |host| {
-            if (m.grabbingPick() and (!m.wheel_only or message == 0x20a or message == 0x20e)) {
+            if (m.grabbingPick()) {
                 const Mouse = extern struct { point: Point, data: u32 };
                 const event: *const Mouse = @ptrFromInt(@as(usize, @bitCast(data)));
                 const mask: usize = switch (message) {
@@ -116,6 +116,13 @@ fn pickButton(code: i32, message: usize, data: isize) callconv(.winapi) isize {
                     0x201, 0x204, 0x207, 0x20b => m.pick_buttons | mask,
                     else => m.pick_buttons & ~mask,
                 };
+                // Native capture must see the initiating button come up.
+                // Consume the other buttons, which can otherwise reach
+                // foreign controls when the drag loses foreground.
+                if (mask != 0 and mask == m.native_button) {
+                    m.pick_buttons = buttons;
+                    return CallNextHookEx(null, code, message, data);
+                }
                 var p = event.point;
                 _ = MapWindowPoints(null, host, &p, 1);
                 // selectwin reports Shift at release, even if the key is
@@ -583,7 +590,7 @@ const Manager = struct {
     picked: ?HWND = null,
     pick_hook: ?Handle = null,
     pick_buttons: usize = 0,
-    wheel_only: bool = false,
+    native_button: usize = 0,
     adopt_pid: ?u32 = null,
     debug: bool = false,
     last_report: ?HWND = null,
@@ -984,7 +991,7 @@ const Manager = struct {
         const hook = m.pick_hook orelse return;
         m.pick_hook = null;
         m.pick_buttons = 0;
-        m.wheel_only = false;
+        m.native_button = 0;
         _ = UnhookWindowsHookEx(hook);
     }
     fn selectTarget(m: *Manager, host: HWND, id: usize) void {
@@ -1076,19 +1083,18 @@ const Manager = struct {
             captureForeground(host);
             _ = SetCapture(host);
         }
-        // Border gestures start with a native press. Leave their button
-        // releases to capture, but keep wheel ticks from being routed
-        // to the foreground client during the drag or a cancelled chord.
+        // A native border press predates the hook. Include that button
+        // in the chord until its matching release.
         if (m.pick_hook == null) {
             m.grabPick(host);
             if (m.pick_hook != null) {
-                m.wheel_only = true;
-                m.pick_buttons = switch (down) {
+                m.native_button = switch (down) {
                     0x201 => 1,
                     0x204 => 2,
                     0x207 => 16,
                     else => unreachable,
                 };
+                m.pick_buttons = m.native_button;
             }
         } else _ = SetTimer(host, 2, 16, null);
         if (!resize) ui.grabPointer(host, .box) else m.drag.?.pointer();
@@ -1099,7 +1105,8 @@ const Manager = struct {
     // its button comes up, including after Move changes selection to drag.
     fn checkSelection(m: *Manager, host: HWND) void {
         // Background capture can miss the final native release too.
-        if (m.wheel_only and ui.draining()) {
+        if (m.native_button != 0 and ui.draining()) {
+            if (m.pick_buttons & ~m.native_button != 0) return;
             for ([_]i32{ 1, 2, 4, 5, 6 }) |key| if (GetAsyncKeyState(key) < 0) return;
             ui.cancel(host);
             _ = KillTimer(host, 2);
@@ -1119,7 +1126,7 @@ const Manager = struct {
             // Crossing a foreign client can restore its class cursor.
             // Keep rio's original grab cursor until the button comes up.
             d.pointer();
-            const pressed = (m.pick_hook != null and !m.wheel_only) or GetAsyncKeyState(d.key()) < 0;
+            const pressed = (m.pick_hook != null and m.native_button == 0) or GetAsyncKeyState(d.key()) < 0;
             _ = m.motion(host, if (pressed) 0x200 else d.down + 1, p, false);
             return;
         }
@@ -1364,6 +1371,8 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
             return procedure(hwnd, button, w >> 16, l);
         return 0;
     }
+    // A native release does not report buttons swallowed by the hook.
+    if (ui.draining() and m.native_button != 0 and m.pick_buttons != 0 and msg >= 0x201 and msg <= 0x20e) return 0;
     // selectwin, sweep and sweepdrag cancel on any other button.
     // Like ungrab, swallow the rest of a chord until all buttons are up.
     const down = if (m.drag) |d| d.down else 0x204;
