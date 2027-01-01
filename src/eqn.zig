@@ -371,6 +371,48 @@ const Token = union(enum) {
     failed,
 };
 
+// input.c keeps a 200-byte error buffer shared by files and macros.
+// At EOF in an included file, fgets leaves the accumulated input in
+// place, so the context after the marker is that buffer.
+const History = struct {
+    data: [200]u8 = @splat(0),
+    pos: usize = 0,
+
+    fn add(h: *History, text_in: Str) void {
+        var rest = text_in;
+        while (rest.len != 0) {
+            if (h.pos == h.data.len) h.pos = 0;
+            const n = @min(rest.len, h.data.len - h.pos);
+            @memcpy(h.data[h.pos..][0..n], rest[0..n]);
+            rest = rest[n..];
+            h.pos += n;
+        }
+    }
+
+    fn consume(h: *History, pending: *Str, rest: Str) void {
+        h.add(pending.*[0 .. pending.len - rest.len]);
+        pending.* = rest;
+    }
+
+    fn report(h: *History, rest: Str, tail: Str) void {
+        if (h.pos == 0) return;
+        const consumed = h.data[0..h.pos];
+        const before = std.mem.trimEnd(u8, consumed, "\n");
+        const first = if (std.mem.findScalarLast(u8, before, '\n')) |pos| pos + 1 else 0;
+        const line = consumed[first..];
+        const mark = std.mem.findLastAny(u8, line, " \t\n") orelse 0;
+        std.debug.print(" context is\n\t{s} >>> {s} <<< ", .{ line[0..mark], line[mark..] });
+        if (rest.len != 0) {
+            const length = if (std.mem.findScalar(u8, rest, '\n')) |i| i + 1 else rest.len;
+            std.debug.print("{s}", .{rest[0..@min(length, h.data.len - 1)]});
+        } else if (tail.len != 0) {
+            std.debug.print("{s}\n", .{tail});
+        } else {
+            std.debug.print("{s}", .{std.mem.sliceTo(&h.data, 0)});
+        }
+    }
+};
+
 const Source = struct {
     file: Str = "-",
     line: usize = 0,
@@ -815,6 +857,7 @@ const Context = struct {
     io: Io,
     program: Str = "eqn",
     source: Source = .{},
+    history: History = .{},
     registers: [100]Box = @splat(.{ .id = 0, .height = 0 }),
     markline: u8 = 0,
     space: ?Str = null,
@@ -891,7 +934,7 @@ const Context = struct {
         }
         return expanded.items;
     }
-    fn include(ctx: *Context, source: Source, input: Str, rest: *Str, depth: u8, tokens: *std.ArrayList(Token)) !void {
+    fn include(ctx: *Context, source: Source, pending: *Str, rest: *Str, depth: u8, tokens: *std.ArrayList(Token)) !void {
         var parent = source;
         const argument = rest.*;
         const name_start = std.mem.trimStart(u8, argument, " \t");
@@ -905,6 +948,7 @@ const Context = struct {
         // cstr consumes the closing quote or a single whitespace byte.
         rest.* = name_start[@min(end + 1, name_start.len)..];
         parent.advance(argument[0 .. argument.len - rest.len]);
+        ctx.history.consume(pending, rest.*);
         if (parent.nested >= 9) return error.IncludeTooDeep;
         const contents = Io.Dir.cwd().readFileAlloc(ctx.io, name, ctx.a, .limited(ctx.expansion_left)) catch |err| {
             if (err == error.FileTooBig) return error.DefinitionTooDeep;
@@ -912,13 +956,7 @@ const Context = struct {
             std.debug.print("{s}: can't open file {s}???: {s}\n near {s}:{d}\n", .{
                 ctx.program, name, @import("metadata.zig").errorText(err), parent.file, parent.line + 1,
             });
-            const consumed = input[0 .. input.len - rest.len];
-            const before = std.mem.trimEnd(u8, consumed, "\n");
-            const first = if (std.mem.findScalarLast(u8, before, '\n')) |pos| pos + 1 else 0;
-            const line = consumed[first..];
-            const mark = std.mem.findLastAny(u8, line, " \t\n") orelse 0;
-            const after = if (rest.len != 0) std.mem.sliceTo(rest.*, '\n') else source.tail;
-            std.debug.print(" context is\n\t{s} >>> {s} <<< {s}\n", .{ line[0..mark], line[mark..], after });
+            ctx.history.report(rest.*, source.tail);
             return error.IncludeFailed;
         };
         try tokens.append(ctx.a, .{ .request = try std.fmt.allocPrint(ctx.a, ".lf 1 {s}\n", .{name}) });
@@ -933,6 +971,7 @@ const Context = struct {
             ctx.expansion_left -= input.len + 1;
         }
         var source = origin;
+        var pending = input;
         var s = input;
         while (s.len > 0) {
             const start = s;
@@ -960,6 +999,7 @@ const Context = struct {
                 if (ctx.defs.get(s[0..open])) |body| {
                     s = s[open..];
                     const expanded = try ctx.expand(body, &s);
+                    ctx.history.consume(&pending, s);
                     try ctx.lex(expanded, depth + 1, tokens, source.expansion(start[0 .. start.len - s.len]));
                     continue;
                 }
@@ -967,7 +1007,7 @@ const Context = struct {
             const token = s[0..end];
             s = s[end..];
             if (eq(token, "include") and !ctx.defs.contains(token)) {
-                try ctx.include(source, input, &s, depth, tokens);
+                try ctx.include(source, &pending, &s, depth, tokens);
             } else if (eq(token, ".EQ") or (source.nested != 0 and eq(token, ".EN"))) {
                 continue;
             } else if (eq(token, "gsize") or eq(token, "gfont") or eq(token, "space")) {
@@ -1001,7 +1041,10 @@ const Context = struct {
                 const stop = std.mem.findScalar(u8, s[1..], s[0]) orelse return error.BadDefinition;
                 const body = s[1 .. stop + 1];
                 if (eq(token, "ifdef")) {
-                    if (ctx.defs.contains(key) or eq(key, ctx.device)) try ctx.lex(body, depth + 1, tokens, source.expansion(start[0 .. start.len - s.len + stop + 2]));
+                    if (ctx.defs.contains(key) or eq(key, ctx.device)) {
+                        ctx.history.consume(&pending, s[stop + 2 ..]);
+                        try ctx.lex(body, depth + 1, tokens, source.expansion(start[0 .. start.len - s.len + stop + 2]));
+                    }
                 } else if (!eq(token, "ndefine")) {
                     const numeric = eq(key, "Subbase") or eq(key, "Supshift");
                     if (!numeric) try ctx.defs.put(ctx.a, key, body);
@@ -1013,11 +1056,16 @@ const Context = struct {
             } else if (ctx.defs.get(token)) |definition| {
                 // getstr has already read the delimiter before pushing
                 // a macro expansion back onto the input stack.
+                ctx.history.consume(&pending, s);
+                // unput(' ') backs up the error cursor before the macro.
+                ctx.history.pos -|= 1;
                 try ctx.lex(definition, depth + 1, tokens, source.expansion(if (starts(s, "\n")) "\n" else ""));
+                ctx.history.add(" ");
             } else if (eq(token, ctx.device)) {
                 try tokens.append(ctx.a, .{ .word = try std.mem.concat(ctx.a, u8, &.{ "\"", ctx.device }) });
             } else try tokens.append(ctx.a, .{ .word = token });
         }
+        ctx.history.add(pending);
     }
     fn emit(ctx: *Context, input: Str, id: usize) !?usize {
         var tokens: std.ArrayList(Token) = .empty;
@@ -1087,6 +1135,8 @@ const Context = struct {
             n += 1;
             if (starts(line, ".EQ")) {
                 try w.print("{s}\n", .{line});
+                ctx.history.add(line);
+                ctx.history.add("\n");
                 ctx.source.line = n;
                 var expression = Io.Writer.Allocating.init(ctx.a);
                 while (lines.next()) |part| {
@@ -1094,6 +1144,8 @@ const Context = struct {
                     if (starts(part, ".EN")) {
                         ctx.source.tail = part;
                         _ = try ctx.emit(expression.written(), 11);
+                        ctx.history.add(part);
+                        ctx.history.add("\n");
                         try w.print("{s}\n.lf {d}\n", .{ part, n + 1 });
                         break;
                     }
@@ -1106,18 +1158,24 @@ const Context = struct {
                 var rest = line;
                 while (std.mem.findScalar(u8, rest, ctx.delim[0])) |i| {
                     if (i != 0) try w.print(".as {d} \"{s}\n", .{ str, rest[0..i] });
+                    ctx.history.add(rest[0 .. i + 1]);
                     rest = rest[i + 1 ..];
                     const stop = try inlineEnd(rest, ctx.delim[1]);
                     ctx.source.line = n - 1;
                     ctx.source.tail = rest[stop..];
                     if (try ctx.emit(rest[0..stop], str + 1)) |box| try w.print(".as {d} \\*({d}\n.lf {d}\n", .{ str, box, n });
+                    ctx.history.add(rest[stop .. stop + 1]);
                     rest = rest[stop + 1 ..];
                     if (ctx.delim.len != 2) break;
                 }
+                ctx.history.add(rest);
+                ctx.history.add("\n");
                 if (rest.len > 0) try w.print(".as {d} \"{s}\n", .{ str, rest });
                 if (str == 12) try w.writeAll("\\s\\n(11");
                 try w.print("\\*({d}\n.lf {d}\n", .{ str, n + 1 });
             } else {
+                ctx.history.add(line);
+                ctx.history.add("\n");
                 if (starts(line, ".lf ")) {
                     var fields = std.mem.tokenizeAny(u8, line[4..], " \t");
                     if (fields.next()) |num| n = std.fmt.parseInt(usize, num, 10) catch n;
