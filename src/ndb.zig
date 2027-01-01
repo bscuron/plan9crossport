@@ -990,3 +990,9 @@ test "ndbopen orders files and ndbreopen only rewinds one cursor" {
     try t.expect(parent.next == extra);
     try t.expectEqualStrings("updated", ndbparse(extra).?.fields[0].value);
 }
+
+pub const dnsquery = @import("ndbdns.zig").dnsquery;
+
+test {
+    _ = @import("ndbdns.zig");
+}
