@@ -381,7 +381,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .unzip => return @import("zip.zig").unzip(io, alloc, env.get("timezone"), args, out),
         .@"32vfs", .v6fs, .v10fs, .zipfs, .tarfs, .cpiofs, .tapfs, .tpfs => return @import("tapefs.zig").run(io, alloc, cmd, user, env, args, out),
         .@"9660srv" => return @import("isosrv.zig").run(io, alloc, user, env, args, out),
-        .mkfs, .mkext => return @import("mkfs.zig").run(io, alloc, env, cmd == .mkext, args, out),
+        .mkfs, .mkext => return @import("mkfs.zig").run(io, alloc, env, if (direct != null) self else argv[0], cmd == .mkext, args, out),
         .mk9660, .dump9660 => return @import("iso9660.zig").run(io, alloc, env, cmd == .mk9660, args),
         .tail => return @import("tail.zig").run(io, alloc, args, out),
         .sum, .freq, .tee => return @import("streams.zig").run(io, alloc, cmd, if (direct != null) self else argv[0], args, out),
