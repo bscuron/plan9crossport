@@ -425,6 +425,22 @@ test "lib9 extended floating precision, significant digit trimming and exponent 
     }
 }
 
+test "lib9 decimal correction across a 17-digit carry or borrow" {
+    var c: [640]u8 = undefined;
+    var z: [640]u8 = undefined;
+    for ([_]f64{ 1e-305, 1e-292, 1e-250, 1e-25, 1e-4, 1, 1e6, 1e15, 1e24, 1e43, 1e308 }) |power| {
+        for (0..5) |i| {
+            const v: f64 = @bitCast(@as(u64, @bitCast(power)) + i - 2);
+            for ([_][:0]const u8{ "%g", "%.14e", "%.17g", "%.2f", "%#.16G" }) |spec| {
+                errdefer std.debug.print("format {s} input {e}\n", .{ spec, v });
+                const n: usize = @intCast(snprint(&c, c.len, spec, v));
+                const m = try p9.format.snprint(&z, spec, &.{.{ .float = v }});
+                try t.expectEqualStrings(c[0..n], z[0..m]);
+            }
+        }
+    }
+}
+
 test "lib9 format flags, width and precision over typed arguments" {
     var want: [512]u8 = undefined;
     var got: [512]u8 = undefined;

@@ -56,3 +56,8 @@ if os.name == "posix":
 # High precision %g still fits the fixed line when trailing zeros are removed.
 for fmt in ("%.253g", "%.325G", "%.1000g", "%.65536g", "%#.253g"):
     check("-f", fmt, "1.25", "1.25")
+
+# xdtoa's correction across a power of ten also affects low precisions.
+for value in ("1e-305", "9.999999999999999e-293", "999999999999999.9"):
+    for fmt in ("%g", "%.2f", "%.17g"):
+        check("-f", fmt, value, value)

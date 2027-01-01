@@ -107,45 +107,15 @@ pub const Format = struct {
 
     pub fn render(fmt: Format, buf: *[600]u8, v: f64) !Str {
         if (!std.math.isFinite(v)) return if (std.math.isNan(v)) "NaN" else if (v > 0) "+Inf" else "-Inf";
-        // At high precision the original fmt may choose a different final
-        // digit from Zig's shortest representation of the same double.
+        // Even a low-precision conversion can depend on xdtoa's 17-digit
+        // correction step when the value lies next to a power of ten.
         if (fmt.precision > 252) return error.InvalidFormat;
-        const careful = (v != 0 and @abs(v) < std.math.floatMin(f64)) or fmt.precision >= 15 or (fmt.verb == 'f' and @abs(v) >= @import("charstod.zig").powers[14 -| fmt.precision]);
-        if (fmt.printf or careful) {
-            const decimal = @import("awkfloat.zig");
-            const digits = if (fmt.printf) try decimal.render(fmt, buf, @abs(v)) else try decimal.renderPlan9(fmt, buf, @abs(v));
-            if (!std.math.signbit(v)) return digits;
-            std.mem.copyBackwards(u8, buf[1 .. digits.len + 1], digits);
-            buf[0] = '-';
-            return buf[0 .. digits.len + 1];
-        }
-        const general = std.ascii.toLower(fmt.verb) == 'g';
-        var p = fmt.precision;
-        if (fmt.verb != 'f') {
-            if (general) p -|= 1;
-            const sci = try std.fmt.float.render(buf, v, .{ .precision = p });
-            const i = std.mem.findScalar(u8, sci, 'e').?;
-            const exp = try std.fmt.parseInt(i32, sci[i + 1 ..], 10);
-            if (!general or exp < -4 or exp > p) {
-                const m = fmt.trim(sci[0..i]);
-                var w = Writer.fixed(buf[m.len..]);
-                if (fmt.alternate and p == 0) try w.writeByte('.');
-                try w.print("{c}{c}{d:0>2}", .{ if (std.ascii.isUpper(fmt.verb)) @as(u8, 'E') else 'e', if (exp < 0) @as(u8, '-') else '+', @abs(exp) });
-                return buf[0 .. m.len + w.buffered().len];
-            }
-            p = @intCast(@as(i32, @intCast(p)) - exp);
-        }
-        const dec = try std.fmt.float.render(buf, v, .{ .mode = .decimal, .precision = p });
-        if (fmt.alternate and p == 0) {
-            buf[dec.len] = '.';
-            return buf[0 .. dec.len + 1];
-        }
-        return fmt.trim(dec);
-    }
-
-    fn trim(fmt: Format, s: Str) Str {
-        if (fmt.alternate or std.ascii.toLower(fmt.verb) != 'g' or std.mem.findScalar(u8, s, '.') == null) return s;
-        return std.mem.trimEnd(u8, std.mem.trimEnd(u8, s, "0"), ".");
+        const decimal = @import("awkfloat.zig");
+        const digits = if (fmt.printf) try decimal.render(fmt, buf, @abs(v)) else try decimal.renderPlan9(fmt, buf, @abs(v));
+        if (!std.math.signbit(v)) return digits;
+        std.mem.copyBackwards(u8, buf[1 .. digits.len + 1], digits);
+        buf[0] = '-';
+        return buf[0 .. digits.len + 1];
     }
 
     pub fn literal(out: *Writer, s: Str) !void {
