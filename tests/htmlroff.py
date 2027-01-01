@@ -17,6 +17,7 @@ def check(line, *files, environ=env, status=0):
             warning = b": trtab too small"
             stderr = result.stderr.replace(os.fsencode(command[-1]) + warning, b"htmlroff" + warning)
             stderr = stderr.replace(os.fsencode(command[-1]) + b": .ie overflow", b"htmlroff: .ie overflow")
+            stderr = stderr.replace(os.fsencode(command[-1]) + b": .di overflow", b"htmlroff: .di overflow")
             return result.returncode, result.stdout, stderr
 
         expected = run(plan9 / "bin/htmlroff")
@@ -445,6 +446,36 @@ for document in (
     ".BD\nfoo\n.DE\nend",
 ):
     check(document, "-ms")
+
+# A diversion captures formatted HTML without firing the body output trap.
+check(".di X\nα < &\n.di\nbefore\n.X\n.X\nend")
+check(".di X\none\n.di\n.da X\ntwo\n.di\n.X")
+check(".di X\none\n.di Y\ntwo\n.di\nthree\n.di\n.X\n.Y")
+check(".di X\none\n.di\n.rn X Y\n.Y\n.rm Y\n.Y")
+check(".di X\none\n.di\n.de X\nreplacement\n..\n.X")
+check(".di X extra\none\n.di\n.X")
+check(".di X\n" * 20 + ".di\n" * 20)
+check(".di X\n" * 21, status=1)
+check("before\n.ab stop here\nafter", status=1)
+
+for document in (
+    ".KS\nkeep\n.KE\nend",
+    ".LP\ntext\n.KF\nfloat\n.KE\nend",
+    ".LP\ntext\n.KS\nkeep\n.KS\nnested\n.KE\nagain\n.KE\nend",
+    ".LP\ntext\n.KS\n.PP\npara\n.PP\npara2\n.KE\nend",
+    ".LP\ntext\n.KS\n.DS\nexample\n.DE\n.KE\nend",
+    ".LP\ntext\n.KS\nkeep",
+    ".LP\ntext\n.FS\nNote\n.FE\nend",
+    ".LP\ntext\n.FS\nNote\n.FE\n.FF\nend",
+    ".LP\ntext\n.FS\n.tm note\n.ds X demo\n.FE\nend \\*X",
+    ".IP tag\ntext\n.FS\nnote\n.FE\nend",
+    ".FS\nfirst note\n.FE\n.FG\nbody",
+    ".TL\nTitle\n.FS\nNote\n.FE\n.AU\nMe\n.PP\nstart",
+    ".LP\nx\n.FS\nA\n.FE\n.PP\ny\n.FS\nB\n.FE\nz",
+):
+    check(document, "-ms")
+check(".LP\ntext\n.FS\nnote", "-ms", status=1)
+check(".LP\ntext\n.FS\none\n.FS\ntwo\n.FE\n.FE", "-ms", status=1)
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
