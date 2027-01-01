@@ -216,13 +216,13 @@ const Editor = struct {
     stamp: ?Stamp = null,
     quiet: bool = true,
     substitution: ?Range = null,
-    transfer_dot: ?struct { at: usize, runes: usize } = null,
+    transfer_dot: ?struct { at: usize, runes: usize, local: bool = false } = null,
     scratch: Alloc = std.heap.page_allocator,
     loaded: bool = false,
     close_warned: bool = false,
     io: ?Io = null,
     name: Str = "",
-    const Snapshot = struct { text: Str, name: Str, dot: Range, mark: Range, serial: usize, revision: usize, modified: bool, mark_log: []const MarkEdit = &.{} };
+    const Snapshot = struct { text: Str, name: Str, dot: Range, mark: Range, serial: usize, revision: usize, modified: bool, range_log: []const RangeEdit = &.{} };
     fn snapshot(e: *Editor, dot: Range, serial: usize) Snapshot {
         return .{ .text = e.text, .name = e.name, .dot = dot, .mark = e.mark, .serial = serial, .revision = e.revision, .modified = e.modified };
     }
@@ -248,11 +248,14 @@ const Editor = struct {
         try dest.append(e.a, e.snapshot(e.dot, serial));
         const target = src.pop().?;
         const saved = &dest.items[dest.items.len - 1];
-        saved.mark_log = target.mark_log;
-        // fileundo saves the redo mark after undoing the text edits, just
-        // before restoring the original mark. Reapply the edits to that
-        // intermediate position, clipping only after the full replay.
-        if (!forward) saved.mark = e.editedMark(target.mark_log, e.text, true);
+        saved.range_log = target.range_log;
+        // fileundo saves dot and mark after undoing the text edits,
+        // immediately before restoring the original ranges. Redo then
+        // transforms these intermediate positions through the edits again.
+        if (!forward and target.range_log.len != 0) {
+            saved.mark = e.editedRange(e.mark, target.range_log, e.text, true);
+            saved.dot = e.editedRange(e.dot, target.range_log, e.text, true);
+        }
         e.text = target.text;
         e.name = target.name;
         e.dot = target.dot;
@@ -679,13 +682,13 @@ const Editor = struct {
         try result.writer.writeAll(e.text[pos..]);
         return result.written();
     }
-    const MarkEdit = struct { start: usize, end: usize, inserted: usize };
+    const RangeEdit = struct { start: usize, end: usize, inserted: usize };
 
     // sam/file.c merges nearby changes into one deletion followed by
     // an insertion at the old end. Keep only the rune counts for replay.
-    fn markLog(e: *Editor) ![]const MarkEdit {
+    fn rangeLog(e: *Editor) ![]const RangeEdit {
         if (e.acme_edit or !e.allow_marks) return &.{};
-        var log: std.ArrayList(MarkEdit) = .empty;
+        var log: std.ArrayList(RangeEdit) = .empty;
         var pos: usize = 0;
         var runes: usize = 0;
         for (e.changes.items) |edit| {
@@ -707,13 +710,16 @@ const Editor = struct {
         return log.items;
     }
 
-    // rasp.c shifts the whole mark for a deletion ending at or before
-    // it, and for an insertion strictly before it. Undo runs in ascending
-    // order, while both the first edit and redo apply the log backwards.
-    fn editedMark(e: *Editor, log: []const MarkEdit, output: Str, replay: bool) Range {
-        if (e.mark.end == 0 or log.len == 0) return e.mark;
-        var start = runeCount(e.text[0..e.mark.start]);
-        const width = runeCount(e.text[e.mark.start..e.mark.end]);
+    fn editedRange(e: *Editor, r: Range, log: []const RangeEdit, output: Str, replay: bool) Range {
+        if (r.end == 0 or log.len == 0) return r;
+        return adjustRunes(runeCount(e.text[0..r.start]), runeCount(e.text[r.start..r.end]), log, output, replay);
+    }
+
+    // rasp.c shifts dot and mark for a deletion ending at or before
+    // them, and for an insertion strictly before them. Undo runs in
+    // ascending order, while the first edit and redo run backwards.
+    fn adjustRunes(at: usize, width: usize, log: []const RangeEdit, output: Str, replay: bool) Range {
+        var start = at;
         if (replay) {
             for (log) |edit| {
                 if (edit.start < start) start += edit.end - edit.start;
@@ -731,21 +737,27 @@ const Editor = struct {
         return span(lo, lo + offset(output[lo..], width));
     }
 
-    fn apply(e: *Editor, old: Range, output: Str, log: []const MarkEdit) void {
+    fn apply(e: *Editor, old: Range, output: Str, log: []const RangeEdit) void {
         e.checkpointReserved(old);
-        e.history.items[e.history.items.len - 1].mark_log = log;
-        e.mark = e.editedMark(log, output, false);
+        e.history.items[e.history.items.len - 1].range_log = log;
+        e.mark = e.editedRange(e.mark, log, output, false);
+        if (e.transfer_dot) |dot| {
+            if (dot.local) {
+                // copy() sets ndot at the destination before the merge
+                // log shifts it. Its width may extend past the old EOF.
+                e.dot = adjustRunes(runeCount(e.text[0..dot.at]), dot.runes, log, output, false);
+            } else e.selectTransferred(output, dot.at, dot.runes);
+        }
         e.text = output;
-        if (e.transfer_dot) |dot| e.selectTransferred(dot.at, dot.runes);
         e.mark = span(@min(e.text.len, e.mark.start), @min(e.text.len, e.mark.end));
     }
-    fn selectTransferred(e: *Editor, at: usize, n: usize) void {
-        var start = @min(at, e.text.len);
-        while (start > 0 and start < e.text.len and e.text[start] & 0xc0 == 0x80) start -= 1;
+    fn selectTransferred(e: *Editor, output: Str, at: usize, n: usize) void {
+        var start = @min(at, output.len);
+        while (start > 0 and start < output.len and output[start] & 0xc0 == 0x80) start -= 1;
         var end = start;
         for (0..n) |_| {
-            if (end >= e.text.len) break;
-            end = next(e.text, end);
+            if (end >= output.len) break;
+            end = next(output, end);
         }
         e.dot = span(start, end);
     }
@@ -986,7 +998,7 @@ const Editor = struct {
                     if (moving and to >= d.end) try e.change(d, "");
                     try e.change(span(to, to), s);
                     if (moving and to < d.end) try e.change(d, "");
-                    if (depth == 0) e.transfer_dot = .{ .at = if (moving and to >= d.end) d.start else to, .runes = n };
+                    if (depth == 0) e.transfer_dot = .{ .at = to, .runes = n, .local = true };
                 }
             },
             '=' => {
@@ -1112,7 +1124,7 @@ const ChangeGroup = struct {
     a: Alloc,
     file_loop: bool = false,
     text_loop: bool = false,
-    entries: std.ArrayList(struct { editor: *Editor, old: Range, original: Str, output: ?Str = null, mark_log: []const Editor.MarkEdit = &.{} }) = .empty,
+    entries: std.ArrayList(struct { editor: *Editor, old: Range, original: Str, output: ?Str = null, range_log: []const Editor.RangeEdit = &.{} }) = .empty,
     fn deinit(g: *ChangeGroup) void {
         for (g.entries.items) |entry| {
             // A direct reload or undo may have replaced the buffer.
@@ -1136,11 +1148,11 @@ const ChangeGroup = struct {
         for (g.entries.items) |*entry| {
             if (entry.editor.changes.items.len != 0) {
                 entry.output = try entry.editor.prepare();
-                entry.mark_log = try entry.editor.markLog();
+                entry.range_log = try entry.editor.rangeLog();
             }
         }
         for (g.entries.items) |entry| {
-            if (entry.output) |output| entry.editor.apply(entry.old, output, entry.mark_log);
+            if (entry.output) |output| entry.editor.apply(entry.old, output, entry.range_log);
         }
         g.entries.clearRetainingCapacity();
     }
@@ -3035,5 +3047,45 @@ test "sam redo replays the move over the intermediate undo mark before clipping"
                 try t.expectEqual(span(at, at), e.mark);
             }
         }
+    }
+}
+
+test "sam moves shift dot across unmerged gaps and restore it on redo" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    for ([_]usize{ 50, 51 }) |gap| {
+        var text = Io.Writer.Allocating.init(a);
+        try text.writer.writeAll("x");
+        for (0..gap) |_| try text.writer.writeAll("二");
+        var e = Editor{ .a = a, .out = &out.writer, .text = text.written(), .dot = span(0, 1) };
+        try e.command("0,#1m$");
+        const moved = if (gap == 50) span(0, 3) else span(153, 154);
+        try t.expectEqual(moved, e.dot);
+        try e.command("u");
+        try t.expectEqual(span(0, 1), e.dot);
+        try e.command("u-1");
+        try t.expectEqual(moved, e.dot);
+    }
+}
+
+test "sam redo replays a selection made after a move" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    for ([_]Str{ "1m$", "3m0" }) |cmd| {
+        var e = Editor{ .a = a, .out = &out.writer, .text = "a二é\nλβδ\n🎵Z涼\n", .dot = span(0, 0) };
+        try e.command("1p");
+        const first = e.dot;
+        try e.command(cmd);
+        try e.command("2p");
+        try e.command("u");
+        try t.expectEqual(first, e.dot);
+        try e.command("u-1");
+        try t.expectEqual(span(e.text.len, e.text.len), e.dot);
     }
 }
