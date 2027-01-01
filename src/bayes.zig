@@ -2,6 +2,8 @@
 // keyword ties, and sort lexically only when serializing the hash table.
 const std = @import("std");
 const Io = std.Io;
+const strtol = @import("strtol.zig");
+const metadata = @import("metadata.zig");
 const Alloc = std.mem.Allocator;
 const Str = []const u8;
 const Args = []const [:0]const u8;
@@ -19,21 +21,35 @@ pub const Profile = struct {
     pub fn increment(p: *Profile, a: Alloc, key: Str, delta: i64, date: i64) !void {
         const g = try p.table.getOrPut(a, key);
         if (!g.found_existing) g.value_ptr.* = .{};
-        g.value_ptr.count = try std.math.add(i64, g.value_ptr.count, delta);
+        // hash.h stores the accumulated count in a signed int.
+        g.value_ptr.count = @as(i32, @truncate(g.value_ptr.count +% delta));
         g.value_ptr.date = @max(g.value_ptr.date, date);
     }
     pub fn read(p: *Profile, a: Alloc, data: Str, scale: i64, now: i64) !void {
         if (data.len == 0) return;
-        var lines = std.mem.splitScalar(u8, data, '\n');
-        if (!eq(lines.next().?, "# hash table")) return error.BadHashTable;
-        while (lines.next()) |line| {
-            if (line.len == 0) continue;
+        const header = std.mem.sliceTo(data, '\n');
+        if (!eq(std.mem.sliceTo(header, 0), "# hash table")) return error.BadHashTable;
+        if (header.len == data.len) return;
+        var rest = data[header.len + 1 ..];
+        // Breadhash reads records with Brdline: only complete lines that
+        // fit the Bio buffer (including their newline) reach the parser.
+        while (std.mem.cutScalar(u8, rest, '\n')) |row| {
+            if (row[0].len >= @import("bio.zig").buffer_size) break;
+            rest = row[1];
+            const line = std.mem.sliceTo(row[0], 0);
             const i = std.mem.findScalarLast(u8, line, '\t') orelse return error.BadHashTable;
-            var fields = std.mem.tokenizeScalar(u8, line[i + 1 ..], ' ');
-            const count = try std.fmt.parseInt(u32, fields.next() orelse return error.BadHashTable, 10);
-            const date = if (fields.next()) |s| try std.fmt.parseInt(i64, s, 10) else now;
-            if (fields.next() != null) return error.BadHashTable;
-            try p.increment(a, line[0..i], try std.math.mul(i64, count, scale), date);
+            const fields = line[i + 1 ..];
+            if (fields.len == 0 or !std.ascii.isDigit(fields[0])) return error.BadHashTable;
+            const count = strtol.signedDecimal(fields);
+            var date: i32 = @truncate(now);
+            if (count.rest.len != 0) {
+                if (count.rest[0] != ' ') return error.BadHashTable;
+                const stamp = strtol.signedDecimal(count.rest[1..]);
+                if (stamp.rest.len != 0) return error.BadHashTable;
+                date = @bitCast(@as(u32, @truncate(stamp.value)));
+            }
+            const n: i32 = @bitCast(@as(u32, @truncate(count.value)));
+            try p.increment(a, line[0..i], n *% @as(i32, @truncate(scale)), date);
         }
     }
     pub fn load(p: *Profile, io: Io, a: Alloc, path: Str, scale: i64, now: i64) !void {
@@ -47,7 +63,7 @@ pub const Profile = struct {
         try out.writeAll("# hash table\n");
         for (keys) |key| {
             const e = p.table.get(key).?;
-            if (e.count > 0 and e.date >= now - 30 * 86400) try out.print("{s}\t{d} {d}\n", .{ key, e.count, e.date });
+            if (e.count > 0 and @as(i32, @truncate(e.date)) +% (30 * 86400) >= now) try out.print("{s}\t{d} {d}\n", .{ key, e.count, e.date });
         }
     }
     pub fn save(p: *const Profile, io: Io, a: Alloc, path: Str, now: i64) !void {
@@ -121,25 +137,59 @@ pub const Score = struct {
         };
     }
 };
-pub fn addhash(io: Io, gpa: Alloc, argv: Args, out: *Io.Writer) !u8 {
+fn addhashUsage() u8 {
+    std.debug.print("addhash [-o out] file scale [file scale]...\n", .{});
+    return 1;
+}
+
+pub fn addhash(io: Io, gpa: Alloc, name: Str, argv: Args, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     var path: ?Str = null;
     var args = argv;
-    if (args.len >= 2 and eq(args[0], "-o")) {
-        path = args[1];
-        args = args[2..];
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const flag = args[0];
+        args = args[1..];
+        if (eq(flag, "--")) break;
+        if (flag[1] != 'o') return addhashUsage();
+        if (flag.len > 2) {
+            path = flag[2..];
+        } else {
+            if (args.len == 0) return addhashUsage();
+            path = args[0];
+            args = args[1..];
+        }
     }
-    if (args.len == 0 or args.len % 2 != 0) return error.Usage;
+    if (args.len == 0 or args.len % 2 != 0) return addhashUsage();
     const now = Io.Timestamp.now(io, .real).toSeconds();
     var p = Profile{};
     while (args.len != 0) : (args = args[2..]) {
-        const scale = try std.fmt.parseInt(i32, args[1], 10);
-        if (scale == 0) return error.ZeroScale;
-        try p.load(io, a, args[0], scale, now);
+        const file = Io.Dir.cwd().openFile(io, args[0], .{}) catch |err| {
+            std.debug.print("{s}: open {s}: {s}\n", .{ name, args[0], metadata.errorText(metadata.pathError(io, args[0], err)) });
+            return 1;
+        };
+        defer file.close(io);
+        const scale = strtol.atoi(args[1]);
+        if (scale == 0) {
+            std.debug.print("{s}: 0 scale given\n", .{name});
+            return 1;
+        }
+        var buf: [8192]u8 = undefined;
+        var reader = file.readerStreaming(io, &buf);
+        const data = try reader.interface.allocRemaining(a, .unlimited);
+        p.read(a, data, scale, now) catch |err| {
+            if (err != error.BadHashTable) return err;
+            std.debug.print("{s}: bad hash table format\n", .{name});
+            return 1;
+        };
     }
-    if (path) |file| try p.save(io, a, file, now) else try p.write(a, now, out);
+    if (path) |file| {
+        p.save(io, a, file, now) catch |err| {
+            std.debug.print("{s}: could not open {s}: {s}\n\n", .{ name, file, metadata.errorText(metadata.pathError(io, file, err)) });
+            return 1;
+        };
+    } else try p.write(a, now, out);
     return 0;
 }
 pub fn bayes(io: Io, gpa: Alloc, argv: Args, out: *Io.Writer) !u8 {
@@ -205,4 +255,40 @@ test "weighted profile subtraction drops stale words and reproduces Upas scores"
     w.clearRetainingCapacity();
     try boxes[0].write(a, 2000000000, &w.writer);
     try std.testing.expectEqualStrings("# hash table\nwork\t8 2000000000\n", w.written());
+}
+
+test "upas hash input requires complete Bio rows and C decimal fields" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const now = 2000000000;
+    const header = "# hash table\n";
+    var p = Profile{};
+    for ([_]Str{ "\n", "x\t 1\n", "x\t+1\n", "x\t1_0\n", "x\t1  \n", "x\t1 2000000000 \n" }) |bad| {
+        try t.expectError(error.BadHashTable, p.read(a, try std.mem.concat(a, u8, &.{ header, bad }), 1, now));
+    }
+    try p.read(a, header ++ "a\t4294967300  +2000000000\nb\t1 \nc\t2147483647\nd\t1 2147483647\nlast\t1", 2, now);
+    const long: [8192]u8 = @splat('x');
+    try p.read(a, header ++ "a\t1 1999999999\n" ++ long ++ "\nlost\t1\n", 1, now);
+    var w = Io.Writer.Allocating.init(a);
+    try p.write(a, now, &w.writer);
+    try t.expectEqualStrings(header ++ "a\t9 2000000000\n", w.written());
+}
+
+test "upas addhash accepts attached output, scale prefixes and in-place subtraction" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.joinZ(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "table" });
+    defer t.allocator.free(path);
+    const flag = try std.fmt.allocPrintSentinel(t.allocator, "-o{s}", .{path}, 0);
+    defer t.allocator.free(flag);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "table", .data = "# hash table\nx\t3 2000000000\n" });
+    var w = Io.Writer.Allocating.init(t.allocator);
+    defer w.deinit();
+    try t.expectEqual(0, try addhash(t.io, t.allocator, "addhash", &.{ flag, "--", path, "010", path, "-1x" }, &w.writer));
+    try t.expectEqual(0, w.written().len);
+    var buf: [128]u8 = undefined;
+    try t.expectEqualStrings("# hash table\nx\t21 2000000000\n", try tmp.dir.readFile(t.io, "table", &buf));
 }

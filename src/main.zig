@@ -311,7 +311,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .mail => if (args.len != 0 and !eq(args[0], "-f") and !eq(args[0], "-c") and !eq(args[0], "-r") and !eq(args[0], "-S") and !eq(args[0], "-n")) return @import("marshal.zig").run(io, alloc, env, user, args, out) else return @import("nedmail.zig").run(io, alloc, env, user, args, out),
         .spam, .unspam, .spambox, .unspambox, .isspam => return @import("mailfilter.zig").run(io, alloc, env, cmd, args, out),
         .msgtok => return @import("msgtok.zig").run(io, alloc, args, out),
-        .addhash => return @import("bayes.zig").addhash(io, alloc, args, out),
+        .addhash => return @import("bayes.zig").addhash(io, alloc, if (direct != null) self else argv[0], args, out),
         .bayes => return @import("bayes.zig").bayes(io, alloc, args, out),
         .dblook => return @import("faces.zig").dblook(io, alloc, env, args, out),
         .faces => return @import("faces.zig").run(io, alloc, env, user, args, out),
