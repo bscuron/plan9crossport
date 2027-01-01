@@ -1158,14 +1158,8 @@ pub const File = struct {
     pub fn readAt(f: *File, offset: u64, buf: []u8) !usize {
         const count = @min(buf.len, f.entry.size -| offset);
         var copied: usize = 0;
-        while (copied < count) {
-            const pos = offset + copied;
-            const data = try f.block(pos / f.entry.dsize);
-            const start: usize = @intCast(pos % f.entry.dsize);
-            const n = @min(data.len - start, count - copied);
-            @memcpy(buf[copied..][0..n], data[start..][0..n]);
-            copied += n;
-        }
+        while (copied < count)
+            copied += try vtfileread(f, buf[copied..count], @intCast(offset + copied));
         return copied;
     }
 
@@ -1182,10 +1176,13 @@ pub const File = struct {
     /// Directory slots never straddle blocks. Up to 39 padding bytes at the
     /// end of each block are excluded from the slot count.
     pub fn dirSize(f: *const File) !u32 {
+        if (f.entry.kind & dir_type == 0) return error.NotDirectory;
+        return std.math.cast(u32, f.slotCount()) orelse error.FileTooBig;
+    }
+
+    fn slotCount(f: *const File) u64 {
         const e = f.entry;
-        if (e.kind & dir_type == 0) return error.NotDirectory;
-        const slots = (e.size / e.dsize) * (e.dsize / Entry.encoded_size) + (e.size % e.dsize) / Entry.encoded_size;
-        return std.math.cast(u32, slots) orelse error.FileTooBig;
+        return (e.size / e.dsize) * (e.dsize / Entry.encoded_size) + (e.size % e.dsize) / Entry.encoded_size;
     }
 
     fn dirOffset(f: *const File, index: u32) u64 {
@@ -1258,6 +1255,52 @@ pub const File = struct {
         return Edit.apply(a, f, std.math.cast(u48, size) orelse return error.FileTooBig, 0, "");
     }
 };
+
+pub const vtfileopenroot = File.open;
+pub const vtfileclose = File.close;
+
+pub fn vtfilegetentry(f: *const File) Entry {
+    return f.entry;
+}
+
+pub fn vtfilegetsize(f: *const File) u64 {
+    return f.entry.size;
+}
+
+/// The C helper computes slots for any file, including data files.
+pub fn vtfilegetdirsize(f: *const File) u32 {
+    return @truncate(f.slotCount());
+}
+
+/// Direct entries return their only score regardless of the block number.
+/// Indirect entries return the empty score outside their current depth, up
+/// to the seven-level address limit imposed by libventi's mkindices.
+pub fn vtfileblockscore(f: *File, index: u32) !Score {
+    if (index == NilBlock) return error.InvalidBlock;
+    if (f.entry.kind & 7 == 0) return f.entry.link;
+    return f.blockScore(index) catch |err| switch (err) {
+        error.InvalidEntry => {
+            var n = index;
+            for (0..7) |_| n /= f.entry.psize / 20;
+            if (n != 0) return error.InvalidBlock;
+            return empty;
+        },
+        else => return err,
+    };
+}
+
+/// A libventi read stops at the first data block boundary. File.readAt
+/// combines these fragments for callers that need a multi-block read.
+pub fn vtfileread(f: *File, buf: []u8, offset: i64) !usize {
+    if (buf.len == 0) return 0;
+    const pos = std.math.cast(u64, offset) orelse return error.InvalidOffset;
+    if (pos >= f.entry.size) return 0;
+    const data = try f.block(pos / f.entry.dsize);
+    const start: usize = @intCast(pos % f.entry.dsize);
+    const n = @min(buf.len, f.entry.size - pos, data.len - start);
+    @memcpy(buf[0..n], data[start..][0..n]);
+    return n;
+}
 
 // Copy only paths touched by a write or by a partial EOF block. A missing
 // subtree represents a hole, so growing across many levels costs one
@@ -1867,4 +1910,29 @@ test "Venti debug diagnostics follow version exchange and do not disrupt transpo
     vtreconn(&conn, &in, &out);
     try vtversion(&conn);
     try t.expectEqual(Version.v04, conn.version);
+}
+
+test "Venti snapshot reads stop at block boundaries and report sparse addresses" {
+    const t = std.testing;
+    var in = Io.Reader.fixed("");
+    var out = Io.Writer.fixed(&.{});
+    var client = Client{ .in = &in, .out = &out };
+    const entry = Entry{ .kind = dir_type + 1, .size = 519, .psize = 256, .dsize = 256 };
+    var f = try vtfileopenroot(t.allocator, &client, entry, 256);
+    defer vtfileclose(&f, t.allocator);
+    try t.expectEqualDeep(entry, vtfilegetentry(&f));
+    try t.expectEqual(519, vtfilegetsize(&f));
+    try t.expectEqual(12, vtfilegetdirsize(&f));
+    var buf: [32]u8 = @splat(1);
+    try t.expectEqual(0, try vtfileread(&f, buf[0..0], -1));
+    try t.expectError(error.InvalidOffset, vtfileread(&f, &buf, -1));
+    try t.expectEqual(2, try vtfileread(&f, &buf, 254));
+    try t.expectEqual(1, buf[2]);
+    try t.expectEqual(32, try f.readAt(254, &buf));
+    try t.expect(mem.allEqual(u8, &buf, 0));
+    try t.expectEqual(7, try vtfileread(&f, &buf, 512));
+    try t.expectEqual(0, try vtfileread(&f, &buf, 519));
+    try t.expectEqual(empty, try vtfileblockscore(&f, 12));
+    try t.expectError(error.InvalidBlock, vtfileblockscore(&f, 35831808));
+    try t.expectError(error.InvalidBlock, vtfileblockscore(&f, NilBlock));
 }
