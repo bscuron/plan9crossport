@@ -275,7 +275,7 @@ const Source = struct {
         const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ src.path, attr[0..@min(attr.len, Ndbalen - 1)] });
         defer a.free(name);
         const bytes = Io.Dir.cwd().readFileAlloc(io, name, a, .limited(chain + 8)) catch return null;
-        return Index.init(bytes, src.mtime) orelse {
+        return Index.openHeader(bytes, src.mtime) orelse {
             a.free(bytes);
             return null;
         };
@@ -545,6 +545,11 @@ pub const FileSearch = struct {
         errdefer db.gpa.free(value);
         if (db.cache.items.len == 128) db.cache.pop().?.deinit(db.gpa);
         try db.cache.insert(db.gpa, 0, .{ .key = key, .value = value, .position = s.position, .entry = hit });
+        // ndbsearch returns immediately if hfread cannot read the bucket.
+        // A subsequent search sees the cached miss and tries the next file.
+        if (s.position.offsets) |offsets| {
+            if (offsets.missing_bucket) s.file = null;
+        }
         return hit;
     }
 
@@ -558,6 +563,7 @@ pub const FileSearch = struct {
                 return entry;
             }
             s.generation = null;
+            if (s.file == null) break;
         }
         return null;
     }
@@ -931,9 +937,17 @@ pub const Index = struct {
     length: usize,
 
     pub fn init(data: Str, mtime: u32) ?Index {
+        const index = openHeader(data, mtime) orelse return null;
+        if (index.length > index.table.len / 3) return null;
+        return index;
+    }
+
+    // hfopen validates the header, then hfread reads individual slots.
+    // A complete early slot can be used even if a later one was truncated.
+    fn openHeader(data: Str, mtime: u32) ?Index {
         if (data.len < 8 or std.mem.readInt(u32, data[0..4], .little) != mtime) return null;
         const length = std.mem.readInt(u32, data[4..8], .little);
-        if (length == 0 or length > (data.len - 8) / 3) return null;
+        if (length == 0 or length > std.math.maxInt(usize) / 3) return null;
         return .{ .table = data[8..], .length = length };
     }
 
@@ -942,10 +956,13 @@ pub const Index = struct {
     }
 
     pub fn lookup(index: Index, value: Str) Offsets {
+        const bucket = hash(value, index.length);
+        const missing = bucket >= index.table.len / 3;
         return .{
             .index = index,
-            .ptr = index.slot(hash(value, index.length) * 3),
+            .ptr = if (missing) empty else index.slot(bucket * 3),
             .min_chain = index.length * 3,
+            .missing_bucket = missing,
         };
     }
 
@@ -953,6 +970,7 @@ pub const Index = struct {
         index: Index,
         ptr: u24,
         min_chain: usize,
+        missing_bucket: bool = false,
 
         pub fn next(it: *Offsets) ?usize {
             const ptr = it.ptr;
