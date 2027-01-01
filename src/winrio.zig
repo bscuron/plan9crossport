@@ -416,6 +416,15 @@ const Client = struct {
         };
         const moved = !std.meta.eql(b, c.box);
         c.box = b;
+        // configurereq suppresses the frame for a client's screen-sized
+        // request, even when offset. A manager sweep or maximized layout
+        // includes the frame and must keep its resize handles.
+        if (c.placement == null) {
+            if (@import("winmonitors.zig").screenForWindow(h)) |screen| {
+                if (r.right - r.left >= screen.right - screen.left and
+                    r.bottom - r.top >= screen.bottom - screen.top) return c.hideFrames();
+            }
+        }
         var above = h;
         for (c.frames, strips) |maybe, edge| {
             const f = maybe orelse return;
