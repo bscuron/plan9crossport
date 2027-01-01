@@ -406,6 +406,29 @@ test "one gray sample decodes in one sequential or two progressive scans" {
 const Markers = struct {
     offset: u64 = 0,
     found: u8 = 0,
+    table: Str = "",
+
+    // readjpg diagnoses table selectors as each segment arrives, before
+    // looking for a scan, EOI, or the next field of an interlaced pair.
+    fn tables(m: *Markers, code: u8, payload: Str, baseline: bool) !void {
+        const huffman = code == 0xc4;
+        m.table = if (huffman) "Huffman" else "quantization";
+        var remaining = payload;
+        while (remaining.len != 0) {
+            const id = (try take(&remaining, 1))[0];
+            m.found = id;
+            if (id >> 4 > 1) return error.TableClass;
+            if (id & 15 > 3 or (huffman and baseline and id & 15 > 1)) return error.TableIndex;
+            if (huffman) {
+                const counts = try take(&remaining, 16);
+                var n: usize = 0;
+                for (counts) |count| n += count;
+                _ = try take(&remaining, n);
+            } else {
+                _ = try take(&remaining, if (id < 16) 64 else 128);
+            }
+        }
+    }
 
     fn start(m: *Markers, r: *std.Io.Reader) !void {
         while (true) {
@@ -428,6 +451,9 @@ fn copyFrame(r: *std.Io.Reader, w: *std.Io.Writer, markers: *Markers) !bool {
     var initial = true;
     var scan = false;
     var saw_scan = false;
+    var first_segment = true;
+    var frame_type: u8 = 0;
+    var components: u8 = 0;
     while (true) {
         if (scan) markers.offset += try r.streamDelimiter(w, 0xff);
         markers.start(r) catch |err| {
@@ -452,12 +478,35 @@ fn copyFrame(r: *std.Io.Reader, w: *std.Io.Writer, markers: *Markers) !bool {
         const n = try r.takeInt(u16, .big);
         if (n < 2) return error.BadLength;
         try w.writeInt(u16, n, .big);
-        try r.streamExact(w, n - 2);
+        const segment = try w.writableSlice(n - 2);
+        try r.readSliceAll(segment);
         markers.offset += n;
         switch (code) {
-            0xc0, 0xc1, 0xc2, 0xc4, 0xda, 0xdb, 0xdd, 0xe0...0xef, 0xfe => {},
+            0xc0, 0xc1, 0xc2 => {
+                if (segment.len < 6) return error.Truncated;
+                frame_type = code;
+                components = segment[5];
+                var desc: Str = segment[6..];
+                for (0..components) |_| {
+                    const sampling = (try take(&desc, 3))[1];
+                    if (sampling >> 4 == 0 or sampling & 15 == 0) return error.ZeroSampling;
+                }
+            },
+            0xc4, 0xdb => try markers.tables(code, segment, frame_type == 0xc0),
+            0xda => {
+                if (frame_type == 0) return error.UnsupportedJPEG;
+                if (segment.len == 0) return error.Truncated;
+                if (!saw_scan and (segment[0] != components or (components != 1 and components != 3))) {
+                    return if (frame_type == 0xc2) error.ProgressiveComponents else error.BaselineComponents;
+                }
+            },
+            0xe0 => {
+                if (first_segment and segment.len >= 7 and std.mem.startsWith(u8, segment, "JFIF") and (segment[5] > 1 or segment[6] > 2)) return error.UnsupportedJPEG;
+            },
+            0xdd, 0xe1...0xef, 0xfe => {},
             else => return error.UnsupportedJPEG,
         }
+        first_segment = false;
         scan = code == 0xda;
         saw_scan = saw_scan or scan;
     }
@@ -492,7 +541,7 @@ pub const Sequence = struct {
 
 test "JPEG sequence respects marker payloads, scan stuffing, restarts and EOF" {
     const t = std.testing;
-    const data = "\xff\xd8\xff\xe0\x00\x05\xff\xd9!\xff\xda\x00\x02abc\xff\x00\xd9\xff\xd3a\xff\xda\x00\x02x\xff\xd9";
+    const data = "\xff\xd8\xff\xe0\x00\x05\xff\xd9!\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00\xff\xda\x00\x03\x01abc\xff\x00\xd9\xff\xd3a\xff\xda\x00\x03\x01x\xff\xd9";
     var r = std.Io.Reader.fixed(data ++ data);
     var storage: [data.len]u8 = undefined;
     var markers: Markers = .{};
