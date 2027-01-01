@@ -331,6 +331,129 @@ pub fn setCursor(d: *Display, small: ?cursor.Cursor, large: ?cursor.Cursor2) !vo
     _ = try d.request(28, &cursor.encode(small, large));
 }
 
+const sweep_cursor = cursor.Cursor{
+    .offset = draw.Pt(-7, -7),
+    .clr = .{
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xE0,
+        0x07,
+        0xE0,
+        0x07,
+        0xE0,
+        0x07,
+        0xE3,
+        0xF7,
+        0xE3,
+        0xF7,
+        0xE3,
+        0xE7,
+        0xE3,
+        0xF7,
+        0xE3,
+        0xFF,
+        0xE3,
+        0x7F,
+        0xE0,
+        0x3F,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+    },
+    .set = .{
+        0x00,
+        0x00,
+        0x7F,
+        0xFE,
+        0x40,
+        0x02,
+        0x40,
+        0x02,
+        0x40,
+        0x02,
+        0x40,
+        0x02,
+        0x40,
+        0x02,
+        0x41,
+        0xE2,
+        0x41,
+        0xC2,
+        0x41,
+        0xE2,
+        0x41,
+        0x72,
+        0x40,
+        0x38,
+        0x40,
+        0x1C,
+        0x40,
+        0x0E,
+        0x7F,
+        0xE6,
+        0x00,
+        0x00,
+    },
+};
+
+// Save the four disjoint strips separately so drawing inside a sweep
+// survives restoration. Each drag owns its own scratch images.
+const Outline = struct {
+    const width = 4;
+    dst: Image,
+    red: ?Image = null,
+    saved: [4]?Image = @splat(null),
+    areas: [4]draw.Rectangle = @splat(draw.ZR),
+
+    fn show(o: *Outline, r: draw.Rectangle) !void {
+        const d = o.dst.display;
+        if (o.red == null) o.red = try d.allocImage(draw.Rect(0, 0, 1, 1), o.dst.chan, true, 0xff0000ff);
+        const x = @max(r.max.x, r.min.x + 2 * width);
+        const y = @max(r.max.y, r.min.y + 2 * width);
+        const edges = [_]draw.Rectangle{
+            draw.Rect(r.min.x, r.min.y, x, r.min.y + width),
+            draw.Rect(r.min.x, y - width, x, y),
+            draw.Rect(r.min.x, r.min.y + width, r.min.x + width, y - width),
+            draw.Rect(x - width, r.min.y + width, x, y - width),
+        };
+        for (edges, 0..) |edge, i| {
+            var area = edge;
+            if (!draw.rectclip(&area, o.dst.r) or !draw.rectclip(&area, o.dst.clipr)) continue;
+            if (o.saved[i] == null) {
+                const size = if (i < 2) draw.Pt(draw.Dx(o.dst.r), width) else draw.Pt(width, draw.Dy(o.dst.r));
+                o.saved[i] = try d.allocImage(draw.Rpt(draw.ZP, size), o.dst.chan, false, 0);
+            }
+            const local = draw.Rect(0, 0, draw.Dx(area), draw.Dy(area));
+            try o.saved[i].?.genDraw(local, o.dst, area.min, null, draw.ZP, .SoverD);
+            o.areas[i] = area;
+            try o.dst.genDraw(area, o.red, draw.ZP, null, draw.ZP, .SoverD);
+        }
+        try d.flush();
+    }
+
+    fn restore(o: *Outline) !void {
+        for (&o.areas, 0..) |*r, i| {
+            if (draw.eqrect(r.*, draw.ZR)) continue;
+            try o.dst.genDraw(r.*, o.saved[i], draw.ZP, null, draw.ZP, .SoverD);
+            r.* = draw.ZR;
+        }
+        try o.dst.display.flush();
+    }
+
+    fn deinit(o: *Outline) void {
+        o.restore() catch {};
+        for (o.saved) |entry| if (entry) |im| im.free() catch {};
+        if (o.red) |im| im.free() catch {};
+    }
+};
+
 // Remote image handles own one reference on the display. Attachment by
 // name creates another handle, even when the pixel storage is shared.
 pub const Refresh = enum(u8) { backup, none, message };
@@ -420,6 +543,37 @@ pub const Image = struct {
             const at = draw.addpt(sp, draw.subpt(edge.min, rect.min));
             try im.genDraw(edge, src, at, null, at, op);
         }
+    }
+
+    // libdraw/getrect.c tracks the last position reported with the
+    // requested button held. A second button cancels the selection.
+    pub fn getRect(im: Image, button: u2, current: *Mouse) !draw.Rectangle {
+        if (button == 0) return error.BadButton;
+        const mask = @as(u32, 1) << (button - 1);
+        const d = im.display;
+        try d.setCursor(sweep_cursor, null);
+        errdefer d.setCursor(null, null) catch {};
+        while (current.buttons != 0) current.* = try d.mouse();
+        while (current.buttons & 7 == 0) current.* = try d.mouse();
+        var selected = draw.ZR;
+        if (current.buttons & (7 ^ mask) == 0) {
+            const anchor = current.xy;
+            var outline = Outline{ .dst = im };
+            defer outline.deinit();
+            while (true) {
+                selected = draw.canonrect(draw.Rpt(anchor, current.xy));
+                try outline.show(selected);
+                current.* = try d.mouse();
+                try outline.restore();
+                if (current.buttons != mask) break;
+            }
+        }
+        try d.setCursor(null, null);
+        if (current.buttons & (7 ^ mask) != 0) {
+            while (current.buttons != 0) current.* = try d.mouse();
+            return draw.ZR;
+        }
+        return selected;
     }
 
     pub fn origin(im: *Image, logical: draw.Point, physical: draw.Point) !void {

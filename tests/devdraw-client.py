@@ -1,4 +1,6 @@
 """Run the Zig client's interleaved input test against both X11 servers."""
+import ctypes as C
+import time
 import os
 from pathlib import Path
 import runpy
@@ -23,6 +25,41 @@ with tempfile.TemporaryDirectory() as tmp:
                     if not select.select([proc.stdout], [], [], 10)[0] or proc.stdout.readline() != b"ready\n":
                         raise RuntimeError(f"{server} did not finish initial resize")
                     screen.type("\uffe9XX1F680z")  # Alt, Unicode compose, trailing key
+                    x, display = screen.x, screen.display
+                    focus, revert = C.c_ulong(), C.c_int()
+                    x.XGetInputFocus(display, C.byref(focus), C.byref(revert))
+                    x.XGetImage.restype = C.c_void_p
+
+                    def move(px, py):
+                        x.XWarpPointer(display, 0, focus, 0, 0, 0, 0, px, py)
+                        x.XSync(display, 0)
+
+                    def pixel(px, py):
+                        image = C.c_void_p(x.XGetImage(display, focus, px, py, 1, 1, C.c_ulong(-1), 2))
+                        if not image:
+                            raise RuntimeError("missing sweep image")
+                        value = x.XGetPixel(image, 0, 0) & 0xffffff
+                        x.XDestroyImage(image)
+                        return value
+
+                    for step in (b"sweep", b"cancel"):
+                        if not select.select([proc.stdout], [], [], 10)[0] or proc.stdout.readline().strip() != step:
+                            raise RuntimeError(f"{server} did not begin {step!r}")
+                        move(146, 118)
+                        screen.button(3, True)
+                        move(20, 30)
+                        deadline = time.monotonic() + 3
+                        while pixel(20, 60) != 0xff0000 and time.monotonic() < deadline:
+                            time.sleep(.02)
+                        for px, py in ((20, 60), (23, 60), (145, 60), (80, 30), (80, 117)):
+                            assert pixel(px, py) == 0xff0000, (server, step, px, py)
+                        assert pixel(24, 60) == pixel(146, 60) == 0
+                        if step == b"cancel":
+                            screen.button(1, True)
+                            screen.button(3, False)
+                            screen.button(1, False)
+                        else:
+                            screen.button(3, False)
                     if proc.wait(timeout=10):
                         raise RuntimeError(f"{server} failed input test")
                 finally:

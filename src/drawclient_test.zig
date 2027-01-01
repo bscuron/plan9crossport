@@ -356,7 +356,7 @@ test "input multiplexing on isolated X11" {
     const server = env.get("P9_TEST_INPUT_SERVER") orelse return error.SkipZigTest;
     var d = try Display.open(t.io, t.allocator, &.{server}, &env, "180x150", "multiplex");
     defer d.close();
-    _ = try d.screenImage();
+    const initial = try d.screenImage();
     try d.top();
     try d.watch(.mouse);
     try d.watch(.key);
@@ -372,6 +372,24 @@ test "input multiplexing on isolated X11" {
     try d.flush();
     try t.expectEqual(@as(u32, 'z'), try d.key());
     try t.expect((try d.mouse()).resized);
+    try initial.free();
+    const screen = try d.screenImage();
+    try screen.genDraw(screen.r, null, draw.ZP, null, draw.ZP, .S);
+    try d.flush();
+    var current = Display.Mouse{ .xy = draw.ZP, .buttons = 0, .time = 0, .resized = false };
+    try std.Io.File.stdout().writeStreamingAll(t.io, "sweep\n");
+    try t.expectEqual(draw.Rect(20, 30, 146, 118), try screen.getRect(3, &current));
+    try t.expectEqual(@as(u32, 0), current.buttons);
+    try std.Io.File.stdout().writeStreamingAll(t.io, "cancel\n");
+    try t.expectEqual(draw.ZR, try screen.getRect(3, &current));
+    try t.expectEqual(@as(u32, 0), current.buttons);
+    var pixels = try mem.Image.init(t.allocator, screen.r, screen.chan);
+    defer pixels.deinit();
+    try d.unloadImage(0, pixels);
+    const black = pixels.pixel(draw.ZP);
+    for (0..@intCast(draw.Dy(screen.r))) |y| for (0..@intCast(draw.Dx(screen.r))) |x| {
+        try t.expectEqual(black, pixels.pixel(draw.Pt(@intCast(x), @intCast(y))));
+    };
 }
 
 fn checkImageFiles(d: *Display) !void {
