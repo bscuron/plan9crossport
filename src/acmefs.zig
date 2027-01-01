@@ -3928,7 +3928,10 @@ const View = struct {
             v.fill(draw.insetrect(square, v.divider), if (w.modified()) 0x000099 else 0xeaffff);
         }
         if (hit) |point| {
-            if (v.sweep == null and !draw.ptinrect(point, rect)) return;
+            if (v.sweep == null and !draw.ptinrect(point, rect)) {
+                // The gap beside the tag square still belongs to the tag.
+                if (point.x < left + v.scroll_width or point.x >= rect.min.x or point.y < rect.min.y or point.y >= rect.max.y) return;
+            }
             const offset = selectionPoint(&f, point);
             const at = advance(commands, w.tag_origin, offset);
             if (v.buttons & 1 != 0) {
@@ -6521,7 +6524,7 @@ const View = struct {
         } else {
             const w = v.paneWindow(i, m.y) orelse return false;
             const top = v.slot(i, w).min.y;
-            if (m.y < top or m.y >= top + v.fileHeight(w)) return false;
+            if (m.y < top or m.y >= top + v.fileHeight(w) - 1) return false;
             v.drag = .{ .band = .file, .id = w.id, .column = i, .button = m.buttons, .start = start };
         }
         v.saved_pointer = null;
@@ -7295,6 +7298,14 @@ const View = struct {
         }
         if (pressed != 0 and m.y >= v.headerHeight(0)) {
             if (v.paneWindow(i, m.y)) |pane_window| {
+                // colwhich excludes the partial row below the frame,
+                // except in the scrollbar. A held press can enter later.
+                const body = v.bodyArea(i, pane_window);
+                const bottom = body.max.y - @mod(draw.Dy(body), v.bodyFont(pane_window).height);
+                if (m.x >= v.pane(i).min.x + v.scroll_width and m.y >= bottom) {
+                    v.empty_press = true;
+                    return;
+                }
                 // Selecting a collapsed window restores its previous height.
                 // Keep this click relative to the tag that was hit.
                 const old_top = v.slot(i, pane_window).min.y;
@@ -7318,14 +7329,17 @@ const View = struct {
         }
         const w = v.activeWindow() orelse return;
         const text = w.doc.body.items;
-        if (m.y < v.slot(i, w).min.y + v.fileHeight(w) and v.anchor == null) {
+        // The divider below the tag maps to the first body row. It
+        // belongs to neither the tag square nor the scrollbar.
+        const body_top = v.slot(i, w).min.y + v.fileHeight(w);
+        if (m.y < body_top - 1 and v.anchor == null) {
             const band: Band = if (m.y < v.headerHeight(0)) .row else if (m.y < v.bodyTop(i)) .column else .file;
             if (pressed & 7 != 0) {
                 try v.tag(i, band, w, draw.Pt(m.x, m.y));
             }
             return;
         }
-        if (m.x < v.pane(i).min.x + v.scroll_width and pressed != 0) {
+        if (m.x < v.pane(i).min.x + v.scroll_width and m.y >= body_top and pressed != 0) {
             // Acme dispatches only a single button inside the scrollbar.
             // A simultaneous press can become a scroll when one is lifted.
             if (m.buttons != 1 and m.buttons != 2 and m.buttons != 4) {
@@ -7789,6 +7803,42 @@ test "Acme button three opens a directory entry, refreshes Get and wraps literal
     try v.look(dir, file.len + 1);
     try t.expect((try v.current()).isdir);
     try t.expect((try v.current()).doc.body.items.len == 0);
+}
+
+test "Acme B2 and B3 sweep from the divider and enter from the partial bottom row" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    try w.replace(&h, zero, "αone\nβtwo\nγthree\n");
+    try v.paint();
+    const body = v.bodyArea(0, w);
+    const y = body.min.y + font.height + 2;
+    const x = body.min.x + try font.stringWidth("βt");
+    w.readers = 1;
+    for ([_]u32{ 2, 4 }, [_]Str{ "MX", "ML" }) |b, op| {
+        for ([_]i32{ 3, v.scroll_width, body.min.x }) |start| {
+            try v.mouse(.{ .x = start, .y = body.min.y - 1, .buttons = b, .time = 1 });
+            try v.mouse(.{ .x = x, .y = y, .buttons = b, .time = 20 });
+            try v.mouse(.{ .x = x, .y = y, .buttons = 0, .time = 40 });
+            try t.expectEqualStrings(op, w.events.items[0..2]);
+            try t.expectEqualStrings("0 7 0 7 αone\nβt\n", w.events.items[2..]);
+            w.events.clearRetainingCapacity();
+        }
+        try v.mouse(.{ .x = v.scroll_width, .y = body.max.y - 1, .buttons = b, .time = 60 });
+        try t.expect(v.empty_press and v.sweep == null);
+        try v.mouse(.{ .x = x, .y = y, .buttons = b, .time = 80 });
+        try v.mouse(.{ .x = 3, .y = y, .buttons = b, .time = 100 });
+        try v.mouse(.{ .x = 3, .y = y, .buttons = 0, .time = 120 });
+        try t.expectEqualStrings(op, w.events.items[0..2]);
+        try t.expectEqualStrings("5 7 0 2 βt\n", w.events.items[2..]);
+        w.events.clearRetainingCapacity();
+    }
 }
 
 test "Acme directory B3 prefers a matching filename under the pointer inside a spaced entry" {
