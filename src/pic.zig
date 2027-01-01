@@ -119,7 +119,17 @@ const Context = struct {
                     const tail = if (origin.resume_at != null) origin.input[offset..] else body[offset..];
                     c.history = history;
                     if (origin.resume_at) |pos| c.history.add(body[0..pos]);
-                    c.history.add(prefix[0..prefix.len -| @as(usize, @intFromBool(pushed_newline))]);
+                    if (change != null and change.?.replacement_end != null) {
+                        // The scanner remembers both a macro invocation and
+                        // its replacement. A thru row contributes just the
+                        // expanded template. Recovery still uses the file.
+                        const newline = consumed > 0 and expanded[consumed - 1] == '\n';
+                        const end_of_line = consumed - @as(usize, @intFromBool(newline));
+                        const physical = std.mem.trimEnd(u8, prefix, "\n");
+                        if (std.mem.findScalarLast(u8, physical, '\n')) |i| c.history.add(prefix[0 .. i + 1]);
+                        c.history.add(try trace.context(c.a, expanded, end_of_line));
+                        if (newline and !pushed_newline) c.history.add("\n");
+                    } else c.history.add(prefix[0..prefix.len -| @as(usize, @intFromBool(pushed_newline))]);
                     try c.report(pushed_newline, origin.file, at, tail, null, "{s}", .{drawing.warning.?});
                     c.history = .{};
                     c.history.add("\n.PE\n");

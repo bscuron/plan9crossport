@@ -374,14 +374,12 @@ pub const Definitions = struct {
                             }
                             template = try body(&l);
                         }
-                        if (self.grap) {
-                            // grap/input.c copythru stores the newline in the
-                            // definition itself. Subsequent calls see it too.
-                            const text = template.?;
-                            if (!std.mem.endsWith(u8, text, "\n"))
-                                template = try std.mem.concat(a, u8, &.{ text, "\n" });
-                            try self.map.put(a, name, template.?);
-                        }
+                        // copythru stores the newline in the definition
+                        // itself. Subsequent calls see it too.
+                        const text = template.?;
+                        if (!std.mem.endsWith(u8, text, "\n"))
+                            template = try std.mem.concat(a, u8, &.{ text, "\n" });
+                        try self.map.put(a, name, template.?);
                     } else if (l.accept("until")) {
                         until = try quoted(&l);
                     } else if (at(l.peek()) == '"') {
@@ -629,7 +627,7 @@ test "copy thru preserves quoted fields and stops on the first field" {
     try std.testing.expectEqualStrings("\nbox \"red, green\" at 1,2\nbox \"quoted \\\"word\\\"\" at 3,4\ncircle", result);
 }
 
-test "grap stores named and anonymous thru bodies with a single trailing newline" {
+test "pic and grap store named and anonymous thru bodies with a single trailing newline" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -650,5 +648,6 @@ test "grap stores named and anonymous thru bodies with a single trailing newline
 
     var pic = Definitions{};
     _ = try pic.expand(t.io, a, "copy thru {box wid $1}\n2\n", 0);
-    try t.expect(!pic.map.contains("nameless"));
+    try t.expectEqualStrings("box wid $1\n", pic.map.get("nameless").?);
+    try t.expectEqualStrings("box wid 3\n", try pic.expand(t.io, a, "nameless(3)", 0));
 }
