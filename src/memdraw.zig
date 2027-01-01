@@ -692,7 +692,21 @@ fn blendPair(src: u32, dst: u32, fs: u32, fd: u32) u32 {
     return ((sum +% ((sum >> 8) & mask)) >> 8) & mask;
 }
 
-fn compositeLayout(src: u32, dst: u32, coverage: u8, op: Op, layout: u32) u32 {
+fn paddedLayout(layout: u32) u32 {
+    var result = layout;
+    inline for (.{ 0, 8, 16, 24 }) |shift| {
+        if ((layout >> shift) & 255 == draw.strtochan("a8")) {
+            result ^= (draw.strtochan("a8") ^ draw.strtochan("x8")) << shift;
+        }
+    }
+    return result;
+}
+
+fn blendWord(src: u32, dst: u32, fs: u32, fd: u32) u32 {
+    return blendPair(src, dst, fs, fd) | (blendPair(src >> 8, dst >> 8, fs, fd) << 8);
+}
+
+fn blendFactors(src: u32, dst: u32, coverage: u8, op: Op) struct { u32, u32 } {
     const m: u32 = coverage;
     const sa = div255(m * (src & 255));
     const da = dst & 255;
@@ -708,6 +722,12 @@ fn compositeLayout(src: u32, dst: u32, coverage: u8, op: Op, layout: u32) u32 {
         .D, .DoverS => 255,
         else => 0,
     };
+    return .{ fs, fd };
+}
+
+fn compositeLayout(src: u32, dst: u32, coverage: u8, op: Op, layout: u32) u32 {
+    const fs, const fd = blendFactors(src, dst, coverage, op);
+    const da = dst & 255;
     if (layout == draw.GREY8 or (layout != 0 and missingRgb(layout) != 0)) {
         // readbyte points absent colors at byte zero. Each calculator
         // stores red, green then blue, observing any earlier writes to
@@ -740,7 +760,7 @@ fn compositeLayout(src: u32, dst: u32, coverage: u8, op: Op, layout: u32) u32 {
     if (layout != 0 and fs + fd > 255) {
         const s = encode(layout, src);
         const d = encode(layout, dst);
-        return decode(layout, blendPair(s, d, fs, fd) | (blendPair(s >> 8, d >> 8, fs, fd) << 8));
+        return decode(layout, blendWord(s, d, fs, fd));
     }
     var result: u32 = 0;
     inline for (.{ 0, 8, 16, 24 }) |shift| {
@@ -1161,8 +1181,13 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
     const live_mask = mask_alias and (aligned or (direct_dst and !source_alias and !mask.?.repl and use_alpha and byteChannels(mask.?.chan)));
     // With direct destination channels, writebyte discards ignored
     // bytes after composing the entire row. Until then an overlapping
-    // alpha mask can still read their original contents.
+    // alpha mask can still read those bytes.
     const delay_padding = live_mask and !aligned and hasPadding(dst.chan) and !zero_tile;
+    // chanmatch permits a word calculation when RGB offsets match,
+    // even when the fourth destination byte is ignored. Expanded
+    // readbyte and readcmap sources use RGBA order.
+    const word_padding = delay_padding and dst.depth == 32 and missingRgb(dst.chan) == 0 and
+        ((!src.repl and src.chan == dst.chan) or (src_layout != 0 and paddedLayout(src_layout) == dst.chan));
     const channels = if (delay_padding) encode(dst.chan, 0xffffffff) else 0xffffffff;
     if (delay_padding) {
         if (!clipInput(&r, src, wrappedSub(sp, rect.min))) return;
@@ -1268,6 +1293,12 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
             else
                 decode(dst_chan, dst.pixel(p));
             const background = if (palette_grey) (encode(draw.GREY8, mapped) * 0x01010100) | (mapped & 255) else mapped;
+            if (word_padding) {
+                const fs, const fd = blendFactors(input, background, coverage, op);
+                const raw = if (src_layout == 0) src.pixel(source_point) else encode(src_layout, input);
+                dst.put(p, blendWord(raw, dst.pixel(p), fs, fd));
+                continue;
+            }
             const color = compositeLayout(input, background, coverage, op, layout);
             const padding = if (delay_padding) dst.pixel(p) & ~channels else 0;
             dst.put(p, encode(write_chan, color) | padding);
@@ -3811,18 +3842,18 @@ fn checkPackedViews(cases: []const PackedViewCase, width: i32, offset: usize) !v
             view.clipr = if (view.repl) draw.Rect(-50, -50, 50, 50) else view.r;
             view.data = dst.data[(mode / 2) * offset ..];
             var crc = std.hash.Crc32.init();
-            try updatePackedViews(&crc, dst, grey, view, use_mask);
+            try updatePackedViews(&crc, dst, grey, view, use_mask, std.enums.values(Op));
             try std.testing.expectEqual(expected, crc.final());
         }
     }
 }
 
-fn updatePackedViews(crc: *std.hash.Crc32, dst: Image, grey: Image, view: Image, use_mask: bool) !void {
+fn updatePackedViews(crc: *std.hash.Crc32, dst: Image, grey: Image, view: Image, use_mask: bool, ops: []const Op) !void {
     const origins = [_]P{ draw.ZP, draw.Pt(2, 0), draw.Pt(4, 0), draw.Pt(0, 1), draw.Pt(0, 3), draw.Pt(2, 1) };
     for (origins, 0..) |sp, q| {
-        for (0..12) |op| {
+        for (ops) |op| {
             for (dst.data, 0..) |*b, i| b.* = @intCast((73 + i * 45 + i / 13) % 128);
-            try memimagedraw(dst, draw.Rect(0, @intCast(q % 3), 16, 12), if (use_mask) grey else view, if (use_mask) draw.ZP else sp, if (use_mask) view else grey, if (use_mask) sp else draw.ZP, @fromBackingInt(@intCast(op)));
+            try memimagedraw(dst, draw.Rect(0, @intCast(q % 3), 16, 12), if (use_mask) grey else view, if (use_mask) draw.ZP else sp, if (use_mask) view else grey, if (use_mask) sp else draw.ZP, op);
             crc.update(dst.data);
         }
     }
@@ -3844,19 +3875,48 @@ test "finite alpha masks observe writes only with direct destination scanlines" 
     for (cases) |case| {
         var dst = try Image.init(std.testing.allocator, r, case[0]);
         defer dst.deinit();
-        var crc = std.hash.Crc32.init();
-        for ([_][]const u8{ "a8", "k8a8", "a8k8" }) |name| {
-            var view = dst;
-            view.chan = draw.strtochan(name);
-            view.depth = draw.chantodepth(view.chan);
-            view.r = draw.Rect(0, 0, 16, 7);
-            view.stride = 2 * view.depth;
-            view.clipr = view.r;
-            for ([_]usize{ 0, 13 }) |offset| {
-                view.data = dst.data[offset..];
-                try updatePackedViews(&crc, dst, grey, view, true);
-            }
+        try std.testing.expectEqual(case[1], try finiteMaskChecksum(dst, grey, std.enums.values(Op)));
+    }
+}
+fn finiteMaskChecksum(dst: Image, source: Image, ops: []const Op) !u32 {
+    var crc = std.hash.Crc32.init();
+    for ([_][]const u8{ "a8", "k8a8", "a8k8" }) |name| {
+        var view = dst;
+        view.chan = draw.strtochan(name);
+        view.depth = draw.chantodepth(view.chan);
+        view.r = draw.Rect(0, 0, 16, 7);
+        view.stride = 2 * view.depth;
+        view.clipr = view.r;
+        for ([_]usize{ 0, 13 }) |offset| {
+            view.data = dst.data[offset..];
+            try updatePackedViews(&crc, dst, source, view, true, ops);
         }
-        try std.testing.expectEqual(case[1], crc.final());
+    }
+    return crc.final();
+}
+
+test "word compositing updates padding visible to overlapping masks" {
+    // Plan9port memimagedraw CRCs with matching and dissimilar
+    // channel offsets, including expanded indexed alpha samples.
+    // Exclude alphacalc2810 and alphacalc3679. Their word loops
+    // advance the opaque destination alpha pointer past &ones.
+    const ops = [_]Op{ .clear, .DoutS, .DinS, .D, .SoverD };
+    const sources = [_][]const u8{ "r8g8b8", "x8r8g8b8", "a8r8g8b8", "x8b8g8r8", "r8g8b8a8", "a8m8", "r8x8b8g8" };
+    const cases = [_]struct { []const u8, [sources.len]u32 }{
+        .{ "x8r8g8b8", .{ 0xd7aeb962, 0xc57fa7c6, 0x946f8f3d, 0x1320fd11, 0xb030a4cf, 0x517ed8d5, 0x92204072 } },
+        .{ "x8b8g8r8", .{ 0x10796911, 0x1320fd11, 0xb3c06602, 0xc57fa7c6, 0xd43d2aa7, 0x17597a90, 0x2346bf2a } },
+        .{ "r8g8b8x8", .{ 0x67d13ba6, 0x7a71464c, 0x9f414763, 0xeff9b13b, 0xb966a88f, 0x93ffb181, 0x60b94e7f } },
+        .{ "r8x8b8g8", .{ 0x4034eb52, 0xd1fddc72, 0x9f8320b1, 0xba1bc34a, 0xd26c0664, 0x441933e6, 0x7ec8dc15 } },
+    };
+    const r = draw.Rect(0, 0, 16, 16);
+    for (cases) |case| {
+        var dst = try Image.init(std.testing.allocator, r, draw.strtochan(case[0]));
+        defer dst.deinit();
+        for (sources, case[1]) |name, expected| {
+            var source = try Image.init(std.testing.allocator, r, draw.strtochan(name));
+            defer source.deinit();
+            for (source.data, 0..) |*byte, i| byte.* = @intCast((41 + i * 33 + i / 17) % 128);
+            try std.testing.expectEqual(expected, try finiteMaskChecksum(dst, source, &ops));
+        }
     }
 }
