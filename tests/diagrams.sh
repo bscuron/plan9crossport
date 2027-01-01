@@ -72,6 +72,17 @@ foo = bar = 1; box wid foo ht bar
 box sprintf("%g %g %g",2^3^2,-2^2,7.7%2.1)
 for i=1 to 3 do {box; i=i+1}
 for i=1 to 3 do {if i%2 == 0 then {box} else {circle}}
+print "hello"; print 3/7; print -0.0; print sprintf("x=%g",2)
+print min(2,3); print (3+4),5; print (1+3)*5; print 3<5; print Here
+A: box; B: circle; print .5<A,B>; print (A,B); print A+(1,2); print A.w.x
+A: box; print top of A; print A.ne; print last box; print A.wid+A.ht
+A: line right 1 then up 1; print A; print A.ne; print A.c; print A.start; print A.end; print A.x
+A: move right 2; print A; print A.c; print A.start; print A.end; print A.x
+A: [ foo=3; B: circle ]; print A.foo; print A.B; print A.B.e
+for i=1 to 3 do {print i}
+foo=3; boxht=7; boxwid=4; reset boxht; print boxht; print boxwid; reset; print foo; print boxwid
+scale=2; reset boxht, circlerad; print boxht; print boxwid; reset scale; print scale; print boxwid; print circlerad
+scale=3; [ scale=2; print boxwid; box ]; print boxwid; print scale
 PICTURES
 
 printf '1,2 "hello, world"\n3 4 "cool"\n' >"$tmp/points"
