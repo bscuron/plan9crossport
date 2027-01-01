@@ -496,3 +496,17 @@ reset each address before writing through `data`. Each read returns
 Replace the third with 50 copies of `Ω01234567\n`. The insertion starts
 in the visible frame, so Acme scrolls to rune 1060 to reveal its end.
 The original selection still reads `0123` after each write.
+
+### Ordering show and dot=addr
+
+Use the same 180-line fixture and replace `#10,#14` with `Ω12x`.
+Set dot to `#600,#604`, then set addr to `#10,#13`. In a single ctl
+write send `show\ndot=addr`. The first visible rune is 510 while
+`rdsel` returns `Ω12`. Repeat with `dot=addr\nshow`. The selection
+is the same and the first visible rune is 0.
+
+From the top, showing `#359,#361` keeps the view in place, but showing
+`#360,#362` scrolls to rune 270. Return to the top and insert `λ\n`
+at rune zero via `data`. The corresponding boundary is now rune 352.
+Showing `#351,#353` leaves the origin at 0 and showing `#352,#354`
+moves it to 262.

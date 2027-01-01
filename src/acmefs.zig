@@ -1064,6 +1064,15 @@ const Window = struct {
         var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
         while (lines.next()) |line| {
             if (eq(line, "show")) {
+                // xfidctlwrite shows the current dot before processing
+                // further commands, which may move dot again.
+                if (h.editor) |v| {
+                    if (w.column < v.ncol) {
+                        try v.showWindow(w);
+                        w.show_pending = false;
+                        continue;
+                    }
+                }
                 w.show_pending = true;
                 continue;
             }
@@ -6561,19 +6570,22 @@ const View = struct {
         }
         try v.reveal(w);
     }
+    fn showWindow(v: *View, w: *Window) !void {
+        const visible_stack = v.stack(w.column);
+        if (std.mem.findScalar(*Window, visible_stack.windows[0..visible_stack.len], w) == null or draw.Dy(v.bodyArea(w.column, w)) < v.bodyFont(w).height) {
+            if (v.host.get(v.columns[w.column])) |other| other.zoom = .normal;
+            v.columns[w.column] = w.id;
+            v.growFile(w.column, w, 1);
+        }
+        try v.reveal(w);
+    }
     fn showRequested(v: *View) !bool {
         var shown = false;
         for (v.host.windows.items) |w| {
             if (!w.show_pending) continue;
             w.show_pending = false;
             if (w.deleted or w.column >= v.ncol) continue;
-            const visible_stack = v.stack(w.column);
-            if (std.mem.findScalar(*Window, visible_stack.windows[0..visible_stack.len], w) == null or draw.Dy(v.bodyArea(w.column, w)) < v.bodyFont(w).height) {
-                if (v.host.get(v.columns[w.column])) |other| other.zoom = .normal;
-                v.columns[w.column] = w.id;
-                v.growFile(w.column, w, 1);
-            }
-            try v.reveal(w);
+            try v.showWindow(w);
             shown = true;
         }
         return shown;
@@ -9592,6 +9604,42 @@ test "Acme source references distinguish Windows volumes and select sam addresse
             try t.expectEqual(before, target.dot);
         }
     }
+}
+
+test "Acme 9P show uses the dot at its position in a ctl write after a frame edit" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    h.editor = &v;
+    const w = try v.newWindow();
+    const lines: [180][10]u8 = @splat("012345678\n".*);
+    try w.write(&h, .body, std.mem.asBytes(&lines));
+    try w.write(&h, .addr, "0");
+    try w.write(&h, .data, "λ\n");
+    var frame = try v.bodyFrame(w, v.bodyArea(0, w));
+    defer frame.deinit();
+    const end = advance(w.doc.body.items, 0, frame.count());
+    var s = Session{ .h = &h };
+    defer s.reset();
+    var ctl = Fid{ .node = .{ .id = w.id, .kind = .ctl }, .mode = 1 };
+    w.setAddress(.{ .start = end - 1, .end = end + 1 });
+    try s.control(&ctl, w, "dot=addr\nshow");
+    try t.expectEqual(0, w.origin);
+    w.setAddress(.{ .start = end, .end = end + 2 });
+    try s.control(&ctl, w, "dot=addr");
+    try t.expectEqual(0, w.origin);
+    try w.write(&h, .addr, "#0,#1");
+    try s.control(&ctl, w, "show\ndot=addr");
+    try t.expect(!try v.showRequested());
+    try t.expect(w.origin > 0 and w.origin < end);
+    try t.expectEqualStrings("λ", w.doc.body.items[w.dot.start..w.dot.end]);
+    try s.control(&ctl, w, "dot=addr\nshow");
+    try t.expectEqual(0, w.origin);
 }
 
 test "Acme 9P show reveals the address without taking typing focus" {
