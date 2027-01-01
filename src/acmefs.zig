@@ -402,9 +402,11 @@ const Window = struct {
     fn markWithoutTag(w: *Window, h: *Host) !void {
         for (w.doc.views.items) |view| if (!view.deleted) try view.checkMenu(h);
         w.discardRedo(h.a);
+        h.sequence_started = true;
         w.doc.pending_mark = .deferred;
     }
     fn recordChange(w: *Window, h: *Host, at: usize, old: Str, new: []u8, is_name: bool, was_modified: bool) void {
+        h.sequence_started = true;
         w.discardRedo(h.a);
         w.doc.pending_mark = .none;
         const continued = w.join_next and w.doc.revision > 0 and w.doc.saved_revision != w.doc.revision;
@@ -1164,6 +1166,7 @@ const Window = struct {
             } else if (eq(line, "nomark")) {
                 w.nomark = true;
             } else if (eq(line, "mark")) {
+                h.sequence_started = true;
                 w.discardRedo(h.a);
                 if (h.editor != null and h.editor.?.hasTyping(w)) {
                     // fileinsert will record the pending keyboard run
@@ -1527,6 +1530,8 @@ const Host = struct {
     // operations pass explicit origins when they acquire the same lock.
     event_origin: u8 = 'K',
     edit_serial: u64 = 0,
+    // Acme's global seq starts at zero and survives Undo, Get and clean.
+    sequence_started: bool = false,
     // The first tag spans the row. The remaining entries follow the columns.
     headers: [Dump.max_columns + 1]Header = [_]Header{Header.initial(View.row_text.len)} ++ @as([Dump.max_columns]Header, @splat(Header.initial(View.col_text.len))),
     io: Io,
@@ -4313,14 +4318,20 @@ const View = struct {
         const body = w.doc.body.items;
         if (w.dot.start != w.dot.end) try v.clip.write(a, body[w.dot.start..w.dot.end]);
         const text = try v.clip.read(a);
-        try v.paste(w, .{ .start = body.len, .end = body.len }, text);
+        // execute increments seq only for a selected Body. Setting dot
+        // through ctl does not set seltext. Until the first sequence,
+        // fileinsert still publishes edits but records no Undo deltas.
+        const selected = v.lookup_owner orelse if (!v.selection_tag and v.selection_header == null) v.selection_owner else null;
+        if (selected) |id| {
+            if (v.host.get(id) != null) v.host.sequence_started = true;
+        }
+        const marked = v.host.sequence_started;
+        try v.paste(w, .{ .start = body.len, .end = body.len }, text, marked);
         // sendx inserts the newline separately under paste's file mark.
         // Event clients distinguish it from a newline in the snarf buffer.
         if (!std.mem.endsWith(u8, w.doc.body.items, "\n")) {
             const at = w.doc.body.items.len;
-            w.join_next = text.len != 0;
-            defer w.join_next = false;
-            try w.replaceFrom(v.host, .{ .start = at, .end = at }, "\n", v.host.event_origin);
+            try v.pasteBlock(w, .{ .start = at, .end = at }, "\n", marked, text.len != 0);
         }
         const end = w.doc.body.items.len;
         w.dot = .{ .start = end, .end = end };
@@ -4346,7 +4357,10 @@ const View = struct {
             v.warning = @errorName(err);
         };
         if (eq(cmd, "Dump") or eq(cmd, "Load")) return v.dumpCommand(eq(cmd, "Dump"), "");
-        if (eq(cmd, "Edit")) return;
+        if (eq(cmd, "Edit")) {
+            _ = try v.beginEdit("");
+            return;
+        }
         if (eq(cmd, "Look")) return v.lookCommand(w, w.doc.body.items[w.dot.start..w.dot.end]);
         if (eq(cmd, "Newcol")) return v.split();
         if (eq(cmd, "Putall")) {
@@ -5226,8 +5240,8 @@ const View = struct {
                 if (eq(cmd, "Indent")) return v.indentCommand(w, commandWord(arg));
                 if (eq(cmd, "Tab")) return v.tabCommand(w, arg);
                 if (eq(cmd, "Look")) return if (arg.len == 0) v.execute(w, "Look") else v.lookCommand(w, arg);
-                if (eq(cmd, "Edit") and arg.len != 0) {
-                    if (try v.editTooLong(arg)) return;
+                if (eq(cmd, "Edit")) {
+                    if (!try v.beginEdit(arg)) return;
                     return v.evaluateEdit(w, std.mem.trimEnd(u8, arg, " \t\r\n"), false);
                 }
                 if (!v.builtin(needle) or eq(needle, "Load") or eq(needle, "Dump") or eq(needle, "Run") or eq(needle, "Send")) return;
@@ -5350,10 +5364,13 @@ const View = struct {
     // edit.c and look.c both reserve space for two copies in RBUFSIZE.
     const buffer_runes = (32 * 1024 + 24) / @sizeOf(u32);
     const max_argument_runes = buffer_runes / 2;
-    fn editTooLong(v: *View, script: Str) !bool {
-        if (script.len <= max_argument_runes or runes(script) <= max_argument_runes) return false;
+    fn beginEdit(v: *View, script: Str) !bool {
+        // exec.c increments seq before editcmd checks the script length.
+        v.host.sequence_started = true;
+        if (script.len == 0) return false;
+        if (script.len <= max_argument_runes or runes(script) <= max_argument_runes) return true;
         try v.host.warn("string too long\n", .{});
-        return true;
+        return false;
     }
     fn searchTooLong(v: *View, w: *Window, needle: Str) !bool {
         // A pattern longer than the body is a silent miss before this check.
@@ -5808,7 +5825,7 @@ const View = struct {
         if (v.prompt == .run) return Command.start(h, w, v.entry.items, null, null);
         if (v.prompt == .look) return search(w, v.entry.items, w.dot.end);
         if (v.prompt == .edit) {
-            if (try v.editTooLong(v.entry.items)) return;
+            if (!try v.beginEdit(v.entry.items)) return;
             var target = w;
             var script = std.mem.trimStart(u8, v.entry.items, " \t");
             // b changes curtext for the remaining lines of this Edit.
@@ -6142,16 +6159,21 @@ const View = struct {
         defer v.host.a.free(data);
         try w.typedReplace(v.host, where, data, extend);
     }
-    fn paste(v: *View, w: *Window, where: Range, data: Str) !void {
+    fn pasteBlock(v: *View, w: *Window, where: Range, data: Str, marked: bool, continuation: bool) !void {
+        const h = v.host;
+        if (!marked) return w.editFrom(h, where, data, h.event_origin);
+        w.join_next = continuation;
+        defer w.join_next = false;
+        try w.replaceFrom(h, where, data, h.event_origin);
+    }
+    fn paste(v: *View, w: *Window, where: Range, data: Str, marked: bool) !void {
         // exec.c paste publishes one textinsert per RBUFSIZE runes.
         // Keep all chunks in the same Undo sequence.
         var start: usize = 0;
-        defer w.join_next = false;
         while (start < data.len) {
             const end = if (data.len - start <= buffer_runes) data.len else advance(data, start, buffer_runes);
             const at = where.start + start;
-            w.join_next = start != 0;
-            try w.replaceFrom(v.host, if (start == 0) where else .{ .start = at, .end = at }, data[start..end], v.host.event_origin);
+            try v.pasteBlock(w, if (start == 0) where else .{ .start = at, .end = at }, data[start..end], marked, start != 0);
             start = end;
         }
     }
@@ -6640,7 +6662,7 @@ const View = struct {
                     return;
                 };
                 if (data.len != 0) {
-                    try v.paste(w, where, data);
+                    try v.paste(w, where, data, true);
                     w.dot.start = where.start;
                     v.lookup_owner = null;
                     v.selection_owner = w.id;
@@ -7454,6 +7476,7 @@ const View = struct {
             // an empty selection or snarf buffer. Undo consumes this
             // mark before it can undo the preceding edit.
             owner.discardRedo(v.host.a);
+            v.host.sequence_started = true;
             owner.doc.pending_mark = .unsaved;
             for (owner.doc.views.items) |view| view.menu_origin = 'M';
         }
@@ -8513,7 +8536,7 @@ test "Acme preserves carriage returns and inserts LF in a CRLF file" {
     try t.expectEqual(3, w.dot.start);
     try v.typeKey(8);
     try t.expectEqualStrings("a\r  β", w.doc.body.items);
-    try v.paste(w, w.dot, "\n1\r\n2\n");
+    try v.paste(w, w.dot, "\n1\r\n2\n", true);
     try t.expectEqualStrings("a\r\n1\r\n2\n  β", w.doc.body.items);
 }
 
@@ -11216,6 +11239,45 @@ test "Acme restores a Zerox as a second view of a single unsaved document" {
     try t.expectEqualStrings("αnew", first.doc.body.items);
 }
 
+test "Acme Send before any body selection publishes changes without creating Undo marks" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, 800, 400), draw.XRGB32) };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    try w.doc.body.appendSlice(a, "Send Undo Redo\nλx\n");
+    h.event_origin = 'M';
+    w.readers = 1;
+    for (0..2) |i| {
+        try w.write(&h, .addr, "#15,#17");
+        try w.control(&h, "dot=addr");
+        try v.execute(w, "Send");
+        try t.expect(w.dirty);
+        try w.history(&h, false);
+        try t.expectEqual("Send Undo Redo\nλx\n".len + (i + 1) * "λx\n".len, w.doc.body.items.len);
+        try t.expectEqual(0, w.doc.revision);
+    }
+    try t.expectEqualStrings("MI18 20 0 2 λx\nMI20 21 0 1 \n\nMI21 23 0 2 λx\nMI23 24 0 1 \n\n", w.events.items);
+    // Even an empty Edit starts the global sequence without a mouse click.
+    try w.write(&h, .tag, " Edit");
+    const end = runes(w.tag.items);
+    var buf: [64]u8 = undefined;
+    try w.write(&h, .event, try std.fmt.bufPrint(&buf, "Mx{d} {d}\n", .{ end - 4, end }));
+    try v.replay();
+    try v.execute(w, "Send");
+    try w.history(&h, false);
+    try t.expectEqualStrings("Send Undo Redo\nλx\nλx\nλx\n", w.doc.body.items);
+    try t.expect(!w.dirty);
+    try w.history(&h, true);
+    try t.expectEqualStrings("Send Undo Redo\nλx\nλx\nλx\nλx\n", w.doc.body.items);
+}
+
 test "Acme Send publishes paste blocks and an added newline under one Undo mark" {
     const t = std.testing;
     const a = t.allocator;
@@ -11228,6 +11290,7 @@ test "Acme Send publishes paste blocks and an added newline under one Undo mark"
     defer v.clip.deinit(a);
     defer v.entry.deinit(a);
     const w = try v.newWindow();
+    v.selection_owner = w.id;
     const pairs: [8200][2]u8 = @splat("λ".*);
     const text = std.mem.asBytes(&pairs);
     try w.doc.body.appendSlice(a, "Send Undo Redo\n" ++ text ++ "\n");
