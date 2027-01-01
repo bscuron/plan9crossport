@@ -285,6 +285,16 @@ const Parser = struct {
         return items.items;
     }
 
+    // The right side of IN is an array name. A parenthesized list on
+    // the left uses the same subscripts as an ordinary array reference.
+    fn membership(p: *Parser, first: *Node, indices: []const *Node) !*Node {
+        try p.need("in");
+        if (p.token.kind != .name) return error.Syntax;
+        const array = try p.node(.{ .kind = .name, .text = p.token.text });
+        try p.advance();
+        return p.node(.{ .kind = .binary, .text = "in", .x = first, .y = array, .args = indices });
+    }
+
     fn primary(p: *Parser) anyerror!*Node {
         const t = p.token;
         if (p.is("/")) {
@@ -336,9 +346,10 @@ const Parser = struct {
             },
             .symbol => {
                 if (eq(t.text, "(")) {
-                    const x = try p.expr(1);
-                    try p.need(")");
-                    return x;
+                    const items = try p.list(")", "");
+                    if (items.len == 0) return error.ExpectedExpression;
+                    if (items.len == 1) return items[0];
+                    return p.membership(items[0], items);
                 }
                 if (eq(t.text, "$")) return p.node(.{ .kind = .field, .x = try p.expr(13) });
                 if (eq(t.text, "+")) return p.expr(10);
@@ -378,6 +389,10 @@ const Parser = struct {
                 break :blk 7;
             } else if (oneOf(t.text, &.{ "=", "+=", "-=", "*=", "/=", "%=", "^=" })) 1 else if (eq(t.text, "?")) 2 else if (eq(t.text, "||")) 3 else if (eq(t.text, "&&")) 4 else if (oneOf(t.text, &.{ "~", "!~" })) 5 else if (oneOf(t.text, &.{ "==", "!=", "<", ">", "<=", ">=" })) 6 else if (oneOf(t.text, &.{ "(", "$" })) 7 else if (oneOf(t.text, &.{ "+", "-" })) 8 else if (oneOf(t.text, &.{ "*", "/", "%" })) 9 else if (eq(t.text, "^")) 11 else if (oneOf(t.text, &.{ "++", "--" })) 12 else break;
             if (prec < min) break;
+            if (p.is("in")) {
+                x = try p.membership(x, &.{});
+                continue;
+            }
             if (prec != 7) try p.advance();
             if (prec == 12) {
                 x = try p.node(.{ .kind = .postfix, .text = t.text, .x = x });
@@ -436,7 +451,8 @@ const Parser = struct {
         if (try p.take("for")) {
             try p.need("(");
             const x = if (p.is(";")) null else try p.expr(1);
-            if (x != null and x.?.kind == .binary and eq(x.?.text, "in")) {
+            if (x != null and x.?.kind == .binary and eq(x.?.text, "in") and p.is(")")) {
+                if (x.?.args.len != 0 or x.?.x.?.kind != .name) return error.Syntax;
                 try p.need(")");
                 return p.node(.{ .kind = .each, .x = x.?.x, .y = x.?.y, .body = try p.loopBody() });
             }
@@ -475,6 +491,10 @@ const Parser = struct {
             const empty = p.is("}") or p.is(";") or p.is("\n") or p.token.kind == .eof or (print and (p.is(">") or p.is(">>") or p.is("|")));
             p.printing = if (print and !parens) p.depth + 1 else 0;
             var args: []const *Node = if (empty) &.{} else try p.list(if (parens) ")" else "", "");
+            // print (i,j) writes two arguments, but print (i,j) in a
+            // writes a single membership result.
+            if (parens and args.len > 1 and p.is("in"))
+                args = try p.a.dupe(*Node, &.{try p.membership(args[0], args)});
             // A single expression in parentheses can still be the
             // start of a larger argument, as in print (x+1)^2, y.
             if (parens and args.len == 1) {

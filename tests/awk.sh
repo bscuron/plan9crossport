@@ -163,7 +163,21 @@ compare '{$1=1/3;CONVFMT="%.2f";print $1;CONVFMT="%.4f";print $0}'
 compare '{$1=1/3;CONVFMT="%.2f";print $0;CONVFMT="%.3f";print $1,$0}'
 compare '{$1=$1; OFS=":"; if (/a:b/ || length()==5) print; $0="hello there";print NF,$0}'
 
+# A composite membership test constructs one key and never inserts it.
+compare 'BEGIN{a[1,2]=3;print ((1,2) in a),((2,1) in a),length(a);delete a[1,2];print (1,2) in a,length(a)}'
+compare 'BEGIN{a[1,2]=1;print (1,2);print (1,2) in a,(2,1) in a;print (1,2) in a ? "yes" : "no"}'
+compare 'BEGIN{SUBSEP=":";a[1,2,3]=1;print (1,2,3) in a,("1:2:3" in a);SUBSEP="-";print (1,2,3) in a,length(a)}'
+compare 'BEGIN{a[1,2]=3;if ((++i,++i) in a) print i,length(a);print ((++i,++i) in a),i,length(a)}'
+compare 'BEGIN{a[1,2]=1;print (1,2) in a && (2,1) in a;print ((1,2) in a || (2,1) in a)}'
+compare 'function f(a){print ((1,2) in a);print length(a)}BEGIN{x="abc";f(x);print length(x)}'
+compare 'function f(a){for(i in a)print i;delete a[++j];print length(a),j}BEGIN{x="abc";f(x);print length(x),j}'
+compare 'function hit(a,i,j){return (i,j) in a} BEGIN{a["x","y"]=1;print hit(a,"x","y"),hit(a,"x","z"),length(a)}'
+compare 'BEGIN{a[1,2]=1;a[2,3]=1} (NR,NR+1) in a {print NR,$0}'
+compare 'function swap(){SUBSEP="-";return 2} BEGIN{SUBSEP=":";a["1:2-3"]=1;print (1,swap(),3) in a}'
+
 # for-in walks chains in bucket order. Growth reverses the old chains.
+# The third colliding key disappears while the second key remains live.
+compare 'BEGIN{a["d"]=1;a["2"]=2;a["d2"]=3;for(k in a){print k;if(k=="d2")delete a["d"]}}'
 compare 'BEGIN{a[1]=1;a[10]=1;a["alpha"]=3;a["日"]=5;a["β"]=4;for(k in a) print k,a[k],(k<2),k+0}'
 compare 'BEGIN{for(i=0;i<100;i++)a[i]=i;for(k in a)print k;a[100]=100;for(k in a)print k;for(i=101;i<402;i++)a[i]=i;for(k in a)print k}'
 compare 'BEGIN{for(i=0;i<105;i++)a[i]=i;for(k in a){print k;delete a[k]};print length(a);a[1]=1;a[51]=2;for(k in a)print k}'
