@@ -37,6 +37,15 @@ const colors = [_]u32{
     0x000000, 0xffffff, 0x68372b, 0x70a4b2, 0x6f3d86, 0x588d43, 0x352879, 0xb8c76f,
     0x6f4f25, 0x433900, 0x9a6759, 0x444444, 0x6c6c6c, 0x9ad284, 0x6c5eb5, 0x959595,
 };
+fn box(im: Image, area: d.Rectangle, color: u32) void {
+    var r = area;
+    if (!d.rectclip(&r, im.r)) return;
+    var y = r.min.y;
+    while (y < r.max.y) : (y += 1) {
+        var x = r.min.x;
+        while (x < r.max.x) : (x += 1) im.put(Pt(x, y), color);
+    }
+}
 fn paletteTile(a: Alloc, ink: u32) !Image {
     var color = try Image.init(a, d.Rect(0, 0, 1, 1), d.RGB24);
     color.put(d.ZP, ink);
@@ -315,25 +324,43 @@ const Editor = struct {
         }
         return true;
     }
-    // zoomdraw composites the saved, premultiplied pixels over the
-    // current background. The canvas itself keeps its alpha channel.
-    fn displayPixel(e: *const Editor, im: Image, p: Point) u32 {
-        const rgba = im.rgba(p);
-        if (rgba & 255 == 255) return rgba >> 8;
-        return mem.composite(rgba, (colors[e.back] << 8) | 255, 255, .SoverD) >> 8;
-    }
-    // paint.c calls update(&r) during a drag. Keep mouse input responsive
-    // by limiting pixel conversion to the part of the stroke above the bar.
-    fn presentSegment(e: *const Editor, screen: Image, r: d.Rectangle) ?d.Rectangle {
+    // Both update(nil) and update(&r) draw from a finite canvas. Use
+    // libmemdraw's scanline conversions here: a direct read of a channel
+    // such as r8 supplies its byte to all three screen components.
+    fn presentSegment(e: *const Editor, screen: Image, r: d.Rectangle) !?d.Rectangle {
+        if (e.panelY() <= 0) return null;
         var area = d.Rpt(d.addpt(e.origin, d.mulpt(r.min, e.zoom)), d.addpt(e.origin, d.mulpt(r.max, e.zoom)));
         if (!d.rectclip(&area, d.Rect(0, 0, e.size.x, e.panelY()))) return null;
+        const first = e.point(area.min);
+        const last = e.point(d.subpt(area.max, Pt(1, 1)));
+        const extent = d.addpt(d.subpt(last, first), Pt(1, 1));
+        const native = d.Rpt(area.min, d.addpt(area.min, extent));
+        box(screen, native, colors[e.back]);
         const im = e.canvas.?;
-        var y = area.min.y;
-        while (y < area.max.y) : (y += 1) {
-            var x = area.min.x;
-            while (x < area.max.x) : (x += 1) {
+        if (e.zoom == 1) {
+            try mem.memimagedraw(screen, native, im, first, null, d.ZP, .SoverD);
+            return area;
+        }
+
+        // zoomdraw passes the source through an image of its own channel
+        // before converting to screen pixels. This matters for indexed
+        // alpha images whose palette field is ignored on write.
+        var tile = try Image.init(e.a, native, im.chan);
+        defer tile.deinit();
+        try mem.memimagedraw(tile, native, im, first, null, d.ZP, .SoverD);
+        try mem.memimagedraw(screen, native, tile, native.min, null, d.ZP, .SoverD);
+
+        // Expand the converted rectangle in place from the far corner.
+        // Mapping both clipped edges retains partial zoom cells.
+        var y = area.max.y;
+        while (y > area.min.y) {
+            y -= 1;
+            var x = area.max.x;
+            while (x > area.min.x) {
+                x -= 1;
                 const p = Pt(x, y);
-                screen.put(p, e.displayPixel(im, e.point(p)));
+                const q = d.addpt(area.min, d.subpt(e.point(p), first));
+                screen.put(p, screen.pixel(q));
             }
         }
         return area;
@@ -342,15 +369,12 @@ const Editor = struct {
         const split: usize = @intCast(@max(0, e.brushStart()));
         const top: usize = @intCast(@max(0, e.panelY()));
         const w: usize = @intCast(e.size.x);
-        for (0..@intCast(e.size.y)) |row| for (0..w) |col| {
+        screen.fill((colors[e.back] << 8) | 255);
+        if (e.canvas) |im| _ = try e.presentSegment(screen, im.r);
+        for (top..@intCast(e.size.y)) |row| for (0..w) |col| {
             const p = Pt(@intCast(col), @intCast(row));
             var value = colors[e.back];
-            if (row < top) {
-                if (e.canvas) |im| {
-                    const q = e.point(p);
-                    if (d.ptinrect(q, im.r)) value = e.displayPixel(im, q);
-                }
-            } else if (col < split) {
+            if (col < split) {
                 const index = ((col + 1) * colors.len - 1) / split;
                 if (index != e.ink or p.y >= e.panelY() + cell / 3) value = colors[index];
             } else if (p.x >= e.size.x - cell and (e.brush != 10 or p.y >= e.panelY() + cell / 3)) value = colors[e.ink];
@@ -540,15 +564,6 @@ const Entry = struct {
         }
         return .edit;
     }
-    fn box(im: Image, area: d.Rectangle, color: u32) void {
-        var r = area;
-        if (!d.rectclip(&r, im.r)) return;
-        var y = r.min.y;
-        while (y < r.max.y) : (y += 1) {
-            var x = r.min.x;
-            while (x < r.max.x) : (x += 1) im.put(Pt(x, y), color);
-        }
-    }
     fn bounds(e: *Entry, font: *Font, screen: d.Rectangle) !d.Rectangle {
         const w = try font.stringWidth(e.message orelse "Cmd ") + try font.stringWidth(e.buf[0..e.n]) + 8;
         const h = font.height + 8;
@@ -697,7 +712,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, arg
                 dirty = try editor.mouse(Pt(m.x, m.y), m.buttons);
                 if (editor.segment) |r| {
                     dirty = false;
-                    const area = editor.presentSegment(screen, r) orelse continue;
+                    const area = try editor.presentSegment(screen, r) orelse continue;
                     if (@import("builtin").os.tag == .windows) {
                         try win.presentRows(screen, @intCast(area.min.y), @intCast(d.Dy(area)));
                     } else try win.present(screen);
@@ -892,7 +907,7 @@ test "incremental drag frames match a full redraw across zoom, edges and palette
         try e.present(actual);
         for ([_]Point{ Pt(54, 29), Pt(71, 43), Pt(67, 58), Pt(41, 68), Pt(-8, 87), Pt(-35, 99), Pt(130, -9) }) |p| {
             try t.expect(try e.mouse(p, 1));
-            if (e.presentSegment(actual, e.segment.?)) |r| {
+            if (try e.presentSegment(actual, e.segment.?)) |r| {
                 try t.expect(r.min.y >= 0 and r.max.y <= e.panelY());
             }
             try e.present(expected);
@@ -972,7 +987,7 @@ test "zoomed transparent canvas uses the background for full and incremental red
     for ([_]bool{ false, true }) |partial| {
         screen.fill(0x000000ff);
         if (partial) {
-            _ = e.presentSegment(screen, r);
+            _ = try e.presentSegment(screen, r);
         } else try e.present(screen);
         try t.expectEqual(colors[e.back], screen.pixel(Pt(30, 14)));
         // libmemdraw SoverD of premultiplied 0x40201080 on 0x70a4b2ff.
@@ -1119,5 +1134,37 @@ test "flood limits the RGB24 scanline even for packed destinations" {
         im.fill(0xffffffff);
         try flood(t.allocator, im, Pt(1300, 6), 0);
         try t.expectEqual(@as(u32, if (w == 2666) 0 else 3), im.pixel(Pt(1300, 6)));
+    }
+}
+
+test "paint finite canvas scanline conversion matches native and zoomed C display colors" {
+    const t = std.testing;
+    for ([_]struct { Str, u32, u32, u32 }{
+        .{ "r8", 0x40, 0x404040, 0x404040 },
+        .{ "a8", 0x80, 0xffffff, 0xffffff },
+        .{ "m8a8", 0x21ff, 0x00eeee, 0 },
+        .{ "k4a4", 0x48, 0xbbbbbb, 0xbbbbbb },
+        .{ "r8g8b8a8", 0x32280a80, 0xb1a789, 0xb1a789 },
+    }) |case| {
+        var e = Editor{ .a = t.allocator, .size = Pt(64, 60) };
+        defer e.deinit();
+        e.canvas = try Image.init(t.allocator, d.Rect(-3, 6, 3, 9), d.strtochan(case[0]));
+        const im = e.canvas.?;
+        const pt = Pt(0, 7);
+        im.put(pt, case[1]);
+        e.center();
+        e.last = e.middle();
+        var screen = try Image.init(t.allocator, d.Rpt(d.ZP, e.size), d.XRGB32);
+        defer screen.deinit();
+        try e.present(screen);
+        try t.expectEqual(case[2], screen.pixel(e.last));
+        e.setZoom(4);
+        try e.present(screen);
+        const corner = d.addpt(e.last, Pt(3, 3));
+        try t.expectEqual(case[3], screen.pixel(corner));
+        screen.put(corner, 0x123456);
+        _ = try e.presentSegment(screen, d.Rpt(pt, d.addpt(pt, Pt(1, 1))));
+        try t.expectEqual(case[3], screen.pixel(corner));
+        try t.expectEqual(case[1], im.pixel(pt));
     }
 }
