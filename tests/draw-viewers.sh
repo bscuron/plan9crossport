@@ -12,6 +12,7 @@ server=$!
 cat >"$tmp/probe.c" <<'C'
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <X11/extensions/XTest.h>
 #include <stdio.h>
 #include <unistd.h>
 
@@ -97,23 +98,25 @@ int main(int argc, char **argv){
     if(argc>1){
         if(!capture(d,w,530,334,1)) return 3;
     }else if(!capture(d,w,240,200,0) || !capture(d,w,201,301,0)) return 4;
-    XEvent e={0};
-    e.xbutton.type=ButtonPress;
-    e.xbutton.button=3;
-    e.xbutton.window=w;
-    e.xbutton.x=100;
-    e.xbutton.y=100;
-    XSendEvent(d,w,False,ButtonPressMask,&e);
+    XWarpPointer(d,None,w,0,0,0,0,100,100);
+    XTestFakeButtonEvent(d,3,True,CurrentTime);
     XSync(d,False);
-    usleep(150000);
-    e.xbutton.type=ButtonRelease;
-    e.xbutton.state=Button3Mask;
-    XSendEvent(d,w,False,ButtonReleaseMask,&e);
+    usleep(200000);
+    XImage *menu=XGetImage(d,w,30,70,140,60,AllPlanes,ZPixmap);
+    for(int y=0;y<60;y++)
+        for(int x=0;x<140;x++){
+            unsigned long pixel=XGetPixel(menu,x,y);
+            putchar(pixel>>16);
+            putchar(pixel>>8);
+            putchar(pixel);
+        }
+    XDestroyImage(menu);
+    XTestFakeButtonEvent(d,3,False,CurrentTime);
     XSync(d,False);
     return 0;
 }
 C
-cc -I/usr/X11R6/include "$tmp/probe.c" -L/usr/X11R6/lib -lX11 -o "$tmp/probe"
+cc -I/usr/X11R6/include "$tmp/probe.c" -L/usr/X11R6/lib -lXtst -lX11 -o "$tmp/probe"
 export PLAN9=${PLAN9:-$(cd ../plan9port && pwd)}
 PATH="$PLAN9/bin:$PATH" PLAN9_DISPLAY=x11 python3 - "${NINE:-zig-out/bin/9}" "$tmp/probe" <<'PY'
 import os, pathlib, subprocess, sys, time, tempfile
