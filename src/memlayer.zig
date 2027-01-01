@@ -309,8 +309,19 @@ pub const Screen = struct {
     }
     // memload on an aligned clear window bypasses drawing clips.
     pub fn loaded(s: *Screen, l: *Layer, area: R) ?R {
-        if (!l.clear or !draw.rectinrect(l.screenr, s.image.r)) return null;
         if (l.delta().x & @as(i32, 7 / l.image.depth) != 0) return null;
+        if (!l.clear) {
+            // Aligned raw and compressed loads write directly to the
+            // saved image, even beyond the current screen clip.
+            if (l.refresh == null) {
+                if (l.saved) |saved| {
+                    const dest = draw.rectaddpt(area, draw.subpt(saved.r.min, l.image.r.min));
+                    copy(saved, dest, l.image, area.min);
+                }
+            }
+            return null;
+        }
+        if (!draw.rectinrect(l.screenr, s.image.r)) return null;
         const physical = draw.rectaddpt(area, l.delta());
         copy(s.image, physical, l.image, area.min);
         return physical;
