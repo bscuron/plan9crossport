@@ -1158,7 +1158,11 @@ pub fn memarc(dst: Image, center: P, axis_x: i32, axis_y: i32, t: i32, src: Imag
     try memfillpoly(wedge, points[0 .. n + 1], -1, white, draw.ZP, .S);
     var mask = try Image.init(dst.a, bounds, draw.GREY1);
     defer mask.deinit();
-    try memellipse(mask, draw.ZP, a, b, t, wedge, draw.ZP, .S);
+    // arc.c finishes the ellipse before intersecting it with the
+    // wedge. Using the wedge as a brush source can select the aligned
+    // GREY1 copy path, leaving pixels behind at overlapping cap corners.
+    try memellipse(mask, draw.ZP, a, b, t, white, draw.ZP, .S);
+    for (mask.data, wedge.data) |*byte, bits| byte.* &= bits;
     try memimagedraw(dst, draw.rectaddpt(bounds, center), src, wrappedAdd(sp, bounds.min), mask, bounds.min, op);
 }
 
@@ -1484,6 +1488,31 @@ test "clipped arcs preserve the full wedge's first scanline" {
             try std.testing.expectEqual(@as(u32, if (sweep > 0) 8 else 123), dst.pixel(draw.Pt(q + 4, q + 2)));
             try std.testing.expectEqual(expected, std.hash.Crc32.hash(dst.data));
         }
+    }
+}
+
+test "brushed arc caps finish before the wedge clips the ellipse" {
+    const a = std.testing.allocator;
+    var dst = try Image.init(a, draw.Rect(-24, -24, 24, 24), draw.GREY8);
+    defer dst.deinit();
+    var src = try Image.init(a, draw.Rect(0, 0, 1, 1), draw.GREY1);
+    defer src.deinit();
+    src.repl = true;
+    src.clipr = dst.r;
+    src.fill(0xffffffff);
+    // CRCs from C memarc, including horizontal and vertical degeneracies.
+    const cases = [_]struct { i32, i32, i32, i32, i32, u32 }{
+        .{ 7, 3, 3, 263, 214, 0x6ca5691b },
+        .{ 17, 4, 1, 306, 240, 0x5ea9d739 },
+        .{ 3, 12, 4, 190, -230, 0xb67bf2ef },
+        .{ 0, 6, 7, 98, 354, 0x4d41b3ad },
+        .{ 9, 0, 1, 169, 269, 0x3c8ff5d4 },
+    };
+    for (cases) |case| {
+        const x, const y, const thickness, const start, const sweep, const expected = case;
+        dst.fill(0xff);
+        try memarc(dst, draw.ZP, x, y, thickness, src, draw.ZP, start, sweep, .SoverD);
+        try std.testing.expectEqual(expected, std.hash.Crc32.hash(dst.data));
     }
 }
 
