@@ -245,6 +245,7 @@ test "libdraw named attachment, public screen, stacking and window origins" {
         try t.expectEqual(cache_id, mixed.cache.?.image.id);
     }
     if (env.get("P9_TEST_FONT")) |spec| {
+        try checkSharedAscent(&d);
         try checkEditedSubfont(&d);
         try checkLoadChar(&d);
         try checkManualCache(&d);
@@ -254,6 +255,33 @@ test "libdraw named attachment, public screen, stacking and window origins" {
         try checkDefaultSubfonts(&d);
         try checkDisplayFormats(&d, spec);
     }
+}
+
+fn checkSharedAscent(d: *Display) !void {
+    const descriptor = "12 5\n65 66 65 4x6.0000\n";
+    const key = "2*src/font/fixed/4x6.0000";
+    var sf = try d.getSubfont(key);
+    defer sf.deinit();
+    var f = try d.buildFont(descriptor, "2*src/font/fixed/probe.font");
+    defer f.deinit();
+    try t.expectEqual(8, sf.ascent);
+    const before = sf.table['A' * 6 ..][0..6].*;
+    const end = sf.table[sf.count() * 6 + 3];
+    try sf.bits.genDraw(sf.bits.r, try d.constant(true), draw.ZP, null, draw.ZP, .SoverD);
+    try sf.bits.genDraw(draw.Rect(0, 0, 8, 3), try d.constant(false), draw.ZP, null, draw.ZP, .SoverD);
+    try t.expectEqual(8, (try f.measure(.{ .utf8 = "A" }, 1)).x);
+    var ref = (try d.lookupSubfont(key)).?;
+    defer ref.deinit();
+    try t.expectEqual(sf.bits.id, ref.bits.id);
+    try t.expectEqual(5, ref.ascent);
+    try t.expectEqual(5, sf.currentAscent());
+    try t.expectEqual(before[2] -| 3, ref.table['A' * 6 + 2]);
+    try t.expectEqual(before[3] - 3, ref.table['A' * 6 + 3]);
+    try t.expectEqual(end, ref.table[ref.count() * 6 + 3]);
+    var pixels = try mem.Image.init(d.a, draw.Rect(0, 0, 8, 12), draw.GREY1);
+    defer pixels.deinit();
+    try d.unloadImage(ref.bits.id, pixels);
+    for (0..12) |i| try t.expectEqual(@as(u32, if (i < 9) 1 else 0), pixels.pixel(draw.Pt(0, @intCast(i))));
 }
 
 fn checkEditedSubfont(d: *Display) !void {
