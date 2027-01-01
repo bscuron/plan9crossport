@@ -7914,6 +7914,25 @@ test "Acme B2 and B3 sweep from the divider and enter from the partial bottom ro
         try t.expectEqualStrings("5 7 0 2 βt\n", w.events.items[2..]);
         w.events.clearRetainingCapacity();
     }
+
+    // xselect stays in the visible frame even if a sweep is held
+    // beyond the scrollbar for several primary-selection scroll ticks.
+    const line = "αβ\n";
+    w.doc.body.clearRetainingCapacity();
+    for (0..100) |_| try w.doc.body.appendSlice(a, line);
+    const origin = 10 * line.len;
+    w.origin = origin;
+    const rows: usize = @intCast(@divTrunc(draw.Dy(body), font.height));
+    for ([_]u32{ 2, 4 }) |button| {
+        for ([_]i32{ body.min.y - 1, body.max.y + 1 }, [_]usize{ origin, origin + rows * line.len }) |edge, endpoint| {
+            try v.mouse(.{ .x = body.min.x, .y = y, .buttons = button, .time = 200 });
+            try v.mouse(.{ .x = 4, .y = edge, .buttons = button, .time = 230 });
+            try t.expect(!try v.repeatScroll(670));
+            try t.expectEqual(origin, w.origin);
+            try t.expectEqual(endpoint, v.sweep.?.point);
+            try v.mouse(.{ .x = 4, .y = edge, .buttons = 0, .time = 680 });
+        }
+    }
 }
 
 test "Acme directory B3 prefers a matching filename under the pointer inside a spaced entry" {
