@@ -7451,6 +7451,9 @@ const View = struct {
             // A wheel changes the button mask, ending frselect. Ignore
             // subsequent motion until release, while still allowing chords.
             if (m.buttons & 1 != 0) {
+                // Releasing B1 first bypasses finishClick. Cancel the
+                // pending double-click here for either release order.
+                v.last_click = null;
                 v.chord = true;
                 return;
             }
@@ -8761,6 +8764,16 @@ test "Acme double-click starts at release and a drag is not a first click in any
         try v.mouse(.{ .buttons = 1, .x = x + 60, .y = y, .time = time + 2105 });
         try t.expect(dot.start == pos and dot.end > pos);
         try v.mouse(.{ .buttons = 0, .x = x + 60, .y = y, .time = time + 2106 });
+
+        // A wheel tick interrupts the second click. Releasing B1
+        // before the wheel must also discard the earlier click.
+        for ([_]u32{ 16, 1 }, [_]u32{ 2200, 2800 }) |held, offset| {
+            for ([_]u32{ 1, 0, 1, 17, held, 0, 1, 0 }, 0..) |buttons, j| {
+                const px = if (j < 2) x + 30 else x;
+                try v.mouse(.{ .buttons = buttons, .x = px, .y = y, .time = time + offset + @as(u32, @intCast(j)) });
+            }
+            try t.expectEqual(Range{ .start = pos, .end = pos }, dot.*);
+        }
     }
 }
 
