@@ -7044,18 +7044,28 @@ const View = struct {
         break :blk shape;
     };
     fn beginDrag(v: *View, i: usize, m: XWindow.Mouse) bool {
-        if (m.buttons != 1 and m.buttons != 2 and m.buttons != 4) return false;
         const pane_rect = v.pane(i);
         if (m.x < pane_rect.min.x or m.x >= pane_rect.min.x + v.scroll_width or m.y < pane_rect.min.y) return false;
-        const start = draw.Pt(m.x, m.y);
-        if (m.y < v.bodyTop(i)) {
-            v.drag = .{ .band = .column, .id = 0, .column = i, .button = m.buttons, .start = start };
-        } else {
+        const file = if (m.y < v.bodyTop(i)) null else blk: {
             const w = v.paneWindow(i, m.y) orelse return false;
             const top = v.slot(i, w).min.y;
             if (m.y < top or m.y >= top + v.fileHeight(w) - 1) return false;
-            v.drag = .{ .band = .file, .id = w.id, .column = i, .button = m.buttons, .start = start };
+            break :blk w;
+        };
+        // mousethread dispatches a tag square only for a single button.
+        // Recheck the target on movement or release of the extra buttons.
+        if (m.buttons != 1 and m.buttons != 2 and m.buttons != 4) {
+            v.empty_press = true;
+            return true;
         }
+        v.drag = .{
+            .band = if (file != null) .file else .column,
+            .id = if (file) |w| w.id else 0,
+            .column = i,
+            .button = m.buttons,
+            .start = draw.Pt(m.x, m.y),
+        };
+        v.client_column = v.columnAt(i);
         v.saved_pointer = null;
         return true;
     }
@@ -7783,7 +7793,7 @@ const View = struct {
         }
         v.leaveTyping(draw.Pt(event.x, event.y));
         v.pointer = draw.Pt(event.x, event.y);
-        if (v.host.log_readers != 0 and v.buttons == 0) {
+        if (v.host.log_readers != 0 and (v.buttons == 0 or v.empty_press)) {
             const entered = blk: {
                 if (v.ncol == 0 or !draw.ptinrect(v.pointer.?, v.target.r)) break :blk null;
                 const col = v.hitColumn(event.x);
@@ -7894,7 +7904,8 @@ const View = struct {
         if (pressed & 6 != 0 and m.buttons & 1 == 0) v.sweep_press = m;
         if (m.y < v.headerHeight(0) and v.anchor == null) {
             if (pressed & 7 != 0) {
-                if (m.y >= v.headerHeight(0) - v.divider) {
+                // The row has a scroll rectangle but no drag operation.
+                if (m.x < v.target.r.min.x + v.scroll_width or m.y >= v.headerHeight(0) - v.divider) {
                     v.empty_press = true;
                     return;
                 }
@@ -7912,10 +7923,7 @@ const View = struct {
             v.empty_press = true;
             return;
         }
-        if (pressed != 0 and v.beginDrag(i, m)) {
-            v.client_column = v.columnAt(i);
-            return;
-        }
+        if (pressed != 0 and v.beginDrag(i, m)) return;
         if (pressed != 0 and m.y >= v.headerHeight(0)) {
             const hit = if (m.y < v.bodyTop(i)) v.paneWindow(i, m.y) else v.fileAt(i, draw.Pt(m.x, m.y));
             if (hit) |pane_window| {
@@ -9265,6 +9273,51 @@ test "Acme double-click starts at release and a drag is not a first click in any
                 try v.mouse(.{ .buttons = buttons, .x = px, .y = y, .time = time + offset + @as(u32, @intCast(j)) });
             }
             try t.expectEqual(Range{ .start = pos, .end = pos }, dot.*);
+        }
+    }
+}
+
+test "Acme waits for a usable button over tag squares and the row gutter" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", "*default*");
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    try w.doc.body.appendSlice(a, "Tab more");
+    h.log_readers = 1;
+    w.readers = 1;
+    const y = v.bodyArea(0, w).min.y + 4;
+    const x = v.text_gutter + 1;
+    for ([_]u32{ 1, 2, 4 }) |button| {
+        try v.mouse(.{ .x = 3, .y = 4, .buttons = button, .time = 1 });
+        try t.expect(v.empty_press and v.header_sweep == null and !v.tagging);
+        try v.mouse(.{ .x = x, .y = y, .buttons = button, .time = 2 });
+        try v.mouse(.{ .x = x + 27, .y = y, .buttons = button, .time = 3 });
+        if (button == 1) {
+            try t.expectEqual(Range{ .start = 0, .end = 3 }, w.dot);
+        } else {
+            try t.expectEqual(button == 4, v.sweep.?.lookup);
+            try t.expectEqual(Range{ .start = 0, .end = 3 }, v.sweep.?.range());
+        }
+        try v.mouse(.{ .x = x + 27, .y = y, .buttons = 0, .time = 5 });
+    }
+    try t.expectEqualStrings("MX0 3 1 3 Tab\nML0 3 0 3 Tab\n", w.events.items);
+    try t.expectEqual(3, h.log_entries.items.len);
+    for (h.log_entries.items) |entry| try t.expectEqualStrings("1 focus \n", entry.text);
+    for ([_]View.Band{ .column, .file }) |band| {
+        const top = v.area(0, band, w).min.y + 4;
+        for ([_]u32{ 1, 2, 4 }) |button| {
+            try v.mouse(.{ .x = 3, .y = top, .buttons = 7, .time = 10 });
+            try t.expect(v.empty_press and v.drag == null);
+            try v.mouse(.{ .x = 3, .y = top, .buttons = button, .time = 11 });
+            try t.expectEqual(band, v.drag.?.band);
+            try t.expectEqual(button, v.drag.?.button);
+            try v.mouse(.{ .x = 3, .y = top, .buttons = 7, .time = 12 });
+            try v.mouse(.{ .x = 3, .y = top, .buttons = 0, .time = 13 });
         }
     }
 }
