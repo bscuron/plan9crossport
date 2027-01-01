@@ -484,7 +484,14 @@ fn hasPadding(chan: u32) bool {
 }
 /// A simultaneous draw must sample the old pixels even when a mask, source
 /// and destination use the same storage.
-pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, op: Op) !void {
+pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, requested: Op) !void {
+    // memoptdraw copies through the mask regardless of the requested
+    // operator for three bit-aligned, non-replicated GREY1 images.
+    // Clipping shifts all three origins by the same amount.
+    const aligned = dst.chan == draw.GREY1 and source.chan == draw.GREY1 and !source.repl and
+        mask != null and mask.?.chan == draw.GREY1 and !mask.?.repl and
+        (rect.min.x & 7) == (sp.x & 7) and (rect.min.x & 7) == (mp.x & 7);
+    const op: Op = if (aligned) .SoverD else requested;
     var r = rect;
     if ((op == .D and !hasPadding(dst.chan)) or !draw.rectclip(&r, dst.clipr) or !draw.rectclip(&r, dst.r)) return;
     var src = source;
@@ -638,7 +645,7 @@ const Brush = struct {
     }
     fn cap(p: Brush, x: i32, y: i32) !void {
         const delta = draw.Pt(x, y);
-        try stamp(p.dst, draw.addpt(p.center, delta), p.t, p.src, draw.addpt(p.sp, delta), p.op, p.op);
+        try stamp(p.dst, draw.addpt(p.center, delta), p.t, p.src, draw.addpt(p.sp, delta), p.op, .brush);
     }
     fn run(p: Brush, x0: i32, y0: i32, x1: i32, y1: i32) !void {
         if (x1 > x0 + 1) try p.box(x0 + 1, y0 - p.t, x1 - 1, y1 + p.t) else if (y1 > y0 + 1) try p.box(x0 - p.t, y0 + 1, x1 + p.t, y1 - 1);
@@ -673,7 +680,8 @@ const Brush = struct {
 // discend builds a white mask with S. A brushed ellipse instead
 // draws white on a black GREY1 mask with the caller's operator.
 // The whole square participates in composition: S clears its corners.
-fn stamp(dst: Image, center: P, radius: i32, src: Image, sp: P, op: Op, mask_op: Op) !void {
+fn stamp(dst: Image, center: P, radius: i32, src: Image, sp: P, op: Op, kind: enum { disc, brush }) !void {
+    const mask_op: Op = if (kind == .disc) .S else op;
     var bounds = draw.Rect(center.x -| radius, center.y -| radius, center.x +| (radius + 1), center.y +| (radius + 1));
     if (!draw.rectclip(&bounds, dst.r) or !draw.rectclip(&bounds, dst.clipr)) return;
     // For source-over the transparent corners leave dst unchanged.
@@ -686,7 +694,10 @@ fn stamp(dst: Image, center: P, radius: i32, src: Image, sp: P, op: Op, mask_op:
     // destination has ignored bits. Keep the mask in that case.
     const direct = op == .SoverD and !(alphaChannel(src.chan) and hasPadding(dst.chan)) and
         (src.data.ptr != dst.data.ptr or copy_row);
-    var mask = if (direct) null else try Image.init(dst.a, bounds, draw.GREY1);
+    // Line discs start at (0,0), ellipse brushes at (-radius,-radius).
+    // Preserve the original mask alignment after clipping the allocation.
+    const origin = if (kind == .disc) wrappedSub(center, draw.Pt(radius, radius)) else center;
+    var mask = if (direct) null else try Image.init(dst.a, draw.Rpt(wrappedSub(bounds.min, origin), wrappedSub(bounds.max, origin)), draw.GREY1);
     defer if (mask) |*m| m.deinit();
     if (encode(draw.GREY1, composite(0xffffffff, 0xff, 255, mask_op)) != 0) {
         var edge = EllipseEdge.init(radius, radius);
@@ -701,7 +712,7 @@ fn stamp(dst: Image, center: P, radius: i32, src: Image, sp: P, op: Op, mask_op:
                 const right = @min(bounds.max.x, center.x +| (w + 1));
                 if (mask) |m| {
                     var x = left;
-                    while (x < right) : (x += 1) m.put(draw.Pt(x, row), 1);
+                    while (x < right) : (x += 1) m.put(wrappedSub(draw.Pt(x, row), origin), 1);
                 } else if (copy_row) {
                     var x = left;
                     while (x < right) : (x += 1) {
@@ -715,7 +726,7 @@ fn stamp(dst: Image, center: P, radius: i32, src: Image, sp: P, op: Op, mask_op:
             }
         }
     }
-    if (mask) |m| try memimagedraw(dst, bounds, src, draw.addpt(sp, draw.subpt(bounds.min, center)), m, bounds.min, op);
+    if (mask) |m| try memimagedraw(dst, bounds, src, wrappedAdd(sp, wrappedSub(bounds.min, center)), m, m.r.min, op);
 }
 
 const ScanMode = enum { normal, arrow, vertical };
@@ -986,7 +997,7 @@ fn lineEnd(dst: Image, p: P, v: P, style: u32, radius: i32, src: Image, d: P, an
     const tip = wrappedAdd(wrappedAdd(fixed(p), draw.Pt(512, 512)), draw.divpt(v, 2));
     const normal = draw.Pt(v.y, -v.x);
     const half = draw.divpt(draw.mulpt(normal, 2 * radius + 1), 2);
-    if (style & 31 == 1) try stamp(dst, p, radius, src, wrappedAdd(p, d), op, .S);
+    if (style & 31 == 1) try stamp(dst, p, radius, src, wrappedAdd(p, d), op, .disc);
     if (style & 31 != 2) return .{ wrappedAdd(tip, half), wrappedSub(tip, half) };
     const shaft = wrappedSub(tip, draw.mulpt(v, if (style == 2) 8 else @intCast((style >> 5) & 511)));
     const back = wrappedSub(tip, draw.mulpt(v, if (style == 2) 10 else @intCast((style >> 14) & 511)));
@@ -1332,5 +1343,47 @@ test "memfillpoly winding masks and clipped source origins match libmemdraw" {
         for (dst.data, 0..) |*v, i| v.* = @intCast(i % 251);
         try memfillpoly(dst, &clipped, 1, source, draw.Pt(-2, 3), .SoverD);
         try std.testing.expectEqual(crc, std.hash.Crc32.hash(dst.data));
+    }
+}
+
+test "mempoly aligns clipped disc masks like libmemdraw" {
+    var dst = try Image.init(std.testing.allocator, draw.Rect(0, -5, 32, 27), draw.GREY1);
+    defer dst.deinit();
+    dst.clipr = draw.Rect(10, 0, 32, 22);
+    // Only x=11 puts the left edge of the radius-3 joint on a byte
+    // boundary. C's aligned GREY1 copy then takes precedence even for D.
+    for ([_]i32{ 11, 12 }, [_]u32{ 0x1bbc42f5, 0x24650d57 }) |x, expected| {
+        for (dst.data, 0..) |*v, i| v.* = @intCast(i);
+        const path = [_]P{ draw.Pt(5, 4), draw.Pt(x, 14), draw.Pt(21, 4) };
+        try mempoly(dst, &path, 0, 0, 3, dst, draw.Pt(5, 2), .D);
+        try std.testing.expectEqual(expected, std.hash.Crc32.hash(dst.data));
+    }
+}
+
+test "mempoly repeats translucent joints and preserves outer caps like libmemdraw" {
+    var dst = try Image.init(std.testing.allocator, draw.Rect(-4, -5, 36, 27), draw.RGBA32);
+    defer dst.deinit();
+    dst.clipr = draw.Rect(0, 0, 32, 22);
+    var src = try Image.init(std.testing.allocator, draw.Rect(0, 0, 8, 5), draw.RGBA32);
+    defer src.deinit();
+    for (src.data, 0..) |*v, i| v.* = if (i % 4 == 0) 180 else @intCast(i + 1);
+    src.repl = true;
+    src.clipr = draw.Rect(-50000000, -50000000, 50000000, 50000000);
+    const repeated = [_]P{ draw.Pt(6, 7), draw.Pt(6, 7), draw.Pt(16, 7), draw.Pt(16, 7), draw.Pt(16, 16), draw.Pt(27, 5), draw.Pt(27, 5) };
+    const closed = [_]P{ draw.Pt(7, 3), draw.Pt(22, 14), draw.Pt(2, 16), draw.Pt(7, 3) };
+    const arrow = 2 | (7 << 5) | (11 << 14) | (6 << 23);
+    const cases = [_]struct { u32, u32, i32, Op, u32, u32 }{
+        .{ 0, 0, 1, .SoverD, 0x1bcf2ab2, 0xb67fe953 },
+        .{ 1, 1, 2, .SoverD, 0x40f01d5e, 0xfa3303ba },
+        .{ 2, arrow, 3, .SoverD, 0x2b76b4d8, 0xde601746 },
+        .{ arrow, 2, 0, .S, 0xfb174779, 0x5eb2bf2d },
+    };
+    for (cases) |case| {
+        const first, const last, const radius, const op, const a, const b = case;
+        for ([_][]const P{ &repeated, &closed }, [_]u32{ a, b }) |path, expected| {
+            for (dst.data, 0..) |*v, i| v.* = if (i % 4 == 0) 200 else @intCast(i % 197);
+            try mempoly(dst, path, first, last, radius, src, draw.Pt(2, 2), op);
+            try std.testing.expectEqual(expected, std.hash.Crc32.hash(dst.data));
+        }
     }
 }
