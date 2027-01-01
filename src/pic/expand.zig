@@ -214,6 +214,8 @@ fn deferredTail(defs: *const Definitions, input: Lexer, word: Str) ?Str {
     return if (mentions(defs, first, actions) or mentions(defs, second, actions)) end.rest else null;
 }
 
+const ThruRow = struct { text: Str, line: usize };
+
 pub const Definitions = struct {
     trace: ?*mapping.Trace = null,
     events: ?*Events = null,
@@ -223,7 +225,11 @@ pub const Definitions = struct {
     pause: ?struct {
         offset: usize,
         tail: Str,
-        file: ?struct { origin: mapping.Origin, line: usize } = null,
+        stream: ?struct {
+            origin: mapping.Origin,
+            return_line: ?usize,
+            rows: []const ThruRow = &.{},
+        } = null,
         // Finish post-conditional text from the innermost macro first.
         calls: std.ArrayList(struct { rest: Str, args: bool, following: Str }) = .empty,
     } = null,
@@ -347,8 +353,12 @@ pub const Definitions = struct {
                         self.source = .{ .out = loc.out, .file = path, .line = 1 };
                     }
                 }
+                const defer_stream = frame.can_pause and parent != null and mentions(self, template orelse data, &.{ "then", "do", "copy", "include" });
+                var rows: std.ArrayList(ThruRow) = .empty;
+                var row_line: usize = if (file != null) 1 else if (parent) |loc| loc.line + std.mem.countScalar(u8, input[0..resume_at], '\n') else 1;
                 if (template) |text| {
-                    while (data.len != 0) {
+                    var total: usize = 0;
+                    while (data.len != 0) : (row_line += 1) {
                         const end = std.mem.findScalar(u8, data, '\n') orelse data.len;
                         const line = data[0..end];
                         const after = data.len - end;
@@ -356,8 +366,19 @@ pub const Definitions = struct {
                         var args: [32]Str = undefined;
                         const n = try thruFields(a, line, &args);
                         if (n == 0) continue;
-                        if (until) |stop| if (std.mem.eql(u8, args[0], stop)) break;
+                        if (until) |stop| if (std.mem.eql(u8, args[0], stop)) {
+                            row_line += 1;
+                            break;
+                        };
                         const sub = try substitute(a, text, args[0..n], null);
+                        if (defer_stream) {
+                            // Substitute fields now, but let grap evaluate each
+                            // row's branches before expanding the following row.
+                            total += sub.len + 1;
+                            if (total > 64 * 1024 * 1024) return error.ExpansionLimit;
+                            try rows.append(a, .{ .text = sub, .line = row_line });
+                            continue;
+                        }
                         const row = if (self.trace) |trace| if (child) |loc| try trace.replace(a, base + result.items.len, loc, loc.input.len -| after) else null else null;
                         try result.appendSlice(a, try self.expandAt(io, a, sub, depth + 1, base + result.items.len, child, &.{}, null));
                         if (row) |event| self.trace.?.changes.items[event].replacement_end = base + result.items.len;
@@ -365,22 +386,28 @@ pub const Definitions = struct {
                         if (result.items.len > 64 * 1024 * 1024) return error.ExpansionLimit;
                     }
                 }
+                if (defer_stream) {
+                    // After "until", resume scanning the rest of a copied
+                    // file as grap statements. Inline data resumes the caller.
+                    var stream = child.?;
+                    stream.first = row_line;
+                    stream.input = if (file != null) data else "";
+                    if (file == null) l.rest = data;
+                    self.pause = .{
+                        .offset = start,
+                        .tail = l.rest,
+                        .stream = .{
+                            .origin = stream,
+                            .return_line = if (file != null) parent.?.line + std.mem.countScalar(u8, input[0 .. input.len - before.len], '\n') else null,
+                            .rows = rows.items,
+                        },
+                    };
+                    break;
+                }
                 if (file == null) {
                     l.rest = data;
                     if (self.trace) |trace| if (origin) |loc| try trace.record(a, base + result.items.len, loc, input.len - data.len, null);
                 } else if (data.len != 0) {
-                    // Grap scans a copied file as a new input stream. Run
-                    // controls before resuming the outer file, so its macros
-                    // see only definitions installed by the selected arms.
-                    if (frame.can_pause and parent != null and template == null and mentions(self, data, &.{ "then", "do", "copy", "include" })) {
-                        const line = parent.?.line + std.mem.countScalar(u8, input[0 .. input.len - before.len], '\n');
-                        self.pause = .{
-                            .offset = start,
-                            .tail = l.rest,
-                            .file = .{ .origin = child.?, .line = line },
-                        };
-                        break;
-                    }
                     // Whole-file expansion keeps multiline definitions together.
                     try result.appendSlice(a, try self.expandAt(io, a, data, depth + 1, start, child, &.{}, null));
                     if (!std.mem.endsWith(u8, data, "\n")) try result.append(a, '\n');
