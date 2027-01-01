@@ -9055,6 +9055,26 @@ test "Acme Edit cross-file move accepts numerically overlapping rune addresses" 
     try t.expectEqualStrings("Ω!\n", two.doc.body.items);
 }
 
+test "Acme Edit file loops bind grouped substitutions once across windows" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const a = try h.create("one");
+    const b = try h.create("two");
+    for ([_]*Window{ a, b }) |w| try w.doc.body.appendSlice(h.a, "one\ntwo\n");
+    try v.editCommand(a, "X/one|two/1g//2s/two/Ω/");
+    for ([_]*Window{ a, b }) |w| try t.expectEqualStrings("one\nΩ\n", w.doc.body.items);
+    try a.history(&h, false);
+    try v.editCommand(a, "X/one|two/{1s//α/\n2s/two/β/\n}");
+    for ([_]*Window{ a, b }) |w| try t.expectEqualStrings("α\nβ\n", w.doc.body.items);
+    try t.expectEqualStrings("two", h.edit_pattern.items);
+    try v.editCommand(a, "Y/skip/{1g/missing/s/α/X/\n1s//λ/\n}");
+    for ([_]*Window{ a, b }) |w| try t.expectEqualStrings("λ\nβ\n", w.doc.body.items);
+    try v.editCommand(a, "X/missing/ ,s/unseen/z/");
+    try t.expectEqualStrings("unseen", h.edit_pattern.items);
+}
+
 test "Acme Edit X and Y validate filters and reject nested file loops" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };

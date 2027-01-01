@@ -1082,12 +1082,14 @@ fn continuation(a: Alloc, line: Str) !Continuation {
 const AcmePatterns = struct {
     last: Str,
     closing: bool = false,
+    file_loop: bool = false,
+    reuses: usize = 0,
     fn read(self: *AcmePatterns, a: Alloc, p: *Parser, delim: Str) !void {
         const pattern = try p.field(a, delim, .pattern);
         if (pattern.len != 0) {
             self.last = pattern;
             self.closing = false;
-        }
+        } else self.reuses += 1;
     }
 };
 // In Acme the first member may immediately follow the opening brace.
@@ -1134,6 +1136,7 @@ fn acmeContinuation(a: Alloc, line: Str, end: *usize, patterns: *AcmePatterns) !
             'm', 't' => can_close = false,
             'x', 'X', 'y', 'Y', 'g', 'v', 's' => |cmd| {
                 can_close = false;
+                if (cmd == 'X' or cmd == 'Y') patterns.file_loop = true;
                 if (cmd == 's') _ = try p.num(1);
                 if ((cmd == 'x' or cmd == 'X') and std.ascii.isWhitespace(p.peek())) continue;
                 p.skip();
@@ -1178,9 +1181,10 @@ fn readCommandFrom(a: Alloc, r: *Io.Reader, depth: usize, patterns: ?*AcmePatter
                 continue;
             }
             after_member = true;
-            // A skipped nested group still contributes its closing
-            // pattern to the next member. Store it outside the command.
-            if (previous.closing) try script.writer.print("@{d}:{s}", .{ previous.last.len, previous.last });
+            // getregexp binds empty patterns during parsing, including
+            // after skipped commands. Keep that binding on each replay.
+            if (patterns) |state| if (state.reuses != previous.reuses)
+                try script.writer.print("@{d}:{s}", .{ previous.last.len, previous.last });
             try script.writer.print("{d}:", .{part.len});
             try script.writer.writeAll(part);
         }
@@ -1398,10 +1402,14 @@ const Menu = struct {
         } else null;
         defer if (filter) |*r| r.deinit();
         p.skip();
+        const loop_pattern = m.last_pattern;
         for (m.files.items) |e| {
             if (e.acme_edit and filter == null and e.name.len == 0) continue;
             if (filter) |*r| if ((try m.matches(e, r)) != (op == 'X')) continue;
             m.load(e);
+            // Every target executes the same parsed command, even if
+            // the previous target's substitution set another pattern.
+            if (acme) m.last_pattern = loop_pattern;
             try group.run(e, if (p.s.len == 0) "f" else p.s);
         }
     }
@@ -1689,7 +1697,8 @@ pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script:
     while (true) {
         var patterns = AcmePatterns{ .last = menu.last_pattern };
         const cmd = try readCommandFrom(arena, &reader, 0, &patterns, null) orelse break;
-        defer if (patterns.closing) {
+        // File loop bodies are parsed even when no window matches.
+        defer if (patterns.closing or patterns.file_loop) {
             menu.last_pattern = patterns.last;
         };
         const current = menu.current.?;
