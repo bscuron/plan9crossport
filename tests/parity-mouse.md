@@ -64,3 +64,17 @@ Dragging through 42 to 18 selected `abc wat`. The port previously kept
 the whole word on either drag. These selections now match. In a tag
 named `abc-watermelon-xyz`, dragging from (72,40) through 114 to 145
 and typing k resulted in `abc-wakxyz` in both editors.
+
+### Sweep and chord checks
+
+The pinned Acme text selection routines sample a secondary sweep when
+the button combination first changes. A button 2 sweep followed by 1
+and then 3 still executes with an argument. The highlight clears before
+the last release. The short-click check requires both elapsed time below
+2 ms and movement below four pixels on each axis. A short sweep can
+cross a character boundary even with this small displacement.
+
+For upward body drags, libframe keeps the pointer column within one row
+above the frame. Regression tests also cover dragging back toward the end
+of a file when the selection started there. The selection and chord tests
+live in `src/acmefs.zig`.
