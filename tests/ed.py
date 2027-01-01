@@ -104,3 +104,14 @@ with tempfile.TemporaryDirectory() as tmp:
 
     for n in (1020, 1021, 1022, 1023):
         check(b"a\na\n.\ns/a/" + b"x" * n + more + b"=/\n=\nQ\n")
+
+    # Numbered substitutions can count an empty match more than once.
+    # Later matches see any new beginning of line created by dosub.
+    for command in (
+        b"s2/^/X/", b"s2/$/X/", b"s3/x*/X/g", b"s3/a*/X/g", b"s2/a/X/g",
+        b"s/^a//g", b"s/^a/" + more + b"/g", b"s/a|^b//g", b"s/a|^b/X/g",
+        b"s/a|^b/" + more + b"/g", b"s/^(.)/\\1" + more + b"/g",
+        b"s/^./_/g", b"s/^//g", b"s2/b*/X/g",
+    ):
+        check(b"a\naaba\n.\n" + command + b"\n,n\nw dest\nQ\n")
+    check("a\n日月星\n.\ns/^(.)/\\1\\\n/g\n,n\nw dest\nQ\n".encode())
