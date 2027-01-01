@@ -569,13 +569,38 @@ pub const FileSearch = struct {
     }
 
     pub fn nextValueOwned(s: *FileSearch, a: Alloc, attr: Str) !?Str {
-        const value = try s.nextValue(attr) orelse return null;
-        return try a.dupe(u8, value);
+        return s.nextValueWithEntryOwned(a, attr, null);
+    }
+
+    /// File-backed ndbgetvalue. The full value and optional entry are
+    /// independent copies in the caller's arena, even on a cache hit.
+    pub fn nextValueWithEntryOwned(s: *FileSearch, arena: Alloc, attr: Str, found: ?*?Entry) !?Str {
+        if (found) |entry| entry.* = null;
+        const hit = try s.nextBinding(attr) orelse return null;
+        const value = try arena.dupe(u8, hit.value);
+        if (found) |entry| entry.* = try hit.entry.clone(arena);
+        return value;
+    }
+
+    /// File-backed ndbgetval. Only the optional buffer is truncated.
+    pub fn nextValOwned(s: *FileSearch, arena: Alloc, attr: Str, buf: ?*[Ndbvlen]u8) !?Entry {
+        const hit = try s.nextBinding(attr) orelse {
+            if (buf) |b| b[0] = 0;
+            return null;
+        };
+        const entry = try hit.entry.clone(arena);
+        if (buf) |b| copyValue(b, hit.value);
+        return entry;
     }
 
     pub fn nextValue(s: *FileSearch, attr: Str) !?Str {
+        const hit = try s.nextBinding(attr) orelse return null;
+        return hit.value;
+    }
+
+    fn nextBinding(s: *FileSearch, attr: Str) !?struct { entry: Entry, value: Str } {
         while (try s.next()) |entry| {
-            if (entry.lookup(s.index.?, attr)) |value| return value;
+            if (entry.lookup(s.index.?, attr)) |value| return .{ .entry = entry, .value = value };
         }
         return null;
     }
@@ -1400,4 +1425,40 @@ test "indexed seeks resume past a long line and owned results survive closure" {
     try t.expectEqualStrings("after", after.fields[0].value);
     try t.expectEqual(8220, after.offset);
     try t.expectEqualStrings("hit", value);
+}
+
+test "file ndbgetvalue and ndbgetval return the same entry and preserve continuation" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const long = "00000000000000000000000000000000000000000000000000000000000000000000000000000000";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "db", .data = "sys=a\ntag=default\n tag=" ++ long ++ " sys=a\nsys=a tag=next\n" });
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "db" });
+    var log = Io.Writer.Discarding.init(&.{});
+    const db = try ndbopen(t.io, t.allocator, path, &log.writer);
+    defer ndbclose(db);
+    var matches = db.search("sys", "a", &log.writer);
+    var found: ?Entry = null;
+    const value = (try matches.nextValueWithEntryOwned(a, "tag", &found)).?;
+    try t.expectEqualStrings("sys", found.?.fields[matches.index.?].attr);
+    try t.expectEqualStrings("next", (try matches.next()).?.fields[1].value);
+    var buf: [Ndbvlen]u8 = undefined;
+    matches = db.search("sys", "a", &log.writer);
+    const bounded = (try matches.nextValOwned(a, "tag", &buf)).?;
+    try t.expectEqualStrings(long[0..63], std.mem.sliceTo(&buf, 0));
+    try t.expectEqualStrings("next", (try matches.nextValOwned(a, "tag", null)).?.fields[1].value);
+    matches = db.search("sys", "a", &log.writer);
+    try t.expect(try matches.nextValOwned(a, "missing", &buf) == null);
+    try t.expectEqual(0, buf[0]);
+    var miss = found;
+    try t.expect(try matches.nextValueWithEntryOwned(a, "tag", &miss) == null);
+    try t.expect(miss == null);
+    try ndbreopen(db);
+    try t.expectEqualStrings(long, value);
+    try t.expectEqualStrings("default", found.?.fields[0].value);
+    try t.expectEqualStrings(long, bounded.fields[1].value);
+    try t.expect(value.ptr != found.?.fields[1].value.ptr);
 }
