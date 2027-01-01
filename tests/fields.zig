@@ -408,6 +408,23 @@ test "lib9 GMT, local wall time, date strings and reverse conversions" {
     }
 }
 
+// Run before libip replaces the C formatter's E conversion.
+test "lib9 extended floating precision, significant digit trimming and exponent suffixes" {
+    var expected: [1600]u8 = undefined;
+    var got: [1600]u8 = undefined;
+    for ([_][:0]const u8{ "%.253f", "%.324f", "%+0400.325f", "%-500.400e", "%.1000E", "%.253g", "%.1000G", "%#.325g", "%#.900G" }) |pattern| {
+        for ([_]f64{ 0.0, -0.0, 1.25, -0.0625, 1.23e-5, 1.0e-290, 1.23456789e+265, std.math.floatMax(f64), std.math.inf(f64) }) |value| {
+            const args = [_]p9.format.Arg{.{ .float = value }};
+            for ([_]usize{ 9, 360, 1600 }) |limit| {
+                errdefer std.debug.print("pattern {s}, value {e}, limit {d}\n", .{ pattern, value, limit });
+                const n: usize = @intCast(snprint(&expected, @intCast(limit), pattern, value));
+                const m = try p9.format.snprint(got[0..limit], pattern, &args);
+                try t.expectEqualStrings(expected[0..n], got[0..m]);
+            }
+        }
+    }
+}
+
 test "lib9 format flags, width and precision over typed arguments" {
     var want: [512]u8 = undefined;
     var got: [512]u8 = undefined;

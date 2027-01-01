@@ -175,7 +175,7 @@ fn plan9(value: f64) !Decimal {
     return d;
 }
 
-pub fn renderPlan9(f: Format, buf: *[600]u8, value: f64) !Str {
+pub fn renderPlan9(f: Format, buf: []u8, value: f64) !Str {
     return renderDigits(f, buf, try plan9(value), true);
 }
 
