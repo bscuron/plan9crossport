@@ -67,7 +67,8 @@ int main(int argc, char **argv) {
 """
 
 def exercise(manager, kind=None):
-    with fixture["private_display"](Path(os.environ["PLAN9"]), second=kind == "multinew") as (s, env, cwd):
+    size = "160x96" if kind == "small" else "1280x800"
+    with fixture["private_display"](Path(os.environ["PLAN9"]), second=kind == "multinew", size=size) as (s, env, cwd):
         src = cwd / "hints.c"
         src.write_text(client)
         sp.run(["cc", "-I/usr/X11R6/include", str(src), "-L/usr/X11R6/lib", "-lX11",
@@ -107,6 +108,30 @@ def exercise(manager, kind=None):
             return geom, "IsViewable" in out
 
         try:
+            if kind == "small":
+                rio = run(manager, "-virtuals", "8")
+                time.sleep(.7)
+                def menu(button, x, y):
+                    s.move(x, y)
+                    s.button(button, True)
+                    px, py, child, _ = s.pointer_state()
+                    root = C.c_ulong()
+                    geom = [C.c_int() for _ in range(6)]
+                    assert child and s.x.XGetGeometry(s.display, C.c_ulong(child), C.byref(root),
+                                                       *(C.byref(v) for v in geom))
+                    result = (px, py, *(v.value for v in geom[:4]))
+                    s.move(159 if x < 80 else 0, 95)
+                    s.button(button, False)
+                    return result
+                # Compare the warped pointer and the menu content rectangle.
+                assert menu(3, 0, 0) == (33, 8, 0, 0, 67, 80)
+                assert menu(3, 159, 95) == (126, 24, 93, 16, 67, 80)
+                assert menu(2, 159, 95) == (135, 0, 111, -32, 49, 128)
+                for key in (0xffe1, 0xffe3):
+                    code = s.x.XKeysymToKeycode(s.display, C.c_ulong(key))
+                    s.xt.XTestFakeKeyEvent(s.display, code, 1, C.c_ulong(10))
+                assert menu(2, 60, 40) == (0, 40, -483, 32, 643, 16)
+                return
             if kind == "multinew":
                 s.x.XRootWindow.restype = C.c_ulong
                 roots = [s.x.XRootWindow(s.display, i) for i in range(2)]
@@ -401,5 +426,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("multinew", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
+    for kind in sys.argv[2:] or ("small", "multinew", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)

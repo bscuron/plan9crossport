@@ -71,7 +71,7 @@ pub const Menu = struct {
         return total;
     }
     pub fn add(menu: *Menu, label: Str, action: Action, id: u32) void {
-        if (menu.n == menu.items.len or (menu.n + 1) * menu.row + 4 > menu.w.root_height) return;
+        if (menu.n == menu.items.len or (menu.n + 1) * menu.row > 65535) return;
         const item = &menu.items[menu.n];
         // ImageText8 carries a single-byte character count.
         const len = @min(label.len, item.label.len);
@@ -101,13 +101,15 @@ pub const Menu = struct {
         const index = @min(menu.last[menu.button - 2], menu.n - 1);
         const offset: i32 = @intCast(index * menu.row + menu.row / 2);
         const half = @divTrunc(width, 2);
-        menu.x = std.math.clamp(x - half, 0, @max(0, @as(i32, w.root_width) - width - 4));
-        menu.y = std.math.clamp(y - offset, 0, @max(0, @as(i32, w.root_height) - height - 4));
+        // menuhit fits the contents, excluding the window border.
+        // The right and bottom edges take precedence for oversized menus.
+        menu.x = @min(@max(0, x - half), @as(i32, w.root_width) - width);
+        menu.y = @min(@max(0, y - offset), @as(i32, w.root_height) - height);
         if (menu.x + half != x or menu.y + offset != y) {
-            const point = @as(u32, @intCast(menu.x + half)) | (@as(u32, @intCast(menu.y + offset)) << 16);
+            const point = @as(u32, @intCast(@max(0, menu.x + half))) | (@as(u32, @intCast(@max(0, menu.y + offset))) << 16);
             try w.request(41, 0, &.{ 0, w.root, 0, 0, point }, "");
         }
-        try w.request(12, 0, &.{ w.id, 79, @intCast(menu.x), @intCast(menu.y), menu.width, @intCast(height), 0 }, "");
+        try w.request(12, 0, &.{ w.id, 79, @bitCast(menu.x), @bitCast(menu.y), menu.width, @intCast(height), 0 }, "");
         try w.request(8, 0, &.{w.id}, "");
         try w.request(61, 0, &.{ w.id, 0, 0 }, "");
         for (0..menu.n) |i| try menu.paint(i, false);
@@ -168,4 +170,14 @@ test "menu release outside or below cancels" {
     menu.start(2, 3);
     try std.testing.expectEqual(Action.desktop, menu.items[1].action);
     try std.testing.expectEqual(3, menu.n);
+}
+
+test "desktop menu retains every row on a short screen" {
+    var w: Window = undefined;
+    w.root_height = 96;
+    var menu = Menu{ .w = &w, .row = 16, .ascent = 12, .widths = @splat(9) };
+    menu.start(2, 8);
+    try std.testing.expectEqual(8, menu.n);
+    menu.y = -32;
+    try std.testing.expectEqual(7, menu.hit(20, 92).?);
 }

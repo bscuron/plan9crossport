@@ -134,6 +134,13 @@ synthetic root button 3 from devdraw with CurrentTime. The reference
 kept the text visible. The manager now ignores the bounced press over
 the active client. The full comparison including nested creation and
 hidden-window restoration passed on both managers.
+* X11 small-screen menus. On a 160×96 private display, the `small`
+  probe in `tests/rio-hints.py` opens a menu at each opposite corner.
+  Both managers already placed the top-left menu at (0,0). The bottom
+  right menu appeared at (89,12) in Zig and (93,16) in C. C fits only
+  the contents inside the screen and moves the pointer to (126,24).
+  Both now keep all eight desktop rows starting at y=-32 and position
+  the 643-pixel version string at x=-483, with the pointer on screen.
 * RIO-10, 26 and 27. With the right menu opened at (850,300), the
   reference kept the first row selected at y=311 on the way down and
   the second at y=308 on the way back. One pixel beyond the rightmost
