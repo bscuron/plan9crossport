@@ -31,20 +31,79 @@ pub fn pathError(io: Io, path: []const u8, err: anyerror) anyerror {
     return err;
 }
 
+extern "c" fn strerror(code: c_int) [*:0]const u8;
+
+const native_errors = @import("builtin").link_libc and @import("builtin").os.tag != .windows;
+
+// Preserve host wording for Plan 9's %r. Linux builds without libc and
+// Windows builds use the common POSIX messages without an extra dependency.
+fn reason(comptime code: anytype, fallback: []const u8) []const u8 {
+    if (native_errors) return std.mem.span(strerror(@backingInt(@as(std.c.E, code))));
+    return fallback;
+}
+
 pub fn errorText(err: anyerror) []const u8 {
     return switch (err) {
-        error.FileNotFound => "No such file or directory",
-        error.AccessDenied, error.PermissionDenied => "Permission denied",
-        error.NotDir => "Not a directory",
-        error.IsDir => "Is a directory",
-        error.SymLinkLoop => "Too many levels of symbolic links",
-        error.InputOutput => "Input/output error",
-        error.DiskQuota => "Disk quota exceeded",
-        error.FileTooBig => "File too large",
-        error.NoSpaceLeft => "No space left on device",
-        error.BrokenPipe => "Broken pipe",
+        error.FileNotFound => reason(.NOENT, "No such file or directory"),
+        error.AccessDenied => reason(.ACCES, "Permission denied"),
+        error.PermissionDenied => reason(.PERM, "Operation not permitted"),
+        error.NotDir => reason(.NOTDIR, "Not a directory"),
+        error.IsDir => reason(.ISDIR, "Is a directory"),
+        error.SymLinkLoop => reason(.LOOP, "Too many levels of symbolic links"),
+        error.NameTooLong => reason(.NAMETOOLONG, "File name too long"),
+        error.PathAlreadyExists => reason(.EXIST, "File exists"),
+        error.ReadOnlyFileSystem => reason(.ROFS, "Read-only file system"),
+        error.ProcessFdQuotaExceeded => reason(.MFILE, "Too many open files"),
+        error.SystemFdQuotaExceeded => reason(.NFILE, "Too many open files in system"),
+        error.NotOpenForReading, error.NotOpenForWriting => reason(.BADF, "Bad file descriptor"),
+        // std.Io folds ENODEV and ENXIO together on open. In particular,
+        // opening a Unix socket path on Linux gives ENXIO.
+        error.NoDevice => reason(.NXIO, "No such device or address"),
+        error.NoSuchDevice => reason(.NODEV, "No such device"),
+        error.FileLocksUnsupported, error.OperationNotSupported => reason(.OPNOTSUPP, "Operation not supported"),
+        error.BadPathName => reason(.ILSEQ, "Invalid or incomplete multibyte or wide character"),
+        error.DeviceBusy => reason(.BUSY, "Device or resource busy"),
+        error.FileBusy => reason(.TXTBSY, "Text file busy"),
+        error.InvalidArgument => reason(.INVAL, "Invalid argument"),
+        error.InputOutput => reason(.IO, "Input/output error"),
+        error.DiskQuota => reason(.DQUOT, "Disk quota exceeded"),
+        error.FileTooBig => reason(.FBIG, "File too large"),
+        error.NoSpaceLeft => reason(.NOSPC, "No space left on device"),
+        error.SystemResources, error.OutOfMemory => reason(.NOMEM, "Cannot allocate memory"),
+        error.WouldBlock => reason(.AGAIN, "Resource temporarily unavailable"),
+        error.BrokenPipe => reason(.PIPE, "Broken pipe"),
+        error.SocketUnconnected, error.SocketNotConnected => reason(.NOTCONN, "Transport endpoint is not connected"),
+        error.ConnectionResetByPeer => reason(.CONNRESET, "Connection reset by peer"),
+        error.Interrupted => reason(.INTR, "Interrupted system call"),
+        error.DestinationAddressRequired => reason(.DESTADDRREQ, "Destination address required"),
+        error.ConnectionAborted => reason(.CONNABORTED, "Software caused connection abort"),
+        error.ConnectionRefused => reason(.CONNREFUSED, "Connection refused"),
+        error.NetworkUnreachable => reason(.NETUNREACH, "Network is unreachable"),
+        error.HostUnreachable => reason(.HOSTUNREACH, "No route to host"),
+        error.NoBufferSpace => reason(.NOBUFS, "No buffer space available"),
+        error.Timeout => reason(.TIMEDOUT, "Connection timed out"),
         else => @errorName(err),
     };
+}
+
+test "file and stream diagnostics use system error messages" {
+    const expect = std.testing.expectEqualStrings;
+    if (native_errors) {
+        try expect(std.mem.span(strerror(@backingInt(std.c.E.NXIO))), errorText(error.NoDevice));
+        try expect(std.mem.span(strerror(@backingInt(std.c.E.NAMETOOLONG))), errorText(error.NameTooLong));
+        try expect(std.mem.span(strerror(@backingInt(std.c.E.AGAIN))), errorText(error.WouldBlock));
+        try expect(std.mem.span(strerror(@backingInt(std.c.E.BADF))), errorText(error.NotOpenForWriting));
+        try expect(std.mem.span(strerror(@backingInt(std.c.E.NOTCONN))), errorText(error.SocketNotConnected));
+    } else {
+        try expect("No such device or address", errorText(error.NoDevice));
+        try expect("File name too long", errorText(error.NameTooLong));
+        try expect("Resource temporarily unavailable", errorText(error.WouldBlock));
+        try expect("Bad file descriptor", errorText(error.NotOpenForWriting));
+        try expect("Transport endpoint is not connected", errorText(error.SocketNotConnected));
+    }
+    try expect(errorText(error.NotOpenForWriting), errorText(error.NotOpenForReading));
+    try expect(errorText(error.SocketNotConnected), errorText(error.SocketUnconnected));
+    try expect("FileChanged", errorText(error.FileChanged));
 }
 
 // A write-only file handle excludes directories. Request just the
