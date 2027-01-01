@@ -19,6 +19,7 @@ pub fn Mux(comptime Request: type, comptime Reply: type, comptime Transport: typ
         transport: *Transport,
         slots: []Slot,
         first: u32,
+        active: usize = 1,
         next: usize = 0,
         lock: Io.Mutex = .init,
         write_lock: Io.Mutex = .init,
@@ -55,7 +56,7 @@ pub fn Mux(comptime Request: type, comptime Reply: type, comptime Transport: typ
                 const s = r.slot() catch return;
                 if (s.state == .done) {
                     m.transport.discard(s.reply);
-                    s.state = .free;
+                    m.releaseTag(r.tag - m.first);
                 } else s.state = .abandoned;
                 m.changed.broadcast(m.io);
             }
@@ -66,7 +67,7 @@ pub fn Mux(comptime Request: type, comptime Reply: type, comptime Transport: typ
                 while (true) {
                     const s = try r.slot();
                     if (s.state == .done) {
-                        s.state = .free;
+                        m.releaseTag(r.tag - m.first);
                         m.changed.broadcast(m.io);
                         return s.reply;
                     }
@@ -177,12 +178,16 @@ pub fn Mux(comptime Request: type, comptime Reply: type, comptime Transport: typ
                         s.state = .done;
                         return true;
                     },
-                    .abandoned => s.state = .free,
+                    .abandoned => m.releaseTag(i),
                     else => {},
                 }
             }
             m.transport.discard(reply);
             return true;
+        }
+        fn releaseTag(m: *Self, i: usize) void {
+            m.slots[i].state = .free;
+            m.next = i;
         }
         fn reserve(m: *Self, request: Request) !Rpc {
             try m.lock.lock(m.io);
@@ -190,9 +195,10 @@ pub fn Mux(comptime Request: type, comptime Reply: type, comptime Transport: typ
             while (true) {
                 if (m.failure) |err| return err;
                 var abandoned = false;
-                for (0..m.slots.len) |_| {
-                    const i = m.next;
-                    m.next = (i + 1) % m.slots.len;
+                // gettag starts at the most recently released tag, then
+                // wraps within the active table before growing it.
+                for (0..m.active) |offset| {
+                    const i = (m.next + offset) % m.active;
                     const s = &m.slots[i];
                     if (s.state == .abandoned) abandoned = true;
                     if (s.state != .free) continue;
@@ -210,6 +216,11 @@ pub fn Mux(comptime Request: type, comptime Reply: type, comptime Transport: typ
                     }
                     return .{ .mux = m, .tag = m.first + @as(u32, @intCast(i)), .generation = s.generation };
                 }
+                if (m.active < m.slots.len) {
+                    m.next = m.active;
+                    m.active = @min(m.active *| 2, m.slots.len);
+                    continue;
+                }
                 if (abandoned and !m.dedicated and !m.receiving) {
                     _ = try m.pump(true);
                 } else try m.changed.wait(m.io, &m.lock);
@@ -225,7 +236,7 @@ pub fn Mux(comptime Request: type, comptime Reply: type, comptime Transport: typ
                 defer m.lock.unlock(m.io);
                 const s = &m.slots[r.tag - m.first];
                 if (s.state == .done) m.transport.discard(s.reply);
-                s.state = .free;
+                m.releaseTag(r.tag - m.first);
                 m.changed.broadcast(m.io);
             }
             try m.write_lock.lock(m.io);
@@ -273,7 +284,7 @@ test "mux handles reversed replies, failure, tag reuse and stale handles" {
     try t.expectEqual(11, (try a.finish()).value);
     try t.expectEqual(22, (try b.canFinish()).?.value);
     const c = try m.start(33);
-    try t.expectEqual(a.tag, c.tag);
+    try t.expectEqual(b.tag, c.tag);
     try t.expectError(error.StaleRpc, a.finish());
     try t.expectEqual(33, (try c.finish()).value);
     try t.expectError(error.WriteFailed, m.start(0));
@@ -335,7 +346,12 @@ test "mux workers queue sends, dispatch reversed replies and drain canceled tags
     try peer.replies.putOne(t.io, first);
     try t.expectEqual(41, (try a.finish()).value);
     try t.expectEqual(42, (try b.canFinish()).?.value);
+    // Pinned muxprocs assigns 3 and 4, then reuses 4 after
+    // muxrpccanfinish consumes the replies in request order.
+    try t.expectEqual(3, a.tag);
+    try t.expectEqual(4, b.tag);
     const c = try m.start(43);
+    try t.expectEqual(4, c.tag);
     const d = try m.start(44);
     d.cancel();
     _ = try peer.sent.getOne(t.io);
