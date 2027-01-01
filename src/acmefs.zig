@@ -6539,7 +6539,7 @@ const View = struct {
         const point = v.pointer orelse return v.key(k);
         if (!draw.ptinrect(point, v.target.r)) return;
         if (point.y < v.headerHeight(0)) {
-            if (point.x < v.text_gutter) return;
+            if (point.y >= v.headerHeight(0) - v.divider) return;
             v.focusHeader(0);
         } else {
             if (v.ncol == 0) return;
@@ -6547,14 +6547,22 @@ const View = struct {
             const pane_rect = v.pane(i);
             if (point.x >= pane_rect.max.x) return;
             if (point.y < v.bodyTop(i)) {
-                if (point.x < pane_rect.min.x + v.text_gutter) return;
+                if (point.y >= v.bodyTop(i) - v.divider) return;
                 v.focusHeader(1 + v.columnAt(i));
             } else {
                 const w = v.paneWindow(i, point.y) orelse return;
                 const r = v.slot(i, w);
                 if (!draw.ptinrect(point, r)) return;
-                const tag_hit = point.y < r.min.y + v.fileHeight(w);
-                if (tag_hit and point.x < r.min.x + v.text_gutter) return;
+                // rowtype excludes only the file tag's button. colwhich
+                // gives the line below the tag to the body and excludes
+                // incomplete rows outside the scrollbar.
+                const tag_hit = point.y < r.min.y + v.fileHeight(w) - 1;
+                const over_scroll = point.x < r.min.x + v.scroll_width;
+                if (tag_hit and over_scroll) return;
+                if (!tag_hit and !over_scroll) {
+                    const body = v.bodyArea(i, w);
+                    if (point.y >= body.max.y - @mod(draw.Dy(body), v.bodyFont(w).height)) return;
+                }
                 if (v.focus != w.id) v.activate(w.id);
                 if (tag_hit and (!v.tagging or v.header != null)) {
                     v.cursor = w.tag_dot.end;
@@ -14614,6 +14622,42 @@ test "Acme ownerless row commands highlight on sweep, cancel on B3, and fire onl
         try v.mouse(.{ .buttons = 0, .x = 180, .y = 2, .time = 6 });
         try t.expectEqualStrings(if (cancel) "" else "NoCommandEnvironment", v.warning);
         try t.expectEqual(0, h.windows.items.len);
+    }
+}
+
+test "Acme keyboard distinguishes tag buttons, dividers and the partial bottom row" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    try w.doc.body.appendSlice(a, "hello\n");
+    const Key = struct { x: i32, y: i32, code: u32 };
+    for ([_]Key{
+        .{ .x = 13, .y = 38, .code = 'a' },
+        .{ .x = 3, .y = 38, .code = 'b' },
+        .{ .x = 270, .y = 49, .code = 'c' },
+        .{ .x = 250, .y = 299, .code = 'd' },
+        .{ .x = 3, .y = 299, .code = 'e' },
+        .{ .x = 240, .y = 75, .code = 'f' },
+    }) |k| {
+        v.pointer = draw.Pt(k.x, k.y);
+        try v.typeKey(k.code);
+    }
+    try t.expect(std.mem.endsWith(u8, w.tag.items, " Look a"));
+    try t.expectEqualStrings("cefhello\n", w.doc.body.items);
+    for (0..2) |index| {
+        const y: i32 = if (index == 0) 0 else v.headerHeight(0);
+        v.pointer = draw.Pt(3, y + 4);
+        try v.typeKey('g');
+        v.pointer = draw.Pt(80, y + font.height);
+        try v.typeKey('h');
+        try t.expect(std.mem.endsWith(u8, h.headers[index].contents(index), "g"));
     }
 }
 
