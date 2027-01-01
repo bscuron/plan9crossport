@@ -24,6 +24,10 @@ pub const Tree = struct {
     /// ends the connection. Configure these before serving connections.
     pub const Callbacks = struct {
         pub const Handler = *const fn (*Call) anyerror!?Str;
+        /// Called once before and after each connection with its current msize.
+        start: ?*const fn (*Tree, u32) void = null,
+        end: ?*const fn (*Tree, u32) void = null,
+        attach: ?Handler = null,
         open: ?Handler = null,
         create: ?Handler = null,
         read: ?Handler = null,
@@ -38,7 +42,11 @@ pub const Tree = struct {
     /// in created. The server uses that file as the open fid on success.
     /// Stat may edit dir for the reply. Wstat receives the validated changes
     /// in dir and applies them to file. Remove may veto the default unlink.
+    /// Attach receives the root in file and may transfer a different file
+    /// reference in attached. The optional afid is borrowed for this call.
     pub const Call = struct {
+        afid: ?struct { user: Str, file: *File } = null,
+        attached: ?*File = null,
         dir: Stat = .{},
         file: *File,
         user: Str,
@@ -76,7 +84,7 @@ pub const Tree = struct {
         defer session.fids.deinit();
         var server = Server.init(tree.io, tree.allocator, out);
         defer server.deinit();
-        try server.serve(in, &session, .{ .dispatch = Session.dispatch });
+        try server.serve(in, &session, .{ .start = Session.start, .end = Session.end, .dispatch = Session.dispatch });
     }
 
     fn alloc(tree: *Tree, name: Str, uid: Str, gid: Str, muid: Str, mode: u32) !*File {
@@ -286,6 +294,46 @@ fn TreeSession(comptime name: Str, comptime ULong: type) type {
         fids: Pool,
         buf: [lib.max_frame]u8 = undefined,
 
+        fn start(s: *Self, server: *Server) !void {
+            if (s.tree.callbacks.start) |hook| {
+                s.tree.service_lock.lockUncancelable(s.tree.io);
+                defer s.tree.service_lock.unlock(s.tree.io);
+                hook(s.tree, server.limit);
+            }
+        }
+
+        fn end(s: *Self, server: *Server) void {
+            if (s.tree.callbacks.end) |hook| {
+                s.tree.service_lock.lockUncancelable(s.tree.io);
+                defer s.tree.service_lock.unlock(s.tree.io);
+                hook(s.tree, server.limit);
+            }
+        }
+
+        fn attach(s: *Self, req: *Server.Request, t: *const Msg) !Msg {
+            var reply = try lib.attachRoot(&s.fids, req, t, s.tree.root.dir.qid, null);
+            if (reply.kind != .Rattach) return reply;
+            const state = &req.value.fid.?.value;
+            state.user = try s.tree.allocator.dupe(u8, t.uname);
+            state.file = s.tree.root.retain();
+            if (s.tree.callbacks.attach) |hook| {
+                var call = Tree.Call{ .file = state.file.?, .user = state.user, .input = t.* };
+                defer if (call.attached) |f| f.closefile();
+                if (req.value.afid) |auth| call.afid = .{ .user = auth.value.user, .file = auth.value.file.? };
+                if (try hook(&call)) |reason| {
+                    s.fids.remove(t.fid).?.close();
+                    return s.callbackError(reason);
+                }
+                if (call.attached) |f| {
+                    state.file.?.closefile();
+                    state.file = f;
+                    call.attached = null;
+                    reply.qid = f.dir.qid;
+                }
+            }
+            return reply;
+        }
+
         fn walk(s: *Self, req: *Server.Request, t: *const Msg) !Msg {
             const source = req.value.fid.?;
             const f = &source.value;
@@ -321,15 +369,7 @@ fn TreeSession(comptime name: Str, comptime ULong: type) type {
             defer s.tree.service_lock.unlock(s.tree.io);
             switch (t.kind) {
                 .Tauth => return try lib.rejectAuth(&s.fids, req, t, name),
-                .Tattach => {
-                    const reply = try lib.attachRoot(&s.fids, req, t, s.tree.root.dir.qid, null);
-                    if (reply.kind == .Rattach) {
-                        const state = &req.value.fid.?.value;
-                        state.user = try s.tree.allocator.dupe(u8, t.uname);
-                        state.file = s.tree.root.retain();
-                    }
-                    return reply;
-                },
+                .Tattach => return try s.attach(req, t),
                 .Tclunk, .Tremove => req.value.fid = s.fids.remove(t.fid),
                 else => req.value.fid = s.fids.lookup(t.fid),
             }
@@ -562,6 +602,80 @@ fn checkMetadata(comptime ULong: type) !void {
             const result = try Stat.decode(msg.stat);
             try t.expectEqual(if (first_stat or wide) @as(u64, 7) else 19, result.length);
             first_stat = false;
+        }
+    }
+    try t.expectEqual(0, replies.bufferedLen());
+}
+
+test "lib9p tree lifecycle and attach callbacks see allocated fids and negotiated sizes" {
+    const t = std.testing;
+    const Hooks = struct {
+        initial: u32 = 0,
+        final: u32 = 0,
+        calls: u32 = 0,
+
+        fn state(tree: *Tree) *@This() {
+            return @ptrCast(@alignCast(tree.root.aux.?));
+        }
+        fn start(tree: *Tree, size: u32) void {
+            state(tree).initial = size;
+        }
+        fn end(tree: *Tree, size: u32) void {
+            state(tree).final = size;
+        }
+        fn attach(c: *Tree.Call) !?Str {
+            const h = state(c.file.tree);
+            try t.expectEqual(lib.max_frame, h.initial);
+            try t.expectEqual(0, h.final);
+            try t.expectEqualStrings("/", c.file.dir.name);
+            h.calls += 1;
+            if (c.input.aname.len == 0) return null;
+            const auth = c.afid orelse return "attach rejected";
+            if (!std.mem.eql(u8, auth.user, "ann")) return "attach rejected";
+            c.attached = c.file.retain().walkfile(c.input.aname) orelse return "unknown tree";
+            return null;
+        }
+    };
+    var h = Hooks{};
+    const tree = try Tree.init(t.io, t.allocator, "ann", "staff", 0o755, null);
+    defer tree.deinit();
+    tree.root.aux = &h;
+    tree.callbacks = .{ .start = Hooks.start, .end = Hooks.end, .attach = Hooks.attach };
+    (try tree.root.createfile("x", "ann", 0o600, null)).closefile();
+    (try tree.root.createfile("private", "ann", directory | 0o700, null)).closefile();
+
+    const open = Msg{ .kind = .Topen, .fid = 2 };
+    const cases = [_]struct { Msg, p.Kind, Str }{
+        .{ .{ .kind = .Tversion, .msize = 256, .version = "9P2000" }, .Rversion, "" },
+        .{ .{ .kind = .Tattach, .fid = 1, .uname = "ann" }, .Rattach, "" },
+        .{ .{ .kind = .Tattach, .fid = 2, .uname = "bob", .aname = "private", .afid = 99 }, .Rerror, "unknown fid" },
+        .{ .{ .kind = .Tattach, .fid = 2, .uname = "bob", .aname = "private" }, .Rerror, "attach rejected" },
+        .{ .{ .kind = .Tattach, .fid = 2, .uname = "bob", .aname = "private", .afid = 1 }, .Rattach, "" },
+        .{ .{ .kind = .Tattach, .fid = 2, .uname = "bob", .aname = "private", .afid = 77 }, .Rerror, "duplicate fid" },
+        .{ .{ .kind = .Tstat, .fid = 2 }, .Rstat, "private" },
+        .{ open, .Rerror, "permission denied" },
+        .{ .{ .kind = .Tclunk, .fid = 2 }, .Rclunk, "" },
+        .{ .{ .kind = .Tattach, .fid = 2, .uname = "ann", .aname = "private", .afid = 1 }, .Rattach, "" },
+        .{ open, .Ropen, "" },
+    };
+    var wire: [512]u8 = undefined;
+    var len: usize = 0;
+    for (cases) |case| len += (try case[0].encode(wire[len..])).len;
+    var input = Io.Reader.fixed(wire[0..len]);
+    var output = Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    try tree.serve("tree", &input, &output.writer);
+    try t.expectEqual(4, h.calls);
+    try t.expectEqual(256, h.final);
+    var replies = Io.Reader.fixed(output.written());
+    for (cases) |case| {
+        const msg = (try lib.receive(&replies, &wire)).?;
+        try t.expectEqual(case[1], msg.kind);
+        switch (msg.kind) {
+            .Rerror => try t.expectEqualStrings(case[2], msg.ename),
+            .Rstat => try t.expectEqualStrings(case[2], (try Stat.decode(msg.stat)).name),
+            .Rattach => try t.expectEqual(@intFromBool(case[0].aname.len != 0), msg.qid.path),
+            else => {},
         }
     }
     try t.expectEqual(0, replies.bufferedLen());
