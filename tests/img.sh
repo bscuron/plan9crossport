@@ -55,7 +55,7 @@ int main(int argc, char **argv){
 C
 cc -I/usr/X11R6/include "$tmp/probe.c" -L/usr/X11R6/lib -lX11 -o "$tmp/probe"
 PLAN9_DISPLAY=x11 python3 - "${IMG:-zig-out/bin/img}" "$tmp/probe" <<'PY'
-import subprocess,sys,tempfile,pathlib
+import os,subprocess,sys,tempfile,pathlib
 data=b'%11s %11d %11d %11d %11d '%(b'k8',5,7,105,107)+bytes([64,128])*5000
 with tempfile.TemporaryDirectory() as tmp:
     path=pathlib.Path(tmp)/'picture'
@@ -71,4 +71,35 @@ with tempfile.TemporaryDirectory() as tmp:
         finally:
             if p.poll() is None: p.kill()
             p.wait()
+
+    # img and toico use libdraw's display reader. Its batch sizes and
+    # diagnostics differ from the in-memory reader used by crop and iconv.
+    if os.environ.get("PLAN9"):
+        raw=b'%11s %11d %11d %11d %11d '%(b'k8',0,0,4,1)
+        compressed=b'compressed\n'+raw
+        for cmd in ("img","toico"):
+            original=pathlib.Path(os.environ["PLAN9"])/"bin"/cmd
+            ported=pathlib.Path(sys.argv[1])
+            if cmd=="toico":
+                ported=pathlib.Path(os.getenv("TOICO",ported.with_name("toico")))
+            def run(exe,args,blob):
+                p=subprocess.run([cmd,*args],executable=exe,input=blob,capture_output=True,timeout=8)
+                return p.returncode,p.stdout,p.stderr
+            def compare(args,blob):
+                expected=run(original,args,blob)
+                assert expected[0]==1 and expected[2], expected
+                actual=run(ported,args,blob)
+                assert actual==expected, (cmd,args,expected,actual)
+            for blob in [b"",raw[:20],raw+b"x",raw.replace(b"k8",b"qq"),
+                         b"         k8           5           0           4           1 ",
+                         compressed,compressed+b"          2           1 ",
+                         compressed+b"          1           0 ",
+                         compressed+b"          1           2 x",
+                         b"         k8           0           0        1000          70 "+bytes(65002)]:
+                path.write_bytes(blob)
+                compare([path],b"")
+                compare([],blob)
+            compare([tmp],b"")
+            if cmd=="toico":
+                compare([path.with_name("missing")],b"")
 PY

@@ -41,9 +41,10 @@ pub fn run(io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, na
     defer if (args.len != 0) file.close(io);
     var buf: [8192]u8 = undefined;
     var input = file.readerStreaming(io, &buf);
-    var diagnostic: mem.ReadDiagnostic = .{};
+    var diagnostic: mem.ReadDiagnostic = .{ .display = true };
     var im = mem.readWithDiagnostic(a, &input.interface, &diagnostic) catch |err| {
-        std.debug.print("{s}: readimage: {s}\n", .{ name, diagnostic.message(err) });
+        const reason = if (input.err) |failure| metadata.errorText(failure) else diagnostic.message(err);
+        std.debug.print("{s}: readimage: {s}\n", .{ name, reason });
         return 1;
     };
     defer im.deinit();

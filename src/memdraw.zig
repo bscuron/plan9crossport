@@ -230,6 +230,12 @@ pub const ReadDiagnostic = struct {
     // libdraw's display reader uses the display buffer for raw batches,
     // and leaves %r untouched on short header and compressed block reads.
     display: bool = false,
+    // At startup %r normally reflects errno == 0. tweak explicitly
+    // clears the Plan 9 error string before loading each file.
+    previous: []const u8 = switch (@import("builtin").os.tag) {
+        .openbsd, .netbsd, .freebsd, .macos => "Undefined error: 0",
+        else => "Success",
+    },
     buf: [128]u8 = undefined,
     len: usize = 0,
 
@@ -242,7 +248,8 @@ pub const ReadDiagnostic = struct {
     }
 
     pub fn message(d: *const ReadDiagnostic, err: anyerror) []const u8 {
-        if (d.len != 0 or (d.display and err == error.EndOfStream)) return d.buf[0..d.len];
+        if (d.len != 0) return d.buf[0..d.len];
+        if (d.display and err == error.EndOfStream) return d.previous;
         return switch (err) {
             error.OutOfMemory, error.Overflow => "Cannot allocate memory",
             else => @errorName(err),
@@ -352,15 +359,8 @@ fn readRaw(in: *Io.Reader, d: *ReadDiagnostic, im: Image) !void {
     if (n != data.len) {
         const got = n % chunk;
         const want = @min(chunk, data.len - n + got);
-        if (d.display) {
-            d.set("readimage: read count {d} not {d}: ", .{ got, want });
-        } else {
-            const reason = switch (@import("builtin").os.tag) {
-                .openbsd, .netbsd, .freebsd, .macos => "Undefined error: 0",
-                else => "Success",
-            };
-            d.set("readmemimage: read count {d} not {d}: {s}", .{ got, want, reason });
-        }
+        const prefix: []const u8 = if (d.display) "readimage" else "readmemimage";
+        d.set("{s}: read count {d} not {d}: {s}", .{ prefix, got, want, d.previous });
         return error.EndOfStream;
     }
     if (too_wide) {

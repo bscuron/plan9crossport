@@ -159,7 +159,7 @@ const Document = struct {
     }
 
     fn read(a: Alloc, name: Str, in: *Io.Reader) !Document {
-        var diagnostic = mem.ReadDiagnostic{ .display = true };
+        var diagnostic = mem.ReadDiagnostic{ .display = true, .previous = "" };
         return readWithDiagnostic(a, name, in, &diagnostic);
     }
 
@@ -714,7 +714,7 @@ const Editor = struct {
         defer file.close(e.io);
         var buf: [8192]u8 = undefined;
         var reader = file.readerStreaming(e.io, &buf);
-        var diagnostic = mem.ReadDiagnostic{ .display = true };
+        var diagnostic = mem.ReadDiagnostic{ .display = true, .previous = "" };
         return Document.readWithDiagnostic(e.a, path, &reader.interface, &diagnostic) catch |err| {
             switch (err) {
                 error.ReadFailed => e.say("can't read {s}: {s}", .{ path, @import("metadata.zig").errorText(reader.err orelse error.InputOutput) }),
@@ -1469,7 +1469,7 @@ test "tweak prompts validate edits and keep compatible glyphs open across reads"
 test "tweak reads native bitmaps with libdraw batch limits and incomplete subfont fallback" {
     const t = std.testing;
     var data: [60 + 65500]u8 = @splat(0);
-    var diagnostic = mem.ReadDiagnostic{ .display = true };
+    var diagnostic = mem.ReadDiagnostic{ .display = true, .previous = "" };
     for ([_]struct { usize, usize, usize, Str }{
         .{ 1000, 70, 65002, "readimage: read count 2 not 5000: " },
         .{ 65436, 2, 65436, "readimage: read count 0 not 65436: " },

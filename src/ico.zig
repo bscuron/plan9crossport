@@ -2,6 +2,7 @@
 // and its one-bit transparency mask, or a PNG in newer files.
 const std = @import("std");
 const mem = @import("memdraw.zig");
+const metadata = @import("metadata.zig");
 const d = @import("draw.zig");
 const Io = std.Io;
 const Alloc = std.mem.Allocator;
@@ -154,7 +155,7 @@ fn write(icons: []const Icon, out: *Io.Writer) !void {
 }
 const viewer = @import("imageview.zig");
 const Env = std.process.Environ.Map;
-pub fn run(io: Io, a: Alloc, env: *const Env, args: Args, encode: bool, out: *Io.Writer) !u8 {
+pub fn run(io: Io, a: Alloc, env: *const Env, name: Str, args: Args, encode: bool, out: *Io.Writer) !u8 {
     var size: ?viewer.Size = null;
     var debug = false;
     var mask = false;
@@ -188,7 +189,12 @@ pub fn run(io: Io, a: Alloc, env: *const Env, args: Args, encode: bool, out: *Io
     }
     try icons.ensureTotalCapacity(a, @max(files.len, 1));
     for (0..@max(files.len, 1)) |i| {
-        const file = if (files.len == 0) Io.File.stdin() else try Io.Dir.cwd().openFile(io, files[i], .{});
+        const path = if (files.len == 0) "/dev/stdin" else files[i];
+        const file = if (files.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
+            if (!encode) return err;
+            std.debug.print("{s}: opening {s}: {s}\n", .{ name, path, metadata.errorText(metadata.pathError(io, path, err)) });
+            return 1;
+        };
         defer if (files.len > 0) file.close(io);
         var buf: [8192]u8 = undefined;
         var in = file.readerStreaming(io, &buf);
@@ -198,7 +204,12 @@ pub fn run(io: Io, a: Alloc, env: *const Env, args: Args, encode: bool, out: *Io
             if (viewer.enabled(env)) try browse(io, a, env, data, mask, debug, size) else try read(a, data, mask, debug, out);
             return 0;
         }
-        var im = try mem.readmemimage(a, &in.interface);
+        var diagnostic: mem.ReadDiagnostic = .{ .display = true };
+        var im = mem.readWithDiagnostic(a, &in.interface, &diagnostic) catch |err| {
+            const reason = if (in.err) |failure| metadata.errorText(failure) else diagnostic.message(err);
+            std.debug.print("{s}: reading image {s}: {s}\n", .{ name, path, reason });
+            return 1;
+        };
         defer im.deinit();
         icons.appendAssumeCapacity(try Icon.init(a, im));
     }
