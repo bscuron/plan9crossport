@@ -465,22 +465,28 @@ pub fn composite(src: u32, dst: u32, coverage: u8, op: Op) u32 {
     }
     return result;
 }
-fn sample(im: Image, pt: P) ?u32 {
+fn samplePoint(im: Image, pt: P) ?P {
     if (!draw.ptinrect(pt, im.clipr)) return null;
     const p = if (im.repl) draw.drawrepl(im.r, pt) else pt;
     if (!draw.ptinrect(p, im.r)) return null;
-    return im.rgba(p);
+    return p;
+}
+fn hasChannel(chan: u32, kind: u4) bool {
+    var desc = chan;
+    while (desc != 0) : (desc >>= 8) if ((desc >> 4) & 15 == kind) return true;
+    return false;
 }
 fn alphaChannel(chan: u32) bool {
-    var desc = chan;
-    while (desc != 0) : (desc >>= 8) if ((desc >> 4) & 15 == 4) return true;
-    return false;
+    return hasChannel(chan, 4);
+}
+fn hasPadding(chan: u32) bool {
+    return hasChannel(chan, 6);
 }
 /// A simultaneous draw must sample the old pixels even when a mask, source
 /// and destination use the same storage.
 pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, op: Op) !void {
     var r = rect;
-    if (op == .D or !draw.rectclip(&r, dst.clipr) or !draw.rectclip(&r, dst.r)) return;
+    if ((op == .D and !hasPadding(dst.chan)) or !draw.rectclip(&r, dst.clipr) or !draw.rectclip(&r, dst.r)) return;
     var src = source;
     var stencil = mask;
     const alias = src.data.ptr == dst.data.ptr or (stencil != null and stencil.?.data.ptr == dst.data.ptr);
@@ -492,6 +498,13 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
             m.data = bytes;
         };
     }
+    // The C fast paths copy packed pixels verbatim, including ignored
+    // channel bits. Its ordinary read/compose/write path repacks them.
+    const same_format = src.chan == dst.chan and src.depth >= 8 and !src.repl and !alphaChannel(src.chan);
+    const boolean_copy = op == .SoverD and !alphaChannel(src.chan) and dst.depth >= 8 and
+        (stencil == null or stencil.?.chan == draw.GREY1);
+    const raw_copy = same_format and (boolean_copy or (op == .S and stencil == null));
+    const convert_grey = hasChannel(dst.chan, 3) and !hasChannel(src.chan, 3);
     const use_alpha = if (stencil) |m| alphaChannel(m.chan) else false;
     var y = r.min.y;
     while (y < r.max.y) : (y += 1) {
@@ -499,12 +512,21 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
         while (x < r.max.x) : (x += 1) {
             const p = draw.Pt(x, y);
             const delta = draw.subpt(p, rect.min);
-            const s = sample(src, draw.addpt(sp, delta)) orelse continue;
+            const source_point = samplePoint(src, wrappedAdd(sp, delta)) orelse continue;
             const coverage: u8 = if (stencil) |m| blk: {
-                const v = sample(m, draw.addpt(mp, delta)) orelse continue;
+                const v = m.rgba(samplePoint(m, wrappedAdd(mp, delta)) orelse continue);
                 break :blk @truncate(if (use_alpha) v else encode(draw.GREY8, v));
             } else 255;
-            const color = composite(s, dst.rgba(p), coverage, op);
+            if (boolean_copy and coverage == 0) continue;
+            if (raw_copy) {
+                dst.put(p, src.pixel(source_point));
+                continue;
+            }
+            // readbyte converts color to grey before multiplying by
+            // coverage. Converting after the blend changes rounding.
+            const s = src.rgba(source_point);
+            const input = if (convert_grey) (encode(draw.GREY8, s) * 0x01010100) | (s & 255) else s;
+            const color = composite(input, dst.rgba(p), coverage, op);
             dst.put(p, encode(dst.chan, color));
         }
     }
@@ -652,7 +674,7 @@ const Brush = struct {
 // draws white on a black GREY1 mask with the caller's operator.
 // The whole square participates in composition: S clears its corners.
 fn stamp(dst: Image, center: P, radius: i32, src: Image, sp: P, op: Op, mask_op: Op) !void {
-    var bounds = draw.Rect(center.x - radius, center.y - radius, center.x + radius + 1, center.y + radius + 1);
+    var bounds = draw.Rect(center.x -| radius, center.y -| radius, center.x +| (radius + 1), center.y +| (radius + 1));
     if (!draw.rectclip(&bounds, dst.r) or !draw.rectclip(&bounds, dst.clipr)) return;
     // For source-over the transparent corners leave dst unchanged.
     // Keep the allocation-free path for ordinary paint strokes.
@@ -660,7 +682,10 @@ fn stamp(dst: Image, center: P, radius: i32, src: Image, sp: P, op: Op, mask_op:
     // and writes left-to-right, unlike an unmasked memmove.
     const copy_row = src.data.ptr == dst.data.ptr and sp.y == center.y and
         !src.repl and src.depth >= 8 and !alphaChannel(src.chan) and src.chan == dst.chan;
-    const direct = op == .SoverD and (src.data.ptr != dst.data.ptr or copy_row);
+    // Alpha composition repacks even transparent corners when the
+    // destination has ignored bits. Keep the mask in that case.
+    const direct = op == .SoverD and !(alphaChannel(src.chan) and hasPadding(dst.chan)) and
+        (src.data.ptr != dst.data.ptr or copy_row);
     var mask = if (direct) null else try Image.init(dst.a, bounds, draw.GREY1);
     defer if (mask) |*m| m.deinit();
     if (encode(draw.GREY1, composite(0xffffffff, 0xff, 255, mask_op)) != 0) {
@@ -670,10 +695,10 @@ fn stamp(dst: Image, center: P, radius: i32, src: Image, sp: P, op: Op, mask_op:
             const w = edge.step();
             for ([_]i32{ y, -y }, 0..) |dy, i| {
                 if (i == 1 and y == 0) break;
-                const row = center.y + dy;
+                const row = center.y +| dy;
                 if (row < bounds.min.y or row >= bounds.max.y) continue;
-                const left = @max(bounds.min.x, center.x - w);
-                const right = @min(bounds.max.x, center.x + w + 1);
+                const left = @max(bounds.min.x, center.x -| w);
+                const right = @min(bounds.max.x, center.x +| (w + 1));
                 if (mask) |m| {
                     var x = left;
                     while (x < right) : (x += 1) m.put(draw.Pt(x, row), 1);
@@ -709,21 +734,21 @@ const Crossing = struct {
 /// A winding mask of 1 chooses odd-even, -1 chooses nonzero winding.
 pub fn memfillpoly(dst: Image, points: []const P, wind: i32, src: Image, sp: P, op: Op) !void {
     if (points.len < 3) return;
-    return fillScaled(dst, points, wind, src, draw.subpt(sp, points[0]), op, 1, .normal);
+    return fillScaled(dst, points, wind, src, wrappedSub(sp, points[0]), op, 1, .normal);
 }
 
 fn fillScaled(dst: Image, points: []const P, wind: i32, src: Image, offset: P, op: Op, comptime shift: u5, comptime mode: ScanMode) !void {
     const unit = 1 << shift;
     const half = unit >> 1;
-    const factor = if (shift == 1) 2 else 1;
+    const factor: i32 = if (shift == 1) 2 else 1;
     if (points.len < 3 or wind == 0) return;
     const crossings = try dst.a.alloc(Crossing, points.len);
     defer dst.a.free(crossings);
-    var low = points[0].y;
+    var low: i64 = points[0].y *% factor;
     var high = low;
     for (points) |p| {
-        low = @min(low, p.y);
-        high = @max(high, p.y);
+        low = @min(low, p.y *% factor);
+        high = @max(high, p.y *% factor);
     }
     var clip = dst.r;
     if (!draw.rectclip(&clip, dst.clipr)) return;
@@ -731,27 +756,32 @@ fn fillScaled(dst: Image, points: []const P, wind: i32, src: Image, offset: P, o
         std.mem.swap(i32, &clip.min.x, &clip.min.y);
         std.mem.swap(i32, &clip.max.x, &clip.max.y);
     }
-    var y = @max((low * factor + half) >> shift, clip.min.y);
+    var y: i32 = @intCast(@max((low + half) >> shift, clip.min.y));
     const first_row = y;
-    const end = @min((high * factor + half) >> shift, clip.max.y);
+    const end = @min((high + half) >> shift, clip.max.y);
     while (y < end) : (y += 1) {
         var n: usize = 0;
         var prev = points[points.len - 1];
         for (points) |p| {
             defer prev = p;
             const scan = @as(i64, y) * unit + half;
-            if ((prev.y * factor >= scan) == (p.y * factor >= scan)) continue;
-            const dx = @as(i64, p.x) - prev.x;
-            const dy = @as(i64, p.y) - prev.y;
+            const y0: i64 = prev.y *% factor;
+            const y1: i64 = p.y *% factor;
+            if ((y0 >= scan) == (y1 >= scan)) continue;
+            // C sorts the endpoints before subtracting their 32-bit
+            // coordinates. Only the intersection arithmetic is wider.
+            const bottom = @min(y0, y1);
+            const den = @max(y0, y1) - bottom;
+            const x0 = (if (y0 < y1) prev.x else p.x) *% factor;
+            const x1 = (if (y0 < y1) p.x else prev.x) *% factor;
+            const num: i64 = x1 -% x0;
             // libmemdraw truncates the initial intersection toward zero,
             // then carries a positive remainder down the entire edge.
-            const bottom = @min(prev.y, p.y) * factor;
-            const initial = @as(i64, @max(first_row, (bottom + half) >> shift)) * unit + half - bottom;
-            const bias: i64 = if ((dx < 0) != (dy < 0) and @rem(initial * dx, dy) != 0) 1 else 0;
-            const x2 = bias + factor * @as(i64, prev.x) + @divFloor((scan - prev.y * factor) * dx, dy);
-            const den = if (dy < 0) -dy else dy;
-            const num = if (dy < 0) -dx else dx;
-            crossings[n] = .{ .raw = x2, .denominator = den, .remainder = @mod((scan - bottom) * num, den), .x = @intCast((x2 + half) >> shift), .direction = if (dy > 0) 1 else -1 };
+            const initial = @max(first_row, (bottom + half) >> shift) * unit + half - bottom;
+            const bias: i64 = @intFromBool(num < 0 and @rem(initial * num, den) != 0);
+            const product = (scan - bottom) * num;
+            const x2 = bias + x0 + @divFloor(product, den);
+            crossings[n] = .{ .raw = x2, .denominator = den, .remainder = @mod(product, den), .x = @intCast((x2 + half) >> shift), .direction = if (y0 < y1) 1 else -1 };
             n += 1;
         }
         std.mem.sortUnstable(Crossing, crossings[0..n], {}, Crossing.less);
@@ -764,13 +794,13 @@ fn fillScaled(dst: Image, points: []const P, wind: i32, src: Image, offset: P, o
             const start = @max(clip.min.x, first.x);
             const stop = @min(clip.max.x, c.x);
             if (mode != .vertical and start < stop) {
-                try memimagedraw(dst, draw.Rect(start, y, stop, y + 1), src, draw.Pt(start + offset.x, y + offset.y), null, draw.ZP, op);
+                try memimagedraw(dst, draw.Rect(start, y, stop, y + 1), src, draw.Pt(start +% offset.x, y +% offset.y), null, draw.ZP, op);
             } else if (mode != .normal and start == stop) {
                 // Preserve arrow tips narrower than a pixel on either axis.
-                const bump: i64 = @intFromBool(first.remainder * c.denominator + c.remainder * first.denominator > first.denominator * c.denominator);
+                const bump: i64 = @intFromBool(@as(i128, first.remainder) * c.denominator + @as(i128, c.remainder) * first.denominator > @as(i128, first.denominator) * c.denominator);
                 const mid: i32 = @intCast((first.raw + c.raw + bump) >> (shift + 1));
                 const at = if (mode == .vertical) draw.Pt(y, mid) else draw.Pt(mid, y);
-                try memimagedraw(dst, draw.Rpt(at, draw.addpt(at, draw.Pt(1, 1))), src, draw.addpt(at, offset), null, draw.ZP, op);
+                try memimagedraw(dst, draw.Rpt(at, draw.addpt(at, draw.Pt(1, 1))), src, wrappedAdd(at, offset), null, draw.ZP, op);
             }
         }
     }
@@ -839,22 +869,35 @@ pub fn icossin2(x: i32, y: i32) P {
     return v;
 }
 
+// Line vertices and source anchors are signed 22.10 fixed-point
+// Points. Plan 9 stores them in 32 bits, even on 64-bit hosts.
+fn wrappedAdd(a: P, b: P) P {
+    return draw.Pt(a.x +% b.x, a.y +% b.y);
+}
+fn wrappedSub(a: P, b: P) P {
+    return draw.Pt(a.x -% b.x, a.y -% b.y);
+}
+fn fixed(p: P) P {
+    return draw.Pt(p.x << 10, p.y << 10);
+}
+fn pixels(p: P) P {
+    return draw.Pt(p.x >> 10, p.y >> 10);
+}
+
 fn lineEnd(dst: Image, p: P, v: P, style: u32, radius: i32, src: Image, d: P, anchor: ?P, op: Op) ![2]P {
-    const tip = draw.addpt(draw.addpt(draw.mulpt(p, 1024), draw.Pt(512, 512)), draw.divpt(v, 2));
+    const tip = wrappedAdd(wrappedAdd(fixed(p), draw.Pt(512, 512)), draw.divpt(v, 2));
     const normal = draw.Pt(v.y, -v.x);
     const half = draw.divpt(draw.mulpt(normal, 2 * radius + 1), 2);
-    if (style & 31 == 1) try stamp(dst, p, radius, src, draw.addpt(p, d), op, .S);
-    if (style & 31 != 2) return .{ draw.addpt(tip, half), draw.subpt(tip, half) };
-    const shaft = draw.subpt(tip, draw.mulpt(v, if (style == 2) 8 else @intCast((style >> 5) & 511)));
-    const back = draw.subpt(tip, draw.mulpt(v, if (style == 2) 10 else @intCast((style >> 14) & 511)));
-    const wing = draw.addpt(half, draw.mulpt(normal, if (style == 2) 3 else @intCast(style >> 23)));
-    const head = [_]P{ draw.addpt(shaft, half), draw.addpt(back, wing), tip, draw.subpt(back, wing), draw.subpt(shaft, half) };
+    if (style & 31 == 1) try stamp(dst, p, radius, src, wrappedAdd(p, d), op, .S);
+    if (style & 31 != 2) return .{ wrappedAdd(tip, half), wrappedSub(tip, half) };
+    const shaft = wrappedSub(tip, draw.mulpt(v, if (style == 2) 8 else @intCast((style >> 5) & 511)));
+    const back = wrappedSub(tip, draw.mulpt(v, if (style == 2) 10 else @intCast((style >> 14) & 511)));
+    const wing = wrappedAdd(half, draw.mulpt(normal, if (style == 2) 3 else @intCast(style >> 23)));
+    const head = [_]P{ wrappedAdd(shaft, half), wrappedAdd(back, wing), tip, wrappedSub(back, wing), wrappedSub(shaft, half) };
     // Both arrow fills in line.c pass pts[0] as the source anchor.
     // The far arrow subtracts its own first vertex before shifting.
-    const origin = anchor orelse head[0];
-    const dx = (@as(i64, origin.x) - head[0].x) >> 10;
-    const dy = (@as(i64, origin.y) - head[0].y) >> 10;
-    const offset = draw.addpt(d, draw.Pt(@intCast(dx), @intCast(dy)));
+    const origin = wrappedAdd(anchor orelse head[0], fixed(d));
+    const offset = pixels(wrappedSub(origin, head[0]));
     try fillScaled(dst, &head, -1, src, offset, op, 10, .arrow);
     var rotated = head;
     for (&rotated) |*point| std.mem.swap(i32, &point.x, &point.y);
@@ -868,40 +911,41 @@ fn clipLine(clip: *R, r: R, d: P) bool {
 
 pub fn memline(destination: Image, p0: P, p1: P, end0: u32, end1: u32, radius: i32, source: Image, sp: P, op: Op) !void {
     var src = source;
-    if (radius < 0 or radius > 500000 or @max(@abs(p0.x), @abs(p0.y), @abs(p1.x), @abs(p1.y)) > 1000000) return error.InvalidLine;
+    if (radius < 0) return;
+    if (radius > 500000) return error.InvalidLine;
     // Clip in the original source coordinate system before sorting
     // the endpoints, including for the axis-aligned rectangle path.
-    const d = draw.subpt(sp, p0);
+    const d = wrappedSub(sp, p0);
     var dst = destination;
     if (!draw.rectclip(&dst.clipr, dst.r) or !clipLine(&dst.clipr, src.clipr, d)) return;
     if (!src.repl and !clipLine(&dst.clipr, src.r, d)) return;
     // In a self-draw the temporary destination clip also applies to
     // source reads until the complete line has been drawn.
     if (src.data.ptr == dst.data.ptr and std.meta.eql(source.clipr, destination.clipr)) src.clipr = dst.clipr;
-    const delta = draw.subpt(p1, p0);
-    const reverse = if (@abs(delta.x) > @abs(delta.y)) delta.x < 0 else delta.y < 0;
+    const delta = wrappedSub(p1, p0);
+    const reverse = if (@abs(delta.x) > @abs(delta.y)) p0.x > p1.x else p0.y > p1.y;
     const a = if (reverse) p1 else p0;
     const b = if (reverse) p0 else p1;
     if ((a.x == b.x or a.y == b.y) and end0 & 31 == 0 and end1 & 31 == 0) {
         var r = draw.Rpt(a, b);
         if (a.x == b.x) {
-            r.min.x -= radius;
-            r.max.x += radius + 1;
+            r.min.x -|= radius;
+            r.max.x +|= radius + 1;
         } else {
-            r.min.y -= radius;
-            r.max.y += radius + 1;
+            r.min.y -|= radius;
+            r.max.y +|= radius + 1;
         }
         return memimagedraw(dst, r, src, sp, null, draw.ZP, op);
     }
-    const v = icossin2(b.x - a.x, b.y - a.y);
+    const v = icossin2(b.x -% a.x, b.y -% a.y);
     const start = try lineEnd(dst, a, draw.mulpt(v, -1), if (reverse) end1 else end0, radius, src, d, null, op);
     const finish = try lineEnd(dst, b, v, if (reverse) end0 else end1, radius, src, d, start[0], op);
-    try fillScaled(dst, &(start ++ finish), -1, src, d, op, 10, .normal);
+    try fillScaled(dst, &(start ++ finish), -1, src, pixels(fixed(d)), op, 10, .normal);
 }
 pub fn mempoly(dst: Image, points: []const P, end0: u32, end1: u32, radius: i32, src: Image, sp: P, op: Op) !void {
     if (points.len < 2) return;
-    const d = draw.subpt(sp, points[0]);
-    for (points[1..], 1..) |p, i| try memline(dst, points[i - 1], p, if (i == 1) end0 else 1, if (i == points.len - 1) end1 else 1, radius, src, draw.addpt(d, points[i - 1]), op);
+    const d = wrappedSub(sp, points[0]);
+    for (points[1..], 1..) |p, i| try memline(dst, points[i - 1], p, if (i == 1) end0 else 1, if (i == points.len - 1) end1 else 1, radius, src, wrappedAdd(d, points[i - 1]), op);
 }
 
 test "paint strokes match libmemdraw scanlines" {
@@ -1035,4 +1079,73 @@ test "premultiplied RGBA tiles on arrow shafts and brushed ellipses" {
     @memset(dst.data, 123);
     try memellipse(dst, draw.Pt(16, 12), 11, 4, 2, src, draw.Pt(1, 2), .S);
     try std.testing.expectEqual(0xc5f7d455, std.hash.Crc32.hash(dst.data));
+}
+
+// Fixtures generated with the pinned C libraries. Drop row padding and
+// compare all packed bytes, including ignored bits in xRGB and xBGR.
+fn channelFixture(channel: u32, repeated: bool) !Image {
+    var src = try Image.init(std.testing.allocator, draw.Rect(0, 0, 8, 5), channel);
+    src.repl = repeated;
+    src.clipr = draw.Rect(-50000000, -50000000, 50000000, 50000000);
+    for (src.data, 0..) |*byte, i| {
+        byte.* = @intCast(1 + (i * 37) % 123);
+        if ((channel == draw.RGBA32 and i % 4 == 0) or (channel == draw.ARGB32 and i % 4 == 3)) byte.* += 128;
+    }
+    return src;
+}
+
+test "translated arrows and ellipse brushes across packed channels" {
+    const channels = [_]u32{ draw.GREY1, draw.GREY2, draw.GREY4, draw.GREY8, draw.CMAP8, draw.RGB15, draw.RGB16, draw.RGB24, draw.BGR24, draw.RGBA32, draw.ARGB32, draw.XRGB32, draw.XBGR32 };
+    const lines = [_]u32{ 0xe5738e89, 0xb584b5d6, 0xaa24831a, 0x1b3e6938, 0x7c5b6c0a, 0x2bb38b2a, 0xa3387a83, 0x7abe8674, 0xb093ab99, 0xb67d5b69, 0x69c0f8eb, 0x116da25d, 0x4110874c };
+    const ellipses = [_]u32{ 0xd78da2ab, 0x99d8250f, 0xbdfbec92, 0x0840949b, 0x9ea78b42, 0xef9cdae7, 0x26cf54dc, 0x45dae95d, 0xed76709a, 0x1cd19f86, 0x806f94ef, 0x0ef332a2, 0x885f15f1 };
+    for (channels, 0..) |channel, i| {
+        var src = try channelFixture(channel, true);
+        defer src.deinit();
+        for ([_]i32{ 1200000, -1800000 }) |q| {
+            var dst = try Image.init(std.testing.allocator, draw.Rect(q, q, q + 40, q + 24), channels[(i + 2) % channels.len]);
+            defer dst.deinit();
+            dst.clipr = draw.Rect(q + 1, q + 2, q + 37, q + 23);
+            @memset(dst.data, 123);
+            if (q > 0) {
+                try memline(dst, draw.Pt(q + 4, q + 3), draw.Pt(q + 30, q + 19), 1, 2, 2, src, draw.Pt(1, 2), .SoverD);
+            } else {
+                try memellipse(dst, draw.Pt(q + 16, q + 12), 11, 4, 2, src, draw.Pt(1, 2), .SoverD);
+            }
+            try std.testing.expectEqual(if (q > 0) lines[i] else ellipses[i], std.hash.Crc32.hash(dst.data));
+        }
+    }
+}
+
+test "fixed-point line vertices retain the C coordinate width" {
+    var src = try channelFixture(draw.GREY8, true);
+    defer src.deinit();
+    const q = 2110000;
+    var dst = try Image.init(std.testing.allocator, draw.Rect(q, q, q + 40, q + 24), draw.GREY8);
+    defer dst.deinit();
+    dst.clipr = draw.Rect(q + 1, q + 2, q + 37, q + 23);
+    @memset(dst.data, 123);
+    try memline(dst, draw.Pt(q + 4, q + 3), draw.Pt(q + 30, q + 19), 1, 2, 2, src, draw.Pt(1, 2), .SoverD);
+    try std.testing.expectEqual(0xb5399b24, std.hash.Crc32.hash(dst.data));
+}
+
+test "mask coverage follows conversion to grey and boolean copies retain ignored bits" {
+    const cases = [_]struct { u32, u32, u32, bool, Op, u32 }{
+        .{ draw.CMAP8, draw.GREY8, draw.GREY8, false, .SoverD, 0xdcd59a00 },
+        .{ draw.RGB15, draw.GREY4, draw.RGBA32, true, .S, 0x9f79c205 },
+        .{ draw.RGBA32, draw.GREY8, draw.GREY8, true, .SoverD, 0xc5716df4 },
+        .{ draw.XRGB32, draw.XRGB32, draw.GREY1, false, .SoverD, 0x30c2ae9d },
+    };
+    for (cases) |case| {
+        const sc, const dc, const mc, const repeated, const op, const expected = case;
+        var dst = try Image.init(std.testing.allocator, draw.Rect(0, 0, 40, 24), dc);
+        defer dst.deinit();
+        @memset(dst.data, 123);
+        var src = try channelFixture(sc, repeated);
+        defer src.deinit();
+        var mask = try channelFixture(mc, true);
+        defer mask.deinit();
+        for (mask.data, 0..) |*byte, i| byte.* = @truncate(i / mask.stride * 61 + i % mask.stride * 41 + 131);
+        try memimagedraw(dst, draw.Rect(4, 3, 30, 19), src, draw.Pt(1, 2), mask, draw.Pt(2, 3), op);
+        try std.testing.expectEqual(expected, std.hash.Crc32.hash(dst.data));
+    }
 }
