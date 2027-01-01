@@ -1,4 +1,6 @@
 // Public Zig APIs shared by Plan 9 programs.
+pub const auth = @import("auth.zig");
+pub const authsrv = @import("authsrv.zig");
 pub const mp = @import("mp.zig");
 pub const libsec = @import("libsec.zig");
 pub const cursor = @import("cursor.zig");
@@ -58,11 +60,14 @@ pub const searchpath = @import("path.zig").searchpath;
 pub const cleanname = @import("path.zig").cleanname;
 pub const unsharp = @import("path.zig").unsharp;
 pub const getns = @import("namespace.zig").getns;
-pub const Client = @import("client.zig").Client;
-pub const Session = @import("client.zig").Session;
+pub const lib9pclient = @import("client.zig");
+pub const Client = lib9pclient.Client;
+pub const Session = lib9pclient.Session;
 pub const serveRamfs = @import("ramfs.zig").serve;
 
 test {
+    _ = auth;
+    _ = authsrv;
     _ = smugfs;
     _ = mach;
     _ = @import("acid.zig");
