@@ -679,13 +679,19 @@ pub const EditorMatcher = struct {
     pub fn findSam(m: *EditorMatcher, input: Str, region: Span) !?Capture(10) {
         return m.work.bounded(&m.re, u8, input, region.start, @min(region.end, input.len), false, .sam_text);
     }
-    pub fn findAddress(m: *EditorMatcher, input: Str, region: Span, reverse: bool, acme: bool) !?Span {
-        const match = (try m.work.bounded(&m.re, u8, input, region.start, @min(region.end, input.len), reverse, if (acme) .normal else .sam_address)) orelse return null;
+    pub const AddressMode = enum { sam, acme, acme_edit };
+    pub fn findAddress(m: *EditorMatcher, input: Str, region: Span, reverse: bool, mode: AddressMode) !?Span {
+        const bounds: Bounds = switch (mode) {
+            .sam => .sam_address,
+            .acme => .normal,
+            .acme_edit => .edit_address,
+        };
+        const match = (try m.work.bounded(&m.re, u8, input, region.start, @min(region.end, input.len), reverse, bounds)) orelse return null;
         return match.groups[0];
     }
 };
 
-const Bounds = enum { normal, sam_text, sam_address };
+const Bounds = enum { normal, sam_text, sam_address, edit_address };
 fn Workspace(comptime groups: usize) type {
     return struct {
         const State = Capture(groups);
@@ -727,7 +733,7 @@ fn Workspace(comptime groups: usize) type {
                 const can_start = switch (mode) {
                     .normal => true,
                     .sam_text => pos < end or start == end,
-                    .sam_address => reverse or pos < end,
+                    .sam_address, .edit_address => reverse or pos < end,
                 };
                 if ((reverse or best == null) and can_start) {
                     var initial = State{};
@@ -766,7 +772,12 @@ fn Workspace(comptime groups: usize) type {
                                 const bol = if (pos == start and start_bol != null) start_bol.? else pos == 0 or input[pos - 1] == '\n';
                                 if (!bol) break;
                             },
-                            .eol => if (((mode != .normal and !reverse) or rune != null) and c != '\n') break,
+                            .eol => {
+                                // Only sam's backward address machine accepts EOF
+                                // as a line end. Acme Edit requires a newline.
+                                const eof_ok = mode == .normal or (mode == .sam_address and reverse);
+                                if (c != '\n' and !(eof_ok and rune == null)) break;
+                            },
                             .jump => {},
                             .split => |other| try current.append(alloc, .{ .pc = other, .match = t.match }),
                             .open => |i| {
@@ -776,7 +787,7 @@ fn Workspace(comptime groups: usize) type {
                                 if (i < groups) t.match.groups[i].?.end = pos;
                             },
                             .accept => {
-                                if (mode == .sam_address and reverse and pos == 0) break;
+                                if ((mode == .sam_address or mode == .edit_address) and reverse and pos == 0) break;
                                 t.match.groups[0].?.end = pos;
                                 const s = t.match.groups[0].?;
                                 if (best) |*prior| {

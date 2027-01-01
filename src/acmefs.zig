@@ -8313,6 +8313,27 @@ test "Acme Edit groups accept inline members and discard queued writes on a synt
     try t.expectEqual(0, w.doc.revision);
 }
 
+test "Acme Edit backward relative regexp addresses require a newline before dollar" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("one");
+    const body = "αβ\nlast";
+    try w.doc.body.appendSlice(h.a, body);
+    for ([_]Str{ "$-/.+$/", "$+?.+$?", "#0-/.+$/", "#0-?.+$?" }) |cmd| {
+        try v.editCommand(w, cmd);
+        try t.expectEqualStrings("αβ", body[w.dot.start..w.dot.end]);
+    }
+    try t.expectError(error.Search, v.editCommand(w, "$- /last$/d"));
+    try t.expectEqualStrings(body, w.doc.body.items);
+    // Standalone sam's reverse search accepts EOF as well as newline.
+    var arena = std.heap.ArenaAllocator.init(h.a);
+    defer arena.deinit();
+    const result = try @import("sam.zig").editBuffer(arena.allocator(), h.a, body, zero, "$-/.+$/p");
+    try t.expectEqualStrings("last", result.output);
+}
+
 test "Acme Edit compound ranges associate to the right and semicolons reset dot" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
