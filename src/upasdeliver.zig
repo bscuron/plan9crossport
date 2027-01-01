@@ -9,7 +9,7 @@ const errorText = @import("metadata.zig").errorText;
 
 // syslock uses one persistent L.mbox per directory. Hold an advisory
 // lock on the file in place of Plan 9's DMEXCL bit.
-fn lockMailbox(io: Io, path: Str) !?Io.File {
+pub fn lockMailbox(io: Io, path: Str) !Io.File {
     const cwd = Io.Dir.cwd();
     for (0..600) |_| {
         if (cwd.openFile(io, path, .{ .lock = .exclusive, .lock_nonblocking = true })) |file| {
@@ -30,7 +30,7 @@ fn lockMailbox(io: Io, path: Str) !?Io.File {
             else => return err,
         }
     }
-    return null;
+    return error.LockTimeout;
 }
 
 // C fill() writes the consumed prefix, then one pending space, then
@@ -114,8 +114,9 @@ pub fn run(io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, na
     const reg: fmt.Registry = .{};
     var stamp: [30]u8 = undefined;
     const bytes = blk: {
-        const lock = lockMailbox(io, lockpath) catch |err| fallback: {
+        const lock: ?Io.File = lockMailbox(io, lockpath) catch |err| fallback: {
             if (err == error.Canceled) return err;
+            if (err == error.LockTimeout) break :fallback null;
             log.syslog(io, &reg, false, "mail", "lock error: %s: %s", &.{ .{ .str = lockpath }, .{ .str = errorText(err) } });
             break :fallback null;
         };
