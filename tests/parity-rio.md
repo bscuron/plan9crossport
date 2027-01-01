@@ -455,8 +455,10 @@ cancels the operation.
 
 On Windows, foreground applications can receive the pick while rio has
 background capture. The 16 ms timer can also miss a complete click.
-During Reshape only, rio takes the right-button transitions directly
-and tracks the desktop pointer until the sweep finishes or is canceled.
+While picking a target for Reshape, Move, Hide or Delete, rio takes
+button transitions directly. During Reshape it tracks the desktop
+pointer through the separate sweep. A wheel event or another button
+cancels Reshape and rio waits for held buttons to be released.
 The timer keeps updating the red outline even without native capture.
 
 * `tests/rio-visual.py` checks every edge of a cross-window sweep,
