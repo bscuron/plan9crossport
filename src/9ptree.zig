@@ -16,6 +16,32 @@ pub const Tree = struct {
     destroy: ?Destroy,
     mutex: Io.Mutex = .init,
     next: u64 = 0,
+    service_lock: Io.Mutex = .init,
+    callbacks: Callbacks = .{},
+
+    /// Synchronous file callbacks run after the default permission checks.
+    /// Return an error string for Rerror, null for success. A Zig error
+    /// ends the connection. Configure these before serving connections.
+    pub const Callbacks = struct {
+        pub const Handler = *const fn (*Call) anyerror!?Str;
+        open: ?Handler = null,
+        create: ?Handler = null,
+        read: ?Handler = null,
+        write: ?Handler = null,
+    };
+
+    /// Borrowed for a single callback. Read handlers fill data and set count.
+    /// Write handlers set count. Create handlers transfer a new file reference
+    /// in created. The server uses that file as the open fid on success.
+    pub const Call = struct {
+        file: *File,
+        user: Str,
+        input: Msg,
+        data: []u8 = &.{},
+        count: u32 = 0,
+        iounit: u32 = 0,
+        created: ?*File = null,
+    };
 
     /// Supply the server's user for uid. A missing group defaults to uid.
     pub fn init(io: Io, a: std.mem.Allocator, uid: Str, gid: ?Str, mode: u32, destroy: ?Destroy) !*Tree {
@@ -29,8 +55,8 @@ pub const Tree = struct {
         return tree;
     }
 
-    /// Serve one connection with lib9p's default tree operations and no
-    /// application-specific file callbacks. The caller retains the tree.
+    /// Serve one connection. The caller retains the tree. Dispatch is
+    /// serialized across connections, with transport I/O outside the lock.
     pub fn serve(tree: *Tree, comptime name: Str, in: *Io.Reader, out: *Io.Writer) !void {
         const Session = TreeSession(name);
         var session = Session{
@@ -274,7 +300,15 @@ fn TreeSession(comptime name: Str) type {
             return result;
         }
 
+        fn callbackError(s: *Self, reason: Str) Msg {
+            if (reason.len > s.buf.len) return failure("too large");
+            @memmove(s.buf[0..reason.len], reason);
+            return failure(s.buf[0..reason.len]);
+        }
+
         fn dispatch(s: *Self, server: *Server, req: *Server.Request, t: *const Msg) !?Msg {
+            s.tree.service_lock.lockUncancelable(s.tree.io);
+            defer s.tree.service_lock.unlock(s.tree.io);
             switch (t.kind) {
                 .Tauth => return try lib.rejectAuth(&s.fids, req, t, name),
                 .Tattach => {
@@ -292,6 +326,8 @@ fn TreeSession(comptime name: Str) type {
             const f = &(req.value.fid orelse return failure("unknown fid")).value;
             const file = f.file.?;
             const is_dir = file.dir.qid.kind & 0x80 != 0;
+            const hooks = s.tree.callbacks;
+            var call = Tree.Call{ .file = file, .user = f.user, .input = t.* };
             switch (t.kind) {
                 .Twalk => return try s.walk(req, t),
                 .Tstat => return .{ .kind = .Rstat, .stat = file.dir.encode(&s.buf) catch return failure("stat too large") },
@@ -302,17 +338,32 @@ fn TreeSession(comptime name: Str) type {
                     var perm = ([_]u32{ 4, 2, 6, 1 })[t.mode & 3];
                     if (t.mode & 16 != 0) perm |= 2;
                     if (!file.hasperm(f.user, perm) or (t.mode & 64 != 0 and !f.canRemove())) return failure(denied);
+                    const qid = file.dir.qid;
                     if (is_dir) f.cursor = file.opendirfile() orelse return failure("opendirfile failed");
+                    if (hooks.open) |open| {
+                        if (try open(&call)) |reason| {
+                            if (f.cursor) |*cursor| cursor.closedirfile();
+                            f.cursor = null;
+                            return s.callbackError(reason);
+                        }
+                    }
                     f.mode = t.mode;
-                    return .{ .kind = .Ropen, .qid = file.dir.qid };
+                    return .{ .kind = .Ropen, .qid = qid, .iounit = call.iounit };
                 },
                 .Tread => {
                     if (t.count > std.math.maxInt(i32)) return failure(botch);
                     if (t.offset > std.math.maxInt(i64) or (is_dir and t.offset != 0 and t.offset != f.offset)) return failure("bad offset");
                     if ((f.mode orelse 3) & 3 == 1) return failure(botch);
-                    if (!is_dir) return failure("no srv->read");
-                    const cursor = if (f.cursor) |*c| c else return failure(botch);
                     const count = lib.ReadOnlyFid.readCount(t.count, server.limit);
+                    if (!is_dir) {
+                        const read = hooks.read orelse return failure("no srv->read");
+                        call.input.count = count;
+                        call.data = s.buf[0..count];
+                        if (try read(&call)) |reason| return s.callbackError(reason);
+                        if (call.count > count) return failure(botch);
+                        return .{ .kind = .Rread, .data = s.buf[0..call.count] };
+                    }
+                    const cursor = if (f.cursor) |*c| c else return failure(botch);
                     const n = try cursor.readdirfile(s.buf[0..count]);
                     f.offset = t.offset + n;
                     return .{ .kind = .Rread, .data = s.buf[0..n] };
@@ -322,12 +373,27 @@ fn TreeSession(comptime name: Str) type {
                     const mode: u32 = f.mode orelse std.math.maxInt(u32);
                     if (mode & 3 != 1 and mode & 3 != 2)
                         return failure(try std.fmt.bufPrint(&s.buf, "write on fid with open mode 0x{x}", .{mode}));
-                    return failure("no srv->write");
+                    const write = hooks.write orelse return failure("no srv->write");
+                    call.input.count = lib.ReadOnlyFid.readCount(t.count, server.limit);
+                    call.input.data = t.data[0..call.input.count];
+                    if (try write(&call)) |reason| return s.callbackError(reason);
+                    if (call.count > call.input.count) return failure(botch);
+                    file.dir.qid.version +%= 1;
+                    return .{ .kind = .Rwrite, .count = call.count };
                 },
                 .Tcreate => {
                     if (f.mode != null) return failure(botch);
                     if (!is_dir) return failure("create in non-directory");
-                    return failure(if (file.hasperm(f.user, 2)) "create prohibited" else denied);
+                    if (!file.hasperm(f.user, 2)) return failure(denied);
+                    const create = hooks.create orelse return failure("create prohibited");
+                    defer if (call.created) |c| c.closefile();
+                    if (try create(&call)) |reason| return s.callbackError(reason);
+                    const child = call.created orelse return failure(botch);
+                    call.created = null;
+                    file.closefile();
+                    f.file = child;
+                    f.mode = t.mode;
+                    return .{ .kind = .Rcreate, .qid = child.dir.qid, .iounit = call.iounit };
                 },
                 .Tremove => {
                     if (!f.canRemove()) return failure(denied);
