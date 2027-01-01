@@ -7,6 +7,16 @@ const posix = std.posix;
 const windows = @import("builtin").os.tag == .windows;
 const Str = []const u8;
 
+// NT relative opens bypass Win32 DOS device parsing. Map bare NUL names
+// explicitly so tee cannot create a hidden regular file in the cwd.
+pub fn nullDevice(path: Str) ?Str {
+    if (!windows) return null;
+    if (std.mem.findScalar(u8, path, '/') != null or std.mem.findScalar(u8, path, '\\') != null) return null;
+    const stem = std.mem.sliceTo(path, '.');
+    if (std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, stem, " "), "NUL")) return "\\\\.\\NUL";
+    return null;
+}
+
 pub fn restorePipe(io: Io) void {
     if (comptime posix.Sigaction != void and @hasField(posix.SIG, "PIPE")) {
         if (io.vtable == Io.Threaded.global_single_threaded.io().vtable) {

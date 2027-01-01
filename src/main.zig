@@ -547,7 +547,9 @@ fn files(io: Io, cmd: Command, program: Str, argv: Args, out: *Io.Writer) !u8 {
     var status: u8 = 0;
     for (0..@max(1, args.len)) |i| {
         const name: ?Str = if (args.len == 0) null else args[i];
-        const file = if (name) |n| Io.Dir.cwd().openFile(io, n, .{}) catch |err| {
+        const input = if (name) |n| (if (cmd == .cat or cmd == .wc) byteio.nullDevice(n) orelse n else n) else null;
+        const file = if (input) |path| Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
+            const n = name.?;
             const message = @import("metadata.zig").errorText(err);
             if (cmd == .wc) {
                 if (n.len == 0)

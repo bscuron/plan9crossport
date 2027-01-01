@@ -258,6 +258,7 @@ fn teeNotify() void {
 
 fn teeOpen(io: Io, path: []const u8, append: bool) !Io.File {
     const cwd = Io.Dir.cwd();
+    if (@import("byteio.zig").nullDevice(path)) |device| return cwd.openFile(io, device, .{ .mode = .write_only });
     if (!append) return cwd.createFile(io, path, .{});
     const file = cwd.openFile(io, path, .{ .mode = .write_only }) catch try cwd.createFile(io, path, .{});
     // tee.c seeks once, including for pipes where the seek fails.

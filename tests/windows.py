@@ -434,6 +434,14 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     run(nine, ["sed", "-n", "-e", "w saved lines", "-e", "s/a/b/w saved lines"], b"a\n")
     if sed_file.read_bytes() != b"original\na\nb\n":
         raise RuntimeError("sed did not append both writes in order")
+    if ext:
+        run(nine, ["cat", "NUL"])
+        for opts in (["NUL"], ["-a", "nul.txt"]):
+            result = run(nine, ["tee", *opts], raw, output=raw)
+            if result.stderr or any(p.name.lower() == opts[-1].lower() for p in cwd.iterdir()):
+                raise RuntimeError(f"tee mishandled null device {opts!r}: {result.stderr!r}")
+        run(nine, ["cat", "nul.txt"])
+        run(nine, ["wc", "-c", "NUL"], output=b"      0 NUL\n")
     run(nine, ["tee", "copied data"], raw, output=raw)
     if (cwd / "copied data").read_bytes() != raw:
         raise RuntimeError("tee changed binary data")
