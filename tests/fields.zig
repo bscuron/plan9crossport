@@ -115,11 +115,33 @@ extern fn snprint([*]u8, c_int, Cstr, ...) c_int;
 extern fn encodefmt(*anyopaque) c_int;
 extern fn fmtinstall(c_int, *const fn (*anyopaque) callconv(.c) c_int) c_int;
 
+// Run before tests that replace the global lib9 h flag.
+test "lib9 count conversions store output units at each conversion" {
+    const Counts = struct { b: i8, h: i16, i: c_int, l: c_long, ll: i64 };
+    const pattern = "λ%130d%hhn-%hn %nα%ln🐈%lln";
+    var want: Counts = undefined;
+    var got: Counts = undefined;
+    const args = [_]p9.format.Arg{
+        .{ .int = 1 },                    .{ .count = .{ .byte = &got.b } }, .{ .count = .{ .short = &got.h } },
+        .{ .count = .{ .int = &got.i } }, .{ .count = .{ .long = &got.l } }, .{ .count = .{ .vlong = &got.ll } },
+    };
+    var buf: [192]u8 = undefined;
+    var runes: [192]u32 = undefined;
+    const n = snprint(&buf, buf.len, pattern, @as(c_int, 1), &want.b, &want.h, &want.i, &want.l, &want.ll);
+    try t.expectEqual(@as(usize, @intCast(n)), try p9.format.snprint(&buf, pattern, &args));
+    try t.expectEqualDeep(want, got);
+    const nr = runesnprint(&runes, runes.len, pattern, @as(c_int, 1), &want.b, &want.h, &want.i, &want.l, &want.ll);
+    try t.expectEqual(@as(usize, @intCast(nr)), try p9.format.runesnprint(&runes, pattern, &args));
+    try t.expectEqualDeep(want, got);
+}
+
 test "lib9 encodefmt byte precision, case and padding" {
     const input = "Hello\x00\xff world, hello again. The longer string exercises dynamic allocation.";
     inline for (.{ "H", "lH", "<", "[" }) |verb| {
         const v = verb[verb.len - 1];
         try t.expectEqual(0, fmtinstall(v, encodefmt));
+        var reg: p9.format.Registry = .{};
+        try reg.fmtinstall(v, p9.format.encodefmt);
         for (0..input.len + 1) |n| {
             var expected: [256]u8 = undefined;
             const count = snprint(&expected, expected.len, "%-20.*" ++ verb, @as(c_int, @intCast(n)), input.ptr);
@@ -127,6 +149,8 @@ test "lib9 encodefmt byte precision, case and padding" {
             var out = std.Io.Writer.fixed(&buf);
             try p9.encoding.encodefmt(t.allocator, &out, .{ .width = 20, .precision = n, .left = true }, v, verb.len == 2, input);
             try t.expectEqualStrings(expected[0..@intCast(count)], out.buffered());
+            const len = try reg.printBounded(&buf, "%-20.*" ++ verb, &.{ .{ .int = @intCast(n) }, .{ .str = input } });
+            try t.expectEqualStrings(expected[0..@intCast(count)], buf[0..len]);
         }
     }
 }
