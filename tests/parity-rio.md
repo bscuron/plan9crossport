@@ -117,6 +117,14 @@ reference was plan9port at `5eb5c9fa`.
   The reference raised the dialog and kept the current client focused.
   Both managers now do this even after the owner disappears and the
   client withdraws and remaps the dialog.
+  When the client changed WM_TRANSIENT_FOR just after a remap request,
+  Zig read the new owner too soon and focused the wrong window. Both
+  managers now use the last processed owner for the remap, including
+  when a menu defers both events. The probe sends a title change before
+  the owner change because C's timestamp() can consume the first queued
+  PropertyNotify during activation. Without that extra event C missed
+  an owner deletion in this sequence. Zig uses a separate connection
+  for timestamps and still receives the deletion.
 * RIO-14, 15 and 17. Run `python3 tests/rio-registration.py /path/to/rio`
   on both managers. The reference registered clients on their creation
   desktop and deferred initial hints on unmapped windows until their

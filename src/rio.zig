@@ -26,6 +26,7 @@ const Client = struct {
     activation: u64 = 0,
     hold: bool = false,
     protocols: Protocols = .{},
+    transient_for: u32 = 0,
     // C rio keeps a separate frame. Track the difference between
     // c->x,y and our native client origin across configure and remap.
     frame_border: bool = false,
@@ -683,12 +684,11 @@ const Manager = struct {
             // A second MapRequest may already be queued when the first
             // maps the client. NormalState raises it without taking
             // focus unless it is a transient of the current client.
-            const parent = try m.transientOwner(id);
             try m.show(c, true);
             const client = m.clients.orderedRemove(i);
             m.clients.appendAssumeCapacity(client);
             try m.w.request(12, 0, &.{ id, 64, 0 }, "");
-            if (m.ownerCurrent(parent)) try m.focus(id, false);
+            if (m.ownerCurrent(client.transient_for)) try m.focus(id, false);
             return;
         }
         const attr = try m.q.attributes(id);
@@ -711,7 +711,9 @@ const Manager = struct {
             break :blk hints.len >= 8 * 4 and X.word(hints, 8) == 3;
         };
         const protocols = if (prior) |c| c.protocols else try m.getProtocols(id);
-        const parent = try m.transientOwner(id);
+        // event.c uses the last processed WM_TRANSIENT_FOR on remap.
+        // Querying now could read a change queued after MapRequest.
+        const parent = if (prior) |c| c.transient_for else try m.transientOwner(id);
         const normal = try m.hint(id, 40, 41, 18); // WM_NORMAL_HINTS, WM_SIZE_HINTS
         const flags: u32 = if (normal.len >= 60 and X.word(normal, 0) != 0) X.word(normal, 0) else 8;
         const fixed = flags & (2 | 8) != 0 or (flags & (16 | 32) == (16 | 32) and X.word(normal, 20) == X.word(normal, 28) and X.word(normal, 24) == X.word(normal, 32));
@@ -792,6 +794,7 @@ const Manager = struct {
             // Only a terminal started via New inherits hold at startup.
             .hold = if (prior) |c| c.hold else resize.terminal and try m.holdMode(id),
             .protocols = protocols,
+            .transient_for = parent,
             .client_offset = offset,
             .origin = .{ .x = x - offset, .y = y - offset },
             .frame_border = if (prior) |c| c.frame_border else false,
@@ -1078,7 +1081,12 @@ const Manager = struct {
                 };
                 std.debug.print("rio: {s} (this should not happen)\n", .{kind});
             },
-            28 => if (id == 40) {
+            28 => if (id == 68) {
+                const window = X.word(msg, 4);
+                if (m.findAny(window)) |i| {
+                    m.clients.items[i].transient_for = try m.transientOwner(window);
+                }
+            } else if (id == 40) {
                 const window = X.word(msg, 4);
                 if (m.find(window)) |i| {
                     const c = &m.clients.items[i];
@@ -1236,12 +1244,14 @@ fn dispatch(screens: []Screen, arena: *std.heap.ArenaAllocator) !Result {
             if (fds[i].revents == 0 and w.input.interface.bufferedLen() == 0) continue;
             var msg: X.Message = undefined;
             try w.input.interface.readSliceAll(&msg);
-            switch (msg[0] & 127) {
-                2, 9, 16, 17, 18, 20, 21, 23, 33 => if (pointerGrabbed(screens)) {
-                    try queue.append(a, .{ .manager = &screen.manager, .msg = msg });
-                    continue;
-                },
-                else => {},
+            const defer_during_grab = switch (msg[0] & 127) {
+                2, 9, 16, 17, 18, 20, 21, 23, 33 => true,
+                28 => X.word(&msg, 8) == 68, // WM_TRANSIENT_FOR must follow earlier maps.
+                else => false,
+            };
+            if (defer_during_grab and pointerGrabbed(screens)) {
+                try queue.append(a, .{ .manager = &screen.manager, .msg = msg });
+                continue;
             }
             if (screen.manager.event(&msg) catch |err| switch (err) {
                 error.WindowGone => continue,
