@@ -26,11 +26,14 @@ fn parse(argv: Args) !Options {
         if (arg.len < 2 or (arg[0] != '+' and arg[0] != '-')) break;
         const rest = args;
         args = args[1..];
-        if (std.mem.eql(u8, arg, "--")) break;
+        if (arg[0] == '-' and arg[1] == '-') break;
         var number: []const u8 = arg;
         const legacy = std.ascii.isDigit(arg[1]);
         if (!legacy) {
-            if (arg[0] != '-') return error.Usage;
+            if (arg[0] != '-') {
+                args = rest;
+                break;
+            }
             switch (arg[1]) {
                 'f' => {
                     opts.follow = true;
@@ -60,6 +63,7 @@ fn parse(argv: Args) !Options {
         opts.from_start = number[0] == '+';
         if (opts.from_start or number[0] == '-') number = number[1..];
         opts.count = @import("filesystem.zig").number64(number, 0);
+        if (opts.count > std.math.maxInt(i64)) return error.LongOverflow;
         if (opts.count > std.math.maxInt(i32)) return error.TooBig;
         if (legacy) {
             var suffix = std.mem.trimStart(u8, number, "+-0123456789");
@@ -179,6 +183,13 @@ fn zeroError() []const u8 {
     return if (builtin.os.tag == .linux) "Success" else "No error";
 }
 
+fn rangeError() []const u8 {
+    const builtin = @import("builtin");
+    if (builtin.link_libc and builtin.os.tag != .windows)
+        return std.mem.span(strerror(@backingInt(std.c.E.RANGE)));
+    return if (builtin.os.tag == .linux) "Numerical result out of range" else "Result too large";
+}
+
 pub fn run(io: Io, alloc: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
     const opts = parse(argv) catch |err| {
         if (err == error.Usage) {
@@ -186,17 +197,23 @@ pub fn run(io: Io, alloc: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
         } else std.debug.print("tail: {s}: {s}\n", .{ switch (err) {
             error.IncompatibleOptions => "incompatible options",
             error.ExcessOption => "excess option",
-            error.TooBig => "too big",
+            error.TooBig, error.LongOverflow => "too big",
             error.Usage => unreachable,
-        }, zeroError() });
+        }, if (err == error.LongOverflow) rangeError() else zeroError() });
         return 1;
     };
     const file = if (opts.path) |path| Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
-        std.debug.print("tail: {s}: {s}\n", .{ path, @import("metadata.zig").errorText(err) });
+        std.debug.print("tail: {f}: {s}\n", .{ @import("utf.zig").fmtString(path), @import("metadata.zig").errorText(err) });
         return 1;
     } else Io.File.stdin();
     defer if (opts.path != null) file.close(io);
     const stat = try file.stat(io);
+    if (stat.kind == .directory) {
+        // lib9 allows SEEK_SET on a directory but rejects SEEK_END.
+        // fatal("") reports the error and exits with an empty status.
+        std.debug.print("tail: : {s}\n", .{if (opts.from_start) "Is a directory" else "bad seek in directory"});
+        return 0;
+    }
     const regular = stat.kind == .file;
     var skip: u64 = if (opts.from_start) opts.count else 0;
     if (regular) {
@@ -222,10 +239,11 @@ pub fn run(io: Io, alloc: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
     var length = stat.size;
     var buf: [8192]u8 = undefined;
     while (true) {
-        const n = file.readStreaming(io, &.{&buf}) catch |err| {
+        const size = if (opts.bytes and skip > 0) @min(skip, buf.len) else buf.len;
+        const n = file.readStreaming(io, &.{buf[0..@intCast(size)]}) catch |err| {
             if (err != error.EndOfStream) return err;
             if (!opts.follow or !regular) break;
-            try out.flush();
+            // An empty copy() pass does not flush skip()'s suffix.
             try Io.sleep(io, .fromSeconds(5), .awake);
             const new_length = try file.length(io);
             if (new_length < length) try io.vtable.fileSeekTo(io.userdata, file, 0);
@@ -242,12 +260,15 @@ pub fn run(io: Io, alloc: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
                 threshold = @max(rest.len *| 2, 16384);
             }
         } else {
+            // skip() buffers the suffix of the block containing the last
+            // skipped newline. Only copy() flushes after each later read.
+            const skipping_lines = !opts.bytes and skip > 0;
             var start: usize = 0;
             while (start < n and skip > 0) : (start += 1) {
                 if (opts.bytes or buf[start] == '\n') skip -= 1;
             }
             try out.writeAll(buf[start..n]);
-            try out.flush();
+            if (!skipping_lines) try out.flush();
         }
     }
     if (retain) {
