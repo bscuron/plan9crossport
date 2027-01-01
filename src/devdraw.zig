@@ -564,10 +564,10 @@ pub const Device = struct {
         const screen = d.screens.getPtr(list[0].screen).?;
         const stack = &screen.state;
         d.windowChanged(list[0].screen);
-        var i = list.len;
-        while (i > 0) {
-            i -= 1;
-            if (front) stack.toFront(list[i].window) else stack.toRear(list[i].window);
+        var anchor: ?*layer.Layer = null;
+        for (list) |v| {
+            stack.stackNext(v.window, front, anchor);
+            anchor = v.window;
         }
         d.syncPeers(screen);
     }

@@ -31,6 +31,12 @@ void refreshwindows(void) {
     int ref;
     Image *base,*lower,*upper,*patch;
     Screen *s;
+    int fd=open("src/font/lucm/latin1.9",OREAD);
+    Subfont *sub=readsubfont(display,nil,fd,0);
+    if(!sub)sysfatal("readsubfont: %r");
+    close(fd);
+    Font *f=mkfont(sub,0);
+    if(!f)sysfatal("mkfont: %r");
     for(ref=Refbackup;ref<=Refmesg;ref++){
         print("refresh %d\n",ref);
         base=allocimage(display,Rect(0,0,8,8),XRGB32,0,DBlack);
@@ -41,6 +47,15 @@ void refreshwindows(void) {
         Image *copy=allocimage(display,base->r,XRGB32,0,0x444444ff);
         draw(copy,lower->r,lower,nil,lower->r.min);
         sample(copy,"obscured source");
+        Point box[]={{1,1},{7,1},{7,7},{1,7}};
+        draw(copy,copy->r,display->black,nil,ZP);
+        fillpoly(copy,box,4,1,lower,box[0]);
+        sample(copy,"obscured fillpoly");
+        draw(copy,copy->r,display->black,nil,ZP);
+        string(copy,Pt(0,-4),lower,Pt(0,-4),f,"A");
+        sample(copy,"obscured text");
+        stringbg(copy,Pt(0,-4),display->black,ZP,f,"A",lower,Pt(0,-4));
+        sample(copy,"obscured text background");
         Screen *other=allocscreen(copy,lower,0);
         Image *inside=allocwindow(other,copy->r,Refbackup,0x666666ff);
         freeimage(inside);
@@ -79,6 +94,31 @@ void refreshwindows(void) {
         if(!patch)sysfatal("patch: %r");
         sample(base,"unfilled");
         freeimage(patch);
+        freeimage(lower);
+        freescreen(s);
+        freeimage(base);
+    }
+    freefont(f);
+    // A group already in order never exposes its lower window.
+    for(ref=Refnone;ref<=Refmesg;ref++){
+        base=allocimage(display,Rect(0,0,8,8),XRGB32,0,DBlack);
+        s=allocscreen(base,display->black,0);
+        lower=allocwindow(s,Rect(1,1,7,7),Refbackup,DWhite);
+        upper=allocwindow(s,Rect(2,2,5,5),ref,DBlack);
+        Image *front[]={upper,lower};
+        Image *rear[]={lower,upper};
+        topnwindows(front,2);
+        sample(base,"group front");
+        draw(upper,upper->r,display->black,nil,ZP);
+        bottomnwindows(rear,2);
+        sample(base,"group rear");
+        Image *third=allocwindow(s,Rect(3,1,7,6),Refbackup,0x777777ff);
+        topnwindows(front,2);
+        sample(base,"group raised");
+        bottomnwindows(rear,2);
+        sample(base,"group lowered");
+        freeimage(third);
+        freeimage(upper);
         freeimage(lower);
         freescreen(s);
         freeimage(base);
