@@ -673,8 +673,40 @@ const Editor = struct {
         try result.writer.writeAll(e.text[pos..]);
         return result.written();
     }
+    // sam/file.c merges nearby log entries into one deletion followed
+    // by an insertion at the old end. rasp.c shifts the entire mark only
+    // for deletions ending at or before it and insertions strictly before
+    // it. Overlaps retain the original rune width until clipped at EOF.
+    fn editedMark(e: *Editor, output: Str) Range {
+        if (e.mark.end == 0) return e.mark;
+        var start = runeCount(e.text[0..e.mark.start]);
+        const width = runeCount(e.text[e.mark.start..e.mark.end]);
+        var i: usize = 0;
+        const edits = e.changes.items;
+        while (i < edits.len and edits[i].range.start < e.mark.start) {
+            const first = edits[i].range.start;
+            var end = edits[i].range.end;
+            var inserted = runeCount(edits[i].text);
+            i += 1;
+            while (i < edits.len) : (i += 1) {
+                const edit = edits[i];
+                const gap = runeCount(e.text[end..edit.range.start]);
+                const n = runeCount(edit.text);
+                if (gap > 50 or inserted + gap + n >= 2048) break;
+                inserted += gap + n;
+                end = edit.range.end;
+            }
+            if (end > e.mark.start) break;
+            start -= runeCount(e.text[first..end]);
+            if (end < e.mark.start) start += inserted;
+        }
+        const lo = offset(output, start);
+        return span(lo, lo + offset(output[lo..], width));
+    }
+
     fn apply(e: *Editor, old: Range, output: Str) void {
         e.checkpointReserved(old);
+        if (!e.acme_edit) e.mark = e.editedMark(output);
         e.text = output;
         if (e.transfer_dot) |dot| e.selectTransferred(dot.at, dot.runes);
         e.mark = span(@min(e.text.len, e.mark.start), @min(e.text.len, e.mark.end));
@@ -2902,4 +2934,48 @@ test "sam matching replacements change revision and undo restores menu markers i
     try e.command("u");
     try e.command("1s/a/a/");
     try t.expect(e.modified and e.dirty());
+}
+
+test "sam marks follow edits before the range and preserve their rune width" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    for ([_]struct { Str, Str }{
+        .{ "0a/é/", "λβδ\n" },
+        .{ "1d", "λβδ\n" },
+        .{ "1c/曲/", "曲λβδ" },
+        .{ "2i/曲/", "曲λβδ" },
+        .{ "#3,#6d", "\nZ\n" },
+        .{ "1t0", "λβδ\n" },
+    }) |case| {
+        var e = Editor{ .a = a, .out = &out.writer, .text = "abc\nλβδ\nZ\n", .dot = span(0, 0) };
+        try e.command("2k");
+        try e.command(case[0]);
+        try e.command("'p");
+        try t.expectEqualStrings(case[1], out.written());
+        out.clearRetainingCapacity();
+        try e.command("u");
+        try e.command("'p");
+        try t.expectEqualStrings("λβδ\n", out.written());
+        out.clearRetainingCapacity();
+    }
+}
+
+test "sam marks observe the 50 rune merge gap across a move" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    for ([_]usize{ 50, 51 }) |gap| {
+        var text = Io.Writer.Allocating.init(a);
+        try text.writer.writeAll("x");
+        for (0..gap) |_| try text.writer.writeAll("二");
+        var e = Editor{ .a = a, .out = &out.writer, .text = text.written(), .dot = span(0, 0) };
+        try e.command("#2,#3k");
+        try e.command("0,#1m$");
+        try t.expectEqual(if (gap == 50) span(6, 9) else span(3, 6), e.mark);
+    }
 }
