@@ -275,6 +275,7 @@ fn signed(value: usize) i32 {
 fn buttons(flags: usize) u32 {
     return @intCast((flags & 1) | ((flags & 16) >> 3) | ((flags & 2) << 1));
 }
+pub const enableDevdrawKeys = enableEditorKeys;
 pub fn enableEditorKeys(self: *W) !void {
     self.editor_keys = true;
 }

@@ -29,6 +29,7 @@ keys: [256][6]u32,
 level3: u16,
 num_lock: u16,
 editor_keys: bool,
+devdraw: ?DevdrawMouse,
 editor_buttons: @import("editorbuttons.zig").Buttons(Mouse),
 alt_down: bool,
 focus_lost: bool,
@@ -95,6 +96,7 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
     w.io = io;
     w.editor_keys = false;
     w.editor_buttons = .{};
+    w.devdraw = null;
     w.alt_down = false;
     w.stream = try addr.connect(io);
     errdefer w.close();
@@ -212,6 +214,10 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
     try w.label(title);
     try w.request(8, 0, &.{w.id}, "");
     try out.flush();
+}
+pub fn enableDevdrawKeys(w: *Window) !void {
+    try w.enableEditorKeys();
+    w.devdraw = .{};
 }
 pub fn enableEditorKeys(w: *Window) !void {
     // Include KeyRelease for an Alt tap, and FocusChange to disarm Alt
@@ -363,6 +369,37 @@ pub fn waitEvent(w: *Window, ms: i32) !bool {
     var fds = [_]std.posix.pollfd{.{ .fd = w.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
     return try std.posix.poll(&fds, ms) != 0;
 }
+// x11-screen.c remembers logical buttons across motion and release.
+// Direct Acme uses the physical button mask and handles primary itself.
+const DevdrawMouse = struct {
+    primary: u32 = 1,
+    shift: bool = false,
+
+    fn report(d: DevdrawMouse, m: Mouse) Event {
+        var result = m;
+        if (d.shift) result.buttons <<= 5;
+        return .{ .mouse = result };
+    }
+
+    fn track(d: *DevdrawMouse, w: *Window, m: Mouse, op: u8, detail: u8) Event {
+        const held = &w.editor_buttons;
+        var logical = m;
+        logical.buttons = held.last.buttons;
+        if (op != 6 and detail > 0 and detail <= 32) {
+            if (op == 4 and detail == 1)
+                d.primary = if (held.keys & 2 != 0) 2 else if (held.keys & 4 != 0) 4 else 1;
+            const bit = if (detail == 1) d.primary else @as(u32, 1) << @intCast(detail - 1);
+            if (op == 4) logical.buttons |= bit else logical.buttons &= ~bit;
+        }
+        held.last = logical;
+        logical.buttons |= held.extra;
+        return d.report(logical);
+    }
+};
+fn modifierEvent(w: *Window, m: Mouse) Event {
+    return if (w.devdraw) |d| d.report(m) else .{ .mouse = m };
+}
+
 pub fn lostFocus(w: *Window) bool {
     return w.focus_lost;
 }
@@ -383,12 +420,21 @@ pub fn event(w: *Window) !Event {
                     0xffe7...0xffea, 0xff20 => {
                         const tap = w.alt_down and op == 3;
                         w.alt_down = op == 2 and !held;
-                        if (w.editor_buttons.modifier(4, op == 2)) |m| return .{ .mouse = m };
+                        if (w.editor_buttons.modifier(4, op == 2)) |m| return w.modifierEvent(m);
                         if (tap) return .{ .key = keyboard.Kalt };
                         return .ignored;
                     },
                     0xffe3, 0xffe4 => {
-                        if (w.editor_buttons.modifier(2, op == 2)) |m| return .{ .mouse = m };
+                        if (w.editor_buttons.modifier(2, op == 2)) |m| return w.modifierEvent(m);
+                        return .ignored;
+                    },
+                    0xffe1, 0xffe2 => {
+                        if (op == 2) w.alt_down = false;
+                        if (w.devdraw) |*d| {
+                            d.shift = op == 2;
+                            // Recompute the extra buttons without changing Ctrl or Alt.
+                            if (w.editor_buttons.modifier(0, op == 2)) |m| return d.report(m);
+                        }
                         return .ignored;
                     },
                     else => if (op == 2) {
@@ -402,6 +448,7 @@ pub fn event(w: *Window) !Event {
         10 => {
             w.alt_down = false;
             w.editor_buttons = .{};
+            if (w.devdraw != null) w.devdraw = .{};
         },
         4, 5, 6 => {
             if (op == 4) w.alt_down = false;
@@ -411,6 +458,7 @@ pub fn event(w: *Window) !Event {
                 if (op == 4) buttons |= bit else buttons &= ~bit;
             }
             const m = Mouse{ .x = @as(i16, @bitCast(u16le(msg[24..]))), .y = @as(i16, @bitCast(u16le(msg[26..]))), .buttons = buttons, .time = u32le(msg[4..]), .shift = state & 1 != 0, .primary = if (state & 4 != 0) 2 else if (state & 8 != 0) 4 else 1 };
+            if (w.devdraw) |*d| return d.track(w, m, op, msg[1]);
             return .{ .mouse = if (w.editor_keys) w.editor_buttons.track(m) else m };
         },
         12 => if (u16le(msg[16..]) == 0) return .expose,
@@ -457,6 +505,7 @@ test "Acme X11 modifier release reveals held secondary buttons" {
     w.level3 = 0;
     w.editor_keys = true;
     w.editor_buttons = .{};
+    w.devdraw = null;
     w.alt_down = false;
     w.keys[37] = .{ 0xffe3, 0, 0, 0, 0, 0 };
     w.keys[64] = .{ 0xffe9, 0, 0, 0, 0, 0 };
