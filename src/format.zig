@@ -527,31 +527,7 @@ fn renderTyped(comptime T: type, dest: *Writer, format: []const T, values: []con
                 const a = try next(&args);
                 if (a != .float) return error.InvalidArgument;
                 const f = floatfmt.Format{ .verb = s.verb, .precision = s.field.precision orelse 6, .width = s.field.width, .alternate = s.sharp, .zero = s.zero, .sign = s.sign, .left = s.field.left };
-                var buf: [600]u8 = undefined;
-                // xdtoa tests f < 0, so negative zero follows the
-                // positive sign flags. Leave printf-mode output alone.
-                const text = try f.render(&buf, if (a.float == 0) 0 else a.float);
-                if (!std.math.isFinite(a.float)) {
-                    // __efgfmt keeps only width and left alignment.
-                    var field = s.field;
-                    field.precision = null;
-                    try field.fmtstrcpy(out, text);
-                    continue;
-                }
-                const sign: ?u8 = if (text[0] == '-') '-' else f.sign;
-                const body = if (text[0] == '-') text[1..] else text;
-                const decimal_parts = std.mem.cutScalar(u8, body, '.');
-                const width = if (decimal_parts != null) body.len - 1 + utf.utflen(locale.decimal) else body.len;
-                const pad = f.width -| (width + @as(usize, @intFromBool(sign != null)));
-                if (!f.left and !f.zero) try out.splatByteAll(' ', pad);
-                if (sign) |ch| try out.writeByte(ch);
-                if (!f.left and f.zero) try out.splatByteAll('0', pad);
-                if (decimal_parts) |split| {
-                    try out.writeAll(split[0]);
-                    try out.writeAll(locale.decimal);
-                    try out.writeAll(split[1]);
-                } else try out.writeAll(body);
-                if (f.left) try out.splatByteAll(' ', pad);
+                try f.writeNumber(out, a.float, locale.decimal, false);
             },
             else => try badVerb(out, s),
         }
@@ -975,4 +951,26 @@ test "formatter string copy helpers preserve raw runes in rune outputs" {
     try fmtstrcpy(.{ .precision = 1 }, &rw.out, "λx");
     try fmtrunestrcpy(.{ .width = 4, .precision = 2, .left = true }, &rw.out, &.{ 0xffffffff, 0x110000, 'x' });
     try t.expectEqualSlices(u32, &.{ 'λ', 0xffffffff, 0x110000, ' ', ' ' }, try runefmtstrflush(&rw));
+}
+
+test "extended floating precision streams zeros before the suffix and respects rune width" {
+    const t = std.testing;
+    var reg: Registry = .{};
+    reg.fmtlocaleinit("·", null, null);
+    var buf: [512]u8 = undefined;
+    const args = [_]Arg{.{ .float = -12.5 }};
+    const n = try reg.printBounded(&buf, "%0400.350E", &args);
+    try t.expectEqual(401, n);
+    try t.expectEqual('-', buf[0]);
+    try t.expect(std.mem.endsWith(u8, buf[0..n], "000E+01"));
+    try t.expectEqualStrings("1·25", buf[44..49]);
+    var runes: [405]u32 = undefined;
+    const nr = try reg.printRunes(&runes, "%0400.350E", &args);
+    try t.expectEqual(400, nr);
+    try t.expectEqualSlices(u32, &.{ '1', '·', '2', '5' }, runes[44..48]);
+    try t.expectEqualSlices(u32, &.{ 'E', '+', '0', '1' }, runes[396..400]);
+    const truncated = try snprint(&buf, "%.1000000f", &args);
+    try t.expectEqual(buf.len - 1, truncated);
+    try t.expect(std.mem.startsWith(u8, &buf, "-12.5"));
+    try t.expect(std.mem.allEqual(u8, buf[5..truncated], '0'));
 }

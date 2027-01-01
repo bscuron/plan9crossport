@@ -52,3 +52,7 @@ for fmt in ("%.201f", "%.252f", "%.248e", "%.248E", "%.252g", "%#.252g"):
 if os.name == "posix":
     for limit in (0, 3, 8192):
         check("2500", limit=limit)
+
+# High precision %g still fits the fixed line when trailing zeros are removed.
+for fmt in ("%.253g", "%.325G", "%.1000g", "%.65536g", "%#.253g"):
+    check("-f", fmt, "1.25", "1.25")
