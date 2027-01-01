@@ -854,3 +854,15 @@ returns zero bytes then a 65-byte stat. Offset one fails and offset
 zero at the end still returns zero bytes. Check the remove diagnostics
 for nonempty a and root. Removing a/b as ann succeeds and walking the
 same path again returns one qid.
+
+### lib9p tree file callbacks
+
+Include the pinned src/lib9p/ramfs.c in a private fixture with threadmain
+renamed. Serve fs over private pipes on an ann/staff tree with mode 0755.
+Wrap fsopen to reject mode 1 and fswrite to reject offset 900 and report
+a successful two-byte write at offset 800. Replay the 19 requests in
+the Zig tree callback test. At msize 128 the 105-byte write stores
+104 bytes, and a 512-byte read returns those 104 bytes. Stat shows
+version 1 after the write and after the rejection, then version 2 after
+the short write. Reopening with truncation after a failed open clears
+the length and leaves version 2.

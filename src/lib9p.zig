@@ -974,3 +974,95 @@ test "lib9p tree default responder walks files and streams directory records" {
     }
     try t.expectEqual(0, replies.bufferedLen());
 }
+
+test "lib9p tree callbacks bound file IO and only advance versions after successful writes" {
+    const t = std.testing;
+    const Hooks = struct {
+        fn create(c: *Tree.Call) !?[]const u8 {
+            c.created = try c.file.createfile(c.input.name, c.user, c.input.perm, c.file.aux);
+            return null;
+        }
+        fn open(c: *Tree.Call) !?[]const u8 {
+            if (c.input.mode == 1) return "open rejected";
+            if (c.input.mode & 16 != 0) c.file.dir.length = 0;
+            return null;
+        }
+        fn write(c: *Tree.Call) !?[]const u8 {
+            if (c.input.offset == 900) return "write rejected";
+            if (c.input.offset == 800) {
+                c.count = 2;
+                return null;
+            }
+            const bytes: *[104]u8 = @ptrCast(c.file.aux.?);
+            try t.expectEqual(bytes.len, c.input.count);
+            try t.expectEqual(bytes.len, c.input.data.len);
+            @memcpy(bytes, c.input.data);
+            c.count = c.input.count;
+            c.file.dir.length = c.count;
+            return null;
+        }
+        fn read(c: *Tree.Call) !?[]const u8 {
+            const bytes: *[104]u8 = @ptrCast(c.file.aux.?);
+            const result = readBuf(bytes[0..@intCast(c.file.dir.length)], c.input.offset, c.input.count);
+            try t.expectEqual(c.data.len, c.input.count);
+            @memcpy(c.data[0..result.len], result);
+            c.count = @intCast(result.len);
+            return null;
+        }
+    };
+    const tree = try Tree.init(t.io, t.allocator, "ann", "staff", 0o755, null);
+    defer tree.deinit();
+    tree.callbacks = .{ .create = Hooks.create, .open = Hooks.open, .read = Hooks.read, .write = Hooks.write };
+    var data: [104]u8 = undefined;
+    tree.root.aux = &data;
+    const payload: [105]u8 = @splat('a');
+    const attach = Msg{ .kind = .Tattach, .fid = 1, .uname = "ann" };
+    const stat = Msg{ .kind = .Tstat, .fid = 1 };
+    var walk = Msg{ .kind = .Twalk, .fid = 1, .newfid = 1, .nwalk = 1 };
+    walk.names[0] = "x";
+    const cases = [_]struct { request: Msg, kind: p.Kind, reason: []const u8 = "", count: u32 = 0, version: u32 = 0 }{
+        .{ .request = .{ .kind = .Tversion, .version = "9P2000", .msize = 128 }, .kind = .Rversion },
+        .{ .request = .{ .kind = .Tattach, .fid = 2, .uname = "bob" }, .kind = .Rattach },
+        .{ .request = .{ .kind = .Tcreate, .fid = 2, .name = "x", .perm = 0o600, .mode = 2 }, .kind = .Rerror, .reason = "permission denied" },
+        .{ .request = attach, .kind = .Rattach },
+        .{ .request = .{ .kind = .Tcreate, .fid = 1, .name = "x", .perm = 0o600, .mode = 2 }, .kind = .Rcreate },
+        .{ .request = .{ .kind = .Twrite, .fid = 1, .data = &payload }, .kind = .Rwrite, .count = 104 },
+        .{ .request = stat, .kind = .Rstat, .count = 104, .version = 1 },
+        .{ .request = .{ .kind = .Tread, .fid = 1, .count = 512 }, .kind = .Rread, .count = 104 },
+        .{ .request = .{ .kind = .Twrite, .fid = 1, .offset = 900, .data = "bad" }, .kind = .Rerror, .reason = "write rejected" },
+        .{ .request = stat, .kind = .Rstat, .count = 104, .version = 1 },
+        .{ .request = .{ .kind = .Twrite, .fid = 1, .offset = 800, .data = "short" }, .kind = .Rwrite, .count = 2 },
+        .{ .request = stat, .kind = .Rstat, .count = 104, .version = 2 },
+        .{ .request = .{ .kind = .Tclunk, .fid = 1 }, .kind = .Rclunk },
+        .{ .request = attach, .kind = .Rattach },
+        .{ .request = walk, .kind = .Rwalk },
+        .{ .request = .{ .kind = .Topen, .fid = 1, .mode = 1 }, .kind = .Rerror, .reason = "open rejected" },
+        .{ .request = .{ .kind = .Topen, .fid = 1, .mode = 18 }, .kind = .Ropen },
+        .{ .request = stat, .kind = .Rstat, .version = 2 },
+        .{ .request = .{ .kind = .Tread, .fid = 1, .count = 12 }, .kind = .Rread },
+    };
+    var wire: [1024]u8 = undefined;
+    var len: usize = 0;
+    for (cases) |case| len += (try case.request.encode(wire[len..])).len;
+    var input = Io.Reader.fixed(wire[0..len]);
+    var output = Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    try tree.serve("ramfs", &input, &output.writer);
+    var replies = Io.Reader.fixed(output.written());
+    for (cases) |case| {
+        const reply = (try receive(&replies, &wire)).?;
+        try t.expectEqual(case.kind, reply.kind);
+        switch (reply.kind) {
+            .Rerror => try t.expectEqualStrings(case.reason, reply.ename),
+            .Rread => try t.expectEqualSlices(u8, payload[0..case.count], reply.data),
+            .Rwrite => try t.expectEqual(case.count, reply.count),
+            .Rstat => {
+                const entry = try p.Stat.decode(reply.stat);
+                try t.expectEqual(case.count, entry.length);
+                try t.expectEqual(case.version, entry.qid.version);
+            },
+            else => {},
+        }
+    }
+    try t.expectEqual(0, replies.bufferedLen());
+}
