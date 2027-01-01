@@ -246,6 +246,7 @@ test "libdraw named attachment, public screen, stacking and window origins" {
     }
     if (env.get("P9_TEST_FONT")) |spec| {
         try checkNamedSubfonts(&d, env.get("P9_TEST_CURVES"));
+        try checkDefaultSubfonts(&d);
         try checkDisplayFormats(&d, spec);
     }
 }
@@ -311,6 +312,27 @@ fn checkNamedSubfonts(d: *Display, reference: ?[]const u8) !void {
         try d.unloadImage(large.bits.id, pixels);
         try dump.writer.writeAll(pixels.data);
         try t.expectEqualSlices(u8, expected, dump.written());
+    }
+}
+
+fn checkDefaultSubfonts(d: *Display) !void {
+    for ([_][]const u8{ "*default*", "02**default*" }, [_][]const u8{ "*default*", "2**default*" }, [_]i32{ 1, 2 }) |spec, key, scale| {
+        const fallback = try d.openFont(spec);
+        try t.expect(try d.lookupSubfont(key) == null);
+        try t.expectEqual(draw.Pt(9 * scale, 15 * scale), try fallback.measure(.{ .utf8 = "A" }, 1));
+        var retained = (try d.lookupSubfont(key)) orelse return error.MissingDefault;
+        fallback.deinit();
+        try t.expectEqual(draw.Pt(9 * scale, 15 * scale), retained.stringSize("A"));
+        retained.deinit();
+        try t.expect(try d.lookupSubfont(key) == null);
+
+        var input = std.Io.Reader.fixed(@embedFile("font/fixed/4x6.0000"));
+        var override = try d.readNamedSubfont(key, &input, null);
+        const replacement = try d.openFont(spec);
+        defer replacement.deinit();
+        try t.expectEqual(draw.Pt(4, 15 * scale), try replacement.measure(.{ .utf8 = "A" }, 1));
+        override.deinit();
+        try t.expectEqual(4, (try replacement.measure(.{ .utf8 = "B" }, 1)).x);
     }
 }
 
