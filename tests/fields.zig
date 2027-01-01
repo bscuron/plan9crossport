@@ -978,3 +978,30 @@ test "libip unaligned network byte order and protocol sums" {
         }
     }
 }
+
+extern fn fmtstrtod(Cstr, *Cstr) f64;
+
+fn compareDecimal(text: [:0]const u8) !void {
+    var end: Cstr = undefined;
+    const expected = fmtstrtod(text.ptr, &end);
+    const result = p9.format.fmtstrtod(text);
+    errdefer std.debug.print("fmtstrtod input: {s}\n", .{text});
+    try t.expectEqual(@as(u64, @bitCast(expected)), @as(u64, @bitCast(result.value)));
+    try t.expectEqualStrings(std.mem.span(end), result.rest);
+}
+
+test "lib9 fmtstrtod value bits and end pointers" {
+    for ([_][:0]const u8{ "", " NaN", "+nan", "-Inf", "Infinity!", ".0e+9", "-0", "0x1a", "1.2.3", "1e2-3", "9007199254740993", "1e-312", "1.7976931348623157e308" }) |text|
+        try compareDecimal(text);
+
+    var rng = p9.lrand.init(123);
+    for (0..5000) |i| {
+        var buf: [96]u8 = undefined;
+        const alphabet = "e...+-01234561237899009";
+        const n = rng.next() % 46 + 1;
+        for (buf[0..n]) |*c| c.* = alphabet[rng.next() % alphabet.len];
+        const text = if (i < 2500) buf[0..n] else try std.fmt.bufPrint(&buf, "{d}.{d}e{d}", .{ rng.next(), rng.next(), @as(i32, @intCast(rng.next() % 680)) - 340 });
+        buf[text.len] = 0;
+        try compareDecimal(buf[0..text.len :0]);
+    }
+}
