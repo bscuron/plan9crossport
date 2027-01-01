@@ -778,3 +778,63 @@ third
 ROFF
 compare nroff
 compare troff
+# movword reuses the original exception points after every line break.
+# The first and last syllable restrictions refer to the full word.
+cat >"$tmp/in" <<'ROFF'
+.pl 30v
+.na
+.ll 5n
+.hw ab-cd-ef-gh-ij-kl-mn-op
+.hy 1
+abcdefghijklmnop
+.br
+.hy 12
+abc (abcdefghijklmnop). end
+.br
+ROFF
+compare nroff
+compare troff
+# Even a measure narrower than the first syllable must make progress.
+# Explicit break points remain active under .nh.
+cat >"$tmp/in" <<'ROFF'
+.pl 30v
+.na
+.ll 3n
+.nh
+one-two-three-four
+.br
+exa\%mple\%exa\%mple
+.br
+ab\(emcd\(emef\(emgh
+.br
+ROFF
+compare nroff
+compare troff
+cat >"$tmp/in" <<'ROFF'
+.pl 30v
+.na
+.hy 1
+.ll 7n
+abc extraordinarily end
+.br
+.ll 5n
+alphabetical
+.br
+ROFF
+compare nroff
+compare troff
+# .hy 2 can defer the initial split until the next page.
+cat >"$tmp/in" <<'ROFF'
+.pl 2v
+.nf
+x
+.fi
+.na
+.ll 6n
+.hw ab-cd-ef-gh-ij-kl-mn-op
+.hy 2
+x abcdefghijklmnop
+.br
+ROFF
+compare nroff
+compare troff
