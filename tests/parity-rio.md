@@ -176,6 +176,11 @@ reference was plan9port at `5eb5c9fa`.
   release. The probe also checks that removing the red outline reveals
   screen 1's custom root color. C runs xsetroot on the default screen,
   while Zig had replaced the background on every screen.
+* The `menu-unmap` and `menu-destroy` cases in `tests/rio-hints.py`
+  open the button 3 menu on an inactive client that disappears before
+  release. When another client selected ButtonRelease, Zig lost the
+  grab and left the menu stuck. Both managers now keep the menu open
+  until the outside release, then dismiss it and accept a new client.
 * The `multihover` case opens the menu at the bottom right, then
   moves across clients and both screens. The highlighted row already
   matched C, including the partially visible last row. Zig inherited
