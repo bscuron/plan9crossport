@@ -745,9 +745,11 @@ const Manager = struct {
         defer m.busy = false;
         var i: usize = 0;
         const foreground = GetForegroundWindow();
-        // Windows may already have activated a different window on close.
-        // Restore rio's focus history before recording that transition.
-        const lost = if (m.current) |h| if (m.client(h)) |c| c.window() == null or IsWindowVisible(h) == 0 else true else false;
+        // Windows can activate another window while we are still checking
+        // clients. Defer recording it until we know whether the previous
+        // client disappeared or withdrew during this pass.
+        const had_focus = m.current != null;
+        var activated: ?HWND = null;
         var restored: ?HWND = null;
         while (i < m.clients.items.len) {
             const c = &m.clients.items[i];
@@ -794,11 +796,17 @@ const Manager = struct {
                 c.syncFrame();
                 // The original keeps the old frame active while selecting
                 // and dragging. Commit the focus change on release.
-                if (!lost and c.hwnd == foreground and m.drag == null and m.select == null and !ui.sweeping()) m.update(c.hwnd);
+                if (c.hwnd == foreground and m.drag == null and m.select == null and !ui.sweeping()) activated = c.hwnd;
             }
             i += 1;
         }
-        if (restored) |h| m.focus(h) else if (lost) m.fallback();
+        if (restored) |h| {
+            m.focus(h);
+        } else if (had_focus and m.current == null) {
+            m.fallback();
+        } else if (activated) |h| {
+            m.update(h);
+        }
         _ = EnumWindows(discover, 0);
         if (m.debug and m.last_report != foreground) {
             m.last_report = foreground;
