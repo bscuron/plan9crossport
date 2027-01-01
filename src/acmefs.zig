@@ -7135,8 +7135,11 @@ const View = struct {
             // 80 pixels of text and a scrollbar on either side.
             const lo = starts[from - 1] + 80 + v.scroll_width;
             const hi = v.pane(from).max.x - 80 - v.scroll_width;
-            if (lo > hi) return;
-            starts[from] = std.math.clamp(x, lo, hi) + v.divider;
+            // rowdragcol applies the right limit last even when the two
+            // minima overlap. Keep a positive layout weight on the left.
+            const split_x = @min(@max(x, lo), hi) + v.divider;
+            if (split_x - starts[from - 1] <= v.columnBase()) return;
+            starts[from] = split_x;
         }
         for (0..n) |j| v.widths[j] = starts[j + 1] - starts[j] - v.columnBase();
         v.warp = draw.Pt(starts[target] + @divTrunc(v.scroll_width, 2), v.headerHeight(0) + @divTrunc(v.font.height, 2));
@@ -14313,6 +14316,38 @@ test "Acme column drops retry narrow targets and respect divider hit boundaries"
         try t.expectEqual(drop.destination, w.column);
         try t.expectEqual(w, h.get(w.id).?);
     }
+}
+
+test "Acme narrow column drags apply the right edge limit last" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", "*default*");
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    for (0..3) |_| v.addColumn();
+    try t.expectEqual(748, v.pane(3).min.x);
+    // acme -c4 -W 800x300 leaves 128 pixels for the last pair.
+    for ([_]i32{ 690, 795, 672 }) |x| {
+        v.warp = null;
+        try v.mouse(.{ .buttons = 1, .x = v.pane(3).min.x + 6, .y = 22, .time = 1 });
+        try v.mouse(.{ .buttons = 0, .x = x, .y = 22, .time = 2 });
+        try t.expectEqual(672, v.pane(2).min.x);
+        try t.expectEqual(708, v.pane(2).max.x);
+        try t.expectEqual(710, v.pane(3).min.x);
+        try t.expectEqual(draw.Pt(716, 24), v.warp.?);
+    }
+
+    // Keep the previous split when the left pane would lose its gutter.
+    v.ncol = 1;
+    v.resize(try Image.init(a, draw.Rect(0, 0, 640, 300), draw.XRGB32));
+    for (0..3) |_| v.addColumn();
+    v.warp = null;
+    v.dragColumn(3, 572);
+    try t.expectEqual(592, v.pane(3).min.x);
+    try t.expect(v.warp == null);
 }
 
 test "Acme column splits and edge drags account for Border after clamping" {
