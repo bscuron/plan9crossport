@@ -7382,12 +7382,13 @@ const View = struct {
         w.zoom = .normal;
         const s = v.stack(i);
         if (s.len == 0 or s.windows[s.active] != w) return;
-        var to = i;
-        if (m.y >= v.headerHeight(0) and m.y < v.target.r.max.y and m.x >= 0 and m.x < v.target.r.max.x) {
-            to = v.hitColumn(m.x);
-            // A short horizontal flick sends a window one column right.
-            if (to == i and @abs(m.y - drag.start.y) < 10 and m.x > drag.start.x + 30 and i + 1 < v.visible()) to += 1;
-        }
+        // coldragwin projects a short right flick one window width from
+        // the press. rowwhichcol excludes dividers for both kinds of drop.
+        var drop = draw.Pt(m.x, m.y);
+        if (draw.ptinrect(drop, v.pane(i)) and @abs(m.y - drag.start.y) < 10 and m.x > drag.start.x + 30)
+            drop.x = drag.start.x + draw.Dx(v.slot(i, w));
+        const dest = v.hitColumn(drop.x);
+        const to = if (draw.ptinrect(drop, v.pane(dest))) dest else i;
         if (to != i or (s.active > 0 and m.y < v.slot(i, s.windows[s.active - 1]).min.y) or
             (s.active + 1 < s.len and m.y > v.slot(i, w).max.y))
             return v.moveFile(i, to, w, s, m.y);
@@ -14488,6 +14489,40 @@ test "Acme cross-column drops stop at the last line of the landing pane" {
             try t.expectEqual(0, v.target.pixel(draw.Pt(4, 49)));
         }
         try v.execute(moved, "Del");
+    }
+}
+
+test "Acme window drops and right flicks skip both pixels of the column border" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", "*default*");
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    v.addColumn();
+    // Original Acme -c2 -W 800x300. The first column stops at x=478,
+    // and the second starts at x=480. A flick adds 478 to the press x.
+    for ([_]struct { i32, i32, i32, usize, ?i32 }{
+        .{ 5, 478, 38, 0, null },
+        .{ 5, 479, 38, 0, null },
+        .{ 0, 60, 38, 0, null },
+        .{ 1, 60, 38, 0, null },
+        .{ 2, 60, 38, 1, 486 },
+        .{ 484, 479, 80, 1, null },
+        .{ 484, 478, 80, 1, null },
+        .{ 484, 477, 80, 0, 6 },
+    }) |case| {
+        const start, const end, const y, const column, const warp = case;
+        v.warp = null;
+        try v.mouse(.{ .buttons = 1, .x = start, .y = 38, .time = 1 });
+        try t.expect(v.drag != null);
+        try v.mouse(.{ .buttons = 0, .x = end, .y = y, .time = 2 });
+        try t.expectEqual(column, w.column);
+        try t.expectEqual(warp, if (v.warp) |pt| pt.x else null);
+        try t.expectEqual(@as(i32, if (column == 0) 462 else 304), draw.Dx(v.bodyArea(column, w)));
     }
 }
 
