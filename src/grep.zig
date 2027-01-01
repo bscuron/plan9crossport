@@ -17,15 +17,17 @@ const Grep = struct {
     tag: bool = false,
 
     pattern_line: usize = 1,
+    pattern_file: ?Str = null,
+    file_rest: Str = "",
 
     // The grep lexer consumes newlines inside brackets. A leading star
     // makes the entire rest of a physical line literal instead.
     fn patternEnd(data: Str) usize {
-        if (data[0] == '*') return std.mem.findScalar(u8, data, '\n') orelse data.len;
+        if (data[0] == '*') return std.mem.findAny(u8, data, "\n\x00") orelse data.len;
         var class = false;
         var escaped = false;
         for (data, 0..) |c, i| {
-            if (c == '\n' and !class) return i;
+            if ((c == '\n' and !class) or (c == 0 and (!escaped or class))) return i;
             if (!escaped) switch (c) {
                 '[' => class = true,
                 ']' => class = false,
@@ -37,15 +39,20 @@ const Grep = struct {
     }
 
     fn add(g: *Grep, data: Str) !void {
-        g.pattern_line = 1;
-        const raw = std.mem.sliceTo(data, 0);
-        if (raw.len == 0) return error.InvalidPattern;
-        var rest = if (g.flags['i']) try std.ascii.allocLowerString(g.arena, raw) else raw;
+        // getrec keeps using the last pattern file after -f, even on
+        // a subsequent -e. A NUL leaves the following bytes available.
+        var rest = if (g.pattern_file != null) g.file_rest else data;
+        g.file_rest = "";
+        if (rest.len == 0) return error.InvalidPattern;
         while (rest.len != 0) {
             const n = patternEnd(rest);
-            const line = rest[0..n];
+            if (n < rest.len and rest[n] == 0) {
+                g.file_rest = rest[n + 1 ..];
+                rest = rest[0..n];
+            }
+            const line = if (g.flags['i']) try std.ascii.allocLowerString(g.arena, rest[0..n]) else rest[0..n];
             const next = @intFromBool(n != rest.len);
-            if (line.len == 0 or std.mem.eql(u8, line, "*")) {
+            if (line.len == 0 or std.mem.eql(u8, line, "*") or (next != 0 and std.mem.eql(u8, line, "\\"))) {
                 g.pattern_line += next;
                 return error.InvalidPattern;
             }
@@ -53,7 +60,12 @@ const Grep = struct {
                 .{ .literal = line[1..] }
             else blk: {
                 const escapes = line.len - std.mem.trimEnd(u8, line, "\\").len;
-                const source = if (escapes % 2 != 0) try std.mem.concat(g.arena, u8, &.{ line[0 .. line.len - 1], "[]" }) else line;
+                const source = if (escapes % 2 == 0) line else if (next != 0)
+                    line[0 .. line.len - 1]
+                else if (g.pattern_file != null)
+                    try std.mem.concat(g.arena, u8, &.{ line, "\x00" })
+                else
+                    try std.mem.concat(g.arena, u8, &.{ line[0 .. line.len - 1], "[]" });
                 var offset: usize = 0;
                 const matcher = Matcher.initAt(g.arena, source, .{ .grep = true }, &offset) catch |err| {
                     g.pattern_line += std.mem.countScalar(u8, source[0..offset], '\n');
@@ -65,9 +77,10 @@ const Grep = struct {
             try g.patterns.append(g.arena, pat);
             g.pattern_line += std.mem.countScalar(u8, line, '\n');
             rest = rest[n..];
-            while (rest.len != 0 and rest[0] == '\n') {
+            // A backslash followed by newline is also a separator.
+            while (rest.len != 0) {
+                if (rest[0] == '\n') rest = rest[1..] else if (std.mem.startsWith(u8, rest, "\\\n")) rest = rest[2..] else break;
                 g.pattern_line += 1;
-                rest = rest[1..];
             }
         }
     }
@@ -122,7 +135,10 @@ const Grep = struct {
                 try lower.resize(alloc, text.len);
                 break :blk std.ascii.lowerString(lower.items, text);
             } else text;
-            if (!try g.selected(subject)) continue;
+            if (!try g.selected(subject)) {
+                if (num % 512 == 0) try out.flush();
+                continue;
+            }
             count += 1;
             if (!print) continue;
             if (g.tag) try out.print("{s}:", .{name});
@@ -132,7 +148,7 @@ const Grep = struct {
             try out.writeAll(text[0..@min(previous, 16 * 1024)]);
             try out.writeAll(text[previous..]);
             if (nl or g.tag) try out.writeByte('\n');
-            if (flags['b'] != stdin) try out.flush();
+            if (flags['b'] != stdin or num % 512 == 0) try out.flush();
         }
         if (flags['c']) {
             if (g.tag) try out.print("{s}:", .{name});
@@ -229,15 +245,20 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, shorthand: bool
                     args = args[1..];
                     break :blk val;
                 };
-                const data: Str = if (flag == 'e') value else Io.Dir.cwd().readFileAlloc(io, value, a, .unlimited) catch |err| blk: {
-                    if (err == error.IsDir) break :blk "";
-                    openError(value, err);
-                    return 1;
-                };
-                g.add(data) catch |err| {
+                g.pattern_line = 0;
+                if (flag == 'f') {
+                    g.pattern_file = value;
+                    g.pattern_line = 1;
+                    g.file_rest = Io.Dir.cwd().readFileAlloc(io, value, a, .unlimited) catch |err| blk: {
+                        if (err == error.IsDir) break :blk "";
+                        openError(value, err);
+                        return 1;
+                    };
+                }
+                g.add(value) catch |err| {
                     if (err == error.OutOfMemory) return err;
-                    if (flag == 'f') {
-                        std.debug.print("grep: {s}:{d}: syntax error\n", .{ value, g.pattern_line });
+                    if (g.pattern_file) |file| {
+                        std.debug.print("grep: {s}:{d}: syntax error\n", .{ file, g.pattern_line });
                     } else std.debug.print("grep: syntax error\n", .{});
                     return 1;
                 };

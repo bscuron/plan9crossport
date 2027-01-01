@@ -67,3 +67,35 @@ with tempfile.TemporaryDirectory() as tmp:
         for pattern in (raw[-1:], raw[:-1] + b"$", b"^" + raw[-1:] + b"+$"):
             (Path(tmp) / "patterns").write_bytes(pattern)
             check("-f", "patterns", data=data)
+
+    # Once -f has selected a stream, subsequent -e options keep reading
+    # that stream from just after a NUL or report EOF on line zero.
+    sample = b"a\nb\na\0\na\0b\nc\nz\n"
+    for patterns in (b"a\n", b"a\0b", b"a\0b\0c", b"a\0[", b"a\\", b"a\\\n",
+                     b"a\\\nb", b"\\\na", b"a\\\n\\\nb", b"[a\\", b"a\n\\\n", b"a\\\0b"):
+        (Path(tmp) / "patterns").write_bytes(patterns)
+        for flags in (("-f", "patterns"), ("-e", "z", "-f", "patterns"),
+                      ("-f", "patterns", "-e", "z"), ("-f", "patterns", "-ez", "-ey")):
+            check(*flags, data=sample)
+    for pattern in ("a\\\nb", "a\\\n", "a\\\n\\\nb", "\\\na", "*a\\\nb"):
+        check("-e", pattern, data=sample)
+
+    # With -b on stdin output is buffered, but a 512-line boundary
+    # flushes earlier matches even when the boundary line did not match.
+    if os.name == "posix":
+        import select
+        for command in ((reference,), (nine, "grep"), (nine.with_name("grep"),)):
+            for flags in ("-b", "-bi"):
+                child = subprocess.Popen([*command, flags, "hit"], stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    child.stdin.write(b"hit\n" + b"x\n" * 511)
+                    child.stdin.flush()
+                    assert select.select([child.stdout], [], [], 5)[0], (command, flags)
+                    assert child.stdout.readline() == b"hit\n"
+                    assert child.communicate(timeout=5) == (b"", b"")
+                    assert child.returncode == 0
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait()
