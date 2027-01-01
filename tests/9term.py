@@ -525,6 +525,19 @@ def chords(screen, cwd):
         im = screen.snapshot(f"paste-{i}")
         check([x for x in range(17, 100) if im.color(x, 16) == "cccccc"] == list(range(17, 44)),
               "Repeated paste should leave a single selected copy")
+    # While B1 stays down, B2 wins over B3 in either order. Releasing
+    # B2 exposes the still-held paste button without another press.
+    for first, second in ((2, 3), (3, 2)):
+        screen.button(first, True)
+        screen.button(second, True)
+        im = screen.snapshot(f"chord-cut-{first}")
+        check(all(im.color(x, 16) != "cccccc" for x in range(17, 100)),
+              "Middle button did not take priority over paste")
+        screen.button(2, False)
+        im = screen.snapshot(f"chord-paste-{first}")
+        check([x for x in range(17, 100) if im.color(x, 16) == "cccccc"] == list(range(17, 44)),
+              "Releasing middle with right held did not paste")
+        screen.button(3, False)
     screen.button(1, False)
     # Neither Right at the end nor Ctrl-A at the input boundary can
     # move the caret. The pasted text should still be selected.
