@@ -2960,7 +2960,7 @@ const View = struct {
     saved_pointer: ?struct { id: u32, point: draw.Point } = null,
     warp_del: ?u32 = null,
     compose: @import("compose.zig") = .{},
-    typed: ?struct { id: u32, generation: u64, tag: bool, header: ?usize, span: Range, len: usize, cache_start: usize } = null,
+    typed: ?struct { id: u32, generation: u64, tag: bool, header: ?usize, anchor: usize, caret: usize, len: usize, cache_start: usize } = null,
     focus: u32 = 1,
     scroll_hold: ?ScrollHold = null,
     selection_scroll: ?struct { id: u32, generation: u64, lines: i32, due: i64 } = null,
@@ -5301,6 +5301,18 @@ const View = struct {
         }
         return at;
     }
+    // textsetorigin with exact == FALSE seeks the next physical line
+    // from an estimated origin, stopping after at most 256 runes.
+    fn approximateOrigin(text: Str, pos: usize) usize {
+        if (pos == 0 or text[pos - 1] == '\n') return pos;
+        var at = pos;
+        for (0..256) |_| {
+            if (at == text.len) break;
+            at = advance(text, at, 1);
+            if (text[at - 1] == '\n') break;
+        }
+        return at;
+    }
     // acme/scrl.c debounces the first press for 200 ms, then waits
     // another 80 ms between steps. Keep servicing 9P and input meanwhile.
     const ScrollHold = struct {
@@ -5394,14 +5406,7 @@ const View = struct {
             const n = runes(text) * @as(usize, @intCast(y)) / @as(usize, @intCast(height));
             var pos = advance(text, 0, n);
             if (pos >= w.dot.end) pos = backLines(text, pos, 2);
-            if (pos > 0 and text[pos - 1] != '\n') {
-                for (0..256) |_| {
-                    if (pos == text.len) break;
-                    pos = advance(text, pos, 1);
-                    if (text[pos - 1] == '\n') break;
-                }
-            }
-            w.origin = pos;
+            w.origin = approximateOrigin(text, pos);
         } else {
             const down = (hold.button == 4) != v.host.reverse_scroll;
             const lines: usize = @intCast(@divTrunc(y + @as(i32, @intFromBool(down)), v.bodyFont(w).height));
@@ -5539,18 +5544,25 @@ const View = struct {
         const dot = if (v.header) |i| &v.host.headers[i].dot else if (v.tagging) &w.tag_dot else &w.dot;
         const text = v.typingText(w);
         var start = if (v.tagging and dot.start == dot.end) v.cursor else dot.start;
+        const caret = start;
+        const keycode = if (v.literal_key) @as(u32, 32) else k;
+        const edits_text = switch (keycode) {
+            8, 9, 10, 21, 23, 32...126, 0xa0...0xefff, 0x10000...0x10ffff => true,
+            else => false,
+        };
         var cache_start = start;
+        var anchored = false;
         if (last) |t| {
             if (w.id == t.id and w.doc.generation == t.generation and v.tagging == t.tag and v.header == t.header and
-                text.len == t.len and dot.start == dot.end and start == t.span.end and
-                (t.span.start == 0 or text[t.span.start] & 0xc0 != 0x80))
+                text.len == t.len and dot.start == dot.end and start == t.caret and
+                (t.anchor == text.len or text[t.anchor] & 0xc0 != 0x80))
             {
-                if (!v.tagging and t.cache_start < dot.start) switch (if (v.literal_key) @as(u32, 32) else k) {
-                    6, 8, 9, 10, 21, 23, 27, 32...126, 0xa0...0xefff, 0xf014, 0xf100 + 'x', 0xf100 + 'v', 0x10000...0x10ffff => try w.markTyping(v.host.a),
-                    else => {},
+                if (!v.tagging and t.cache_start < dot.start) switch (keycode) {
+                    6, 27, 0xf014, 0xf100 + 'x', 0xf100 + 'v' => try w.markTyping(v.host.a),
+                    else => if (edits_text) try w.markTyping(v.host.a),
                 };
                 if (k == 27) {
-                    dot.* = t.span;
+                    dot.* = .{ .start = @min(t.anchor, caret), .end = @max(t.anchor, caret) };
                     if (!v.tagging) {
                         v.selection_owner = w.id;
                         v.selection_tag = false;
@@ -5562,36 +5574,59 @@ const View = struct {
                 }
                 // A 9P read commits ncache without resetting eq0.
                 // Escape can still select the run, but Undo starts anew.
-                start = t.span.start;
+                anchored = true;
+                start = t.anchor;
                 cache_start = t.cache_start;
             }
         }
+        // eq0 is a rune position, even when moving left past it
+        // and then inserting text of a different UTF-8 width.
+        const anchor_rune = if (edits_text and start > caret) runes(text[0..start]) else null;
+        const origin = w.origin;
         const generation = w.doc.generation;
         if (v.tagging) {
             try v.editEntry(w, k);
         } else {
+            // texttype shows an offscreen insertion point before editing.
+            // Otherwise the edit itself rebases the origin onto the caret
+            // and loses the preceding lines of context.
+            if (edits_text and dot.start < w.origin) try v.reveal(w);
             try v.bodyKey(w, k, cache_start < dot.start);
             if (w.doc.generation != generation) w.last_input = w.dot.end;
         }
-        switch (if (v.literal_key) @as(u32, 32) else k) {
-            8, 9, 21, 23, 32...126, 0xa0...0xefff, 0x10000...0x10ffff => {
-                if (dot.start == dot.end and start < dot.start and dot.start <= v.typingText(w).len)
-                    v.typed = .{ .id = w.id, .generation = w.doc.generation, .tag = v.tagging, .header = v.header, .span = .{ .start = start, .end = dot.start }, .len = v.typingText(w).len, .cache_start = @min(cache_start, dot.start) };
-            },
-            else => {},
+        if (!edits_text) {
+            if (!anchored or v.tagging) return;
+            switch (keycode) {
+                // Scrolling only fills (and commits) when the origin
+                // changes. Cursor motion, Home and End call typecommit.
+                0xf00e, 0x80, 0xf00f, 0xf013 => if (origin != w.origin) {
+                    cache_start = dot.start;
+                },
+                1, 5, 0xf011, 0xf012, 0xf00d, 0xf018 => cache_start = dot.start,
+                else => return,
+            }
+        } else if (keycode == 10) {
+            if (v.tagging) return;
+            cache_start = dot.start;
         }
+        const updated = v.typingText(w);
+        if (dot.start != dot.end or dot.start > updated.len) return;
+        if (anchor_rune != null and w.doc.generation != generation)
+            start = advance(updated, 0, anchor_rune.?);
+        if (start > updated.len or (!anchored and start >= dot.start)) return;
+        v.typed = .{ .id = w.id, .generation = w.doc.generation, .tag = v.tagging, .header = v.header, .anchor = start, .caret = dot.start, .len = updated.len, .cache_start = @min(cache_start, dot.start) };
     }
     // The text itself is live. Retain Acme's distinction between an
     // uncommitted keyboard run and its selection/history after a 9P read.
     fn hasTyping(v: *View, w: *Window) bool {
         const typed = v.typed orelse return false;
-        if (typed.tag or typed.cache_start == typed.span.end or typed.generation != w.doc.generation) return false;
+        if (typed.tag or typed.cache_start == typed.caret or typed.generation != w.doc.generation) return false;
         const owner = v.host.get(typed.id) orelse return false;
         return owner.doc == w.doc;
     }
     fn commitTyping(v: *View, w: *Window, origin: u8) void {
         if (!v.hasTyping(w)) return;
-        v.typed.?.cache_start = v.typed.?.span.end;
+        v.typed.?.cache_start = v.typed.?.caret;
         for (w.doc.views.items) |view| view.menu_origin = origin;
     }
     // mousethread commits on leaving a Text even when the pointer
@@ -5762,15 +5797,14 @@ const View = struct {
             const lines = if (w.readers != 0) 3 * frame.maxlines / 4 else frame.maxlines / 4;
             const origin = backLines(w.doc.body.items, w.dot.start, lines);
             if (w.dot.start <= w.origin or origin > w.origin) w.origin = origin;
-            // Narrow panes can wrap a physical line many times. Reduce
-            // the context until the caret is actually visible in the frame.
+            // For wrapped lines textshow advances one rune and then
+            // rounds forward until the target is within the frame.
             while (w.origin < w.dot.start) {
                 var trial = try v.bodyFrame(w, frame.entire);
                 defer trial.deinit();
-                if (w.dot.start <= advance(w.doc.body.items, w.origin, trial.count()) and draw.ptinrect(trial.pointOfChar(trial.p0), trial.r)) break;
-                var next = w.origin + (w.dot.start - w.origin + 1) / 2;
-                while (next < w.dot.start and w.doc.body.items[next] & 0xc0 == 0x80) next += 1;
-                w.origin = next;
+                const text = w.doc.body.items;
+                if (w.dot.start <= advance(text, w.origin, trial.count())) break;
+                w.origin = approximateOrigin(text, advance(text, w.origin, 1));
             }
         }
     }
@@ -9782,7 +9816,60 @@ test "Acme Ctrl-F and Insert complete body and tag paths relative to the window"
     try t.expect(std.mem.endsWith(u8, h.get(h.error_window.?).?.doc.body.items, "error attempting completion: No such file or directory\n"));
 }
 
-test "Acme Escape selects recent typing until navigation or an external edit" {
+test "Acme wrapped End follows the 256-rune origin scan" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 350, 400), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    try w.doc.body.appendSlice(a, "start\n");
+    try w.doc.body.appendNTimes(a, 'W', 5000);
+    try v.key(0xf018);
+    try t.expectEqual(4623, w.origin);
+    try t.expectEqual(zero, w.dot);
+}
+
+test "Acme Escape spans scrolling, newlines and reversed Unicode selections" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 350, 400), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    try w.doc.body.appendSlice(a, "preλ\n");
+    for (0..200) |_| try w.doc.body.appendSlice(a, "ab\n");
+    w.dot = .{ .start = "preλ".len, .end = "preλ".len };
+    try v.typeKey('x');
+    try v.typeKey(0xf00e);
+    try t.expect(v.hasTyping(w));
+    try v.typeKey(0x80);
+    try t.expect(w.origin > w.dot.end);
+    try t.expect(!v.hasTyping(w));
+    try v.typeKey('y');
+    try t.expectEqual(0, w.origin);
+    try v.typeKey(10);
+    try v.typeKey(0xf018);
+    try v.typeKey(27);
+    try t.expectEqualStrings("xy\n", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.typeKey('β');
+    try v.typeKey(0xf011);
+    try v.typeKey(0xf011);
+    try v.typeKey(27);
+    try t.expectEqualStrings("λ", w.doc.body.items[w.dot.start..w.dot.end]);
+}
+
+test "Acme Escape keeps its anchor across navigation until an external edit" {
     const t = std.testing;
     const a = t.allocator;
     var h = Host{ .a = a, .io = t.io, .user = "test" };
@@ -9806,7 +9893,8 @@ test "Acme Escape selects recent typing until navigation or an external edit" {
     try v.key(0xf011);
     try v.key(0xf012);
     try v.key(27);
-    try t.expectEqual(w.dot.start, w.dot.end);
+    try t.expectEqualStrings("z", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.key(0xf011);
     try v.key('k');
     try w.replace(&h, .{ .start = 4, .end = 5 }, "l");
     try v.key(27);
