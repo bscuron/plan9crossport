@@ -265,10 +265,7 @@ const App = struct {
                     try app.retarget(w, name, canonical);
                     if (eq(text, "Get")) {
                         const file = try app.fetch(a, target);
-                        if (!eq(file.name, name.*)) {
-                            try app.retarget(w, name, file.name);
-                            try w.ctl(try std.fmt.allocPrint(a, "name {s}\n", .{file.name}));
-                        }
+                        try app.retarget(w, name, file.name);
                         try w.write("addr", ",");
                         try w.write("data", file.body);
                         try select(w, "#0");
@@ -286,6 +283,9 @@ const App = struct {
                             if (try sftp.run(app.io, a, app.env, .netfileput, false, target.service, service_path, target.path, body.written(), &unused) != 0) return error.PutFailed;
                         }
                     }
+                    // Like filethread, normalize the tag after a successful
+                    // transfer even if the registry key was already canonical.
+                    if (!eq(path, name.*)) try w.ctl(try std.fmt.allocPrint(a, "name {s}\n", .{name.*}));
                     try w.ctl("clean\n");
                 } else return false;
             },
