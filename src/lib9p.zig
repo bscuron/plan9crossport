@@ -89,22 +89,46 @@ test "distinguish clean EOF from truncated frame and enforce size" {
 /// Pool operations synchronize membership and lifetime. The server remains
 /// responsible for synchronizing updates to the per-fid value.
 pub fn FidPool(comptime Value: type) type {
+    return ReferencePool(.fid, Value);
+}
+
+/// Requests own each fid and old request reference assigned to their value.
+/// A lookup or remove transfers one reference to its caller. Release it with
+/// close, or assign it to one of the request's fields for automatic cleanup.
+pub fn RequestPool(comptime Fid: type) type {
+    return ReferencePool(.request, Fid);
+}
+
+fn ReferencePool(comptime kind: enum { fid, request }, comptime Value: type) type {
+    const Key = if (kind == .fid) u32 else u16;
     return struct {
         const Pool = @This();
-        const Destroy = *const fn (*Fid) void;
-        pub const Fid = struct {
-            id: u32,
-            value: Value = .{},
+        const Destroy = *const fn (*Entry) void;
+        pub const Fid = Entry;
+        pub const Entry = struct {
+            id: Key,
+            value: if (kind == .fid) Value else struct {
+                fid: ?*Value = null,
+                newfid: ?*Value = null,
+                afid: ?*Value = null,
+                old: ?*Entry = null,
+            } = .{},
             allocator: std.mem.Allocator,
             destroy: ?Destroy,
             refs: std.atomic.Value(usize) = .init(1),
 
-            pub fn retain(f: *Fid) *Fid {
+            pub fn retain(f: *Entry) *Entry {
                 _ = f.refs.fetchAdd(1, .monotonic);
                 return f;
             }
-            pub fn close(f: *Fid) void {
+            pub fn close(f: *Entry) void {
                 if (f.refs.fetchSub(1, .acq_rel) != 1) return;
+                if (kind == .request) {
+                    if (f.value.fid) |fid| fid.close();
+                    if (f.value.newfid) |fid| fid.close();
+                    if (f.value.afid) |fid| fid.close();
+                    if (f.value.old) |old| old.close();
+                }
                 if (f.destroy) |drop| drop(f);
                 f.allocator.destroy(f);
             }
@@ -114,12 +138,12 @@ pub fn FidPool(comptime Value: type) type {
         allocator: std.mem.Allocator,
         destroy: ?Destroy = null,
         mutex: Io.Mutex = .init,
-        map: std.AutoHashMapUnmanaged(u32, *Fid) = .empty,
+        map: std.AutoHashMapUnmanaged(Key, *Entry) = .empty,
 
-        /// On success the caller must close its reference. As in allocfid,
-        /// a duplicate destroys the unused blank fid and returns null.
-        pub fn alloc(pool: *Pool, id: u32) !?*Fid {
-            const f = try pool.allocator.create(Fid);
+        /// On success the caller must close its reference. As in allocfid and allocreq,
+        /// a duplicate destroys the unused blank entry and returns null.
+        pub fn alloc(pool: *Pool, id: Key) !?*Entry {
+            const f = try pool.allocator.create(Entry);
             f.* = .{ .id = id, .allocator = pool.allocator, .destroy = pool.destroy };
             var inserted = false;
             defer if (!inserted) f.close();
@@ -132,7 +156,7 @@ pub fn FidPool(comptime Value: type) type {
             return f;
         }
 
-        pub fn lookup(pool: *Pool, id: u32) ?*Fid {
+        pub fn lookup(pool: *Pool, id: Key) ?*Entry {
             pool.mutex.lockUncancelable(pool.io);
             defer pool.mutex.unlock(pool.io);
             const f = pool.map.get(id) orelse return null;
@@ -140,7 +164,7 @@ pub fn FidPool(comptime Value: type) type {
         }
 
         /// Return the map's reference. The number can be reused immediately.
-        pub fn remove(pool: *Pool, id: u32) ?*Fid {
+        pub fn remove(pool: *Pool, id: Key) ?*Entry {
             pool.mutex.lockUncancelable(pool.io);
             defer pool.mutex.unlock(pool.io);
             const pair = pool.map.fetchRemove(id) orelse return null;
@@ -289,4 +313,43 @@ test "an unbuffered frame leaves the descriptor control byte unread" {
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings(frame, (try receiveFrame(&source.reader, &buf)).?);
     try std.testing.expectEqualStrings("\x00", source.bytes.buffered());
+}
+
+test "request teardown releases fid and old request references before the destroy callback" {
+    const t = std.testing;
+    const Fids = FidPool(struct {});
+    const Requests = RequestPool(Fids.Fid);
+    const Log = struct {
+        var ids: [6]u32 = undefined;
+        var n: usize = 0;
+        fn dropFid(f: *Fids.Fid) void {
+            ids[n] = f.id;
+            n += 1;
+        }
+        fn dropReq(r: *Requests.Entry) void {
+            ids[n] = r.id;
+            n += 1;
+        }
+    };
+    Log.n = 0;
+    var fids = Fids{ .io = t.io, .allocator = t.allocator, .destroy = Log.dropFid };
+    defer fids.deinit();
+    var requests = Requests{ .io = t.io, .allocator = t.allocator, .destroy = Log.dropReq };
+    defer requests.deinit();
+    const first = (try requests.alloc(10)).?;
+    const second = (try requests.alloc(11)).?;
+    try t.expect(try requests.alloc(10) == null);
+    first.value.fid = (try fids.alloc(4)).?;
+    second.value.newfid = (try fids.alloc(5)).?;
+    second.value.afid = (try fids.alloc(6)).?;
+    for (4..7) |id| fids.remove(@intCast(id)).?.close();
+    second.value.old = requests.lookup(10).?;
+    const held = requests.lookup(11).?;
+    requests.remove(10).?.close();
+    first.close();
+    requests.remove(11).?.close();
+    second.close();
+    try t.expectEqualSlices(u32, &.{10}, Log.ids[0..Log.n]);
+    held.close();
+    try t.expectEqualSlices(u32, &.{ 10, 5, 6, 4, 10, 11 }, Log.ids[0..Log.n]);
 }

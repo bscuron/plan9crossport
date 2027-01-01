@@ -69,7 +69,7 @@ const Host = struct {
         return h.entries.items[i].stat();
     }
     fn session(h: *Host, in: *Io.Reader, out: *Io.Writer) !void {
-        var s = Session{ .host = h };
+        var s = Session.init(h);
         defer {
             h.mutex.lockUncancelable(h.io);
             defer h.mutex.unlock(h.io);
@@ -79,7 +79,17 @@ const Host = struct {
     }
 };
 
-const Fid = struct { path: u64 = 0, state: lib.ReadOnlyFid = .{} };
+const Fid = struct {
+    host: ?*Host = null,
+    path: u64 = 0,
+    state: lib.ReadOnlyFid = .{},
+
+    fn destroy(ref: *Fids.Fid) void {
+        if (ref.value.host) |h| h.drop(ref.value.path);
+    }
+};
+const Fids = lib.FidPool(Fid);
+const Requests = lib.RequestPool(Fids.Fid);
 
 fn failure(reason: Str) Msg {
     return .{ .kind = .Rerror, .ename = reason };
@@ -87,19 +97,30 @@ fn failure(reason: Str) Msg {
 
 const Session = struct {
     host: *Host,
-    fids: std.AutoHashMapUnmanaged(u32, Fid) = .empty,
+    fids: Fids,
+    requests: Requests,
     limit: u32 = max,
     buf: [max]u8 = undefined,
 
-    fn reset(s: *Session) void {
-        var it = s.fids.valueIterator();
-        while (it.next()) |f| s.host.drop(f.path);
-        s.fids.deinit(s.host.a);
-        s.fids = .empty;
+    fn init(h: *Host) Session {
+        return .{
+            .host = h,
+            .fids = .{ .io = h.io, .allocator = h.a, .destroy = Fid.destroy },
+            .requests = .{ .io = h.io, .allocator = h.a },
+        };
     }
-    fn walk(s: *Session, t: *const Msg, fid: Fid) !Msg {
+    fn reset(s: *Session) void {
+        s.requests.deinit();
+        s.fids.deinit();
+    }
+    fn walk(s: *Session, t: *const Msg, request: *Requests.Entry) !Msg {
+        const source = request.value.fid.?;
         const same = t.fid == t.newfid;
-        if (!same and s.fids.contains(t.newfid)) return failure("duplicate fid");
+        const dest = if (same) source.retain() else try s.fids.alloc(t.newfid) orelse return failure("duplicate fid");
+        request.value.newfid = dest;
+        var complete = false;
+        defer if (!same and !complete) s.fids.remove(t.newfid).?.close();
+        const fid = source.value;
         const h = s.host;
         var r = Msg{ .kind = .Rwalk };
         var path = fid.path;
@@ -117,17 +138,20 @@ const Session = struct {
             r.nwalk += 1;
         }
         // Commit only complete walks. A partial walk does not create a fid.
-        if (!same) try s.fids.ensureUnusedCapacity(h.a, 1);
         try h.acquire(path, name);
         if (same) h.drop(fid.path);
-        s.fids.putAssumeCapacity(t.newfid, .{ .path = path });
+        dest.value = .{ .host = h, .path = path };
+        complete = true;
         return r;
     }
     fn dispatch(s: *Session, t: *const Msg, _: Io) !Msg {
         const h = s.host;
+        const request = try s.requests.alloc(t.tag) orelse return failure("duplicate tag");
+        defer request.close();
+        defer s.requests.remove(t.tag).?.close();
         switch (t.kind) {
             .Tversion => {
-                s.reset();
+                s.fids.deinit();
                 if (t.msize <= 24 or !std.mem.startsWith(u8, t.version, "9P2000")) return failure("unknown 9P version");
                 s.limit = @min(t.msize, max);
                 return .{ .kind = .Rversion, .msize = s.limit, .version = "9P2000" };
@@ -136,16 +160,19 @@ const Session = struct {
             .Tflush => return .{ .kind = .Rflush },
             .Tattach => {
                 if (t.aname.len > 0) return failure("invalid attach specifier");
-                if (s.fids.contains(t.fid)) return failure("duplicate fid");
-                try s.fids.put(h.a, t.fid, .{});
+                request.value.fid = try s.fids.alloc(t.fid) orelse return failure("duplicate fid");
                 return .{ .kind = .Rattach, .qid = qid(0) };
             },
             else => {},
         }
-        const f = s.fids.getPtr(t.fid) orelse return failure("unknown fid");
+        request.value.fid = switch (t.kind) {
+            .Tclunk, .Tremove => s.fids.remove(t.fid),
+            else => s.fids.lookup(t.fid),
+        };
+        const f = &(request.value.fid orelse return failure("unknown fid")).value;
         if (f.state.check(t, true)) |reason| return failure(reason);
         switch (t.kind) {
-            .Twalk => return s.walk(t, f.*),
+            .Twalk => return s.walk(t, request),
             .Topen => {
                 return .{ .kind = .Ropen, .qid = qid(f.path) };
             },
@@ -159,8 +186,6 @@ const Session = struct {
                 return .{ .kind = .Rread, .data = f.state.dir.read(t.offset, buf, h, Host.generate) catch return failure("bad offset") };
             },
             .Tclunk, .Tremove => {
-                h.drop(f.path);
-                _ = s.fids.remove(t.fid);
                 return if (t.kind == .Tclunk) .{ .kind = .Rclunk } else failure("remove prohibited");
             },
             else => return failure("permission denied"),
@@ -195,9 +220,9 @@ test "an outstanding clone keeps a generated directory alive after disconnect" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .root = .{ .name = "/", .time = 0, .path = 0 } };
     defer h.deinit();
-    var a = Session{ .host = &h };
+    var a = Session.init(&h);
     defer a.reset();
-    var b = Session{ .host = &h };
+    var b = Session.init(&h);
     defer b.reset();
     var walk = Msg{ .kind = .Twalk, .fid = 1, .newfid = 2, .nwalk = 1 };
     walk.names[0] = "example";
@@ -224,7 +249,7 @@ test "mntgen uses lib9p read-only fid checks before dispatching callbacks" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .root = .{ .name = "/", .time = 0, .path = 0 } };
     defer h.deinit();
-    var s = Session{ .host = &h };
+    var s = Session.init(&h);
     defer s.reset();
     _ = try s.dispatch(&.{ .kind = .Tattach, .fid = 1 }, t.io);
     const Case = struct { Msg, []const u8 };
@@ -251,4 +276,32 @@ test "mntgen uses lib9p read-only fid checks before dispatching callbacks" {
         try t.expectEqual(case[1].len != 0, r.kind == .Rerror);
         try t.expectEqualStrings(case[1], r.ename);
     }
+}
+
+test "mntgen duplicate tags leave the original request and generated directory live" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .root = .{ .name = "/", .time = 0, .path = 0 } };
+    defer h.deinit();
+    var s = Session.init(&h);
+    defer s.reset();
+    _ = try s.dispatch(&.{ .kind = .Tattach, .fid = 1 }, t.io);
+    var walk = Msg{ .kind = .Twalk, .fid = 1, .newfid = 2, .nwalk = 2 };
+    walk.names[0] = "generated";
+    walk.names[1] = "absent";
+    try t.expectEqual(1, (try s.dispatch(&walk, t.io)).nwalk);
+    try t.expect(s.fids.lookup(2) == null);
+    walk.nwalk = 1;
+    try t.expectEqual(.Rwalk, (try s.dispatch(&walk, t.io)).kind);
+    const held = (try s.requests.alloc(7)).?;
+    held.value.fid = s.fids.lookup(2).?;
+    var clunk = Msg{ .kind = .Tclunk, .tag = 7, .fid = 2 };
+    try t.expectEqualStrings("duplicate tag", (try s.dispatch(&clunk, t.io)).ename);
+    clunk.tag = 8;
+    try t.expectEqual(.Rclunk, (try s.dispatch(&clunk, t.io)).kind);
+    try t.expectEqual(1, h.entries.items.len);
+    s.requests.remove(7).?.close();
+    held.close();
+    try t.expectEqual(0, h.entries.items.len);
+    walk.tag = 7;
+    try t.expectEqual(.Rwalk, (try s.dispatch(&walk, t.io)).kind);
 }
