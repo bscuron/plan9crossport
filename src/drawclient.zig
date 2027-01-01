@@ -58,13 +58,13 @@ pub fn initDraw(d: *Display, io: Io, a: Alloc, argv: []const Str, env: *const st
     const base = try d.screenImage();
     _ = try d.constant(true);
     _ = try d.constant(false);
-    // geninitdraw selects the font after querying the display DPI. An
-    // explicitly provided name (even an empty one) overrides $font.
+    // geninitdraw registers an independent built-in face before the
+    // selected font, even when both names are *default*. Both track DPI.
+    const root = env.get("PLAN9");
+    _ = if (root) |dir| try d.openFontAt(dir, "*default*") else try d.openFont("*default*");
+    // An explicitly provided name (even an empty one) overrides $font.
     const spec = setup.font orelse env.get("font") orelse "*default*";
-    d.default_font = if (env.get("PLAN9")) |root|
-        try d.openFontAt(root, spec)
-    else
-        try d.openFont(spec);
+    d.default_font = if (root) |dir| try d.openFontAt(dir, spec) else try d.openFont(spec);
     const screen = try d.attachWindow(.none, base);
     if (std.mem.startsWith(u8, env.get("visibleclicks") orelse "", "1"))
         d.clicks = try VisibleClicks.init(d, screen.chan, d.default_font.?);
