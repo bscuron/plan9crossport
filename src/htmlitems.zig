@@ -320,6 +320,9 @@ pub const Item = struct {
     height: usize = 0,
     ascent: i32 = 0,
     r: draw.Rectangle = draw.ZR,
+    /// Iformfield.aux belongs to the layout item. An image button's
+    /// Iimage.aux and Formfield.ctlid are independent of this pointer.
+    form_aux: ?*anyopaque = null,
     floating: ?*Ifloat = null,
     float_x: i32 = 0,
     float_y: i32 = 0,
@@ -327,6 +330,21 @@ pub const Item = struct {
     genattr: ?*Genattr = null,
     state: u32,
     data: Data,
+    /// html.h uses the same Ifloattag for both kinds of floating item.
+    pub const Tag = enum(u8) { text, rule, image, formfield, table, float, spacer };
+
+    pub fn tag(item: *const Item) Tag {
+        return switch (item.data) {
+            .text => .text,
+            .rule => .rule,
+            .image => .image,
+            .formfield => .formfield,
+            .table => .table,
+            .float, .float_table => .float,
+            .spacer => .spacer,
+        };
+    }
+
     pub const Data = union(enum) {
         text: Itext,
         rule: Irule,
@@ -1409,6 +1427,9 @@ const TableContext = struct {
         ctx.finishContent(b);
         if (tok.is("tr")) {
             if (open) {
+                // The previous row stays closed even if this row is empty
+                // and discarded before another cell starts.
+                if (ctx.rows.items.len != 0) ctx.rows.items[ctx.rows.items.len - 1].flags = 0;
                 try ctx.rows.append(b.a, .{
                     .alignment = .{ .halign = alignment(tok, .none), .valign = alignAttr(tok, "valign", .none) },
                     .background = .{ .color = color(tok, "bgcolor", ctx.table.background.color) },
