@@ -34,3 +34,29 @@ for domain in example a.very.long.domain.example sub.example missing; do
     (cd zig && ../port "$domain" ../one ../two)
 done
 diff -ru c zig
+
+# ndbopen compares file names literally when reordering the main file.
+mkdir -p root/ndb
+base="$tmp/root/"
+printf 'database file=child file=%s/ndb/local\nip=192.0.2.10 dom=main.example\n' "$base" >root/ndb/local
+printf 'ip=192.0.2.11 dom=child.example\n' >root/ndb/child
+printf 'ip=192.0.2.12 dom=x\377.example dom=alias.example mx=y\377.example\nipnet=ab\377 ip=192.0.2.0\n' >root/ndb/friends
+(cd c && PLAN9="$base" ../original example)
+(cd zig && PLAN9="$base" ../port example)
+diff -ru c zig
+
+# After an output write error the next two listings are still created.
+mkdir c-short zig-short
+python3 - <<'PY'
+import resource
+import signal
+import subprocess
+
+def limit():
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (3, 3))
+
+for exe, cwd in (("../original", "c-short"), ("../port", "zig-short")):
+    subprocess.run([exe, "example", "../one"], cwd=cwd, preexec_fn=limit, check=True)
+PY
+diff -ru c-short zig-short
