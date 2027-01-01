@@ -258,6 +258,25 @@ test "ioproc dialFrom binds local TCP and UDP sockets and rejects Unix addresses
     defer peer.close(t.io);
     try t.expect(client.socket.address.getPort() != 0);
     try t.expectEqual(client.socket.address.getPort(), peer.socket.address.getPort());
+    if (openfd.supported) {
+        const posix = std.posix;
+        const source = try ip.bind(t.io, .{ .mode = .stream });
+        const port = source.address.getPort();
+        source.close(t.io);
+        var local_buf: [64]u8 = undefined;
+        const local = try std.fmt.bufPrint(&local_buf, "tcp!127.0.0.1!{d}", .{port});
+        const bound = (try p.dialFrom(target, local)).stream;
+        defer bound.close(t.io);
+        const accepted = try server.accept(t.io);
+        defer accepted.close(t.io);
+        try t.expectEqual(port, accepted.socket.address.getPort());
+        for ([_][2]i32{ .{ posix.SOL.SOCKET, posix.SO.REUSEADDR }, .{ posix.IPPROTO.TCP, posix.TCP.NODELAY } }) |opt| {
+            var enabled: i32 = 0;
+            var len: posix.socklen_t = @sizeOf(i32);
+            try t.expect(posix.system.getsockopt(bound.socket.handle, opt[0], @intCast(opt[1]), @ptrCast(&enabled), &len) == 0);
+            try t.expect(enabled != 0);
+        }
+    }
     const udp = try ip.bind(t.io, .{ .mode = .dgram });
     defer udp.close(t.io);
     const remote = try std.fmt.bufPrint(&buf, "udp!127.0.0.1!{d}", .{udp.address.getPort()});
