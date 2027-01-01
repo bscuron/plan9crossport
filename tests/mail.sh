@@ -322,6 +322,12 @@ printf 'From: other\n\nBody\n' |
     upasname=local!owner "$nine" upas/filter user "$tmp/default" '^owner$' "$tmp/owner"
 grep -q '^From owner ' "$tmp/owner"
 test ! -f "$tmp/default"
+mkdir -p "$tmp/filter/mail/lib"
+printf 'outer,inner\n' >"$tmp/filter/mail/lib/equivlist"
+printf 'From user@example.invalid Fri\nFrom: outer!inner!friend\n\nouter!body\n' |
+    PLAN9="$tmp/filter" "$nine" upas/filter -h user "$tmp/default" '^From: friend$' "$tmp/equiv"
+printf 'From user@example.invalid Fri\nFrom: friend\n\nouter!body\n\n' | cmp - "$tmp/equiv"
+test ! -f "$tmp/default"
 printf '\000\001\002' >"$tmp/bytes"
 printf 'A café\n' | "$nine" upas/marshal -o "$tmp/draft" -s 'Offline' -C cc@example.invalid -t application/octet-stream -a "$tmp/bytes" recipient@example.invalid
 grep -q '^Subject: Offline$' "$tmp/draft"
