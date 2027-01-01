@@ -62,6 +62,23 @@ pub fn encode(c: ?Cursor, large: ?Cursor2) [337]u8 {
     return data;
 }
 
+// X11 devdraw always uses the first 16x16 cursor. Pad each row to
+// four bytes for the X11 bitmap stride without scaling the hotspot.
+pub fn decodeX11(data: []const u8) !?Cursor2 {
+    if (data.len != 73 and data.len != 337) return error.InvalidCursor;
+    if (data[data.len - 1] != 0) return null;
+    var c = Cursor2{
+        .offset = .{ .x = std.mem.readInt(i32, data[0..4], .big), .y = std.mem.readInt(i32, data[4..8], .big) },
+        .clr = @splat(0),
+        .set = @splat(0),
+    };
+    for (0..16) |row| {
+        @memcpy(c.clr[4 * row ..][0..2], data[8 + 2 * row ..][0..2]);
+        @memcpy(c.set[4 * row ..][0..2], data[40 + 2 * row ..][0..2]);
+    }
+    return c;
+}
+
 pub fn decode(data: []const u8) !?Cursor2 {
     if (data.len != 73 and data.len != 337) return error.InvalidCursor;
     if (data[data.len - 1] != 0) return null;
@@ -82,4 +99,17 @@ test "old and paired cursor requests agree and arrow resets the pointer" {
     try std.testing.expectEqualDeep(scalecursor(c), (try decode(pair[0..73])).?);
     try std.testing.expect(try decode(&encode(null, null)) == null);
     try std.testing.expectError(error.InvalidCursor, decode(pair[0..72]));
+}
+
+test "X11 keeps the first cursor of the pair with a padded bitmap stride" {
+    const c: Cursor = .{ .offset = .{ .x = -3, .y = -1 }, .clr = @splat(85), .set = @splat(3) };
+    var pair = encode(c, bigarrow);
+    const x11 = (try decodeX11(&pair)).?;
+    try std.testing.expectEqual(c.offset, x11.offset);
+    try std.testing.expectEqualSlices(u8, &.{ 85, 85, 0, 0, 85, 85 }, x11.clr[0..6]);
+    try std.testing.expectEqualSlices(u8, &.{ 3, 3, 0, 0 }, x11.set[60..64]);
+    try std.testing.expectEqualDeep(bigarrow, (try decode(&pair)).?);
+    pair[72] = 0;
+    try std.testing.expectEqualDeep(x11, (try decodeX11(pair[0..73])).?);
+    try std.testing.expect(try decodeX11(&encode(null, null)) == null);
 }
