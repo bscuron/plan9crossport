@@ -18,6 +18,10 @@ pub const Arg = union(enum) {
     count: Count,
     message: *const ninep.Message,
     dir: *const ninep.Stat,
+    point: @import("draw.zig").Point,
+    rectangle: @import("draw.zig").Rectangle,
+    attrs: []const @import("auth.zig").Attr,
+    score: ?*const @import("venti.zig").Score,
     str: ?Str,
     runes: ?[]const u32,
 
@@ -1102,4 +1106,26 @@ test "stateful flag conversions consume arguments and continue into builtins or 
     const m = try reg.printRunes(&runes, "λ%!w", args[0..2]);
     try t.expectEqualSlices(u32, &.{ 'λ', ' ', ' ', 'o', 'k' }, runes[0..m]);
     try t.expectEqualStrings("xy      ", buf[0..try reg.printBounded(&buf, "%#-+ ',08.2hhlluv", &.{})]);
+}
+
+test "library conversions use typed arguments and nested registry settings" {
+    const draw = @import("draw.zig");
+    const auth = @import("auth.zig");
+    const venti = @import("venti.zig");
+    var reg = Registry{ .doquote = quote.needsrcquote };
+    try reg.installHandler('P', draw.Pfmt);
+    try reg.installHandler('R', draw.Rfmt);
+    try reg.installHandler('A', auth.attrConversion);
+    try reg.installHandler('V', venti.vtscorefmt);
+
+    var buf: [200]u8 = undefined;
+    const n = try reg.printBounded(&buf, "%1.1R <%12A> %V/%V", &.{
+        .{ .rectangle = draw.Rect(-7, 11, 42, -9) },
+        .{ .attrs = &.{.{ .kind = .default, .name = "x", .val = "a*" }} },
+        .{ .score = &@as(venti.Score, @splat(0x0f)) },
+        .{ .score = null },
+    });
+    try std.testing.expectEqualStrings("[-7 11] [42 -9] <     x:='a*'> " ++ "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f" ++ "/*", buf[0..n]);
+    for ([_]Str{ "%P", "%R", "%A", "%V" }) |pattern|
+        try std.testing.expectError(error.InvalidArgument, reg.printBounded(&buf, pattern, &.{.{ .int = 42 }}));
 }

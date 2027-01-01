@@ -17,6 +17,21 @@ pub const Rectangle = struct {
         try w.print("{f} {f}", .{ r.min, r.max });
     }
 };
+
+pub fn Pfmt(f: *@import("format.zig").Fmt) !c_int {
+    const arg = try f.nextArg();
+    if (arg != .point) return error.InvalidArgument;
+    try f.fmtprint("[%d %d]", &.{ .{ .int = arg.point.x }, .{ .int = arg.point.y } });
+    return 0;
+}
+
+pub fn Rfmt(f: *@import("format.zig").Fmt) !c_int {
+    const arg = try f.nextArg();
+    if (arg != .rectangle) return error.InvalidArgument;
+    try f.fmtprint("%P %P", &.{ .{ .point = arg.rectangle.min }, .{ .point = arg.rectangle.max } });
+    return 0;
+}
+
 pub const ZP = Pt(0, 0);
 pub const ZR = Rpt(ZP, ZP);
 pub fn Pt(x: i32, y: i32) Point {
