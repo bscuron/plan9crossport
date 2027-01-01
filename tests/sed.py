@@ -117,3 +117,18 @@ with tempfile.TemporaryDirectory() as tmp:
                          r"\n" * 255, r"\n" * 257):
         check("/" + pattern_text + "/p")
         check("sλ" + pattern_text + "λXλ")
+
+    # Global searches resume after the replacement. The prefix may be
+    # empty, may end in a new newline, or may have lost an old newline.
+    for script, text in (
+        ("s/^a//g", "aaabc"), ("s/^λ//g", "λλλab"),
+        ("s/a|^b/\\\n/g", "abc"), (r"N;s/\n|^b/Q/g", "a\nb"),
+        (r"N;s/^|x/./g", "λx\nβ"), (r"s/(^a)|(b)/X/g", "aaab"),
+        (r"s/(a*)(a*)/[\1][\2]/", "aa"),
+        (r"s/[a-b-d]+/X/g", "abcde"), (r"s/[^-a]+/X/g", "!Ab"),
+    ):
+        check(script, data=(text + "\n").encode())
+    for pattern_text in ("a" * 32, "λ" * 32):
+        check("/[" + pattern_text + "]/p")
+    for flags in ("p", "P", "pP"):
+        check("-n", "N;s/a/A/" + flags + "w out", existing=b"old")

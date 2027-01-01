@@ -637,6 +637,12 @@ pub const EditorMatcher = struct {
         return m.work.search(&m.re, u8, input, start);
     }
 
+    /// The caller may have replaced the prefix before start. Only ^
+    /// at the search boundary needs context from the new prefix.
+    pub fn findAfter(m: *EditorMatcher, input: Str, start: usize, at_bol: bool) !?Capture(10) {
+        return m.work.scan(&m.re, u8, input, start, input.len, false, .normal, at_bol);
+    }
+
     /// sam's text commands search a range of the original document. A
     /// newline is required for $, and a match may start at the limit only
     /// when the search starts there too. Keep the queues across iterations.
@@ -669,6 +675,9 @@ fn Workspace(comptime groups: usize) type {
             return work.bounded(re, T, input, start, input.len, false, .normal);
         }
         fn bounded(work: *@This(), re: *const Regex, comptime T: type, input: []const T, start: usize, end: usize, reverse: bool, mode: Bounds) !?State {
+            return work.scan(re, T, input, start, end, reverse, mode, null);
+        }
+        fn scan(work: *@This(), re: *const Regex, comptime T: type, input: []const T, start: usize, end: usize, reverse: bool, mode: Bounds, start_bol: ?bool) !?State {
             const alloc = re.alloc;
             const current = &work.current;
             const next = &work.next;
@@ -723,7 +732,10 @@ fn Workspace(comptime groups: usize) type {
                                 try next.append(alloc, t);
                                 break;
                             },
-                            .bol => if (pos != 0 and input[pos - 1] != '\n') break,
+                            .bol => {
+                                const bol = if (pos == start and start_bol != null) start_bol.? else pos == 0 or input[pos - 1] == '\n';
+                                if (!bol) break;
+                            },
                             .eol => if (((mode != .normal and !reverse) or rune != null) and c != '\n') break,
                             .jump => {},
                             .split => |other| try current.append(alloc, .{ .pc = other, .match = t.match }),
