@@ -387,7 +387,12 @@ const Parser = struct {
                 if (eq(t.text, "in")) break :blk 5;
                 if (oneOf(t.text, &.{ "else", "while", "print", "printf", "exit", "next", "return" })) break;
                 break :blk 7;
-            } else if (oneOf(t.text, &.{ "=", "+=", "-=", "*=", "/=", "%=", "^=" })) 1 else if (eq(t.text, "?")) 2 else if (eq(t.text, "||")) 3 else if (eq(t.text, "&&")) 4 else if (oneOf(t.text, &.{ "~", "!~" })) 5 else if (oneOf(t.text, &.{ "==", "!=", "<", ">", "<=", ">=" })) 6 else if (oneOf(t.text, &.{ "(", "$" })) 7 else if (oneOf(t.text, &.{ "+", "-" })) 8 else if (oneOf(t.text, &.{ "*", "/", "%" })) 9 else if (eq(t.text, "^")) 11 else if (oneOf(t.text, &.{ "++", "--" })) 12 else break;
+            } else if (oneOf(t.text, &.{ "=", "+=", "-=", "*=", "/=", "%=", "^=" })) 1 else if (eq(t.text, "?")) 2 else if (eq(t.text, "||")) 3 else if (eq(t.text, "&&")) 4 else if (oneOf(t.text, &.{ "~", "!~" })) 5 else if (oneOf(t.text, &.{ "==", "!=", "<", ">", "<=", ">=" })) 6 else if (oneOf(t.text, &.{ "(", "$" })) 7 else if (oneOf(t.text, &.{ "+", "-" })) 8 else if (oneOf(t.text, &.{ "*", "/", "%" })) 9 else if (eq(t.text, "^")) 11 else if (oneOf(t.text, &.{ "++", "--" })) switch (x.kind) {
+                // After a non-lvalue, "file" ++i concatenates the prefix
+                // increment with the preceding expression.
+                .field, .array, .name => 12,
+                else => 7,
+            } else break;
             if (prec < min) break;
             if (p.is("in")) {
                 x = try p.membership(x, &.{});
@@ -471,6 +476,11 @@ const Parser = struct {
             const cond = try p.expr(1);
             try p.need(")");
             return p.node(.{ .kind = .iterate, .y = cond, .body = body });
+        }
+        // CLOSE takes a pattern as a statement, with optional parentheses.
+        if (try p.take("close")) {
+            const arg = try p.expr(1);
+            return p.node(.{ .kind = .call, .text = keyword, .args = try p.a.dupe(*Node, &.{arg}) });
         }
         if (p.token.kind == .name and oneOf(keyword, &.{ "print", "printf", "next", "nextfile", "break", "continue", "exit", "delete", "return" })) {
             const in_function = p.violation.function.len != 0;

@@ -128,6 +128,41 @@ with TemporaryDirectory() as path:
             actual = check_error(command)
             assert expected == actual, (script, expected, actual)
 
+    # Compare redirected file bytes too. Each invocation starts with an
+    # empty directory so append, truncation and failed opens are observable.
+    for script in [
+        'BEGIN{x=1;print ++x > ("file" ++x);print x}',
+        'BEGIN{x=1;printf "%d",++x > ("file" ++x);print x}',
+        'BEGIN{print 1 > "x"; print 2 >> "x";close "x";print 3 >> "x"; print 4 > "x"}',
+        'BEGIN{print "abc" > "x";print (getline y < "x"),y;close "x";print fflush("x");print "new" > "x"}',
+        'BEGIN{print "a" > "/dev/stdout";print "b" >> "/dev/stdout";print "c" > "/dev/stderr"}',
+        'BEGIN{print (getline y < "-"),y;getline;print NR,FNR,$0;print (getline z < "/dev/stdin"),z}',
+        '{getline y < "-";print NR,FNR,$0,y}',
+        'BEGIN{print (getline y < "missing"),y}',
+        'BEGIN{print (getline y < "")}',
+        'BEGIN{print 1 > ""}',
+        'BEGIN{print (1/0) > "missing/child"}',
+        'BEGIN{printf "%s",1/0 > "missing/child"}',
+        'BEGIN{print "abc",1/0 > "x"}',
+        'BEGIN{for(i=1;i<=18;i++)print i > ("x" i)}',
+        'BEGIN{for(i=1;i<=17;i++)print i > ("x" i);print 99 >> "x1";close("x2");print 18 > "x18"}',
+        'BEGIN{for(i=1;i<=17;i++)print i > ("x" i);print (getline x < "missing")}',
+    ]:
+        def redirected(command):
+            with TemporaryDirectory(dir=tmp) as work:
+                result = subprocess.run(
+                    [*command, script], cwd=work, env=env, input=b"a\nb\nc\n",
+                    capture_output=True, timeout=10,
+                )
+                stderr = result.stderr.replace(os.fsencode(plan9 / "bin/awk"), b"awk")
+                files = {p.name: p.read_bytes() for p in Path(work).iterdir()}
+                return result.returncode, result.stdout, stderr, files
+
+        expected = redirected([plan9 / "bin/awk"])
+        for command in ([nine, "awk"], [nine.with_name("awk")]):
+            actual = redirected(command)
+            assert expected == actual, (script, command, expected, actual)
+
     # The -f reader can span a token across files or take its source from
     # standard input. -V exits before any pending source files are opened.
     (tmp / "first").write_bytes(b"BEG")
