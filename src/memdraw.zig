@@ -657,6 +657,31 @@ fn byteChannels(chan: u32) bool {
     return true;
 }
 
+const map_pad = draw.strtochan("m8x8");
+const pad_map = draw.strtochan("x8m8");
+
+fn paddedMap(im: Image) bool {
+    return im.chan == map_pad or im.chan == pad_map;
+}
+
+// Without alpha, readcmap starts at the clipped pixel's address but
+// advances by one byte per sample, including padding. genconv repeats
+// the first image-width samples for boolean copies.
+const PaletteRow = struct {
+    start: ?usize = null,
+    count: usize = 0,
+
+    fn next(row: *PaletteRow, im: Image, at: P, boolean: bool) u32 {
+        if (row.start == null) row.start = im.bit(at) / 8;
+        const first = row.start.?;
+        const base = first - first % im.stride;
+        const index = base + (first - base + row.count) % im.stride;
+        row.count += 1;
+        if (boolean and row.count == im.stride / 2) row.count = 0;
+        return decode(draw.CMAP8, im.data[index]);
+    }
+};
+
 fn tilePixel(im: Image) ?u32 {
     if (!im.repl or draw.Dx(im.r) != 1 or draw.Dy(im.r) != 1) return null;
     // _pixelbits uses signed remainder for packed single-pixel tiles.
@@ -729,7 +754,7 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
     const write_mask: u32 = if (solid_masked or solid_fill) 0xffffffff else switch (dst.chan) {
         map_alpha => 0xff,
         alpha_map => 0xff00,
-        draw.strtochan("x8m8"), draw.strtochan("m8x8") => 0,
+        pad_map, map_pad => 0,
         else => 0xffffffff,
     };
     // Only memoptdraw and chardraw use the single-pixel source value.
@@ -737,6 +762,8 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
         tilePixel(src)
     else
         null;
+    const palette_source = paddedMap(src) and !solid_masked and !solid_fill;
+    const palette_mask = if (stencil) |m| paddedMap(m) else false;
     const raw_copy = same_format and (boolean_copy or (full_mask and (op == .S or op == .SoverD)));
     // Unlike an opaque memmove, boolcopy reads left to right from
     // live storage even when its source overlaps the output.
@@ -750,6 +777,8 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
     var iy = r.min.y;
     while (iy < r.max.y) : (iy += 1) {
         const y = if (reverse) r.max.y - 1 - (iy - r.min.y) else iy;
+        var palette: PaletteRow = .{};
+        var mask_palette: PaletteRow = .{};
         var ix = r.min.x;
         while (ix < r.max.x) : (ix += 1) {
             const x = if (aligned and reverse) r.max.x - 1 - (ix - r.min.x) else ix;
@@ -758,9 +787,12 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
             const source_point = samplePoint(src, wrappedAdd(sp, delta)) orelse continue;
             const coverage: u8 = if (stencil) |m| blk: {
                 const at = samplePoint(m, wrappedAdd(mp, delta)) orelse continue;
-                const v = if (live_mask or (mask_alias and at.y != y)) mask.?.rgba(at) else m.rgba(at);
+                const input = if (live_mask or (mask_alias and at.y != y)) mask.? else m;
+                const v = if (palette_mask) mask_palette.next(input, at, false) else input.rgba(at);
                 break :blk @truncate(if (use_alpha) v else encode(draw.GREY8, v));
             } else 255;
+            // Advance the palette cursor even under a zero mask sample.
+            const palette_color = if (palette_source and !raw_copy) palette.next(src, source_point, boolean_copy) else null;
             if (zero_tile or ((boolean_copy or solid_masked) and coverage == 0)) continue;
             if (raw_copy) {
                 dst.put(p, if (live_copy and source_point.y == y) source.pixel(source_point) else src.pixel(source_point));
@@ -769,7 +801,7 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
             // C buffers the current row before composing. Keep the
             // snapshot for same-row reads and observe earlier writes
             // when a replicated source wraps onto another row.
-            const s = if (packed_tile) |bits|
+            const s = palette_color orelse if (packed_tile) |bits|
                 decode(src.chan, bits)
             else if (source_alias and src.repl and source_point.y != y)
                 source.rgba(source_point)
@@ -811,6 +843,42 @@ test "RGB16 blends narrow raw RGBA components to bytes before repacking" {
         rgba.put(draw.ZP, 0x48ffb66d);
         try memimagedraw(rgba, r, rgb, draw.ZP, stencil, draw.ZP, .DoverS);
         try std.testing.expectEqual(([_]u32{ 0xc7530fff, 0xa43cf7d7 })[i], rgba.pixel(draw.ZP));
+    }
+}
+
+test "clipped padded palette sources and masks follow readcmap byte order" {
+    const a = std.testing.allocator;
+    const r = draw.Rect(0, 0, 18, 2);
+    var dst = try Image.init(a, r, draw.RGB16);
+    defer dst.deinit();
+    dst.clipr.min.x = 1;
+    var mask = try Image.init(a, r, draw.GREY1);
+    defer mask.deinit();
+    @memcpy(mask.data, &[_]u8{ 0x53, 0xba, 0, 0x62, 0x55, 0xff });
+    mask.clipr.min.x = 2;
+    var grey = try Image.init(a, r, draw.GREY8);
+    defer grey.deinit();
+    grey.fill(0xbbbbbbff);
+
+    // Pinned C unloadmemimage CRCs for a solid tile, a repeated row
+    // and a finite image. Only solid fills respect the declared byte order.
+    for ([_]u32{ pad_map, map_pad }, [_]u32{ 0xd22bf833, 0x82d977a2 }) |chan, tile| {
+        for ([_]u32{ tile, 0xd60d614c, 0xb6e73313 }, 0..) |expected, kind| {
+            var src = try Image.init(a, if (kind == 0) draw.Rect(2, 0, 3, 1) else draw.Rect(2, 0, 7, 2), chan);
+            defer src.deinit();
+            for (src.data, 0..) |*byte, i| byte.* = @truncate(i * 57 + 81);
+            src.repl = kind < 2;
+            if (src.repl) src.clipr = r;
+            var crc = std.hash.Crc32.init();
+            for ([_]?Image{ null, mask, grey, src }, 0..) |stencil, k| {
+                for (0..12) |op| {
+                    for (dst.data, 0..) |*byte, i| byte.* = @truncate(13 + i * 45);
+                    try memimagedraw(dst, r, if (k == 3) grey else src, draw.ZP, stencil, draw.ZP, @fromBackingInt(@intCast(op)));
+                    crc.update(dst.data);
+                }
+            }
+            try std.testing.expectEqual(expected, crc.final());
+        }
     }
 }
 
