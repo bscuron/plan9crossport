@@ -313,13 +313,28 @@ pub const Client = struct {
         }
         return r;
     }
+    /// fsversion sends the C string in buf and replaces it with the
+    /// server's bounded reply. Use only on an exclusive connection.
+    pub fn version(c: *Client, msize: u32, buf: []u8) !u32 {
+        if (c.shared != null) return error.Busy;
+        // A new Tversion may exceed the previously negotiated msize.
+        const previous = c.limit;
+        c.limit = capacity;
+        errdefer c.limit = previous;
+        const r = try c.call(.{ .kind = .Tversion, .msize = msize, .version = std.mem.sliceTo(buf, 0) });
+        if (r.msize <= 24 or r.msize > capacity) return error.BadVersion;
+        _ = @import("utf.zig").strecpy(buf, r.version);
+        c.limit = r.msize;
+        c.unit = @min(4096, c.limit - 24);
+        return c.limit;
+    }
+
     /// Negotiate before initializing a Multiplexer for authentication.
     /// Set root_fid to nofid on a client without a preallocated root.
     pub fn negotiate(c: *Client) !void {
-        const r = try c.call(.{ .kind = .Tversion, .msize = 8192, .version = "9P2000" });
-        if (!eq(r.version, "9P2000") or r.msize <= 24 or r.msize > capacity) return error.BadVersion;
-        c.limit = r.msize;
-        c.unit = @min(4096, c.limit - 24);
+        var buf: [20]u8 = undefined;
+        _ = @import("utf.zig").strecpy(&buf, "9P2000");
+        _ = try c.version(8192, &buf);
     }
     pub fn mount(c: *Client, user: Str, aname: Str) !void {
         try c.negotiate();
@@ -1891,4 +1906,48 @@ test "lib9pclient namespace mounts attach the local user and nsopen drops the ro
     try t.expectEqualStrings("item", (try file.stat()).name);
     const reply = try session.client.exchange(.{ .kind = .Tstat, .fid = 0 });
     try t.expectEqualStrings("unknown fid", reply.ename);
+}
+
+test "lib9pclient fsversion bounds replies and restores ordinary tags after a failed renegotiation" {
+    const t = std.testing;
+    var replies: [256]u8 = undefined;
+    var len: usize = 0;
+    for ([_]Msg{
+        .{ .kind = .Rversion, .tag = p.notag, .msize = 8192, .version = "9P2000.u" },
+        .{ .kind = .Rversion, .tag = p.notag, .msize = 2048, .version = "9P-extension" },
+        .{ .kind = .Rerror, .tag = p.notag, .ename = "no" },
+        .{ .kind = .Rattach, .qid = .{ .kind = 128 } },
+        .{ .kind = .Rclunk },
+    }) |msg| len += (try msg.encode(replies[len..])).len;
+    var input = Io.Reader.fixed(replies[0..len]);
+    var requests = Io.Writer.Allocating.init(t.allocator);
+    defer requests.deinit();
+    var c = Client{ .reader = &input, .writer = &requests.writer, .quiet = true, .root_fid = 0 };
+    try c.negotiate();
+    var buf = "9Pext\x00xx".*;
+    try t.expectEqual(2048, try c.version(4096, &buf));
+    try t.expectEqualStrings("9P-exte\x00", &buf);
+    try t.expectError(error.Remote, c.version(1024, &buf));
+    try t.expectEqualStrings("no", c.remote_error);
+    try t.expectEqualStrings("9P-exte\x00", &buf);
+    try t.expectEqual(2048, c.limit);
+    try t.expectEqual(2024, c.unit);
+    try c.attachRoot("ann", "");
+    c.unmount();
+
+    var wire = Io.Reader.fixed(requests.written());
+    var frame: [128]u8 = undefined;
+    for ([_]Str{ "9P2000", "9Pext", "9P-exte" }, [_]u32{ 8192, 4096, 1024 }) |name, size| {
+        const msg = try receive(&wire, &frame);
+        try t.expectEqual(p.Kind.Tversion, msg.kind);
+        try t.expectEqual(p.notag, msg.tag);
+        try t.expectEqual(size, msg.msize);
+        try t.expectEqualStrings(name, msg.version);
+    }
+    for ([_]p.Kind{ .Tattach, .Tclunk }) |kind| {
+        const msg = try receive(&wire, &frame);
+        try t.expectEqual(kind, msg.kind);
+        try t.expectEqual(0, msg.tag);
+    }
+    try t.expectEqual(0, wire.bufferedLen());
 }
