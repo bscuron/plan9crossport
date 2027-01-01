@@ -5094,7 +5094,9 @@ const View = struct {
         defer if (source) |src| src.deinit(v.host.a);
         const argtext = if (source) |src| src.path orelse src.text else "";
         if (!external and w.readers != 0) {
-            if (argtext.len > 256) return error.ArgumentTooLong;
+            // execute checks the UTF-8 byte length before publishing
+            // any record. The individual event headers still count runes.
+            if (argtext.len > 256) return v.host.warn("argument string too long\n", .{});
             // Publish a chord as one group. A partial event would leave the
             // client waiting for a missing expansion, argument or location.
             const queued = w.events.items.len;
@@ -11616,6 +11618,40 @@ test "Acme cross-tag sweeps use the first chord and omit arguments until a B1 se
             w.events.clearRetainingCapacity();
         }
     }
+}
+
+test "Acme chord arguments allow 256 bytes and reject longer strings without partial events" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    try w.rename(a, "lines");
+    try w.doc.body.appendSlice(a, "Look\n");
+    for (0..128) |_| try w.doc.body.appendSlice(a, "λ");
+    try w.doc.body.append(a, 'a');
+    w.readers = 1;
+    v.selection_owner = w.id;
+    const click = Range{ .start = 1, .end = 1 };
+    w.dot = .{ .start = 5, .end = 5 + 256 };
+    try v.actionWithArg(w, 'X', click, false, View.Argument.capture(&v));
+    var input = Io.Reader.fixed(w.events.items);
+    const event = (try @import("acme.zig").Event.read(&input)).?;
+    try t.expectEqual(11, event.original.flag);
+    try t.expectEqualStrings("Look", event.target().text.bytes());
+    try t.expectEqualStrings(w.doc.body.items[5..261], event.arg.bytes());
+    try t.expectEqualStrings("lines:#5,#133", event.loc.bytes());
+    try t.expectEqual(0, input.bufferedLen());
+    w.events.clearRetainingCapacity();
+    w.dot.end += 1;
+    try v.actionWithArg(w, 'X', click, false, View.Argument.capture(&v));
+    try t.expectEqual(0, w.events.items.len);
+    try t.expectEqual(1, w.delegated.items.len);
+    try t.expectEqualStrings("argument string too long\n", h.get(h.error_window.?).?.doc.body.items);
 }
 
 test "middle-left Acme chord supplies a selection from another file and its rune address" {
