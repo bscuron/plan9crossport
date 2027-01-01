@@ -8895,6 +8895,27 @@ test "Acme Edit nested groups discard closing addresses and keep the last printe
     try t.expectEqualStrings("α\nβ\nγ\n", w.doc.body.items);
 }
 
+test "Acme Edit closing addresses remember patterns without searching or changing dot" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("");
+    try w.doc.body.appendSlice(h.a, "first\nα/β\n");
+    try t.expectError(error.NoPattern, v.editCommand(w, "1{d\n//}"));
+    try t.expectEqualStrings("first\nα/β\n", w.doc.body.items);
+    try v.editCommand(w, "1{p\n\"missing\";?never?}");
+    try t.expectEqualStrings("never", h.edit_pattern.items);
+    try t.expectEqualStrings("first\n", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.editCommand(w, ",{1g/no/{p\n/α\\/β/}\n//p\n??}");
+    const log = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("first\nα/β", log.doc.body.items);
+    try t.expectEqualStrings("α/β", h.edit_pattern.items);
+    try v.editCommand(w, ",g/none/{d\n/unseen/}");
+    try t.expectEqualStrings("unseen", h.edit_pattern.items);
+    try t.expectEqualStrings("first\nα/β\n", w.doc.body.items);
+}
+
 test "Acme Edit groups accept inline members and discard queued writes on a syntax error" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});

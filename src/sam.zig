@@ -829,6 +829,13 @@ const Editor = struct {
             },
             '{' => {
                 while (p.s.len != 0) {
+                    if (e.acme_edit and p.peek() == '@') {
+                        _ = p.take();
+                        const n = try p.num(0);
+                        if (p.take() != ':' or n > p.s.len) return error.Command;
+                        e.owner.?.last_pattern = p.s[0..n];
+                        p.s = p.s[n..];
+                    }
                     const len = try p.num(0);
                     if (p.take() != ':' or len > p.s.len) return error.Command;
                     if (e.acme_edit) e.dot = d;
@@ -1049,7 +1056,7 @@ fn readLine(a: Alloc, r: *Io.Reader) !?Str {
     if (r.bufferedLen() > 0) r.toss(1) else if (n == 0) return null;
     return buf.written();
 }
-const Continuation = enum { done, group, text };
+const Continuation = enum { done, group, close, text };
 fn continuation(a: Alloc, line: Str) !Continuation {
     const trimmed = std.mem.trimEnd(u8, line, " \t");
     if (trimmed.len == 0) return .done;
@@ -1070,59 +1077,88 @@ fn continuation(a: Alloc, line: Str) !Continuation {
     if (trimmed.len > 1 and std.mem.indexOfScalar(u8, "0123456789,+-.$;' /?", trimmed[trimmed.len - 2]) == null) return .done;
     return .text;
 }
+// Acme parses all patterns before executing a group, including addresses
+// discarded at a closing brace and members skipped by a conditional.
+const AcmePatterns = struct {
+    last: Str,
+    closing: bool = false,
+    fn read(self: *AcmePatterns, a: Alloc, p: *Parser, delim: Str) !void {
+        const pattern = try p.field(a, delim, .pattern);
+        if (pattern.len != 0) {
+            self.last = pattern;
+            self.closing = false;
+        }
+    }
+};
 // In Acme the first member may immediately follow the opening brace.
 // Only a brace in command position starts a group. A regexp or text
 // operand can itself contain a brace.
-fn acmeContinuation(a: Alloc, line: Str, end: *usize) !Continuation {
+fn acmeContinuation(a: Alloc, line: Str, end: *usize, patterns: *AcmePatterns) !Continuation {
     var p = Parser{ .s = line };
+    var prev: u8 = 0;
+    var can_close = true;
+    var has_pattern = false;
+    var missing_pattern = false;
     while (p.s.len != 0) {
-        switch (p.take()) {
+        const ch = p.take();
+        const first = prev == 0 or prev == ',' or prev == ';';
+        switch (ch) {
             '{' => {
                 end.* = line.len - p.s.len;
                 return .group;
             },
+            '}' => {
+                // parsecmd reads a closing address (including lastpat)
+                // but never searches for it or changes the selection.
+                p.skip();
+                if (!can_close or p.s.len != 0) return .done;
+                if (missing_pattern) return error.NoPattern;
+                if (has_pattern) patterns.closing = true;
+                return .close;
+            },
             'a', 'i', 'c' => return if (std.mem.trim(u8, p.s, " \t").len == 0) .text else .done,
-            ' ', '\t', '0'...'9', ',', ';', '.', '$', '\'', '+', '-', '#' => {},
-            '/', '?', '"' => |delim| _ = try p.field(a, &.{delim}, .pattern),
-            'x', 'X', 'y', 'Y', 'g', 'v' => |cmd| {
+            ' ', '\t' => continue,
+            '0'...'9', '+', '-', '#' => {},
+            ',', ';' => if (prev == ',' or prev == ';') {
+                can_close = false;
+            },
+            '.', '$', '\'' => if (!first and prev != '"') {
+                can_close = false;
+            },
+            '/', '?', '"' => {
+                if (ch == '"' and !first) can_close = false;
+                try patterns.read(a, &p, &.{ch});
+                if (patterns.last.len == 0) missing_pattern = true;
+                has_pattern = true;
+            },
+            'm', 't' => can_close = false,
+            'x', 'X', 'y', 'Y', 'g', 'v', 's' => |cmd| {
+                can_close = false;
+                if (cmd == 's') _ = try p.num(1);
                 if ((cmd == 'x' or cmd == 'X') and std.ascii.isWhitespace(p.peek())) continue;
                 p.skip();
                 const delim = p.delimiter(true);
                 if (delim.len == 0) return .done;
-                _ = try p.field(a, delim, .pattern);
+                try patterns.read(a, &p, delim);
+                if (cmd == 's') return .done;
             },
             else => return .done,
         }
+        prev = ch;
     }
     return .done;
 }
-// Acme parsecmd discards an address before a closing brace without
-// evaluating it. Recognize plain addresses here, leaving regexp operands
-// (which affect lastpat) and malformed syntax to the command parser.
-fn acmeGroupEnd(member: Str) bool {
-    if (!std.mem.endsWith(u8, member, "}")) return false;
-    var prev: u8 = 0;
-    for (member[0 .. member.len - 1]) |ch| {
-        switch (ch) {
-            ' ', '\t' => continue,
-            ',', ';' => if (prev == ',' or prev == ';') return false,
-            '.', '$', '\'' => if (prev != 0 and prev != ',' and prev != ';') return false,
-            '0'...'9', '#', '+', '-' => {},
-            else => return false,
-        }
-        prev = ch;
-    }
-    return true;
-}
 fn readCommand(a: Alloc, r: *Io.Reader, depth: usize) anyerror!?Str {
-    return readCommandFrom(a, r, depth, false, null);
+    return readCommandFrom(a, r, depth, null, null);
 }
-fn readCommandFrom(a: Alloc, r: *Io.Reader, depth: usize, acme: bool, first: ?Str) anyerror!?Str {
+fn readCommandFrom(a: Alloc, r: *Io.Reader, depth: usize, patterns: ?*AcmePatterns, first: ?Str) anyerror!?Str {
+    const acme = patterns != null;
     if (depth > 64) return error.Nesting;
     const line = first orelse try readLine(a, r) orelse return null;
     const trimmed = std.mem.trimEnd(u8, line, " \t");
     var end = trimmed.len;
-    const kind = if (acme) try acmeContinuation(a, line, &end) else try continuation(a, line);
+    const kind = if (acme) try acmeContinuation(a, line, &end, patterns.?) else try continuation(a, line);
+    if (kind == .close) return if (depth == 0) line else null;
     if (kind == .done) return line;
     if (kind == .group) {
         var script = Io.Writer.Allocating.init(a);
@@ -1130,16 +1166,21 @@ fn readCommandFrom(a: Alloc, r: *Io.Reader, depth: usize, acme: bool, first: ?St
         const tail = std.mem.trimStart(u8, line[end..], " \t");
         var pending: ?Str = if (tail.len != 0) tail else null;
         var after_member = false;
-        while (try readCommandFrom(a, r, depth + 1, acme, pending)) |part| {
+        while (true) {
+            const previous = if (patterns) |state| state.* else AcmePatterns{ .last = "" };
+            const part = try readCommandFrom(a, r, depth + 1, patterns, pending) orelse break;
             pending = null;
             const member = std.mem.trim(u8, part, " \t");
-            if (if (acme) acmeGroupEnd(member) else std.mem.eql(u8, member, "}")) break;
+            if (!acme and std.mem.eql(u8, member, "}")) break;
             // Acme parsecmd consumes one optional newline between members.
             if (acme and after_member and member.len == 0) {
                 after_member = false;
                 continue;
             }
             after_member = true;
+            // A skipped nested group still contributes its closing
+            // pattern to the next member. Store it outside the command.
+            if (previous.closing) try script.writer.print("@{d}:{s}", .{ previous.last.len, previous.last });
             try script.writer.print("{d}:", .{part.len});
             try script.writer.writeAll(part);
         }
@@ -1645,7 +1686,12 @@ pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script:
     var group = ChangeGroup{ .a = scratch };
     defer group.deinit();
     var reader = Io.Reader.fixed(script);
-    while (try readCommandFrom(arena, &reader, 0, true, null)) |cmd| {
+    while (true) {
+        var patterns = AcmePatterns{ .last = menu.last_pattern };
+        const cmd = try readCommandFrom(arena, &reader, 0, &patterns, null) orelse break;
+        defer if (patterns.closing) {
+            menu.last_pattern = patterns.last;
+        };
         const current = menu.current.?;
         const before = output.written().len;
         group.run(current, cmd) catch |err| {
