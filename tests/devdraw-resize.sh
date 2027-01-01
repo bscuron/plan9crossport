@@ -1041,6 +1041,17 @@ void curves(void) {
     freefont(lowered);
     free(top);
     free(bottom);
+    char *name=smprint("%s.depth",getenv("P9_TEST_FONT"));
+    Font *mixed=openfont(display,name);
+    char *runs[]={"AAA","ABA","ACA","ADA","DBA"};
+    int depths[]={1,2,4,8,8};
+    for(int i=0;i<nelem(runs);i++){
+        if(!mixed || string(dst,Pt(98,1+4*i),ink,ZP,mixed,runs[i]).x!=107 ||
+           mixed->cacheimage->depth!=depths[i] || mixed->width!=3)
+            sysfatal("mixed cache depth %d: %r",depths[i]);
+    }
+    freefont(mixed);
+    free(name);
     if(unloadimage(dst,dst->r,pixels,sizeof pixels)!=sizeof pixels)
         sysfatal("read pixels: %r");
     freefont(font);
@@ -1211,6 +1222,24 @@ printf '10 6\n0 255 high\n' >"$P9_TEST_FONT.top"
 printf '14 14\n0 255 low\n' >"$P9_TEST_FONT.bottom"
 cp src/font/lucm/latin1.9 "$tmp/high"
 cp src/font/lucm/latin1.9 "$tmp/low"
+# A narrower glyph in a deeper subfont forces a cache change without
+# increasing cell width. A patterned foreground exposes batch boundaries.
+printf '4 3\n65 65 mask1\n66 66 mask2\n67 67 mask4\n68 68 mask8\n' >"$P9_TEST_FONT.depth"
+for depth in 1 2 4 8; do
+    {
+        printf '%11s %11d %11d %11d %11d ' "k$depth" 0 0 3 3
+        case $depth in
+            1) printf '\340\240\340' ;;
+            2) printf '\320\160\340' ;;
+            4) printf '\370\100\202\360\117\200' ;;
+            8) printf '\377\234\200\210\126\060\100\203\377' ;;
+        esac
+        printf '%11d %11d %11d ' 1 4 3
+        printf '\000\000\000\003\000\003'
+        if [ "$depth" = 2 ]; then printf '\002'; else printf '\003'; fi
+        printf '\000\000\000\000\000'
+    } >"$tmp/mask$depth"
+done
 cp src/font/fixed/4x6.0000 "$tmp/choices"
 cp src/font/fixed/5x7.0000 "$tmp/choices.0"
 cp src/font/fixed/6x10.0000 "$tmp/choices.1"
