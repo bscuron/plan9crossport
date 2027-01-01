@@ -10,7 +10,7 @@ original = [str(Path(os.environ.get("PLAN9", "../plan9port")) / "bin/dnsquery")]
 port = [os.environ.get("NINE", "zig-out/bin/9"), "dnsquery"]
 
 
-def exercise(cmd, service):
+def exercise(cmd, service, fail=None):
     with tempfile.TemporaryDirectory() as ns, socket.socket(socket.AF_UNIX) as server:
         server.bind(str(Path(ns) / service))
         server.listen()
@@ -19,6 +19,7 @@ def exercise(cmd, service):
         with subprocess.Popen(cmd + argv, env=dict(os.environ, NAMESPACE=ns),
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             writes = []
+            setup = []
             conn, _ = server.accept()
             with conn, conn.makefile("rb") as pipe:
                 conn.settimeout(5)
@@ -29,7 +30,15 @@ def exercise(cmd, service):
                     size, kind, tag = unpack("<IBH", header)
                     data = pipe.read(size - 7)
                     reply = kind + 1
-                    if kind == 100:
+                    if kind in (100, 104, 110, 112, 120):
+                        # The username is host-specific. Compare the root
+                        # and auth fids, then the entire walk and clunks.
+                        setup.append((kind, data[:8] if kind == 104 else data))
+                    if kind == fail:
+                        reply, body = 107, b"\x04\x00nope"
+                    elif kind == 110 and fail == "partial":
+                        body = pack("<H", 0)
+                    elif kind == 100:
                         body = data
                     elif kind == 104:
                         body = bytes(13)
@@ -43,6 +52,7 @@ def exercise(cmd, service):
                     elif kind == 120:
                         body = b""
                     elif kind == 118:
+                        assert setup[-1] == (120, pack("<I", 0)), setup
                         assert data[:16] == pack("<IQI", fid, 0, len(data) - 16)
                         writes.append(data[16:])
                         if len(writes) == 2:
@@ -60,14 +70,21 @@ def exercise(cmd, service):
                     else:
                         raise AssertionError(kind)
                     conn.sendall(pack("<IBH", len(body) + 7, reply, tag) + body)
-            assert proc.wait(timeout=5) == 0
-            return writes, proc.stdout.read(), proc.stderr.read()
+            assert proc.wait(timeout=5) == (0 if fail is None else 1)
+            stderr = proc.stderr.read().replace(os.fsencode(original[0]) + b": ", b"dnsquery: ")
+            return setup, writes, proc.stdout.read(), stderr
 
 
 for service in ("dns", "other"):
     expected = exercise(original, service)
     actual = exercise(port, service)
     assert expected == actual, (expected, actual)
+
+for failure in (100, 104, 110, "partial", 112):
+    expected = exercise(original, "dns", failure)
+    actual = exercise(port, "dns", failure)
+    assert expected == actual, (failure, expected, actual)
+
 
 for args in (["-x"], ["unexpected"], ["-z"]):
     expected = subprocess.run(original + args, capture_output=True, timeout=5)

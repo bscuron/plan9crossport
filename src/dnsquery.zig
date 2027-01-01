@@ -66,7 +66,12 @@ fn interact(io: Io, c: *client.Client, out: *Io.Writer) !void {
 
 fn openDns(c: *client.Client, user: Str) !void {
     try c.mount(user, "");
+    // nsopen unmounts the namespace root as soon as fsopen returns.
+    // The walked file remains available for the interactive session.
+    const root = client.File{ .client = c, .fid = c.root_fid };
+    defer root.close();
     try c.walk("dns");
+    errdefer c.file().close();
     try c.open(2);
 }
 
@@ -102,9 +107,16 @@ pub fn run(io: Io, a: std.mem.Allocator, user: Str, namespace: ?Str, display: ?S
     var wb: [8192]u8 = undefined;
     var reader = stream.reader(io, &rb);
     var writer = stream.writer(io, &wb);
-    var c = client.Client{ .reader = &reader.interface, .writer = &writer.interface, .quiet = true };
+    var c = client.Client{ .reader = &reader.interface, .writer = &writer.interface, .quiet = true, .root_fid = 0, .fid = 1 };
     openDns(&c, user) catch |err| {
-        std.debug.print("dnsquery: open {s}!dns: {s}\n", .{ service, if (err == error.Remote) c.remote_error else @errorName(err) });
+        const reason = switch (err) {
+            error.Remote => c.remote_error,
+            error.PartialWalk => "file 'dns' not found",
+            else => @errorName(err),
+        };
+        // mount updates the initial frame limit after Rversion.
+        const prefix: Str = if (err == error.Remote and c.limit == c.frame.len) "fsversion: fsrpc: " else "";
+        std.debug.print("dnsquery: open {s}!dns: {s}{s}\n", .{ service, prefix, reason });
         return 1;
     };
     try interact(io, &c, out);
