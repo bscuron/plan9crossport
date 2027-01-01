@@ -8,31 +8,20 @@ const draw = @import("draw.zig");
 const mem = @import("memdraw.zig");
 const Image = mem.Image;
 const layer = @import("memlayer.zig");
-const SavedFill = struct {
-    image: Image,
-    refs: usize = 0,
-};
+// Client image IDs are 32 bits. An image can outlive its client ID
+// through screen or alias references, so park it above the wire ID range.
+const StorageId = u64;
+const detached_start: StorageId = 1 << 32;
 
 const Stack = struct {
-    // The client may free and reuse the image ID while this screen still
-    // owns the detached framebuffer or holds a window on its parent screen.
-    base: ?u32,
+    base: StorageId,
     parent: ?View = null,
     state: layer.Screen,
-    fill: union(enum) { id: u32, saved: *SavedFill },
+    fill: StorageId,
     // A and S each add a client attachment. Live windows independently
     // keep the screen available for reattachment after the last F.
     attachments: usize = 1,
     fn deinit(s: *Stack) void {
-        if (s.fill == .saved) {
-            const saved = s.fill.saved;
-            saved.refs -= 1;
-            if (saved.refs == 0) {
-                saved.image.deinit();
-                s.state.a.destroy(saved);
-            }
-        }
-        if (s.base == null and s.parent == null) s.state.image.deinit();
         s.state.deinit();
     }
 };
@@ -90,8 +79,13 @@ fn coord(r: *Io.Reader, previous: i32) !i32 {
 
 pub const Device = struct {
     a: Alloc,
-    images: std.AutoHashMapUnmanaged(u32, Image) = .empty,
-    views: std.AutoHashMapUnmanaged(u32, View) = .empty,
+    images: std.AutoHashMapUnmanaged(StorageId, Image) = .empty,
+    views: std.AutoHashMapUnmanaged(StorageId, View) = .empty,
+    next_detached: StorageId = detached_start,
+    names: std.StringHashMapUnmanaged(StorageId) = .empty,
+    aliases: std.AutoHashMapUnmanaged(u32, Alias) = .empty,
+    info_id: ?u32 = 0,
+
     replacement: ?Image = null,
     flush: bool = false,
     screens: std.AutoHashMapUnmanaged(u32, Stack) = .empty,
@@ -99,6 +93,9 @@ pub const Device = struct {
     snarf: @import("clipboard.zig") = .{},
     op: mem.Op = .SoverD,
     fonts: std.AutoHashMapUnmanaged(u32, Font) = .empty,
+    // A null name marks an invalidated attachment. Its ID and reference
+    // to the original remain reserved until the client frees it.
+    const Alias = struct { owner: StorageId, name: ?Str };
     const Char = struct { rect: Rect = draw.ZR, left: i8 = 0, width: u8 = 0 };
     const Font = struct {
         ascent: u8,
@@ -184,6 +181,10 @@ pub const Device = struct {
         if (d.replacement) |*im| im.deinit();
         d.screens.deinit(d.a);
         d.views.deinit(d.a);
+        d.aliases.deinit(d.a);
+        var names = d.names.keyIterator();
+        while (names.next()) |name| d.a.free(name.*);
+        d.names.deinit(d.a);
         d.pending.deinit(d.a);
         d.snarf.deinit(d.a);
     }
@@ -217,28 +218,31 @@ pub const Device = struct {
     }
     fn attach(d: *Device) !void {
         // libdraw attaches image 0 before freeing its previous screen and window.
-        const old = try d.image(0);
-        if (d.replacement != null) try d.retainFill(0);
-        var stacks = d.screens.valueIterator();
-        while (stacks.next()) |s| {
-            if (s.base == 0) {
-                if (d.replacement == null) {
-                    // getwindow may also reattach the current size, e.g. if
-                    // another resize was already consumed by an earlier J.
-                    const snapshot = try Image.init(d.a, old.r, old.chan);
-                    @memcpy(snapshot.data, old.data);
-                    s.state.image = snapshot;
-                }
-                s.base = null;
-                break;
-            }
-        } else if (d.replacement != null) old.deinit();
-        if (d.replacement) |next| {
-            old.* = next;
-            d.replacement = null;
-        }
+        if (d.replacement == null and d.screenForBase(0) == null) return;
+        try d.images.ensureUnusedCapacity(d.a, 1);
+        const next = d.replacement orelse blk: {
+            const old = try d.drawable(0);
+            const im = try Image.init(d.a, old.r, old.chan);
+            @memcpy(im.data, old.data);
+            break :blk im;
+        };
+        errdefer if (d.replacement == null) {
+            var im = next;
+            im.deinit();
+        };
+        try d.releaseImage(0);
+        d.images.putAssumeCapacity(0, next);
+        d.replacement = null;
+    }
+    fn resolve(d: *Device, id: u32) !StorageId {
+        const alias = d.aliases.get(id) orelse return id;
+        if (alias.name == null) return error.UnknownImage;
+        return alias.owner;
     }
     fn image(d: *Device, id: u32) !*Image {
+        return d.storage(try d.resolve(id));
+    }
+    fn storage(d: *Device, id: StorageId) !*Image {
         if (d.views.get(id)) |v| return &v.window.image;
         return d.images.getPtr(id) orelse error.UnknownImage;
     }
@@ -250,7 +254,7 @@ pub const Device = struct {
     // direct draw, propagate updated visible pixels in the reverse order.
     const Direction = enum { expose, capture };
     fn syncScreen(d: *Device, id: u32, comptime direction: Direction) void {
-        if (d.screenForBase(id)) |stack| d.syncStack(stack, direction);
+        if (d.screenForBase(d.resolve(id) catch return)) |stack| d.syncStack(stack, direction);
     }
     fn syncStack(d: *Device, stack: *Stack, comptime direction: Direction) void {
         if (direction == .capture) stack.state.capture();
@@ -261,35 +265,13 @@ pub const Device = struct {
         }
         if (direction == .expose) stack.state.expose(stack.state.image.r);
     }
-    fn screenForBase(d: *Device, id: u32) ?*Stack {
+    fn screenForBase(d: *Device, id: StorageId) ?*Stack {
         var it = d.screens.valueIterator();
         while (it.next()) |s| if (s.base == id) return s;
         return null;
     }
-    // A screen keeps its fill alive even after the client frees the id.
-    // Until then, look it up on each exposure so edits to the tile are visible.
-    fn retainFill(d: *Device, id: u32) !void {
-        var saved: ?*SavedFill = null;
-        var stacks = d.screens.valueIterator();
-        while (stacks.next()) |s| {
-            if (s.fill != .id or s.fill.id != id) continue;
-            if (saved == null) {
-                const im = try d.image(id);
-                const tile = try d.a.create(SavedFill);
-                errdefer d.a.destroy(tile);
-                tile.* = .{ .image = im.* };
-                tile.image.data = try d.a.dupe(u8, im.data);
-                saved = tile;
-            }
-            saved.?.refs += 1;
-            s.fill = .{ .saved = saved.? };
-        }
-    }
     fn fillBackground(d: *Device, stack: *Stack, area: Rect, source: Point) !void {
-        const tile = switch (stack.fill) {
-            .id => |id| (try d.image(id)).*,
-            .saved => |saved| saved.image,
-        };
+        const tile = (try d.storage(stack.fill)).*;
         // A clipped fill leaves the old visible pixels outside its coverage.
         const sample = draw.Rpt(source, draw.addpt(source, draw.subpt(area.max, area.min)));
         if (!draw.rectinrect(sample, tile.clipr) or (!tile.repl and !draw.rectinrect(sample, tile.r))) {
@@ -301,7 +283,7 @@ pub const Device = struct {
         }
         try mem.memimagedraw(stack.state.background, area, tile, source, null, draw.ZP, .S);
     }
-    fn moveWindow(d: *Device, id: u32, v: View, logical: Point, physical: Point) !void {
+    fn moveWindow(d: *Device, id: StorageId, v: View, logical: Point, physical: Point) !void {
         const old = v.window.screenr;
         const changed = !draw.eqpt(logical, v.window.image.r.min);
         if (!changed and draw.eqpt(old.min, physical)) return;
@@ -342,18 +324,16 @@ pub const Device = struct {
         stack.state.delete(v.window);
     }
     fn collectScreen(d: *Device, id: u32) !void {
-        var current = id;
-        while (true) {
-            const stack = d.screens.getPtr(current) orelse return error.UnknownScreen;
-            if (stack.attachments != 0 or stack.state.layers.items.len != 0) return;
-            const parent = if (stack.base == null) stack.parent else null;
-            stack.deinit();
-            _ = d.screens.remove(current);
-            // This screen held the last reference to its parent's window.
-            const v = parent orelse return;
-            try d.deleteWindow(v);
-            current = v.screen;
-        }
+        const stack = d.screens.getPtr(id) orelse return error.UnknownScreen;
+        if (stack.attachments != 0 or stack.state.layers.items.len != 0) return;
+        const base = stack.base;
+        const fill = stack.fill;
+        stack.deinit();
+        _ = d.screens.remove(id);
+        if (base >= detached_start) try d.collectImage(base);
+        // Releasing a nested window can already have freed a tile shared
+        // with its parent, so check that the tile still exists.
+        if (fill >= detached_start and (d.images.contains(fill) or d.views.contains(fill))) try d.collectImage(fill);
     }
     fn restack(d: *Device, r: *Io.Reader) !void {
         const front = try r.takeByte() != 0;
@@ -362,7 +342,7 @@ pub const Device = struct {
         const list = try d.a.alloc(View, n);
         defer d.a.free(list);
         for (list) |*v| {
-            v.* = d.views.get(try number(r)) orelse return error.UnknownWindow;
+            v.* = d.views.get(try d.resolve(try number(r))) orelse return error.UnknownWindow;
             if (v.screen != list[0].screen) return error.MixedScreens;
         }
         const stack = &d.screens.getPtr(list[0].screen).?.state;
@@ -372,17 +352,109 @@ pub const Device = struct {
             if (front) stack.toFront(list[i].window) else stack.toRear(list[i].window);
         }
     }
+    fn hasImage(d: *Device, id: u32) bool {
+        return d.images.contains(id) or d.views.contains(id) or d.aliases.contains(id);
+    }
+    fn nameImage(d: *Device, r: *Io.Reader, attach_name: bool) !void {
+        const id = try number(r);
+        const publish = !attach_name and try r.takeByte() != 0;
+        const name = try r.take(try r.takeByte());
+        if (name.len == 0) return error.EmptyName;
+        if (attach_name) {
+            if (d.hasImage(id)) return error.ImageExists;
+            const binding = d.names.getEntry(name) orelse return error.UnknownName;
+            try d.aliases.put(d.a, id, .{ .owner = binding.value_ptr.*, .name = binding.key_ptr.* });
+            d.info_id = id;
+            return;
+        }
+        if (d.aliases.contains(id)) return error.SharedImage;
+        _ = try d.image(id);
+        if (publish) {
+            if (d.names.contains(name)) return error.NameInUse;
+            const key = try d.a.dupe(u8, name);
+            errdefer d.a.free(key);
+            try d.names.put(d.a, key, id);
+        } else {
+            if ((d.names.get(name) orelse return error.UnknownName) != id) return error.WrongImage;
+            const key = d.names.fetchRemove(name).?.key;
+            defer d.a.free(key);
+            var aliases = d.aliases.valueIterator();
+            while (aliases.next()) |alias| {
+                if (alias.name != null and alias.name.?.ptr == key.ptr) alias.name = null;
+            }
+        }
+    }
+    fn referenced(d: *Device, id: StorageId) bool {
+        var aliases = d.aliases.valueIterator();
+        while (aliases.next()) |alias| if (alias.owner == id) return true;
+        var stacks = d.screens.valueIterator();
+        while (stacks.next()) |s| {
+            if (s.base == id or s.fill == id) return true;
+        }
+        return false;
+    }
+    fn collectImage(d: *Device, id: StorageId) anyerror!void {
+        if (d.referenced(id)) return;
+        var names = d.names.iterator();
+        while (names.next()) |entry| {
+            if (entry.value_ptr.* != id) continue;
+            const name = entry.key_ptr.*;
+            d.names.removeByPtr(entry.key_ptr);
+            d.a.free(name);
+        }
+        if (d.views.get(id)) |v| {
+            try d.deleteWindow(v);
+            _ = d.views.remove(id);
+            try d.collectScreen(v.screen);
+        } else {
+            var item = d.images.fetchRemove(id) orelse return error.UnknownImage;
+            item.value.deinit();
+        }
+    }
+    fn releaseImage(d: *Device, id: u32) !void {
+        if (d.aliases.fetchRemove(id)) |entry| {
+            if (entry.value.owner >= detached_start) try d.collectImage(entry.value.owner);
+            return;
+        }
+        if (!d.referenced(id)) return d.collectImage(id);
+
+        // The storage remains live. Release the wire ID immediately and
+        // give all remaining references the same internal key.
+        const next = d.next_detached;
+        d.next_detached += 1;
+        if (d.views.fetchRemove(id)) |v| {
+            d.views.putAssumeCapacity(next, v.value);
+        } else {
+            const im = d.images.fetchRemove(id).?.value;
+            d.images.putAssumeCapacity(next, im);
+        }
+        var aliases = d.aliases.valueIterator();
+        while (aliases.next()) |alias| {
+            if (alias.owner == id) alias.owner = next;
+        }
+        var owners = d.names.valueIterator();
+        while (owners.next()) |owner| {
+            if (owner.* == id) owner.* = next;
+        }
+        var stacks = d.screens.valueIterator();
+        while (stacks.next()) |s| {
+            if (s.base == id) s.base = next;
+            if (s.fill == id) s.fill = next;
+        }
+    }
     fn info(d: *Device, id: u32) !void {
         const im = try d.image(id);
         var desc: [8]u8 = undefined;
         var raw: [144]u8 = undefined;
         var w = Io.Writer.fixed(&raw);
-        try w.print("{d:>11} {d:>11} {s:>11} {d:>11} ", .{ 0, id, draw.chantostr(&desc, im.chan) orelse return error.BadChannel, @intFromBool(im.repl) });
+        try w.print("{d:>11} {d:>11} {s:>11} {d:>11} ", .{ 1, id, draw.chantostr(&desc, im.chan) orelse return error.BadChannel, @intFromBool(im.repl) });
         for ([_]Rect{ im.r, im.clipr }) |r| for ([_]i32{ r.min.x, r.min.y, r.max.x, r.max.y }) |n| {
             var buf: [16]u8 = undefined;
             try w.print("{s:>11} ", .{try std.fmt.bufPrint(&buf, "{d}", .{n})});
         };
+        d.pending.clearRetainingCapacity();
         try d.pending.appendSlice(d.a, w.buffered());
+        d.info_id = null;
     }
     fn transfer(d: *Device, r: *Io.Reader, op: u8) !void {
         const id = try number(r);
@@ -409,20 +481,24 @@ pub const Device = struct {
                 'i' => try d.initFont(&r),
                 'l' => try d.loadChar(&r),
                 's', 'x' => try d.text(&r, cmd == 'x'),
-                'J' => try d.attach(),
+                'J' => {
+                    try d.attach();
+                    d.info_id = 0;
+                },
+                'N', 'n' => try d.nameImage(&r, cmd == 'n'),
                 'v' => {
                     d.syncScreen(0, .expose);
                     d.flush = true;
                 },
                 't' => try d.restack(&r),
                 'o' => {
-                    const id = try number(&r);
-                    _ = try d.image(id);
+                    const id = try d.resolve(try number(&r));
+                    _ = try d.storage(id);
                     const logical = try point(&r);
                     const physical = try point(&r);
                     if (d.views.get(id)) |v| try d.moveWindow(id, v, logical, physical);
                 },
-                'I' => try d.info(0),
+                'I' => try d.info(d.info_id orelse return error.UnknownImage),
                 'D' => _ = try r.takeByte(),
                 'q' => {
                     const count = try r.takeByte();
@@ -433,15 +509,15 @@ pub const Device = struct {
                 },
                 'A' => {
                     const screen = try number(&r);
-                    const base = try number(&r);
-                    const output = try d.image(base);
-                    const fill = try number(&r);
-                    _ = try d.image(fill);
+                    const base = try d.resolve(try number(&r));
+                    const output = try d.storage(base);
+                    const fill = try d.resolve(try number(&r));
+                    _ = try d.storage(fill);
                     _ = try r.takeByte();
                     if (screen == 0 or d.screens.contains(screen) or d.screenForBase(base) != null) return error.ScreenExists;
                     var stack = try layer.Screen.init(d.a, output.*);
                     errdefer stack.deinit();
-                    try d.screens.put(d.a, screen, .{ .base = base, .parent = d.views.get(base), .state = stack, .fill = .{ .id = fill } });
+                    try d.screens.put(d.a, screen, .{ .base = base, .parent = d.views.get(base), .state = stack, .fill = fill });
                 },
                 'S' => {
                     // The screen map is per client. Its owner may attach even
@@ -461,7 +537,7 @@ pub const Device = struct {
                 },
                 'b' => {
                     const id = try number(&r);
-                    if (d.images.contains(id) or d.views.contains(id)) return error.ImageExists;
+                    if (d.hasImage(id)) return error.ImageExists;
                     const screen = try number(&r);
                     const method = try r.takeByte();
                     const chan = try number(&r);
@@ -495,31 +571,14 @@ pub const Device = struct {
                 'f' => {
                     const id = try number(&r);
                     if (id != 0) {
-                        try d.retainFill(id);
-                        if (d.screenForBase(id)) |stack| {
-                            stack.base = null;
-                            if (stack.parent != null) {
-                                _ = d.views.remove(id);
-                            } else {
-                                _ = d.images.remove(id);
-                            }
-                            d.removeFont(id);
-                            continue;
-                        }
-                        if (d.views.get(id)) |v| {
-                            try d.deleteWindow(v);
-                            _ = d.views.remove(id);
-                            try d.collectScreen(v.screen);
-                            d.removeFont(id);
-                            continue;
-                        }
-                        var item = d.images.fetchRemove(id) orelse return error.UnknownImage;
+                        try d.releaseImage(id);
                         d.removeFont(id);
-                        item.value.deinit();
                     }
                 },
                 'c' => {
-                    const im = try d.image(try number(&r));
+                    const id = try number(&r);
+                    if (d.aliases.contains(id)) return error.SharedImage;
+                    const im = try d.image(id);
                     im.repl = try r.takeByte() != 0;
                     im.clipr = try clipRect(&r);
                 },
@@ -904,7 +963,9 @@ test "freeing a screen base permits image ID reuse and cascades through detached
     try d.initScreen("2x2");
     const rect = draw.Rect(0, 0, 2, 2);
     try d.images.put(a, 1, try Image.init(a, rect, draw.XRGB32));
+    try d.images.put(a, 4, try Image.init(a, rect, draw.XRGB32));
     var packet: [14]u8 = @splat(0);
+    packet[9] = 4;
     packet[0] = 'A';
     packet[1] = 1;
     packet[5] = 1;
@@ -916,7 +977,7 @@ test "freeing a screen base permits image ID reuse and cascades through detached
     try d.write(&packet);
     const inner = try d.screens.getPtr(2).?.state.create(rect, 0x000000ff);
     try d.views.put(a, 3, .{ .screen = 2, .window = inner });
-    try d.write("f\x01\x00\x00\x00f\x02\x00\x00\x00");
+    try d.write("f\x04\x00\x00\x00f\x01\x00\x00\x00f\x02\x00\x00\x00");
     try std.testing.expectError(error.UnknownImage, d.image(1));
     try std.testing.expectError(error.UnknownImage, d.image(2));
     try d.images.put(a, 1, try Image.init(a, rect, draw.GREY8));
@@ -992,4 +1053,37 @@ test "screen attachments and live windows retain a screen independently" {
     try std.testing.expectEqual(1, d.screens.count());
     try d.write(release);
     try std.testing.expectError(error.UnknownScreen, d.write(&attach));
+}
+
+test "named image metadata, alias invalidation and owner ID reuse" {
+    const a = std.testing.allocator;
+    var d = Device{ .a = a };
+    defer d.deinit();
+    try d.initScreen("4x3");
+    try d.images.put(a, 1, try Image.init(a, draw.Rect(-5, -3, 11, 7), draw.GREY8));
+    const publish = "N\x01\x00\x00\x00\x01\x01x";
+    const remove = "N\x01\x00\x00\x00\x00\x01x";
+    const attach_x = "n\x02\x00\x00\x00\x01x";
+    try std.testing.expectError(error.UnknownName, d.write(attach_x));
+    try d.write(publish ++ "N\x01\x00\x00\x00\x01\x01y");
+    try std.testing.expectError(error.NameInUse, d.write(publish));
+    try d.write(attach_x ++ "I");
+    try std.testing.expectEqual(144, d.pending.items.len);
+    try std.testing.expectEqualStrings("          1           2          k8           0          -5          -3          11           7 ", d.pending.items[0..96]);
+    try std.testing.expectError(error.UnknownImage, d.write("I"));
+    try std.testing.expectError(error.SharedImage, d.write("c\x02\x00\x00\x00"));
+    try d.write("n\x03\x00\x00\x00\x01y");
+    try d.write(remove ++ publish);
+    try std.testing.expectError(error.UnknownImage, d.image(2));
+    try std.testing.expectError(error.ImageExists, d.write(attach_x));
+    const pixels = (try d.image(1)).data.ptr;
+    try d.write("f\x01\x00\x00\x00");
+    try d.images.put(a, 1, try Image.init(a, draw.Rect(0, 0, 1, 1), draw.GREY1));
+    try d.write("n\x04\x00\x00\x00\x01x");
+    try std.testing.expectEqual(pixels, (try d.image(4)).data.ptr);
+    try d.write("f\x03\x00\x00\x00f\x02\x00\x00\x00");
+    try std.testing.expectEqual(pixels, (try d.image(4)).data.ptr);
+    try d.write("f\x04\x00\x00\x00");
+    try std.testing.expectEqual(0, d.names.count());
+    try std.testing.expectError(error.UnknownName, d.write(attach_x));
 }

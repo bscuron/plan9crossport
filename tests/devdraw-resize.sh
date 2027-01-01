@@ -239,6 +239,59 @@ void attachscreen(void) {
         freeimage(base);
     }
 }
+void sharedimages(void) {
+    Image *base,*alias,*copy,*tile;
+    Rectangle r=Rect(0,0,8,8);
+    base=allocimage(display,r,XRGB32,0,DBlack);
+    if(!nameimage(base,"source",1))sysfatal("name: %r");
+    print("duplicate %d\n",nameimage(base,"source",1));
+    alias=namedimage(display,"source");
+    if(!alias)sysfatal("attach: %r");
+    print("shared %d %d %d %d\n",alias->chan==XRGB32,alias->repl,eqrect(alias->r,r),eqrect(alias->clipr,r));
+    print("rename alias %d\n",nameimage(alias,"other",1));
+    draw(alias,Rect(2,2,6,6),display->white,nil,ZP);
+    sample(base,"alias writes");
+    if(freeimage(base)<0)sysfatal("owner: %r");
+    copy=namedimage(display,"source");
+    if(!copy)sysfatal("reattach: %r");
+    freeimage(alias);
+    sample(copy,"owner freed");
+    freeimage(copy);
+    print("last alias freed %d\n",namedimage(display,"source")==nil);
+    tile=allocimage(display,Rect(-4,-2,3,5),GREY4,1,DWhite);
+    replclipr(tile,1,Rect(-7,-8,70,80));
+    if(!nameimage(tile,"pattern",1))sysfatal("name tile: %r");
+    copy=namedimage(display,"pattern");
+    if(!copy)sysfatal("tile attach: %r");
+    print("tile %d %d %d %d\n",copy->chan==tile->chan,copy->repl,eqrect(copy->r,tile->r),eqrect(copy->clipr,tile->clipr));
+    if(!nameimage(tile,"pattern",0) || !nameimage(tile,"pattern",1))sysfatal("rebind: %r");
+    draw(copy,copy->r,display->black,nil,ZP);
+    print("stale %d\n",flushimage(display,0)<0);
+    freeimage(copy);
+    freeimage(tile);
+    {
+        Screen *s;
+        Image *window;
+        base=allocimage(display,r,XRGB32,0,DBlack);
+        if(!nameimage(base,"scene",1))sysfatal("scene name: %r");
+        s=allocscreen(base,display->black,0);
+        freeimage(base);
+        copy=namedimage(display,"scene");
+        if(!copy)sysfatal("retained scene: %r");
+        window=allocwindow(s,Rect(1,1,5,5),Refbackup,DWhite);
+        if(!nameimage(window,"window",1))sysfatal("window name: %r");
+        alias=namedimage(display,"window");
+        if(!alias)sysfatal("window attach: %r");
+        freeimage(window);
+        draw(alias,Rect(2,2,4,4),display->black,nil,ZP);
+        sample(copy,"named window");
+        freeimage(alias);
+        sample(copy,"last window attachment");
+        freeimage(copy);
+        freescreen(s);
+        print("scene freed %d\n",namedimage(display,"scene")==nil);
+    }
+}
 void main(int argc, char **argv) {
   Mouse m;
   Rectangle r;
@@ -265,6 +318,7 @@ void main(int argc, char **argv) {
   freescreenbase();
   moveparent();
   attachscreen();
+  sharedimages();
   closedisplay(display);
   exits(nil);
 }
