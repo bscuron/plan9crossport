@@ -46,12 +46,13 @@ const Client = struct {
         const xy = (@as(u32, @bitCast(c.origin.x)) & 0xffff) | (@as(u32, @bitCast(c.origin.y)) << 16);
         try w.request(7, 0, &.{ c.id, w.root, xy }, "");
     }
-    fn classLabel(class: Str) [401]u8 {
+    fn classLabel(class: ?Str) [401]u8 {
         var result: [401]u8 = @splat(0);
         // XGetClassHint supplies the instance at manage time. Later
         // WM_CLASS changes do not rename the hidden entry.
-        const instance = if (class.len == 0) "no label" else std.mem.sliceTo(class, 0);
-        @memcpy(result[0..instance.len], instance);
+        const instance = std.mem.sliceTo(class orelse "no label", 0);
+        const n = @min(instance.len, result.len - 1);
+        @memcpy(result[0..n], instance[0..n]);
         return result;
     }
     fn notHidden(c: *const Client) void {
@@ -156,16 +157,19 @@ const Manager = struct {
     terminal_protocols: Protocols = .{},
     restarting: bool = false,
     tabcode: u8 = 0,
-    fn stringProperty(m: *Manager, id: u32, atom: u32) !Str {
-        // manage.c:getprop asks for XA_STRING and up to 100 32-bit words.
-        const r = try m.q.ask(20, &.{ id, atom, 31, 0, 100 }, "");
+    fn stringProperty(m: *Manager, id: u32, atom: u32) !?Str {
+        // manage.c:getprop asks for 100 XA_STRING words for titles.
+        // XGetClassHint reads 1024 words on the reference system so a
+        // long instance can still be followed by a terminal class.
+        const words: u32 = if (atom == 67) 1024 else 100;
+        const r = try m.q.ask(20, &.{ id, atom, 31, 0, words }, "");
         const len = X.word(&r.msg, 16);
-        if (r.msg[1] != 8 or len > r.data.len) return "";
+        if (r.msg[1] != 8 or X.word(&r.msg, 8) != 31 or len > r.data.len) return null;
         return r.data[0..len];
     }
     fn labelFor(m: *Manager, c: *const Client) !Str {
-        var label = try m.stringProperty(c.id, 37);
-        if (label.len == 0) label = try m.stringProperty(c.id, 39);
+        var label = try m.stringProperty(c.id, 37) orelse "";
+        if (label.len == 0) label = try m.stringProperty(c.id, 39) orelse "";
         if (label.len == 0) label = &c.class_label;
         return std.mem.sliceTo(std.mem.sliceTo(label, 0), ':');
     }
@@ -818,7 +822,7 @@ const Manager = struct {
         // A completed New sweep already committed to placement before
         // any queued changes to WM_NORMAL_HINTS or WM_TRANSIENT_FOR.
         const place = placement != null or (prior == null and !already and !(fixed and (flags & 1 != 0 or (iconic and flags & 4 != 0) or parent != 0)));
-        const class = if (prior == null) try m.stringProperty(id, 67) else "";
+        const class = if (prior == null) try m.stringProperty(id, 67) else null;
         // New starts the command first. Only the next terminal-class
         // window waits for a sweep. Other programs map normally.
         var resize = if (prior) |c|
@@ -827,9 +831,11 @@ const Manager = struct {
             m.terminal_hints.updated(normal)
         else
             Drag.Hints.parse(normal);
-        if (prior == null and !already and placement == null and m.placement_state.awaiting_class) {
-            if (std.mem.cutScalar(u8, class, 0)) |pair| {
-                m.placement_state.awaiting_class = false;
+        if (class != null and !already and placement == null and m.placement_state.awaiting_class) {
+            // XGetClassHint succeeds even for an empty XA_STRING.
+            // In that case New is consumed without starting a sweep.
+            m.placement_state.awaiting_class = false;
+            if (std.mem.cutScalar(u8, class.?, 0)) |pair| {
                 const name = std.mem.sliceTo(pair[1], 0);
                 resize.terminal = std.mem.find(u8, name, "term") != null or std.mem.find(u8, name, "Term") != null or (eq(name, "Plan9") and eq(pair[0], "9term"));
                 // USPosition can skip the sweep without changing the
