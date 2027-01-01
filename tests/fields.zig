@@ -266,3 +266,35 @@ test "lib9 raw reader distinguishes invalid sizes from truncated input" {
         }
     }
 }
+
+// C owns the Fcall layout. Keep opaque storage with room for all 16
+// path elements and Qids, and compare the public wire representation.
+extern fn sizeS2M(*anyopaque) c_uint;
+extern fn convS2M(*anyopaque, [*]u8, c_uint) c_uint;
+extern fn convM2S([*]u8, c_uint, *anyopaque) c_uint;
+
+test "lib9 Fcall sizing and in-place conversions" {
+    const p = p9.ninep;
+    for (std.enums.values(p.Kind)) |kind| {
+        var msg = p.Message{ .kind = kind, .tag = 0x1234, .version = "9P2000", .fid = 134, .msize = 8192, .uname = "u", .aname = "", .name = "α", .ename = "error", .nwalk = 3, .offset = 0xabcdef12345, .data = "a\x00b", .stat = "x\x00y", .qid = .{ .kind = 1, .version = 2, .path = 12345 }, .count = 3, .unixfd = 47 };
+        msg.names[0] = "α";
+        msg.names[2] = "file";
+        msg.qids[1].path = 0x123456789;
+        var got: [512]u8 = @splat(0xab);
+        const size = (try msg.encode(&got)).len;
+        var orig = got;
+        var fcall: [2048]u8 align(16) = @splat(0);
+        try t.expectEqual(size, convM2S(&orig, orig.len, &fcall));
+        const decoded = try p.Message.convM2S(&got);
+        try t.expectEqual(size, decoded.consumed);
+        try t.expectEqualSlices(u8, &orig, &got);
+        try t.expectEqual(sizeS2M(&fcall), try decoded.message.sizeS2M());
+        for ([_]usize{ 0, size - 1, size, size + 1 }) |limit| {
+            var expected: [512]u8 = @splat(0xac);
+            var actual = expected;
+            const n = convS2M(&fcall, &expected, @intCast(limit));
+            try t.expectEqual(n, try decoded.message.convS2M(actual[0..limit]));
+            try t.expectEqualSlices(u8, &expected, &actual);
+        }
+    }
+}

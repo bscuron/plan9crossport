@@ -206,6 +206,61 @@ pub const Message = struct {
     stat: Bytes = "",
     unixfd: u32 = 0,
 
+    /// Only string fields use C terminators. Data and stat are binary.
+    /// On input, move the bytes over the high byte of the length word.
+    fn cString(field: *Bytes, storage: ?[]u8) void {
+        if (storage) |buf| {
+            const start = @intFromPtr(field.ptr) - @intFromPtr(buf.ptr) - 1;
+            const dest = buf[start..][0..field.len];
+            @memmove(dest, field.*);
+            buf[start + field.len] = 0;
+            field.* = dest;
+        }
+        field.* = std.mem.sliceTo(field.*, 0);
+    }
+
+    fn cStrings(self: *const Message, storage: ?[]u8) !Message {
+        var msg = self.*;
+        if (msg.kind == .Twalk and msg.nwalk > max_walk) return error.TooManyElements;
+        switch (msg.kind) {
+            .Tversion, .Rversion => cString(&msg.version, storage),
+            .Tauth, .Tattach => {
+                cString(&msg.uname, storage);
+                cString(&msg.aname, storage);
+            },
+            .Rerror => cString(&msg.ename, storage),
+            .Tcreate => cString(&msg.name, storage),
+            .Twalk => for (msg.names[0..msg.nwalk]) |*name| cString(name, storage),
+            else => {},
+        }
+        return msg;
+    }
+
+    pub fn sizeS2M(self: *const Message) !usize {
+        var c = Cursor{ .counting = true };
+        var msg = try self.cStrings(null);
+        try c.frame(&msg);
+        return c.pos;
+    }
+
+    /// Return zero without touching the destination if it cannot fit.
+    pub fn convS2M(self: *const Message, buf: []u8) !usize {
+        if (try self.sizeS2M() > buf.len) return 0;
+        const msg = try self.cStrings(null);
+        return (try msg.encode(buf)).len;
+    }
+
+    /// Decode the first frame, leaving trailing messages untouched. Like
+    /// lib9, shift text over its size word to make room for a terminator.
+    /// The resulting slices borrow the caller's mutable storage.
+    pub fn convM2S(buf: []u8) !struct { message: Message, consumed: usize } {
+        if (buf.len < 7) return error.ShortBuffer;
+        const size = std.mem.readInt(u32, buf[0..4], .little);
+        if (size < 7 or size > buf.len) return error.InvalidLength;
+        const msg = try decode(buf[0..size]);
+        return .{ .message = try msg.cStrings(buf), .consumed = size };
+    }
+
     pub fn encode(self: *const Message, buf: []u8) !Bytes {
         var c = Cursor{ .output = buf };
         var m = self.*;
@@ -225,9 +280,10 @@ pub const Message = struct {
 const Cursor = struct {
     input: Bytes = "",
     output: ?[]u8 = null,
+    counting: bool = false,
     pos: usize = 0,
     fn reserve(c: *Cursor, n: usize) !usize {
-        const len = if (c.output) |buf| buf.len else c.input.len;
+        const len = if (c.counting) std.math.maxInt(u32) else if (c.output) |buf| buf.len else c.input.len;
         if (n > len - c.pos) return error.ShortBuffer;
         const start = c.pos;
         c.pos += n;
@@ -237,12 +293,14 @@ const Cursor = struct {
         const T = @TypeOf(v.*);
         const n = @sizeOf(T);
         const start = try c.reserve(n);
+        if (c.counting) return;
         if (c.output) |buf| std.mem.writeInt(T, buf[start..][0..n], v.*, .little) else v.* = std.mem.readInt(T, c.input[start..][0..n], .little);
     }
     fn bytes(c: *Cursor, comptime T: type, v: *Bytes) !void {
         var size = std.math.cast(T, v.len) orelse return error.InvalidLength;
         try c.int(&size);
         const start = try c.reserve(size);
+        if (c.counting) return;
         if (c.output) |buf| @memcpy(buf[start..c.pos], v.*) else v.* = c.input[start..c.pos];
     }
     fn qid(c: *Cursor, q: *Qid) !void {
@@ -269,7 +327,7 @@ const Cursor = struct {
     fn frame(c: *Cursor, m: *Message) !void {
         var size: u32 = 0;
         try c.int(&size);
-        if (c.output == null and size != c.input.len) return error.InvalidLength;
+        if (!c.counting and c.output == null and size != c.input.len) return error.InvalidLength;
         var kind = @backingInt(m.kind);
         try c.int(&kind);
         m.kind = std.enums.fromInt(Kind, kind) orelse return error.BadType;
@@ -327,6 +385,7 @@ const Cursor = struct {
             },
         }
         if (m.kind == .Rread or m.kind == .Twrite) m.count = @intCast(m.data.len);
+        if (c.counting) return;
         if (c.output) |buf| std.mem.writeInt(u32, buf[0..4], std.math.cast(u32, c.pos) orelse return error.InvalidLength, .little) else if (c.pos != size) return error.InvalidLength;
     }
 };
@@ -348,4 +407,22 @@ test "all frame types round trip and reject truncation" {
         try std.testing.expectEqualStrings(frame, try decoded.encode(&b));
         try std.testing.expectError(error.InvalidLength, Message.decode(frame[0 .. frame.len - 1]));
     }
+}
+
+test "lib9 Fcall conversion preserves binary data and stops after one frame" {
+    const first = Message{ .kind = .Tcreate, .name = "name\x00ignored" };
+    const second = Message{ .kind = .Rread, .data = "x\x00y" };
+    var buf: [80]u8 = @splat(0xff);
+    const n = try first.sizeS2M();
+    try std.testing.expectEqual(0, try first.convS2M(buf[0 .. n - 1]));
+    try std.testing.expectEqual(0xff, buf[0]);
+    try std.testing.expectEqual(n, try first.convS2M(&buf));
+    const m = try second.convS2M(buf[n..]);
+    const a = try Message.convM2S(&buf);
+    try std.testing.expectEqual(n, a.consumed);
+    try std.testing.expectEqualStrings("name", a.message.name);
+    const b = try Message.convM2S(buf[n..]);
+    try std.testing.expectEqual(m, b.consumed);
+    try std.testing.expectEqualStrings(second.data, b.message.data);
+    try std.testing.expectError(error.InvalidLength, Message.convM2S(buf[n..][0 .. m - 1]));
 }
