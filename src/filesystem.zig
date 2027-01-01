@@ -115,37 +115,6 @@ fn mkdir(cwd: Io.Dir, io: Io, path: []const u8, opts: Options, failed: *[]const 
     }
 }
 
-// A write-only file handle excludes directories. Request just the
-// attribute right so Windows can timestamp both files and directories.
-fn openAttributes(dir: Io.Dir, name: []const u8) !Io.File {
-    const w = std.os.windows;
-    const wide = try Io.Threaded.sliceToPrefixedFileW(dir.handle, name, .{});
-    const path = wide.span();
-    var handle: w.HANDLE = undefined;
-    var result: w.IO_STATUS_BLOCK = undefined;
-    switch (w.ntdll.NtCreateFile(
-        &handle,
-        .{ .SPECIFIC = .{ .FILE = .{ .WRITE_ATTRIBUTES = true } }, .STANDARD = .{ .SYNCHRONIZE = true } },
-        &.{
-            .RootDirectory = if (Io.Dir.path.isAbsoluteWindowsWtf16(path)) null else dir.handle,
-            .ObjectName = @constCast(&w.UNICODE_STRING.init(path)),
-        },
-        &result,
-        null,
-        .{ .NORMAL = true },
-        .VALID_FLAGS,
-        .OPEN,
-        .{ .IO = .SYNCHRONOUS_NONALERT },
-        null,
-        0,
-    )) {
-        .SUCCESS => return .{ .handle = handle, .flags = .{ .nonblocking = false } },
-        .OBJECT_NAME_NOT_FOUND, .OBJECT_PATH_NOT_FOUND => return error.FileNotFound,
-        .ACCESS_DENIED => return error.AccessDenied,
-        else => return error.InputOutput,
-    }
-}
-
 fn touch(cwd: Io.Dir, io: Io, path: []const u8, opts: Options, stamp: Io.File.SetTimestamp) !void {
     // An all-ones mtime is the lib9 nulldir sentinel. Even an absent
     // file is left alone when no attribute was requested.
@@ -164,7 +133,7 @@ fn touch(cwd: Io.Dir, io: Io, path: []const u8, opts: Options, stamp: Io.File.Se
     };
     // Zig's Windows backend implements timestamps only on open handles.
     if (@import("builtin").os.tag == .windows) {
-        const file = try openAttributes(cwd, path);
+        const file = try metadata.openAttributes(cwd, path, false);
         defer file.close(io);
         return file.setTimestamps(io, .{ .access_timestamp = stamp, .modify_timestamp = stamp });
     }
