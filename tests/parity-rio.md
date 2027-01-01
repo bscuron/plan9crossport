@@ -157,6 +157,12 @@ reference was plan9port at `5eb5c9fa`.
   before a sweep discards the terminal, but pressing it during a valid
   sweep keeps the rectangle reached at that press. C placed the
   terminal at (254,154) with a 300×105 body. Zig previously discarded it.
+* The `move-chord` probe presses button 1 during Move, releases button
+  3 first and scrolls before releasing button 1. A menu or border drag
+  already canceled without moving the client or changing focus. When
+  Move targeted empty desktop space, Zig processed another client's
+  resize request early. Both managers now defer it until the last
+  button comes up.
 * The `move` and `Term` cases in `tests/rio-hints.py` record synthetic
   ConfigureNotify events. C sends one after Move, a same-size Reshape
   or a New sweep, including a stationary Move and a drag to (-80,292).
