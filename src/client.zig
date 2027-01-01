@@ -71,8 +71,6 @@ pub const Client = struct {
     }
     /// Forward a request preserving an Rerror for a downstream 9P client.
     pub fn exchange(c: *Client, request: Msg) !Msg {
-        // A synchronous exchange has no other outstanding tags.
-        c.tag = 0;
         const tag = try c.send(request, null);
         const r = try receive(c.reader, c.frame[0..c.limit]);
         if (c.debug) trace("->", &r);
@@ -81,6 +79,9 @@ pub const Client = struct {
         return r;
     }
     pub fn call(c: *Client, request: Msg) !Msg {
+        // lib9pclient reuses the first available tag for synchronous calls.
+        // Forwarded requests use exchange directly and keep their sequence.
+        c.tag = 0;
         const r = try c.exchange(request);
         if (r.kind == .Rerror) {
             c.remote_error = r.ename;
