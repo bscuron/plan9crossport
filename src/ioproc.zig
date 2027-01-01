@@ -3,6 +3,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Ioproc = @This();
+const fileio = @import("fileio.zig");
 
 const Job = struct {
     run: *const fn (*Job) void,
@@ -67,29 +68,24 @@ pub fn close(p: *Ioproc, file: Io.File) !void {
     return p.call(Io.File.close, .{ file, p.io });
 }
 
-fn readBytes(file: Io.File, io: Io, buf: []u8, all: bool) !usize {
-    var total: usize = 0;
-    while (total < buf.len) {
-        const n = file.readStreaming(io, &.{buf[total..]}) catch |err| {
-            if (total != 0 or err == error.EndOfStream) break;
-            return err;
-        };
-        total += n;
-        if (!all or n == 0) break;
-    }
-    return total;
+fn readOnce(io: Io, file: Io.File, buf: []u8) !usize {
+    if (buf.len == 0) return 0;
+    return file.readStreaming(io, &.{buf}) catch |err| switch (err) {
+        error.EndOfStream => 0,
+        else => return err,
+    };
 }
 
 pub fn read(p: *Ioproc, file: Io.File, buf: []u8) !usize {
-    return p.call(readBytes, .{ file, p.io, buf, false });
+    return p.call(readOnce, .{ p.io, file, buf });
 }
 
 pub fn readn(p: *Ioproc, file: Io.File, buf: []u8) !usize {
-    return p.call(readBytes, .{ file, p.io, buf, true });
+    return p.call(fileio.readn, .{ p.io, file, buf });
 }
 
 pub fn write(p: *Ioproc, file: Io.File, bytes: []const u8) !usize {
-    return p.call(Io.File.writeStreaming, .{ file, p.io, &.{}, &.{bytes}, 1 });
+    return p.call(fileio.write, .{ p.io, file, bytes });
 }
 
 pub fn sleep(p: *Ioproc, milliseconds: u32) !void {
