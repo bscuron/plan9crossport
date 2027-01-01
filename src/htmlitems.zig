@@ -474,7 +474,7 @@ fn BuildStack(comptime T: type) type {
     };
 }
 
-// For foreground, line decoration and offset, build.c keeps the new
+// For line decoration and offset, build.c keeps the new
 // current value even if push() has no room. A pop restores the saved top.
 fn CurrentStack(comptime T: type) type {
     return struct {
@@ -615,7 +615,8 @@ const Builder = struct {
     skipping: bool = false,
     fonts: BuildStack(u8) = .{},
     sizes: BuildStack(i32) = .{},
-    colors: CurrentStack(u32) = .{},
+    foreground: u32 = 0,
+    colors: BuildStack(u32) = .{},
     offsets: CurrentStack(u8) = .{},
     justify: BuildStack(Align) = .{},
     size_adjust: i32 = 0,
@@ -826,11 +827,23 @@ const Builder = struct {
         _ = try b.add(b.textData(s));
     }
 
+    // A fresh caption starts black with an empty stack. The document
+    // text color is a fallback on pop, not the initial stack entry.
+    fn pushColor(b: *Builder, value: u32) void {
+        b.colors.push(value);
+        b.foreground = value;
+    }
+
+    fn popColor(b: *Builder) void {
+        b.colors.pop();
+        b.foreground = b.colors.top() orelse b.doc.text;
+    }
+
     fn textData(b: *Builder, s: Str) Item.Data {
         return .{ .text = .{
             .s = s,
             .fnt = (if (b.header_bold) @as(u8, 2) else b.fonts.top() orelse 0) * 5 + @as(u8, @intCast(std.math.clamp(b.sizes.top() orelse 2, 0, 4))),
-            .fg = b.colors.current orelse b.doc.text,
+            .fg = b.foreground,
             .voff = b.offsets.current orelse 128,
             .ul = b.lines.current orelse 0,
         } };
@@ -1340,7 +1353,6 @@ const TableContext = struct {
                 ctx.table.caption_place = alignment(tok, .top);
                 ctx.saved = b.*;
                 b.* = .{ .doc = b.doc, .a = b.a, .shared = b.shared };
-                b.colors.push(0);
             } else if (ctx.active == null) ctx.finishContent(b);
             return;
         }
@@ -1398,6 +1410,7 @@ const TableContext = struct {
             .state = if (nowrap) 0 else IFwrap,
             .fonts = outer.fonts,
             .sizes = outer.sizes,
+            .foreground = outer.foreground,
             .colors = outer.colors,
             .size_adjust = outer.size_adjust,
             .header_bold = header or outer.header_bold,
@@ -1507,9 +1520,11 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             doc.base = try b.url(tok, "href") orelse doc.base;
             doc.target = try b.target(tok);
         } else if (tok.is("a")) {
-            if (b.anchor != 0) {
+            // A nested opener clears the anchor ID without popping the
+            // outer color and underline. Only a matching closer pops.
+            if (!open and b.anchor != 0) {
                 _ = b.lines.pop();
-                _ = b.colors.pop();
+                b.popColor();
             }
             b.anchor = 0;
             if (!open) continue;
@@ -1517,7 +1532,7 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             if (try b.url(tok, "href")) |href| {
                 try b.link(name, href, try b.target(tok));
                 b.lines.push(1);
-                b.colors.push(doc.link);
+                b.pushColor(doc.link);
             }
             if (name) |dest| {
                 const d = try a.create(DestAnchor);
@@ -1588,7 +1603,7 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         } else if (tok.is("p") or tok.is("div") or tok.is("center") or heading(tok) != null) {
             b.formattedBlock(tok, heading(tok));
         } else if (tok.is("pre")) {
-            b.header_bold = false;
+            if (open or b.literal) b.header_bold = false;
             b.block(true);
             if (open) {
                 b.skip_white = false;
@@ -1609,15 +1624,18 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             doc.background.color = color(tok, "bgcolor", doc.background.color);
             try b.backgroundImage(tok);
             b.background = doc.background;
-            const current_fg = b.colors.current orelse doc.text;
             doc.text = color(tok, "text", doc.text);
             doc.link = color(tok, "link", doc.link);
             doc.vlink = color(tok, "vlink", doc.vlink);
             doc.alink = color(tok, "alink", doc.alink);
-            if (doc.text != current_fg) b.colors = .{};
+            if (doc.text != b.foreground) {
+                b.foreground = doc.text;
+                b.colors.len = 0;
+            }
         } else if (open and tok.is("basefont")) {
             b.size_adjust = signedNumber(tok, "size", 3) -% 3;
         } else if (tok.is("font")) {
+            if (!open and b.colors.len == 0) continue;
             b.header_bold = false;
             if (open) {
                 var sz = b.sizes.top() orelse 2;
@@ -1629,13 +1647,16 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
                     };
                 }
                 b.sizes.push(sz);
-                b.colors.push(color(tok, "color", b.colors.current orelse doc.text));
-            } else if (b.colors.pop() != null) b.sizes.pop();
+                b.pushColor(color(tok, "color", b.foreground));
+            } else {
+                b.popColor();
+                b.sizes.pop();
+            }
         } else if (tok.is("big") or tok.is("small")) {
             b.header_bold = false;
             if (open) b.sizes.push(b.size_adjust +% @as(i32, if (tok.is("big")) 3 else 1)) else b.sizes.pop();
         } else if (tok.is("sup") or tok.is("sub")) {
-            b.header_bold = false;
+            if (open or b.offsets.current != null) b.header_bold = false;
             if (open) {
                 const offset = b.offsets.current orelse 128;
                 b.offsets.push(if (tok.is("sup")) offset -% 6 else offset +% 4);
@@ -2188,4 +2209,18 @@ test "libhtml paragraphs and headings skip whitespace until the first inline con
         try t.expectEqualStrings(case[1], item.data.text.s);
         try t.expectEqualStrings("z", item.next.?.data.text.s);
     }
+}
+
+test "libhtml nested anchors reset the active ID while retaining stacked decoration" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<body text=red><a href=x>a<a href=y>b</a>c</a>d", "", .utf8);
+    defer doc.deinit();
+    var item = doc.items;
+    for ([_]usize{ 1, 2, 0, 0 }) |id| {
+        try t.expectEqual(id, item.?.anchorid);
+        try t.expectEqual(0xcc, item.?.data.text.fg);
+        try t.expectEqual(1, item.?.data.text.ul);
+        item = item.?.next;
+    }
+    try t.expect(item == null);
 }

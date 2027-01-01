@@ -333,3 +333,38 @@ test "libhtml finishing a table resumes output in skipped markup" {
     defer doc.deinit();
     try t.expectEqualStrings("after", doc.items.?.next.?.data.text.s);
 }
+
+test "libhtml captions start black and pop to the document color" {
+    for ([_][]const u8{
+        "<body text=red><table><caption>a<font color=green>b</font>c</caption><th>d</font>e</sup>f</pre>g<td>h</table>i",
+        "<body text=red><table><caption>a<a href=x>b</a>c</caption><td>d</table>e",
+    }, [_]u32{ 0x8000, 0xcc }, 0..) |input, middle, i| {
+        var doc = try h.parsehtml(t.allocator, input, "", .utf8);
+        defer doc.deinit();
+        const table = doc.tables.?;
+        var item = table.caption;
+        for ([_]u32{ 0, middle, 0xff0000 }) |fg| {
+            try t.expectEqual(fg, item.?.data.text.fg);
+            item = item.?.next;
+        }
+        if (i == 0) {
+            item = table.cells.?.content;
+            for ("defg") |letter| {
+                try t.expectEqualStrings(&.{letter}, item.?.data.text.s);
+                try t.expectEqual(12, item.?.data.text.fnt);
+                item = item.?.next;
+            }
+        }
+    }
+}
+
+test "libhtml a body color change in a cell preserves the outer foreground" {
+    var doc = try h.parsehtml(t.allocator, "<body text=red><table><td>a<body text=green>b<td>c</table>d", "", .utf8);
+    defer doc.deinit();
+    const first = doc.tables.?.cells.?;
+    try t.expectEqual(0x8000, doc.text);
+    try t.expectEqual(0xff0000, first.content.?.data.text.fg);
+    try t.expectEqual(0x8000, first.content.?.next.?.data.text.fg);
+    try t.expectEqual(0xff0000, first.next.?.content.?.data.text.fg);
+    try t.expectEqual(0xff0000, doc.items.?.next.?.data.text.fg);
+}
