@@ -43,6 +43,12 @@ fn builtinType(path: Str) ?Str {
     return null;
 }
 
+fn plan9Root(io: Io, a: Alloc, env: *const Env) !?Str {
+    if (env.get("PLAN9")) |dir| return dir;
+    const dir = std.process.executableDirPathAlloc(io, a) catch return null;
+    return try std.fs.path.resolve(a, &.{ dir, ".." });
+}
+
 // marshal reads #9/lib/mimetype once, after trying built-in extensions.
 // Keys refer to the tokenized file in the draft arena.
 const MimeTypes = struct {
@@ -51,10 +57,7 @@ const MimeTypes = struct {
 
     fn load(m: *MimeTypes, io: Io, a: Alloc, env: *const Env) !void {
         m.loaded = true;
-        const root = env.get("PLAN9") orelse blk: {
-            const dir = std.process.executableDirPathAlloc(io, a) catch return;
-            break :blk try std.fs.path.resolve(a, &.{ dir, ".." });
-        };
+        const root = (try plan9Root(io, a, env)) orelse return;
         const path = try @import("path.zig").unsharp(a, root, "#9/lib/mimetype");
         var file = Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch return;
         while (std.mem.findScalar(u8, file, '\n')) |end| {
@@ -105,6 +108,27 @@ fn filename(w: *Io.Writer, name: Str) !void {
 const Mail = struct {
     env: *const Env,
     user: Str,
+
+    // mboxpath uses the user's mail directory when it exists, even if
+    // the particular file is absent. Otherwise use the Plan 9 mail tree.
+    fn headers(mail: Mail, io: Io, a: Alloc, user: Str) !Str {
+        if (!@import("post9p.zig").validName(user) or std.mem.findScalar(u8, user, ':') != null) return "";
+        const env = mail.env;
+        const dir = blk: {
+            if (eq(user, mail.user)) {
+                if (env.get("home") orelse env.get("HOME") orelse env.get("USERPROFILE")) |home| {
+                    if (home.len != 0) {
+                        const path = try std.fs.path.join(a, &.{ home, "mail" });
+                        if (Io.Dir.cwd().access(io, path, .{})) |_| break :blk path else |_| {}
+                    }
+                }
+            }
+            const root = (try plan9Root(io, a, env)) orelse return "";
+            break :blk try std.fs.path.join(a, &.{ root, "mail", "box", user });
+        };
+        const path = try std.fs.path.join(a, &.{ dir, "headers" });
+        return Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch "";
+    }
 
     fn read(mail: Mail, io: Io, a: Alloc, path: Str) !Str {
         if (!std.mem.startsWith(u8, path, "Mail/")) return error.InvalidMailboxPath;
@@ -195,32 +219,31 @@ const Headers = struct {
     date: bool = false,
     subject: bool = false,
     recipient: bool = false,
-    body: Str,
 };
 
-// A draft can start directly with prose. marshal.c stops on the first
-// unrecognized line, even when that line contains a colon.
-fn readHeaders(w: *Io.Writer, input: Str, header_addresses: bool) !Headers {
-    var h = Headers{ .body = input };
+// Drafts can begin with prose containing a colon. The user's standard
+// headers instead accept any field name and copy Subject verbatim.
+fn readHeaders(w: *Io.Writer, input: Str, mode: enum { draft, recipients, standard }, h: *Headers) !Str {
+    var body = input;
     const limit = @import("bio.zig").buffer_size;
-    while (std.mem.findScalar(u8, h.body, '\n')) |end| {
+    while (std.mem.findScalar(u8, body, '\n')) |end| {
         if (end >= limit) break;
-        const first = h.body[0..end];
+        const first = body[0..end];
         if (std.mem.findScalar(u8, first, ':') == null) break;
         const prefix = for ([_]Str{ "from:", "to:", "cc:", "bcc:", "reply-to:", "in-reply-to:", "sender:", "date:", "subject:", "priority:", "message-id:", "mime-", "content-", "x-", "precedence" }) |key| {
             if (std.ascii.startsWithIgnoreCase(first, key)) break key;
-        } else break;
+        } else if (mode == .standard) @as(Str, "") else break;
         var n = end + 1;
-        while (n < h.body.len and (h.body[n] == ' ' or h.body[n] == '\t')) {
-            const e = std.mem.findScalar(u8, h.body[n..], '\n') orelse break;
+        while (n < body.len and (body[n] == ' ' or body[n] == '\t')) {
+            const e = std.mem.findScalar(u8, body[n..], '\n') orelse break;
             if (e >= limit) break;
             n += e + 1;
         }
-        const line = h.body[0 .. n - 1];
-        h.body = h.body[n..];
+        const line = body[0 .. n - 1];
+        body = body[n..];
         if (eq(prefix, "to:") or eq(prefix, "cc:") or eq(prefix, "bcc:")) {
             if (std.mem.trim(u8, line[prefix.len..], " \t\r\n").len != 0) h.recipient = true;
-            if (header_addresses and eq(prefix, "bcc:")) continue;
+            if (mode == .recipients and eq(prefix, "bcc:")) continue;
         }
         if (eq(prefix, "from:")) h.from = true;
         if (eq(prefix, "date:")) h.date = true;
@@ -228,11 +251,11 @@ fn readHeaders(w: *Io.Writer, input: Str, header_addresses: bool) !Headers {
         if (eq(prefix, "cc:")) h.cc = true;
         if (eq(prefix, "subject:")) {
             h.subject = true;
-            try subjectHeader(w, line);
+            if (mode == .standard) try w.writeAll(line) else try subjectHeader(w, line);
         } else try w.writeAll(line);
         try w.writeByte('\n');
     }
-    return h;
+    return body;
 }
 
 const Draft = struct {
@@ -245,8 +268,12 @@ const Draft = struct {
     header_addresses: bool = false,
     no_input: bool = false,
     fn write(d: *Draft, io: Io, a: Alloc, recipients: Args, input: Str, w: *Io.Writer) !void {
-        const h = try readHeaders(w, input, d.header_addresses);
+        var h: Headers = .{};
+        const body = try readHeaders(w, input, if (d.header_addresses) .recipients else .draft, &h);
         if (d.header_addresses and !h.recipient) return error.NoRecipients;
+        if (!d.no_input) {
+            if (d.mail) |mail| _ = try readHeaders(w, try mail.headers(io, a, d.from), .standard, &h);
+        }
         if (!h.date) {
             try w.writeAll("Date: ");
             try @import("calendar.zig").mailDate(io, Io.Timestamp.now(io, .real).toSeconds(), w);
@@ -279,8 +306,8 @@ const Draft = struct {
         var last_lf = false;
         if (d.no_input) {
             try w.writeByte('\n');
-        } else if (h.body.len != 0) {
-            last_lf = try text(w, h.body, true);
+        } else if (body.len != 0) {
+            last_lf = try text(w, body, true);
         }
         for (d.attachments.items) |item| {
             if (!last_lf) try w.writeByte('\n');
@@ -297,7 +324,8 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, argv: Args, out: *Io.
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    var d = Draft{ .from = env.get("upasname") orelse user, .mail = .{ .env = env, .user = user } };
+    const upasname = env.get("upasname") orelse "";
+    var d = Draft{ .from = if (upasname.len == 0) user else upasname, .mail = .{ .env = env, .user = user } };
     try validate(d.from);
     var output: ?Str = null;
     var kind: ?Str = null;
@@ -465,4 +493,32 @@ test "marshal loads the first complete matching lib/mimetype record once per dra
     }
     var missing: MimeTypes = .{};
     try t.expect(try missing.lookup(t.io, a, &env, "file.doc") == null);
+}
+
+test "marshal appends user headers after draft headers and before generated defaults" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path });
+    var env = Env.init(a);
+    try env.put("HOME", try std.fs.path.join(a, &.{ root, "user" }));
+    try env.put("PLAN9", root);
+    try tmp.dir.createDirPath(t.io, "mail/box/author");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "mail/box/author/headers", .data = "X-Source: fallback\n" });
+    var w = Io.Writer.Allocating.init(a);
+    var d = Draft{ .mail = .{ .env = &env, .user = "author" }, .from = "author", .subject = "generated" };
+    try t.expectEqualStrings("X-Source: fallback\n", try d.mail.?.headers(t.io, a, d.from));
+    try tmp.dir.createDirPath(t.io, "user/mail");
+    try t.expectEqualStrings("", try d.mail.?.headers(t.io, a, d.from));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "user/mail/headers", .data = "Custom: abc\n\tmore\nSubject: Café\nFrom: real\nDate: fixed\n\nX-Ignore: no\n" });
+    try d.write(t.io, a, &.{"reader"}, "X-Draft: yes\n\nbody\n", &w.writer);
+    try t.expectEqualStrings("X-Draft: yes\nCustom: abc\n\tmore\nSubject: Café\nFrom: real\nDate: fixed\nTo: reader\nMIME-Version: 1.0\n" ++
+        "Content-Type: text/plain; charset=\"US-ASCII\"\nContent-Transfer-Encoding: 7bit\n\nbody\n", w.written());
+    w.clearRetainingCapacity();
+    d.no_input = true;
+    try d.write(t.io, a, &.{"reader"}, "", &w.writer);
+    try t.expect(std.mem.endsWith(u8, w.written(), "\nFrom: author\nTo: reader\nSubject: generated\nMIME-Version: 1.0\n\n"));
 }
