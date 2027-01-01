@@ -539,6 +539,12 @@ hidden-window restoration passed on both managers.
   the reference includes its unmapped sweep and menu windows. The
   `startup-dual` case puts C on another X screen and checks that the
   same forward cycle crosses roots.
+  In `startup-late`, A and D exist but only B and C are mapped.
+  The reference alternated between B and C. Zig kept selecting C.
+  Both now reserve list positions for the unmapped windows and retain
+  them when D maps before A. The `late-map` case repeats the sequence
+  with windows created after startup. In `startup-forget`, destroying
+  A before its first map moves B to the excluded tail.
 * Windows menu selection. With two tiled clients, choose Delete and
   press and release over different clients. Neither closes. Hiding
   the inactive client keeps the other focused. Restoring from the
