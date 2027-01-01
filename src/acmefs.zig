@@ -5926,9 +5926,10 @@ const View = struct {
         const lo = if (selection.start != selection.end) selection.start else v.cursor;
         const hi = if (selection.start != selection.end) selection.end else v.cursor;
         // Keep command prompts single-line and avoid introducing a newline
-        // into a native filename. The tag command area can span many lines.
+        // into a native filename. A row or column tag never contains
+        // the active file's name, even when a mouse chord supplies w.
         if (std.mem.findScalar(u8, insert, 0) != null) return;
-        if (!editing_tag or (w != null and lo < w.?.name_len)) {
+        if (!editing_tag or (v.header == null and lo < w.?.name_len)) {
             if (std.mem.indexOfAny(u8, insert, "\r\n") != null) return;
         }
         const paste_tag = editing_tag and (k == 22 or k == 0xf100 + 'v');
@@ -8642,6 +8643,41 @@ test "Acme double-click starts at release and a drag is not a first click in any
         try v.mouse(.{ .buttons = 1, .x = x + 60, .y = y, .time = time + 2105 });
         try t.expect(dot.start == pos and dot.end > pos);
         try v.mouse(.{ .buttons = 0, .x = x + 60, .y = y, .time = time + 2106 });
+    }
+}
+
+test "Acme multiline paste and cut reversal in headers ignore the active filename" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const w = try v.newWindow();
+    try w.replace(&h, zero, "untouched");
+    const revision = w.doc.revision;
+    try w.rename(a, "long-active-file-name");
+    const pasted = "alpha\nsecond longer";
+    for ([_]View.Band{ .row, .column }, 0..) |band, i| {
+        const rect = v.area(0, band, w);
+        const x = rect.min.x + v.text_gutter + 1;
+        const end = x + try font.stringWidth("Ne");
+        const y = rect.min.y + 2;
+        const time: u32 = @intCast(i * 1000);
+        try v.clip.write(a, pasted);
+        for ([_]u32{ 1, 1, 5, 1 }, 0..) |buttons, j|
+            try v.mouse(.{ .buttons = buttons, .x = if (j == 0) x else end, .y = y, .time = time + @as(u32, @intCast(j)) });
+        const header = &h.headers[i];
+        try t.expectEqualStrings(pasted, header.contents(i)[header.dot.start..header.dot.end]);
+        try v.mouse(.{ .buttons = 3, .x = end, .y = y, .time = time + 4 });
+        try v.mouse(.{ .buttons = 0, .x = end, .y = y, .time = time + 5 });
+        try t.expectEqualStrings(pasted, try v.clip.read(a));
+        try t.expectEqualStrings(if (i == 0) View.row_text[2..] else View.col_text[2..], header.contents(i));
+        try t.expectEqualStrings("untouched", w.doc.body.items);
+        try t.expectEqual(revision, w.doc.revision);
     }
 }
 
