@@ -5221,11 +5221,15 @@ const View = struct {
         const sam = @import("sam.zig");
         const a = arena.allocator();
         var windows: std.ArrayList(*Window) = .empty;
+        // cmdexec makes the calling text current for its file. Other
+        // documents contribute only their current view to allmatchfile
+        // and alllooper, including its independent Zerox selection.
+        if (script.len != 0) w.doc.current = w;
         try windows.append(a, w);
         if (std.mem.findAny(u8, script, "XYf\"") != null) {
-            outer: for (h.windows.items) |other| {
+            for (h.windows.items) |other| {
                 if (other.deleted or other.isdir or other.scratch()) continue;
-                for (windows.items) |seen| if (seen.doc == other.doc) continue :outer;
+                if (other.doc == w.doc or other.doc.indexed() != other) continue;
                 try windows.append(a, other);
             }
         }
@@ -5346,11 +5350,21 @@ const View = struct {
         while (tail > 0 and old[old.len - tail] & 0xc0 == 0x80) tail -= 1;
         return .{ .where = .{ .start = lo, .end = old.len - tail }, .bytes = new[lo .. new.len - tail] };
     }
+    // textdelete collapses points in the replaced range to its start.
+    // textinsert moves only points strictly beyond the insertion point.
+    fn adjustEditSelections(w: *Window, where: Range, n: usize) void {
+        for (w.doc.views.items) |peer| {
+            if (peer.deleted) continue;
+            if (peer.dot.start == where.start + n) peer.dot.start = where.start;
+            if (peer.dot.end == where.start + n) peer.dot.end = where.start;
+        }
+    }
     fn applyEdit(h: *Host, w: *Window, result: @import("sam.zig").AcmeFile) !void {
         const old = w.doc.body.items;
         if (!eq(old, result.text)) {
             const delta = changedSpan(old, result.text);
             try w.replace(h, delta.where, delta.bytes);
+            adjustEditSelections(w, delta.where, delta.bytes.len);
         }
         w.dot = result.dot;
         w.origin = backLines(w.doc.body.items, w.dot.start, 1);
@@ -5549,11 +5563,7 @@ const View = struct {
         // the deleted range land at its start, including in Zerox views.
         const select = w.dot.start == where.end and w.dot.end == where.end;
         try w.replaceFrom(h, where, contents, 'K');
-        for (w.doc.views.items) |peer| {
-            if (peer.deleted) continue;
-            if (peer.dot.start == where.start + n) peer.dot.start = where.start;
-            if (peer.dot.end == where.start + n) peer.dot.end = where.start;
-        }
+        adjustEditSelections(w, where, n);
         if (select) w.dot.end = where.start + n;
         w.origin = backLines(w.doc.body.items, w.dot.start, 1);
         if (whole and (same or rename)) {
@@ -11221,6 +11231,43 @@ test "Acme Edit failed grouped reads retain prior reports and roll back tag and 
     try t.expectEqual(stamp, w.doc.stamp);
     try t.expectEqual(0, w.doc.revision);
     try t.expect(!w.doc.dirty);
+}
+
+test "Acme Edit current-file regexp uses each document's current Zerox selection" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    var windows: [2]*Window = undefined;
+    inline for (.{ "source", "target" }, .{ "a\nb\n", "c\nδ\n" }, 0..) |name, body, i| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = body });
+        const path = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, name });
+        defer t.allocator.free(path);
+        const w = try h.create(path);
+        try w.getFile(&h);
+        w.dot = .{ .start = 0, .end = 2 };
+        const peer = try h.zerox(w);
+        peer.dot = .{ .start = 2, .end = body.len };
+        windows[i] = w;
+    }
+    const source = windows[0];
+    const target = windows[1];
+    const peer = target.doc.indexed().?;
+    try v.editCommand(source, "X/^.[+]\\./p\nY/^.[+]\\./p\n\"target$\"p");
+    try t.expectEqual(source, source.doc.indexed().?);
+    try t.expectEqual(peer, target.doc.indexed().?);
+    const log = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("a\nδ\nδ\n", log.doc.body.items);
+    try v.editCommand(source, "Y/^.[+]\\./s/./Z/");
+    try t.expectEqualStrings("c\nZ\n", target.doc.body.items);
+    try t.expectEqualStrings("c\n", target.doc.body.items[target.dot.start..target.dot.end]);
+    try t.expectEqualStrings("a\nb\n", source.doc.body.items);
+    try target.history(&h, false);
+    try v.editCommand(target, "1");
+    try v.editCommand(source, "Y/^.[+]\\./p");
+    try t.expect(std.mem.endsWith(u8, log.doc.body.items, "δ\nc\n"));
 }
 
 test "Acme Edit quoted group addresses supply rune ranges to each calling window" {
