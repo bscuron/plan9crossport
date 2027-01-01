@@ -95,12 +95,74 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, cmd: Command, args: []const [:0]
 }
 
 const regexp = @import("regexp.zig");
+const memory_limit = 64 * 1024;
+const message_limit = 128 * 1024 * 1024;
+const block_size = 4096;
+
+const Spill = struct {
+    file: ?Io.File = null,
+    len: usize = 0,
+    oversized: bool = false,
+
+    fn read(io: Io, a: Alloc, env: *const Env, input: *Io.Reader, prefix: usize) !Spill {
+        if (prefix < memory_limit) return .{};
+        const dir = env.get("TMPDIR") orelse env.get("TEMP") orelse if (@import("builtin").os.tag == .windows) "." else "/var/tmp";
+        const name = try std.fs.path.join(a, &.{ dir, "mtXXXXXX" });
+        const file = try @import("path.zig").opentemp(io, .cwd(), name, .{ .remove_on_close = true });
+        errdefer file.close(io);
+        var spill = Spill{ .file = file };
+        var buf: [block_size]u8 = undefined;
+        while (true) {
+            const n = try input.readSliceShort(&buf);
+            if (n == 0) break;
+            try file.writePositionalAll(io, buf[0..n], spill.len);
+            spill.len += n;
+            if (prefix + spill.len > message_limit) {
+                // m_read_to_file sets size to -1. m_print still emits
+                // generated headers, but m_escape then writes no body.
+                spill.oversized = true;
+                break;
+            }
+        }
+        return spill;
+    }
+
+    fn write(spill: Spill, io: Io, out: *Io.Writer) !void {
+        const file = spill.file orelse return;
+        var buf: [block_size]u8 = undefined;
+        var offset: usize = 0;
+        while (offset < spill.len) {
+            const n = try file.readPositionalAll(io, &buf, offset);
+            if (n == 0) return error.UnexpectedEndOfFile;
+            try escapeBlock(buf[0..n], out);
+            offset += n;
+        }
+    }
+};
+
+// m_escape treats each m_get result as a separate block. A final partial
+// line is copied directly, even when the following block completes it.
+fn escapeBlock(bytes: Str, out: *Io.Writer) !void {
+    var raw = bytes;
+    while (std.mem.findScalar(u8, raw, '\n')) |end| {
+        if (std.mem.startsWith(u8, raw, "From ")) try out.writeByte(' ');
+        try out.writeAll(raw[0 .. end + 1]);
+        raw = raw[end + 1 ..];
+    }
+    try out.writeAll(raw);
+}
+
 const Envelope = struct {
     sender: Str,
     date: ?Str,
     raw: Str,
 
     fn parse(a: Alloc, bytes: Str, fallback: Str) !Envelope {
+        var input = Io.Reader.fixed(bytes);
+        return read(a, &input, fallback);
+    }
+
+    fn read(a: Alloc, input: *Io.Reader, fallback: Str) !Envelope {
         // common/mail.c FROMRE and REMFROMRE. A plain From line is
         // recognized only before any remote hops (send/message.c).
         const prefix = "^>?From[ \t]+((\".*\")?[^\" \t]+?(\".*\")?[^\" \t]+?)[ \t]+(.+)";
@@ -111,18 +173,31 @@ const Envelope = struct {
         var hops = Io.Writer.Allocating.init(a);
         var sender: Str = "";
         var date: ?Str = null;
-        var raw = bytes;
-        while (std.mem.findScalar(u8, raw, '\n')) |end| {
-            const line = raw[0 .. end + 1];
-            const match = try remote.find(line, 0) orelse if (date == null) try local.find(line, 0) orelse break else break;
+        var body = Io.Writer.Allocating.init(a);
+        while (true) {
+            const line = input.peekDelimiterInclusive('\n') catch |err| switch (err) {
+                error.StreamTooLong, error.EndOfStream => break,
+                else => return err,
+            };
+            if (line.len > 8192) break;
+            input.toss(line.len);
+            const match = try remote.find(line, 0) orelse (if (date == null) try local.find(line, 0) else null) orelse {
+                // m_read retains this first non-envelope line before
+                // requesting a further VMLIMIT bytes with s_read.
+                try body.writer.writeAll(line);
+                break;
+            };
             const from = match.groups[1].?;
-            sender = line[from.start..from.end];
+            sender = try a.dupe(u8, line[from.start..from.end]);
             const stamp = match.groups[4].?;
-            date = line[stamp.start..stamp.end];
-            raw = raw[line.len..];
+            date = try a.dupe(u8, line[stamp.start..stamp.end]);
             const system = match.groups[5] orelse break;
             if (system.start < system.end) try hops.writer.print("{s}!", .{line[system.start..system.end]});
         }
+        const space = try body.writer.writableSliceGreedy(memory_limit);
+        const n = try input.readSliceShort(space[0..memory_limit]);
+        body.writer.advance(n);
+        const raw = body.written();
         try hops.writer.writeAll(sender);
         const full = if (hops.written().len != 0) hops.written() else fallback;
         return .{ .sender = if (std.mem.cutScalar(u8, full, '!')) |v| v[1] else full, .date = date, .raw = raw };
@@ -373,9 +448,15 @@ pub fn filter(io: Io, gpa: Alloc, env: *const Env, user: Str, argv: []const [:0]
     const a = arena.allocator();
     var buf: [8192]u8 = undefined;
     var r = Io.File.stdin().readerStreaming(io, &buf);
-    const bytes = try r.interface.allocRemaining(a, .unlimited);
     const upasname = env.get("upasname") orelse "";
-    var message = try Envelope.parse(a, bytes, if (upasname.len > 0) upasname else user);
+    var message = try Envelope.read(a, &r.interface, if (upasname.len > 0) upasname else user);
+    const spill = Spill.read(io, a, env, &r.interface, message.raw.len) catch |err| {
+        if (err == error.Canceled) return err;
+        const why: anyerror = r.err orelse err;
+        std.debug.print("m_read: {s}\n", .{@import("metadata.zig").errorText(why)});
+        return 1;
+    };
+    defer if (spill.file) |f| f.close(io);
     message.raw = try rewriteEquivalentHosts(io, a, env, message.raw);
     const path = try destination(a, &message, args, header, body);
     var data = Io.Writer.Allocating.init(a);
@@ -385,14 +466,6 @@ pub fn filter(io: Io, gpa: Alloc, env: *const Env, user: Str, argv: []const [:0]
     const date = message.date orelse std.mem.trimEnd(u8, calendar.asctime(&stamp, calendar.Tm.fromSeconds(now, zone)), "\n");
     const passwd = if (@import("builtin").os.tag == .windows or std.mem.findAny(u8, message.sender, "!@/") != null) "" else Io.Dir.cwd().readFileAlloc(io, "/etc/passwd", a, .limited(4 * 1024 * 1024)) catch "";
     try writeHeaders(a, message, date, zone, passwd, &data.writer);
-    var raw = message.raw;
-    while (std.mem.findScalar(u8, raw, '\n')) |end| {
-        if (std.mem.startsWith(u8, raw, "From ")) try data.writer.writeByte(' ');
-        try data.writer.writeAll(raw[0 .. end + 1]);
-        raw = raw[end + 1 ..];
-    }
-    try data.writer.writeAll(raw);
-    try data.writer.writeByte('\n');
     const root = env.get("PLAN9") orelse try std.fs.path.resolve(a, &.{ try std.process.executableDirPathAlloc(io, a), ".." });
     var cache: @import("environment.zig").Cache = .{};
     var log = @import("diagnostics.zig").Syslog{ .host = cache.sysname(env), .root = root };
@@ -428,14 +501,14 @@ pub fn filter(io: Io, gpa: Alloc, env: *const Env, user: Str, argv: []const [:0]
             break :fallback file;
         };
         defer f.close(io);
-        appendMailbox(io, f, data.written()) catch |err| {
+        appendMailbox(io, f, data.written(), message.raw, spill) catch |err| {
             if (err == error.Canceled) return err;
             std.debug.print("can't write mail file {s}\n", .{path});
             return 1;
         };
     }
     log.syslog(io, &reg, false, "mail", "delivered %s From %.256s %.256s %d", &.{
-        .{ .str = local }, .{ .str = sender }, .{ .str = date }, .{ .int = @intCast(message.raw.len) },
+        .{ .str = local }, .{ .str = sender }, .{ .str = date }, .{ .int = if (spill.oversized) -1 else @intCast(message.raw.len + spill.len) },
     });
     return 0;
 }
@@ -447,9 +520,18 @@ fn openMailbox(io: Io, path: Str) !Io.File {
     });
 }
 
-fn appendMailbox(io: Io, file: Io.File, bytes: Str) !void {
+fn appendMailbox(io: Io, file: Io.File, headers: Str, body: Str, spill: Spill) !void {
     try io.vtable.fileSeekTo(io.userdata, file, try file.length(io));
-    try file.writeStreamingAll(io, bytes);
+    var buf: [8192]u8 = undefined;
+    var writer = file.writerStreaming(io, &buf);
+    const out = &writer.interface;
+    try out.writeAll(headers);
+    if (!spill.oversized) {
+        try escapeBlock(body, out);
+        try spill.write(io, out);
+    }
+    try out.writeByte('\n');
+    try out.flush();
 }
 
 test "sender and header matches precede body rules in the delivery filter" {
@@ -530,4 +612,19 @@ test "filter strips equivalent host prefixes only in RFC address nodes" {
         "Return-Path: <outer!test>\nReturn_Path: test\n" ++
         "Subject: outer!test\n\nFrom: outer!bob\n";
     try std.testing.expectEqualStrings(expected, try equiv.rewrite(a, raw));
+}
+
+test "filter reads the first ordinary line after remote hops before applying the memory limit" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pad: [memory_limit - 6]u8 = @splat('x');
+    const raw = "\n" ++ pad ++ "marker\ntrailer";
+    const rules = &.{ "reader", "default", "marker", "match" };
+    const local = try Envelope.parse(a, "From sender Wed\n" ++ raw, "login");
+    try std.testing.expectEqual(memory_limit, local.raw.len);
+    try std.testing.expectEqualStrings("default", try destination(a, &local, rules, true, true));
+    const remote = try Envelope.parse(a, "From sender Wed remote from site\n" ++ raw, "login");
+    try std.testing.expectEqual(memory_limit + 1, remote.raw.len);
+    try std.testing.expectEqualStrings("match", try destination(a, &remote, rules, true, true));
 }

@@ -331,12 +331,27 @@ test -s "$tmp/faces.png"
         "$nine" upas/filter -h user "$tmp/default" '^From: friend$' "$tmp/equiv"
     printf 'From user@example.invalid Fri\nFrom: friend\n\nouter!body\n\n' | cmp - "$tmp/equiv"
     test ! -f "$tmp/default"
+    # -b and MIME detection see the 64 KiB prefix only. m_escape
+    # restarts at the beginning of each 4 KiB spill block.
+    dd if=/dev/zero bs=4096 count=17 2>/dev/null | tr '\000' x >"$tmp/pad"
+    {
+        printf 'From sender@example.invalid Wed\n'
+        cat "$tmp/pad"
+        printf 'From café marker\n'
+    } | TMPDIR="$tmp" "$nine" upas/filter -b user "$tmp/large" marker "$tmp/unexpected"
+    test ! -f "$tmp/unexpected"
+    {
+        printf 'From sender@example.invalid Wed\nFrom: sender@example.invalid\n'
+        cat "$tmp/pad"
+        printf ' From café marker\n\n'
+    } | cmp - "$tmp/large"
     # Redirecting a message still locks the default mailbox directory.
     mkdir -p "$tmp/normal" "$tmp/route/folder"
     printf 'From sender@example.invalid Wed\nSubject: hello\n\nbody\n' >"$tmp/input"
     printf 'older\n' >"$tmp/route/folder.tmp"
     "$nine" upas/filter host!reader "$tmp/normal/main" '^sender' "$tmp/route/folder" <"$tmp/input"
-    test -f "$tmp/normal/L.mbox"n    test ! -f "$tmp/route/L.mbox"
+    test -f "$tmp/normal/L.mbox"
+    test ! -f "$tmp/route/L.mbox"
     test ! -f "$tmp/normal/main"
     printf 'older\nFrom sender@example.invalid Wed\nFrom: sender@example.invalid\nSubject: hello\n\nbody\n\n' |
         cmp - "$tmp/route/folder.tmp"
