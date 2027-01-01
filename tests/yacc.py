@@ -223,3 +223,25 @@ int yylex(void) { static int i, t[] = {N-1, N, 0}; return t[i++]; }
 void yyerror(char *s) { puts(s); }
 int main(void) { return yyparse(); }
 """, execute=True)
+
+# yychar is the one-based terminal number. A default reduction with
+# a competing shift makes the pending lookahead visible to the action.
+for lookahead in ("0", "-1", "N", "'!'", "'?'", "1024", "57344"):
+    compare(prologue + r"""%token X N HIGH 1024
+%%
+s: item | item N | item '!' | item HIGH ;
+item: X { printf("%ld %s\n", yychar, yytokname(yychar)); } | X '.' ;
+%%
+int yylex(void) { static int i, t[] = {X, NEXT, 0}; return t[i++]; }
+void yyerror(char *s) { puts(s); }
+int main(void) { printf("result %d\n", yyparse()); return 0; }
+""".replace("NEXT", lookahead), ("-d", "-S", "-D0", "test.y"), execute=True)
+compare(prologue + r"""%token X
+%%
+s: item | item '!' {puts("shifted");} ;
+item: X { printf("%ld %s\n", yychar, yytokname(yychar)); yychar=YYEOFCODE; } | X '.' ;
+%%
+int yylex(void) { static int i, t[] = {X, '!', 0}; return t[i++]; }
+void yyerror(char *s) { puts(s); }
+int main(void) { return yyparse(); }
+""", execute=True)
