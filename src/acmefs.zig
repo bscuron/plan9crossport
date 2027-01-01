@@ -4185,9 +4185,9 @@ const View = struct {
         if (line.len == 0) return;
         const cmd = commandWord(line);
         const text = std.mem.trimEnd(u8, line, " \t\r\n");
-        // exec.c's look passes everything after the separator to search,
+        // exec.c passes the complete argument to look and editcmd,
         // including spaces and newlines swept up with the command.
-        const input = if (eq(cmd, "Look")) line else text;
+        const input = if (eq(cmd, "Look") or eq(cmd, "Edit")) line else text;
         const inline_arg = std.mem.trimStart(u8, input[cmd.len..], " \t\r\n");
         // exec.c passes the B2-B1 argument separately. Each builtin decides
         // which source takes precedence, even when both were supplied.
@@ -5220,8 +5220,10 @@ const View = struct {
                 if (eq(cmd, "Indent")) return v.indentCommand(w, commandWord(arg));
                 if (eq(cmd, "Tab")) return v.tabCommand(w, arg);
                 if (eq(cmd, "Look")) return if (arg.len == 0) v.execute(w, "Look") else v.lookCommand(w, arg);
-                if (eq(cmd, "Edit") and arg.len != 0)
+                if (eq(cmd, "Edit") and arg.len != 0) {
+                    if (try v.editTooLong(arg)) return;
                     return v.evaluateEdit(w, std.mem.trimEnd(u8, arg, " \t\r\n"), false);
+                }
                 if (!v.builtin(needle) or eq(needle, "Load") or eq(needle, "Dump") or eq(needle, "Run") or eq(needle, "Send")) return;
                 return v.execute(w, needle);
             }
@@ -5339,13 +5341,18 @@ const View = struct {
         if (!draw.ptinrect(point, body)) return;
         v.warp = draw.Pt(@min(body.max.x - 1, point.x + 4), @min(body.max.y - 1, point.y + @max(0, f.font.height - 4)));
     }
+    // edit.c and look.c both reserve space for two copies in RBUFSIZE.
+    const max_argument_runes = (32 * 1024 + 24) / @sizeOf(u32) / 2;
+    fn editTooLong(v: *View, script: Str) !bool {
+        if (script.len <= max_argument_runes or runes(script) <= max_argument_runes) return false;
+        try v.host.warn("string too long\n", .{});
+        return true;
+    }
     fn searchTooLong(v: *View, w: *Window, needle: Str) !bool {
-        // look.c search needs room for two copies in RBUFSIZE. A
-        // pattern longer than the body is a silent miss before this check.
-        const max_runes = (32 * 1024 + 24) / @sizeOf(u32) / 2;
-        if (needle.len <= max_runes) return false;
+        // A pattern longer than the body is a silent miss before this check.
+        if (needle.len <= max_argument_runes) return false;
         const n = runes(needle);
-        if (n <= max_runes or n > runes(w.doc.body.items)) return false;
+        if (n <= max_argument_runes or n > runes(w.doc.body.items)) return false;
         try v.host.warn("string too long\n", .{});
         return true;
     }
@@ -5794,6 +5801,7 @@ const View = struct {
         if (v.prompt == .run) return Command.start(h, w, v.entry.items, null, null);
         if (v.prompt == .look) return search(w, v.entry.items, w.dot.end);
         if (v.prompt == .edit) {
+            if (try v.editTooLong(v.entry.items)) return;
             var target = w;
             var script = std.mem.trimStart(u8, v.entry.items, " \t");
             // b changes curtext for the remaining lines of this Edit.
@@ -7347,8 +7355,9 @@ const View = struct {
                 return;
             }
             const range = executionRange(text, state.dot, where);
-            const needle = std.mem.trim(u8, text[range.start..range.end], " \t\r\n");
-            if (needle.len == 0) return;
+            const line = std.mem.trimStart(u8, text[range.start..range.end], " \t\r\n");
+            if (line.len == 0) return;
+            const needle = if (eq(commandWord(line), "Edit")) line else std.mem.trimEnd(u8, line, " \t\r\n");
             return v.headerCommand(s.index, needle, s.argument);
         }
         if (v.sweep_press == null) return;
@@ -11929,6 +11938,32 @@ test "Acme Look checks each Windows filename component in UTF-16 units" {
     const full = std.mem.asBytes(&pairs) ++ "λ";
     try std.testing.expect(!View.oversizedComponent("C:\\dir\\" ++ full ++ "/" ++ full));
     try std.testing.expect(View.oversizedComponent("C:/dir/" ++ full ++ "λ\\child"));
+}
+
+test "Acme Edit counts the complete script in runes before processing commands" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 500), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    defer v.entry.deinit(a);
+    const pairs: [4096][2]u8 = @splat("λ".*);
+    const text = std.mem.asBytes(&pairs);
+    const too_long = "Edit $a/" ++ text ++ "/";
+    const limit = "Edit $a/" ++ text[2..] ++ "/";
+    try w.doc.body.appendSlice(a, too_long ++ "\n" ++ limit);
+    const initial = w.doc.body.items.len;
+    try w.write(&h, .event, "MX0 4105\nMX4106 8210\n");
+    try v.replay();
+    try t.expectEqualStrings(text[2..], w.doc.body.items[initial..]);
+    const padding: [4094]u8 = @splat(' ');
+    try v.selectedCommand(w, "Edit $a/ok/" ++ padding);
+    try t.expectEqualStrings(text[2..], w.doc.body.items[initial..]);
+    try t.expectEqualStrings("string too long\nstring too long\n", h.get(h.error_window.?).?.doc.body.items);
 }
 
 test "Acme Look falls back from long names and counts the search limit in runes" {
