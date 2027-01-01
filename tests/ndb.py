@@ -52,6 +52,13 @@ with tempfile.TemporaryDirectory() as d:
     query(db, "sys", "a")
     index.unlink()
 
+    # Skip the first matching entry, then prefer a later field on the
+    # matching line over both the line prefix and the entry default.
+    db.write_bytes(b"sys=a other=x\ntag=default\n prev=one tag=early sys=a tag=" +
+                   b"v" * 90 + b" sys=a\nsys=a tag=next\n")
+    for attr in ("tag", "prev", "absent"):
+        query(db, "sys", "a", attr)
+
     child = Path(d) / "child"
     child.write_bytes(b"sys=a n=child\nsys=a n=again\n")
     db.write_text(f"database file=child file={db}\nsys=a n=main\n")
