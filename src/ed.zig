@@ -53,6 +53,10 @@ fn readLine(a: Allocator, r: *Io.Reader) !?Str {
     return w.written();
 }
 
+fn escapedNewline(line: Str) bool {
+    return (line.len - std.mem.trimEnd(u8, line, "\\").len) % 2 == 1;
+}
+
 fn runes(text: Str) usize {
     var rest = text;
     var n: usize = 0;
@@ -235,7 +239,7 @@ const Editor = struct {
         if (pattern.len > 0) {
             if (e.re) |*old| old.deinit();
             e.re = null;
-            if (pattern.len > 256) return error.Syntax;
+            if (pattern.len > 256 or escapedNewline(pattern)) return error.Syntax;
             e.re = try regexp.EditorMatcher.init(e.gpa, pattern, .{});
         }
         if (e.re == null) return error.NoPattern;
@@ -310,15 +314,52 @@ const Editor = struct {
         return line[capture.start..capture.end];
     }
 
-    fn substitute(e: *Editor, s: *Str, first: usize, last: usize, global_cmd: bool) !bool {
+    // global() removes only the backslash quoting a physical newline,
+    // then terminates the script with a newline for gettty and commands.
+    fn globalScript(e: *Editor, initial: Str, input: *Io.Reader) !Str {
+        var script = Io.Writer.Allocating.init(e.a);
+        var line = initial;
+        var count: usize = 0;
+        while (true) {
+            count += runes(line);
+            if (count >= 256 - 2) return error.Syntax;
+            const more = escapedNewline(line);
+            try script.writer.writeAll(line[0 .. line.len - @intFromBool(more)]);
+            if (count == 0) try script.writer.writeByte('p');
+            try script.writer.writeByte('\n');
+            if (!more) return script.written();
+            line = try readLine(e.a, input) orelse return error.Syntax;
+        }
+    }
+
+    fn replacementText(e: *Editor, s: *Str, delim: Str, input: *Io.Reader, global_cmd: bool) !Str {
+        var text = Io.Writer.Allocating.init(e.a);
+        var count: usize = 0;
+        while (true) {
+            const part = delimited(s, delim);
+            count += runes(part);
+            if (count >= line_size / 4) return error.Syntax;
+            // compsub accepts an unescaped newline inside a global
+            // script, except for the final newline added by global().
+            const in_script = global_cmd and input.bufferedLen() != 0;
+            const more = s.len == 0 and (escapedNewline(part) or in_script);
+            if (!more and text.written().len == 0) return part;
+            try text.writer.writeAll(part);
+            if (!more) return text.written();
+            count += 1;
+            if (count >= line_size / 4) return error.Syntax;
+            try text.writer.writeByte('\n');
+            s.* = try readLine(e.a, input) orelse return error.Syntax;
+        }
+    }
+
+    fn substitute(e: *Editor, s: *Str, input: *Io.Reader, first: usize, last: usize, global_cmd: bool) !bool {
         const nth = @max(1, digits(s) orelse 1);
         if (s.len == 0) return error.Syntax;
         const delim = try delimiter(s);
         if (delim[0] == ' ') return error.Syntax;
         try e.compile(s, delim);
-        const replacement = delimited(s, delim);
-        // An escaped newline is stored as two runes in rhsbuf.
-        if (runes(replacement) + std.mem.countScalar(u8, replacement, '\n') >= line_size / 4) return error.Syntax;
+        const replacement = try e.replacementText(s, delim, input, global_cmd);
         const print_after = !takeDelimiter(s, delim);
         const all = take(s, 'g');
         if (!validSuffix(s.*)) return error.Syntax;
@@ -489,7 +530,7 @@ const Editor = struct {
                 e.dot = dest + copy.len;
                 e.changed = true;
             },
-            's' => if (try e.substitute(&s, first, last, global_cmd)) {
+            's' => if (try e.substitute(&s, input, first, last, global_cmd)) {
                 suffix = 'p';
             },
             'u' => {
@@ -503,9 +544,8 @@ const Editor = struct {
                 if (global_cmd or s.len == 0) return error.Syntax;
                 const delim = try delimiter(&s);
                 try e.compile(&s, delim);
-                if (runes(s) >= 256 - 2) return error.Syntax;
+                const script = try e.globalScript(s, input);
                 for (e.lines.items, 1..) |*line, i| line.selected = i >= first and i <= last and ((try e.re.?.find(line.text, 0) != null) == (op == 'g'));
-                const script = if (s.len == 0) "p" else s;
                 while (!e.quitting) {
                     for (e.lines.items, 1..) |*line, i| {
                         if (!line.selected) continue;
@@ -581,14 +621,10 @@ const Editor = struct {
         defer if (e.re) |*r| r.deinit();
         while (!e.quitting) {
             try e.out.flush();
-            var s = try readLine(e.a, input) orelse {
+            const s = try readLine(e.a, input) orelse {
                 if (e.verbose and e.changed and e.lines.items.len > 0) try e.out.writeAll("?\n");
                 break;
             };
-            while (s.len > 0 and s[s.len - 1] == '\\') {
-                const extra = try readLine(e.a, input) orelse break;
-                s = try std.mem.concat(e.a, u8, &.{ s[0 .. s.len - 1], "\n", extra });
-            }
             e.command(s, input, false) catch |err| {
                 if (err == error.WriteFailed or err == error.OutOfMemory) return err;
                 try e.out.print("?{s}\n", .{e.failed_path});
@@ -648,4 +684,16 @@ test "ed global edits preserve marks and support undo" {
     var r = Io.Reader.fixed("a\nred\nblue\nred\n.\n1ka\ng/red/s/r/R/\n,p\nu\n'ap\nQ\n");
     try e.execute(&r);
     try std.testing.expectEqualStrings("Red\nblue\nRed\nRed\n", w.written());
+}
+
+test "ed global scripts feed multiline substitutions and appended input" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var w = Io.Writer.Allocating.init(std.testing.allocator);
+    defer w.deinit();
+    const env = Env.init(std.testing.allocator);
+    var e = Editor{ .io = std.testing.io, .a = arena.allocator(), .gpa = std.testing.allocator, .env = &env, .out = &w.writer, .stdout = &w.writer };
+    var r = Io.Reader.fixed("a\na\nb\na\n.\ng/a/s/a/X\\\nY/\\\na\\\nZ\n,p\nQ\n");
+    try e.execute(&r);
+    try std.testing.expectEqualStrings("X\nY\nZ\nb\nX\nY\nZ\n", w.written());
 }
