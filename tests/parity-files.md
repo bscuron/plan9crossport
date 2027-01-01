@@ -528,3 +528,13 @@ after the address read, including when ctl reports no undo history.
 | dirty clean show | 0 | 1 | abcxy |
 
 The last line after Redo is `abcxy` in every case.
+
+### libacme address handle lifetime
+
+Use a private Acme window containing `aλbλc`. Compare plan9port's
+`winaddr` and `winreadaddr` with `Window.addr` and `Window.readAddr`.
+Write `#1,#3` and read back 1 and 3. Send `limit=addr`, write `0`,
+then search for `/λ/`. The endpoints are 1 and 2. Read `λ` through
+`xdata`. The next `/λ/` fails and the endpoints remain 2 and 2.
+Close the C client's files with `winclosefiles` or release the Zig
+address handle with `closeAddr`. A fresh address read returns 0 and 0.
