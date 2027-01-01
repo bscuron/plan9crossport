@@ -87,7 +87,7 @@ int main(int argc, char **argv) {
 
 def exercise(manager, kind=None):
     size = "160x96" if kind == "small" else "1280x800"
-    with fixture["private_display"](Path(os.environ["PLAN9"]), second=kind == "multinew", size=size) as (s, env, cwd):
+    with fixture["private_display"](Path(os.environ["PLAN9"]), second=kind in ("multinew", "multigrab"), size=size) as (s, env, cwd):
         src = cwd / "hints.c"
         src.write_text(client)
         sp.run(["cc", "-I/usr/X11R6/include", str(src), "-L/usr/X11R6/lib", "-lX11",
@@ -252,7 +252,7 @@ def exercise(manager, kind=None):
                     s.xt.XTestFakeKeyEvent(s.display, code, 1, C.c_ulong(10))
                 assert menu(2, 60, 40) == (0, 40, -483, 32, 643, 16)
                 return
-            if kind == "multinew":
+            if kind in ("multinew", "multigrab"):
                 s.x.XRootWindow.restype = C.c_ulong
                 roots = [s.x.XRootWindow(s.display, i) for i in range(2)]
                 command = ('echo "$DISPLAY" >where; read kind dest <next; '
@@ -281,6 +281,65 @@ def exercise(manager, kind=None):
                     assert (cwd/"where").read_text().strip() == f"{env['DISPLAY']}.{screen}"
                     return w
                 a = launch(1, "App")
+                if kind == "multigrab":
+                    b = launch(1, "App")
+                    term = launch(1, "Term")
+
+                    def cross(tag, confined=True):
+                        warp(0, 400, 180)
+                        root, child = C.c_ulong(), C.c_ulong()
+                        pos = [C.c_int() for _ in range(4)]
+                        buttons = C.c_uint()
+                        same = s.x.XQueryPointer(s.display, roots[1], C.byref(root), C.byref(child),
+                                                 *(C.byref(v) for v in pos), C.byref(buttons))
+                        assert bool(same) == confined, tag
+
+                    cross("new")
+                    warp(1, 315, 265)
+                    s.button(3, True)
+                    cross("sweep")
+                    warp(1, 580, 425)
+                    s.button(3, False)
+                    assert dimensions(term) == ([319, 269, 257, 152], True), dimensions(term)
+
+                    def pick(first):
+                        warp(1, 690, 210)
+                        s.button(3, True)
+                        if first:
+                            warp(1, 690, 226)
+                        s.button(3, False)
+                        warp(1, 12, 95)
+                        s.button(3, True)
+
+                    # Press on A's exposed strip and release on B. The
+                    # canceled pick must let the pointer leave screen 1.
+                    pick(True)
+                    warp(1, 90, 95)
+                    s.button(3, False)
+                    cross("other", confined=False)
+                    assert dimensions(a) == ([4, 4, 240, 150], True), dimensions(a)
+
+                    # A valid pick stays confined into the next sweep.
+                    pick(False)
+                    cross("pick")
+                    warp(1, 12, 95)
+                    s.button(3, False)
+                    cross("reshape")
+                    warp(1, 330, 100)
+                    s.button(3, True)
+                    cross("during")
+                    warp(1, 600, 210)
+                    s.button(3, False)
+                    assert dimensions(a) == ([334, 104, 262, 102], True), dimensions(a)
+                    assert dimensions(b) == ([24, 24, 240, 150], True), dimensions(b)
+                    warp(1, 598, 208)
+                    s.button(1, True)
+                    cross("border")
+                    warp(1, 650, 220)
+                    s.button(1, False)
+                    assert dimensions(a) == ([334, 104, 312, 112], True), dimensions(a)
+                    cross("released", confined=False)
+                    return
                 b = launch(0, "App")
                 c = launch(1, "App")
                 for w, pos in [(a, 4), (b, 24), (c, 44)]:
@@ -921,5 +980,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "LineTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "LineTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)
