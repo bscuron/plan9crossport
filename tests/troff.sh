@@ -99,6 +99,42 @@ see wonderful example hyphenation alphabetical
 ROFF
 compare nroff
 compare troff
+# Register increments, skipped branches, definition-time versus call-time
+# interpolation, format queries and title page numbers.
+cat >"$tmp/in" <<'ROFF'
+.pl 18
+.nf
+before [\gX] \n+X [\gX]
+.nr X 12 3
+.af X 001
+\nX / \n+X / \n-X (\gX)
+.af X A
+.nr X 26
+\nX / \n+X / \n-X (\gX)
+.nr X 703 -2
+.af X a
+\nX / \n+X / \n-X (\gX)
+.af X i
+.nr X 0-99
+\nX / \n+X / \n-X (\gX)
+.af X I
+.nr X 9999
+\nX / \n+X / \n-X (\gX)
+.nr XX 4 2
+.if 0 .nr Y \n+(XX
+.de ZZ
+Copied \n+(XX and \\n+(XX now
+..
+.ZZ
+.ZZ
+.rr X XX
+after [\gX][\g(XX] \n+X \n+(XX
+.af % I
+page=\n% (\g%)
+.tl |%|Page %|%|
+ROFF
+compare nroff
+compare troff
 # Exercise the installed section 1 macros and fonts, including page breaks,
 # measured option labels, examples, nested font changes and empty paragraphs.
 export PLAN9="$(cd "$ref/.." && pwd)"
