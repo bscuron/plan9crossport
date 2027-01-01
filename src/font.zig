@@ -81,6 +81,7 @@ const Range = struct {
     offset: i32,
     path: Str,
     resolved: ?Str = null,
+    scaled_name: ?Str = null,
     sub: ?Subfont = null,
     shared: ?*Font.Shared = null,
     age: u16 = 0,
@@ -492,7 +493,7 @@ pub const Font = struct {
         }
     };
 
-    fn read(f: *Font, range: *Range, cache: ?*SubfontCache) !Subfont {
+    fn read(f: *Font, range: *Range, cache: ?*SubfontCache, missing: ?*?Str) !Subfont {
         // cf2subfont remembers the first resolved name, even if loading
         // the bitmap fails. An unsuccessful name lookup can be retried.
         const file = range.resolved orelse blk: {
@@ -504,14 +505,19 @@ pub const Font = struct {
         const c = cache orelse return readFile(f.io, f.service, &f.arena, file);
         // subfontname includes the canonical scale prefix in the cache
         // key, even when openfont received leading zeroes.
-        var key_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
-        const key = if (f.scale == 1) file else try std.fmt.bufPrint(&key_buf, "{d}*{s}", .{ f.scale, file });
+        if (f.scale != 1 and range.scaled_name == null)
+            range.scaled_name = try std.fmt.allocPrint(f.arena.allocator(), "{d}*{s}", .{ f.scale, file });
+        const key = range.scaled_name orelse file;
         if (c.last) |last| {
             if (std.mem.eql(u8, last.path, key)) {
                 last.refs += 1;
                 range.shared = last;
                 return last.sub;
             }
+        }
+        if (missing) |request| {
+            request.* = key;
+            return error.SubfontNeeded;
         }
         const next = try Shared.load(f.io, c.a, f.service, key, file, f.scale);
         c.install(next);
@@ -525,8 +531,12 @@ pub const Font = struct {
     }
 
     pub fn cachedGlyphAt(f: *Font, rune: u21, cache: *SubfontCache, age: u16) !?Glyph {
+        return f.cacheLookup(rune, cache, age, null);
+    }
+
+    pub fn cacheLookup(f: *Font, rune: u21, cache: *SubfontCache, age: u16, missing: ?*?Str) !?Glyph {
         cache.loaded = false;
-        return f.lookup(rune, true, cache, age);
+        return f.lookup(rune, true, cache, age, missing);
     }
 
     const subfont_age = 10000;
@@ -580,12 +590,12 @@ pub const Font = struct {
     }
 
     pub fn glyph(f: *Font, rune: u21) !?Glyph {
-        return f.lookup(rune, true, null, 0);
+        return f.lookup(rune, true, null, 0, null);
     }
     pub fn glyphExact(f: *Font, rune: u21) !?Glyph {
-        return f.lookup(rune, false, null, 0);
+        return f.lookup(rune, false, null, 0, null);
     }
-    fn lookup(f: *Font, rune: u21, comptime fallback: bool, cache: ?*SubfontCache, age: u16) !?Glyph {
+    fn lookup(f: *Font, rune: u21, comptime fallback: bool, cache: ?*SubfontCache, age: u16, missing: ?*?Str) !?Glyph {
         // loadchar stops at the first matching descriptor, even when
         // its subfont is unavailable or the glyph has no advance.
         for (f.ranges) |*r| {
@@ -600,7 +610,7 @@ pub const Font = struct {
                     try pcf.block(a, r.low)
                 else blk: {
                     const slot = if (cache != null) try f.subfontSlot(age) else null;
-                    const sub = f.read(r, cache) catch |err| switch (err) {
+                    const sub = f.read(r, cache, missing) catch |err| switch (err) {
                         error.FileNotFound => break,
                         else => return err,
                     };
@@ -631,7 +641,7 @@ pub const Font = struct {
             const baseline = std.math.cast(i32, f.ascent - @as(i64, sf.ascent) * scale) orelse return error.BadSubfont;
             return .{ .image = sf.bits, .rect = rect, .bearing = @as(i32, @as(i8, @bitCast(ch[4]))) * scale, .advance = @as(i32, ch[5]) * scale, .baseline = baseline, .scale = scale };
         }
-        if (fallback and rune != 0) return f.lookup(0, false, cache, age);
+        if (fallback and rune != 0) return f.lookup(0, false, cache, age, missing);
         return null;
     }
     pub fn runeWidth(f: *Font, rune: u21) !i32 {

@@ -928,6 +928,34 @@ void descriptors(void) {
         if(buildfont(nil,bad[i],"probe.font"))
             sysfatal("buildfont accepted invalid descriptor %d",i);
 }
+void manualcache(void) {
+    char descriptor[]="30 26\n65 65 65 4x6.0000\n233 233 66 8x13.0000\n";
+    Font *f=buildfont(display,descriptor,"002*src/font/fixed/test.font");
+    char *name, *s="AAé", *start=s;
+    ushort slots[3];
+    int width;
+    if(!f || cachechars(f,&s,nil,slots,3,&width,&name)!=0 || s!=start || width!=0 ||
+       !name || strcmp(name,"2*src/font/fixed/4x6.0000") || lookupsubfont(display,name))
+        sysfatal("first subfont request: %r");
+    Subfont *sf=_getsubfont(display,name);
+    if(!sf || cachechars(f,&s,nil,slots,3,&width,&name)!=2 || width!=16 || slots[0]!=slots[1] ||
+       s!=start+2 || !name || strcmp(name,"2*src/font/fixed/8x13.0000"))
+        sysfatal("partial batch: %r");
+    freesubfont(sf);
+    agefont(f);
+    sf=_getsubfont(display,name);
+    if(!sf || cachechars(f,&s,nil,slots,3,&width,&name)!=1 || width!=16 || *s || name)
+        sysfatal("retry rune: %r");
+    freesubfont(sf);
+    agefont(f);
+    Rune rs[]={233,65,0}, *r=rs;
+    if(cachechars(f,nil,&r,slots,1,&width,&name)!=1 || r!=rs+1 || width!=16 || name)
+        sysfatal("limited rune batch");
+    f->age=65535;
+    agefont(f);
+    if(f->age!=16385 || f->cache[slots[0]].age!=1)sysfatal("age rollover");
+    freefont(f);
+}
 void directsubfonts(void) {
     char *key="002*src/font/fixed/4x6.0000";
     Subfont *first=_getsubfont(display,key);
@@ -1082,6 +1110,7 @@ void defaultsubfonts(void) {
     }
 }
 void displayformats(void) {
+    manualcache();
     directsubfonts();
     subfontpaths();
     packedheaders();

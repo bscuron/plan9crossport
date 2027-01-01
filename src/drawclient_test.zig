@@ -245,12 +245,53 @@ test "libdraw named attachment, public screen, stacking and window origins" {
         try t.expectEqual(cache_id, mixed.cache.?.image.id);
     }
     if (env.get("P9_TEST_FONT")) |spec| {
+        try checkManualCache(&d);
         try checkDirectSubfonts(&d);
         try checkSubfontPaths(&d, spec);
         try checkNamedSubfonts(&d, env.get("P9_TEST_CURVES"));
         try checkDefaultSubfonts(&d);
         try checkDisplayFormats(&d, spec);
     }
+}
+
+fn checkManualCache(d: *Display) !void {
+    const descriptor = "30 26\n65 65 65 4x6.0000\n233 233 66 8x13.0000\n";
+    var f = try d.buildFont(descriptor, "002*src/font/fixed/test.font");
+    defer f.deinit();
+    var text = Display.TextFont.Text{ .utf8 = "AAé" };
+    var slots: [3]u16 = undefined;
+    var batch = try f.cacheChars(&text, &slots);
+    try t.expectEqual(0, batch.count);
+    try t.expectEqual(0, batch.width);
+    try t.expectEqualStrings("AAé", text.utf8);
+    try t.expectEqualStrings("2*src/font/fixed/4x6.0000", batch.subfont.?);
+    try t.expect(try d.lookupSubfont(batch.subfont.?) == null);
+    var sf = try d.getSubfont(batch.subfont.?);
+    batch = try f.cacheChars(&text, &slots);
+    sf.deinit();
+    try t.expectEqual(2, batch.count);
+    try t.expectEqual(16, batch.width);
+    try t.expectEqual(slots[0], slots[1]);
+    try t.expectEqualStrings("é", text.utf8);
+    try t.expectEqualStrings("2*src/font/fixed/8x13.0000", batch.subfont.?);
+    f.ageFont();
+    sf = try d.getSubfont(batch.subfont.?);
+    batch = try f.cacheChars(&text, &slots);
+    sf.deinit();
+    try t.expectEqual(1, batch.count);
+    try t.expectEqual(16, batch.width);
+    try t.expect(batch.subfont == null and text.utf8.len == 0);
+    f.ageFont();
+    text = .{ .runes = &.{ 233, 65, 0 } };
+    batch = try f.cacheChars(&text, slots[0..1]);
+    try t.expectEqual(1, batch.count);
+    try t.expectEqual(16, batch.width);
+    try t.expect(batch.subfont == null);
+    try t.expectEqualSlices(u21, &.{ 65, 0 }, text.runes);
+    f.age = 65535;
+    f.ageFont();
+    try t.expectEqual(16385, f.age);
+    try t.expectEqual(1, f.entries[slots[0]].age);
 }
 
 fn checkDirectSubfonts(d: *Display) !void {
