@@ -94,7 +94,9 @@ pub const Device = struct {
     replacement: ?Image = null,
     flush: bool = false,
     screens: std.AutoHashMapUnmanaged(u32, Stack) = .empty,
-    pending: std.ArrayList(u8) = .empty,
+    // I, q and r share one reply slot. An empty reply is distinct from
+    // having no data available for a read.
+    pending: ?[]u8 = null,
     snarf: @import("clipboard.zig") = .{},
     op: mem.Op = .SoverD,
     fonts: std.AutoHashMapUnmanaged(u32, Font) = .empty,
@@ -190,7 +192,7 @@ pub const Device = struct {
         var names = d.names.keyIterator();
         while (names.next()) |name| d.a.free(name.*);
         d.names.deinit(d.a);
-        d.pending.deinit(d.a);
+        d.discardReply();
         d.snarf.deinit(d.a);
     }
     pub fn initScreen(d: *Device, size: Str) !void {
@@ -479,6 +481,16 @@ pub const Device = struct {
             if (s.fill == id) s.fill = next;
         }
     }
+    fn discardReply(d: *Device) void {
+        if (d.pending) |bytes| d.a.free(bytes);
+        d.pending = null;
+    }
+    fn newReply(d: *Device, size: usize) ![]u8 {
+        d.discardReply();
+        const bytes = try d.a.alloc(u8, size);
+        d.pending = bytes;
+        return bytes;
+    }
     fn info(d: *Device, id: u32) !void {
         const im = try d.image(id);
         var desc: [8]u8 = undefined;
@@ -489,8 +501,7 @@ pub const Device = struct {
             var buf: [16]u8 = undefined;
             try w.print("{s:>11} ", .{try std.fmt.bufPrint(&buf, "{d}", .{n})});
         };
-        d.pending.clearRetainingCapacity();
-        try d.pending.appendSlice(d.a, w.buffered());
+        @memcpy(try d.newReply(w.buffered().len), w.buffered());
         d.info_id = null;
     }
     fn transfer(d: *Device, r: *Io.Reader, op: u8) !void {
@@ -501,7 +512,8 @@ pub const Device = struct {
         if (!draw.rectinrect(area, im.r)) return error.BadRectangle;
         if (op == 'r') {
             const n = draw.bytesperline(area, im.depth) * @as(usize, @intCast(draw.Dy(area)));
-            const bytes = try d.pending.addManyAsSlice(d.a, n);
+            const bytes = try d.newReply(n);
+            errdefer d.discardReply();
             _ = try mem.unloadmemimage(im.*, area, bytes);
         } else {
             const consumed = if (op == 'y')
@@ -541,10 +553,10 @@ pub const Device = struct {
                 'D' => _ = try r.takeByte(),
                 'q' => {
                     const count = try r.takeByte();
-                    for (try r.take(count)) |key| {
-                        if (key != 'd') return error.BadQuery;
-                        try d.pending.appendSlice(d.a, "        100 ");
-                    }
+                    for (try r.take(count)) |key| if (key != 'd') return error.BadQuery;
+                    const dpi = "        100 ";
+                    const reply = try d.newReply(@as(usize, count) * dpi.len);
+                    for (0..count) |i| @memcpy(reply[i * dpi.len ..][0..dpi.len], dpi);
                 },
                 'A' => {
                     const screen = try number(&r);
@@ -627,8 +639,10 @@ pub const Device = struct {
                     const id = try number(&r);
                     if (d.aliases.contains(id)) return error.SharedImage;
                     const im = try d.image(id);
-                    im.repl = try r.takeByte() != 0;
+                    const replicate = try r.takeByte() != 0;
                     im.clipr = try clipRect(&r);
+                    // C sets Frepl on a nonzero byte and never clears it.
+                    if (replicate) im.repl = true;
                 },
                 'O' => {
                     const n = try r.takeByte();
@@ -722,10 +736,11 @@ pub const Device = struct {
             16 => try putString(out, try d.snarf.read(d.a)),
             18 => try d.snarf.write(d.a, try string(&r)),
             20 => {
-                const n = @min(try r.takeInt(u32, .big), d.pending.items.len);
-                try out.writeInt(u32, @intCast(n), .big);
-                try out.writeAll(d.pending.items[0..n]);
-                d.pending.replaceRangeAssumeCapacity(0, n, &.{});
+                const n = try r.takeInt(u32, .big);
+                const bytes = d.pending orelse return error.NoDrawData;
+                if (n < bytes.len) return error.ShortRead;
+                try putString(out, bytes);
+                d.discardReply();
             },
             22 => {
                 const len = try r.takeInt(u32, .big);
@@ -920,16 +935,14 @@ test "draw image information, readback, malformed commands and dpi" {
     defer d.deinit();
     try d.initScreen("32x24");
     try d.write("JIq\x01d");
-    try std.testing.expectEqual(156, d.pending.items.len);
-    try std.testing.expectEqualStrings("        100 ", d.pending.items[144..]);
+    try std.testing.expectEqualStrings("        100 ", d.pending.?);
     try std.testing.expectError(error.EndOfStream, d.write("b"));
-    d.pending.clearRetainingCapacity();
     var packet: [21]u8 = @splat(0);
     packet[0] = 'r';
     packet[13] = 1;
     packet[17] = 1;
     try d.write(&packet);
-    try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255, 0 }, d.pending.items);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255, 0 }, d.pending.?);
 }
 
 test "resize mouse reply repeats last read, clamps to new bounds and uses libdraw flag offset" {
@@ -1116,8 +1129,8 @@ test "named image metadata, alias invalidation and owner ID reuse" {
     try d.write(publish ++ "N\x01\x00\x00\x00\x01\x01y");
     try std.testing.expectError(error.NameInUse, d.write(publish));
     try d.write(attach_x ++ "I");
-    try std.testing.expectEqual(144, d.pending.items.len);
-    try std.testing.expectEqualStrings("          1           2          k8           0          -5          -3          11           7 ", d.pending.items[0..96]);
+    try std.testing.expectEqual(144, d.pending.?.len);
+    try std.testing.expectEqualStrings("          1           2          k8           0          -5          -3          11           7 ", d.pending.?[0..96]);
     try std.testing.expectError(error.UnknownImage, d.write("I"));
     try std.testing.expectError(error.SharedImage, d.write("c\x02\x00\x00\x00"));
     try d.write("n\x03\x00\x00\x00\x01y");
@@ -1160,4 +1173,47 @@ test "a screen retains the particular name used for its fill, not the old wire I
     try std.testing.expectError(error.UnknownImage, d.image(3));
     try d.write("f\x03\x00\x00\x00F\x01\x00\x00\x00");
     try std.testing.expectEqual(0, d.screens.count());
+}
+
+test "draw replies survive short reads and bad queries then are consumed exactly once" {
+    var d = Device{ .a = std.testing.allocator };
+    defer d.deinit();
+    try d.initScreen("4x4");
+    var buf: [256]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    const full = "\x00\x00\x01\x00";
+    const short = "\x00\x00\x00\x0c";
+    try d.write("q\x01dJI");
+    try std.testing.expectEqual(144, d.pending.?.len);
+    try d.write("q\x02dd");
+    try std.testing.expectError(error.BadQuery, d.write("q\x02dx"));
+    try std.testing.expectError(error.ShortRead, d.request(20, short, &out));
+    try d.request(20, full, &out);
+    try std.testing.expectEqualStrings("\x00\x00\x00\x18        100         100 ", out.buffered());
+    try std.testing.expectError(error.NoDrawData, d.request(20, full, &out));
+    out.end = 0;
+    try d.write("q\x00");
+    try d.request(20, full, &out);
+    try std.testing.expectEqualStrings("\x00\x00\x00\x00", out.buffered());
+    try std.testing.expectError(error.NoDrawData, d.request(20, full, &out));
+}
+
+test "clip command enables replication only after receiving the whole rectangle" {
+    var d = Device{ .a = std.testing.allocator };
+    defer d.deinit();
+    try d.initScreen("4x4");
+    const im = try d.image(0);
+    var packet: [22]u8 = @splat(0);
+    packet[0] = 'c';
+    packet[5] = 1;
+    packet[14] = 8;
+    packet[18] = 8;
+    try std.testing.expectError(error.EndOfStream, d.write(packet[0..21]));
+    try std.testing.expect(!im.repl);
+    try d.write(&packet);
+    packet[5] = 0;
+    packet[6] = 2;
+    try d.write(&packet);
+    try std.testing.expect(im.repl);
+    try std.testing.expectEqual(draw.Rect(2, 0, 8, 8), im.clipr);
 }

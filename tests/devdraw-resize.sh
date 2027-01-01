@@ -332,6 +332,49 @@ void stalescreens(void) {
         freeimage(base);
     }
 }
+void drawreplies(void) {
+    Image *base,*tile,*alias;
+    uchar buf[256],cmd[32];
+    int n,id;
+    Rectangle r=Rect(0,0,8,8);
+    base=allocimage(display,r,XRGB32,0,DBlack);
+    tile=allocimage(display,Rect(0,0,1,1),XRGB32,0,DWhite);
+    if(!tile || !base)sysfatal("alloc: %r");
+    replclipr(tile,1,r);
+    replclipr(tile,0,Rect(1,1,6,6));
+    draw(base,r,tile,nil,ZP);
+    sample(base,"replication after c");
+    if(!nameimage(tile,"dot",1))sysfatal("publish: %r");
+    alias=namedimage(display,"dot");
+    if(!alias)sysfatal("alias: %r");
+    print("replicated %d %d\n",alias->repl,eqrect(alias->clipr,Rect(1,1,6,6)));
+    freeimage(alias);
+    cmd[0]='n';
+    id=++display->imageid;
+    BPLONG(cmd+1,id);
+    memmove(cmd+5,"\003dotIq\001d",8);
+    if(_displaywrdraw(display,cmd,13)<0)sysfatal("I q: %r");
+    print("I q %d\n",_displayrddraw(display,buf,sizeof buf));
+    cmd[0]='f';
+    if(_displaywrdraw(display,cmd,5)<0)sysfatal("free: %r");
+    memset(cmd,0,sizeof cmd);
+    memmove(cmd,"q\001dr",4);
+    BPLONG(cmd+4,base->id);
+    BPLONG(cmd+16,1);
+    BPLONG(cmd+20,1);
+    if(_displaywrdraw(display,cmd,24)<0)sysfatal("q r: %r");
+    print("q r %d\n",_displayrddraw(display,buf,sizeof buf));
+    memmove(cmd+24,"q\002dd",4);
+    if(_displaywrdraw(display,cmd+3,25)<0)sysfatal("r q: %r");
+    n=_displayrddraw(display,buf,12);
+    print("short read %d\n",n);
+    print("retry %d\n",_displayrddraw(display,buf,sizeof buf));
+    print("empty %d\n",_displayrddraw(display,buf,sizeof buf));
+    if(_displaywrdraw(display,"q\000",2)<0)sysfatal("empty query: %r");
+    print("zero %d\n",_displayrddraw(display,buf,sizeof buf));
+    freeimage(tile);
+    freeimage(base);
+}
 void main(int argc, char **argv) {
   Mouse m;
   Rectangle r;
@@ -360,6 +403,7 @@ void main(int argc, char **argv) {
   attachscreen();
   sharedimages();
   stalescreens();
+  drawreplies();
   closedisplay(display);
   exits(nil);
 }
