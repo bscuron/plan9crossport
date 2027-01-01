@@ -519,6 +519,11 @@ pub const Layout = struct {
         return v;
     }
     pub fn sprintf(self: *Layout, l: *Lexer, raw_without_args: bool) !Str {
+        var count: usize = 0;
+        return self.sprintfCount(l, raw_without_args, &count);
+    }
+    pub fn sprintfCount(self: *Layout, l: *Lexer, raw_without_args: bool, count: *usize) !Str {
+        count.* = 0;
         try l.expect("(");
         const token = l.take();
         if (!quoted(token)) return error.InvalidFormat;
@@ -539,6 +544,15 @@ pub const Layout = struct {
             i += 1;
             try l.expect(",");
             try out.writer.writeAll(try self.formatted(fmt[start..i], try self.value(l, 1)));
+            count.* += 1;
+        }
+        if (self.grap) {
+            // grap evaluates every supplied expression even when the
+            // format string has fewer conversions.
+            while (l.accept(",")) {
+                _ = try self.value(l, 1);
+                count.* += 1;
+            }
         }
         try l.expect(")");
         return out.written();

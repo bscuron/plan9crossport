@@ -120,11 +120,30 @@ with tempfile.TemporaryDirectory() as cwd:
     for n in (199, 200, 201):
         body = " ".join(["1"] * 199) + " \\\n" + " ".join(["1"] * (n - 199))
         documents.append(f"before\n.G1\n{body}\n.G2\nafter\n")
-    for body in (*rows, *coordinates, *graphs, "graph\nframe", "graph \nframe", "graph lower at 1,2\n1 2",
+    labels = (
+        "pointsize=12\n1 2 3", 'pointsize=12\ndraw "x"\n1 2 3',
+        'pointsize=12\ndraw solid "x"\n1 2 3', "pointsize=12\nplot 2 at 1,2",
+        'pointsize=10\nlabel left "abc" size +2 "def"',
+        'pointsize=11.9\nlabel top "a" "b" size -2.5 "c" size /2 "d"',
+        'pointsize=13\nlabel top "x" size *2 "y"\n"z" at 1,2',
+        "pointsize=9\n1 2\npointsize=11\n2 3", "pointsize=10\n1 2\n.G2\n.G1\n1 2",
+        'ticks left wid 2 at 1,2\nlabel "a"\nlabel "b"',
+        'grid y wid 1 at 3\n.G2\n.G1\nlabel left "x"',
+        'label left "X" top 2', 'label left "X" bottom 2',
+        'label "abc" wid -.00001', 'label left "x" "y" above rjust below',
+        'label top "abc" up 1 down .5 right .25 left .1',
+    )
+    formats = (
+        'print sprintf("a",1)', 'print sprintf("%g",1,2,3)', 'print sprintf("%%",1,2)',
+        'print sprintf("%g %g %g %g",1,2,3,4,5)', 'label top sprintf("%g",1,2,3,4,5)',
+        'print sprintf("%g",1,2,3,4,5) size 11', 'print sprintf("%g",1,2,3,4,5); print 9',
+        '"hello" sprintf("%g",1,2,3,4,5) at 2,2', 'label top "X" bad',
+    )
+    for body in (*labels, *formats, *rows, *coordinates, *graphs, "graph\nframe", "graph \nframe", "graph lower at 1,2\n1 2",
                  "graph A\n1 2\ngraph b\n3 4"):
         documents.append(f"before\n.G1\n{body}\n.G2\nafter\n")
     comparisons = [(source, ("-l",)) for source in documents]
-    comparisons.extend((f".G1\n{body}\n.G2\n", ("-d", "-l")) for body in (*coordinates, *graphs))
+    comparisons.extend((f".G1\n{body}\n.G2\n", ("-d", "-l")) for body in (*labels, *coordinates, *graphs))
     comparisons.append(("text only\n", ("-d",)))
     for case in ("", "print 1+2*3\nprint \"hello\"", "a=2\nprint a", "1 2\n3 4",
                  "frame ht 2 wid 4", "ticks off\n1 2", "# test\nprint 3; print 4",
