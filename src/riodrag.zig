@@ -71,11 +71,15 @@ pub fn borderCursor(w: *Window, r: Rect, p: Point) u32 {
 pub fn cursor(d: Drag, w: *Window) u32 {
     return if (d.button == 3 or d.original == null) w.id + 14 else borderCursor(w, d.original.?, d.from);
 }
-pub fn onBorder(d: Drag, border: i32) bool {
+pub fn onBorder(d: Drag, inactive: bool) bool {
     const r = d.original.?;
+    const border = d.border;
     const x = d.from.x - r.x - border;
     const y = d.from.y - r.y - border;
-    return x < 0 or y < 0 or x >= r.width - 2 * border or y >= r.height - 2 * border;
+    // The inactive parent grab reaches borderorient at x or y equal
+    // to BORDER. Active clients own those first interior pixels.
+    const inset: i32 = @intFromBool(inactive and border != 0);
+    return x < inset or y < inset or x >= r.width - 2 * border or y >= r.height - 2 * border;
 }
 // pullcalc compensates for the initial offset until the pointer first
 // leaves the pressed strip. At a corner, the strip extends along that side.

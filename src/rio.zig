@@ -343,7 +343,7 @@ const Manager = struct {
                 return err;
             };
             const drag = Drag.begin(button, p, g);
-            if (drag.onBorder(X.half(&g, 20))) {
+            if (drag.onBorder(target != m.focused)) {
                 if (button > 3) return m.w.request(35, 0, &.{0}, "");
                 m.drag = drag;
                 m.drag.?.hints = m.clients.items[i].hints;
@@ -445,7 +445,8 @@ const Manager = struct {
         if (changed and id != 0) try m.focusProtocol(id, true);
     }
     fn shuffle(m: *Manager, reverse: bool) !void {
-        // Shift-Alt-Tab changes stacking order independently of focus.
+        // Shift-Alt-Tab rotates rio's client list. The original lowers
+        // the child within its frame, leaving the frame itself in place.
         const list = m.clients.items;
         if (reverse) {
             var i = list.len;
@@ -454,7 +455,7 @@ const Manager = struct {
                 if (list[i].state != .mapped) continue;
                 const c = m.clients.orderedRemove(i);
                 m.clients.insertAssumeCapacity(0, c);
-                return m.w.request(12, 0, &.{ c.id, 64, 1 }, "");
+                return;
             }
         } else {
             for (list) |c| {
