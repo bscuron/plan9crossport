@@ -1186,9 +1186,12 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
     // chanmatch permits a word calculation when RGB offsets match,
     // even when the fourth destination byte is ignored. Expanded
     // readbyte and readcmap sources use RGBA order.
-    const word_padding = delay_padding and dst.depth == 32 and missingRgb(dst.chan) == 0 and
-        ((!src.repl and src.chan == dst.chan) or (src_layout != 0 and paddedLayout(src_layout) == dst.chan));
-    const channels = if (delay_padding) encode(dst.chan, 0xffffffff) else 0xffffffff;
+    // CALC42 can carry between color components when raw source
+    // values exceed alpha, even without an overlapping mask.
+    const word_padding = direct_dst and dst.depth == 32 and missingRgb(dst.chan) == 0 and
+        ((delay_padding and !src.repl and src.chan == dst.chan) or
+            ((delay_padding or op == .SoverD) and !solid and src_layout != 0 and paddedLayout(src_layout) == dst.chan));
+    const channels = if (delay_padding or word_padding) encode(dst.chan, 0xffffffff) else 0xffffffff;
     if (delay_padding) {
         if (!clipInput(&r, src, wrappedSub(sp, rect.min))) return;
         if (!clipInput(&r, stencil, wrappedSub(mp, rect.min))) return;
@@ -1296,7 +1299,8 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
             if (word_padding) {
                 const fs, const fd = blendFactors(input, background, coverage, op);
                 const raw = if (src_layout == 0) src.pixel(source_point) else encode(src_layout, input);
-                dst.put(p, blendWord(raw, dst.pixel(p), fs, fd));
+                const word = blendWord(raw, dst.pixel(p), fs, fd);
+                dst.put(p, if (delay_padding) word else word & channels);
                 continue;
             }
             const color = compositeLayout(input, background, coverage, op, layout);
@@ -3917,6 +3921,42 @@ test "word compositing updates padding visible to overlapping masks" {
             defer source.deinit();
             for (source.data, 0..) |*byte, i| byte.* = @intCast((41 + i * 33 + i / 17) % 128);
             try std.testing.expectEqual(expected, try finiteMaskChecksum(dst, source, &ops));
+        }
+    }
+}
+
+test "SoverD rounds matching padded destination words with separate masks" {
+    // Pinned memimagedraw results with raw color bytes above alpha.
+    const sources = [_][]const u8{ "a8r8g8b8", "a8b8g8r8", "r8g8b8a8", "a8m8", "r8a8b8g8" };
+    const cases = [_]struct { []const u8, [sources.len]u32 }{
+        .{ "x8r8g8b8", .{ 0xda13cc63, 0xcc5043f6, 0x598bcc77, 0xa33d9bf2, 0x38308406 } },
+        .{ "x8b8g8r8", .{ 0xcc5043f6, 0xda13cc63, 0x180ba770, 0x5a7e49ab, 0x418291f2 } },
+        .{ "r8g8b8x8", .{ 0x09c7ca56, 0x39e12e34, 0xe966eb74, 0x05a7cb03, 0x0f92b309 } },
+        .{ "r8x8b8g8", .{ 0xd9fcd58e, 0x20377577, 0xcd368855, 0x97222445, 0x09473764 } },
+    };
+    const r = draw.Rect(0, 0, 32, 16);
+    const a = std.testing.allocator;
+    for (cases) |case| {
+        var dst = try Image.init(a, r, draw.strtochan(case[0]));
+        defer dst.deinit();
+        for (sources, case[1]) |name, expected| {
+            var crc = std.hash.Crc32.init();
+            var source = try Image.init(a, r, draw.strtochan(name));
+            defer source.deinit();
+            for (source.data, 0..) |*byte, i| byte.* = @truncate(41 + i * 33 + i / 17);
+            for ([_]bool{ false, true }) |repl| {
+                source.repl = repl;
+                if (repl) source.clipr = draw.Rect(-50, -50, 50, 50);
+                for ([_]u32{ 0, draw.GREY8, draw.strtochan("a8") }) |ch| {
+                    var mask = try Image.init(a, r, if (ch == 0) draw.GREY8 else ch);
+                    defer mask.deinit();
+                    for (mask.data, 0..) |*byte, i| byte.* = @truncate(i * 11 + i / 9);
+                    for (dst.data, 0..) |*byte, i| byte.* = @truncate(73 + i * 45 + i / 13);
+                    try memimagedraw(dst, draw.Rect(1, 1, 31, 14), source, if (repl) draw.Pt(8, 4) else draw.ZP, if (ch == 0) null else mask, draw.ZP, .SoverD);
+                    crc.update(dst.data);
+                }
+            }
+            try std.testing.expectEqual(expected, crc.final());
         }
     }
 }
