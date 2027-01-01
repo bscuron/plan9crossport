@@ -180,6 +180,36 @@ void freescreenbase(void) {
     sample(outer,"detached window");
     if(freescreen(parent)<0 || freeimage(outer)<0)sysfatal("free parent: %r");
 }
+void moveparent(void) {
+    Image *base,*outer,*inner;
+    Screen *parent,*child;
+    base=allocimage(display,Rect(0,0,8,8),XRGB32,0,DBlack);
+    parent=allocscreen(base,display->black,0);
+    outer=allocwindow(parent,Rect(0,1,6,7),Refbackup,DWhite);
+    if(!outer)sysfatal("outer: %r");
+    child=allocscreen(outer,display->white,0);
+    inner=allocwindow(child,Rect(1,2,4,5),Refbackup,DBlack);
+    if(!inner)sysfatal("inner: %r");
+    sample(base,"nested initial");
+    if(originwindow(outer,Pt(0,1),Pt(2,1))<0)sysfatal("physical: %r");
+    sample(base,"nested physical");
+    draw(inner,Rect(1,2,3,5),display->white,nil,ZP);
+    sample(base,"nested redraw");
+    if(originwindow(outer,Pt(1,1),Pt(2,1))<0)sysfatal("logical: %r");
+    sample(base,"nested logical");
+    draw(inner,inner->r,display->black,nil,ZP);
+    sample(base,"nested redraw logical");
+    if(originwindow(outer,Pt(-1,1),Pt(0,1))<0)sysfatal("both: %r");
+    sample(base,"nested both");
+    draw(inner,inner->r,display->white,nil,ZP);
+    sample(base,"nested redraw both");
+    freeimage(inner);
+    sample(base,"nested delete");
+    freescreen(child);
+    freeimage(outer);
+    freescreen(parent);
+    freeimage(base);
+}
 void main(int argc, char **argv) {
   Mouse m;
   Rectangle r;
@@ -204,6 +234,7 @@ void main(int argc, char **argv) {
   fillwindows();
   drawbase();
   freescreenbase();
+  moveparent();
   closedisplay(display);
   exits(nil);
 }

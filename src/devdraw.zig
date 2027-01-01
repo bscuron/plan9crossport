@@ -299,6 +299,41 @@ pub const Device = struct {
         }
         try mem.memimagedraw(stack.state.background, area, tile, source, null, draw.ZP, .S);
     }
+    fn moveWindow(d: *Device, id: u32, v: View, logical: Point, physical: Point) !void {
+        const old = v.window.screenr;
+        const changed = !draw.eqpt(logical, v.window.image.r.min);
+        if (!changed and draw.eqpt(old.min, physical)) return;
+
+        // The window may also be the output image for a nested screen.
+        // Compose it before moving and reserve the new background first,
+        // since origin can replace and free the original image storage.
+        const child = d.screenForBase(id);
+        var background: ?Image = null;
+        errdefer if (background) |*im| im.deinit();
+        if (child) |s| {
+            d.syncStack(s, .expose);
+            if (changed) {
+                const size = draw.subpt(old.max, old.min);
+                background = try Image.init(d.a, draw.Rpt(logical, draw.addpt(logical, size)), v.window.image.chan);
+            }
+        }
+
+        const stack = d.screens.getPtr(v.screen).?;
+        // memlorigin deletes a shadow at the old physical origin.
+        if (!draw.eqpt(old.min, physical)) try d.fillBackground(stack, old, old.min);
+        _ = try stack.state.origin(v.window, logical, physical);
+
+        if (child) |s| {
+            s.state.image = v.window.image;
+            if (background) |im| {
+                s.state.background.deinit();
+                s.state.background = im;
+            }
+            // Child windows keep their own coordinates. A logical shift
+            // changes which of the moved pixels belong to each window.
+            d.syncStack(s, .capture);
+        }
+    }
     fn deleteWindow(d: *Device, v: View) !void {
         const stack = d.screens.getPtr(v.screen).?;
         try d.fillBackground(stack, v.window.screenr, v.window.image.r.min);
@@ -387,14 +422,7 @@ pub const Device = struct {
                     _ = try d.image(id);
                     const logical = try point(&r);
                     const physical = try point(&r);
-                    if (d.views.get(id)) |v| {
-                        if (d.screenForBase(id) != null) return error.ImageInUse;
-                        const stack = d.screens.getPtr(v.screen).?;
-                        // memlorigin deletes a shadow at the old physical origin.
-                        const old = v.window.screenr;
-                        if (!draw.eqpt(old.min, physical)) try d.fillBackground(stack, old, old.min);
-                        _ = try stack.state.origin(v.window, logical, physical);
-                    }
+                    if (d.views.get(id)) |v| try d.moveWindow(id, v, logical, physical);
                 },
                 'I' => try d.info(0),
                 'D' => _ = try r.takeByte(),
@@ -886,4 +914,33 @@ test "freeing a screen base permits image ID reuse and cascades through detached
     try std.testing.expectEqual(0, d.screens.count());
     try std.testing.expectEqual(draw.GREY8, (try d.image(1)).chan);
     try std.testing.expectEqual(draw.GREY8, (try d.image(2)).chan);
+}
+
+test "logical parent moves rebind a child screen across packed row alignments" {
+    const a = std.testing.allocator;
+    var d = Device{ .a = a };
+    defer d.deinit();
+    try d.images.put(a, 1, try Image.init(a, draw.Rect(0, 0, 12, 2), draw.GREY1));
+    var packet: [14]u8 = @splat(0);
+    packet[0] = 'A';
+    packet[1] = 1;
+    packet[5] = 1;
+    packet[9] = 1;
+    try d.write(&packet);
+    const outer = try d.screens.getPtr(1).?.state.create(draw.Rect(0, 0, 8, 2), 0xffffffff);
+    try d.views.put(a, 2, .{ .screen = 1, .window = outer });
+    packet[1] = 2;
+    packet[5] = 2;
+    try d.write(&packet);
+    const child = d.screens.getPtr(2).?;
+    const inner = try child.state.create(draw.Rect(1, 0, 4, 2), 0x000000ff);
+    try d.moveWindow(2, d.views.get(2).?, draw.Pt(1, 0), draw.Pt(2, 0));
+    try std.testing.expectEqual(2, child.state.background.stride);
+    try std.testing.expectEqual(outer.image.data.ptr, child.state.image.data.ptr);
+    try std.testing.expectEqual(1, inner.image.pixel(draw.Pt(1, 1)));
+    inner.image.fill(0xffffffff);
+    const base = try d.drawable(1);
+    try std.testing.expectEqual(1, base.pixel(draw.Pt(4, 1)));
+    try std.testing.expectEqual(0, base.pixel(draw.Pt(5, 1)));
+    try std.testing.expectEqual(1, base.pixel(draw.Pt(6, 1)));
 }
