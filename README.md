@@ -1049,6 +1049,20 @@ the worker can safely use borrowed buffers. Use `call` for a typed
 function and argument tuple, or use the file, dial, Unix descriptor
 passing and sleep methods directly.
 
+Use `try worker.dialFrom(remote, local)` to choose a TCP or UDP source
+address. Both addresses use Plan 9 syntax, for example `tcp!127.0.0.1!0`
+for a loopback source with an ephemeral port. Pass null for automatic
+binding. Unix addresses reject a local argument. Close the returned
+`.stream` or `.file` when finished.
+
+`plan9.netconn.p9announce` returns a caller-owned socket. A TCP or Unix
+listener writes its connection directory into a `[NETPATHLEN]u8` buffer.
+Pass the NUL-terminated name to `p9listen` with a second buffer for the
+new connection. `p9accept` duplicates the handle named by that second
+directory. UDP leaves the directory buffer untouched. Free metadata
+returned by `getnetconninfo` with `freenetconninfo(&info)`. Windows
+metadata queries require a Winsock handle.
+
 Like libthread's `ioread9pmsg`, the worker's `read9pmsg` reports the
 supplied buffer capacity even at EOF. Use `plan9.ninep.read9pmsg` on a
 reader when you need the actual byte count. Run `sh tests/ioproc.sh`
