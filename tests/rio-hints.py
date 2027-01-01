@@ -33,7 +33,12 @@ int main(int argc, char **argv) {
         sz.flags |= PMinSize;
         sz.min_width=260; sz.min_height=170;
     }
-    if (!strcmp(argv[1],"limited")) {
+    if (!strcmp(argv[1],"aspect") || !strcmp(argv[1],"ChordTerm")) {
+        sz.flags |= PAspect;
+        sz.min_aspect.x = sz.max_aspect.x = 4;
+        sz.min_aspect.y = sz.max_aspect.y = 3;
+    }
+    if (!strcmp(argv[1],"limited") || !strcmp(argv[1],"aspect") || !strcmp(argv[1],"ChordTerm")) {
         sz.flags |= PMinSize | PMaxSize | PResizeInc;
         sz.min_width=100; sz.min_height=60;
         sz.max_width=330; sz.max_height=240;
@@ -298,7 +303,7 @@ def exercise(manager, kind=None):
                 e = launch(1, "Term", redirect=True)
                 sweep(0, e)
                 return
-            if kind in ("App", "Term", "TinyTerm", "GridTerm"):
+            if kind in ("App", "Term", "TinyTerm", "GridTerm", "ChordTerm", "AbortTerm"):
                 rio = run(manager, "-term", f"exec ./probe {kind} 245 150 >started")
                 time.sleep(.8)
                 s.click(3, 600, 250)
@@ -309,7 +314,23 @@ def exercise(manager, kind=None):
                     time.sleep(.1)
                 w = started.read_text().strip()
                 time.sleep(.3)
-                if kind == "App":
+                if kind in ("ChordTerm", "AbortTerm"):
+                    s.move(250, 150)
+                    if kind == "ChordTerm":
+                        s.button(3, True)
+                        s.move(563, 265)
+                        time.sleep(.3)
+                    s.button(1, True)
+                    s.move(705, 480)
+                    if kind == "ChordTerm":
+                        s.button(3, False)
+                    s.button(1, False)
+                    time.sleep(.4)
+                    if kind == "ChordTerm":
+                        assert dimensions(w) == ([254, 154, 300, 105], True), dimensions(w)
+                    else:
+                        assert sp.run(["xwininfo", "-id", w], env=env, capture_output=True).returncode
+                elif kind == "App":
                     assert dimensions(w) == ([245, 150, 240, 150], True)
                 else:
                     assert not dimensions(w)[1]
@@ -411,6 +432,35 @@ def exercise(manager, kind=None):
                 check_size("long-label", 458, 100)
                 s.move(1000, 500)
                 s.button(3, False)
+                return
+            if kind == "aspect":
+                a = probe("aspect", 200, 200)
+                def pick(first=False):
+                    s.move(940, 160)
+                    s.button(3, True)
+                    if first:
+                        s.move(940, 176)
+                    s.button(3, False)
+                    s.click(3, 250, 225)
+                pick(True)
+                s.drag(3, 200, 200, 313, 115)
+                # The reference enforces the grid but ignores PAspect.
+                assert dimensions(a) == ([204, 204, 300, 105], True), dimensions(a)
+                pick()
+                s.move(700, 250)
+                s.button(3, True)
+                s.move(850, 520)
+                s.button(1, True)
+                s.button(3, False)
+                s.click(5, 850, 520)
+                s.button(1, False)
+                time.sleep(.25)
+                # The wheel must not change desktops while button 1 remains down.
+                assert dimensions(a) == ([204, 204, 300, 105], True), dimensions(a)
+                s.click(4, 850, 520)
+                pick()
+                s.drag(3, 540, 600, -115, -341)
+                assert dimensions(a) == ([436, 356, 100, 240], True), dimensions(a)
                 return
             if kind == "reshape":
                 a = probe("limited", 250, 180)
@@ -624,5 +674,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
+    for kind in sys.argv[2:] or ("aspect", "ChordTerm", "AbortTerm", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)

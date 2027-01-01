@@ -126,6 +126,15 @@ reference was plan9port at `5eb5c9fa`.
   maximum size 330×240. The reference produced 280×195, 330×240 and
   100×60. The previous port gave 288×203, 418×271 and 106×64. The
   updated port follows the reference for all three gestures.
+* The `aspect`, `ChordTerm` and `AbortTerm` cases in `tests/rio-hints.py`
+  exercise sweep cancellation. Both managers already ignored a fixed
+  4:3 aspect hint and applied the resize grid and limits, producing
+  300×105 and 100×240. A second button cancels Reshape. Zig previously
+  let a wheel tick change desktops before the remaining button came up.
+  Both now consume input until the last release. For New, button 1
+  before a sweep discards the terminal, but pressing it during a valid
+  sweep keeps the rectangle reached at that press. C placed the
+  terminal at (254,154) with a 300×105 body. Zig previously discarded it.
 * The `reshape` probe in `tests/rio-hints.py` picks a client by
   pressing on one child control, crossing another window and releasing
   on a second control of the original client. Both managers already

@@ -127,6 +127,7 @@ const Manager = struct {
     pending: ?Action = null,
     target: u32 = 0,
     drag: ?Drag = null,
+    chord_end: ?Point = null,
     frame: Frame = .{},
     terminal_hints: Drag.Hints = .{},
     restarting: bool = false,
@@ -240,6 +241,7 @@ const Manager = struct {
     fn cancel(m: *Manager) !void {
         try m.w.request(27, 0, &.{0}, "");
         m.pending = null;
+        m.chord_end = null;
         if (m.drag) |*drag| try drag.erase(m.w);
         m.drag = null;
         m.target = 0;
@@ -273,6 +275,16 @@ const Manager = struct {
         }
         const action = m.pending orelse return;
         const id = m.target;
+        const endpoint = m.chord_end;
+        if (endpoint != null) {
+            if (@popCount(state & 0x1f00) > 1) return;
+            // sweepdrag rejects another button only for an initialized
+            // client. A terminal already being swept keeps its last size.
+            if (action != .new or m.drag == null) {
+                if (action == .new) try m.killClient(id);
+                return m.cancel();
+            }
+        }
         const drag = m.drag orelse {
             // selectwin commits a pick only on release in the same client.
             if (button != 3 or id == 0 or id != child) return m.cancel();
@@ -287,13 +299,13 @@ const Manager = struct {
             return;
         };
         try m.cancel();
-        if (button != drag.button) {
+        if (endpoint == null and button != drag.button) {
             if (action == .new) try m.killClient(id);
             return;
         }
         // A menu sweep includes both frame edges even if the client
         // had previously requested a borderless full-screen rectangle.
-        var r = drag.rect(p);
+        var r = drag.rect(endpoint orelse p);
         if (drag.original) |original| {
             if (std.meta.eql(original, r)) return m.focus(id, true);
         }
@@ -314,11 +326,14 @@ const Manager = struct {
         }
     }
     fn press(m: *Manager, button: u8, target: u32, child: u32, p: Point, modifiers: u16) !void {
-        if (m.menu.n != 0) return;
+        if (m.menu.n != 0 or m.chord_end != null) return;
         if (m.pending) |action| {
             if (button != 3 or m.drag != null) {
-                if (action == .new) try m.killClient(m.target);
-                return m.cancel();
+                // ungrab in grab.c drains every button before returning.
+                // Remove the outline now and ignore motion while waiting.
+                m.chord_end = p;
+                if (m.drag) |*drag| try drag.erase(m.w);
+                return;
             }
             if (action == .new or (action == .reshape and m.target != 0)) {
                 try m.w.request(30, 0, &.{ m.w.id + 14, 0, 0x200c }, "");
@@ -866,7 +881,7 @@ const Manager = struct {
                         if (m.menu.n != 0) {
                             try m.menu.motion(p.x, p.y);
                         } else if (m.drag) |*drag| {
-                            try drag.motion(m.w, p);
+                            if (m.chord_end == null) try drag.motion(m.w, p);
                         } else if (m.pending == null) {
                             if (m.find(m.frame.owner(m.w, target))) |i| {
                                 if (m.clients.items[i].outer) |r| try m.frame.motion(m.w, target, r, p);
