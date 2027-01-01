@@ -19,13 +19,6 @@ const Context = struct {
     file: Str = "",
     dir: Str = "",
     groups: [10]Str = @splat(""),
-    fn drop(c: *Context, key: Str) bool {
-        for (c.msg.attrs.items, 0..) |attr, i| if (eq(attr.name, key)) {
-            _ = c.msg.attrs.orderedRemove(i);
-            return true;
-        };
-        return false;
-    }
     fn get(c: *const Context, key: Str) ?Str {
         if (eq(key, "src")) return c.msg.src;
         if (eq(key, "dst")) return c.msg.dst;
@@ -241,7 +234,7 @@ pub const Rules = struct {
             return true;
         }
         if (eq(t.field, "attr")) {
-            if (eq(t.op, "add")) try c.msg.addAttrs(a, arg) else if (eq(t.op, "delete")) return c.drop(arg) else return false;
+            if (eq(t.op, "add")) try c.msg.addAttrs(a, arg) else if (eq(t.op, "delete")) return c.msg.delAttr(arg) else return false;
             return true;
         }
         return false;
@@ -282,7 +275,7 @@ pub const Rules = struct {
                 if (!try r.apply(a, &c, t)) break;
             } else {
                 if (c.msg.dst.len == 0) c.msg.dst = rule.port;
-                if (c.consumed) _ = c.drop("click");
+                if (c.consumed) _ = c.msg.delAttr("click");
                 if (c.click) |span| c.msg.data = c.msg.data[span.start..span.end];
                 for (rule.actions.items) |action| {
                     if (!eq(action.op, "to")) return .{ .context = c, .command = action.value, .hold = eq(action.op, "client") };

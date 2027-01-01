@@ -303,7 +303,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libmp` | 38 | Partial (signed and unsigned conversion, byte order, base 10, 16, 32 and 64, basic arithmetic, comparisons and shifts. Low-level vector APIs, number theory and other routines pending) |
 | `src/libmux` | 6 | Partial (synchronous and polled tagged RPCs, cancellation and EOF. Dedicated I/O workers pending) |
 | `src/libndb` | 23 | Partial (tuple parser, relative includes, lookup, subnet inheritance, index writer. Linear scans, no DNS resolver or index reader) |
-| `src/libplumb` | 5 | Partial (message framing and attributes) |
+| `src/libplumb` | 5 | Partial (owned exact and partial message decoding, stream framing, binary payloads, lib9 lengths, attribute append, lookup, deletion, quoting and 4096-byte limits compared with libplumb on OpenBSD. Incomplete headers safely report zero missing payload bytes. Event and fid APIs and other native targets pending) |
 | `src/libregexp` | 16 | Partial (UTF-8 and rune search, streaming UTF-8 substitution and bounded rune substitution) |
 | `src/libsec` | 65 | Partial (PEM block and chain extraction, readcert and readcertchain, MD5, SHA-1 and SHA-2 checksums using Zig standard library states. SHA-384 and SHA-512 match hashlib but differ from the installed OpenBSD reference on the 193-byte fixture. Certificate validation and the remaining library APIs pending) |
 | `src/libsunrpc` | 17 | Partial (XDR, RPC v2 envelopes, Unix identities, port mappings, read-only NFSv3 and MOUNTv3 dispatch) |
