@@ -22,6 +22,7 @@ constants: [2]?Image = .{ null, null },
 quarter_mask: ?Image = null,
 dpi: i32 = 100,
 fonts: std.DoublyLinkedList = .{},
+subfont_cache: TextFont.LocalFont.SubfontCache = .{},
 default_font: ?*TextFont = null,
 clicks: ?VisibleClicks = null,
 window: ?struct { base: Image, stack: Screen, image: Image } = null,
@@ -1036,6 +1037,7 @@ pub const TextFont = struct {
     }
 
     fn releaseCache(f: *TextFont, closing: bool) void {
+        f.display.subfont_cache.forget(f.font);
         if (f.cache) |*c| {
             // Closing the connection drops all server images at once.
             if (closing) f.display.a.free(c.widths) else c.deinit();
@@ -1147,7 +1149,11 @@ pub const TextFont = struct {
                     continue;
                 }
                 if (entry.age == f.age) break;
-                const glyph = try f.font.glyph(rune.value) orelse {
+                // C cachechars returns the current batch before loading
+                // a new subfont. The foreground restarts on the next draw.
+                const found = try f.font.cachedGlyph(rune.value, &f.display.subfont_cache);
+                if (n != 0 and f.display.subfont_cache.loaded) break;
+                const glyph = found orelse {
                     input.advance(rune.width);
                     continue;
                 };

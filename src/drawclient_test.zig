@@ -711,13 +711,18 @@ fn checkCurves(d: *Display, reference: ?[]const u8, font_spec: ?[]const u8) !voi
         try t.expectEqual(pt(75, 40), try raised.string(dst, pt(3, 40), dst.r, "'Agj", tile_ink, null, .SoverD));
         const mixed = try d.openFont(try std.fmt.bufPrint(&path, "{s}.depth", .{spec}));
         defer mixed.deinit();
-        const runs = [_][]const u8{ "AAA", "ABA", "ACA", "ADA", "DBA" };
-        for (runs, [_]u8{ 1, 2, 4, 8, 8 }, 0..) |run, depth, i| {
+        const runs = [_][]const u8{ "AAA", "ABA", "ACA", "ADA", "DBA", "AEA", "AEA", "AFA", "AGA" };
+        for (runs, [_]u8{ 1, 2, 4, 8, 8, 8, 8, 8, 8 }, 0..) |run, depth, i| {
             const y = 1 + 4 * @as(i32, @intCast(i));
             try t.expectEqual(pt(107, y), try mixed.string(dst, pt(98, y), dst.r, run, tile_ink, null, .SoverD));
             try t.expectEqual(depth, draw.chantodepth(mixed.cache.?.image.chan));
             try t.expectEqual(3, mixed.cache.?.cell);
         }
+        const peer = try d.openFont(try std.fmt.bufPrint(&path, "{s}.depth", .{spec}));
+        defer peer.deinit();
+        try t.expectEqual(pt(3, 4), try peer.measure(.{ .utf8 = "E" }, 1));
+        _ = try mixed.string(dst, pt(98, 37), dst.r, "AHA", tile_ink, null, .SoverD);
+        _ = try mixed.string(dst, pt(98, 41), dst.r, "AIA", tile_ink, null, .SoverD);
     }
     var pixels = try mem.Image.init(t.allocator, dst.r, dst.chan);
     defer pixels.deinit();
