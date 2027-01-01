@@ -1259,6 +1259,39 @@ pub const File = struct {
 pub const vtfileopenroot = File.open;
 pub const vtfileclose = File.close;
 
+pub fn vtfilecreateroot(a: Alloc, client: *Client, psize: u32, dsize: u32, kind: u8, max_block: u32) !File {
+    return File.open(a, client, .{ .psize = psize, .dsize = dsize, .kind = kind }, max_block);
+}
+
+/// file.c's vtfilekill leaves an empty entry alone, but resets the type
+/// of any nonempty entry to data, including directories.
+pub fn vtfiletruncate(f: *File) void {
+    if (f.entry.size == 0) return;
+    f.entry.flags &= ~@as(u8, Entry.local);
+    f.entry.kind = data_type;
+    f.entry.size = 0;
+    f.entry.link = empty;
+    f.cached = @splat(null);
+}
+
+/// Install the resized snapshot after all writes and cache growth succeed.
+/// Use the allocator passed to vtfileopenroot or vtfilecreateroot.
+pub fn vtfilesetsize(f: *File, a: Alloc, size: u64) !void {
+    if (size == 0) return vtfiletruncate(f);
+    if (size > (@as(u64, 1) << 31) * f.entry.dsize) return error.FileTooBig;
+    if (size == f.entry.size) return;
+    const e = try f.resize(a, size);
+    const need = @as(u64, e.psize) * (e.kind & 7) + e.dsize;
+    if (need > f.blocks.len)
+        f.blocks = try a.realloc(f.blocks, std.math.cast(usize, need) orelse return error.FileTooBig);
+    f.entry = e;
+    f.cached = @splat(null);
+}
+
+pub fn vtfilesetdirsize(f: *File, a: Alloc, count: u32) !void {
+    return vtfilesetsize(f, a, f.dirOffset(count));
+}
+
 pub fn vtfilegetentry(f: *const File) Entry {
     return f.entry;
 }
@@ -1470,6 +1503,35 @@ pub fn writeFile(a: Alloc, c: *Client, in: *Io.Reader, base: u8, psize: u32, dsi
         if (n < dsize) break;
     }
     return b.finish();
+}
+
+test "Venti file resize grows the read cache and truncates a live directory" {
+    const t = std.testing;
+    var in = Io.Reader.fixed("");
+    var out = Io.Writer.fixed(&.{});
+    var client = Client{ .in = &in, .out = &out };
+    var f = try vtfilecreateroot(t.allocator, &client, 256, 256, dir_type, 256);
+    defer vtfileclose(&f, t.allocator);
+    vtfiletruncate(&f);
+    try t.expectEqual(dir_type, f.entry.kind);
+    try vtfilesetdirsize(&f, t.allocator, 73);
+    try t.expectEqual(3112, vtfilegetsize(&f));
+    try t.expectEqual(73, vtfilegetdirsize(&f));
+    try t.expectEqual(dir_type + 2, f.entry.kind);
+    var buf: [40]u8 = undefined;
+    try t.expectEqual(40, try vtfileread(&f, &buf, 3072));
+    try t.expect(mem.allEqual(u8, &buf, 0));
+    const before = f.entry;
+    try t.expectError(error.FileTooBig, vtfilesetsize(&f, t.allocator, (1 << 39) + 1));
+    try t.expectEqualDeep(before, f.entry);
+    try vtfilesetdirsize(&f, t.allocator, 6);
+    try t.expectEqual(256, f.entry.size);
+    try t.expectEqual(dir_type, f.entry.kind);
+    f.entry.gen = 91;
+    f.entry.flags |= Entry.local | Entry.noarchive;
+    f.entry.link[0] = 1;
+    try vtfilesetsize(&f, t.allocator, 0);
+    try t.expectEqualDeep(Entry{ .psize = 256, .dsize = 256, .kind = data_type, .gen = 91, .flags = Entry.active | Entry.noarchive }, f.entry);
 }
 
 test "sparse multi-level Venti file reads span leaf boundaries without RPC" {

@@ -1,4 +1,4 @@
-"""Compare Venti file metadata and single-block reads without a server."""
+"""Compare Venti file metadata, resizing and single-block reads without a server."""
 import os
 from pathlib import Path
 import subprocess as sp
@@ -16,6 +16,7 @@ void threadmain(int argc, char **argv){
     int offsets[] = {-1,0,254,255,256,511,512,518,519,520};
     u32int blocks[] = {0,1,11,12,143,144,35831807,35831808};
     uchar buf[32], link[VtScoreSize];
+    int counts[]={0,1,5,6,7,11,12,13,73,6};
     int i,j,n;
     fmtinstall('V',vtscorefmt);
     e.psize = e.dsize = 256;
@@ -45,6 +46,24 @@ void threadmain(int argc, char **argv){
         vtfileunlock(f);
         vtfileclose(f);
     }
+    f = vtfilecreateroot(cache,256,256,VtDirType);
+    if(f==nil || vtfilelock(f,VtORDWR)<0) threadexitsall("create");
+    for(j=0;j<nelem(counts);j++){
+        if(vtfilesetdirsize(f,counts[j])<0 || vtfilegetentry(f,&got)<0)
+            threadexitsall("resize");
+        print("%llud %ud %ud\n",vtfilegetsize(f),vtfilegetdirsize(f),got.type);
+    }
+    print("%d\n",vtfilesetsize(f,((uvlong)1<<39)+1));
+    vtfileunlock(f);
+    vtfileclose(f);
+    e.flags = VtEntryActive|VtEntryLocal|VtEntryNoArchive;
+    f = vtfileopenroot(cache,&e);
+    if(f==nil || vtfilelock(f,VtORDWR)<0) threadexitsall("reopen");
+    if(vtfiletruncate(f)<0 || vtfilegetentry(f,&got)<0)
+        threadexitsall("truncate");
+    print("%lud %ud %ud %llud %V\n",got.gen,got.type,got.flags,got.size,got.score);
+    vtfileunlock(f);
+    vtfileclose(f);
     vtcachefree(cache);
     threadexitsall(nil);
 }
@@ -86,6 +105,22 @@ pub fn main(init: std.process.Init) !void {
             }
         }
     }
+    var root=try vt.vtfilecreateroot(init.gpa,&client,256,256,vt.dir_type,256);
+    defer vt.vtfileclose(&root,init.gpa);
+    for ([_]u32{0,1,5,6,7,11,12,13,73,6}) |count| {
+        try vt.vtfilesetdirsize(&root,init.gpa,count);
+        try out.print("{d} {d} {d}\n",.{vt.vtfilegetsize(&root),vt.vtfilegetdirsize(&root),root.entry.kind});
+    }
+    const status:i32=if (vt.vtfilesetsize(&root,init.gpa,(1<<39)+1)) |_| 0 else |_| -1;
+    try out.print("{d}\n",.{status});
+    var local=try vt.vtfileopenroot(init.gpa,&client,.{
+        .psize=256,.dsize=256,.gen=91,.kind=vt.dir_type+2,.size=519,
+        .flags=vt.Entry.active|vt.Entry.local|vt.Entry.noarchive,
+    },256);
+    defer vt.vtfileclose(&local,init.gpa);
+    vt.vtfiletruncate(&local);
+    const truncated=vt.vtfilegetentry(&local);
+    try out.print("{d} {d} {d} {d} {x}\n",.{truncated.gen,truncated.kind,truncated.flags,truncated.size,&truncated.link});
     try std.Io.File.stdout().writeStreamingAll(init.io,out.buffered());
 }
 """
@@ -103,4 +138,4 @@ with tempfile.TemporaryDirectory() as name:
     expected = sp.check_output([tmp / "check"], cwd=tmp, timeout=5)
     got = sp.check_output([tmp / "probe"], cwd=tmp, timeout=5)
     assert got == expected, (got, expected)
-    print("Venti file metadata, block scores and partial reads match")
+    print("Venti file metadata, resizing, truncation, block scores and partial reads match")
