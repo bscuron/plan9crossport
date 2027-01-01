@@ -230,6 +230,7 @@ const Text = struct {
             // even when completing an earlier line above the host prompt.
             t.cursor += runes.items.len;
             if (here < t.last_input) t.last_input += runes.items.len;
+            t.adjustViewport(here, here, runes.items.len);
             t.trim(here, boundary);
         }
         t.anchor = 0;
@@ -351,18 +352,21 @@ const Text = struct {
             t.output.items.len + (t.last_input - boundary)
         else
             @min(t.last_input, t.output.items.len);
-        if (t.visible_start > inserted_at) {
-            // wdelete pins a page inside erased output to the deletion
-            // point. A page in pending input instead moves with that input.
-            t.visible_start = if (t.visible_start > boundary)
-                t.output.items.len + (t.visible_start - boundary)
-            else
-                inserted_at;
-            t.origin = t.visible_start;
-        }
+        t.adjustViewport(inserted_at, boundary, t.output.items.len - inserted_at);
         if (t.output.items.len > inserted_at) t.trim(inserted_at, inserted_at);
         t.anchor = @min(t.anchor, t.len());
         t.end = @min(t.end, t.len());
+    }
+    // wdelete preserves the first visible rune unless the deletion
+    // reaches it. In that case the page starts at the cut. A following
+    // winsert moves the page only when strictly before its new origin.
+    fn adjustViewport(t: *Text, begin: usize, stop: usize, inserted: usize) void {
+        if (t.visible_start <= begin) return;
+        t.visible_start = if (t.visible_start <= stop)
+            begin
+        else
+            t.visible_start - (stop - begin) + inserted;
+        t.origin = t.visible_start;
     }
     fn trim(t: *Text, at: usize, boundary: usize) void {
         const dropped = t.history.discard(t.len(), at, t.visible_start, boundary);
@@ -381,6 +385,7 @@ const Text = struct {
         const boundary = t.output.items.len;
         if (stop > boundary) t.input.replaceRangeAssumeCapacity(begin -| boundary, stop - @max(begin, boundary), &.{});
         if (begin < boundary) t.output.replaceRangeAssumeCapacity(begin, @min(stop, boundary) - begin, &.{});
+        t.adjustViewport(begin, stop, 0);
         t.last_input -= @min(stop, t.last_input) -| begin;
         t.cursor = begin;
     }
@@ -441,6 +446,7 @@ const Text = struct {
         }
         const boundary = t.output.items.len;
         t.input.replaceRangeAssumeCapacity(0, n, &.{});
+        t.adjustViewport(boundary, boundary + n, 0);
         for ([_]*usize{ &t.cursor, &t.anchor, &t.end, &t.last_input }) |pos| {
             if (pos.* > boundary) pos.* = @max(boundary, pos.* -| n);
         }
@@ -450,6 +456,7 @@ const Text = struct {
         if (t.cursor < boundary) {
             try t.output.insertSlice(t.a, t.cursor, chars);
         } else try t.input.insertSlice(t.a, t.cursor - boundary, chars);
+        t.adjustViewport(t.cursor, t.cursor, chars.len);
         if (t.cursor < t.last_input) t.last_input += chars.len;
         t.cursor += chars.len;
         if (chars.len != 0) t.trim(t.cursor - chars.len, boundary);
@@ -1926,6 +1933,41 @@ test "9term only follows visible host output, leaving space after the last row" 
     try grid.layout(&text);
     try t.expectEqual(299, grid.first);
     try t.expect(grid.visible(text.output.items.len));
+}
+
+test "9term cuts preserve the visible rune or pin the viewport to the deletion" {
+    const t = std.testing;
+    const Case = struct { begin: usize, stop: usize, origin: usize, boundary: usize, page: Str };
+    for ([_]Case{
+        .{ .begin = 1, .stop = 4, .origin = 3, .boundary = 5, .page = "ghijklmnop" },
+        .{ .begin = 2, .stop = 6, .origin = 2, .boundary = 4, .page = "ghijklmnop" },
+        .{ .begin = 3, .stop = 10, .origin = 3, .boundary = 3, .page = "klmnop" },
+        .{ .begin = 6, .stop = 9, .origin = 6, .boundary = 6, .page = "jklmnop" },
+        .{ .begin = 7, .stop = 10, .origin = 6, .boundary = 7, .page = "gklmnop" },
+        .{ .begin = 0, .stop = 16, .origin = 0, .boundary = 0, .page = "" },
+    }) |case| {
+        var text = Text{ .a = t.allocator };
+        defer text.deinit();
+        try text.receive("abcdefgh");
+        for ("ijklmnop") |ch| try text.insert(ch);
+        var grid = Grid{ .a = t.allocator, .rows = 2, .cols = 3, .tab = 8, .cw = 8, .lh = 15 };
+        defer grid.lines.deinit(t.allocator);
+        text.origin = 6;
+        try grid.layout(&text);
+        text.anchor = case.stop;
+        text.end = case.begin;
+        text.cut();
+        try grid.layout(&text);
+        try t.expectEqual(case.begin, text.cursor);
+        try t.expectEqual(case.boundary, text.output.items.len);
+        try t.expectEqual(case.origin, text.visible_start);
+        const page = try text.encode(text.visible_start, text.len());
+        defer t.allocator.free(page);
+        try t.expectEqualStrings(case.page, page);
+        try text.insert('X');
+        try grid.layout(&text);
+        try t.expectEqual(case.origin + @as(usize, @intFromBool(case.begin < case.origin)), text.visible_start);
+    }
 }
 
 test "9term history trims only before the visible origin and host boundary" {
