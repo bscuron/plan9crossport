@@ -7441,7 +7441,12 @@ const View = struct {
             // without a button change must not restart a reversed chord.
             if (!buttons_changed) return;
             return v.mouseChord(m.buttons);
-        } else if (v.chord_op != 0) return;
+        } else if (v.chord) {
+            // textselect owns the selection until every button is up.
+            // Undo clears chord_op, but a held B2 or B3 can still be
+            // joined by B1 again to edit the restored range.
+            return;
+        }
         if (pressed & 24 != 0) {
             // A wheel changes the button mask, ending frselect. Ignore
             // subsequent motion until release, while still allowing chords.
@@ -7458,7 +7463,7 @@ const View = struct {
         }
         // frselect keeps the original tag but uses the actual pointer
         // position, including rows above and below its frame.
-        if (!v.chord and v.tagging and m.buttons & 1 != 0) {
+        if (v.tagging and m.buttons & 1 != 0) {
             const owner = v.activeWindow();
             if (v.header) |index| {
                 const band: Band = if (index == 0) .row else .column;
@@ -7470,7 +7475,6 @@ const View = struct {
         }
         if (m.buttons & 1 == 0) v.anchor = null;
         if (m.buttons == 0) v.chord = false;
-        if (v.chord) return;
         // Independent execute/look sweeps leave textselect's click pending.
         // A chord with button 1 cancels it in mouseChord.
         if (pressed & ~@as(u32, 7) != 0) v.last_click = null;
@@ -8565,6 +8569,23 @@ test "Acme chord changes follow the held buttons, including releases and modifie
     try v.mouse(.{ .buttons = 0, .x = 190, .y = y, .time = 8 });
     try t.expect(v.sweep == null);
     try t.expectEqual(0, h.active_commands);
+
+    // Undo Paste with B2, then lift B1 and B3. B2 is still down, so
+    // pressing B1 again cuts the restored selection in the same gesture.
+    try w.replace(&h, zero, "bravo");
+    try v.mouse(.{ .buttons = 1, .x = View.gutter, .y = y, .time = 1000 });
+    try v.mouse(.{ .buttons = 1, .x = 200, .y = y, .time = 1001 });
+    try v.mouse(.{ .buttons = 5, .x = 200, .y = y, .time = 1002 });
+    try t.expectEqualStrings("word", w.doc.body.items);
+    for ([_]u32{ 7, 6, 2 }, 0..) |buttons, j|
+        try v.mouse(.{ .buttons = buttons, .x = 200, .y = y, .time = @intCast(1003 + j) });
+    try t.expectEqualStrings("bravo", w.doc.body.items);
+    try t.expectEqual(Range{ .start = 0, .end = 5 }, w.dot);
+    for ([_]u32{ 3, 2, 0 }, 0..) |buttons, j|
+        try v.mouse(.{ .buttons = buttons, .x = 200, .y = y, .time = @intCast(1006 + j) });
+    try t.expectEqualStrings("", w.doc.body.items);
+    try t.expectEqualStrings("bravo", try v.clip.read(a));
+    try t.expect(v.sweep == null and v.anchor == null and !v.chord);
 }
 
 test "Acme double-click rechecks a collapsed drag at the expansion start on release" {
