@@ -248,6 +248,7 @@ const Window = struct {
     const Change = struct {
         at: usize,
         continued: bool = false,
+        modified: bool,
         edit_group: u64 = 0,
         rename: bool = false,
         name_stamp: ?DiskState = null,
@@ -288,7 +289,7 @@ const Window = struct {
         if (d.changes.items[i].before.len == 0 or d.changes.items[i].after.items.len == 0) return;
         try d.changes.ensureUnusedCapacity(a, 1);
         const cut = &d.changes.items[i];
-        d.changes.appendAssumeCapacity(.{ .at = cut.at, .before = "", .after = cut.after });
+        d.changes.appendAssumeCapacity(.{ .at = cut.at, .before = "", .after = cut.after, .modified = true });
         cut.after = .empty;
         d.revision += 1;
     }
@@ -319,9 +320,11 @@ const Window = struct {
                 c.after.shrinkRetainingCapacity(retained);
                 c.after.appendSliceAssumeCapacity(data);
                 if (c.after.items.len == 0 and c.before.len == 0) {
-                    d.changes.pop().?.free(h.a);
+                    const removed = d.changes.pop().?;
+                    removed.free(h.a);
                     d.revision -= 1;
-                    d.setDirty(d.saved_revision != d.revision);
+                    d.dirty = removed.modified;
+                    for (d.views.items) |view| view.dirty = view.put_revision != d.revision;
                 }
                 if (start > where.start) try w.replace(h, .{ .start = where.start, .end = start }, "");
                 return;
@@ -339,8 +342,9 @@ const Window = struct {
         const new = try h.a.dupe(u8, data);
         errdefer h.a.free(new);
         try w.doc.changes.ensureUnusedCapacity(h.a, 1);
+        const was_modified = w.doc.dirty;
         try w.editPair(h, where, new, remove, insert);
-        w.recordChange(h, where.start, old, new, false);
+        w.recordChange(h, where.start, old, new, false, was_modified);
     }
     fn changeName(w: *Window, h: *Host, name: Str) !void {
         if (eq(name, w.tag.items[0..w.name_len])) return;
@@ -352,7 +356,7 @@ const Window = struct {
         const stamp = w.doc.stamp;
         try w.renameFrom(h.a, new, h);
         w.join_next = false;
-        w.recordChange(h, 0, old, new, true);
+        w.recordChange(h, 0, old, new, true, w.doc.dirty);
         w.doc.changes.items[w.doc.revision - 1].name_stamp = stamp;
     }
     fn discardRedo(w: *Window, a: Alloc) void {
@@ -364,12 +368,12 @@ const Window = struct {
         };
         while (w.doc.changes.items.len > w.doc.revision) w.doc.changes.pop().?.free(a);
     }
-    fn recordChange(w: *Window, h: *Host, at: usize, old: Str, new: []u8, is_name: bool) void {
+    fn recordChange(w: *Window, h: *Host, at: usize, old: Str, new: []u8, is_name: bool, was_modified: bool) void {
         w.discardRedo(h.a);
         w.doc.pending_mark = .none;
         const continued = w.join_next and w.doc.revision > 0 and w.doc.saved_revision != w.doc.revision;
         w.join_next = false;
-        w.doc.changes.appendAssumeCapacity(.{ .at = at, .before = old, .after = Buffer.fromOwnedSlice(new), .continued = continued, .rename = is_name });
+        w.doc.changes.appendAssumeCapacity(.{ .at = at, .before = old, .after = Buffer.fromOwnedSlice(new), .continued = continued, .rename = is_name, .modified = was_modified });
         w.doc.revision += 1;
     }
     fn historyGroup(w: *Window, redo: bool) u64 {
@@ -397,14 +401,16 @@ const Window = struct {
     fn historyOne(w: *Window, h: *Host, redo: bool) !void {
         w.join_next = false;
         while (if (redo) w.doc.revision < w.doc.changes.items.len else w.doc.revision != 0) {
-            const c = w.doc.changes.items[if (redo) w.doc.revision else w.doc.revision - 1];
+            const index = if (redo) w.doc.revision else w.doc.revision - 1;
+            const c = w.doc.changes.items[index];
+            const was_modified = w.doc.dirty;
             const from = if (redo) c.before else c.after.items;
             const to = if (redo) c.after.items else c.before;
             if (c.rename) {
                 const previous_stamp = w.doc.stamp;
                 try w.renameFrom(h.a, to, h);
                 w.doc.stamp = c.name_stamp;
-                w.doc.changes.items[if (redo) w.doc.revision else w.doc.revision - 1].name_stamp = previous_stamp;
+                w.doc.changes.items[index].name_stamp = previous_stamp;
             } else {
                 try w.editFrom(h, .{ .start = c.at, .end = c.at + from.len }, to, h.event_origin);
                 w.dot = .{ .start = c.at, .end = c.at + to.len };
@@ -412,7 +418,8 @@ const Window = struct {
             w.doc.revision = if (redo) w.doc.revision + 1 else w.doc.revision - 1;
             // fileundo restores File.mod. winundo independently
             // compares each view's putseq with the restored sequence.
-            w.doc.dirty = w.doc.saved_revision != w.doc.revision;
+            w.doc.changes.items[index].modified = was_modified;
+            w.doc.dirty = c.modified;
             for (w.doc.views.items) |view| view.dirty = view.put_revision != w.doc.revision;
             if (if (redo) w.doc.revision == w.doc.changes.items.len or !w.doc.changes.items[w.doc.revision].continued else !c.continued) break;
         }
@@ -838,7 +845,10 @@ const Window = struct {
             // Get resets the shared text even for a missing file.
             // Retain the previous bytes as one recoverable change.
             const same = try w.sameFileName(h, name);
+            const had_text = w.doc.body.items.len != 0;
             try w.replace(h, .{ .start = 0, .end = w.doc.body.items.len }, "");
+            // Undo recovers a missing file as unsaved text.
+            if (same and had_text) w.doc.changes.items[w.doc.revision - 1].modified = true;
             // The deletion already reset dot and origin. Like a
             // successful Get, leave each 9P address at its rune offset.
             for (w.doc.views.items) |peer| {
@@ -1170,7 +1180,7 @@ const Window = struct {
                 change.after = .fromOwnedSlice(replacement.?);
             } else {
                 w.join_next = false;
-                w.recordChange(h, 0, old.?, replacement.?, true);
+                w.recordChange(h, 0, old.?, replacement.?, true, w.doc.dirty);
                 w.doc.changes.items[w.doc.revision - 1].name_stamp = w.doc.stamp;
             }
             w.doc.stamp = null;
@@ -6217,7 +6227,7 @@ const View = struct {
             if (pending and edits_text and w.doc.revision == 0 and w.doc.changes.items.len == 0) {
                 const a = v.host.a;
                 try w.doc.changes.ensureUnusedCapacity(a, 1);
-                w.recordChange(v.host, cache_start, "", try a.dupe(u8, text[cache_start..dot.start]), false);
+                w.recordChange(v.host, cache_start, "", try a.dupe(u8, text[cache_start..dot.start]), false, w.doc.dirty);
             }
             try v.bodyKey(w, k, pending);
             if (w.doc.generation != generation) {
@@ -12505,7 +12515,43 @@ test "Putall commits pending typing even before the dirty flag is set" {
     try t.expect(!w.modified());
     try v.key(26);
     try t.expectEqualStrings("disk", w.doc.body.items);
-    try t.expect(w.modified());
+    try t.expect(!w.modified() and w.dirty);
+}
+
+test "Putall uses the shared modified flag restored by Undo across Zerox views" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "file" });
+    defer a.free(path);
+    for ([_]bool{ false, true }) |saved| {
+        var h = Host{ .a = a, .io = t.io, .user = "test" };
+        defer h.deinit();
+        var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "disk" });
+        const w = try h.create(path);
+        try w.getFile(&h);
+        const peer = try h.zerox(w);
+        try w.write(&h, .body, "a");
+        if (saved) {
+            try peer.control(&h, "put");
+        } else {
+            try w.control(&h, "clean");
+            try peer.control(&h, "dirty");
+            try peer.write(&h, .body, "b");
+        }
+        try w.history(&h, false);
+        try t.expectEqual(saved, w.dirty);
+        try t.expectEqual(saved, peer.dirty);
+        try t.expectEqual(!saved, w.modified());
+        try v.execute(peer, "Putall");
+        var buf: [64]u8 = undefined;
+        try t.expectEqualStrings("diska", try tmp.dir.readFile(t.io, "file", &buf));
+        try t.expectEqualStrings(if (saved) "disk" else "diska", w.doc.body.items);
+        try peer.history(&h, true);
+        try t.expectEqual(!saved, peer.modified());
+    }
 }
 
 test "Putall skips absent, guide and event-client files and cannot acknowledge its own warning" {
@@ -13046,7 +13092,7 @@ test "Acme autoindent Put trims spaces and tabs as one undo group and keeps line
     try t.expect(!w.doc.dirty);
     try w.history(&h, false);
     try t.expectEqualStrings(original, w.doc.body.items);
-    try t.expect(w.doc.dirty);
+    try t.expect(!w.modified() and w.dirty);
     w.indent = false;
     try w.putFile(&h);
     var buf: [64]u8 = undefined;
