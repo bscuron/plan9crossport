@@ -23,14 +23,18 @@ const Client = struct {
     hints: Drag.Hints = .{},
     outer: ?X.Rect = null,
     activation: u64 = 0,
-    hidden: bool = false,
     hold: bool = false,
     protocols: Protocols = .{},
-    withdrawn: bool = false,
     remapped: bool = false,
     unmaps: usize = 0,
-    fn visible(c: Client, desktop: u8) bool {
-        return !c.withdrawn and !c.hidden and c.desktop == desktop;
+    // A client remapped from WithdrawnState can be visible on a
+    // different desktop until the next switch_to.
+    state: enum { mapped, hidden, off_desktop, withdrawn } = .mapped,
+    // Query.property reads at most 100 32-bit words. Keep the label for
+    // unhidec diagnostics even if DestroyNotify has invalidated the ID.
+    desktop_label: [401]u8 = @splat(0),
+    fn notHidden(c: *const Client) void {
+        std.debug.print("rio: unhidec: not hidden: {s}(0x{x})\n", .{ std.mem.sliceTo(&c.desktop_label, 0), c.id });
     }
 };
 const Atoms = struct {
@@ -108,19 +112,30 @@ const Manager = struct {
     terminal_hints: Drag.Hints = .{},
     restarting: bool = false,
     tabcode: u8 = 0,
+    fn labelFor(m: *Manager, id: u32) !Str {
+        var label = try m.q.property(id, 37);
+        if (label.len == 0) label = try m.q.property(id, 39);
+        if (label.len == 0) {
+            const class = try m.q.property(id, 67);
+            label = if (class.len > 1 and class[0] == 0) class[1..] else class;
+        }
+        const name = std.mem.sliceTo(std.mem.sliceTo(label, 0), ':');
+        return if (name.len > 0) name else "no label";
+    }
+    fn rememberLabel(m: *Manager, c: *Client) !void {
+        const label = m.labelFor(c.id) catch |err| switch (err) {
+            error.WindowGone => return,
+            else => return err,
+        };
+        @memcpy(c.desktop_label[0..label.len], label);
+        c.desktop_label[label.len] = 0;
+    }
     fn popup(m: *Manager, button: u8, p: Point) !void {
         m.menu.start(button, m.count);
         if (button == 2) m.menu.last[0] = m.desktop;
         if (button == 3) {
             for (m.history.items()) |id| {
-                var label = m.q.property(id, 37) catch continue;
-                if (label.len == 0) label = m.q.property(id, 39) catch continue;
-                if (label.len == 0) {
-                    const class = m.q.property(id, 67) catch continue;
-                    label = if (class.len > 1 and class[0] == 0) class[1..] else class;
-                }
-                const name = std.mem.sliceTo(std.mem.sliceTo(label, 0), ':');
-                m.menu.add(if (name.len > 0) name else "no label", .restore, id);
+                m.menu.add(m.labelFor(id) catch continue, .restore, id);
             }
         }
         try m.menu.open(p.x, p.y);
@@ -216,7 +231,7 @@ const Manager = struct {
                     for (m.screens) |*screen| {
                         const owner = &screen.manager;
                         if (owner.find(item.id)) |i| {
-                            if (owner.clients.items[i].hidden) try owner.activate(i);
+                            if (owner.clients.items[i].state == .hidden) try owner.activate(i);
                             break;
                         }
                     }
@@ -350,7 +365,7 @@ const Manager = struct {
     }
     fn find(m: *Manager, id: u32) ?usize {
         const i = m.findAny(id) orelse return null;
-        return if (m.clients.items[i].withdrawn) null else i;
+        return if (m.clients.items[i].state == .withdrawn) null else i;
     }
     fn findAny(m: *Manager, id: u32) ?usize {
         for (m.clients.items, 0..) |c, i| if (c.id == id) return i;
@@ -410,25 +425,25 @@ const Manager = struct {
             var i = list.len;
             while (i > 0) {
                 i -= 1;
-                if (!list[i].visible(m.desktop)) continue;
+                if (list[i].state != .mapped) continue;
                 const c = m.clients.orderedRemove(i);
                 m.clients.insertAssumeCapacity(0, c);
                 return m.w.request(12, 0, &.{ c.id, 64, 1 }, "");
             }
         } else {
             for (list) |c| {
-                if (c.visible(m.desktop) and c.id != m.focused) return m.focus(c.id, true);
+                if (c.state == .mapped and c.id != m.focused) return m.focus(c.id, true);
             }
         }
     }
-    fn fallback(m: *Manager) !void {
+    fn fallback(m: *Manager, switching: bool) !void {
         // Like client.c nofocus, skip clients that never held the focus.
         var previous: u32 = 0;
         var latest: u64 = 0;
         var owner = m;
         for (m.screens) |*screen| {
             for (screen.manager.clients.items) |c| {
-                if (c.activation <= latest or !c.visible(m.desktop)) continue;
+                if (c.activation <= latest or c.state != .mapped) continue;
                 owner = &screen.manager;
                 previous = c.id;
                 latest = c.activation;
@@ -436,7 +451,7 @@ const Manager = struct {
         }
         // nofocus deactivates current before calling active, which
         // deactivates it again when there is a client to revert to.
-        if (previous != 0 and m.focused != 0) try m.focusProtocol(m.focused, false);
+        if (!switching and previous != 0 and m.focused != 0) try m.focusProtocol(m.focused, false);
         try owner.focus(previous, false);
     }
     fn setState(m: *Manager, id: u32, value: u32) !void {
@@ -455,7 +470,15 @@ const Manager = struct {
     fn show(m: *Manager, c: *Client, visible: bool) !void {
         try m.setState(c.id, if (visible) 1 else 3);
         if (!visible and m.frame.client == c.id) try m.frame.hide(m.w);
-        if (!visible) c.unmaps += 1;
+        if (visible) {
+            c.state = .mapped;
+        } else {
+            if (c.state != .hidden) {
+                c.state = .off_desktop;
+                try m.rememberLabel(c);
+            }
+            c.unmaps += 1;
+        }
         try m.w.request(if (visible) 8 else 10, 0, &.{c.id}, "");
     }
     fn changeDesktop(m: *Manager, desktop: u8) !void {
@@ -464,40 +487,52 @@ const Manager = struct {
         for (m.screens) |*screen| {
             const peer = &screen.manager;
             for (peer.clients.items) |*c| {
-                if (c.visible(peer.desktop) == c.visible(desktop)) continue;
+                switch (c.state) {
+                    .hidden, .withdrawn => continue,
+                    .mapped => if (c.desktop == desktop) continue,
+                    .off_desktop => if (c.desktop != desktop) continue,
+                }
                 // switch_to saves one current client on the old desktop.
                 // Other entries leave the revert chain when unmapped.
-                if (c.visible(peer.desktop) and c.id != peer.focused) c.activation = 0;
-                try peer.show(c, c.visible(desktop));
+                if (c.state == .mapped and c.id != peer.focused) c.activation = 0;
+                try peer.show(c, c.desktop == desktop);
             }
             peer.desktop = desktop;
             try peer.property(peer.atoms.current, 6, desktop);
         }
-        try m.fallback();
+        try m.fallback(true);
     }
     fn hide(m: *Manager, i: usize) !void {
         const c = &m.clients.items[i];
-        if (!c.visible(m.desktop)) return;
+        if (c.state != .mapped) return;
         if (!m.history.push(c.id)) return;
-        c.hidden = true;
+        c.state = .hidden;
         try m.show(c, false);
-        if (c.id == m.focused) try m.fallback();
+        if (c.id == m.focused) try m.fallback(false);
     }
     fn activate(m: *Manager, i: usize) !void {
         const c = &m.clients.items[i];
-        if (!c.visible(m.desktop)) {
+        if (c.state != .mapped) {
             c.desktop = m.desktop;
             m.history.remove(c.id);
-            c.hidden = false;
             try m.show(c, true);
         }
         try m.focus(c.id, true);
     }
     fn manage(m: *Manager, id: u32, already: bool, placement: ?X.Rect) !void {
-        if (m.find(id)) |i| return m.activate(i);
+        if (m.find(id)) |i| {
+            // MapRequest on an iconic client uses unhidec. Only explicit
+            // hides are on its list. EWMH activation still moves clients.
+            const c = &m.clients.items[i];
+            if (c.state == .off_desktop) return c.notHidden();
+            return m.activate(i);
+        }
         const attr = try m.q.attributes(id);
         if (attr[27] != 0 or X.half(&attr, 12) != 1) return;
-        const prior = if (m.findAny(id)) |i| m.clients.orderedRemove(i).protocols else null;
+        const prior = if (m.findAny(id)) |i| blk: {
+            const c = m.clients.orderedRemove(i);
+            break :blk .{ .desktop = c.desktop, .protocols = c.protocols };
+        } else null;
         const net = m.atoms.net_state;
         const legacy = try m.q.ask(20, &.{ id, net, net, 0, 2 }, "");
         const state = if (legacy.msg[1] == 32 and legacy.data.len >= 4) legacy.data else try m.q.property(id, m.atoms.state);
@@ -506,7 +541,7 @@ const Manager = struct {
             break :blk hints.len >= 12 and X.word(hints, 8) == 3;
         };
         if (already and attr[26] != 2 and !iconic) return;
-        const protocols = prior orelse try m.getProtocols(id);
+        const protocols = if (prior) |c| c.protocols else try m.getProtocols(id);
         const transient_hint = try m.q.property(id, 68); // WM_TRANSIENT_FOR
         const parent = if (transient_hint.len >= 4) X.word(transient_hint, 0) else 0;
         const normal = try m.q.property(id, 40); // WM_NORMAL_HINTS
@@ -565,7 +600,7 @@ const Manager = struct {
         for (1..6) |button| try m.w.request(28, 0, &.{ id, 0x0100200c, 0, 0, 0x80000000 | @as(u32, @intCast(button)) }, "");
         try m.clients.append(m.a, .{
             .id = id,
-            .desktop = m.desktop,
+            .desktop = if (prior) |c| c.desktop else m.desktop,
             .border = border,
             .hints = if (placement != null) m.terminal_hints else Drag.Hints.parse(normal),
             .outer = if (thickness != 0) outer else null,
@@ -575,7 +610,7 @@ const Manager = struct {
         });
         if (iconic and m.history.push(id)) {
             const hidden = &m.clients.items[m.clients.items.len - 1];
-            hidden.hidden = true;
+            hidden.state = .hidden;
             if (attr[26] == 2) try m.show(hidden, false) else try m.setState(id, 3);
             return;
         }
@@ -587,7 +622,7 @@ const Manager = struct {
     fn forget(m: *Manager, id: u32, unmap: bool) !void {
         if (m.target == id and m.pending == .new) return m.cancel();
         const i = m.findAny(id) orelse return;
-        if (unmap and m.clients.items[i].withdrawn) return;
+        if (unmap and m.clients.items[i].state == .withdrawn) return;
         if (unmap and m.clients.items[i].unmaps > 0) {
             m.clients.items[i].unmaps -= 1;
             return;
@@ -595,11 +630,17 @@ const Manager = struct {
         if (m.frame.client == id) try m.frame.hide(m.w);
         if (m.target == id) try m.cancel();
         m.history.remove(id);
+        const client = &m.clients.items[i];
+        switch (client.state) {
+            .hidden => client.desktop = m.desktop,
+            .off_desktop => client.notHidden(),
+            else => {},
+        }
         if (unmap) {
             // WithdrawnState keeps the original protocol list until
             // DestroyNotify. A later MapRequest reuses the client.
             const c = &m.clients.items[i];
-            c.withdrawn = true;
+            c.state = .withdrawn;
             try m.w.request(6, 1, &.{id}, "");
             try m.w.request(2, 0, &.{ id, 1 << 11, 0 }, "");
             try m.w.request(29, 0, &.{ id, 0x8000 }, "");
@@ -609,7 +650,7 @@ const Manager = struct {
             } else try m.w.request(12, 0, &.{ id, 16, c.border }, "");
             try m.setState(id, 0);
         } else _ = m.clients.orderedRemove(i);
-        if (m.focused == id) try m.fallback();
+        if (m.focused == id) try m.fallback(false);
     }
     fn configure(m: *Manager, msg: Str) !void {
         const id = X.word(msg, 8);
@@ -651,9 +692,9 @@ const Manager = struct {
     fn cleanup(m: *Manager) !void {
         try m.cancel();
         for (m.clients.items) |c| {
-            if (c.withdrawn) continue;
-            const keep_hidden = m.restarting and c.hidden;
-            if (!keep_hidden and !c.visible(m.desktop)) try m.w.request(8, 0, &.{c.id}, "");
+            if (c.state == .withdrawn) continue;
+            const keep_hidden = m.restarting and c.state == .hidden;
+            if (!keep_hidden and c.state != .mapped) try m.w.request(8, 0, &.{c.id}, "");
             if (m.q.dimensions(c.id) catch null) |g| {
                 // Return the native border to the client's original outer
                 // origin. The next manager adopts that same origin.
@@ -720,7 +761,7 @@ const Manager = struct {
             9 => if (msg[1] == 4) { // FocusIn, NotifyNonlinearVirtual
                 const window = X.word(msg, 4);
                 if (window != m.focused) if (m.find(window)) |i| {
-                    if (m.clients.items[i].visible(m.desktop)) try m.focus(window, true);
+                    if (m.clients.items[i].state == .mapped) try m.focus(window, true);
                 };
             },
             17, 18 => try m.forget(id, msg[0] & 127 == 18),
@@ -739,6 +780,11 @@ const Manager = struct {
                     const next = Drag.Hints.parse(try m.q.property(window, 40));
                     m.clients.items[i].hints.step = next.step;
                     m.clients.items[i].hints.max = next.max;
+                }
+            } else if (id == 37 or id == 39) {
+                if (m.find(X.word(msg, 4))) |i| {
+                    const c = &m.clients.items[i];
+                    if (c.state == .off_desktop) try m.rememberLabel(c);
                 }
             } else if (id == m.atoms.hold) {
                 const window = X.word(msg, 4);
