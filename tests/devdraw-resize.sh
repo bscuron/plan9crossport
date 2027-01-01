@@ -151,6 +151,35 @@ void drawbase(void) {
     freeimage(base);
     freeimage(snapshot);
 }
+void freescreenbase(void) {
+    int outerid;
+    Image *base,*outer,*inner;
+    Screen *parent,*child;
+    base=allocimage(display,Rect(0,0,8,8),XRGB32,0,DBlack);
+    parent=allocscreen(base,display->black,0);
+    outer=allocwindow(parent,Rect(1,1,7,7),Refbackup,DWhite);
+    if(!outer)sysfatal("outer: %r");
+    child=allocscreen(outer,display->white,0);
+    if(!child)sysfatal("child: %r");
+    outerid=outer->id;
+    if(freeimage(outer)<0)sysfatal("free outer: %r");
+    sample(base,"outer retained");
+    /* Reuse the released ID for the child window itself. */
+    display->imageid=outerid-1;
+    inner=allocwindow(child,Rect(2,2,6,6),Refbackup,DBlack);
+    if(!inner || inner->id!=outerid)sysfatal("inner: %r");
+    sample(base,"inner allocated");
+    if(freescreen(child)<0)sysfatal("free child: %r");
+    draw(inner,Rect(2,2,4,6),display->white,nil,ZP);
+    sample(base,"inner drawn");
+    if(freeimage(inner)<0)sysfatal("free inner: %r");
+    sample(base,"outer gone");
+    if(freeimage(base)<0)sysfatal("free base: %r");
+    outer=allocwindow(parent,Rect(0,0,8,8),Refbackup,DWhite);
+    if(!outer)sysfatal("window after base release: %r");
+    sample(outer,"detached window");
+    if(freescreen(parent)<0 || freeimage(outer)<0)sysfatal("free parent: %r");
+}
 void main(int argc, char **argv) {
   Mouse m;
   Rectangle r;
@@ -174,6 +203,7 @@ void main(int argc, char **argv) {
   refreshwindows();
   fillwindows();
   drawbase();
+  freescreenbase();
   closedisplay(display);
   exits(nil);
 }
