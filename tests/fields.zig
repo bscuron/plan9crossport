@@ -862,3 +862,33 @@ test "lib9 fmtinstall can replace a length flag with a conversion" {
     try reg.print(&out, spec, &.{});
     try t.expectEqualStrings(a[0..@intCast(n)], out.buffered());
 }
+
+extern fn parseip([*]u8, Cstr) c_ulong;
+extern fn parseipmask([*]u8, Cstr) c_ulong;
+extern fn parseether([*]u8, Cstr) c_int;
+
+test "libip legacy words, omitted prefixes, embedded IPv4 and masks" {
+    for ([_]Cstr{
+        "",                      "10",           "10.1",        "10.2.3",         "172.16.42",              "192.0.2.3",        "1..2.3",
+        "0xC0.00.02.010",        "10.1.2.256",   "10.1.2.3/24", "0x1234",         "bad",                    "1:2:3",            "1:2:",
+        "::",                    "::1",          "1::2::3",     "2001:db8::abcd", "ffff:0:12345:1:2:3:4:5", "::ffff:192.0.2.7", "2001:db8::10.2",
+        "1:2:3:4:5:6:127.0.0.1", "::0xc0.0.2.1", "  +a:0X1:-2", "face:7tail",     "/0",                     "/-7",              "/010",
+        "/0x40",                 "/ 32suffix",   "/129",        "/999",           "/bad",                   "255.255.255.0",    "::ffff:255.255.255.0",
+    }) |s| {
+        var expected: [16]u8 = undefined;
+        _ = parseip(&expected, s);
+        try t.expectEqual(expected, try p9.ip.parseip(std.mem.span(s)));
+        _ = parseipmask(&expected, s);
+        try t.expectEqual(expected, try p9.ip.parseipmask(std.mem.span(s)));
+    }
+}
+
+test "libip Ethernet pairs consume hexadecimal prefixes" {
+    for ([_]Cstr{ "00:AA:bb:12:23:34", "abcdef123456", "aa:bbcc:ddeeffextra", "xy:f?:-1: 5:0x:5z", "", "aa:bb:cc:dd:ee:f" }) |s| {
+        var expected: [6]u8 = undefined;
+        if (parseether(&expected, s) < 0)
+            try t.expectError(error.InvalidAddress, p9.ip.parseether(std.mem.span(s)))
+        else
+            try t.expectEqual(expected, try p9.ip.parseether(std.mem.span(s)));
+    }
+}
