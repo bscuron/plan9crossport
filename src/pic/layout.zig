@@ -500,8 +500,10 @@ pub const Layout = struct {
         } else {
             const w = l.take();
             if (w.len == 0) return error.Syntax;
-            if (std.ascii.isDigit(w[0]) or w[0] == '.') v = try std.fmt.parseFloat(f64, w) else if ((min == 1 or (!self.grap and min == 4)) and l.accept("=")) {
-                v = try self.value(l, min);
+            if (std.ascii.isDigit(w[0]) or w[0] == '.') v = try std.fmt.parseFloat(f64, w) else if ((!self.grap or min == 1) and l.accept("=")) {
+                // pic's asgn production is an operand at any precedence.
+                // Its right side is a complete expression, even in 2*x=3+4.
+                v = try self.value(l, 1);
                 if (self.grap) try self.vars.map.put(self.a, w, v) else try self.vars.assign(self.a, w, v);
             } else if (eq(w, "rand") and l.accept("(")) {
                 try l.expect(")");
@@ -531,10 +533,21 @@ pub const Layout = struct {
                 v = 0;
             }
         }
+        var previous_prec: u8 = 0;
         while (true) {
             const prec = precedence(l.peek());
             if (prec < min) break;
             const op = l.take();
+            // pic's comparison tokens are nonassociative. Parentheses
+            // and the right operand of a logical operator have their own
+            // expression context.
+            if (!self.grap and prec == 3 and previous_prec == 3) {
+                self.warning_input = l.*;
+                self.warning_lookahead = .none;
+                self.warning = "syntax error";
+                return error.PictureWarning;
+            }
+            previous_prec = prec;
             var rhs = try self.value(l, if (op[0] == '^') prec else prec + 1);
             if ((op[0] == '/' and rhs == 0) or (op[0] == '%' and @trunc(rhs) == 0)) {
                 if (self.grap) {
@@ -1390,6 +1403,18 @@ test "pic addresses numbered objects, corners, mixed coordinates and interpolate
     const mixed = layout.objects.items[3].path;
     try std.testing.expectEqual(P{ .x = 0.75, .y = 1.25 }, mixed[0]);
     try std.testing.expectEqual(P{ .x = 1.1875, .y = 0.5 }, mixed[1]);
+}
+
+test "pic assignments as operands consume complete right-hand expressions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var vars = Variables{};
+    var layout = Layout{ .a = arena.allocator(), .vars = &vars };
+    var l = Lexer{ .rest = "a=2*x=3+4; b=3^y=2+1; c=1+z=3<4; d=0&&q=5" };
+    try layout.parse(&l, 0);
+    for ([_]Str{ "a", "x", "b", "y", "c", "z", "d", "q" }, [_]f64{ 14, 7, 27, 3, 2, 1, 0, 5 }) |name, want| {
+        try std.testing.expectEqual(want, vars.get(name));
+    }
 }
 
 test "forward block ordinals include nested blocks in opening order" {
