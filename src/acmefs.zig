@@ -4202,9 +4202,8 @@ const View = struct {
         var found = false;
         while (at > 0 and text[at - 1] != '\n') {
             const prev = cursorLeft(text, at);
-            // Acme's isalnum excludes the C1 controls and U+00A0.
             const r = @import("utf.zig").decode(text[prev..]).?.value;
-            if (r > 0xa0 or (r < 0x7f and word(@intCast(r)))) found = true else if (found) break;
+            if (wordRune(r)) found = true else if (found) break;
             at = prev;
         }
         return at;
@@ -6218,7 +6217,7 @@ const View = struct {
     }
     // Acme counts opening and closing tags by depth, without comparing names.
     fn htmlKind(markup: Str) i32 {
-        if (markup.len < 3) return 0;
+        if (markup.len < 2) return 0;
         if (markup[1] == '/') return -1;
         return switch (markup[markup.len - 2]) {
             '/', '!' => 0,
@@ -6234,9 +6233,10 @@ const View = struct {
                 i = at;
                 while (std.mem.findScalarPos(u8, text, i, '<')) |open| {
                     const end = (std.mem.findScalarPos(u8, text, open, '>') orelse break) + 1;
-                    depth += htmlKind(text[open..end]);
+                    const kind = htmlKind(text[open..end]);
+                    depth += kind;
                     if (depth == 0) return .{ .start = at, .end = open };
-                    i = end;
+                    i = if (kind == 0) open + 1 else end;
                 }
             }
         }
@@ -6245,60 +6245,68 @@ const View = struct {
             var i = at;
             while (std.mem.findScalarLast(u8, text[0..i], '>')) |close| {
                 i = std.mem.findScalarLast(u8, text[0..close], '<') orelse break;
-                depth -= htmlKind(text[i .. close + 1]);
+                const kind = htmlKind(text[i .. close + 1]);
+                depth -= kind;
+                if (kind == 0) i = close;
                 if (depth == 0) return .{ .start = close + 1, .end = at };
             }
         }
         return null;
     }
-    fn guillemets(text: Str, at: usize, forward: bool) ?Range {
+    // textclickmatch leaves the selection empty if an adjacent delimiter
+    // has no mate. Only newlines also match the edge of the buffer.
+    fn clickMatch(text: Str, at: usize, first: u21, mate: u21, forward: bool) Range {
         var depth: usize = 1;
         var i = at;
         while (if (forward) i < text.len else i > 0) {
-            const j = if (forward) cursorRight(text, i) else previous(text, i);
-            const c = text[@min(i, j)..@max(i, j)];
-            if (eq(c, if (forward) "«" else "»")) depth += 1;
-            if (eq(c, if (forward) "»" else "«")) depth -= 1;
-            if (depth == 0) return .{ .start = @min(i, at), .end = @max(i, at) };
-            i = j;
+            const pos = if (forward) i else previous(text, i);
+            const r = @import("utf.zig").decode(text[pos..]).?;
+            if (r.value == mate) depth -= 1 else if (r.value == first) depth += 1;
+            if (depth == 0) break;
+            i = if (forward) pos + r.width else pos;
         }
-        return null;
+        if (first == '\n') return .{
+            .start = @min(at, i),
+            .end = cursorRight(text, @max(at, i)),
+        };
+        if (depth != 0) return .{ .start = at, .end = at };
+        return .{ .start = @min(i, at), .end = @max(i, at) };
+    }
+    fn wordRune(r: u21) bool {
+        // Acme util.c treats all runes above the C1 controls and NBSP
+        // as potential word characters, including Unicode punctuation.
+        return r > 0xa0 or (r < 0x7f and word(@intCast(r)));
     }
     fn doubleClick(text: Str, at: usize) Range {
         if (htmlSelection(text, at)) |r| return r;
-        if (std.mem.endsWith(u8, text[0..at], "«")) if (guillemets(text, at, true)) |r| return r;
-        if (std.mem.startsWith(u8, text[at..], "»")) if (guillemets(text, at, false)) |r| return r;
+        const decode = @import("utf.zig").decode;
+        const before: u21 = if (at > 0) decode(text[previous(text, at)..]).?.value else '\n';
+        const after: u21 = if (at == text.len or std.mem.startsWith(u8, text[at..], "\r\n")) '\n' else decode(text[at..]).?.value;
+        // textdoubleclick checks each group to the left first, then
+        // to the right, before moving to the next group.
+        const Group = struct { left: []const u21, right: []const u21 };
+        const quotes = &[_]u21{ '\'', '"', '`' };
+        const groups = [_]Group{
+            .{ .left = &.{ '{', '[', '(', '<', '«' }, .right = &.{ '}', ']', ')', '>', '»' } },
+            .{ .left = &.{'\n'}, .right = &.{'\n'} },
+            .{ .left = quotes, .right = quotes },
+        };
+        for (groups) |g| {
+            if (std.mem.findScalar(u21, g.left, before)) |index| return clickMatch(text, at, before, g.right[index], true);
+            if (std.mem.findScalar(u21, g.right, after)) |index| return clickMatch(text, at, after, g.left[index], false);
+        }
         var lo = at;
         var hi = at;
-        const before = if (at > 0) text[at - 1] else '\n';
-        const after = if (at < text.len) text[at] else '\n';
-        for ("({[<\n'\"\x60", ")}]>\n'\"\x60") |open, close| {
-            var depth: usize = 1;
-            if (open == before) {
-                while (hi < text.len) : (hi += 1) {
-                    if (text[hi] == close) depth -= 1 else if (text[hi] == open) depth += 1;
-                    if (depth == 0) break;
-                }
-                if (close == '\n' and hi < text.len) hi += 1;
-                if (depth == 0 or close == '\n') return .{ .start = lo, .end = hi };
-                hi = at;
-            }
-            if (close == after or (close == '\n' and std.mem.startsWith(u8, text[at..], "\r\n"))) {
-                while (lo > 0) {
-                    lo -= 1;
-                    if (text[lo] == open) depth -= 1 else if (text[lo] == close) depth += 1;
-                    if (depth == 0) {
-                        lo += 1;
-                        break;
-                    }
-                }
-                if (close == '\n') hi = cursorRight(text, at);
-                if (depth == 0 or close == '\n') return .{ .start = lo, .end = hi };
-                lo = at;
-            }
+        while (lo > 0) {
+            const pos = previous(text, lo);
+            if (!wordRune(decode(text[pos..]).?.value)) break;
+            lo = pos;
         }
-        while (lo > 0 and word(text[lo - 1])) lo -= 1;
-        while (hi < text.len and word(text[hi])) hi += 1;
+        while (hi < text.len) {
+            const r = decode(text[hi..]).?;
+            if (!wordRune(r.value)) break;
+            hi += r.width;
+        }
         return .{ .start = lo, .end = hi };
     }
     // A row or column tag is not the file that happens to be visible
@@ -11146,6 +11154,34 @@ test "Acme delegated Send and argument chords reuse the completed local gesture"
     try w.write(&h, .event, "MX5 9\n");
     try v.replay();
     try t.expectEqualStrings("echo Sendecho\n", w.doc.body.items);
+}
+
+test "Acme double-click word boundaries and delimiter precedence match textdoubleclick" {
+    // Text, click, selection start and end in rune offsets, as in text.c.
+    const cases = [_]struct { Str, usize, usize, usize }{
+        .{ "a_b—c!d", 3, 0, 5 },
+        .{ "a!+b", 2, 2, 2 },
+        .{ "α\u{a0}β", 1, 0, 1 },
+        .{ "α\u{a0}β", 2, 2, 3 },
+        .{ "A\u{82}B", 1, 0, 1 },
+        .{ "(word", 1, 1, 1 },
+        .{ "word)", 4, 4, 4 },
+        .{ "«abc", 1, 1, 1 },
+        .{ "\"λ", 1, 1, 1 },
+        .{ "([)z]", 2, 2, 4 },
+        .{ "x\"'ab\"", 2, 2, 5 },
+        .{ "<>α λ</>", 2, 2, 5 },
+        .{ "<>α λ</>", 5, 2, 5 },
+        .{ "<a>z<</x/>tail", 3, 3, 5 },
+        .{ "z\nq\n", 1, 0, 2 },
+        .{ "z\nq\n", 4, 4, 4 },
+    };
+    for (cases) |case| {
+        const text, const click, const start, const end = case;
+        const got = View.doubleClick(text, advance(text, 0, click));
+        try std.testing.expectEqual(advance(text, 0, start), got.start);
+        try std.testing.expectEqual(advance(text, 0, end), got.end);
+    }
 }
 
 test "Acme selects nested markup and guillemets in either direction" {
