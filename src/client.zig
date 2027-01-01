@@ -287,11 +287,7 @@ fn consoleInput(io: Io, buf: []u8) anyerror!usize {
 }
 
 fn receive(reader: *Io.Reader, frame: []u8) anyerror!Msg {
-    try reader.readSliceAll(frame[0..4]);
-    const size = std.mem.readInt(u32, frame[0..4], .little);
-    if (size < 7 or size > frame.len) return error.InvalidLength;
-    try reader.readSliceAll(frame[4..size]);
-    return Msg.decode(frame[0..size]);
+    return try @import("lib9p.zig").receive(reader, frame) orelse error.EndOfStream;
 }
 
 fn transfer(io: Io, a: std.mem.Allocator, c: *Client, opts: Options, out: *Io.Writer) !void {

@@ -243,3 +243,26 @@ test "lib9 convM2D reads exactly one record with optional string storage" {
     var short: [3]u8 = undefined;
     try t.expectError(error.ShortBuffer, p9.ninep.Stat.convM2D(&buf, &short));
 }
+
+extern fn read9pmsg(c_int, [*]u8, c_uint) c_int;
+test "lib9 raw reader distinguishes invalid sizes from truncated input" {
+    for (0..11) |size| {
+        var src: [10]u8 = @splat('x');
+        std.mem.writeInt(u32, src[0..4], @intCast(size), .little);
+        for (0..11) |n| {
+            var fds: [2]c_int = undefined;
+            try t.expectEqual(0, std.c.pipe(&fds));
+            defer _ = std.c.close(fds[0]);
+            const sent = std.c.write(fds[1], &src, n);
+            _ = std.c.close(fds[1]);
+            try t.expectEqual(@as(isize, @intCast(n)), sent);
+            var expected: [9]u8 = @splat(0xab);
+            var got = expected;
+            const count = read9pmsg(fds[0], &expected, expected.len);
+            var reader = std.Io.Reader.fixed(src[0..n]);
+            const result = p9.ninep.read9pmsg(&reader, &got);
+            if (count < 0) try t.expectError(error.InvalidLength, result) else try t.expectEqual(@as(usize, @intCast(count)), try result);
+            try t.expectEqualSlices(u8, &expected, &got);
+        }
+    }
+}

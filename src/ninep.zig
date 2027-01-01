@@ -22,6 +22,40 @@ pub fn dirmodefmt(mode: u32) [11]u8 {
     return result;
 }
 
+/// lib9's raw message reader treats incomplete frames as EOF, including
+/// a failed body read. The stricter lib9p server also validates the tag
+/// boundary and distinguishes truncation from a clean end of stream.
+pub fn read9pmsg(in: *std.Io.Reader, buf: []u8) !usize {
+    if (buf.len < 4) return error.ShortBuffer;
+    in.readSliceAll(buf[0..4]) catch |err| switch (err) {
+        error.EndOfStream => return 0,
+        else => return err,
+    };
+    const n = std.mem.readInt(u32, buf[0..4], .little);
+    if (n <= 4 or n > buf.len) return error.InvalidLength;
+    in.readSliceAll(buf[4..n]) catch return 0;
+    return n;
+}
+
+test "read9pmsg accepts short payloads and returns zero for truncated input" {
+    const t = std.testing;
+    const data = "\x05\x00\x00\x00a\x06\x00\x00\x00bc";
+    var buf: [6]u8 = undefined;
+    var input = std.Io.Reader.fixed(data);
+    try t.expectEqual(5, try read9pmsg(&input, &buf));
+    try t.expectEqualStrings(data[0..5], buf[0..5]);
+    try t.expectEqual(6, try read9pmsg(&input, &buf));
+    try t.expectEqualStrings(data[5..], &buf);
+    for (0..6) |len| {
+        input = .fixed(data[5..][0..len]);
+        try t.expectEqual(0, try read9pmsg(&input, &buf));
+    }
+    input = .fixed("\x04\x00\x00\x00");
+    try t.expectError(error.InvalidLength, read9pmsg(&input, &buf));
+    input = .fixed(data[5..]);
+    try t.expectError(error.InvalidLength, read9pmsg(&input, buf[0..5]));
+}
+
 pub const Kind = enum(u8) {
     Topenfd = 98,
     Ropenfd,
