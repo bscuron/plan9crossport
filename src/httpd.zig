@@ -145,12 +145,12 @@ pub fn hcheckrules(me: ?HContent, rules: ?*const HContent, size: u64) bool {
 
 // The RFC 822 lexer in parse.c skips nested comments and honors escapes
 // in both words and quoted strings. All token bytes fit the HBufSize limit.
-const MimeLexer = struct {
+pub const MimeLexer = struct {
     rest: Str,
     buf: [32 * 1024]u8 = undefined,
     used: usize = 0,
 
-    fn peek(l: *MimeLexer) u8 {
+    pub fn peek(l: *MimeLexer) u8 {
         while (true) {
             l.rest = std.mem.trimStart(u8, l.rest, " \t\r\n");
             if (l.rest.len == 0) return 0;
@@ -167,13 +167,13 @@ const MimeLexer = struct {
         }
     }
 
-    fn take(l: *MimeLexer, c: u8) bool {
-        if (l.peek() != c) return false;
+    pub fn take(l: *MimeLexer, c: u8) bool {
+        if (c == 0 or l.peek() != c) return false;
         l.rest = l.rest[1..];
         return true;
     }
 
-    fn word(l: *MimeLexer, allow_quote: bool) ?Str {
+    pub fn word(l: *MimeLexer, allow_quote: bool) ?Str {
         const quoted = allow_quote and l.take('"');
         if (!quoted) _ = l.peek();
         const start = l.used;
@@ -281,6 +281,20 @@ fn connectionToken(req: *const Request, name: Str) bool {
     return false;
 }
 
+/// Prepend the entries of an Accept-family field into the request arena.
+pub fn hparseaccept(alloc: Alloc, head: *?*HContent, value: Str, multipart: bool) !void {
+    var parser = AcceptParser{ .lex = .{ .rest = value }, .multipart = multipart };
+    while (parser.next()) |rule| {
+        const generic = try alloc.dupe(u8, rule.generic);
+        const specific = if (rule.specific) |s| try alloc.dupe(u8, s) else null;
+        const node = try hmkcontent(alloc, generic, specific, head.*);
+        node.q = rule.q;
+        node.mxb = rule.mxb;
+        head.* = node;
+    }
+    if (parser.reset) head.* = null;
+}
+
 /// Owns the four negotiation lists independently of the request buffer.
 pub const AcceptHeaders = struct {
     arena: std.heap.ArenaAllocator,
@@ -306,16 +320,7 @@ pub const AcceptHeaders = struct {
             else
                 continue;
             if (!http11(req) and connectionToken(req, field.name)) continue;
-            var parser = AcceptParser{ .lex = .{ .rest = field.value }, .multipart = head == &h.oktype };
-            while (parser.next()) |rule| {
-                const generic = try alloc.dupe(u8, rule.generic);
-                const specific = if (rule.specific) |s| try alloc.dupe(u8, s) else null;
-                const node = try hmkcontent(alloc, generic, specific, head.*);
-                node.q = rule.q;
-                node.mxb = rule.mxb;
-                head.* = node;
-            }
-            if (parser.reset) head.* = null;
+            try hparseaccept(alloc, head, field.value, head == &h.oktype);
         }
         return h;
     }
@@ -469,6 +474,33 @@ pub fn header(req: *const Request, name: Str) ?Str {
 }
 pub fn http11(req: *const Request) bool {
     return req.head.version == .@"HTTP/1.1";
+}
+
+const legacy_headers = @import("httpheaders.zig");
+pub const HttpHead = legacy_headers.HttpHead;
+pub const HRange = legacy_headers.HRange;
+pub const HETag = legacy_headers.HETag;
+pub const HFields = legacy_headers.HFields;
+
+/// Parse non-credential fields into the request arena. HTTP/0.9 has
+/// no header block. The caller supplies the domain for hostless clients.
+pub fn hparseheaders(req: *HttpReq, in: *Hio, out: *Io.Writer, stamp: u32, domain: ?Str) !HttpHead {
+    const a = req.arena.allocator();
+    if (req.vermaj == 0) return .{ .host = if (domain) |d| try a.dupe(u8, d) else null };
+    var buf: [Hio.size]u8 = undefined;
+    if (req.line.len >= buf.len) return error.HeaderTooLong;
+    const raw = try hgethead(in, buf[req.line.len..], true);
+    var head = try legacy_headers.parse(a, buf[req.line.len..][0..raw.len], req.isHttp11());
+    if (req.isHttp11()) {
+        if (head.host == null) {
+            try failureReply(out, stamp, .HBadReq, "", if (head.closeit) "Connection: close\r\n" else "", std.mem.eql(u8, req.meth, "HEAD"));
+            return error.InvalidRequest;
+        }
+        if (req.urihost) |host| head.host = host;
+    } else if (domain) |d| {
+        if (head.host == null) head.host = try a.dupe(u8, d);
+    }
+    return head;
 }
 
 /// Legacy libhttpd request state. Owns the original line and decoded fields.
@@ -1051,4 +1083,100 @@ test "libhttpd request log rejects oversized and truncated lines" {
     reader = Io.Reader.fixed("GET /");
     io = Hio.reader(&reader);
     try t.expectError(error.Truncated, hparsereq(t.allocator, &io, &out, 0));
+}
+
+test "libhttpd legacy folded headers, ranges, entity tags and expectations" {
+    const t = std.testing;
+    var reader = Io.Reader.fixed("GET / HTTP/1.1\r\nHost: ExAmPle.Test:80\r\nUser-Agent: test\r\n  again\r\n" ++
+        "Connection: Keep-Alive, close\r\nExpect: foo\r\nFresh: pathstat/8\r\nFresh: have/4\r\n" ++
+        "Range: bytes=0-5,,7-, -20\r\nRange: bytes=10-12,16-5\r\nRange: bytes=-\r\n" ++
+        "If-Match: \"a\", W/\"b\",*\r\nIf-None-Match: \"c\"\r\nIf-Range: W/\"r\"\r\n" ++
+        "If-Modified-Since: Sun, 06 Nov 1994 08:49:37 GMT\r\nTransfer-Encoding: gzip, chunked\r\n\r\nX");
+    var io = Hio.reader(&reader);
+    var out = Io.Writer.fixed(&.{});
+    var req = try hparsereq(t.allocator, &io, &out, 0);
+    defer req.deinit();
+    const head = try hparseheaders(&req, &io, &out, 0, null);
+    try t.expectEqualStrings("example.test:80", head.host.?);
+    try t.expectEqualStrings(" test  again", head.client.?);
+    try t.expect(head.closeit and head.persist and head.expectcont and head.expectother);
+    try t.expectEqual(8, head.fresh_thresh);
+    try t.expectEqual(4, head.fresh_have);
+    try t.expectEqual(784111777, head.ifmodsince);
+    try t.expectEqual(4, head.range.len);
+    for (head.range, [_]u64{ 0, 7, 0, 0 }, [_]u64{ 5, std.math.maxInt(u64), 20, std.math.maxInt(u64) }, 0..) |r, start, stop, i| {
+        try t.expectEqual(start, r.start);
+        try t.expectEqual(stop, r.stop);
+        try t.expectEqual(i >= 2, r.suffix);
+    }
+    try t.expectEqualStrings("*", head.ifmatch.?.etag);
+    try t.expect(head.ifmatch.?.next.?.weak);
+    try t.expectEqualStrings("b", head.ifmatch.?.next.?.etag);
+    try t.expectEqualStrings("a", head.ifmatch.?.next.?.next.?.etag);
+    try t.expectEqualStrings("c", head.ifnomatch.?.etag);
+    try t.expect(head.ifrangeetag.?.weak);
+    try t.expectEqualStrings("r", head.ifrangeetag.?.etag);
+    try t.expectEqualStrings("gzip", head.transenc[0].s);
+    try t.expectEqualStrings("chunked", head.transenc[1].s);
+    try t.expectEqual('X', io.getc().?);
+}
+
+test "libhttpd header exclusions, invalid ranges and legacy decimal saturation" {
+    const t = std.testing;
+    var reader = Io.Reader.fixed("GET / HTTP/1.0\r\nUser-Agent: abc\r\nConnection: User-Agent\r\nTransfer-Encoding: one; abc=foo, two\r\nContent-Length: 4294967296\r\nRange: bytes=4294967300-\r\nRange: bytes=10-9,11-12\r\n\r\n");
+    var io = Hio.reader(&reader);
+    var out = Io.Writer.fixed(&.{});
+    var req = try hparsereq(t.allocator, &io, &out, 0);
+    defer req.deinit();
+    const head = try hparseheaders(&req, &io, &out, 0, "default.test");
+    try t.expectEqualStrings("default.test", head.host.?);
+    try t.expect(head.client == null);
+    try t.expectEqual(4294967295, head.contlen);
+    try t.expectEqual(1, head.range.len);
+    try t.expectEqual(4294967295, head.range[0].start);
+    try t.expectEqual(1, head.transenc.len);
+    try t.expectEqualStrings("one", head.transenc[0].s);
+    try t.expectEqual(0, head.transenc[0].params.len);
+}
+
+test "libhttpd absolute URI host, transfer field parameters and date validation" {
+    const t = std.testing;
+    var reader = Io.Reader.fixed("GET http://target.test/path HTTP/1.1\r\nHost: other.test\r\n" ++
+        "Transfer-Encoding: one; k \"v\", two\r\nIf-Range: Sun, 06 Nov 1994 08:49:37 GMT\r\n" ++
+        "If-Unmodified-Since: Sun, 06 Nov 1994 08:49:37 GMT\r\nExpect: 100-continue\r\n" ++
+        "Accept: text/plain\r\nAccept: image/*;mxb=6\r\nAccept-Encoding: gzip\r\n\r\n");
+    var io = Hio.reader(&reader);
+    var out = Io.Writer.fixed(&.{});
+    var req = try hparsereq(t.allocator, &io, &out, 0);
+    defer req.deinit();
+    const head = try hparseheaders(&req, &io, &out, 0, null);
+    try t.expectEqualStrings("target.test", head.host.?);
+    try t.expectEqual(784111777, head.ifrangedate);
+    try t.expectEqual(784111777, head.ifunmodsince);
+    try t.expect(head.expectcont and !head.expectother);
+    try t.expectEqualStrings("image", head.oktype.?.generic);
+    try t.expectEqual(6, head.oktype.?.mxb);
+    try t.expectEqualStrings("text", head.oktype.?.next.?.generic);
+    try t.expectEqualStrings("gzip", head.okencode.?.generic);
+    try t.expectEqualStrings("one", head.transenc[0].s);
+    try t.expectEqualStrings("k", head.transenc[0].params[0].key);
+    try t.expectEqualStrings("v", head.transenc[0].params[0].value);
+    try t.expectEqualStrings("two", head.transenc[1].s);
+}
+
+test "libhttpd HTTP 0.9 leaves next bytes untouched and HTTP 1.1 requires Host" {
+    const t = std.testing;
+    var reader = Io.Reader.fixed("GET /\r\nGET / HTTP/1.1\r\nConnection: close\r\n\r\n");
+    var io = Hio.reader(&reader);
+    var buf: [1024]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var old = try hparsereq(t.allocator, &io, &out, 0);
+    defer old.deinit();
+    const head = try hparseheaders(&old, &io, &out, 0, "default.test");
+    try t.expectEqualStrings("default.test", head.host.?);
+    var req = try hparsereq(t.allocator, &io, &out, 0);
+    defer req.deinit();
+    try t.expectError(error.InvalidRequest, hparseheaders(&req, &io, &out, 0, "default.test"));
+    try t.expect(std.mem.startsWith(u8, out.buffered(), "HTTP/1.1 400 Bad Request\r\n"));
+    try t.expect(std.mem.find(u8, out.buffered(), "Content-Length: 146\r\nConnection: close\r\n\r\n") != null);
 }
