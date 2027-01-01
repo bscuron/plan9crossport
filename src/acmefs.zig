@@ -1247,13 +1247,33 @@ const Window = struct {
                 if (h.editor) |v| v.commitTyping(w, 'F');
                 w.setAddress(try @import("sam.zig").resolveAddrWrite(h.a, w.doc.body.items, w.address(), bytes, w.search_limit));
             },
-            .tag => try w.changeTag(h, w.tag.items.len, w.tag.items.len, bytes, 'E'),
+            .tag => {
+                const end = w.tag.items.len;
+                try w.changeTag(h, end, end, bytes, 'E');
+                // An append leaves the tag's insertion point and eq0
+                // before the new suffix. Keep the active typing anchor.
+                if (h.editor) |v| if (v.typed) |*t| {
+                    if (t.tag and t.id == w.id and t.len == end and
+                        t.generation == std.hash.Wyhash.hash(0, w.tag.items[0..end]))
+                    {
+                        t.generation = std.hash.Wyhash.hash(0, w.tag.items);
+                        t.len = w.tag.items.len;
+                    }
+                };
+            },
             .body => {
                 const end = w.doc.body.items.len;
                 const ins = try Insertion.init(h.a, w.doc.body.items, end, bytes);
                 defer ins.deinit(h.a);
                 const follow = h.editor != null and (w.reveal_output or (w.origin <= end and end <= w.frame_end));
                 try w.edit(h, .{ .start = ins.at, .end = end }, ins.text, 'E');
+                // textinsert leaves endpoints at the insertion point
+                // in place. Only the visible writer follows new output.
+                if (h.editor != null) for (w.doc.views.items) |view| {
+                    if (view.deleted) continue;
+                    view.dot.start = @min(view.dot.start, ins.at);
+                    view.dot.end = @min(view.dot.end, ins.at);
+                };
                 if (follow and bytes.len != 0) {
                     w.dot = .{ .start = w.doc.body.items.len, .end = w.doc.body.items.len };
                     w.reveal_output = true;
@@ -12321,6 +12341,46 @@ test "Acme honors acmeshell, merges stderr with stdout, and reports command exit
     try v.executeArgument(owner, "Tab", .{ .text = "6", .location = "" });
     try t.expectEqual(6, owner.tabstop.?);
 }
+test "Acme 9P appends preserve tag typing and offscreen body selections" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    defer v.clip.deinit(a);
+    h.editor = &v;
+    const w = try v.newWindow();
+    v.tagging = true;
+    v.cursor = w.tag.items.len;
+    try v.typeKey('x');
+    try v.typeKey('y');
+    try w.write(&h, .tag, "Ωtail");
+    try v.typeKey('z');
+    try v.typeKey(27);
+    try t.expectEqualStrings("xyz", w.tag.items[w.tag_dot.start..w.tag_dot.end]);
+    try v.typeKey('q');
+    try t.expect(std.mem.endsWith(u8, w.tag.items, "qΩtail"));
+
+    try w.replace(&h, zero, "first\nabcλ");
+    w.frame_end = "first\n".len;
+    w.dot = .{ .start = w.frame_end, .end = w.doc.body.items.len };
+    try w.write(&h, .body, "tail");
+    try t.expectEqualStrings("abcλ", w.doc.body.items[w.dot.start..w.dot.end]);
+
+    w.frame_end = w.doc.body.items.len;
+    w.dot.end = w.frame_end;
+    const peer = try h.zerox(w);
+    peer.dot = w.dot;
+    try w.write(&h, .body, "more");
+    try t.expectEqual(w.doc.body.items.len, w.dot.start);
+    try t.expectEqual(w.dot.start, w.dot.end);
+    try t.expectEqualStrings("abcλtail", peer.doc.body.items[peer.dot.start..peer.dot.end]);
+}
+
 test "Acme Escape keeps tag anchors across navigation and word deletion" {
     const t = std.testing;
     const a = t.allocator;
