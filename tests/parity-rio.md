@@ -290,11 +290,15 @@ hidden-window restoration passed on both managers.
   3 before button 1. It now checks both action and desktop menus
   stay mapped through the last release, remember the cancelled row,
   ignore the wheel while grabbed and dismiss on an outside release.
-  Hidden entries use up to 255 UTF-16 units. Like manage.c, rio
-  chooses a fallback before truncating at a colon. The controller
-  renames a hidden client and checks that a leading colon gives an
-  empty label and restoring the longer name expands the next menu.
-  Native icon labels and X11 WM_ICON_NAME are not interchangeable.
+  Hidden entries now hold 400 Unicode code points. The controller
+  checks fallback to the window class for an empty title, a blank
+  label for a leading colon and a surrogate pair at character 400.
+  On a 4096-pixel Wine desktop the 450-character probe measures
+  3608 pixels including the border. On a 1280-pixel desktop Wine
+  painted only part of the oversized popup at a negative origin.
+  The popup now fits the monitor and clips long titles on the left.
+  The controller checks for ink after 255 leading spaces on both
+  display sizes. Native icon labels and X11 WM_ICON_NAME differ.
 * RIO-W7. Like the App fixture on X11, a nonterminal Windows test
   client launched with a shell redirection should appear immediately
   after choosing New. The old controller timed out waiting for it.

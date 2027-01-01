@@ -154,7 +154,10 @@ const labels = [_]Wide{ wide("New"), wide("Reshape"), wide("Move"), wide("Delete
 const desks = [_]Wide{ wide("One"), wide("Two"), wide("Three"), wide("Four"), wide("Five"), wide("Six"), wide("Seven"), wide("Eight"), wide("Nine"), wide("Ten"), wide("Eleven"), wide("Twelve") };
 const ids = [_]usize{ 1, 11, 10, 4, 5 };
 threadlocal var row: i32 = 16;
-const Item = struct { label: [255:0]u16 = @splat(0), id: usize };
+// manage.c reads up to 400 XA_STRING characters. Keep the same
+// character count for Win32 titles, including supplementary characters.
+const max_label = 400;
+const Item = struct { label: [2 * max_label:0]u16 = @splat(0), id: usize };
 const State = struct {
     mode: enum { idle, menu, drain, aim, drag } = .idle,
     popup: ?HWND = null,
@@ -173,7 +176,11 @@ const State = struct {
         if (s.n >= s.items.len) return;
         const item = &s.items[s.n];
         item.* = .{ .id = id };
-        const len = @min(item.label.len, std.mem.len(label));
+        var it = std.unicode.Wtf16LeIterator.init(std.mem.span(label));
+        for (0..max_label) |_| {
+            _ = it.nextCodepoint() orelse break;
+        }
+        const len = it.i / @sizeOf(u16);
         @memcpy(item.label[0..len], label[0..len]);
         s.width = @max(s.width, labelWidth(label[0..len]) + 8);
         s.n += 1;
@@ -241,16 +248,20 @@ pub fn releaseMenuFont() void {
 }
 fn labelWidth(label: []const u16) i32 {
     var width: i32 = 0;
-    for (label) |ch| {
+    var it = std.unicode.Wtf16LeIterator.init(label);
+    while (it.nextCodepoint()) |ch| {
         const glyph = (menu_font.glyphExact(ch) catch null) orelse return @as(i32, @intCast(label.len)) * 9;
         width += glyph.advance;
     }
     return width;
 }
 fn bitmapLabel(dc: HDC, label: []const u16, top: i32, color: u32) bool {
-    for (label) |ch| if ((menu_font.glyphExact(ch) catch null) == null) return false;
-    var x = @divTrunc(state.width - labelWidth(label), 2);
-    for (label) |ch| {
+    var it = std.unicode.Wtf16LeIterator.init(label);
+    while (it.nextCodepoint()) |ch| if ((menu_font.glyphExact(ch) catch null) == null) return false;
+    const room = state.width - labelWidth(label);
+    var x = if (room < 8) room - 4 else @divTrunc(room, 2);
+    it = std.unicode.Wtf16LeIterator.init(label);
+    while (it.nextCodepoint()) |ch| {
         const g = (menu_font.glyphExact(ch) catch null) orelse return false;
         var y = g.rect.min.y;
         while (y < g.rect.max.y) : (y += 1) {
@@ -258,8 +269,9 @@ fn bitmapLabel(dc: HDC, label: []const u16, top: i32, color: u32) bool {
             if (py < 0 or py >= row) continue;
             var col = g.rect.min.x;
             while (col < g.rect.max.x) : (col += 1) {
-                if (g.image.pixel(.{ .x = col, .y = y }) != 0)
-                    _ = SetPixelV(dc, x + g.bearing + col - g.rect.min.x, top + py, color);
+                const px = x + g.bearing + col - g.rect.min.x;
+                if (px >= 2 and px < state.width - 2 and g.image.pixel(.{ .x = col, .y = y }) != 0)
+                    _ = SetPixelV(dc, px, top + py, color);
             }
         }
         x += g.advance;
@@ -297,9 +309,11 @@ fn render(dc: HDC) void {
         var r = Rect{ .left = 2, .top = top, .right = state.width - 2, .bottom = top + row };
         fill(dc, r, if (state.sel == i) 0x448844 else 0xe9ffe9);
         const ink: u32 = if (state.sel == i) 0xe9ffe9 else 0;
-        if (bitmapLabel(dc, std.mem.sliceTo(&item.label, 0), top, ink)) continue;
+        const label = std.mem.sliceTo(&item.label, 0);
+        if (bitmapLabel(dc, label, top, ink)) continue;
         _ = SetTextColor(dc, ink);
-        _ = DrawTextW(dc, &item.label, -1, &r, 0x825);
+        const clipped = labelWidth(label) + 8 > state.width;
+        _ = DrawTextW(dc, &item.label, -1, &r, if (clipped) 0x826 else 0x825);
     }
 }
 fn menuProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
@@ -335,8 +349,8 @@ fn open(host: HWND, button: u32, p: Point, ui: Ui, version: bool) void {
         for (labels, ids) |name, id| state.add(name, id);
         for (ui.hidden, 0..) |h, i| {
             if (@as(i32, @intCast(state.n + 1)) * row + 4 > area.bottom - area.top) break;
-            var text: [256:0]u16 = @splat(0);
-            if (GetWindowTextW(h, &text, text.len) <= 0) _ = GetClassNameW(h, &text, text.len);
+            var text: [2 * max_label:0]u16 = @splat(0);
+            if (GetWindowTextW(h, &text, text.len + 1) <= 0) _ = GetClassNameW(h, &text, text.len);
             // manage.c chooses a fallback before truncating at a colon.
             const named = text[0] != 0;
             const end = std.mem.sliceTo(std.mem.sliceTo(&text, 0), ':').len;
@@ -346,7 +360,11 @@ fn open(host: HWND, button: u32, p: Point, ui: Ui, version: bool) void {
     }
     if (state.n == 0) return;
     state.height = @as(i32, @intCast(state.n)) * row + 4;
-    state.x = std.math.clamp(p.x - @divTrunc(state.width - 4, 2), area.left, @max(area.left, area.right - state.width));
+    // Wine can truncate a popup surface with a large negative origin.
+    // Keep the popup on this monitor and clip long text on the left,
+    // matching the visible tail of grab.c's right-aligned menu.
+    state.width = @min(state.width, area.right - area.left);
+    state.x = std.math.clamp(p.x - @divTrunc(state.width - 4, 2), area.left, area.right - state.width);
     // Like rio/grab.c, place the last selection under the mouse, even
     // when the screen edge forces the popup away from its usual origin.
     const index = @min(if (button == 0x207) last_desktop orelse @as(usize, ui.desktop) else last_action, state.n - 1);
