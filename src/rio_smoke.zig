@@ -1501,7 +1501,18 @@ pub fn main(init: std.process.Init) !void {
         _ = GetWindowThreadProcessId(edge, &frame_pid);
         if (frame_pid != manager_pid or IsWindowVisible(edge) == 0 or GetWindowRect(edge, &r) == 0) continue;
         if (r.right != survivor.left or r.top != survivor.top or r.bottom != survivor.bottom) continue;
-        _ = SetForegroundWindow(edge);
+        // The driver is a background process. Windows can refuse its
+        // activation request while the second client owns the foreground.
+        // Borrow only that verified test client's input queue, leaving the
+        // manager on its own queue and detaching before testing Delete.
+        if (SetForegroundWindow(edge) == 0 and GetForegroundWindow() == second) {
+            var pid: u32 = 0;
+            const thread = GetWindowThreadProcessId(second, &pid);
+            const me = GetCurrentThreadId();
+            if (pid != launched_pid or thread == 0 or AttachThreadInput(me, thread, 1) == 0) return error.FocusQueue;
+            defer _ = AttachThreadInput(me, thread, 0);
+            _ = SetForegroundWindow(edge);
+        }
         try expectFocus(edge, "surviving border");
         break;
     } else return error.MissingEdge;
