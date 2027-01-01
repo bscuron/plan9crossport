@@ -269,6 +269,21 @@ with tempfile.TemporaryDirectory() as home:
         (root / "fragment.eq").write_text(fragment)
         compare("eqn", data=f".EQ\n{expression}\n.EN\n".encode())
     (root / "fragment.eq").write_text("x sub i")
+    for fragment, continuation in (
+        ("define ", "fun /abc/ fun"), ("define fu", "n /abc/ fun"),
+        ("define fun ", "/abc/ fun"), ("define fun /ab", "c/ fun"),
+        ("ifdef post !x +", "y! z"), ("gsize 1", "4 x"), ("gfont ", "B x"),
+        ("space 1", "2 x"), ("include ter", "m.eq"), ('include "ter', 'm.eq"'),
+    ):
+        (root / "fragment.eq").write_text(fragment)
+        compare("eqn", data=f".EQ\ninclude fragment.eq\n{continuation}\n.EN\n".encode())
+    (root / "fragment.eq").write_text("delim $")
+    compare("eqn", data=b".EQ\ninclude fragment.eq\n$\n.EN\n$x$\n")
+    (root / "fragment.eq").write_text("abc")
+    for expression in (b"include fragment.eq\n.EN\nnext\n.EN\nafter",
+                       b"include fragment.eq\n.EN", b"include fragment.eq\n.EN tag",
+                       b"x .EN tag\nafter", b"x\n.END\ny\n.EN"):
+        compare("eqn", data=b".EQ\n" + expression + b"\n", normalize_program=True)
     compare("eqn", "-d$$", data=b'here $include "fragment.eq"$.\n')
     compare("eqn", "-d$$", data=b'here $include "eqdefs" frac(A,B)$.\n')
     compare("eqn", data=b".lf 42 example\n.EQ\ninclude term.eq\n.EN\n")
