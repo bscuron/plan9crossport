@@ -31,3 +31,41 @@ test "devdraw process round trips text and a multi-packet screen" {
     try t.expectError(error.ServerError, d.writeDraw("?"));
     try d.flush();
 }
+
+test "devdraw preserves negative row padding and consumes one compressed transfer" {
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    const exe = if (@import("builtin").os.tag == .windows) "zig-out/bin/9.exe" else "zig-out/bin/9";
+    var d = try Display.open(t.io, t.allocator, &.{ exe, "devdraw" }, &env, "16x16", "packed");
+    defer d.close();
+
+    var buf: [128]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const area = draw.Rect(-5, -1, -1, 1);
+    const coords = [_]i32{ area.min.x, area.min.y, area.max.x, area.max.y };
+    try w.writeAll("b\x01\x00\x00\x00\x00\x00\x00\x00\x00");
+    try w.writeInt(u32, draw.GREY8, .little);
+    try w.writeByte(0);
+    for (coords ++ coords) |v| try w.writeInt(i32, v, .little);
+    try w.writeInt(u32, 0, .little);
+    try d.writeDraw(w.buffered());
+
+    var image = try mem.Image.init(t.allocator, area, draw.GREY8);
+    defer image.deinit();
+    _ = try mem.loadmemimage(image, area, "ABCDxEFGHy");
+    try d.loadImage(1, image);
+    image.fill(0);
+    try d.unloadImage(1, image);
+    try t.expectEqualStrings("ABCDEFGH", image.data);
+    try t.expectEqualStrings("xy", image.padding);
+
+    w.end = 0;
+    for ("Yr") |cmd| {
+        try w.writeByte(cmd);
+        try w.writeInt(u32, 1, .little);
+        for (coords) |v| try w.writeInt(i32, v, .little);
+        if (cmd == 'Y') try w.writeAll("\x84first\x84again");
+    }
+    try d.writeDraw(w.buffered());
+    try t.expectEqualStrings("firstagain", try d.readDraw(10));
+}

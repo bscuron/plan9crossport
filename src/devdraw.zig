@@ -462,14 +462,16 @@ pub const Device = struct {
         const area = try rectangle(r);
         try imageRect(area);
         if (!draw.rectinrect(area, im.r)) return error.BadRectangle;
-        var tmp = try Image.init(d.a, area, im.chan);
-        defer tmp.deinit();
         if (op == 'r') {
-            copyPixels(tmp, im.*, area);
-            try d.pending.appendSlice(d.a, tmp.data);
+            const n = draw.bytesperline(area, im.depth) * @as(usize, @intCast(draw.Dy(area)));
+            const bytes = try d.pending.addManyAsSlice(d.a, n);
+            _ = try mem.unloadmemimage(im.*, area, bytes);
         } else {
-            if (op == 'y') try r.readSliceAll(tmp.data) else r.toss(try mem.unpack(tmp.data, tmp.stride, r.buffered(), false));
-            copyPixels(im.*, tmp, area);
+            const consumed = if (op == 'y')
+                try mem.loadmemimage(im.*, area, r.buffered())
+            else
+                try mem.cloadmemimage(im.*, area, r.buffered());
+            r.toss(consumed);
             d.syncScreen(id, .capture);
         }
     }
