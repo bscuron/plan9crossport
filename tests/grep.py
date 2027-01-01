@@ -33,6 +33,26 @@ with tempfile.TemporaryDirectory() as tmp:
         finally:
             os.close(directory)
 
+    # Bprint and fprint format file names as lib9 %s, even though
+    # opening the file and copying its matching records preserve bytes.
+    if os.name == "posix":
+        for name in (b"bad\xffname", b"short\xe2\x82", b"lead\x80ab", b"end\xff"):
+            path = Path(tmp) / os.fsdecode(name)
+            try:
+                path.write_bytes(b"hit\xff\n[\n")
+            except OSError:
+                # Some file systems require well-formed UTF-8 names.
+                continue
+            check("-n", "hit", name, "input")
+            check("-cl", "hit", name, "input")
+            check("-L", "absent", name)
+            check("-f", name)
+            path.unlink()
+            check("hit", name)
+            check("-f", name)
+            path.mkdir()
+            check("hit", name)
+
     # Newline is a token and increments the diagnostic counter before
     # an incomplete expression is rejected. Classes may span lines.
     check("-f", ".")
