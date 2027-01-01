@@ -144,3 +144,37 @@ for name in ("eqn/eqn", "pic/picy", "tpic/picy", "lex/parser", "awk/awkgram", "g
             else:
                 assert actual == expected, (name, command)
             debug.unlink()
+
+# The yacc skeleton restores semantic values and error counters when a
+# generated parser finishes normally. User YYACCEPT/YYABORT bypass that path.
+for rules, tokens in (
+    ("s: N ;", "N"),
+    ("s: N ;", "'?'"),
+    ("s: N { YYACCEPT; };", "N"),
+    ("s: N { YYABORT; };", "N"),
+    ("s: N { YYERROR; } | error { printf(\"recover %d %d\\n\", $1, yynerrs); };", "N"),
+    ("s: N error N { printf(\"recover %d %d\\n\", $2, yynerrs); };", "N, '?', N"),
+    ("s: expr ';' | error ';'; expr: N {puts(\"reduced\");} | N '+' N;", "N, '?', ';'"),
+    ("s: expr ';' | error ';'; expr: N {puts(\"reduced\");} | N '+' N;", "N, '+', N, ';'"),
+    ("s: e | error; e: N | e '<' e { puts(\"comparison\"); };", "N, '<', N, '<', N"),
+):
+    scanner = r"""
+%%
+extern int yyerrflag, yynerrs;
+int yylex(void) {
+    static int tokens[] = { TOKENS, 0 };
+    static int i;
+    yylval = i + 10;
+    return tokens[i++];
+}
+void yyerror(char *s) { puts(s); }
+int main(void) {
+    int result;
+    yylval=1; yyval=2; yynerrs=3; yyerrflag=4;
+    result=yyparse();
+    printf("%d: %d %d %d %d\n", result, yylval, yyval, yynerrs, yyerrflag);
+    return 0;
+}
+"""
+    compare(prologue + "%token N\n%nonassoc '<'\n%%\n" + rules + "\n" +
+            scanner.replace("TOKENS", tokens), execute=True)
