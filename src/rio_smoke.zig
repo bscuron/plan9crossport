@@ -495,9 +495,177 @@ fn gestures(host: HWND, client: HWND, pid: u32) !void {
     std.debug.print("Reshape selection and Move drag passed\n", .{});
 }
 
+// Two ordinary top-level windows with Win32 child controls. Unlike
+// Plan9ZigFramebuffer they cannot forward missing transitions to rio.
+const Point = extern struct { x: i32, y: i32 };
+const Message = extern struct { hwnd: ?HWND, id: u32, w: usize, l: isize, time: u32, pt: Point, private: u32 };
+extern "kernel32" fn GetModuleHandleW(?Wide) callconv(.winapi) ?win.HINSTANCE;
+extern "user32" fn CreateWindowExW(u32, Wide, Wide, u32, i32, i32, i32, i32, ?HWND, ?win.HANDLE, win.HINSTANCE, ?*anyopaque) callconv(.winapi) ?HWND;
+extern "user32" fn SetTimer(?HWND, usize, u32, ?*anyopaque) callconv(.winapi) usize;
+extern "user32" fn GetMessageW(*Message, ?HWND, u32, u32) callconv(.winapi) i32;
+extern "user32" fn DispatchMessageW(*const Message) callconv(.winapi) isize;
+extern "user32" fn SetCursorPos(i32, i32) callconv(.winapi) i32;
+extern "user32" fn WindowFromPoint(Point) callconv(.winapi) ?HWND;
+extern "kernel32" fn GetCurrentThreadId() callconv(.winapi) u32;
+extern "user32" fn AttachThreadInput(u32, u32, i32) callconv(.winapi) i32;
+extern "user32" fn BringWindowToTop(HWND) callconv(.winapi) i32;
+extern "user32" fn SetActiveWindow(HWND) callconv(.winapi) ?HWND;
+extern "user32" fn SetForegroundWindow(HWND) callconv(.winapi) i32;
+extern "user32" fn SetPropW(HWND, Wide, win.HANDLE) callconv(.winapi) i32;
+extern "user32" fn GetPropW(HWND, Wide) callconv(.winapi) ?win.HANDLE;
+extern "user32" fn mouse_event(u32, u32, u32, u32, usize) callconv(.winapi) void;
+const activate_helper = 0x8002;
+const leaked_button = wide("RioTestRightButton");
+const control_titles = [_]Wide{ wide("rio-reshape-pick"), wide("rio-reshape-start") };
+
+fn controls() !void {
+    const instance = GetModuleHandleW(null) orelse return error.NoModule;
+    for (control_titles, [_]i32{ 90, 690 }) |title, x| {
+        const top = CreateWindowExW(0x40000, wide("STATIC"), title, 0x90000100, x, 150, 400, 400, null, null, instance, null) orelse return error.CreateWindow;
+        _ = CreateWindowExW(0, wide("BUTTON"), title, 0x50000000, 20, 20, 330, 320, top, null, instance, null) orelse return error.CreateControl;
+    }
+    const timer = SetTimer(null, 0, 45000, null);
+    if (timer == 0) return error.HelperTimer;
+    var msg: Message = undefined;
+    while (GetMessageW(&msg, null, 0, 0) > 0) {
+        if (msg.id == 0x113 and msg.hwnd == null and msg.w == timer) return;
+        if (msg.id == activate_helper) {
+            // Wine retains foreground on rio's capture window. Join
+            // only the test manager's queue while activating our own
+            // window, then detach before starting the target click.
+            const h = msg.hwnd.?;
+            const fg = GetForegroundWindow() orelse continue;
+            var owner: u32 = 0;
+            const thread = GetWindowThreadProcessId(fg, &owner);
+            if (owner != msg.w) continue;
+            const host = FindWindowExW(null, null, wide("Plan9Rio"), null) orelse continue;
+            if (GetWindowThreadProcessId(host, &owner) != thread or owner != msg.w) continue;
+            const me = GetCurrentThreadId();
+            if (AttachThreadInput(thread, me, 1) == 0) return error.FocusQueue;
+            _ = SetActiveWindow(h);
+            _ = BringWindowToTop(h);
+            _ = SetForegroundWindow(h);
+            _ = AttachThreadInput(thread, me, 0);
+            _ = SetForegroundWindow(h);
+            continue;
+        }
+        if (msg.id == 0x204 or msg.id == 0x205 or msg.id == 0x206) {
+            if (SetPropW(msg.hwnd.?, leaked_button, @ptrFromInt(1)) == 0) return error.MarkButton;
+        }
+        _ = DispatchMessageW(&msg);
+    }
+}
+
+fn moveTo(window: HWND, x: i32, y: i32) !void {
+    if (WindowFromPoint(.{ .x = x, .y = y }) != window) return error.UnexpectedInputTarget;
+    if (SetCursorPos(x, y) == 0) return error.CursorMove;
+    Sleep(100);
+    if (WindowFromPoint(.{ .x = x, .y = y }) != window) return error.UnexpectedInputTarget;
+}
+
+// Disposable desktop only. Exercise the native mouse queue from opening
+// the menu through the final release. No WM_COMMAND or forwarded clicks.
+fn realReshape(init: std.process.Init, rio_exe: []const u8) !void {
+    const a = init.arena.allocator();
+    const path = try std.process.executablePathAlloc(init.io, a);
+    var helper = try std.process.spawn(init.io, .{ .argv = &.{ path, "--controls" } });
+    defer {
+        _ = TerminateProcess(helper.id.?, 0);
+        _ = helper.wait(init.io) catch {};
+    }
+    const pid = GetProcessId(helper.id.?);
+    var top: [2]HWND = undefined;
+    var buttons: [2]HWND = undefined;
+    for (control_titles, 0..) |title, i| {
+        for (0..250) |_| {
+            if (FindWindowExW(null, null, wide("STATIC"), title)) |h| {
+                var owner: u32 = 0;
+                _ = GetWindowThreadProcessId(h, &owner);
+                if (owner != pid) return error.NotTestClient;
+                if (FindWindowExW(h, null, wide("BUTTON"), null)) |button| {
+                    top[i] = h;
+                    buttons[i] = button;
+                    break;
+                }
+            }
+            Sleep(50);
+        } else return error.MissingControl;
+    }
+    var env = try init.environ_map.clone(a);
+    defer env.deinit();
+    try env.put("PLAN9_RIO_TEST_CLIENT_PID", try std.fmt.allocPrint(a, "{d}", .{pid}));
+    var rio = try std.process.spawn(init.io, .{ .environ_map = &env, .argv = &.{rio_exe} });
+    defer {
+        _ = TerminateProcess(rio.id.?, 0);
+        _ = rio.wait(init.io) catch {};
+    }
+    const manager_pid = GetProcessId(rio.id.?);
+    const host = try manager(manager_pid);
+    try expectFrames(manager_pid, 8);
+    Sleep(350);
+    try moveTo(buttons[1], 920, 420);
+    mouse_event(2, 0, 0, 0, 0);
+    mouse_event(4, 0, 0, 0, 0);
+    try expectFocus(top[1], "inactive Reshape target");
+    var before: [2]Rect = undefined;
+    for (top, 0..) |h, i| if (GetWindowRect(h, &before[i]) == 0) return error.LostClient;
+
+    try moveTo(host, 610, 90);
+    {
+        mouse_event(8, 0, 0, 0, 0);
+        defer mouse_event(16, 0, 0, 0, 0);
+        const popup = try waitForWindow(manager_pid, wide("Plan9RioMenu"));
+        try moveTo(popup, 610, 106);
+    }
+    Sleep(200);
+    // Reproduce background capture, where Windows may deliver clicks
+    // over a foreign HWND to that application instead of rio.
+    if (PostMessageW(top[1], activate_helper, manager_pid, 0) == 0) return error.HelperActivation;
+    try expectFocus(top[1], "foreign foreground during pick");
+    try moveTo(buttons[0], 220, 350);
+    // A fast click can finish between two 16 ms capture polls.
+    mouse_event(8, 0, 0, 0, 0);
+    mouse_event(16, 0, 0, 0, 0);
+    Sleep(200);
+    for (top, 0..) |h, i| try expectBox(h, before[i]);
+    if (GetPropW(buttons[0], leaked_button) != null) return error.PickReachedControl;
+
+    try moveTo(buttons[1], 920, 420);
+    var red = false;
+    {
+        mouse_event(8, 0, 0, 0, 0);
+        defer mouse_event(16, 0, 0, 0, 0);
+        Sleep(140);
+        for (1..9) |i| {
+            const n: i32 = @intCast(i);
+            if (SetCursorPos(920 - 95 * n, 420 - @divTrunc(180 * n, 8)) == 0) return error.CursorMove;
+            Sleep(50);
+        }
+        for (0..20) |_| {
+            Sleep(25);
+            const dc = GetDC(null) orelse return error.NoPreviewDC;
+            defer _ = ReleaseDC(null, dc);
+            if (GetPixel(dc, 161, 300) == 0xdd and GetPixel(dc, 918, 350) == 0xdd and
+                GetPixel(dc, 440, 241) == 0xdd and GetPixel(dc, 720, 418) == 0xdd)
+            {
+                red = true;
+                break;
+            }
+        }
+    }
+    Sleep(200);
+    for (buttons) |button| if (GetPropW(button, leaked_button) != null) return error.SweepReachedControl;
+    try expectBox(top[1], before[1]);
+    try expectBox(top[0], .{ .left = 164, .top = 244, .right = 916, .bottom = 416 });
+    if (!red) return error.MissingRedOutline;
+    std.debug.print("two-stage Reshape over foreign child controls passed\n", .{});
+}
+
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--controls")) return controls();
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--reshape")) return realReshape(init, args[2]);
     if (args.len == 3 and std.mem.eql(u8, args[1], "--child")) return child(init, args[2]);
     if (args.len != 2) return error.ExpectedRioExecutable;
     const path = try std.process.executablePathAlloc(init.io, a);
