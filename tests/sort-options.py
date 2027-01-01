@@ -125,3 +125,23 @@ with tempfile.TemporaryDirectory() as tmp:
     check("-v", ".", "-", cwd=tmp)
     check("-T.", "-l1", ".", "-", cwd=tmp)
     assert not list(Path(tmp).iterdir())
+
+# Month keys ignore blanks and examine three complete runes. A short
+# name has a different key from an unrecognized three-rune name.
+months = "é\n日\n🌂\nab\néj\n??!\njan\nF e b\n漢字\n漢字月\n".encode()
+for flags in ("-M", "-Mr"):
+    check("-v", "-u", flags, data=months)
+    check("-v", flags, data=months)
+
+# Mapped keys use chartorune even when skip backs up into a separator.
+# Raw keys continue to use exactly the bytes within the selected range.
+for sep in ("λ", "界", "🌂"):
+    data = f"a{sep}z{sep}ab\nab{sep}a{sep}b\nc{sep}b{sep}cc\n".encode()
+    for field in ("1,1f", "1,1M", "1,1r", "2,2w", "2,2fr", "1,2f"):
+        check("-v", "-u", "-t" + sep, "-k" + field, data=data)
+
+# A malformed byte in the input or the -t option denotes Runeerror.
+for sep in ("�", b"\xff", b"\xe2\x82"):
+    for field in ("1,1", "2,2", "2,2f"):
+        check("-v", "-u", "-t", sep, "-k" + field,
+              data=b"a\xffz\nb\x80a\nc\xef\xbf\xbdx\nd\xe2p\n")

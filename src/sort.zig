@@ -91,29 +91,36 @@ const Flags = packed struct {
         };
     }
 
-    fn add(f: Flags, a: Allocator, key: *List, text: Str) !void {
+    // skip can place the end inside a rune. The mapped key builders
+    // test the byte limit before decoding a whole rune from the line.
+    fn add(f: Flags, a: Allocator, key: *List, suffix: Str, limit: usize) !void {
+        const text = suffix[0..limit];
         if (f.numeric or f.exponent) return numericKey(a, key, text, f);
         const start = key.items.len;
         if (f.month) {
             var month: [3]u8 = undefined;
             var used: usize = 0;
-            for (text) |c| {
-                if (blank(c)) continue;
-                month[used] = std.ascii.toUpper(c);
+            var i: usize = 0;
+            while (i < limit) {
+                const r = utf.decode(suffix[i..]).?;
+                i += r.width;
+                if (r.value == ' ' or r.value == '\t') continue;
+                month[used] = if (r.value < 128) std.ascii.toUpper(@intCast(r.value)) else 1;
                 used += 1;
                 if (used == 3) {
                     var n: u8 = 9;
-                    for ([_]Str{ "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC" }, 10..) |name, i| {
-                        if (std.mem.eql(u8, name, &month)) n = @intCast(i);
+                    for ([_]Str{ "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC" }, 10..) |name, index| {
+                        if (std.mem.eql(u8, name, &month)) n = @intCast(index);
                     }
                     try key.append(a, n);
                     break;
                 }
             }
         } else if (f.directory or f.fold or f.ascii or f.spaces) {
-            var rest = text;
-            while (utf.decode(rest)) |r| {
-                rest = rest[r.width..];
+            var i: usize = 0;
+            while (i < limit) {
+                const r = utf.decode(suffix[i..]).?;
+                i += r.width;
                 const c = f.mapped(r.value) orelse continue;
                 var buf: [4]u8 = undefined;
                 const n = try std.unicode.wtf8Encode(c, &buf);
@@ -228,15 +235,28 @@ const Position = struct {
         return value;
     }
 
-    fn offset(p: Position, line: Str, sep: ?Str, end: bool, trim: bool) usize {
+    fn offset(p: Position, line: Str, sep: ?u21, end: bool, trim: bool) usize {
         if (end and p.field < 0) return line.len;
         var i: usize = 0;
         const fields: usize = @intCast(@max(0, p.field));
         for (0..fields) |n| {
             if (i == line.len) return i;
             if (sep) |s| {
-                i += std.mem.find(u8, line[i..], s) orelse return line.len;
-                if (!end or n + 1 != fields) i += s.len;
+                const advance = !end or n + 1 != fields;
+                if (s < 128) {
+                    i += std.mem.findScalar(u8, line[i..], @intCast(s)) orelse return line.len;
+                    if (advance) i += 1;
+                } else {
+                    // chartorune maps each malformed byte to Runeerror,
+                    // which is itself a valid -t separator.
+                    while (utf.decode(line[i..])) |r| {
+                        if (r.value == s) {
+                            if (advance) i += r.width;
+                            break;
+                        }
+                        i += r.width;
+                    } else return line.len;
+                }
             } else {
                 while (i < line.len and blank(line[i])) i += 1;
                 while (i < line.len and !blank(line[i])) i += 1;
@@ -244,7 +264,7 @@ const Position = struct {
         }
         // With a multibyte separator, skip reads the current rune and
         // backs up just one byte before applying the character offset.
-        if (sep != null and sep.?.len > 1 and i < line.len)
+        if (sep != null and sep.? >= 128 and i < line.len)
             i += utf.decode(line[i..]).?.width - 1;
         if (trim) while (i < line.len and blank(line[i])) {
             i += 1;
@@ -267,7 +287,7 @@ const Options = struct {
     unique: bool = false,
     check: bool = false,
     verbose: bool = false,
-    sep: ?Str = null,
+    sep: ?u21 = null,
     output: ?Str = null,
     tmp: Str,
     explicit_tmp: bool = false,
@@ -342,7 +362,7 @@ const Options = struct {
                                     std.debug.print("aw come on, rob\n", .{});
                                     return error.Reported;
                                 }
-                                o.sep = value[0..r.width];
+                                o.sep = r.value;
                             },
                             'k' => {
                                 try o.newField(a);
@@ -398,9 +418,9 @@ const Options = struct {
         for (o.fields.items) |field| {
             const start = field.start.offset(line, o.sep, false, field.flags.left);
             const end = field.end.offset(line, o.sep, true, field.flags.right);
-            try field.flags.add(a, &k, line[start..@max(start, end)]);
+            try field.flags.add(a, &k, line[start..], end -| start);
         }
-        if (!o.unique or k.items.len == 0) try o.flags.add(a, &k, line);
+        if (!o.unique or k.items.len == 0) try o.flags.add(a, &k, line, line.len);
         if (o.verbose) {
             std.debug.print("{s}\n", .{line});
             var buf: [4096]u8 = undefined;
@@ -796,8 +816,8 @@ test "sort omitted end fields and wrapped field positions" {
 
 test "sort multibyte delimiter leaves cursor on the last byte of the rune" {
     const end = Position{ .field = 1 };
-    try std.testing.expectEqual(2, end.offset("aλβ", "λ", true, false));
-    try std.testing.expectEqual(4, end.offset("aλβ", "λ", false, false));
+    try std.testing.expectEqual(2, end.offset("aλβ", 'λ', true, false));
+    try std.testing.expectEqual(4, end.offset("aλβ", 'λ', false, false));
 }
 
 test "sort retains the initial empty run for a zero line limit" {
@@ -816,4 +836,18 @@ test "sort retains the initial empty run for a zero line limit" {
     var w = Io.Writer.fixed(&buf);
     try s.output(&w);
     try std.testing.expectEqualStrings("only\n", w.buffered());
+}
+
+test "sort decodes complete runes in month and mapped field keys" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const months = Options{ .tmp = ".", .flags = .{ .month = true } };
+    try std.testing.expectEqualStrings("\x00", try months.key(a, "漢字"));
+    try std.testing.expectEqualStrings("\x09\x00", try months.key(a, "漢字月"));
+    var fields = Options{ .tmp = "." };
+    try fields.parse(a, &.{ "-tλ", "-u", "-k1,1f" });
+    try std.testing.expectEqualStrings("Aλ\x00", try fields.key(a, "aλb"));
+    const second = Position{ .field = 1 };
+    try std.testing.expectEqual(2, second.offset("a\xffb", 0xfffd, false, false));
 }
