@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import runpy
 import select
+import socket
 import subprocess as sp
 
 wire = runpy.run_path(str(Path(__file__).with_name("devdraw-queue.py")))
@@ -10,7 +11,8 @@ packet, string = wire["packet"], wire["string"]
 
 
 def exercise(server, env, cwd):
-    proc = sp.Popen([server], stdin=sp.PIPE, stdout=sp.PIPE, cwd=cwd, env=env)
+    child_env = dict(env, HOSTNAME="unused", LC_ALL="en_US.UTF-8")
+    proc = sp.Popen([server], stdin=sp.PIPE, stdout=sp.PIPE, cwd=cwd, env=child_env)
 
     def check(kind, title):
         body = string(title.encode())
@@ -37,9 +39,18 @@ def exercise(server, env, cwd):
         ]
         if props.splitlines() != expected:
             raise AssertionError((server, title, props))
+        metadata = sp.check_output(["xprop", "-name", title, "WM_CLIENT_MACHINE", "WM_LOCALE_NAME"],
+                                   env=env, cwd=cwd, timeout=5, text=True)
+        if metadata.splitlines() != [f'WM_CLIENT_MACHINE(STRING) = "{socket.gethostname()}"',
+                                     'WM_LOCALE_NAME(STRING) = "C"']:
+            raise AssertionError((server, title, "unexpected client machine or locale"))
 
     try:
         check(14, "hintprobe")
+        # Check that Tlabel writes these again even after an external change.
+        for prop in ("WM_CLIENT_MACHINE", "WM_LOCALE_NAME"):
+            sp.run(["xprop", "-name", "hintprobe", "-f", prop, "8s", "-set", prop, "changed"],
+                   env=env, cwd=cwd, timeout=5, check=True)
         check(12, "renamed")
     finally:
         proc.stdin.close()
