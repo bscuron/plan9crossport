@@ -360,7 +360,9 @@ const Text = struct {
     fn look(t: *Text, g: *Grid) !void {
         const i = @min(t.anchor, t.end);
         const j = @max(t.anchor, t.end);
-        if (i == j) return;
+        // wlook requires room for two copies of the selection before
+        // searching. A long suffix can otherwise match an overlapping prefix.
+        if (i == j or j - i > t.len() / 2) return;
         const all = try std.mem.concat(t.a, u21, &.{ t.output.items, t.input.items });
         defer t.a.free(all);
         const target = all[i..j];
@@ -1572,6 +1574,31 @@ test "9term ambiguous completion at a transcript line ending advances the caret"
     defer t.allocator.free(snapshot_text);
     try t.expectEqualStrings("ab\n012345678z901234567890123456789\n[ab1 ab2]\n% x", snapshot_text);
     try t.expectEqualSlices(u21, &.{'x'}, text.input.items);
+}
+
+test "9term Look leaves long overlapping selections in place" {
+    const t = std.testing;
+    var text = Text{ .a = t.allocator };
+    defer text.deinit();
+    var grid = Grid{ .a = t.allocator, .rows = 2, .cols = 24, .tab = 8, .cw = 8, .lh = 12 };
+    defer grid.lines.deinit(t.allocator);
+    try text.receive("αbαbαb");
+    text.anchor = 2;
+    text.end = 6;
+    try text.look(&grid);
+    try t.expectEqual(2, text.anchor);
+    try t.expectEqual(6, text.end);
+    text.anchor = 4;
+    try text.look(&grid);
+    try t.expectEqual(0, text.anchor);
+    try t.expectEqual(2, text.end);
+    // With space for exactly two copies, wrapping is still allowed.
+    try text.receive("αb");
+    text.anchor = 8;
+    text.end = 4;
+    try text.look(&grid);
+    try t.expectEqual(0, text.anchor);
+    try t.expectEqual(4, text.end);
 }
 
 test "terminal selection search, cut, paste, partial line submission and send" {
