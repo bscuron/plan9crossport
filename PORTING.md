@@ -328,6 +328,14 @@ Recheck the locations and status at the end of the port. In particular,
 Paint now presents changed rows on Win32, while P05 covers the wider
 display backends.
 
+Windows selection feedback (P05, P06). The darker yellow text selection
+highlight can lag behind the pointer while dragging. In Acme, the event
+loop batches motion, then `View.paint` redraws the editor and Win32
+`present` uploads all rows. The cause of the delay is unmeasured.
+After porting, compare pointer-to-highlight latency with small and large
+windows, with and without rio. Verify the selected text, highlight bounds
+and final selection after release against plan9port.
+
 ### Performance constraints
 
 1. No new features.
@@ -371,7 +379,7 @@ P01 to P36 are in rough priority order; P37 onward were added at `aebb246` and a
 | P03 | `memdraw.zig`, `devdraw.zig`, `frame.zig`, `font.zig`, `term.zig` box, `acmefs.zig` `View.fill` | Per-pixel generic drawing. Add fill, copy and masked-blend row paths | Byte-identical buffers; see Drawing traps |
 | P04 | `memdraw.zig` `memimagedraw` | Self-draws copy the whole destination. For unmasked, non-repl draws iterate in overlap-safe order | Overlap results in both directions; keep a copy for an aliased mask or repl source |
 | P05 | `xwindow.zig`, `win32window.zig`, `cocoa.zig`, `devdraw.zig` | Every backend uploads the whole frame. Damage rectangles, then MIT-SHM (local X11 only) | Expose, resize, remote displays |
-| P06 | `acmefs.zig` `editLoop`, `paint` | Repaints everything on any mouse event, including hover. Dirty regions | Partial equals full repaint; paint side effects (`syncMenu` tag events, `columnate`, `reveal_output`, `frame_end`) |
+| P06 | `acmefs.zig` `editLoop`, `paint` | Repaints the whole editor after batches of mouse events. Track dirty regions | Partial equals full repaint; paint side effects (`syncMenu` tag events, `columnate`, `reveal_output`, `frame_end`) |
 | P07 | `sam.zig:1912-1958` `graphical` | Repaints on hover. Paint on change, merge motion | Never merge button transitions; menu hover and drag selection still repaint |
 | P08 | `term.zig:1238-1256`, `win.zig:235-281` | One render (9term) or acme update (win) per PTY read. 9term: process each read, render once when drained. win: cut the cost per update without joining reads | Joining reads changes output: CR, backspace, echo cancel and password prompts depend on read boundaries. Partial UTF-8 and OSC, scroll-follow, acme event order. **ASK** before merging win writes |
 | P09 | `font.zig` `glyphExact`, `frame.zig`, `acmefs.zig` `bodyFrame` | Repeated glyph lookup and layout; long lines are decoded past the visible frame. Cache lookups, stop decoding when full | Same glyphs and wrapping, `f.count`/`f.full`, rune 0 fallback, lazy subfont loading |
