@@ -42,8 +42,8 @@ int main(int argc, char **argv){ int acme=argc>1; int faces=argc>1 && !strcmp(ar
                 XWarpPointer(d,None,w,0,0,0,0,18,19);
                 XSync(d,False);
                 XFixesCursorImage *c=XFixesGetCursorImage(d);
-                if(!c || c->width!=32 || c->height!=32 || c->xhot!=6 || c->yhot!=4) return 4;
-                if((unsigned)c->pixels[0]!=0xff000000 || (unsigned)c->pixels[2]!=0xffffffff || c->pixels[4]) return 5;
+                if(!c || c->width!=16 || c->height!=16 || c->xhot!=3 || c->yhot!=2) return 4;
+                if((unsigned)c->pixels[0]!=0xff000000 || (unsigned)c->pixels[1]!=0xffffffff || c->pixels[2]) return 5;
                 XFree(c);
                 return 0;
             }
@@ -259,7 +259,7 @@ try:
     send(2,32)
     def window(i,rect,color):
         return b'b'+struct.pack("<IIBIB9I",i,1,0,0x68081828,0,*rect,*rect,color)
-    pixels=b'A'+struct.pack("<IIIB",1,0,0,0)
+    pixels=b'JA'+struct.pack("<IIIB",1,0,0,0)
     pixels+=window(1,(0,0,10,10),0x0000ffff)
     pixels+=window(2,(3,3,9,9),0xffffffff)
     pixels+=b'y'+struct.pack("<5I",2,3,3,9,9)+bytes([0,0,255,0])*36+b'v'

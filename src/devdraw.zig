@@ -1073,7 +1073,10 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
                 device.snarf.attach(display.?.io, display.?.env, &window);
             }
             if (@hasDecl(Window, "setCursor") and active and (kind == 6 or kind == 28)) {
-                window.setCursor(try @import("cursor.zig").decode(body)) catch |err| {
+                const cursor = @import("cursor.zig");
+                const x11 = std.mem.eql(u8, display.?.env.get("PLAN9_DISPLAY") orelse "", "x11");
+                const shape = if (x11) try cursor.decodeX11(body) else try cursor.decode(body);
+                window.setCursor(shape) catch |err| {
                     code = 1;
                     try putString(&reply.writer, @errorName(err));
                 };

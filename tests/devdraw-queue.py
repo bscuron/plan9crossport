@@ -52,6 +52,38 @@ def check_bounce(screen, stream, expect):
             raise AssertionError((mask, actual, expected))
 
 
+def check_cursors(screen, stream, expect):
+    # X11 uses the small cursor even when the large one has different
+    # content and hotspot. Compare all pixels, including transparent rows.
+    screen.move(80, 80)
+    def capture(name, hotspot):
+        deadline = time.monotonic() + 2
+        while True:
+            image = screen.pointer(name)
+            if image[:2] == hotspot:
+                return image
+            if time.monotonic() >= deadline:
+                raise AssertionError((name, image[:2], hotspot))
+            time.sleep(.01)
+
+    arrow = capture("initial", (1, 1))
+    small = struct.pack(">ii", -3, -2) + b"\x40" + bytes(31) + b"\x80" + bytes(30) + b"\x01"
+    large = struct.pack(">ii", -8, -9) + bytes(128) + b"\xff" * 128
+    for kind, cursor in ((6, small), (28, small + large)):
+        stream.write(packet(1, kind, cursor + b"\0"))
+        expect(1, kind + 1, b"")
+        image = capture(f"custom-{kind}", (3, 2))
+        if kind == 6:
+            first = image
+        elif image != first:
+            raise AssertionError("Tcursor and Tcursor2 differ")
+        stream.write(packet(1, kind, cursor + b"\1"))
+        expect(1, kind + 1, b"")
+        if capture(f"reset-{kind}", (1, 1)) != arrow:
+            raise AssertionError("cursor reset failed")
+    return arrow, first
+
+
 def exercise(server, plan9, fullscreen=False):
     with private_display(plan9) as (screen, env, cwd):
         screen.move(900, 600)
@@ -123,7 +155,7 @@ def exercise(server, plan9, fullscreen=False):
                 screen.x.XSync(screen.display, 0)
                 resized((9, 11, 512, 412))
                 toggle((29, 31, 289, 221))
-                return
+                return check_cursors(screen, proc.stdin, expect)
 
             def modifier(symbol, down):
                 code = screen.x.XKeysymToKeycode(screen.display, C.c_ulong(symbol))
@@ -231,6 +263,10 @@ def exercise(server, plan9, fullscreen=False):
 if __name__ == "__main__":
     plan9 = Path(os.environ["PLAN9"]).resolve()
     for server in (plan9 / "bin/devdraw", Path(os.environ.get("NINE", "zig-out/bin/9")).resolve().with_name("devdraw")):
-        exercise(server, plan9, fullscreen=True)
+        cursors = exercise(server, plan9, fullscreen=True)
+        if server == plan9 / "bin/devdraw":
+            reference = cursors
+        elif cursors != reference:
+            raise AssertionError("cursor pixels differ from plan9port")
         exercise(server, plan9)
         print(server, "passed")

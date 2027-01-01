@@ -264,6 +264,7 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
 pub fn enableDevdrawKeys(w: *Window) !void {
     try w.enableEditorKeys();
     w.devdraw = .{};
+    try w.setCursor(null);
 }
 pub fn enableEditorKeys(w: *Window) !void {
     // Include KeyRelease for an Alt tap, and FocusChange to disarm Alt
@@ -324,15 +325,18 @@ pub fn bounceMouse(w: *Window, a: Alloc, env: *const Env, p: @import("draw.zig")
     }, "");
     try w.output.interface.flush();
 }
-pub fn setCursor(w: *Window, shape: ?@import("cursor.zig").Cursor2) !void {
+pub fn setCursor(w: *Window, requested: ?@import("cursor.zig").Cursor2) !void {
+    const side: u32 = if (w.devdraw != null) 16 else 32;
+    const size = side | (side << 16);
+    const shape = if (requested == null and w.devdraw != null) @import("cursor.zig").bigarrow else requested;
     const source = w.id + 2;
     const mask = w.id + 3;
     const gc = w.id + 4;
     const cursor_id = w.id + 5;
     if (shape) |c| {
-        // Depth-one ZPixmap rows occupy exactly four bytes at this width.
-        try w.request(53, 1, &.{ source, w.id, 0x200020 }, "");
-        try w.request(53, 1, &.{ mask, w.id, 0x200020 }, "");
+        // Depth-one ZPixmap rows occupy exactly four bytes at either width.
+        try w.request(53, 1, &.{ source, w.id, size }, "");
+        try w.request(53, 1, &.{ mask, w.id, size }, "");
         try w.request(55, 0, &.{ gc, source, 0 }, "");
         var bits: [128]u8 = undefined;
         var coverage: [128]u8 = undefined;
@@ -340,10 +344,11 @@ pub fn setCursor(w: *Window, shape: ?@import("cursor.zig").Cursor2) !void {
             bits[i] = if (w.bitmap_msb) set else @bitReverse(set);
             coverage[i] = if (w.bitmap_msb) set | clear else @bitReverse(set | clear);
         }
-        try w.request(72, 2, &.{ source, gc, 0x200020, 0, 1 << 8 }, &bits);
-        try w.request(72, 2, &.{ mask, gc, 0x200020, 0, 1 << 8 }, &coverage);
-        const x: u32 = @intCast(std.math.clamp(0 -| c.offset.x, 0, 31));
-        const y: u32 = @intCast(std.math.clamp(0 -| c.offset.y, 0, 31));
+        try w.request(72, 2, &.{ source, gc, size, 0, 1 << 8 }, bits[0 .. side * 4]);
+        try w.request(72, 2, &.{ mask, gc, size, 0, 1 << 8 }, coverage[0 .. side * 4]);
+        const max: i32 = @intCast(side - 1);
+        const x: u32 = @intCast(std.math.clamp(0 -| c.offset.x, 0, max));
+        const y: u32 = @intCast(std.math.clamp(0 -| c.offset.y, 0, max));
         try w.request(93, 0, &.{ cursor_id, source, mask, 0, 0xffff0000, 0xffffffff, x | (y << 16) }, "");
         try w.request(60, 0, &.{gc}, "");
         try w.request(54, 0, &.{source}, "");
