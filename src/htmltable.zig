@@ -139,7 +139,16 @@ pub const Table = struct {
                 // an unbounded dense pointer grid.
                 if (end > (16 * 1024 * 1024) / rows.len) return error.TableTooLarge;
                 if (end > occupied.items.len) try occupied.appendNTimes(a, 0, end - occupied.items.len);
-                if (cell.rowspan > 1) @memset(occupied.items[col..end], r +| cell.rowspan);
+                if (cell.rowspan > 1) {
+                    @memset(occupied.items[col..end], r +| cell.rowspan);
+                } else {
+                    // finish_table consumes an existing rowspan only when it
+                    // places that cell. A colspan can cross an occupied column
+                    // and postpone its remaining rows without replacing it.
+                    for (occupied.items[col..end]) |*until| {
+                        if (until.* > r) until.* +|= 1;
+                    }
+                }
                 col = end;
             }
         }
@@ -152,8 +161,24 @@ pub const Table = struct {
         for (table.grid, 0..) |*row, r| row.* = slots[r * table.ncol ..][0..table.ncol];
         cur = table.cells;
         while (cur) |cell| : (cur = cell.next) {
-            const end = @min(rows.len, cell.row +| @max(1, cell.rowspan));
-            for (table.grid[cell.row..end]) |row| @memset(row[cell.col..][0..cell.colspan], cell);
+            @memset(table.grid[cell.row][cell.col..][0..cell.colspan], cell);
+        }
+        // Fill only unclaimed positions. A new multi-row cell supersedes
+        // the previous span in each of its columns.
+        for (0..table.ncol) |col| {
+            var pending: ?*Tablecell = null;
+            var left: usize = 0;
+            for (table.grid) |row| {
+                if (row[col]) |cell| {
+                    if (cell.rowspan > 1) {
+                        pending = cell;
+                        left = cell.rowspan - 1;
+                    }
+                } else if (left > 0) {
+                    row[col] = pending;
+                    left -= 1;
+                }
+            }
         }
     }
 };
@@ -409,4 +434,24 @@ test "libhtml an empty row cannot reopen the preceding row" {
     try t.expectEqual(1, table.ncol);
     try t.expectEqual(1, table.grid[0][0].?.cellid);
     try t.expectEqual(2, table.grid[1][0].?.cellid);
+}
+
+test "libhtml colspan crossing a rowspan defers or replaces the earlier cell" {
+    var doc = try h.parsehtml(t.allocator, "<table><tr><td>A<td rowspan=2>B<td>C<td>D" ++
+        "<tr><td colspan=2>E<td>F<td>G<tr><td>H<td>I<td>J</table>", "", .utf8);
+    defer doc.deinit();
+    const table = doc.tables.?;
+    const expected = [_][4]usize{ .{ 1, 2, 3, 4 }, .{ 5, 5, 6, 7 }, .{ 8, 2, 9, 10 } };
+    for (table.grid, expected) |row, ids| {
+        for (row, ids) |cell, id| try t.expectEqual(id, cell.?.cellid);
+    }
+    try t.expect(table.grid[2][1] == table.grid[0][1]);
+    try t.expectEqual(2, table.rows[2].cells.?.nextinrow.?.col);
+
+    var replaced = try h.parsehtml(t.allocator, "<table><tr><td>A<td rowspan=3>B<td>C<td>D" ++
+        "<tr><td rowspan=2 colspan=2>E<td>F<td>G<tr><td>H<td>I<tr><td>J<td>K<td>L<td>M</table>", "", .utf8);
+    defer replaced.deinit();
+    const grid = replaced.tables.?.grid;
+    try t.expect(grid[1][0] == grid[2][1]);
+    try t.expectEqual(11, grid[3][1].?.cellid);
 }
