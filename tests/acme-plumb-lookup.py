@@ -61,13 +61,33 @@ with private_display(prefix) as (screen, env, cwd):
         write("ctl", b"name proj/../src/one\n")
         time.sleep(.4)
         # The click counts runes, but the message's data size counts bytes.
-        for attr in (b"click=5", b""):
-            if not attr:
-                write("addr", b"#0,#9")
+        for addr, attr, expected in (
+                (None, b"click=5", text),
+                (b"#0,#5", b"", "αtwo:".encode()),
+                (b"#5,#7", b"", b"2:"),
+                (b"#6,#9", b"click=5", text),
+                (b"#0,#9", b"", text)):
+            if addr:
+                write("addr", addr)
                 write("ctl", b"dot=addr")
             screen.click(3, 62, 56)
-            msg = receive(capture, text)
-            assert msg == b"acme\ncapture\nsrc\ntext\n" + attr + b"\n10\n" + text, msg
+            msg = receive(capture, expected)
+            assert msg == b"acme\ncapture\nsrc\ntext\n%s\n%d\n%s" % (attr, len(expected), expected), msg
+
+        # A vertical sweep past the tag selects the remaining text.
+        # Clamping to the original row would turn it into a click.
+        for y, end, directory, expected in (
+                (40, 75, b"src", b"/src/one Del Snarf Undo Put | Look "),
+                (40, 6, b"src", b"proj/.."),
+                (24, 83, os.fsencode(cwd), b"ut Paste Snarf Sort Zerox Delcol "),
+                (6, 78, os.fsencode(cwd), b"ol Kill Putall Dump Exit ")):
+            screen.move(62, y)
+            screen.button(3, True)
+            screen.move(62, end)
+            time.sleep(.2)
+            screen.button(3, False)
+            msg = receive(capture, expected)
+            assert msg == b"acme\ncapture\n%s\ntext\n\n%d\n%s" % (directory, len(expected), expected), msg
 
         events = start("9p", "read", "acme/1/event")
         time.sleep(.4)
