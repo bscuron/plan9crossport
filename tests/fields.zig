@@ -892,3 +892,24 @@ test "libip Ethernet pairs consume hexadecimal prefixes" {
             try t.expectEqual(expected, try p9.ip.parseether(std.mem.span(s)));
     }
 }
+
+extern fn v4tov6([*]u8, [*]const u8) void;
+extern fn v6tov4([*]u8, [*]const u8) c_int;
+
+test "libip mapped addresses and unspecified address conversions" {
+    for ([_][4]u8{ .{ 0, 0, 0, 0 }, .{ 127, 0, 0, 1 }, .{ 192, 0, 2, 42 }, .{ 255, 255, 255, 255 } }) |v4| {
+        var v6: [16]u8 = undefined;
+        v4tov6(&v6, &v4);
+        try t.expectEqual(v6, p9.ip.v4tov6(v4));
+        try t.expectEqual(v4, try p9.ip.v6tov4(v6));
+    }
+    for ([_]Cstr{ "::", "::1", "::ffff:0.0.0.0", "::ffff:192.0.2.42", "2001:db8::1" }) |s| {
+        var v6: [16]u8 = undefined;
+        _ = parseip(&v6, s);
+        var v4: [4]u8 = undefined;
+        if (v6tov4(&v4, &v6) < 0)
+            try t.expectError(error.NotIPv4, p9.ip.v6tov4(v6))
+        else
+            try t.expectEqual(v4, try p9.ip.v6tov4(v6));
+    }
+}

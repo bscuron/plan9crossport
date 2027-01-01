@@ -233,3 +233,31 @@ test "libip shorthand is distinct from strict input validation" {
     // An IPv4 suffix needs two words. The C parser would overrun its buffer.
     try t.expectError(error.InvalidAddress, parseip("1:2:3:4:5:6:7:192.0.2.1"));
 }
+
+pub const IPnoaddr: Address = @splat(0);
+pub const IPallbits: Address = @splat(255);
+pub const IPv4bcast = v4tov6(.{ 255, 255, 255, 255 });
+pub const IPv4allsys = v4tov6(.{ 224, 0, 0, 1 });
+pub const IPv4allrouter = v4tov6(.{ 224, 0, 0, 2 });
+
+pub fn v4tov6(v4: [4]u8) Address {
+    return v4prefix ++ v4;
+}
+pub fn v6tov4(addr: Address) ![4]u8 {
+    if (isv4(addr) or std.mem.eql(u8, &addr, &IPnoaddr)) return addr[12..16].*;
+    return error.NotIPv4;
+}
+pub fn equivip(a: [4]u8, b: [4]u8) bool {
+    return std.mem.eql(u8, &a, &b);
+}
+
+const interfaces = @import("ipifc.zig");
+pub const Ipifc = interfaces.Ipifc;
+pub const Iplifc = interfaces.Iplifc;
+pub const readipifc = interfaces.readipifc;
+pub const freeipifc = interfaces.freeipifc;
+pub const myipaddr = interfaces.myipaddr;
+pub const myetheraddr = interfaces.myetheraddr;
+test {
+    _ = interfaces;
+}
