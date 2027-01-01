@@ -2994,6 +2994,7 @@ const View = struct {
     // is currently executing a command.
     client_column: ?usize = null,
     warning: Str = "",
+    edit_reported: bool = false,
     closing: bool = false,
     prompt: Prompt = .none,
     entry: Buffer = .empty,
@@ -3794,9 +3795,19 @@ const View = struct {
     fn submitLocal(v: *View, w: *Window, prompt: Prompt, text: Str) !void {
         try v.requestEntry(prompt, text);
         defer v.prompt = .none;
+        v.submitInteractive(w);
+    }
+    fn submitInteractive(v: *View, w: *Window) void {
         v.warning = "";
+        v.edit_reported = false;
         v.submitEntry(w) catch |err| {
-            v.warning = @errorName(err);
+            if (v.edit_reported) return;
+            v.warning = if (v.prompt == .edit) switch (err) {
+                error.NoAddress => "Edit: command takes no address",
+                error.Address => "Edit: address out of range",
+                error.Order => "Edit: addresses out of order",
+                else => @errorName(err),
+            } else @errorName(err);
         };
     }
     fn builtin(_: *const View, text: Str) bool {
@@ -4824,9 +4835,8 @@ const View = struct {
                     // A loop can use one file thousands of times.
                     if (op.op == 'r' and (contents == null or !eq(name, previous_path))) {
                         const path = if (name.len == 0) try win.path() else try v.editPath(win, a, name);
-                        const info = try Io.Dir.cwd().statFile(h.io, path, .{});
-                        if (info.kind != .file) return error.NotRegularFile;
-                        const file = try Window.readText(h, path);
+                        if (name.len != 0) try warnDuplicate(h, win, path);
+                        const file = try readEdit(h, path);
                         if (contents) |data| h.a.free(data);
                         contents = file.text;
                         previous_path = name;
@@ -4927,9 +4937,8 @@ const View = struct {
             if (f.nested.op != 'e') continue;
             const arg = f.nested.arg;
             const path = if (arg.len == 0) try arena.dupe(u8, try win.path()) else try v.editPath(win, arena, arg);
-            const info = try Io.Dir.cwd().statFile(h.io, path, .{});
-            if (info.kind != .file) return error.NotRegularFile;
-            inputs.appendAssumeCapacity(.{ .win = win, .path = path, .file = try Window.readText(h, path) });
+            if (arg.len != 0) try warnDuplicate(h, win, path);
+            inputs.appendAssumeCapacity(.{ .win = win, .path = path, .file = try readEdit(h, path) });
         }
         h.edit_serial += 1;
         for (inputs.items) |input| {
@@ -4940,21 +4949,28 @@ const View = struct {
         }
     }
     fn writeEdit(h: *Host, w: *Window, where: Range, path: Str) !void {
-        const same = eq(w.tag.items[0..w.name_len], path);
-        const whole = where.start == 0 and where.end == w.doc.body.items.len;
-        if (same and whole) return w.putFile(h);
-        // An explicit export may replace an existing file. Recheck its
-        // identity on the open handle, as for Put with a filename.
+        if (h.selfMount(path)) return error.SelfMount;
+        const body = w.doc.body.items;
+        if (where.start > where.end or where.end > body.len) return error.Address;
+        const whole = where.start == 0 and where.end == body.len;
+        // ecmd.c calls putfile directly. Even a whole-file Edit w must
+        // write the addressed bytes without Put's autoindent trimming.
+        const bytes = body[where.start..where.end];
         const expected = Stamp.get(h.io, path);
+        if (w.name_len == 0) {
+            // cmdname adopts the first path before checking for an
+            // existing file. A second w can confirm that exact version.
+            try w.changeName(h, path);
+            w.doc.setDirty(true);
+        }
+        const same = try w.sameFileName(h, path);
         if (same) if (expected) |now| try w.checkPut(h, path, now);
-        const stamp = try Stamp.save(h.io, path, expected, w.doc.body.items[where.start..where.end]);
-        if (w.name_len == 0) try w.changeName(h, path);
-        if (eq(w.tag.items[0..w.name_len], path)) {
-            w.doc.stamp = .init(stamp, w.doc.body.items[where.start..where.end]);
+        const stamp = try Stamp.save(h.io, path, expected, bytes);
+        if (same) {
+            w.doc.stamp = .init(stamp, bytes);
             w.doc.setDirty(!whole);
-            // A partial write sets the dirty bit but doesn't advance
-            // putseq, which independently controls the Put tag word.
-            if (whole) w.doc.saved_revision = w.doc.revision;
+            // putfile advances putseq even for a partial write.
+            w.doc.saved_revision = w.doc.revision;
             h.logWindow(w, "put");
         }
     }
@@ -4963,33 +4979,57 @@ const View = struct {
         const op = cmd[0];
         if (cmd.len > 1 and !std.ascii.isWhitespace(cmd[1])) return error.Blank;
         const arg = std.mem.trim(u8, cmd[1..], " \t");
+        if (op == 'e' and !try w.canDiscard(h)) return;
+        if (arg.len == 0 and w.name_len == 0) {
+            try h.output(0, if (op == 'w') "Edit: no name specified for 'w' command\n" else "Edit: no file name given\n");
+            v.edit_reported = true;
+            return error.NoFile;
+        }
         const path = if (arg.len == 0) try h.a.dupe(u8, try w.path()) else try v.editPath(w, h.a, arg);
         defer h.a.free(path);
-        if (op == 'w') return writeEdit(h, w, where, path);
-        if (op == 'e' and !try w.canDiscard(h)) return;
+        if (arg.len != 0) try warnDuplicate(h, w, path);
+        if (op == 'w') return writeEdit(h, w, where, path) catch |err| {
+            try h.fileWarning(true, path, err);
+            v.edit_reported = true;
+            return err;
+        };
         // Read before changing the name or text. A failed read must leave
         // both the original buffer and its on-disk stamp intact.
-        const info = try Io.Dir.cwd().statFile(h.io, path, .{});
-        if (info.kind != .file) return error.NotRegularFile;
-        const file = try Window.readText(h, path);
+        const file = readEdit(h, path) catch |err| {
+            var buf: [256]u8 = undefined;
+            if (err == error.IsDir)
+                try h.warn("Edit: {s} is a directory\n", .{path})
+            else
+                try h.warn("Edit: can't open {s}: {s}\n", .{ path, Host.reason(@errorName(err), &buf) });
+            v.edit_reported = true;
+            return err;
+        };
         defer h.a.free(file.text);
         try v.applyFile(w, where, op, path, file);
     }
+    fn readEdit(h: *Host, path: Str) !Window.FileText {
+        if (h.selfMount(path)) return error.SelfMount;
+        const info = try Io.Dir.cwd().statFile(h.io, path, .{});
+        if (info.kind == .directory) return error.IsDir;
+        if (info.kind != .file) return error.NotRegularFile;
+        return Window.readText(h, path);
+    }
+    fn warnDuplicate(h: *Host, w: *Window, path: Str) !void {
+        for (0..h.windows.items.len) |i| {
+            const other = h.windows.items[i];
+            if (other.deleted or other.doc == w.doc or !try other.sameFileName(h, path)) continue;
+            try h.warn("warning: duplicate file name \"{s}\"\n", .{path});
+            break;
+        }
+    }
     fn applyFile(v: *View, w: *Window, where: Range, op: u8, path: Str, file: Window.FileText) !void {
         const h = v.host;
-        const same = eq(w.tag.items[0..w.name_len], path);
+        const same = try w.sameFileName(h, path);
         const whole = where.start == 0 and where.end == w.doc.body.items.len;
         const contents = file.text;
         const n = contents.len;
         const rename = !same and (op == 'e' or w.name_len == 0);
-        if (rename) {
-            for (h.windows.items) |other| {
-                if (other.deleted or other.doc == w.doc or !eq(path, other.tag.items[0..other.name_len])) continue;
-                try h.warn("warning: duplicate file name \"{s}\"\n", .{path});
-                break;
-            }
-            try w.changeName(h, path);
-        }
+        if (rename) try w.changeName(h, path);
         w.join_next = rename;
         defer w.join_next = false;
         try w.replaceFrom(h, where, contents, 'K');
@@ -4998,9 +5038,8 @@ const View = struct {
         if (whole and (same or rename)) {
             w.doc.stamp = file.state;
             w.doc.setDirty(file.converted);
-            // Edit e updates the file stamp and clears dirty without
-            // recording a Put at the new undo sequence.
-            if (op != 'e') w.doc.saved_revision = if (w.doc.dirty) null else w.doc.revision;
+            // Both e and a whole-file r set editclean without recording
+            // a Put at the new undo sequence (edit.c allupdate).
             h.logWindow(w, "get");
         }
     }
@@ -5201,10 +5240,8 @@ const View = struct {
                     if (w) |file| file.tag_expanded = true;
                     break :blk "\n";
                 }
-                v.submitEntry(w orelse return) catch |err| {
-                    v.warning = @errorName(err);
-                    std.debug.print("acme: {s}: {s}\n", .{ @tagName(v.prompt), v.warning });
-                };
+                v.submitInteractive(w orelse return);
+                if (v.warning.len != 0) std.debug.print("acme: {s}: {s}\n", .{ @tagName(v.prompt), v.warning });
                 v.prompt = .none;
                 return;
             },
@@ -9297,6 +9334,85 @@ test "Edit b f and counted u use Acme files, status marks and persistent history
     try v.editCommand(other, "u-2");
     try t.expectEqualStrings("renamed", std.fs.path.basename(try other.path()));
     try t.expectEqualStrings("abc", other.doc.body.items);
+}
+
+test "Acme Edit writes exact rune ranges and confirms overwrites through relative tags" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "file" });
+    defer a.free(path);
+    const text = "λψ  \nend\t";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = text });
+    var h = Host{ .a = a, .io = t.io, .user = "test", .autoindent = true };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    defer v.entry.deinit(a);
+    const w = try h.create(path);
+    try w.getFile(&h);
+    try v.submitLocal(w, .edit, "w");
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings(text, try tmp.dir.readFile(t.io, "file", &buf));
+    try t.expectEqualStrings(text, w.doc.body.items);
+    try v.submitLocal(w, .edit, "#99w part");
+    try t.expectEqualStrings("Edit: address out of range", v.warning);
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "part", .{}));
+    try v.submitLocal(w, .edit, ",r ./file");
+    try t.expect(!w.doc.dirty);
+    try w.syncMenu(&h);
+    try t.expect(std.mem.find(u8, w.tag.items, " Undo Put") != null);
+    try v.submitLocal(w, .edit, "#1,#2w part");
+    try t.expectEqualStrings("ψ", try tmp.dir.readFile(t.io, "part", &buf));
+    try v.submitLocal(w, .edit, "$w empty");
+    try t.expectEqualStrings("", try tmp.dir.readFile(t.io, "empty", &buf));
+    try v.submitLocal(w, .edit, "#1r part");
+    try t.expectEqualStrings("λψψ  \nend\t", w.doc.body.items);
+    try t.expectEqual(Range{ .start = 2, .end = 4 }, w.dot);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "external" });
+    try v.submitLocal(w, .edit, "#0,#2w ./file");
+    try t.expectEqualStrings("external", try tmp.dir.readFile(t.io, "file", &buf));
+    try t.expectEqualStrings("", v.warning);
+    try v.submitLocal(w, .edit, "#0,#2w file");
+    try t.expectEqualStrings("λψ", try tmp.dir.readFile(t.io, "file", &buf));
+    try t.expect(w.doc.dirty);
+    try w.syncMenu(&h);
+    try t.expect(std.mem.find(u8, w.tag.items, " Put") == null);
+}
+
+test "Acme Edit reports file names and protects the first write of an unnamed window" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "file" });
+    defer a.free(path);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "original" });
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    defer v.entry.deinit(a);
+    const w = try h.create("");
+    try w.write(&h, .body, "local");
+    try v.submitLocal(w, .edit, "w");
+    try v.submitLocal(w, .edit, "r");
+    const messages = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("Edit: no name specified for 'w' command\nEdit: no file name given\n", messages.doc.body.items);
+    _ = try h.create(path);
+    const cmd = try std.mem.concat(a, u8, &.{ "w ", path });
+    defer a.free(cmd);
+    try v.submitLocal(w, .edit, cmd);
+    try t.expect(std.mem.find(u8, messages.doc.body.items, "warning: duplicate file name") != null);
+    try t.expect(std.mem.endsWith(u8, messages.doc.body.items, "not written; file already exists\n"));
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("original", try tmp.dir.readFile(t.io, "file", &buf));
+    try v.submitLocal(w, .edit, "w");
+    try t.expectEqualStrings("local", try tmp.dir.readFile(t.io, "file", &buf));
+    try v.submitLocal(w, .edit, "r missing");
+    try t.expect(std.mem.endsWith(u8, messages.doc.body.items, "missing: No such file or directory\n"));
+    try v.submitLocal(w, .edit, "r .");
+    try t.expect(std.mem.endsWith(u8, messages.doc.body.items, " is a directory\n"));
+    try t.expectEqualStrings("local", w.doc.body.items);
 }
 
 test "Acme Edit e r w resolve local addresses and check file identity before saving" {
