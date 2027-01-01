@@ -208,6 +208,12 @@ reference was plan9port at `5eb5c9fa`.
   now keep the same-size client at (310,190) and send (314,194) in
   ConfigureNotify. A size change restores the four-pixel frame, and
   pulling its northwest corner gives 1358×863 at (236,131).
+* The `border-menu` and `blit-border-menu` cases request zero- and
+  seven-pixel borders. C adds a one-pixel parent border in both cases.
+  Zig placed the inactive client's menu one pixel down and right,
+  so the first pixel of Move selected Reshape. Both now pick Move,
+  report the logical origin in ConfigureNotify and use the correct
+  frame thickness for the next Reshape, including under `-nostalgia`.
 * The `multiclip` case moves a borderless 800×600 client past each
   edge of screen 1. C drew the outline four pixels outside the client
   and Zig drew one pixel inside. Both now clip the four-pixel strips

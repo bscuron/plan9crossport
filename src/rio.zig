@@ -466,7 +466,12 @@ const Manager = struct {
                     // Release the synchronous grab without replaying it.
                     try m.w.request(35, 0, &.{0}, "");
                     if (button > 3) return;
-                    if (button == 3) return m.popup(3, p);
+                    if (button == 3) {
+                        // menu.c translates from inside the parent frame.
+                        // CWBorderWidth adds one pixel outside that origin.
+                        const inset: i32 = @intFromBool(m.clients.items[i].frame_border);
+                        return m.popup(3, .{ .x = p.x - inset, .y = p.y - inset });
+                    }
                     return m.activate(i);
                 }
                 try m.w.request(35, 2, &.{0}, "");

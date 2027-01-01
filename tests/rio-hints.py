@@ -701,7 +701,8 @@ def exercise(manager, kind=None):
                 s.move(800, 380)
                 s.button(2, False)
                 return
-            rio = run(manager, "-virtuals", "2")
+            options = ["-nostalgia"] if kind == "blit-border-menu" else []
+            rio = run(manager, "-virtuals", "2", *options)
             time.sleep(.6)
             assert rio.poll() is None
             if kind in ("duplicates", "scroll"):
@@ -976,6 +977,40 @@ def exercise(manager, kind=None):
                     assert dimensions(b) == ([630, 170, width, 150], True), dimensions(b)
                     assert dimensions(a) == ([220, 170, 240, 150], True), dimensions(a)
                     assert focus() == b and not (cwd / "config").exists()
+                return
+            if kind in ("border-menu", "blit-border-menu"):
+                a = probe("move", 220, 170)
+                b = probe("other", 630, 170)
+                x, d = s.x, s.display
+                frame = 3 if kind == "blit-border-menu" else 4
+                # Both requests set a one-pixel border on the parent.
+                for width in (0, 7):
+                    x.XSetWindowBorderWidth(d, int(a, 0), width)
+                    x.XSync(d, 0)
+                    time.sleep(.3)
+                    assert focus() == b
+                    s.move(320, 240)
+                    s.button(3, True)
+                    popup = s.pointer_state()[2]
+                    root = C.c_ulong()
+                    g = [C.c_int() for _ in range(6)]
+                    assert x.XGetGeometry(d, popup, C.byref(root), *(C.byref(v) for v in g))
+                    top = 231 if width == 0 else 199
+                    assert [v.value for v in g[:2]] == [286, top]
+                    # Select Move at the first pixel below Reshape.
+                    # A one-pixel origin error picks the wrong action.
+                    s.move(320, 265 if width == 0 else 224)
+                    s.button(3, False)
+                    if width == 0:
+                        s.drag(3, 330, 230, 35, 20)
+                        expected = [256, 191, 240, 150]
+                    else:
+                        s.click(3, 330, 230)
+                        s.drag(3, 220, 160, 320, 250)
+                        expected = [221 + frame, 161 + frame, 320 - 2*frame, 250 - 2*frame]
+                    assert dimensions(a) == (expected, True), dimensions(a)
+                    assert (cwd / "config").read_text().splitlines() == [f"255 190 240 150 {frame} 1"]
+                    s.click(1, 730, 210)
                 return
             if kind == "move":
                 a = probe("move", 220, 170)
@@ -1464,5 +1499,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("grid-preview", "dynamic-grid", "legacy-grid", "reshape-cancel", "menu-unmap", "menu-destroy", "duplicates", "scroll", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multiclip", "multirestore", "multihover", "corners", "large", "fullscreen", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("border-menu", "blit-border-menu", "grid-preview", "dynamic-grid", "legacy-grid", "reshape-cancel", "menu-unmap", "menu-destroy", "duplicates", "scroll", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multiclip", "multirestore", "multihover", "corners", "large", "fullscreen", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)
