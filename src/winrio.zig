@@ -1078,7 +1078,7 @@ const Manager = struct {
         if (c.state == .mapped and c.window() == h and IsWindowVisible(h) != 0) m.focus(h);
     }
     fn command(m: *Manager, host: HWND, id: usize, l: isize) void {
-        if (m.busy) return;
+        std.debug.assert(!m.busy);
         m.refresh();
         if (id == 11 and l != -1) {
             const f = m.picked orelse return;
@@ -1428,6 +1428,11 @@ fn frameProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
 }
 fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
     const m = active orelse return DefWindowProcW(hwnd, msg, w, l);
+    // ShowWindow and SetWindowPos can dispatch a synchronous WM_COMMAND
+    // while refresh is iterating the client list. Queue it for the outer
+    // message loop before touching focus, capture or the list itself.
+    if (m.busy and msg == 0x111)
+        return if (PostMessageW(hwnd, msg, w, l) != 0) 1 else -1;
     defer if (!m.grabbingPick()) m.releasePick();
     if (msg == 0x21) return 3; // MA_NOACTIVATE
     if (msg == 0x20) {

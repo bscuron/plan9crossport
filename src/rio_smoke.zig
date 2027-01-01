@@ -251,7 +251,17 @@ fn inactiveActions(host: HWND, pid: u32, first: HWND, title: Wide) !void {
 fn desktopCommand(host: HWND, id: usize, client: HWND, shown: bool) !void {
     var rc: usize = 0;
     if (SendMessageTimeoutW(host, 0x111, id, 0, 2, 3000, &rc) == 0) return error.DesktopTimeout;
-    if ((IsWindowVisible(client) != 0) != shown) return error.DesktopVisibility;
+    if (rc == 1) {
+        // Rio queued the command during a client refresh. Never resend it.
+        for (0..60) |_| {
+            if ((IsWindowVisible(client) != 0) == shown) break;
+            Sleep(50);
+        }
+    } else if (rc != 0) return error.PostFailed;
+    if ((IsWindowVisible(client) != 0) != shown) {
+        std.debug.print("desktop command {d}, client {*}, expected visible={}, queued={}\n", .{ id, client, shown, rc == 1 });
+        return error.DesktopVisibility;
+    }
 }
 
 fn clientVisibility(host: HWND, pid: u32, client: HWND) !void {
