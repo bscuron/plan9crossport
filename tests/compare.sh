@@ -187,7 +187,21 @@ compare gunzip -c "$tmp/created"
 cmp "$tmp/created" "$tmp/got"
 grep -q '^block: bytes=' "$tmp/err"
 grep -q 'lit 61 a' "$tmp/err"
-grep -q 'encoded=.*type=' "$tmp/err"
+"$ref/gzip" -DDDc "$tmp/input" > "$tmp/ref" 2>"$tmp/referr"
+cmp "$tmp/referr" "$tmp/err"
+# libflate totals span both block boundaries and calls in the same process.
+refgzip=$(cd "$ref" && pwd)/gzip
+ninebin=$(cd "$(dirname "$nine")" && pwd)/$(basename "$nine")
+(
+    cd "$tmp"
+    trap 'rm -f input.gz lines.gz' EXIT
+    awk 'BEGIN { for(i=0; i<8000; i++) print "abcdefghi" }' > lines
+    for debug in -D -DD -DDD; do
+        "$refgzip" "$debug" input lines 2>referr
+        "$ninebin" gzip "$debug" input lines 2>err
+        cmp referr err
+    done
+)
 for payload in '' abc 'hello world' mississippi abcdefabcdefabcdefabc; do
     printf %s "$payload" | "$ref/gzip" -Dc > "$tmp/ref" 2>"$tmp/referr"
     printf %s "$payload" | "$nine" gzip -Dc > "$tmp/got" 2>"$tmp/err"
