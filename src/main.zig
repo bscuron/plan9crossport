@@ -345,7 +345,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .cmapcube => return @import("cmapcube.zig").run(io, alloc, env, if (direct != null) self else argv[0], args),
         .colors, .tcolors => return @import("colors.zig").run(io, alloc, env, if (direct != null) self else argv[0], args, cmd == .tcolors),
         .statusbar => return @import("statusbar.zig").run(io, alloc, env, if (direct != null) self else argv[0], args, out),
-        .toppm => return @import("ppm.zig").toppm(io, alloc, args, out),
+        .toppm => return @import("ppm.zig").toppm(io, alloc, if (direct != null) self else argv[0], args, out),
         .snarfer => return @import("snarfer.zig").run(io, alloc, env, args, out),
         .xshove => return @import("xshove.zig").run(io, alloc, env, args, out),
         .winwatch => return @import("winwatch.zig").run(io, alloc, env, args),
@@ -357,8 +357,8 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .toico => return @import("ico.zig").run(io, alloc, env, if (direct != null) self else argv[0], args, true, out),
         .jpegdump => return @import("jpegdump.zig").run(io, args, out),
         .ppm, .png, .bmp, .gif, .yuv, .jpg => return @import("ppm.zig").run(std.meta.stringToEnum(@import("ppm.zig").Format, @tagName(cmd)).?, io, alloc, env, if (direct != null) self else argv[0], args, out),
-        .topng => return @import("png.zig").topng(io, alloc, args, out),
-        .togif => return @import("togif.zig").run(io, alloc, args, out),
+        .topng => return @import("png.zig").topng(io, alloc, if (direct != null) self else argv[0], args, out),
+        .togif => return @import("togif.zig").run(io, alloc, if (direct != null) self else argv[0], args, out),
         .resample => return @import("resample.zig").run(io, alloc, if (direct != null) self else "resample", args, out),
         .nobs => {
             const sed_args = try alloc.alloc([:0]const u8, args.len + 1);
