@@ -155,7 +155,7 @@ pub fn rootEntries(c: *vt.Client, link: vt.Score, buf: *[120]u8) !void {
     var raw = try c.read(link, vt.dir_type, buf);
     if (raw.len <= 80) {
         vt.extend(vt.dir_type, buf, raw.len);
-        const outer = try vt.Entry.unpack(buf[0..40]);
+        const outer = try vt.vtentryunpack(buf, 0);
         if (outer.kind != vt.dir_type or outer.flags & vt.Entry.active == 0) return error.BadRoot;
         raw = try c.read(outer.link, vt.dir_type, buf);
     }
@@ -169,7 +169,7 @@ fn readRoot(c: *vt.Client, link: vt.Score) !RootInfo {
     if (!mem.eql(u8, root.kind, "vac")) return error.NotVac;
     var buf: [120]u8 = undefined;
     try rootEntries(c, root.link, &buf);
-    const p = Pair{ .data = try vt.Entry.unpack(buf[0..40]), .meta = try vt.Entry.unpack(buf[40..80]) };
+    const p = Pair{ .data = try vt.vtentryunpack(&buf, 0), .meta = try vt.vtentryunpack(&buf, 1) };
     if (p.data.kind < vt.dir_type or p.meta.kind >= vt.dir_type) return error.BadDirectory;
     return .{ .pair = p, .meta = buf[80..120].*, .blocksize = root.blocksize };
 }

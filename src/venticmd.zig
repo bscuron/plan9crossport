@@ -67,7 +67,7 @@ fn printRoot(out: *Io.Writer, link: vt.Score, r: vt.Root) !void {
 fn execute(io: Io, a: Alloc, cmd: Command, args: Args, out: *Io.Writer, c: *vt.Client, o: Options) !void {
     switch (cmd) {
         .@"venti/read" => {
-            const link = try vt.parse(args[0]);
+            const link = (try vt.vtparsescore(args[0])).link;
             const buf = try a.alloc(u8, max);
             defer a.free(buf);
             if (o.kind) |kind| return out.writeAll(try c.read(link, kind, buf));
@@ -100,8 +100,9 @@ fn execute(io: Io, a: Alloc, cmd: Command, args: Args, out: *Io.Writer, c: *vt.C
             try out.print("file:{x}\n", .{&link});
         },
         .@"venti/readfile" => {
-            if (!std.mem.startsWith(u8, args[0], "file:")) return error.InvalidScore;
-            const link = try vt.parse(args[0]);
+            const parsed = try vt.vtparsescore(args[0]);
+            if (!std.mem.eql(u8, parsed.prefix orelse "", "file")) return error.InvalidScore;
+            const link = parsed.link;
             var root_buf: [vt.Root.size]u8 = undefined;
             const root = try vt.Root.unpack(try c.read(link, vt.root_type, &root_buf));
             if (!std.mem.eql(u8, root.kind, "file")) return error.InvalidRootType;
@@ -120,7 +121,7 @@ fn execute(io: Io, a: Alloc, cmd: Command, args: Args, out: *Io.Writer, c: *vt.C
         },
         .@"venti/sync" => if (!o.skip) try c.sync(),
         .@"venti/mkroot" => {
-            const root = vt.Root{ .name = args[0], .kind = args[1], .link = try vt.parse(args[2]), .blocksize = try std.fmt.parseInt(u32, args[3], 10), .prev = try vt.parse(args[4]) };
+            const root = vt.Root{ .name = args[0], .kind = args[1], .link = (try vt.vtparsescore(args[2])).link, .blocksize = try std.fmt.parseInt(u32, args[3], 10), .prev = (try vt.vtparsescore(args[4])).link };
             const link = try c.write(vt.root_type, &try root.pack());
             try c.sync();
             try out.print("{x}\n", .{&link});
@@ -128,10 +129,11 @@ fn execute(io: Io, a: Alloc, cmd: Command, args: Args, out: *Io.Writer, c: *vt.C
         .@"venti/root" => {
             var buf: [vt.Root.size]u8 = undefined;
             for (args) |arg| {
-                const link = vt.parse(arg) catch {
+                const parsed = vt.vtparsescore(arg) catch {
                     std.debug.print("cannot parse score '{s}'\n", .{arg});
                     continue;
                 };
+                const link = parsed.link;
                 const bytes = c.read(link, vt.root_type, &buf) catch |err| {
                     if (err != error.Remote) return err;
                     std.debug.print("could not read block {x}: {s}\n", .{ &link, c.reason[0..c.reason_len] });
