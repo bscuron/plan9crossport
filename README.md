@@ -135,7 +135,7 @@ are separate processes and require an installation of their own.
 | `upas/deliver recipient fromaddr-file mbox` | Append stdin to a local mailbox under an advisory lock and log delivery. |
 | `upas/fs [-bdlnp] [-f mbox] [-m mount] [-s \| -S name]` | Serve local mboxes and numbered MIME parts over 9P. Support refresh, archiving, checked deletion and local notifications. |
 | `upas/msgcat message` | Display a local message or mailfs rawunix file with decoded headers and MIME text. |
-| `upas/nedmail [-rn] [-f mbox | -s message | -S service]` | Browse local and 9P messages, inspect MIME parts and save selected text or raw messages. |
+| `upas/nedmail [-rn] [-S service] [-f mbox \| -s message]` | Browse local and 9P messages, inspect MIME parts and save decoded bodies or mailbox records. With -S, -f selects a named server mailbox. |
 | `9 Mail [-sS] [-n service] [-o outgoing] [mailbox [alias]]` | Browse a local upas/fs service in Acme. Read messages, compose replies, save copies and mark messages for deletion. |
 | `mail [-rn] [-f mbox]` | Read a mailbox with nedmail. Outbound delivery is pending. |
 | `upas/isspam`, `upas/spam`, `upas/unspam`, `upas/spambox`, `upas/unspambox` | Classify or update existing mail profiles for a message or numbered mailbox. |
