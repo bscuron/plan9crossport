@@ -245,6 +245,7 @@ test "libdraw named attachment, public screen, stacking and window origins" {
         try t.expectEqual(cache_id, mixed.cache.?.image.id);
     }
     if (env.get("P9_TEST_FONT")) |spec| {
+        try checkEditedSubfont(&d);
         try checkLoadChar(&d);
         try checkManualCache(&d);
         try checkDirectSubfonts(&d);
@@ -253,6 +254,30 @@ test "libdraw named attachment, public screen, stacking and window origins" {
         try checkDefaultSubfonts(&d);
         try checkDisplayFormats(&d, spec);
     }
+}
+
+fn checkEditedSubfont(d: *Display) !void {
+    const descriptor = "12 10\n65 66 65 4x6.0000\n";
+    var f = try d.buildFont(descriptor, "2*src/font/fixed/probe.font");
+    defer f.deinit();
+    try t.expectEqual(8, (try f.measure(.{ .utf8 = "A" }, 1)).x);
+    var sf = (try d.lookupSubfont("2*src/font/fixed/4x6.0000")).?;
+    const black = try d.constant(false);
+    try sf.bits.genDraw(sf.bits.r, black, draw.ZP, null, draw.ZP, .SoverD);
+    sf.deinit();
+    const dst = try d.allocImage(draw.Rect(0, 0, 16, 12), draw.GREY8, false, 0xffffffff);
+    defer dst.free() catch {};
+    try t.expectEqual(16, (try f.string(dst, draw.ZP, dst.r, "AB", .{ .image = black }, null, .SoverD)).x);
+    var pixels = try mem.Image.init(d.a, dst.r, dst.chan);
+    defer pixels.deinit();
+    try d.unloadImage(dst.id, pixels);
+    var ink: usize = 0;
+    for (pixels.data, 0..) |p, i| {
+        if (i % 16 < 8) {
+            ink += @intFromBool(p != 255);
+        } else try t.expectEqual(255, p);
+    }
+    try t.expect(ink != 0);
 }
 
 fn checkLoadChar(d: *Display) !void {

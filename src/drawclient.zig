@@ -1302,6 +1302,15 @@ pub const TextFont = struct {
         const advance = std.math.cast(u8, g.advance) orelse return error.BadCharacter;
         if (f.owned == .synthetic)
             return f.cache.?.load(slot, f.owned.synthetic.sub.bits, g.rect, g.baseline, left, advance);
+        // A named display bitmap can be edited after the local copy was
+        // made. Newly loaded glyphs must see those edits at display scale.
+        if (g.shared) |shared| {
+            if (shared.remote != null) {
+                const sub = try f.display.remoteSubfont(shared);
+                const rect = draw.Rectangle{ .min = draw.mulpt(g.rect.min, g.scale), .max = draw.mulpt(g.rect.max, g.scale) };
+                return f.cache.?.load(slot, sub.bits, rect, g.baseline, left, advance);
+            }
+        }
         // Render only the ink into the transfer image. A blank still
         // needs a cache entry so the server advances the pen.
         const y = g.baseline + g.rect.min.y * g.scale;

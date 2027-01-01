@@ -928,6 +928,27 @@ void descriptors(void) {
         if(buildfont(nil,bad[i],"probe.font"))
             sysfatal("buildfont accepted invalid descriptor %d",i);
 }
+void editedsubfont(void) {
+    char descriptor[]="12 10\n65 66 65 4x6.0000\n";
+    Font *f=buildfont(display,descriptor,"2*src/font/fixed/probe.font");
+    if(!f || stringwidth(f,"A")!=8)sysfatal("edited subfont initial cache");
+    Subfont *sf=lookupsubfont(display,"2*src/font/fixed/4x6.0000");
+    if(!sf)sysfatal("edited subfont lookup");
+    draw(sf->bits,sf->bits->r,display->black,nil,ZP);
+    freesubfont(sf);
+    Image *dst=allocimage(display,Rect(0,0,16,12),GREY8,0,DWhite);
+    uchar pixels[16*12];
+    if(!dst || string(dst,ZP,display->black,ZP,f,"AB").x!=16 ||
+       unloadimage(dst,dst->r,pixels,sizeof pixels)!=sizeof pixels)sysfatal("edited subfont text");
+    int ink=0;
+    for(int i=0;i<sizeof pixels;i++){
+        if(i%16<8)ink+=pixels[i]!=255;
+        else if(pixels[i]!=255)sysfatal("new glyph ignored edit");
+    }
+    if(!ink)sysfatal("edit changed cached glyph");
+    freeimage(dst);
+    freefont(f);
+}
 void directchar(void) {
     char descriptor[]="15 13\n65 65 65 4x6.0000\n66 66 66 8x13.0000\n";
     Font *f=buildfont(display,descriptor,"src/font/fixed/probe.font");
@@ -1136,6 +1157,7 @@ void defaultsubfonts(void) {
     }
 }
 void displayformats(void) {
+    editedsubfont();
     directchar();
     manualcache();
     directsubfonts();

@@ -50,6 +50,7 @@ pub const Glyph = struct {
     advance: i32,
     baseline: i32,
     scale: i32 = 1,
+    shared: ?*Font.Shared = null,
 
     pub fn render(g: Glyph, dst: mem.Image, origin: draw.Point, clip: draw.Rectangle, color: u32) void {
         const left = origin.x +| g.bearing;
@@ -639,7 +640,7 @@ pub const Font = struct {
             // A manually installed subfont already contains its final pixels.
             const scale = if (r.shared) |shared| shared.scale else f.scale;
             const baseline = std.math.cast(i32, f.ascent - @as(i64, sf.ascent) * scale) orelse return error.BadSubfont;
-            return .{ .image = sf.bits, .rect = rect, .bearing = @as(i32, @as(i8, @bitCast(ch[4]))) * scale, .advance = @as(i32, ch[5]) * scale, .baseline = baseline, .scale = scale };
+            return .{ .image = sf.bits, .shared = r.shared, .rect = rect, .bearing = @as(i32, @as(i8, @bitCast(ch[4]))) * scale, .advance = @as(i32, ch[5]) * scale, .baseline = baseline, .scale = scale };
         }
         if (fallback and rune != 0) return f.lookup(0, false, cache, age, missing);
         return null;
