@@ -559,6 +559,11 @@ hidden-window restoration passed on both managers.
   them when D maps before A. The `late-map` case repeats the sequence
   with windows created after startup. In `startup-forget`, destroying
   A before its first map moves B to the excluded tail.
+  The `startup-raise` and `startup-lower` cases reparent A into
+  unmapped D, return A to the root and destroy D. A request to raise
+  A before its first map kept focus on E. The next four Alt-Tab
+  presses after mapping A gave CEAC in C and CAEC in Zig. Both now
+  give CEAC for Above and CAEC for Below.
 * Windows menu selection. With two tiled clients, choose Delete and
   press and release over different clients. Neither closes. Hiding
   the inactive client keeps the other focused. Restoring from the
