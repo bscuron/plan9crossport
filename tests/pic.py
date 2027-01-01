@@ -271,6 +271,18 @@ with tempfile.TemporaryDirectory() as tmp:
     Path(tmp, "nested").write_text('copy "bad"\nprint 7\n')
     Path(tmp, "bad_eof").write_text('copy "missing"\n')
     Path(tmp, "nested_eof").write_text('print 2\ncopy "bad_eof"\n')
+    # Forward block searches visit children in opening order. Reverse
+    # searches and all shape searches jump across completed blocks.
+    for query in ("first []", "2nd []", "3rd []", "last []", "2nd last []",
+                  "last last []", "2nd [].wid", "2nd [].P", "2nd [].k",
+                  "first box", "last box"):
+        documents.append(f".PS\nA: [B: [k=7; P: box wid 2]; circle] at 3,4\n"
+                         f"C: [box] at 8,9\nbox at 5,5\nprint {query}\n.PE\n")
+    documents.append(".PS\n[[[box wid 2]; circle]; box]; [box]\n"
+                     "print first []\nprint 2nd []\nprint 3rd []\nprint 4th []\n.PE\n")
+    for query in ("last move", "first move", "last move.wid", "last text",
+                  "last block", "last [ ]"):
+        documents.append(f".PS\nmove 1\n[box]\nprint {query}\nprint 7\n.PE\n")
     # A block may contain statements without anything extending its
     # bounds. Both its dimensions and the origin of named points differ
     # between the TeX and troff implementations.

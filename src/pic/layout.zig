@@ -305,6 +305,9 @@ pub const Layout = struct {
     a: Alloc,
     vars: *Variables,
     objects: std.ArrayList(Object) = .empty,
+    // The display list closes blocks after their children. Forward
+    // ordinals instead count BLOCK nodes when the scanner opens them.
+    block_order: std.ArrayList(?usize) = .empty,
     places: Places = .empty,
     outer: ?*const Outer = null,
     pos: P = .{},
@@ -370,17 +373,38 @@ pub const Layout = struct {
             if (reverse) while (l.accept("last")) {
                 n +|= 1;
             };
-            const kind = if (l.accept("[")) blk: {
-                try l.expect("]");
-                break :blk Kind.block;
-            } else std.meta.stringToEnum(Kind, l.take()) orelse return error.UnknownPlace;
+            const token = l.take();
+            const kind: Kind = if (eq(token, "[")) blk: {
+                if (!std.mem.startsWith(u8, l.rest, "]")) {
+                    self.warning_lookahead = .none;
+                    return self.placeWarning(l.*, "syntax error");
+                }
+                _ = l.take();
+                break :blk .block;
+            } else blk: {
+                if (std.meta.stringToEnum(Kind, token)) |kind| switch (kind) {
+                    .box, .circle, .ellipse, .arc, .line, .arrow, .spline => break :blk kind,
+                    else => {},
+                };
+                self.warning_lookahead = .character;
+                return self.placeWarning(l.*, "syntax error");
+            };
             const requested = n;
             const objects = self.objects.items;
-            for (0..objects.len) |i| {
-                const o = objects[if (reverse) objects.len - 1 - i else i];
-                if (o.inside_block or o.kind != kind) continue;
-                if (n <= 1) return o;
-                n -= 1;
+            if (kind == .block and !reverse) {
+                const index = n -| 1;
+                if (index < self.block_order.items.len) {
+                    if (self.block_order.items[index]) |i| return objects[i];
+                }
+            } else {
+                // getlast jumps from BLOCKEND to BLOCK, hiding its
+                // contents. Forward searches for shapes also skip blocks.
+                for (0..objects.len) |i| {
+                    const o = objects[if (reverse) objects.len - 1 - i else i];
+                    if (o.inside_block or o.kind != kind) continue;
+                    if (n <= 1) return o;
+                    n -= 1;
+                }
             }
             return self.placeWarning(l.*, try std.fmt.allocPrint(self.a, "there is no {d}th {s}", .{ requested, if (reverse) "last" else "" }));
         }
@@ -1252,6 +1276,8 @@ pub const Layout = struct {
                 const dir = self.dir;
                 const bounds = self.bounds;
                 if (word[0] == '[') {
+                    const ordinal_index = self.block_order.items.len;
+                    try self.block_order.append(self.a, null);
                     const block = try self.a.create(Block);
                     block.* = .{ .first = self.objects.items.len, .vars = .{ .parent = self.vars } };
                     self.bounds = .{};
@@ -1280,6 +1306,7 @@ pub const Layout = struct {
                         if (self.bounds.lo.y > self.bounds.hi.y) self.bounds.lo.y = self.bounds.hi.y;
                     }
                     try self.primitive(l, names.items, .block, block);
+                    self.block_order.items[ordinal_index] = self.objects.items.len - 1;
                     self.bounds = bounds;
                     const group = self.objects.items[self.objects.items.len - 1];
                     self.bounds.include(group.center.sub(group.size.mul(0.5)));
@@ -1363,6 +1390,19 @@ test "pic addresses numbered objects, corners, mixed coordinates and interpolate
     const mixed = layout.objects.items[3].path;
     try std.testing.expectEqual(P{ .x = 0.75, .y = 1.25 }, mixed[0]);
     try std.testing.expectEqual(P{ .x = 1.1875, .y = 0.5 }, mixed[1]);
+}
+
+test "forward block ordinals include nested blocks in opening order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var vars = Variables{};
+    var layout = Layout{ .a = arena.allocator(), .vars = &vars };
+    var l = Lexer{ .rest = "[[box wid 2]; circle] at 3,4; [box] at 8,9" };
+    try layout.parse(&l, 0);
+    for ([_]Str{ "first []", "2nd []", "3rd []", "last []", "2nd last []" }, [_]f64{ 3, 2.75, 8, 8, 3 }) |name, x| {
+        var ref = Lexer{ .rest = name };
+        try std.testing.expectEqual(x, (try layout.place(&ref)).center.x);
+    }
 }
 
 test "blocks containing only a place retain device-specific bounds" {
