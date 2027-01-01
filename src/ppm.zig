@@ -379,26 +379,20 @@ const Input = struct {
         self.failed(reason);
     }
 
-    fn jpegFrame(self: *Input, sequence: *@import("jpeg.zig").Sequence) !?mem.Image {
-        var offset: usize = 1;
-        while (sequence.reader.peekByte()) |c| : (offset += 1) {
-            if (c == 0xff) break;
-            if (c != 0) {
-                var buf: [100]u8 = undefined;
-                self.failed(try std.fmt.bufPrint(&buf, "ReadJPG: expecting marker; found 0x{x} at offset {d}\n", .{ c, offset }));
-                return null;
-            }
-            std.debug.print("ReadJPG: skipping zero byte at offset {d}\n", .{offset});
-            sequence.reader.toss(1);
-        } else |err| if (err != error.EndOfStream) return err;
-        return sequence.frame() catch |err| {
-            self.failed(switch (err) {
-                error.Truncated => "ReadJPG: read error: ",
-                error.InvalidJPEG => "ReadJPG: unrecognized marker in header",
-                else => return err,
-            });
-            return null;
+    fn jpegFailure(self: *Input, sequence: *const @import("jpeg.zig").Sequence, err: anyerror) !void {
+        var buf: [120]u8 = undefined;
+        const m = sequence.markers;
+        const reason: Str = switch (err) {
+            error.Truncated, error.BadLength => "ReadJPG: read error: ",
+            error.InvalidJPEG => "ReadJPG: unrecognized marker in header",
+            error.ExpectedMarker => try std.fmt.bufPrint(&buf, "ReadJPG: expecting marker; found 0x{x} at offset {d}\n", .{ m.found, m.offset }),
+            error.ZeroMarker => try std.fmt.bufPrint(&buf, "ReadJPG: expecting marker; saw 00 at offset {d}", .{m.offset}),
+            // Breadjpg returns a nil image without setting %r for these.
+            error.EmptyImage, error.UnsupportedJPEG => "",
+            else => return err,
         };
+        std.debug.print("jpg: decode {s}{s} failed: {s}\n", .{ self.path(), if (sequence.second) @as(Str, "-2") else "", reason });
+        self.status = 1;
     }
 
     fn decode(self: *Input, data: Str, sequence: *@import("jpeg.zig").Sequence) !?mem.Image {
@@ -413,7 +407,10 @@ const Input = struct {
                 return null;
             },
             .png => try @import("png.zig").readCommand(self.a, data, self.opt, self.command),
-            .jpg => try self.jpegFrame(sequence),
+            .jpg => sequence.frame() catch |err| {
+                try self.jpegFailure(sequence, err);
+                return null;
+            },
             .yuv => @import("yuv.zig").read(self.a, data, self.opt) catch |err| {
                 if (err != error.BadFrameSize) return err;
                 self.failed((mem.ReadDiagnostic{}).previous);
@@ -520,7 +517,11 @@ fn show(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, n
         var reader = file.readerStreaming(io, &buf);
         var sequence = input.jpeg(&reader.interface);
         if (movie and display) {
-            if (try viewer.follow(io, a, env, "jpg", size, &sequence)) return 0;
+            const quit = viewer.follow(io, a, env, "jpg", size, &sequence) catch |err| {
+                try input.jpegFailure(&sequence, err);
+                continue;
+            };
+            if (quit) return 0;
             continue;
         }
         const data = if (format == .jpg) "" else try reader.interface.allocRemaining(a, .unlimited);

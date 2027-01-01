@@ -72,3 +72,23 @@ with tempfile.TemporaryDirectory() as cwd:
         for args in ([], ["-9"]):
             a, b = (result(directory, "gif", args, gif + body) for directory in (source, ported))
             assert a == b, (body, args, a, b)
+
+    # Marker offsets are one-based across entire pairs. APP1 contains an
+    # embedded EOI byte sequence which must not terminate the JPEG.
+    counts = b"\1" + bytes(15)
+    jpg = (b"\xff\xd8\xff\xe1\0\5\xff\xd9!\xff\xdb\0\x43\0" + b"\1" * 64
+           + b"\xff\xc0\0\x0b\10\0\1\0\1\1\1\x11\0"
+           + b"\xff\xc4\0\x26\0" + counts + b"\10\x10" + counts + b"\0"
+           + b"\xff\xda\0\10\1\1\0\0\x3f\0\x40\x3f\xff\xd9")
+    soi = b"\xff\xd8"
+    for args, data in [
+        ([], soi + b"\xff\xd9"), ([], soi + b"\xff\x00"),
+        ([], soi + b"\xff\xe1\0\1"), ([], soi + b"\xff\xc3\0\2"),
+        ([], soi + b"\xff\xfe\0\3xT"), ([], soi + b"\xff\xfe\0\3x\0\0\xff\0"),
+        (["-9k"], soi + b"\0\0" + jpg[2:]), (["-f9k"], jpg),
+        (["-f9k"], jpg + b"x"), (["-f9k"], jpg + soi + b"\xff\xd9"),
+        (["-f9k"], jpg + b"\0\0" + jpg),
+        (["-F9k"], jpg * 2 + b"x"), (["-F9k"], jpg * 3 + b"x"),
+    ]:
+        a, b = (result(directory, "jpg", args, data) for directory in (source, ported))
+        assert a == b, (args, data, a, b)
