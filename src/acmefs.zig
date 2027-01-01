@@ -5070,6 +5070,25 @@ const View = struct {
         return v.receiveLook(msg);
     }
     fn actionWithArg(v: *View, w: *Window, op: u8, where: Range, external: bool, argument: ?Argument) !void {
+        v.dispatchAction(w, op, where, external, argument) catch |err| {
+            if (op == 'x' or op == 'X') return err;
+            return v.failedLook(err);
+        };
+    }
+    // look.c openfile keeps the target's dot visible on a bad address
+    // but suppresses the pointer jump. xfideventwrite then reads the
+    // next record, even if multiple lookups failed in the same write.
+    fn failedLook(v: *View, err: anyerror) !void {
+        switch (err) {
+            error.Address, error.Order, error.NoPattern, error.Search => {
+                var buf: [256]u8 = undefined;
+                try v.placeLook(false);
+                try v.host.warn("{s}\n", .{Host.reason(@errorName(err), &buf)});
+            },
+            else => return err,
+        }
+    }
+    fn dispatchAction(v: *View, w: *Window, op: u8, where: Range, external: bool, argument: ?Argument) !void {
         const in_tag = std.ascii.isLower(op);
         const reverse = op == 'r' or op == 'R';
         const lookup = reverse or op == 'l' or op == 'L';
@@ -7305,7 +7324,7 @@ const View = struct {
             defer v.host.a.free(path);
             _ = try v.openPathFrom(path, null, v.selected, false);
         }
-        try v.placeReference(needle, sep, true);
+        v.placeReference(needle, sep, true) catch |err| return v.failedLook(err);
     }
     fn headerSweepMouse(v: *View, m: XWindow.Mouse) !void {
         const pending = &v.header_sweep.?;
@@ -9915,6 +9934,31 @@ test "Acme 9P show reveals the address without taking typing focus" {
     try other.write(&h, .ctl, "show\ndelete\n");
     try t.expect(!try v.showRequested());
     try t.expectEqual(first, try v.current());
+}
+
+test "Acme 9P Look replies preserve dot on failed addresses and finish the batch" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    try w.doc.body.appendSlice(a, ":99\n:2,0\n:/zz[ab]/\n:5\ntarget\n");
+    const before = Range{ .start = 5, .end = 6 };
+    w.dot = before;
+    v.warp = null;
+    try w.write(&h, .event, "ML0 3\n");
+    try v.replay();
+    try t.expectEqual(before, w.dot);
+    try t.expectEqual(w.id, v.lookup_owner.?);
+    try t.expect(v.warp == null);
+    try w.write(&h, .event, "ML4 8\nML9 18\nML19 21\n");
+    try v.replay();
+    try t.expectEqualStrings("target\n", w.doc.body.items[w.dot.start..w.dot.end]);
+    try t.expectEqualStrings("address out of range\naddresses out of order\nno match for regexp\n", h.get(h.error_window.?).?.doc.body.items);
 }
 
 test "Acme 9P Execute replies use the first word for Undo, Redo and ID" {
