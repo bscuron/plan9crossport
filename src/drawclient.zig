@@ -408,6 +408,8 @@ const Outline = struct {
     }
 };
 
+pub const Menu = @import("drawmenu.zig");
+
 // Remote image handles own one reference on the display. Attachment by
 // name creates another handle, even when the pixel storage is shared.
 pub const Refresh = enum(u8) { backup, none, message };
@@ -885,8 +887,8 @@ fn release(d: *Display, op: u8, id: u32, visible: bool) !void {
     buf[5] = 'v';
     try d.writeDraw(buf[0..if (visible) @as(usize, 6) else 5]);
 }
-// libdraw uses black and opaque replicated pixels for omitted operands.
-fn constant(d: *Display, white: bool) !Image {
+/// Borrow the display-owned black or white pixel. Do not free this handle.
+pub fn constant(d: *Display, white: bool) !Image {
     const slot = &d.constants[@intFromBool(white)];
     if (slot.* == null) slot.* = try d.allocImage(draw.Rect(0, 0, 1, 1), draw.GREY1, true, if (white) 0xffffffff else 0x000000ff);
     return slot.*.?;

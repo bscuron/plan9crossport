@@ -482,3 +482,33 @@ fn checkCurves(d: *Display, reference: ?[]const u8) !void {
     try ink.free();
     try dst.free();
 }
+
+test "libdraw popup on isolated X11" {
+    var env = try t.environ.createMap(t.allocator);
+    defer env.deinit();
+    const server = env.get("P9_TEST_MENU_SERVER") orelse return error.SkipZigTest;
+    var d = try Display.open(t.io, t.allocator, &.{server}, &env, "210x190", "menu");
+    defer d.close();
+    const screen = try d.getWindow(.backup);
+    try d.top();
+    try screen.genDraw(screen.r, null, draw.ZP, null, draw.ZP, .S);
+    try d.flush();
+    var local = try @import("font.zig").Font.embedded(t.io, t.allocator, @embedFile("font/lucm/latin1.9"));
+    defer local.deinit();
+    var font = Display.TextFont{ .display = &d, .font = &local };
+    defer font.deinit();
+    var menu = Display.Menu{ .items = &.{ "alpha", "beta", "gamma" }, .last = 1 };
+    var labels: [30][5]u8 = undefined;
+    var entries: [30][]const u8 = undefined;
+    for (&entries, 0..) |*entry, i| entry.* = try std.fmt.bufPrint(&labels[i], "row{d:0>2}", .{i});
+    const out = std.Io.File.stdout();
+    try out.writeStreamingAll(t.io, "ready\n");
+    for (0..3) |i| {
+        if (i == 2) menu = .{ .items = &entries, .last = 15 };
+        var current = try d.mouse();
+        while (current.buttons != 4) current = try d.mouse();
+        const result = try menu.hit(3, &current, screen, &font, if (i == 1) d.window.?.stack else null);
+        var line: [48]u8 = undefined;
+        try out.writeStreamingAll(t.io, try std.fmt.bufPrint(&line, "{d} {d}\n", .{ if (result) |r| @as(i32, @intCast(r)) else -1, menu.last }));
+    }
+}
