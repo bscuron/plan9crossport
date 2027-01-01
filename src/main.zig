@@ -349,7 +349,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .rio => return @import("rio.zig").run(io, alloc, env, self, argv, direct != null),
         .win => return @import("win.zig").run(io, alloc, env, self, user, args),
         .@"9term" => return @import("term.zig").run(io, alloc, env, self, args),
-        .paint => return @import("paint.zig").run(io, alloc, env, args),
+        .paint => return @import("paint.zig").run(io, alloc, env, if (direct != null) self else argv[0], args),
         .ico => return @import("ico.zig").run(io, alloc, env, if (direct != null) self else argv[0], args, false, out),
         .toico => return @import("ico.zig").run(io, alloc, env, if (direct != null) self else argv[0], args, true, out),
         .ppm, .png, .bmp, .gif, .yuv, .jpg => return @import("ppm.zig").run(std.meta.stringToEnum(@import("ppm.zig").Format, @tagName(cmd)).?, io, alloc, env, args, out),
