@@ -5217,15 +5217,6 @@ const View = struct {
             count += 1;
         }
         if (first) |i| {
-            // A read following f uses the staged tag. Validate the input
-            // before changing either the name or the shared document.
-            for (windows.items, buffers) |win, f| {
-                if (eq(win.tag.items[0..win.name_len], f.name)) continue;
-                if (count != 1 or f.nested.op != 'r' or f.nested.ranges.items.len != 1) return error.MixedCommands;
-                try h.output(0, result);
-                const op = f.nested.ranges.items[0];
-                return v.editFileNamed(win, op.where, try std.mem.concat(a, u8, &.{ "r ", op.command }), f.name);
-            }
             const nested = buffers[i].nested;
             if (nested.op == 'e') return v.reloadEdit(a, windows.items, buffers);
             if (shell) {
@@ -5240,7 +5231,9 @@ const View = struct {
                 if (ops.len == 0) continue;
                 if (count == 1 and ops.len == 1) {
                     const op = ops[0];
-                    return v.editFileIO(win, op.where, try std.fmt.allocPrint(a, "{c} {s}", .{ op.op, op.command }));
+                    const staged = if (eq(win.tag.items[0..win.name_len], f.name)) null else f.name;
+                    if (staged != null) try h.output(0, result);
+                    return v.editFileNamed(win, op.where, try std.fmt.allocPrint(a, "{c} {s}", .{ op.op, op.command }), staged);
                 }
                 var log = sam.AcmeLog.init(a, f.text, 0, ops);
                 var contents: ?[]u8 = null;
@@ -5248,12 +5241,14 @@ const View = struct {
                 var previous_path: Str = "";
                 var replaced = false;
                 for (ops) |op| {
-                    const name = op.command;
+                    const name = std.mem.trim(u8, op.command, " \t");
                     const r = op.where;
                     if (op.op == 'w') {
                         // Writes see the original document. A later read
                         // must see the just-written contents on disk.
                         try v.editFileIO(win, r, try std.mem.concat(a, u8, &.{ "w ", name }));
+                        // An unnamed document adopts the first write's path.
+                        f.name = win.tag.items[0..win.name_len];
                         if (contents) |data| h.a.free(data);
                         contents = null;
                         continue;
@@ -5261,7 +5256,10 @@ const View = struct {
                     replaced = true;
                     // A loop can use one file thousands of times.
                     if (op.op == 'r' and (contents == null or !eq(name, previous_path))) {
-                        const path = if (name.len == 0) try win.path() else try v.editPath(win, a, name);
+                        // Resolve each read against this file's staged tag.
+                        // No tag or text changes until every input succeeds.
+                        if (name.len == 0 and (f.name.len == 0 or win.isdir)) return error.NoFile;
+                        const path = if (name.len == 0) f.name else try v.editPathAt(f.name, a, name);
                         if (name.len != 0) try warnDuplicate(h, win, path);
                         const file = try readEdit(h, path);
                         if (contents) |data| h.a.free(data);
@@ -10989,7 +10987,11 @@ test "Acme Edit grouped f resolves reads at the new tag and blocks pending write
     try t.expectEqualStrings(path, try w.path());
     try t.expectEqualStrings("old\nbody\n", w.doc.body.items);
     try t.expectError(error.MixedCommands, v.editCommand(w, "{1r input\nf sub/new\n}"));
-    try t.expectError(error.MixedCommands, v.editCommand(w, "{f sub/new\n1r input\n2r input\n}"));
+    try v.editCommand(w, ",{f sub/new\nx r input\n}");
+    try t.expectEqualStrings("λ\nλ\n", w.doc.body.items);
+    try w.history(&h, false);
+    try t.expectEqualStrings(path, try w.path());
+    try t.expectEqualStrings("old\nbody\n", w.doc.body.items);
     for ([_]Str{ "{f sub/new\nw\n}", "{f sub/new\nw input\n}" }) |script| {
         try v.editCommand(w, script);
         try t.expect(std.mem.endsWith(u8, h.get(h.error_window.?).?.doc.body.items, "Edit: can't write file with pending modifications\n"));
@@ -10998,6 +11000,43 @@ test "Acme Edit grouped f resolves reads at the new tag and blocks pending write
     var buf: [64]u8 = undefined;
     try t.expectEqualStrings("λ\n", try tmp.dir.readFile(t.io, "sub/input", &buf));
     try t.expectEqualStrings("old\nbody\n", try tmp.dir.readFile(t.io, "old", &buf));
+}
+
+test "Acme Edit filename loop stages repeated reads in each new directory before commit" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    var windows: [2]*Window = undefined;
+    inline for (.{ "one", "two" }, 0..) |dir, i| {
+        try tmp.dir.createDir(t.io, dir, .default_dir);
+        try tmp.dir.createDir(t.io, dir ++ "/sub", .default_dir);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = dir ++ "/sub/new", .data = dir ++ " first\n" });
+        const path = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, dir, "original" });
+        defer t.allocator.free(path);
+        windows[i] = try h.create(path);
+        try windows[i].doc.body.appendSlice(h.a, "a\nb\n");
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "one/sub/next", .data = "α\n" });
+    const script = "X/original$/{f sub/new\n1r\n2r next\n}";
+    try t.expectError(error.FileNotFound, v.editCommand(windows[0], script));
+    for (windows) |win| {
+        try t.expectEqualStrings("original", std.fs.path.basename(try win.path()));
+        try t.expectEqualStrings("a\nb\n", win.doc.body.items);
+        try t.expectEqual(0, win.doc.revision);
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "two/sub/next", .data = "β\n" });
+    try v.editCommand(windows[0], script);
+    try t.expectEqualStrings("one first\nα\n", windows[0].doc.body.items);
+    try t.expectEqualStrings("two first\nβ\n", windows[1].doc.body.items);
+    for (windows) |win| try t.expectEqualStrings("new", std.fs.path.basename(try win.path()));
+    try windows[1].history(&h, false);
+    for (windows) |win| {
+        try t.expectEqualStrings("original", std.fs.path.basename(try win.path()));
+        try t.expectEqualStrings("a\nb\n", win.doc.body.items);
+    }
 }
 
 test "Acme Edit filename loop resolves each tag and groups undo across files" {
@@ -12547,6 +12586,13 @@ test "Acme X reads each document's relative file before applying any changes" {
     try t.expectEqualStrings("two\nend", y.doc.body.items);
     try y.history(&h, true);
     try t.expectEqualStrings("abc\n", x.doc.body.items);
+    const unnamed = try h.create("");
+    try unnamed.doc.body.appendSlice(a, "first\nlast\n");
+    const save = try std.fmt.allocPrint(a, "{{1w {s}\n2r\n}}", .{path});
+    defer a.free(save);
+    try v.editCommand(unnamed, save);
+    try t.expectEqualStrings("first\nfirst\n", unnamed.doc.body.items);
+    try t.expectEqualStrings("first", std.fs.path.basename(try unnamed.path()));
 }
 
 test "Acme chorded Get and Put use the argument directory and protect the relative tag" {

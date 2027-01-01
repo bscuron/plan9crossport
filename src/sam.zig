@@ -1609,10 +1609,19 @@ pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script:
             return output.writer.writeAll(menu.acme_error.?);
         };
         for (files) |file| if (file.nested.op != 0) {
+            var renamed = false;
             for (files, editors) |f, *e| {
-                if (e.acme_renamed and (f.nested.op != 'r' or f.nested.ranges.items.len != 1)) return error.MixedCommands;
+                if (e.acme_renamed) {
+                    if (f.nested.op != 'r') return error.MixedCommands;
+                    renamed = true;
+                }
                 if (e.changes.items.len != 0 or e.revision != 0 or !std.mem.eql(u8, f.text, e.text)) return error.MixedCommands;
             }
+            // A rename must precede every read in its file. Do not mix
+            // staged names with deferred writes, reloads or processes.
+            if (renamed) for (files) |f| {
+                for (f.nested.ranges.items) |op| if (op.op != 'r') return error.MixedCommands;
+            };
             if (reader.bufferedLen() != 0) return error.MixedCommands;
             break;
         };
