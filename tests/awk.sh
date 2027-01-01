@@ -54,6 +54,16 @@ compare 'BEGIN{s="abc";print split(s,t,/./),t[1],t[2];print split(s,t,"."),t[1];
 compare 'BEGIN{print split("x  y",t,/ /),t[2];print split("",t,/ /);print split("",t," ")}'
 compare 'BEGIN{print "\x41!", "\x0042c", "\101";print match("a.b",/\x2e/),RLENGTH}'
 
+# Both power spellings share precedence, assignment and ipow rounding.
+compare 'BEGIN{x=2;y=3;x**=y**=2;print x,y,2^3^2,2**3**2}'
+compare 'BEGIN{x=2;print ++x^2,x,--x**2,x,x++^2,x,-x^2,x^-2}'
+compare 'BEGIN{x=2;print (x+1)^2,x;print (-2)^2;print (x) x}'
+compare 'BEGIN{i=1;a[i]=2;a[i++]**=3;print i,a[1],a[2]}'
+compare 'BEGIN{for(i=0;i<50;i++){x=1.1;y=x;z=x;printf "%.17g %.17g %.17g %.17g\n",x^i,x**i,y^=i,z**=i}}'
+compare 'BEGIN{print 0^0,0^-1,(-0)^3,(-0)^2,(-0)^-3,(-0)^-2,(-2)^3,(-2)^-2}'
+compare 'BEGIN{print 2^2147483648,2^4294967295,2^(-2147483648),2^1025}'
+compare 'BEGIN{print sqrt(-1),log(-1),log(0),exp(1000),exp(-1000),(-2)^0.5,(-2)^1.5}'
+
 # Input selection distinguishes implicit stdin, explicit "-" operands,
 # and empty ARGV entries. nextfile keeps stdin's unread buffer.
 printf '01\n02\n03\n' >"$tmp/inputs"
