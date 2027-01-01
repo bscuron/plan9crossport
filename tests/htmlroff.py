@@ -144,6 +144,25 @@ check(r"x\fBq\f\n(.fy")
 check(r"x\s12q\s\n(.sy")
 check(r"x\s(44q\s\n(.sy")
 
+# getname reads bracket contents literally, with room for 98 runes and ].
+check("a\\f[X\ny]z\\(zz")
+check("a\\f[XY\nunterminated")
+check("a\\f[\n]z")
+check("a\\f[XY\n\\n(.s]z")
+check("a\\f[\\n(.f\nxy]z")
+check("a\\f[" + "界" * 98 + "]z")
+check("a\\f[" + "界" * 99 + "]z")
+check(".de font\n.ihtml x <b>\n..\na\\fBzz\\fPq")
+check('.de font\n.ihtml x <font size="\\\\n(.s" face="\\\\n(.f">\n..\na\\fBz\\s12q\\fPz')
+check(".de font\n.ihtml x\n.if \\\\n(.f==3 .ihtml x <b>\n..\na\\fBzz\\fPq")
+check(".de font\nfoo\n..\na\\fBzz\\fPq")
+check(".de font\n.ihtml x <em>\n..\na\\fBzzz\\(plq")
+check(".de font\n.ihtml x <f\\\\n(.f>\n..\na\\fBzzz\\(plq")
+check(".rm font\na\\fBzzz\\fPq")
+check(".am font\n.ihtml y <u>\n..\na\\fBzz\\fPq")
+check(".de font\n.ihtml f <b>\n..\n.ft B\nabc\n.ft R\nxyz")
+check(".rn font old\n.de font\n.old\n.ihtml extra <u>\n..\n.ft B\nhello")
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     src = root / "doc"

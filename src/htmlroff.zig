@@ -9,6 +9,20 @@ fn eq(a: Str, b: Str) bool {
 fn inches(n: i64) f64 {
     return @as(f64, @floatFromInt(n)) / 720.0;
 }
+// Install the default handler as a normal macro. Documents may append,
+// rename, remove or completely replace it as in htmlroff/html.c.
+pub const default_font =
+    \\.ihtml f1
+    \\.ihtml f
+    \\.ihtml f <span style="font-size: \n(.spt">
+    \\.if \n(.f==2 .ihtml f1 <i>
+    \\.if \n(.f==3 .ihtml f1 <b>
+    \\.if \n(.f==4 .ihtml f1 <b><i>
+    \\.if \n(.f==5 .ihtml f1 <tt>
+    \\.if \n(.f==6 .ihtml f1 <tt><i>
+    \\
+;
+
 const default_map = @embedFile("troff/font/devutf/utfmap");
 
 const GlyphMap = struct {
@@ -71,6 +85,7 @@ pub const Renderer = struct {
     prior_offset: i64 = 720,
     prior_length: i64 = 0,
     line_started: bool = false,
+    input_depth: u8 = 0,
     tags: std.ArrayList(Tag) = .empty,
     blocks: std.ArrayList(Tag) = .empty,
     offset: i64 = 0,
@@ -198,26 +213,17 @@ pub const Renderer = struct {
         try r.setTag(".dv", "", "");
     }
     fn style(r: *Renderer, f: anytype) !void {
-        if (r.face != f.style.face or r.size != f.style.size) try r.changeFont(f.style.face, f.style.size);
+        if (r.face != f.style.face or r.size != f.style.size) try r.changeFont(f);
         try r.open(f);
     }
-    fn changeFont(r: *Renderer, face: usize, size: i64) !void {
-        // The default font macro reserves f for the point size and
-        // f1 for the entire face, including compound styles.
-        try r.setTag("f1", "", "");
-        try r.setTag("f", "", "");
-        r.face = face;
-        r.size = size;
-        const span = try std.fmt.allocPrint(r.a, "<span style=\"font-size: {d}pt\">", .{size});
-        try r.setTag("f", span, "</span>");
-        switch (face) {
-            2 => try r.setTag("f1", "<i>", "</i>"),
-            3 => try r.setTag("f1", "<b>", "</b>"),
-            4 => try r.setTag("f1", "<b><i>", "</i></b>"),
-            5 => try r.setTag("f1", "<tt>", "</tt>"),
-            6 => try r.setTag("f1", "<tt><i>", "</i></tt>"),
-            else => {},
-        }
+    fn changeFont(r: *Renderer, f: anytype) !void {
+        r.face = f.style.face;
+        r.size = f.style.size;
+        const body = f.macros.get("font") orelse return;
+        // runmacro1 restores the enclosing line's beginning-of-line flag.
+        const started = r.line_started;
+        defer r.line_started = started;
+        try f.invoke(body, "", r.input_depth);
     }
     pub fn takeName(s: *Str) Str {
         if (s.len == 0) return "";
@@ -267,13 +273,13 @@ pub const Renderer = struct {
         r.font_number = n;
         // The initial register is zero, rendered using the Roman face.
         f.style.face = @intCast(@max(1, n));
-        try r.changeFont(f.style.face, f.style.size);
+        try r.changeFont(f);
     }
     fn pointSize(r: *Renderer, f: anytype, n: i64) !void {
         const old = f.style.size;
         f.style.size = if (n == 0) f.prev.size else n;
         f.prev.size = old;
-        try r.changeFont(f.style.face, f.style.size);
+        try r.changeFont(f);
     }
     // t2.c accepts one signed digit or a parenthesized pair. Unsigned
     // sizes starting with 1, 2 or 3 also consume a second rune.
@@ -506,18 +512,20 @@ pub const Renderer = struct {
         eof: bool = false,
         joined: bool = false,
     };
-    fn quoted(r: *Renderer, f: anytype, rest: *Str, lines: anytype, physical: bool, bytes: []u8) !Argument {
+    fn delimited(r: *Renderer, f: anytype, rest: *Str, lines: anytype, physical: bool, bytes: []u8, delim: u8) !Argument {
         if (rest.len == 0) {
             if (lines.index == null) return .{ .malformed = true, .eof = true };
             return .{ .malformed = true, .joined = true };
         }
         const first = utf.decode(rest.*).?;
         rest.* = rest.*[first.width..];
-        if (first.value != 39) return .{ .malformed = true };
+        if (first.value != delim) return .{ .malformed = true };
+        const closing_char = if (delim == '[') @as(u8, ']') else delim;
+        const limit = bytes.len / 4;
         var len: usize = 0;
         var count: usize = 0;
         var continued = false;
-        while (count < 1023) : (count += 1) {
+        while (count < limit) : (count += 1) {
             if (rest.len == 0) {
                 rest.* = lines.next() orelse return .{ .malformed = true, .eof = true };
                 continued = true;
@@ -529,11 +537,13 @@ pub const Renderer = struct {
             const rune = utf.decode(rest.*).?;
             const raw = rest.*[0..rune.width];
             rest.* = rest.*[rune.width..];
-            if (rune.value == 39) break;
+            if (rune.value == closing_char) break;
             @memcpy(bytes[len..][0..raw.len], raw);
             len += raw.len;
         }
         if (continued) rest.* = try f.expandLine(rest.*, 0, false, true);
+        // getname discards an overlong name. getqarg keeps its prefix.
+        if (delim == '[' and count == limit) return .{};
         return .{ .bytes = bytes[0..len], .count = count };
     }
 
@@ -551,7 +561,14 @@ pub const Renderer = struct {
                 const c = s[1];
                 s = s[2..];
                 switch (c) {
-                    'f', 's' => if (try r.fontArgument(f, c, &s)) return,
+                    'f', 's' => {
+                        if (c == 'f' and s.len > 0 and s[0] == '[') {
+                            var bytes: [99 * 4]u8 = undefined;
+                            const arg = try r.delimited(f, &s, lines, physical, &bytes, '[');
+                            try r.selectFont(f, arg.bytes, r.source.line);
+                            if (arg.eof) return;
+                        } else if (try r.fontArgument(f, c, &s)) return;
+                    },
                     'n' => {
                         // Font registers are evaluated after preceding
                         // inline font and size escapes on this same line.
@@ -588,7 +605,7 @@ pub const Renderer = struct {
                     },
                     'N', 'w', 'h', 'v' => {
                         var bytes: [1023 * 4]u8 = undefined;
-                        const arg = try r.quoted(f, &s, lines, physical, &bytes);
+                        const arg = try r.delimited(f, &s, lines, physical, &bytes, 39);
                         if (arg.malformed and (c == 'N' or c == 'w')) {
                             const msg = if (c == 'N') "malformed \\N'...'" else "no arg for \\w";
                             if (arg.eof) {
@@ -623,9 +640,16 @@ pub const Renderer = struct {
                         const roman = eq(name, "pl") or eq(name, "eq") or eq(name, "mi");
                         // inroman always emits both font changes, even if
                         // the current font is already Roman.
-                        if (roman) try r.changeFont(1, r.size);
+                        const saved = r.font_number;
+                        if (roman) {
+                            r.font_number = 1;
+                            try r.changeFont(f);
+                        }
                         try r.put(try r.lookup(f, name));
-                        if (roman) try r.changeFont(f.style.face, f.style.size);
+                        if (roman) {
+                            r.font_number = saved;
+                            try r.changeFont(f);
+                        }
                         s = s[n..];
                     },
                     else => {

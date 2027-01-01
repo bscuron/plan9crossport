@@ -353,6 +353,7 @@ const Formatter = struct {
         return f.d.mode == .terminal;
     }
     fn init(f: *Formatter) !void {
+        if (f.html != null) try f.macros.put(f.d.a, "font", @import("htmlroff.zig").default_font);
         if (f.terminal()) {
             f.hy = 0;
             f.spacing = 1;
@@ -504,12 +505,13 @@ const Formatter = struct {
                 try w.writeByte(c);
                 continue;
             }
-            // htmlroff's getqarg consumes raw runes, before register or
-            // string expansion. Leave these arguments for the renderer.
-            if (html_text and (c == 'w' or c == 'N' or c == 'h' or c == 'v')) {
+            // getqarg and bracketed names consume raw runes, before
+            // register or string expansion. The renderer handles newlines.
+            if (html_text and (c == 'w' or c == 'N' or c == 'h' or c == 'v' or c == 'f')) {
                 try w.writeAll(&.{ '\\', c });
-                if (s.len != 0 and s[0] == 39) {
-                    const n = if (std.mem.findScalar(u8, s[1..], 39)) |end| end + 2 else s.len;
+                const bracket = c == 'f';
+                if (s.len != 0 and s[0] == (if (bracket) @as(u8, '[') else 39)) {
+                    const n = if (std.mem.findScalar(u8, s[1..], if (bracket) ']' else 39)) |end| end + 2 else s.len;
                     try w.writeAll(s[0..n]);
                     s = s[n..];
                 }
@@ -1097,7 +1099,8 @@ const Formatter = struct {
         if (invert) key = key[1..];
         const yes = if (eq(key, "n")) f.terminal() else if (eq(key, "t")) !f.terminal() else if (eq(key, "o")) @mod(f.d.page, 2) != 0 else if (eq(key, "e")) @mod(f.d.page, 2) == 0 else if (std.mem.findAny(u8, key, "=<>")) |i| blk: {
             const l = f.value(key[0..i], 'u');
-            const r = f.value(key[i + 1 ..], 'u');
+            const op_len: usize = if (f.html != null and starts(key[i..], "==")) 2 else 1;
+            const r = f.value(key[i + op_len ..], 'u');
             break :blk switch (key[i]) {
                 '=' => l == r,
                 '>' => l > r,
@@ -1106,7 +1109,7 @@ const Formatter = struct {
         } else f.value(key, 'u') > 0;
         return yes != invert;
     }
-    fn invoke(f: *Formatter, body: Str, arguments: Str, depth: u8) anyerror!void {
+    pub fn invoke(f: *Formatter, body: Str, arguments: Str, depth: u8) anyerror!void {
         var params: [9]Str = undefined;
         var count: usize = 0;
         var args = trim(arguments);
@@ -1476,6 +1479,11 @@ const Formatter = struct {
         if (depth > 64) return error.MacroRecursion;
         // String and macro input is already past the calling line. Only
         // physical files advance their source line for every record.
+        const saved_depth = if (f.html) |*html| html.input_depth else 0;
+        if (f.html) |*html| html.input_depth = depth;
+        defer if (f.html) |*html| {
+            html.input_depth = saved_depth;
+        };
         const source = if (f.html) |*html| &html.source else null;
         const physical = if (source) |src| src.depth == depth else false;
         const first_expansion = if (source) |src| depth == src.depth + 1 else false;
