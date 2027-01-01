@@ -1924,6 +1924,14 @@ const Fid = struct {
         if (w.dot.start == at + len) w.dot.start = at;
         if (w.dot.end == at + len) w.dot.end = at;
     }
+    fn editSelection(f: *Fid, h: *Host, w: *Window, where: Range, bytes: Str) !void {
+        // A 9P wrsel follows the window's current mark policy. Internal
+        // filters use a private Fid without opening the window file.
+        if (f.mode != null) return w.edit(h, where, bytes, 'F');
+        w.join_next = f.marked;
+        defer w.join_next = false;
+        try w.replaceFrom(h, where, bytes, 'F');
+    }
     fn writeSelection(f: *Fid, h: *Host, w: *Window, input: Str) !void {
         // A cursor move doesn't redirect an open wrsel. An intervening
         // edit invalidates the byte offset and must not be overwritten.
@@ -1943,9 +1951,7 @@ const Fid = struct {
                 .end = runes(body[0..f.output.end]),
             };
             q.end += runes(bytes);
-            w.join_next = f.marked;
-            defer w.join_next = false;
-            try w.replaceFrom(h, .{ .start = ins.at, .end = f.output.end }, bytes, 'F');
+            try f.editSelection(h, w, .{ .start = ins.at, .end = f.output.end }, bytes);
             keepSelection(w, ins.at, bytes.len);
             f.output_runes = q;
             const start = advance(w.doc.body.items, 0, q.start);
@@ -1956,14 +1962,15 @@ const Fid = struct {
             return;
         }
         const at = Range{ .start = f.output.end, .end = f.output.end };
-        if (f.marked and w.doc.revision != 0 and w.doc.saved_revision != w.doc.revision) {
+        const continued = f.mode == null or (w.nomark and w.doc.pending_mark == .none);
+        if (continued and f.marked and w.doc.revision != 0 and w.doc.saved_revision != w.doc.revision) {
             // Keep a single undo record even across many protocol frames.
             const replacement = &w.doc.changes.items[w.doc.revision - 1].after;
             try replacement.ensureUnusedCapacity(h.a, bytes.len);
             try w.editFrom(h, at, bytes, 'F');
             replacement.appendSliceAssumeCapacity(bytes);
         } else {
-            try w.replaceFrom(h, at, bytes, 'F');
+            try f.editSelection(h, w, at, bytes);
             f.marked = true;
         }
         keepSelection(w, ins.at, bytes.len);
@@ -2301,6 +2308,7 @@ const Session = struct {
         }
         if (f.node.kind == .wrsel and f.mode != null) {
             const w = s.h.get(f.node.id) orelse return;
+            w.nomark = false;
             if (w.doc.generation == f.generation) {
                 w.dot = f.output;
                 s.h.changed = true;
@@ -2555,7 +2563,11 @@ const Session = struct {
                     h.log_readers += 1;
                 }
                 if (n.kind == .rdsel and h.get(n.id).?.rdsel_open) return failure("already in use");
-                if (n.kind == .rdsel or n.kind == .wrsel) try f.openSelection(h, h.get(n.id).?);
+                if (n.kind == .rdsel or n.kind == .wrsel) {
+                    const w = h.get(n.id).?;
+                    try f.openSelection(h, w);
+                    if (n.kind == .wrsel) w.nomark = true;
+                }
                 if (n.kind == .addr) {
                     const w = h.get(n.id).?;
                     if (w.addr_open == 0) {
@@ -9503,6 +9515,44 @@ test "Acme rdsel snapshots, multi-frame wrsel and empty filter output" {
     _ = try s.dispatch(&.{ .kind = .Topen, .fid = 2, .mode = 1 }, h.io);
     _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 2 }, h.io);
     try t.expectEqualStrings("xz", w.doc.body.items);
+}
+
+test "Acme wrsel observes clean, mark and data clunk between writes and ends nomark" {
+    const t = std.testing;
+    for ([_]struct { ctl: ?Str, first: Str, second: Str }{
+        .{ .ctl = "clean", .first = "aXYZc", .second = "aXYZc" },
+        .{ .ctl = "mark", .first = "aXc", .second = "abc" },
+        .{ .ctl = "nomark", .first = "abc", .second = "abc" },
+        .{ .ctl = null, .first = "aXYc", .second = "aXc" },
+    }) |case| {
+        var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+        defer h.deinit();
+        const w = try h.create("one");
+        try w.write(&h, .body, "abc");
+        try w.control(&h, "clean");
+        w.dot = .{ .start = 1, .end = 2 };
+        var s = Session{ .h = &h };
+        defer s.reset();
+        try s.fids.put(h.a, 1, .{ .node = .{ .kind = .wrsel, .id = w.id } });
+        try t.expectEqual(.Ropen, (try s.dispatch(&.{ .kind = .Topen, .fid = 1, .mode = 1 }, h.io)).kind);
+        try t.expectEqual(.Rwrite, (try s.dispatch(&.{ .kind = .Twrite, .fid = 1, .data = "X" }, h.io)).kind);
+        if (case.ctl) |ctl| {
+            try w.control(&h, ctl);
+        } else {
+            try s.fids.put(h.a, 2, .{ .node = .{ .kind = .data, .id = w.id } });
+            _ = try s.dispatch(&.{ .kind = .Topen, .fid = 2, .mode = 2 }, h.io);
+            _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 2 }, h.io);
+        }
+        for ([_]Str{ "Y", "Z" }) |part| {
+            try t.expectEqual(.Rwrite, (try s.dispatch(&.{ .kind = .Twrite, .fid = 1, .data = part }, h.io)).kind);
+        }
+        _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
+        try w.write(&h, .body, "!");
+        for ([_]Str{ "aXYZc", case.first, case.second }) |expected| {
+            try w.history(&h, false);
+            try t.expectEqualStrings(expected, w.doc.body.items);
+        }
+    }
 }
 
 test "Acme empty wrsel clears Redo before the first complete output rune" {
