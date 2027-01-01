@@ -838,3 +838,96 @@ x abcdefghijklmnop
 ROFF
 compare nroff
 compare troff
+# A trap with text continues a pending word before reading its own
+# input. The trap can also change the measure for that word.
+cat >"$tmp/in" <<'ROFF'
+.pl 15v
+.de YY
+hit
+.br
+..
+.wh 1v YY
+.na
+.ll 6n
+.hw ab-cd-ef-gh-ij-kl-mn-op
+.hy 1
+x abcdefghijklmnop end
+.br
+ROFF
+compare nroff
+compare troff
+cat >"$tmp/in" <<'ROFF'
+.pl 15v
+.de YY
+.ll 20n
+hit
+..
+.wh 1v YY
+.na
+.ll 6n
+.hw ab-cd-ef-gh-ij-kl-mn-op
+.hy 1
+x abcdefghijklmnop end
+.br
+ROFF
+compare nroff
+compare troff
+# .sp breaks off just one more fragment before spacing.
+cat >"$tmp/in" <<'ROFF'
+.pl 15v
+.de YY
+.sp
+hit
+..
+.wh 1v YY
+.na
+.ll 6n
+.hw ab-cd-ef-gh-ij-kl-mn-op
+.hy 1
+x abcdefghijklmnop end
+.br
+ROFF
+compare nroff
+compare troff
+# An interrupted word inside a diversion uses the same continuation.
+cat >"$tmp/in" <<'ROFF'
+.pl 12v
+.de YY
+hit
+.br
+..
+.di XX
+.dt 1v YY
+.na
+.ll 6n
+.hy 2
+ab-cd-ef-gh-ij-kl-mn-op
+.br
+.di
+.nf
+.XX
+ROFF
+compare nroff
+compare troff
+# A second trap can take over the same remainder while the first
+# macro is still reading its input.
+cat >"$tmp/in" <<'ROFF'
+.pl 15v
+.de YY
+.br
+a
+..
+.de ZZ
+b
+..
+.wh 1v YY
+.wh 2v ZZ
+.na
+.ll 6n
+.hw ab-cd-ef-gh-ij-kl-mn-op
+.hy 1
+x abcdefghijklmnop end
+.br
+ROFF
+compare nroff
+compare troff
