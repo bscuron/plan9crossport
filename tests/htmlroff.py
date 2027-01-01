@@ -396,6 +396,28 @@ for document in (
 ):
     check(document, "-ms")
 
+# tmac.s saves the current font and accepts word, suffix, prefix.
+# A title diversion is replayed only when the manuscript body begins.
+for document in (
+    '.LP\n.B word , prefix\n.I "italic text" !\n.R hello\nbody',
+    '.LP\n.B "" , prefix\nbold\n.I\nhi\n.CW\ncw\n.R\nrom',
+    '.LP\n.BI bold\n.CW "a variable" , (\n.R "roman text" ! ignored',
+    ".LP\n.B\ntest\n.I italic\nmore\n.R roman\nend",
+    '.LP\n.SM "little text" . pre\n.LG\nbig\n.NL\nnormal',
+    ".PP\n.SM\nsmall\n.PP\nregular\n.LG\nbig\n.SH\nHeading\n.PP\nbody",
+    ".B word\n.I italic\n.PP\nend",
+    ".TL\nTitle\n.AU\nAuthor\n.AI\nPlace",
+    ".TL\nFirst\nSecond\n.LP\nbody",
+    ".TL\nTitle\n.AU\nAuthor\n.PP\ntext",
+    ".TL\nTitle\n.AU\nFirst\nSecond\n.AI\nGroup\nInstitute\n.PP\nbody",
+    ".TL\nTitle\n.AU First\nAuthor\n.AI\nWork\n.AU\nTwo\n.AI\nPlace\n.SH\nHeading\n.PP\ntext",
+    ".TL\nTitle\n.AU\nAuthor\n.AI\nOld\n.AI\nNew\n.NH\nHeading\n.LP\nbody",
+    ".TL Title\n.AU Author\n.AI Work\n.LP\nbody",
+    ".AU\nAuthor\n.AI\nPlace\n.LP\nbody",
+    ".LP\ntext\n.TL\nTitle\n.AU\nAuthor\n.AI\nAffiliation\n.PP\nbody",
+):
+    check(document, "-ms")
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     src = root / "doc"
