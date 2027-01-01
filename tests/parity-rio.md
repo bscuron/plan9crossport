@@ -523,6 +523,13 @@ hidden-window restoration passed on both managers.
   presses gave ABCABC in C and BDACBD in Zig. Both now produce ABCABC.
   With three rotations the first Alt-Tab raises the current dialog D
   and the sequence is DACDAC.
+  In the `startup-0` through `startup-3` cases, A, B and C are already
+  mapped when rio starts. Forward Alt-Tab skipped A in C and visited
+  it first in Zig. Both managers now produce BCBC, then BCDBCD after
+  D opens. One or two reverse rotations bring A into the cycle because
+  the reference includes its unmapped sweep and menu windows. The
+  `startup-dual` case puts C on another X screen and checks that the
+  same forward cycle crosses roots.
 * Windows menu selection. With two tiled clients, choose Delete and
   press and release over different clients. Neither closes. Hiding
   the inactive client keeps the other focused. Restoring from the
