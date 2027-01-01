@@ -19,6 +19,8 @@ cleanup() {
         "$tmp"/src.sock "$tmp"/dst.sock "$tmp"/read.sock "$tmp"/archive.vac "$tmp"/dated.vac \
         "$tmp"/payload "$tmp"/out "$tmp"/dump "$tmp"/list "$tmp"/disk "$tmp"/record "$tmp"/fs "$tmp"/fossil.sock "$tmp"/mirror "$tmp"/arena \
         "$tmp"/original2 "$tmp"/index2 "$tmp"/index.sock "$tmp"/bounded.sock "$tmp"/index "$tmp"/bloom "$tmp"/index.conf "$tmp"/original
+    rm -f "$tmp/blocked/ref" "$tmp/restore/blocked" "$tmp/restore/payload"
+    rmdir "$tmp/blocked" "$tmp/restore" 2>/dev/null || :
     rmdir "$tmp"
 }
 trap cleanup EXIT
@@ -65,6 +67,22 @@ printf 'include payload\nexclude ...\n' >list
 "$nine" vac -x list -e payload -f archive.vac payload dump
 "$nine" unvac -t archive.vac >out
 test "$(cat out)" = payload
+# unvac matches the first filter, reports ignored links and continues
+# restoring other entries after a directory name conflicts with a file.
+mkdir blocked restore
+ln -s ../payload blocked/ref
+collision=$("$nine" vac blocked payload)
+if "$nine" unvac -st "$collision" blocked blocked/ref >out 2>list; then exit 1; fi
+test "$(cat list)" = "warning: didn't find blocked/ref"
+test "$(cat out)" = "$(printf 'blocked/\nblocked/ref')"
+"$nine" unvac -c "$collision" blocked/ref >out 2>list
+test ! -s out
+test "$(cat list)" = "warning: ignoring link blocked/ref"
+printf occupied >restore/blocked
+if (cd restore && "$nine" unvac -s "$collision") 2>list; then exit 1; fi
+test "$(cat list)" = "blocked already exists and is not a directory"
+test "$(cat restore/blocked)" = occupied
+cmp payload restore/payload
 merged=$("$nine" vac -m archive.vac dump)
 "$nine" unvac -c "$merged" payload >out
 cmp payload out
