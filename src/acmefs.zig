@@ -4852,9 +4852,18 @@ const View = struct {
             hi = selection.end;
         }
         var directory_entry = false;
-        if (lookup and w.isdir and !in_tag) {
-            // Keep literal directory cells (including spaces) while they
-            // resolve. Get may not have refreshed a deleted entry yet.
+        if (lookup and lo == hi) {
+            const candidate = lookupRange(text, lo, true);
+            const include = isInclude(text, candidate, true);
+            literal_word = !try v.canLookFile(w, text[candidate.start..candidate.end], include);
+            if (!literal_word) {
+                lo = candidate.start;
+                hi = candidate.end;
+            }
+        }
+        if (lookup and w.isdir and !in_tag and (literal_word or selected_click or where.start != where.end)) {
+            // Prefer expandfile's match under the pointer. A full cell
+            // with spaces remains available as a fallback or selection.
             var cell = Range{ .start = lo, .end = hi };
             if (lo == hi) {
                 while (cell.start > 0 and text[cell.start - 1] != '\n' and text[cell.start - 1] != '\t') cell.start -= 1;
@@ -4863,15 +4872,13 @@ const View = struct {
             if (try v.resolvedPath(w, text[cell.start..cell.end], false)) |path| {
                 v.host.a.free(path);
                 directory_entry = true;
+                literal_word = false;
                 lo = cell.start;
                 hi = cell.end;
             }
         }
-        if (lookup and lo == hi) {
-            const candidate = lookupRange(text, lo, true);
-            const include = isInclude(text, candidate, true);
-            literal_word = !try v.canLookFile(w, text[candidate.start..candidate.end], include);
-            const r = if (literal_word) lookupRange(text, lo, false) else candidate;
+        if (literal_word) {
+            const r = lookupRange(text, lo, false);
             lo = r.start;
             hi = r.end;
         }
@@ -7697,6 +7704,45 @@ test "Acme button three opens a directory entry, refreshes Get and wraps literal
     try v.look(dir, file.len + 1);
     try t.expect((try v.current()).isdir);
     try t.expect((try v.current()).doc.body.items.len == 0);
+}
+
+test "Acme directory B3 prefers a matching filename under the pointer inside a spaced entry" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]Str{ "alpha", "alpha beta", "beta" }) |name|
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = name });
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 420, 500), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const cwd = try std.process.currentPathAlloc(t.io, a);
+    defer a.free(cwd);
+    const path = try std.fs.path.join(a, &.{ cwd, t.TmpDir.parent_dir_path, &tmp.sub_path });
+    defer a.free(path);
+    try v.openPath(path);
+    const dir = try v.current();
+    try t.expectEqualStrings("alpha\nalpha beta\nbeta\n", dir.doc.body.items);
+    for ([_]usize{ 7, 13, 7 }, [_]Str{ "alpha", "beta", "alpha beta" }, [_]usize{ 6, 12, 6 }, 0..) |at, name, start, i| {
+        v.activate(dir.id);
+        dir.dot = if (i == 2) .{ .start = 6, .end = 16 } else zero;
+        dir.readers = 1;
+        dir.events.clearRetainingCapacity();
+        try v.look(dir, at);
+        var events = Io.Reader.fixed(dir.events.items);
+        const e = (try @import("acme.zig").Event.read(&events)).?;
+        const full = try std.fs.path.join(a, &.{ path, name });
+        defer a.free(full);
+        try t.expectEqual(start, e.expanded.q0);
+        try t.expectEqual(start + name.len, e.expanded.q1);
+        try t.expectEqualStrings(full, e.expanded.text.bytes());
+        dir.readers = 0;
+        try v.look(dir, at);
+        try t.expectEqualStrings(name, (try v.current()).doc.body.items);
+    }
 }
 
 test "Acme directory B3 falls back to a word after the listed file disappears" {
