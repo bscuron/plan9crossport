@@ -1,5 +1,5 @@
 // Plan 9 font descriptors and packed subfont metrics.
-// The font image is followed by three 12-byte decimal fields and n+1 Fontchars.
+// The font image is followed by three 12-byte numeric fields and n+1 Fontchars.
 const std = @import("std");
 const mem = @import("memdraw.zig");
 const draw = @import("draw.zig");
@@ -10,15 +10,35 @@ pub const Subfont = struct {
     height: ?i32 = null,
     ascent: i32,
     table: Str,
+    pub const Header = struct {
+        table_size: usize,
+        height: i32,
+        ascent: i32,
+
+        pub fn read(in: *std.Io.Reader) !Header {
+            var buf: [36]u8 = undefined;
+            try in.readSliceAll(&buf);
+            const number = @import("strtol.zig").atoi;
+            const n = number(&buf);
+            if (n < 0 or n > 65536) return error.BadSubfont;
+            return .{ .table_size = @intCast((n + 1) * 6), .height = number(buf[12..]), .ascent = number(buf[24..]) };
+        }
+    };
+
+    // allocsubfont checks the supplied height before storing the two byte fields.
+    pub fn metrics(height: i32, ascent: i32) !struct { height: u8, ascent: i8 } {
+        if (height == 0) return error.BadSubfont;
+        return .{ .height = @truncate(@as(u32, @bitCast(height))), .ascent = @truncate(ascent) };
+    }
+
     pub fn load(a: Alloc, bytes: Str) !Subfont {
         var r = std.Io.Reader.fixed(bytes);
         var bits = try mem.readmemimage(a, &r);
         errdefer bits.deinit();
-        const header = try r.take(36);
-        const n = try std.fmt.parseInt(usize, std.mem.trim(u8, header[0..12], " "), 10);
-        if (n > 65536) return error.BadSubfont;
-        const ascent = try std.fmt.parseInt(i32, std.mem.trim(u8, header[24..36], " "), 10);
-        return .{ .bits = bits, .height = @import("strtol.zig").atoi(header[12..24]), .ascent = ascent, .table = try r.take((n + 1) * 6) };
+        const header = try Header.read(&r);
+        const table = try r.take(header.table_size);
+        const m = try metrics(header.height, header.ascent);
+        return .{ .bits = bits, .height = m.height, .ascent = m.ascent, .table = table };
     }
 };
 
@@ -323,7 +343,7 @@ pub const Font = struct {
         const last = sub.table.len / 6 - 2;
         if (last > std.math.maxInt(u21) - min) return error.BadSubfont;
         font.ranges = try font.arena.allocator().alloc(Range, 1);
-        font.height = draw.Dy(sub.bits.r);
+        font.height = sub.height orelse draw.Dy(sub.bits.r);
         font.ascent = sub.ascent;
         font.ranges[0] = .{ .low = min, .high = min + @as(u21, @intCast(last)), .offset = 0, .path = "", .sub = sub };
     }
@@ -877,4 +897,18 @@ test "DPI pairing and integer scaling duplicate the source pixels" {
     for (0..30) |y| for (0..18) |x| {
         try t.expectEqual(small.data[y / 2 * 9 + x / 2], large.data[y * 18 + x]);
     };
+}
+
+test "packed subfont numeric prefixes and synthetic font dimensions" {
+    const t = std.testing;
+    const image = "         k1           0           0           8           8 " ++ @as([8]u8, @splat(0));
+    const data = image ++ "    010tail   0x10ftail    0377tail " ++ @as([9 * 6]u8, @splat(0));
+    try t.expectError(error.EndOfStream, Subfont.load(t.allocator, data[0 .. data.len - 1]));
+    var sub = try Subfont.load(t.allocator, data);
+    defer sub.bits.deinit();
+    var font = try Font.fromSubfont(t.io, t.allocator, sub, 0);
+    defer font.deinit();
+    try t.expectEqual(15, font.height);
+    try t.expectEqual(-1, font.ascent);
+    try t.expectEqual(7, font.ranges[0].high);
 }
