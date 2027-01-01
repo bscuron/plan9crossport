@@ -23,7 +23,7 @@ kill -0 "$server"
 nine="${NINE:-zig-out/bin/9}"
 # Two independent graphical clients own and consume text, even while idle.
 PLAN9_DISPLAY=x11 timeout 15 python3 - "$nine" <<'PY'
-import struct,sys,subprocess
+import struct,sys,subprocess,time
 def string(s):
     return struct.pack(">I",len(s))+s
 def call(proc,kind,data=b""):
@@ -47,12 +47,40 @@ try:
         assert call(consumer,16)==string(data)
         assert call(producer,16)==string(data)
         assert subprocess.check_output(["xclip","-selection","clipboard","-out"],timeout=3)==data
-    other=subprocess.Popen(["xclip","-quiet","-selection","clipboard","-in"],stdin=subprocess.PIPE)
-    try:
-        other.stdin.write(b"external")
-        other.stdin.close()
-        import time
+    # The byte count includes the suffix, but drawfcall exposes a C string.
+    call(clients[0],18,string(b"visible\0suffix"))
+    assert call(clients[0],16)==string(b"visible")
+    for selection in ("primary", "clipboard"):
+        for target in ("UTF8_STRING","text/plain;charset=UTF-8","text/plain;charset=utf-8","TARGETS"):
+            data=subprocess.check_output(["xclip","-selection",selection,"-out","-target",target],timeout=3)
+            expected=b"UTF8_STRING\nSTRING\nTEXT\nCOMPOUND_TEXT\n" if target=="TARGETS" else b"visible"
+            assert data==expected,(selection,target,data)
+
+    def own(selection, text):
+        proc=subprocess.Popen(["xclip","-quiet","-selection",selection,"-in"],stdin=subprocess.PIPE)
+        proc.stdin.write(text)
+        proc.stdin.close()
         time.sleep(.2)
+        return proc
+    primary=own("primary",b"first")
+    try:
+        assert call(clients[0],16)==string(b"first")
+    finally:
+        primary.terminate()
+        primary.wait(timeout=3)
+    assert call(clients[1],16)==string(b"visible")
+    call(clients[0],18,string(b"visible"))
+    # Replacing CLIPBOARD leaves PRIMARY available. Only fall back to
+    # CLIPBOARD when there is no primary owner.
+    other=own("clipboard",b"external\0suffix")
+    try:
+        assert call(clients[1],16)==string(b"visible")
+        primary=own("primary",b"selected")
+        try:
+            assert call(clients[0],16)==string(b"selected")
+        finally:
+            primary.terminate()
+            primary.wait(timeout=3)
         assert call(clients[0],16)==string(b"external")
         call(clients[1],18,string(b"replacement"))
         assert other.wait(timeout=3)==0

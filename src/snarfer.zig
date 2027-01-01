@@ -5,6 +5,7 @@ const Window = @import("xwindow.zig");
 const Io = std.Io;
 const Alloc = std.mem.Allocator;
 const Str = []const u8;
+const primary = 1;
 const string = 31;
 const atom = 4;
 const none = 0;
@@ -36,8 +37,26 @@ const Clipboard = struct {
     property: u32,
     values: std.ArrayList(u8) = .empty,
     private_pasteboard: bool = false,
+    devdraw_env: ?*const std.process.Environ.Map = null,
     fn init(a: Alloc, w: *Window) !Clipboard {
         return .{ .a = a, .w = w, .selection = try intern(w, "CLIPBOARD"), .utf8 = try intern(w, "UTF8_STRING"), .targets = try intern(w, "TARGETS"), .text = try intern(w, "TEXT"), .compound = try intern(w, "COMPOUND_TEXT"), .property = try intern(w, "_PLAN9_SNARF") };
+    }
+    // Some terminals request the MIME target with different capitalization.
+    // Query on a separate connection so other requests remain queued.
+    fn plainText(c: *Clipboard, target: u32) !bool {
+        const env = c.devdraw_env orelse return false;
+        var aux: Window = undefined;
+        try aux.openHidden(c.w.io, c.a, env);
+        defer aux.close();
+        const x = @import("xclient.zig");
+        const query = x.Query{ .w = &aux, .a = c.a };
+        const reply = query.ask(17, &.{target}, "") catch |err| switch (err) {
+            error.WindowGone => return false,
+            else => return err,
+        };
+        defer c.a.free(reply.data);
+        const len = x.half(&reply.msg, 8);
+        return len <= reply.data.len and std.ascii.eqlIgnoreCase(reply.data[0..len], "text/plain;charset=UTF-8");
     }
     fn send(c: *Clipboard, msg: Str) !void {
         const requestor = word(msg, 12);
@@ -45,11 +64,14 @@ const Clipboard = struct {
         const requested = word(msg, 24);
         var property = if (requested == none) target else requested;
         const w = c.w;
-        if (word(msg, 16) != c.selection) {
+        const selection = word(msg, 16);
+        if (selection != c.selection and !(c.devdraw_env != null and selection == primary)) {
             property = none;
         } else if (target == c.targets) {
-            try w.request(18, 0, &.{ requestor, property, atom, 32, 5, c.targets, string, c.utf8, c.text, c.compound }, "");
-        } else if (target == string or target == c.utf8 or target == c.text or target == c.compound) {
+            if (c.devdraw_env != null) {
+                try w.request(18, 0, &.{ requestor, property, atom, 32, 4, c.utf8, string, c.text, c.compound }, "");
+            } else try w.request(18, 0, &.{ requestor, property, atom, 32, 5, c.targets, string, c.utf8, c.text, c.compound }, "");
+        } else if (target == string or target == c.utf8 or target == c.text or target == c.compound or try c.plainText(target)) {
             const bytes = c.values.items;
             try w.request(18, 0, &.{ requestor, property, target, 8, @intCast(bytes.len) }, bytes);
         } else property = none;
@@ -141,7 +163,7 @@ pub const Owner = struct {
     w: Window,
     clip: Clipboard,
     task: Io.Group = .init,
-    pub fn start(io: Io, a: Alloc, env: *const std.process.Environ.Map, data: Str) !*Owner {
+    pub fn start(io: Io, a: Alloc, env: *const std.process.Environ.Map, data: Str, devdraw: bool) !*Owner {
         const self = try a.create(Owner);
         errdefer a.destroy(self);
         self.* = .{ .w = undefined, .clip = undefined };
@@ -151,6 +173,10 @@ pub const Owner = struct {
         self.clip = try Clipboard.init(a, &self.w);
         try self.clip.values.appendSlice(a, data);
         errdefer self.clip.values.deinit(a);
+        if (devdraw) {
+            self.clip.devdraw_env = env;
+            try self.w.request(22, 0, &.{ self.w.id, primary, 0 }, "");
+        }
         try self.w.request(22, 0, &.{ self.w.id, self.clip.selection, 0 }, "");
         try self.w.request(23, 0, &.{self.clip.selection}, "");
         try self.w.output.interface.flush();
@@ -160,10 +186,19 @@ pub const Owner = struct {
         return self;
     }
     fn serve(self: *Owner) Io.Cancelable!void {
+        // A clipboard manager can take CLIPBOARD while we still own PRIMARY.
+        var owns_primary = self.clip.devdraw_env != null;
+        var owns_clipboard = true;
         while (true) {
             const msg = receive(&self.w) catch return;
             switch (msg[0] & 127) {
-                17, 29 => return,
+                17 => return,
+                29 => {
+                    const selection = word(&msg, 12);
+                    if (selection == primary) owns_primary = false;
+                    if (selection == self.clip.selection) owns_clipboard = false;
+                    if (!owns_primary and !owns_clipboard) return;
+                },
                 30 => self.clip.send(&msg) catch return,
                 else => {},
             }
@@ -177,12 +212,19 @@ pub const Owner = struct {
         a.destroy(self);
     }
 };
-pub fn read(io: Io, a: Alloc, env: *const std.process.Environ.Map, out: *std.ArrayList(u8)) !void {
+pub fn read(io: Io, a: Alloc, env: *const std.process.Environ.Map, out: *std.ArrayList(u8), devdraw: bool) !void {
     var w: Window = undefined;
     try w.openHidden(io, a, env);
     defer w.close();
     var clip = try Clipboard.init(a, &w);
     defer clip.values.deinit(a);
+    if (devdraw) {
+        try w.request(23, 0, &.{primary}, ""); // GetSelectionOwner
+        try w.output.interface.flush();
+        const reply = try receive(&w);
+        if (reply[0] != 1) return error.UnexpectedReply;
+        if (word(&reply, 8) != none) clip.selection = primary;
+    }
     if (!try clip.fetch(clip.utf8)) _ = try clip.fetch(string);
     std.mem.swap(std.ArrayList(u8), out, &clip.values);
 }

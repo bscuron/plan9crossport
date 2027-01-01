@@ -57,14 +57,11 @@ fn clipRect(r: *Io.Reader) !Rect {
 fn imageRect(r: Rect) !void {
     if (draw.Dx(r) <= 0 or draw.Dy(r) <= 0 or @as(i64, draw.Dx(r)) * draw.Dy(r) > 64 * 1024 * 1024) return error.InvalidRectangle;
 }
-fn string(r: *Io.Reader) !Str {
-    const n = try r.takeInt(u32, .big);
-    return r.take(n);
-}
-// drawfcall GETSTRING consumes the entire field, then xattach and
-// rpc_setlabel only see the prefix before the first NUL.
+// drawfcall GETSTRING consumes the entire field. Its C string users
+// only see the prefix before the first NUL.
 fn windowString(r: *Io.Reader) !Str {
-    return std.mem.sliceTo(try string(r), 0);
+    const n = try r.takeInt(u32, .big);
+    return std.mem.sliceTo(try r.take(n), 0);
 }
 fn putString(out: *Io.Writer, s: Str) !void {
     try out.writeInt(u32, @intCast(s.len), .big);
@@ -165,7 +162,7 @@ pub const Device = struct {
     // I, q and r share one reply slot. An empty reply is distinct from
     // having no data available for a read.
     pending: ?[]u8 = null,
-    snarf: @import("clipboard.zig") = .{},
+    snarf: @import("clipboard.zig") = .{ .devdraw = true },
     op: mem.Op = .SoverD,
     fonts: std.AutoHashMapUnmanaged(u32, Font) = .empty,
     // A null name marks an invalidated attachment. Its ID and reference
@@ -825,8 +822,8 @@ pub const Device = struct {
                 const size = try windowString(&r);
                 try d.initLabeledScreen(size, try windowString(&r));
             },
-            16 => try putString(out, try d.snarf.read(d.a)),
-            18 => try d.snarf.write(d.a, try string(&r)),
+            16 => try putString(out, std.mem.sliceTo(try d.snarf.read(d.a), 0)),
+            18 => try d.snarf.write(d.a, try windowString(&r)),
             20 => {
                 // srv.c reads into one 64 KiB buffer. draw_dataread only
                 // consumes a reply if it fits in full, even on a retry.
@@ -1465,4 +1462,14 @@ test "devdraw explicit window positions keep local image bounds and reject unsaf
     try t.expectEqual(10, d.placement.x);
     try t.expectEqual(20, d.placement.y);
     try t.expectEqual(draw.Rect(0, 0, 50, 30), (try d.displayImage()).r);
+}
+
+test "drawfcall snarf stops at NUL without changing the next message" {
+    var d = Device{ .a = std.testing.allocator };
+    defer d.deinit();
+    var buf: [32]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try d.request(18, "\x00\x00\x00\x07one\x00two", &out);
+    try d.request(16, "", &out);
+    try std.testing.expectEqualStrings("\x00\x00\x00\x03one", out.buffered());
 }
