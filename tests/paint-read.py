@@ -1,4 +1,4 @@
-"""Compare paint read diagnostics and failed interactive loads on a private X server."""
+"""Compare paint file commands, filters and brush selection on a private X server."""
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -30,10 +30,31 @@ def window(exe, screen, env, cwd, *args):
             screen.x.XSetInputFocus(screen.display, int(match[1], 16), 2, 0)
             screen.move(140, 160)
             time.sleep(.5)
-            yield
+            yield int(match[1], 16)
         finally:
             proc.terminate()
             proc.wait(timeout=5)
+
+
+def palette(exe):
+    frames = {}
+    with private_display(plan9) as (screen, env, cwd):
+        env.update(PLAN9_DISPLAY="x11", font="*default*")
+        with window(exe, screen, env, cwd) as wid:
+            for width, height in [(320, 170), (130, 130), (230, 16)]:
+                screen.x.XResizeWindow(screen.display, wid, width, height)
+                screen.x.XSync(screen.display, 0)
+                time.sleep(.5)
+                for action in ("brush", "fill", "left"):
+                    if action == "brush":
+                        screen.click(1, width - 111, height - 8)
+                    elif action == "fill":
+                        screen.type("f")
+                    else:
+                        screen.click(1, 8, height - 6)
+                    image = screen.snapshot(f"{width}-{action}")
+                    frames[width, action] = b"".join(image.row(0, y, width) for y in range(height))
+    return frames
 
 
 def exercise(exe):
@@ -117,3 +138,9 @@ with private_display(plan9) as (screen, env, cwd):
         command("|cat; exit 1")
         command("w second")
         assert (cwd / "second").read_bytes() == first
+
+
+reference = palette(original)
+actual = palette(ported)
+for stage in reference:
+    assert actual[stage] == reference[stage], stage

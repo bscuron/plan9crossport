@@ -86,11 +86,14 @@ const Editor = struct {
     segment: ?d.Rectangle = null,
     waiting_release: bool = false,
     size: Point = Pt(width, height),
+    // drawpal anchors eleven square brush cells at the lower right.
+    // On a narrow window the leftmost cells simply fall outside the clip.
+    const cell = 20;
     fn panelY(e: *const Editor) i32 {
-        return @max(0, e.size.y - 20);
+        return e.size.y - cell;
     }
     fn brushStart(e: *const Editor) i32 {
-        return @max(@divTrunc(e.size.x, 2), e.size.x - 220);
+        return e.size.x - 11 * cell;
     }
     fn middle(e: *const Editor) Point {
         return Pt(@divTrunc(e.size.x, 2), @divTrunc(e.size.y, 2));
@@ -224,7 +227,7 @@ const Editor = struct {
         if (down == 0) return false;
         if (start and p.y >= e.panelY() and p.y < e.size.y and p.x >= 0 and p.x < e.size.x) {
             const split = e.brushStart();
-            if (p.x >= split) e.brush = @divTrunc((p.x - split) * 11, e.size.x - split) else {
+            if (p.x >= split) e.brush = @divTrunc(p.x - split, cell) else {
                 const i: usize = @intCast(@divTrunc(p.x * @as(i32, colors.len), split));
                 if (down == 1) e.ink = i else if (down == 2) e.back = i;
             }
@@ -289,8 +292,8 @@ const Editor = struct {
         return area;
     }
     fn present(e: *Editor, screen: Image) !void {
-        const split: usize = @intCast(e.brushStart());
-        const top: usize = @intCast(e.panelY());
+        const split: usize = @intCast(@max(0, e.brushStart()));
+        const top: usize = @intCast(@max(0, e.panelY()));
         const w: usize = @intCast(e.size.x);
         for (0..@intCast(e.size.y)) |row| for (0..w) |col| {
             const p = Pt(@intCast(col), @intCast(row));
@@ -302,15 +305,15 @@ const Editor = struct {
                 }
             } else if (col < split) {
                 const index = ((col + 1) * colors.len - 1) / split;
-                if (index != e.ink or row >= top + 6) value = colors[index];
-            } else if ((col - split) * 11 / (w - split) == 10 and (e.brush != 10 or row >= top + 6)) value = colors[e.ink];
+                if (index != e.ink or p.y >= e.panelY() + cell / 3) value = colors[index];
+            } else if (p.x >= e.size.x - cell and (e.brush != 10 or p.y >= e.panelY() + cell / 3)) value = colors[e.ink];
             screen.put(p, value);
         };
         for (0..10) |i| {
             const b: i32 = @intCast(i);
-            const cx = split + (2 * i + 1) * (w - split) / 22;
-            const p = Pt(@intCast(cx), e.panelY() + if (e.brush == b) @as(i32, 13) else 10);
-            try stroke(screen, p, p, @min(b, @as(i32, @intCast((w - split) / 22))), colors[e.ink]);
+            const cx = e.brushStart() + b * cell + cell / 2;
+            const p = Pt(cx, e.panelY() + if (e.brush == b) @as(i32, 13) else cell / 2);
+            try stroke(screen, p, p, b, colors[e.ink]);
         }
     }
     fn readImage(e: *Editor, input: *Io.File.Reader) !Image {
@@ -1021,4 +1024,29 @@ test "paint truncates a save destination before rejecting a scanline larger than
     try t.expectEqual(0, (try tmp.dir.statFile(t.io, "picture", .{})).size);
     try t.expectEqual(0, e.nundo);
     try t.expectEqual(8001, e.canvas.?.stride);
+}
+
+test "paint clips twenty-pixel brush cells at the left and top window edges" {
+    const t = std.testing;
+    var e = Editor{ .a = t.allocator };
+    defer e.deinit();
+    e.resize(Pt(320, 90));
+    _ = try e.mouse(Pt(99, 85), 1);
+    try t.expectEqual(15, e.ink);
+    _ = try e.mouse(Pt(100, 85), 1);
+    try t.expectEqual(0, e.brush);
+    _ = try e.mouse(Pt(120, 85), 1);
+    try t.expectEqual(1, e.brush);
+    e.resize(Pt(130, 16));
+    _ = try e.mouse(Pt(0, 10), 1);
+    try t.expectEqual(4, e.brush);
+    try t.expectEqual(15, e.ink);
+    _ = try e.mouse(Pt(110, 10), 1);
+    try t.expectEqual(10, e.brush);
+    var screen = try Image.init(t.allocator, d.Rpt(d.ZP, e.size), d.XRGB32);
+    defer screen.deinit();
+    try e.present(screen);
+    try t.expectEqual(colors[e.back], screen.pixel(Pt(110, 1)));
+    try t.expectEqual(colors[e.ink], screen.pixel(Pt(110, 2)));
+    try t.expectEqual(colors[e.ink], screen.pixel(Pt(0, 6)));
 }
