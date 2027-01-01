@@ -768,3 +768,15 @@ the fid. With negotiated msize 128 the start and end callbacks report
 
 The Zig lifecycle test checks that order and payload. A separate
 fontsrv wire test checks session cleanup on a truncated next frame.
+
+### mntgen responder and attach checks
+
+Run the C mntgen Srv with argv0 set to mntgen on private pipes.
+Use tag 1 for each message in the Zig responder test and msize 128.
+Authentication on fid 1 fails and releases it. Attaching with afid 77
+fails with unknown fid, and retrying without authentication succeeds.
+Reusing fid 1 takes precedence over an invalid attach specifier or
+authentication error. Attaching fid 2 with afid 1 succeeds only after
+the invalid specifier is cleared. Walk to x, flush an absent tag and
+clunk the walked fid. The next root read is empty. Walk to x again
+and disconnect with the fid live to check session cleanup.
