@@ -140,3 +140,15 @@ test "HTML tags, quoted attributes, comments and raw script text" {
     try std.testing.expect(s.next().?.is("script"));
     try std.testing.expect(s.next() == null);
 }
+
+/// Structured items are distinct from the scanner's borrowed tokens.
+pub const items = @import("htmlitems.zig");
+pub const parsehtml = items.parsehtml;
+pub const Docinfo = items.Docinfo;
+pub const Dimen = items.Dimen;
+pub const dimenkind = items.dimenkind;
+pub const dimenspec = items.dimenspec;
+
+test {
+    _ = items;
+}
