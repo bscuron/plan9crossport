@@ -750,6 +750,32 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool, startup: ?
         std.debug.print("live border cancellation passed\n", .{});
         return;
     }
+    // With no helper activation, the foreground queue stays with rio's
+    // grab until release. Cancelling must leave the previous client active.
+    const Cancel = enum { mismatched_pick, tiny_sweep, chord };
+    for ([_]Cancel{ .mismatched_pick, .tiny_sweep, .chord }) |reason| {
+        try chooseAction(manager_pid, host, 1, 5);
+        try moveTo(buttons[0], 220, 350);
+        mouse_event(8, 0, 0, 0, 0);
+        if (reason == .mismatched_pick) {
+            errdefer mouse_event(16, 0, 0, 0, 0);
+            try moveTo(buttons[1], 920, 420);
+        }
+        mouse_event(16, 0, 0, 0, 0);
+        if (reason != .mismatched_pick) {
+            Sleep(100);
+            try moveTo(buttons[1], 920, 420);
+            mouse_event(8, 0, 0, 0, 0);
+            if (reason == .chord) {
+                mouse_event(0x20, 0, 0, 0, 0);
+                mouse_event(0x40, 0, 0, 0, 0);
+            }
+            mouse_event(16, 0, 0, 0, 0);
+        }
+        Sleep(150);
+        try expectFocus(top[1], @tagName(reason));
+        for (top, before) |h, box| try expectBox(h, box);
+    }
     // New goes directly from the menu to a sweep. Like grab.c:sweep,
     // consume a different button at the first corner and cancel.
     defer cleanup(title);
@@ -925,6 +951,7 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool, startup: ?
     if (GetPropW(top[1], leaked_button) != null) return error.SweepReachedControl;
     try expectBox(top[1], before[1]);
     try expectBox(top[0], .{ .left = 164, .top = 244, .right = 916, .bottom = 416 });
+    try expectFocus(top[0], "inactive Reshape target after sweep");
     if (!red) return error.MissingRedOutline;
     std.debug.print("two-stage Reshape over foreign child controls passed\n", .{});
 
