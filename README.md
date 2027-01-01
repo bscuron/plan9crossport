@@ -146,7 +146,7 @@ are separate processes and require an installation of their own.
 | `dblook name domain` | Resolve face dictionaries and domain aliases in user and distribution face directories. |
 | `faces [-hi] [-m mbox] [-W widthxheight]` | Render a mailbox contact sheet as a Plan 9 image on stdout. With the graphical backend enabled, scroll with the wheel or j/k, right-click for sender and subject, left-click to clear history in -h mode, and press q to quit. |
 | `upas/aliasmail [-df] [-n namefiles] names ...` | Resolve system aliases and local self references. |
-| `upas/filter [-hb] recipient mailbox [regexp mailbox ...]` | Select a local mailbox by sender, header or message pattern and append under an exclusive lock. |
+| `upas/filter [-hb] recipient mailbox [regexp mailbox ...]` | Route to a local mailbox by sender, header or message pattern. **Messages above 128 MiB lose their bodies**, matching the C filter. |
 | `upas/marshal -o draft [-8n] [-s subject] [-C cc] [-t type] [-a file] [-A inline] [recipients ...]` | Compose an offline MIME draft. Use -o - for stdout. Delivery is unavailable. |
 | `auxpm [-mpercent] [files ...]` | Single-column troff page composition with margins, spacing and page titles. |
 | `troff2png [troff options] [files ...]` | Render a cropped manuscript page with embedded Times bitmap fonts at 144 dpi. |
@@ -309,6 +309,7 @@ are separate processes and require an installation of their own.
 | `ramfs [-Dips] [-S service] [-m mountpoint]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
 | `venti/venti [-rsdw] [-a address] [-B blockbytes] [-C databytes] [-I indexbytes] [-c config]` | Read and append blocks in Venti arena partitions |
 | `venti/fmtarenas [-4Z] [-a arenasize] [-b blocksize] name file` | Format an existing regular file as a Venti partition |
+| `9 awk -f $PLAN9/lib/mirror-log.awk mirror.txt` | Render a Venti mirror log as an HTML status report. |
 | `venti/printmap [-B size] config` | List the configured bucket and arena address ranges. |
 | `venti/printarenas [-B size] config [arena ...]` | List directory entries in physical storage order. |
 | `venti/printindex [-B size] config [section ...]` | List stored entries in bucket order, including address, score, type and length. |
