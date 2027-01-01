@@ -70,6 +70,13 @@ const GlyphMap = struct {
 
 pub const Renderer = struct {
     const Tag = struct { id: Str, start: Str, end: Str };
+    const Definition = struct {
+        label: Str,
+        key: Str,
+        stop: Str,
+        ignore: bool,
+        body: Io.Writer.Allocating,
+    };
     a: std.mem.Allocator,
 
     out: *Io.Writer,
@@ -88,6 +95,8 @@ pub const Renderer = struct {
     line_started: bool = false,
     continued: bool = false,
     input_depth: u8 = 0,
+    definition: ?Definition = null,
+    fragment: Str = "",
     at_eof: bool = false,
     dot: Str = ".",
     tick: Str = "'",
@@ -395,6 +404,75 @@ pub const Renderer = struct {
         if (eq(cmd, "if") or eq(cmd, "ie")) return if (eq(label, "ie")) "ie" else "if";
         if (eq(cmd, "de") or eq(cmd, "am") or eq(cmd, "ig")) return if (eq(label, "am") or eq(label, "ig")) label else "de";
         return cmd;
+    }
+    fn definitionArg(args: *Str) Str {
+        const remaining = std.mem.trimStart(u8, args.*, " \t");
+        if (remaining.len == 0) return "";
+        if (remaining[0] == '"') {
+            var end = if (std.mem.findScalar(u8, remaining[1..], '"')) |n| n + 1 else remaining.len;
+            if (end > 1 and end + 1 < remaining.len and remaining[end + 1] == '"') end += 1;
+            args.* = remaining[@min(end + 1, remaining.len)..];
+            return remaining[1..end];
+        }
+        const end = std.mem.findAny(u8, remaining, " \t") orelse remaining.len;
+        args.* = remaining[end..];
+        return remaining[0..end];
+    }
+    pub fn beginDefinition(r: *Renderer, f: anytype, label: Str, cmd: Str, rest: Str) !void {
+        var args = try f.expandLine(rest, 0, true, false);
+        const key = definitionArg(&args);
+        const stop = if (std.mem.trimStart(u8, args, " \t").len == 0) ".." else definitionArg(&args);
+        _ = r.requests.remove(key);
+        r.definition = .{
+            .label = label,
+            .key = key,
+            .stop = stop,
+            .ignore = eq(cmd, "ig"),
+            .body = Io.Writer.Allocating.init(r.a),
+        };
+        if (eq(cmd, "am")) try r.definition.?.body.writer.writeAll(f.macros.get(key) orelse "");
+    }
+    // readline(CopyMode) can consume input from the calling macro or
+    // file. Only complete records participate in terminator matching.
+    pub fn definitionLine(r: *Renderer, f: anytype, raw: Str, terminated: bool) !void {
+        if (!terminated) {
+            r.fragment = raw;
+            return;
+        }
+        if (r.escape.len != 0 and std.mem.endsWith(u8, raw, r.escape)) {
+            var tail = raw;
+            var joined = false;
+            while (std.mem.endsWith(u8, tail, r.escape)) {
+                tail = tail[0 .. tail.len - r.escape.len];
+                joined = !joined;
+            }
+            if (joined) {
+                r.fragment = raw[0 .. raw.len - r.escape.len];
+                return;
+            }
+        }
+        const def = &r.definition.?;
+        const line = try f.expandLine(std.mem.trimStart(u8, raw, " \t"), 0, true, false);
+        if (std.mem.startsWith(u8, line, def.stop)) {
+            const tail = line[def.stop.len..];
+            if (tail.len == 0 or tail[0] == ' ' or tail[0] == '\t' or std.mem.startsWith(u8, tail, "\\}")) {
+                return r.finishDefinition(f, false);
+            }
+        }
+        if (!def.ignore) try def.body.writer.print("{s}\n", .{line});
+    }
+    pub fn finishDefinition(r: *Renderer, f: anytype, eof: bool) !void {
+        var def = r.definition orelse return;
+        r.definition = null;
+        r.fragment = "";
+        if (eof) {
+            const quoted = try std.mem.replaceOwned(u8, r.a, def.stop, "'", "''");
+            std.debug.print("htmlroff: <no input>: eof in {s}{s} {s} - looking for '{s}'\n", .{ r.dot, def.label, def.key, quoted });
+        }
+        if (!def.ignore) {
+            _ = f.saved.remove(def.key);
+            try f.macros.put(r.a, def.key, def.body.written());
+        }
     }
     pub fn controlWidth(r: *const Renderer, input: Str) usize {
         if (std.mem.startsWith(u8, input, r.dot)) return r.dot.len;

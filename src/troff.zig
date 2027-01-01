@@ -1634,7 +1634,8 @@ const Formatter = struct {
             source.?.line -|= 1;
         };
         var lines = std.mem.splitScalar(u8, input, '\n');
-        while (lines.next()) |raw| {
+        while (lines.next()) |record| {
+            var raw = record;
             defer if (physical) {
                 source.?.line +|= 1;
             };
@@ -1642,6 +1643,14 @@ const Formatter = struct {
             if (f.fuel == 0) return error.ExpansionTooLarge;
             f.fuel -= 1;
             if (f.html) |*html| {
+                if (html.fragment.len != 0) {
+                    raw = try std.mem.concat(f.d.a, u8, &.{ html.fragment, raw });
+                    html.fragment = "";
+                }
+                if (html.definition != null) {
+                    try html.definitionLine(f, raw, lines.index != null);
+                    continue;
+                }
                 // Text from an unterminated string has already started
                 // this line. Expand its suffix in the caller's frame.
                 if (html.continued) {
@@ -1654,25 +1663,22 @@ const Formatter = struct {
             var rest = if (control != 0) raw[control..] else "";
             const label = takeWord(&rest);
             const cmd = if (f.html) |*html| html.resolve(label) else label;
-            const defining = if (f.html != null)
-                eq(cmd, "de") or eq(cmd, "am") or eq(cmd, "ig")
-            else
-                starts(raw, ".de ") or starts(raw, ".am ") or starts(raw, ".ig");
-            if (defining) {
-                if (f.html == null) rest = trim(raw[3..]);
-                const ignore = if (f.html != null) eq(cmd, "ig") else starts(raw, ".ig");
+            if (f.html) |*html| {
+                if (eq(cmd, "de") or eq(cmd, "am") or eq(cmd, "ig")) {
+                    if (lines.index == null) {
+                        html.fragment = raw;
+                    } else try html.beginDefinition(f, label, cmd, rest);
+                    continue;
+                }
+            } else if (starts(raw, ".de ") or starts(raw, ".am ") or starts(raw, ".ig")) {
+                rest = trim(raw[3..]);
+                const ignore = starts(raw, ".ig");
                 const key = if (ignore) "" else takeWord(&rest);
-                if (f.html) |*html| _ = html.requests.remove(key);
-                const stop = if (rest.len == 0 or starts(rest, "\\\"")) ".." else if (f.html != null) takeWord(&rest) else try std.mem.concat(f.d.a, u8, &.{ ".", takeWord(&rest) });
+                const stop = if (rest.len == 0 or starts(rest, "\\\"")) ".." else try std.mem.concat(f.d.a, u8, &.{ ".", takeWord(&rest) });
                 var body = Io.Writer.Allocating.init(f.d.a);
                 if (eq(cmd, "am")) try body.writer.writeAll(f.macros.get(key) orelse "");
                 while (lines.next()) |part| {
-                    if (physical) source.?.line +|= 1;
                     if (eq(part, stop)) break;
-                    if (f.html != null and starts(part, stop)) {
-                        const tail = part[stop.len..];
-                        if (tail[0] == ' ' or tail[0] == '\t' or starts(tail, "\\}")) break;
-                    }
                     if (!ignore) try body.writer.print("{s}\n", .{try f.expand(part, 0, true)});
                 }
                 if (!ignore) {
@@ -1969,11 +1975,14 @@ pub fn htmlRun(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, pr
     }
     for (args) |path| try f.file(path, 0);
     if (args.len == 0 or stdin) try f.file("-", 0);
+    try f.html.?.finishDefinition(&f, true);
+    f.html.?.fragment = "";
     f.stopped = false;
     f.html.?.dot = ".";
     f.html.?.at_eof = true;
     f.html.?.continued = false;
     if (f.macros.get("eof")) |body| try f.invoke(body, "", 0);
+    try f.html.?.finishDefinition(&f, true);
     try f.html.?.close();
     try f.html.?.closeBlocks(0);
     try out.writeByte(10);
