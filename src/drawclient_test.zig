@@ -335,6 +335,18 @@ fn checkFontDpi(d: *Display) !void {
     try t.expect(high_id != low_id);
 
     d.dpi = 199;
+    const tail = d.fonts.last;
+    try t.expectError(error.BadFont, d.buildFont("30 26", "invalid.font"));
+    var descriptor = "30 26\n65 65 65 latin1.9\n66 66 66 *default*\n".*;
+    var name = "2*src/font/lucm/memory.font".*;
+    var built = try d.buildFont(&descriptor, &name);
+    defer built.deinit();
+    @memset(&descriptor, '!');
+    @memset(&name, '!');
+    try t.expect(d.fonts.last == tail);
+    try t.expectEqual(26, built.font.ascent);
+    try t.expectEqual(draw.Pt(36, 30), try built.measure(.{ .utf8 = "AB" }, 2));
+    const built_id = built.cache.?.image.id;
     const unit = try d.openFontAt("src", "1*" ++ spec);
     defer unit.deinit();
     try t.expectEqual(15, unit.font.height);
@@ -355,6 +367,8 @@ fn checkFontDpi(d: *Display) !void {
     _ = try d.getWindow(.backup);
     try t.expectEqual(15, named.font.height);
     try t.expectEqual(15, doubled.font.height);
+    try t.expectEqual(built_id, built.cache.?.image.id);
+    try t.expectEqual(draw.Pt(36, 30), try built.measure(.{ .utf8 = "AB" }, 2));
     try t.expectEqual(low_id, f.cache.?.image.id);
     try t.expectEqual(draw.Pt(18, 15), try f.measure(text, 2));
     f.loadHiDpi();

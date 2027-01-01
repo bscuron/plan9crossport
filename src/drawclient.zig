@@ -430,7 +430,7 @@ pub const Subfont = struct {
         try d.unloadImage(f.bits.id, pixels);
         local.* = try TextFont.LocalFont.fromSubfont(d.io, d.a, .{ .bits = pixels, .table = f.table, .ascent = f.ascent }, min);
         local.height = f.height;
-        return .{ .display = d, .font = local, .synthetic = .{ .sub = f, .pixels = pixels } };
+        return .{ .display = d, .font = local, .owned = .{ .synthetic = .{ .sub = f, .pixels = pixels } } };
     }
 
     pub fn count(f: Subfont) usize {
@@ -1073,7 +1073,17 @@ pub fn openFont(d: *Display, spec: Str) !*TextFont {
     return d.openFontAt(std.fs.path.dirname(bin) orelse ".", spec);
 }
 
-// The display and local font must outlive this cache. Keep the five-slot
+/// Build a caller-owned font without registering it for DPI switches.
+/// Both input strings can be discarded after this returns. Deinitialize
+/// the font before closing its display.
+pub fn buildFont(d: *Display, descriptor: Str, name: Str) !TextFont {
+    const local = try d.a.create(TextFont.LocalFont);
+    errdefer d.a.destroy(local);
+    local.* = try TextFont.LocalFont.buildFont(d.io, d.a, descriptor, name);
+    return .{ .display = d, .font = local, .owned = .descriptor };
+}
+
+// The display and any borrowed font must outlive this cache. Keep the five-slot
 // probe and flush a pending string before reusing one of its glyphs.
 pub const TextFont = struct {
     const LocalFont = @import("font.zig").Font;
@@ -1085,7 +1095,11 @@ pub const TextFont = struct {
     display: *Display,
     font: *LocalFont,
     pair: ?*FontPair = null,
-    synthetic: ?struct { sub: Subfont, pixels: mem.Image } = null,
+    owned: union(enum) {
+        none,
+        descriptor,
+        synthetic: struct { sub: Subfont, pixels: mem.Image },
+    } = .none,
     cache: ?FontCache = null,
     entries: [1024 + look]Entry = @splat(.{}),
     capacity: u16 = 64,
@@ -1107,12 +1121,14 @@ pub const TextFont = struct {
     pub fn deinit(f: *TextFont) void {
         if (f.pair) |pair| return pair.destroy(false);
         f.releaseCache(false);
-        if (f.synthetic) |*source| {
+        if (f.owned != .none) {
             if (f.display.default_font == f) f.display.default_font = null;
             f.font.deinit();
             f.display.a.destroy(f.font);
-            source.pixels.deinit();
-            source.sub.deinit();
+            if (f.owned == .synthetic) {
+                f.owned.synthetic.pixels.deinit();
+                f.owned.synthetic.sub.deinit();
+            }
         }
         f.* = undefined;
     }
@@ -1137,8 +1153,8 @@ pub const TextFont = struct {
     fn upload(f: *TextFont, slot: u16, g: Glyph, width: u16) !void {
         const left = std.math.cast(i8, g.bearing) orelse return error.BadCharacter;
         const advance = std.math.cast(u8, g.advance) orelse return error.BadCharacter;
-        if (f.synthetic) |source|
-            return f.cache.?.load(slot, source.sub.bits, g.rect, g.baseline, left, advance);
+        if (f.owned == .synthetic)
+            return f.cache.?.load(slot, f.owned.synthetic.sub.bits, g.rect, g.baseline, left, advance);
         // Render only the ink into the transfer image. A blank still
         // needs a cache entry so the server advances the pen.
         const y = g.baseline + g.rect.min.y * g.scale;
@@ -1194,7 +1210,7 @@ pub const TextFont = struct {
     // cachechars leaves the next rune pending if it would displace
     // a glyph already referenced by this batch.
     fn cacheChars(f: *TextFont, input: *Text, indexes: []u16, purpose: enum { measure, paint }) !Batch {
-        if (f.pair != null) {
+        if (f.pair != null or f.owned == .descriptor) {
             f.font.subfont_depth = if (f.display.window) |w| draw.chantodepth(w.image.chan) else 0;
         }
         var n: usize = 0;
