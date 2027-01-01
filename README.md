@@ -502,7 +502,7 @@ mbox. Write requires an existing mbox. Delmesg marks messages for
 deletion, UnDelmesg clears a mark and Put commits the marked deletions.
 Use Get to refresh the list after outside changes.
 
-Post requires an absolute path to a local delivery helper in
+Post and the nedmail reply and forward commands require an absolute path to a local delivery helper in
 `PLAN9_MAIL_MARSHAL`. Without a helper, no mail is sent. The `-o` option
 to Mail appends a copy to an existing outgoing file after the helper
 succeeds. To format a draft offline, use `upas/marshal -o draft`.
@@ -525,12 +525,19 @@ and gaps between displays clear. Menus stay on the monitor where you
 clicked. Tiling arranges windows independently on each monitor. Use `-grey`
 for the original staggered black and white dot pattern.
 With `rio -debug`, changing focus prints the window class, style flags, owner
-status and whether Rio manages the window. Window titles are omitted.
+status and whether Rio manages the window. New logs the rectangle and child
+process ID. If the child exits before Rio finds its window, Rio reports
+the exit code. Window titles are omitted.
 
 Hold the right mouse button on the background and release over a menu item.
 A plain right-click in 9term text leaves the terminal unobscured.
 Choose **New**, then drag with the right button from one corner of the desired
 window to the other. This opens `9term` running interactive `rc` with a `% ` prompt.
+The rectangle needs at least 100×50 pixels inside the frame. Keep `9.exe`
+beside `rio.exe`. If the default font tree under `PLAN9` is missing, 9term
+tries the local installation and then the built-in Lucida font. An explicit
+`font` setting still needs to point to a usable font.
+
 Press Escape in 9term to hold typed input. Press it again to release the input. The active frame turns dark
 blue. Press Escape again to send complete lines and resume normal input.
 The `-term` option sets a different command line.
