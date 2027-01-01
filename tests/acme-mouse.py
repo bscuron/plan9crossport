@@ -128,10 +128,25 @@ def exercise(screen, editor, cwd):
     print("Acme scrollbar, search, B2 execution, deferred resize and Delcol passed")
 
 
-def paint_frame(image, left, top, expected):
+def paint_crc(image, left, top):
     rgb = b"".join(image.row(left, row, 900) for row in range(top, top+600))
-    actual = zlib.crc32(rgb)
+    return zlib.crc32(rgb)
+
+
+def paint_frame(image, left, top, expected):
+    actual = paint_crc(image, left, top)
     check(actual == expected, f"Paint differs from original ({actual:08x}, expected {expected:08x})")
+
+
+def wait_paint_frame(screen, name, left, top, expected):
+    # XSync can return before the Win32 paint loop
+    # presents the result. Require the full reference frame.
+    for _ in range(40):
+        shot = screen.snapshot(name)
+        if paint_crc(shot, left, top) == expected:
+            return shot
+        time.sleep(.05)
+    paint_frame(shot, left, top, expected)
 
 
 def paint_popup(screen, process, marker=None):
@@ -161,7 +176,7 @@ def paint_popup(screen, process, marker=None):
         screen.button(1, True)
         screen.move(left+x1, top+y1)
         screen.button(1, False)
-    paint_frame(screen.snapshot("paint-strokes"), left, top, 0x423d8fce)
+    wait_paint_frame(screen, "paint-strokes", left, top, 0x423d8fce)
     x, y = left+360, top+250
     screen.click(1, x, y)
     drawing = screen.snapshot("paint-dot")
@@ -201,14 +216,12 @@ def cross_palette(screen, left, top):
         screen.button(button, False)
     drag(1, 890, 530, 590)
     drag(3, 500, 500, 440)
-    shot = screen.snapshot("paint-cross")
+    shot = wait_paint_frame(screen, "paint-cross", left, top, 0x6557d698)
     check(shot.color(left+890, top+530) == "000000", "Paint stroke stopped at palette")
-    paint_frame(shot, left, top, 0x6557d698)
     # A pan ending in the palette must move the same dot back down.
     drag(3, 500, 530, 590)
-    shot = screen.snapshot("paint-pan")
+    shot = wait_paint_frame(screen, "paint-pan", left, top, 0x80a5227e)
     check(shot.color(left+360, top+250) == "000000", "Paint pan stopped at palette")
-    paint_frame(shot, left, top, 0x80a5227e)
 
 
 def background_paint(screen, cmd, cwd, env):
