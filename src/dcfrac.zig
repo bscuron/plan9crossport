@@ -4,6 +4,23 @@
 // intermediate bytes, which can't be represented by a normalized integer.
 const std = @import("std");
 
+// dc.c chsign works on signed bytes, including those outside the normal
+// digit range. The caller reserves one extra byte for a possible sign.
+pub fn changeSign(digits: []i8, len: usize) usize {
+    var carry: i32 = 0;
+    for (digits[0..len]) |*d| {
+        const c: i8 = @truncate(100 - @as(i32, d.*) - carry);
+        carry = @intFromBool(c < 100);
+        d.* = if (c >= 100) c - 100 else c;
+    }
+    if (carry != 0) {
+        const sign = if (digits[len - 1] == 99) len - 1 else len;
+        digits[sign] = -1;
+        return sign + 1;
+    }
+    return if (len > 0 and digits[len - 1] == 0) len - 1 else len;
+}
+
 // The maximum scale is 99 (50 base-100 digits). A product adds at most
 // 5 radix digits, a sign and a few guard digits for decimal division.
 const Block = struct {
@@ -18,16 +35,7 @@ const Block = struct {
         return b.len > 0 and b.digits[b.len - 1] < 0;
     }
     fn negate(b: *Block) void {
-        var carry: i32 = 0;
-        for (b.digits[0..b.len]) |*d| {
-            const c: i8 = @truncate(100 - @as(i32, d.*) - carry);
-            carry = @intFromBool(c < 100);
-            d.* = if (c >= 100) c - 100 else c;
-        }
-        if (carry != 0) {
-            if (b.digits[b.len - 1] == 99) b.len -= 1;
-            b.append(-1);
-        } else if (b.len > 0 and b.digits[b.len - 1] == 0) b.len -= 1;
+        b.len = changeSign(&b.digits, b.len);
     }
     fn multiply(radix: Block, fraction: Block) Block {
         var r = radix;

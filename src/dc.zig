@@ -253,7 +253,17 @@ pub const Machine = struct {
 
     fn print(m: *Machine, a: Allocator, v: Value) !void {
         switch (v) {
-            .text => |s| if (numericBlock(s)) try (try v.num(a)).print(a, m.out, m.output_base, m.scale) else try m.out.print("{s}\n", .{s}),
+            .text => |s| {
+                // dcprint compares signed chars, then uses a separate %c
+                // per byte. lib9 drops incomplete runes in each such call.
+                for (s) |c| if (c > 99 and c < 128) {
+                    for (s) |b| if (b < 128) try m.out.writeByte(b);
+                    return m.out.writeByte('\n');
+                };
+                if (m.output_base == 10) return Number.printDecimalBlock(a, m.out, s);
+                if (numericBlock(s)) return (try v.num(a)).print(a, m.out, m.output_base, m.scale);
+                try m.out.print("{s}\n", .{s});
+            },
             .array => return error.ExpectedNumber,
             .number => |n| try n.print(a, m.out, m.output_base, m.scale),
         }
@@ -502,8 +512,7 @@ pub const Machine = struct {
             'P' => {
                 const v = try m.pop(a);
                 const block = try valueBlock(a, v);
-                const end = if (v == .number and !v.number.mantissa.isPositive() and !v.number.mantissa.eqlZero()) block.len - 2 else block.len;
-                try m.out.writeAll(std.mem.sliceTo(block[0..end], 0));
+                try @import("utf.zig").writeFmtString(m.out, block);
             },
             's', 'S', 'l', 'L', ':', ';' => try m.register(a, cmd, in),
             '[' => try m.string(a, in),
@@ -704,4 +713,15 @@ test "dc Y preserves the stack and resets only interval statistics" {
     try std.testing.expect(std.mem.indexOf(u8, output, "new all 2 rel 1 copy 1 ") != null);
     try std.testing.expectEqual(m.stats.all, m.stats.rel);
     try std.testing.expectEqual(0, m.stats.bytes);
+}
+
+test "dc p and f use signed bytes while P formats a whole string" {
+    const gpa = std.testing.allocator;
+    var in = Io.Reader.fixed("[é]pfP[héllo]pP[\x80\x83d]pP[\x00\x00\x00]p");
+    var out = Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var m = Machine{ .io = std.testing.io, .env = &std.process.Environ.Map.init(gpa), .gpa = gpa, .stdin = &in, .out = &out.writer };
+    defer m.deinit();
+    try m.execute(&in, null);
+    try std.testing.expectEqualStrings("--10-950./\n--10-950./\néhllo\nhéllod\n��d000\n", out.written());
 }
