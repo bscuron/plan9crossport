@@ -370,17 +370,17 @@ const Manager = struct {
             // A resize returns a remapped child from BORDER-1 to BORDER.
             // A move alone leaves it in its original place in the frame.
             if (!same_size) c.client_offset = @intFromBool(c.frame_border);
-            const borderless_move = action == .move and c.outer == null;
+            const borderless_move = same_size and c.outer == null;
             if (borderless_move) {
-                // move() puts the parent at the outline origin without
-                // moving its borderless child inside the frame.
+                // Move and same-size Reshape put the parent at the
+                // outline origin without moving its borderless child.
                 c.client_offset = @as(i32, @intFromBool(c.frame_border)) - drag.border;
                 r.x += drag.border;
                 r.y += drag.border;
             }
             r.x += c.client_offset;
             r.y += c.client_offset;
-            if (drag.original == null and c.outer == null) {
+            if (!same_size and c.outer == null) {
                 // Restore the native border in the same ConfigureWindow.
                 try m.w.request(12, 0, &.{ id, 31, @bitCast(r.x), @bitCast(r.y), @intCast(r.width), @intCast(r.height), @intCast(drag.border) }, "");
             } else if (!unchanged or borderless_move) try r.configure(m.w, id);

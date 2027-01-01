@@ -196,6 +196,12 @@ reference was plan9port at `5eb5c9fa`.
   before a sweep discards the terminal, but pressing it during a valid
   sweep keeps the rectangle reached at that press. C placed the
   terminal at (254,154) with a 300×105 body. Zig previously discarded it.
+* The `fullscreen` case alternates a borderless client between
+  1280×800 and 1320×825 before sweeping it to its 1280×800 minimum.
+  Zig previously restored the frame on every sweep. Both managers
+  now keep the same-size client at (310,190) and send (314,194) in
+  ConfigureNotify. A size change restores the four-pixel frame, and
+  pulling its northwest corner gives 1358×863 at (236,131).
 * The `multiclip` case moves a borderless 800×600 client past each
   edge of screen 1. C drew the outline four pixels outside the client
   and Zig drew one pixel inside. Both now clip the four-pixel strips

@@ -37,6 +37,10 @@ int main(int argc, char **argv) {
         sz.min_width = 100;
         sz.min_height = 50;
     }
+    if (!strcmp(argv[1],"fullscreen")) {
+        sz.flags |= PMinSize;
+        sz.min_width=1280; sz.min_height=800;
+    }
     if (!strcmp(argv[1],"undersized")) {
         sz.flags |= PMinSize;
         sz.min_width=260; sz.min_height=170;
@@ -75,7 +79,9 @@ int main(int argc, char **argv) {
         XEvent e;
         XNextEvent(d, &e);
         if (e.type == ConfigureNotify && e.xconfigure.send_event &&
-            (!strcmp(argv[1], "move") || !strcmp(argv[1], "Term") || !strcmp(argv[1], "PlacedTerm") || !strcmp(argv[1], "IconTerm"))) {
+            (!strcmp(argv[1], "fullscreen") || !strcmp(argv[1], "move") ||
+             !strcmp(argv[1], "Term") || !strcmp(argv[1], "PlacedTerm") ||
+             !strcmp(argv[1], "IconTerm"))) {
             XConfigureEvent *c = &e.xconfigure;
             FILE *out = fopen("config", "a");
             fprintf(out, "%d %d %d %d %d %d\n", c->x, c->y, c->width, c->height,
@@ -1233,6 +1239,41 @@ def exercise(manager, kind=None):
                     x.XSync(d, 0)
                     time.sleep(.2)
                 return
+            if kind == "fullscreen":
+                a = probe("fullscreen", 200, 120)
+                def resize(w, h):
+                    s.x.XMoveResizeWindow(s.display, int(a, 0), 200, 100, w, h)
+                    s.x.XSync(s.display, 0)
+                    time.sleep(.3)
+                def sweep(first=False):
+                    s.move(90, 320)
+                    s.button(3, True)
+                    if first:
+                        s.move(90, 336)
+                    s.button(3, False)
+                    s.click(3, 400, 220)
+                    s.drag(3, 310, 190, 120, 160)
+                def check(tag, framed):
+                    origin = (314, 194) if framed else (310, 190)
+                    assert dimensions(a) == ([*origin, 1280, 800], True), dimensions(a)
+                    shot = s.snapshot(tag)
+                    assert shot.color(310, 200) == ("55aaaa" if framed else "eeeeee")
+
+                # The minimum forces each sweep to the screen size.
+                # Only a change in size moves the child inside its frame.
+                resize(1280, 800)
+                sweep(True)
+                check("same", False)
+                resize(1320, 825)
+                sweep()
+                check("different", True)
+                s.drag(1, 312, 192, -80, -65)
+                assert dimensions(a) == ([236, 131, 1358, 863], True), dimensions(a)
+                resize(1280, 800)
+                sweep()
+                check("back", False)
+                assert (cwd / "config").read_text().splitlines() == ["314 194 1280 800 0 1"] * 2
+                return
             if kind == "edges":
                 # Offset a screen-sized window to leave room for the menu.
                 a = probe("a", 200, 120)
@@ -1423,5 +1464,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("grid-preview", "dynamic-grid", "legacy-grid", "reshape-cancel", "menu-unmap", "menu-destroy", "duplicates", "scroll", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multiclip", "multirestore", "multihover", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("grid-preview", "dynamic-grid", "legacy-grid", "reshape-cancel", "menu-unmap", "menu-destroy", "duplicates", "scroll", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multiclip", "multirestore", "multihover", "corners", "large", "fullscreen", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)
