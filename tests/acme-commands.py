@@ -64,19 +64,32 @@ with acme(prefix, options, ["one"], "\n".join(lines) + "\n") as (screen, _, nine
         time.sleep(.2)
     expect(ninep, "2/body", b". .. \nIndent ON\n")
 
-# fontx parses the command words first, then takes the chord as one name.
-lines = ["missing face", "Font fix"]
-with acme(prefix, options, ["one"], "\n".join(lines) + "\n") as (screen, _, ninep):
+def chord(screen, ninep, argument, command):
     screen.move(16, 58)
     screen.button(1, True)
-    screen.move(124, 58)
+    screen.move(16 + 9*len(argument), 58)
     screen.button(1, False)
-    expect(ninep, "1/rdsel", b"missing face")
+    expect(ninep, "1/rdsel", argument.encode())
     screen.move(16, 74)
     screen.button(2, True)
-    screen.move(88, 74)
+    screen.move(16 + 9*len(command), 74)
     screen.button(1, True)
     screen.button(1, False)
     screen.button(2, False)
-    expect(ninep, "2/body", b"can't open font file missing face: No such file or directory\n")
+
+
+# fontx takes a chord as one name. New and Kill act on it first.
+for argument, command in [("missing face", "Font fix"), ("two", "Kill abc"), ("two", "New abc")]:
+    body = f"{argument}\n{command}\n"
+    with acme(prefix, options, ["one"], body) as (screen, _, ninep):
+        chord(screen, ninep, argument, command)
+        if command == "Font fix":
+            expect(ninep, "2/body", b"can't open font file missing face: No such file or directory\n")
+        elif command == "Kill abc":
+            expect(ninep, "2/body", b"Kill: no process two\nKill: no process abc\n")
+        else:
+            directory = ninep("1/tag").split()[0].rsplit(b"/", 1)[0]
+            expect(ninep, "2/tag", directory + b"/two", 0)
+            expect(ninep, "3/tag", directory + b"/abc", 0)
+            expect(ninep, "4/body", b"can't open " + directory + b"/abc: No such file or directory\n")
 print("Acme command arguments, tab widths and warnings passed")

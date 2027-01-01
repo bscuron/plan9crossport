@@ -3854,10 +3854,13 @@ const View = struct {
             if (arg.len != 0) try Command.launch(v.host, owner, arg, null, null, null, .local);
             return;
         }
-        if (eq(cmd, "Kill")) return Command.kill(v.host, arg);
+        if (eq(cmd, "Kill")) {
+            if (chord) |names| try Command.kill(v.host, names);
+            return Command.kill(v.host, inline_arg);
+        }
         if (eq(cmd, "Newcol")) return v.split();
         if (eq(cmd, "New")) {
-            if (arg.len == 0) {
+            if (arg.len == 0 and inline_arg.len == 0) {
                 try v.addBuffer();
                 return;
             }
@@ -3867,14 +3870,24 @@ const View = struct {
             const name = if (owner) |w| w.tag.items[0..w.name_len] else "";
             const dir = if (owner != null and owner.?.isdir) name else std.fs.path.dirname(name) orelse cwd;
             const column = v.selected;
-            var paths = std.mem.tokenizeAny(u8, arg, " \t");
-            while (paths.next()) |file| {
-                const path = try std.fs.path.resolve(h.a, &.{ cwd, dir, file });
-                defer h.a.free(path);
-                v.openPathFrom(path, owner, column, true) catch |err| {
-                    v.warning = @errorName(err);
-                };
+            // look.c opens chorded names first. Publish warnings after
+            // opening the whole batch so +Errors follows the new windows.
+            var warnings = Io.Writer.Allocating.init(h.a);
+            defer warnings.deinit();
+            for ([_]Str{ chord orelse "", inline_arg }) |names| {
+                var paths = std.mem.tokenizeAny(u8, names, " \t\r\n");
+                while (paths.next()) |file| {
+                    const path = try std.fs.path.resolve(h.a, &.{ cwd, dir, file });
+                    defer h.a.free(path);
+                    const missing = v.openPathFrom(path, owner, column, true) catch |err| {
+                        var buf: [256]u8 = undefined;
+                        try warnings.writer.print("can't open {s}: {s}\n", .{ path, Host.reason(@errorName(err), &buf) });
+                        continue;
+                    };
+                    if (missing) try warnings.writer.print("can't open {s}: No such file or directory\n", .{path});
+                }
             }
+            if (warnings.written().len != 0) try h.output(0, warnings.written());
             return;
         }
         const w = owner orelse {
@@ -4230,7 +4243,7 @@ const View = struct {
         v.prompt = prompt;
     }
     fn openPath(v: *View, path: Str) !void {
-        return v.openPathFrom(path, v.host.get(v.focus), v.selected, false);
+        _ = try v.openPathFrom(path, v.host.get(v.focus), v.selected, false);
     }
     fn existingPath(v: *View, path: Str) ?*Window {
         return v.namedWindow(path, false);
@@ -4249,9 +4262,13 @@ const View = struct {
         }
         return if (found) |win| win.doc.indexed() else null;
     }
-    fn openPathFrom(v: *View, path: Str, source: ?*Window, column: usize, allow_missing: bool) !void {
+    // True only for a newly created buffer whose file does not exist.
+    fn openPathFrom(v: *View, path: Str, source: ?*Window, column: usize, allow_missing: bool) !bool {
         const h = v.host;
-        if (v.existingPath(path)) |other| return v.activate(other.id);
+        if (v.existingPath(path)) |other| {
+            v.activate(other.id);
+            return false;
+        }
         if (h.selfMount(path)) return error.FileNotFound;
         const info: ?Io.File.Stat = Io.Dir.cwd().statFile(h.io, path, .{}) catch |err| if (allow_missing and err == error.FileNotFound) null else return err;
         if (info) |s| if (s.kind != .directory and s.kind != .file) return error.NotRegularFile;
@@ -4270,6 +4287,7 @@ const View = struct {
             opened.tabstop = owner.tabstop;
         }
         v.placeFile(opened, column, source);
+        return info == null;
     }
     fn lookupRune(text: Str, file: bool) bool {
         const rune = (@import("utf.zig").decode(text) orelse return false).value;
@@ -4468,7 +4486,7 @@ const View = struct {
         const cmd = commandWord(needle);
         const argtext = if (eq(cmd, "Look") or eq(cmd, "Kill")) src.text else src.path orelse src.text;
         if (std.mem.findScalar(u8, needle, 0) != null or std.mem.findScalar(u8, argtext, 0) != null) return error.InvalidCommand;
-        for ([_]Str{ "Tab", "Indent", "Look", "Edit", "Font", "Incl", "Dump", "Load", "Put", "Get" }) |name| {
+        for ([_]Str{ "Tab", "Indent", "Look", "Edit", "Font", "New", "Kill", "Incl", "Dump", "Load", "Put", "Get" }) |name| {
             if (eq(cmd, name)) return v.selectedWithArgument(w, needle, .{ .text = argtext, .location = src.location, .source = src.source });
         }
         var line = Io.Writer.Allocating.init(v.host.a);
@@ -4523,7 +4541,7 @@ const View = struct {
             try w.doc.body.appendSlice(h.a, msg.data);
             v.placeFile(w, v.selected, null);
         } else {
-            try v.openPathFrom(path, null, v.selected, true);
+            _ = try v.openPathFrom(path, null, v.selected, true);
             if (msg.lookup("addr")) |addr| if (addr.len != 0) try v.applyAddress(addr);
             try v.placeLook(true);
         }
@@ -4914,7 +4932,7 @@ const View = struct {
             const path = try std.fs.path.resolve(h.a, &.{ dir, item orelse "" });
             defer h.a.free(path);
             if (op == 'B') {
-                try v.openPathFrom(path, w, w.column, true);
+                _ = try v.openPathFrom(path, w, w.column, true);
                 const opened = v.activeWindow() orelse return error.NoFile;
                 v.selection_owner = opened.id;
                 v.selection_tag = false;
@@ -8775,7 +8793,7 @@ test "Acme New opens multiple names relative to the original file and waits for 
     var v = View{ .host = &h, .font = &font, .alternate = &font, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, 800, 400), draw.XRGB32) };
     defer v.target.deinit();
     const w = try h.create(base);
-    try v.selectedCommand(w, "New sub/one λ");
+    try v.executeArgument(w, "New λ", .{ .text = "sub/one", .location = "" });
     try t.expectEqualStrings("first\n", h.get(2).?.doc.body.items);
     const fresh = try v.current();
     try t.expectEqual(3, fresh.id);
@@ -8783,7 +8801,9 @@ test "Acme New opens multiple names relative to the original file and waits for 
     try fresh.replace(&h, zero, "second");
     try v.selectedCommand(w, "New λ");
     try t.expectEqual(fresh, try v.current());
-    try t.expectEqual(3, h.windows.items.len);
+    try t.expectEqual(4, h.windows.items.len);
+    try t.expectEqual(4, h.error_window.?);
+    try t.expect(std.mem.endsWith(u8, h.get(4).?.doc.body.items, "λ: No such file or directory\n"));
     try v.execute(fresh, "Put");
     var data: [32]u8 = undefined;
     try t.expectEqualStrings("second", try tmp.dir.readFile(t.io, "λ", &data));
@@ -8875,7 +8895,7 @@ test "Acme New, Zerox and opening a file split just one pane" {
     try v.execute(original, "Zerox");
     const second = try v.current();
     try t.expectEqual(460, v.slot(0, second).min.y);
-    try v.openPathFrom("src/acmefs.zig", original, 0, false);
+    _ = try v.openPathFrom("src/acmefs.zig", original, 0, false);
     try t.expectEqual(172, v.slot(0, try v.current()).min.y);
     try t.expectEqual(322, v.slot(0, first).min.y);
     try t.expectEqual(460, v.slot(0, second).min.y);

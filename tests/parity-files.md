@@ -266,3 +266,8 @@ The same fixture selects `missing face` with button 1 and supplies it
 to `Font fix` with a 2-1 chord. The original editor reports the entire
 file name. The port used to report only `face`. Inline flags and names
 are parsed first, then the chord replaces one flag or one complete name.
+
+For `New abc` with `two` selected as a chord, window 2 opens `two`,
+window 3 holds the missing `abc`, and window 4 reports the missing
+file in `+Errors`. No file is created until Put. With `Kill abc` the
+two missing process warnings also list `two` before `abc`.
