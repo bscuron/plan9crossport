@@ -75,7 +75,108 @@ fn rotations(alloc: Allocator, block: []const u8) ![]u32 {
         }
         std.mem.swap([]u32, &classes, &next);
     }
+    if (groups < n) orderTies(block, sorted, classes, next, counts);
     return sorted;
+}
+
+// Adapted for Zig from Julian Seward's libbzip2 1.0 fallback block sort
+// (see LICENSE.bzip2). Only equal cyclic rotations need its particular
+// tie ordering. They have identical preceding bytes, but their order sets
+// the original-row index stored in the block header.
+fn orderTies(block: []const u8, sorted: []u32, ranks: []u32, keys: []u32, work: []u32) void {
+    // The first byte buckets in fallbackSort fill from right to left.
+    @memset(work[0..256], 0);
+    for (block) |c| work[c] += 1;
+    for (1..256) |c| work[c] += work[c - 1];
+    for (block, 0..) |c, i| {
+        work[c] -= 1;
+        sorted[work[c]] = @intCast(i);
+        ranks[i] = c;
+    }
+    var width: usize = 1;
+    while (width < block.len) : (width *= 2) {
+        for (0..block.len) |i| keys[i] = ranks[(i + width) % block.len];
+        var start: usize = 0;
+        while (start < sorted.len) {
+            var end = start + 1;
+            while (end < sorted.len and ranks[sorted[end]] == ranks[sorted[start]]) end += 1;
+            var seed: u32 = 0;
+            sortBucket(sorted[start..end], keys, &seed);
+            var rank: u32 = @intCast(start);
+            for (start..end) |i| {
+                if (i > start and keys[sorted[i - 1]] != keys[sorted[i]]) rank = @intCast(i);
+                work[sorted[i]] = rank;
+            }
+            start = end;
+        }
+        @memcpy(ranks, work[0..block.len]);
+    }
+}
+
+fn sortBucket(bucket: []u32, keys: []const u32, seed: *u32) void {
+    var rows = bucket;
+    while (rows.len > 10) {
+        // Reproduce the pivot sequence and process the smaller side first.
+        seed.* = (seed.* * 7621 + 1) % 32768;
+        const pivot = keys[
+            rows[
+                switch (seed.* % 3) {
+                    0 => 0,
+                    1 => (rows.len - 1) / 2,
+                    else => rows.len - 1,
+                }
+            ]
+        ];
+        var lo: usize = 0;
+        var hi = rows.len;
+        var front: usize = 0;
+        var back = rows.len;
+        // Collect rows equal to the pivot at either end.
+        while (lo < hi) {
+            while (lo < hi and keys[rows[lo]] <= pivot) : (lo += 1) {
+                if (keys[rows[lo]] == pivot) {
+                    std.mem.swap(u32, &rows[lo], &rows[front]);
+                    front += 1;
+                }
+            }
+            while (lo < hi and keys[rows[hi - 1]] >= pivot) : (hi -= 1) {
+                if (keys[rows[hi - 1]] == pivot) {
+                    back -= 1;
+                    std.mem.swap(u32, &rows[hi - 1], &rows[back]);
+                }
+            }
+            if (lo < hi) {
+                hi -= 1;
+                std.mem.swap(u32, &rows[lo], &rows[hi]);
+                lo += 1;
+            }
+        }
+        const left = lo - front;
+        const right = back - hi;
+        const a = @min(front, left);
+        const b = @min(rows.len - back, right);
+        for (0..a) |i| std.mem.swap(u32, &rows[i], &rows[lo - a + i]);
+        for (0..b) |i| std.mem.swap(u32, &rows[lo + i], &rows[rows.len - b + i]);
+        if (left <= right) {
+            sortBucket(rows[0..left], keys, seed);
+            rows = rows[rows.len - right ..];
+        } else {
+            sortBucket(rows[rows.len - right ..], keys, seed);
+            rows = rows[0..left];
+        }
+    }
+
+    // Small partitions use backwards insertion with gaps of four and one.
+    for ([_]usize{ 4, 1 }) |gap| {
+        var i = rows.len -| gap;
+        while (i > 0) {
+            i -= 1;
+            const row = rows[i];
+            var j = i;
+            while (j + gap < rows.len and keys[row] > keys[rows[j + gap]]) : (j += gap) rows[j] = rows[j + gap];
+            rows[j] = row;
+        }
+    }
 }
 
 fn zeroes(symbols: []u16, len: *usize, count: usize) void {
@@ -357,4 +458,24 @@ test "bzip2 level one reserves nineteen bytes at the block boundary" {
     // Length and CRC of the complete bzip2 -1 output from plan9port.
     try t.expectEqual(100865, out.written().len);
     try t.expectEqual(0x69ce2d67, std.hash.Crc32.hash(out.written()));
+}
+
+test "bzip2 original row follows the fallback sort on equal cyclic rotations" {
+    const t = std.testing;
+    // Original-row indices from the pinned plan9port bzip2 block headers.
+    for ([_]struct { []const u8, usize, u32 }{
+        .{ "aba", 2, 3 },
+        .{ "abc", 100, 99 },
+        .{ "apples and oranges!\n", 10, 69 },
+        .{ "aabbaacaba", 23, 29 },
+        .{ "xyzxxxyzyz", 121, 263 },
+        .{ "ab", 12345, 12344 },
+    }) |case| {
+        const data = try t.allocator.alloc(u8, case[0].len * case[1]);
+        defer t.allocator.free(data);
+        for (0..case[1]) |i| @memcpy(data[i * case[0].len ..][0..case[0].len], case[0]);
+        const sorted = try rotations(t.allocator, data);
+        defer t.allocator.free(sorted);
+        try t.expectEqual(case[2], std.mem.findScalar(u32, sorted, 0).?);
+    }
 }
