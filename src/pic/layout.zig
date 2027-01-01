@@ -276,6 +276,7 @@ pub const Layout = struct {
     previous: Previous = .{},
     warning: ?Str = null,
     warning_input: ?Lexer = null,
+    warning_lookahead: enum { token, character, none } = .token,
     out: ?*std.Io.Writer = null,
     source_trace: ?*@import("trace.zig").Trace = null,
     expanded: Str = "",
@@ -321,12 +322,22 @@ pub const Layout = struct {
         }
         return null;
     }
+    fn placeWarning(self: *Layout, l: Lexer, message: Str) error{PictureWarning} {
+        self.warning = message;
+        self.warning_input = l;
+        return error.PictureWarning;
+    }
     fn place(self: *Layout, l: *Lexer) !Object {
         var o = try self.basePlace(l);
         while (o.block) |block| {
             var ahead = l.*;
             if (!ahead.accept(".")) break;
-            o = block.names.get(ahead.take()) orelse break;
+            const name = ahead.take();
+            o = block.names.get(name) orelse {
+                if (name.len == 0 or !std.ascii.isUpper(name[0])) break;
+                self.warning_lookahead = .character;
+                return self.placeWarning(ahead, try std.fmt.allocPrint(self.a, "there is no .{s} in that []", .{name}));
+            };
             l.* = ahead;
         }
         return o;
@@ -344,6 +355,7 @@ pub const Layout = struct {
                 try l.expect("]");
                 break :blk Kind.block;
             } else std.meta.stringToEnum(Kind, l.take()) orelse return error.UnknownPlace;
+            const requested = n;
             const objects = self.objects.items;
             for (0..objects.len) |i| {
                 const o = objects[if (reverse) objects.len - 1 - i else i];
@@ -351,12 +363,12 @@ pub const Layout = struct {
                 if (n <= 1) return o;
                 n -= 1;
             }
-            return error.UnknownPlace;
+            return self.placeWarning(l.*, try std.fmt.allocPrint(self.a, "there is no {d}th {s}", .{ requested, if (reverse) "last" else "" }));
         }
-        return self.lookup(word) orelse error.UnknownPlace;
+        return self.lookup(word) orelse self.placeWarning(l.*, try std.fmt.allocPrint(self.a, "no such place as {s}", .{word}));
     }
     fn named(self: *Layout, w: Str) bool {
-        return ordinal(w) != null or eq(w, "last") or eq(w, "Here") or eq(w, "here") or self.lookup(w) != null;
+        return (!self.grap and w.len != 0 and std.ascii.isUpper(w[0])) or ordinal(w) != null or eq(w, "last") or eq(w, "Here") or eq(w, "here") or self.lookup(w) != null;
     }
     fn textOperand(self: *Layout, l: *Lexer) !Str {
         if (l.accept("sprintf")) return self.sprintf(l, false);
@@ -384,6 +396,42 @@ pub const Layout = struct {
         if (!ends(token) and !eq(token, ")")) return error.PictureWarning;
         l.rest = l.rest[0 .. l.rest.len - look.rest.len];
     }
+    // getcomp and getblk reduce immediately, before yacc requests a
+    // new token. The scanner itself looks ahead for longer spellings
+    // of .wid and .rad and for the end of a variable name.
+    fn component(self: *Layout, l: *Lexer, obj: Object, key: Str, point: bool) !f64 {
+        const width = eq(key, "wid") or eq(key, "width");
+        const height = eq(key, "ht") or eq(key, "height");
+        const radius = eq(key, "rad") or eq(key, "radius");
+        const variable = !width and !height and !radius;
+        if (width or height) {
+            if (point or (obj.kind == .move and obj.path.len == 0)) return 0;
+            switch (obj.kind) {
+                .box, .block, .text, .circle, .ellipse, .line, .arrow => return if (width) obj.size.x else obj.size.y,
+                else => {},
+            }
+        } else if (radius) {
+            if (!point and (obj.kind == .circle or obj.kind == .ellipse)) return obj.size.x / 2;
+        } else if (obj.block) |block| {
+            if (block.vars.map.get(key)) |n| return n;
+        }
+        if (self.warning_input == null) {
+            // A leading single-letter corner wins over the dot that
+            // would start a block variable (e.g. .bad scans as .b ad).
+            if (variable and key.len > 1 and std.mem.findScalar(u8, "erwlntsbc", key[0]) != null) {
+                self.warning_lookahead = .character;
+                return self.placeWarning(l.*, "syntax error");
+            }
+            self.warning = if (!variable) "you asked for a weird dimension or position" else if (obj.block == null)
+                try std.fmt.allocPrint(self.a, ".{s} is not in that block", .{key})
+            else
+                try std.fmt.allocPrint(self.a, "there is no .{s} in that []", .{key});
+            self.warning_input = l.*;
+            self.warning_lookahead = if (variable or eq(key, "wid") or eq(key, "rad")) .character else .none;
+            l.rest = l.rest[0..0];
+        }
+        return 0;
+    }
     pub fn value(self: *Layout, l: *Lexer, min: u8) anyerror!f64 {
         if (self.depth >= 100) return error.TooDeep;
         self.depth += 1;
@@ -405,9 +453,7 @@ pub const Layout = struct {
             const has_corner = l.accept(".");
             const p = if (corner) |side| obj.anchor(side) else if (has_corner) obj.anchor(key) else obj.anchor("");
             if (has_corner) key = l.take();
-            // A corner is a new point, with no extent of its own.
-            const size = if (corner != null or has_corner) P{} else obj.size;
-            v = if (eq(key, "x")) p.x else if (eq(key, "y")) p.y else if (eq(key, "ht") or eq(key, "height")) size.y else if (eq(key, "wid") or eq(key, "width")) size.x else if (eq(key, "rad") or eq(key, "radius")) obj.size.x / 2 else if (obj.block) |block| block.vars.map.get(key) orelse return error.UnknownDimension else return error.UnknownDimension;
+            v = if (eq(key, "x")) p.x else if (eq(key, "y")) p.y else try self.component(l, obj, key, corner != null or has_corner);
         } else {
             const w = l.take();
             if (w.len == 0) return error.Syntax;
@@ -547,12 +593,12 @@ pub const Layout = struct {
             }
         }
     }
-    fn dimension(o: Object, key: Str) bool {
-        if (o.block) |block| if (block.vars.map.contains(key)) return true;
-        for ([_]Str{ "x", "y", "wid", "width", "ht", "height", "rad", "radius" }) |field| {
-            if (eq(key, field)) return true;
+    fn dimension(key: Str) bool {
+        if (key.len == 0) return false;
+        for ([_]Str{ "e", "east", "r", "right", "w", "west", "l", "left", "n", "north", "t", "top", "s", "south", "b", "bot", "bottom", "c", "center", "start", "end", "ne", "se", "nw", "sw" }) |side| {
+            if (eq(key, side)) return false;
         }
-        return false;
+        return true;
     }
     fn positionTerm(self: *Layout, l: *Lexer) anyerror!P {
         if (try self.groupedPosition(l.*)) {
@@ -567,7 +613,7 @@ pub const Layout = struct {
         if (self.named(trial.peek())) {
             const o = try self.place(&trial);
             const side = corner orelse if (trial.accept(".")) trial.take() else "";
-            if (!dimension(o, side) and !eq(trial.peek(), ".")) {
+            if (!dimension(side) and !eq(trial.peek(), ".")) {
                 l.* = trial;
                 return o.anchor(side);
             }
@@ -591,14 +637,14 @@ pub const Layout = struct {
         while (!ends(l.peek())) {
             if (l.accept(",") or l.accept("between")) return true;
             if (self.named(l.peek())) {
-                const o = try self.place(&l);
+                _ = try self.place(&l);
                 if (!l.accept(".")) return true;
                 const key = l.take();
                 if (l.accept(".")) {
                     _ = l.take();
                     continue;
                 }
-                if (!dimension(o, key)) return true;
+                if (!dimension(key)) return true;
                 continue;
             }
             const word = l.take();

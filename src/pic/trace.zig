@@ -89,13 +89,14 @@ pub const History = struct {
             rest = rest[n..];
         }
     }
-    pub fn context(h: *const History, rest: ?Str) void {
+    pub fn context(h: *const History, rest: ?Str, pushed_newline: bool) void {
         const prefix = h.data[0..h.pos];
         const end = prefix.len - @as(usize, @intFromBool(prefix[prefix.len - 1] == '\n'));
         const start = if (std.mem.findScalarLast(u8, prefix[0..end], '\n')) |i| i + 1 else 0;
         const line = prefix[start..];
         const mark = std.mem.findLastAny(u8, line, " \t\n") orelse 0;
         std.debug.print(" context is\n\t{s} >>> {s} <<< ", .{ line[0..mark], line[mark..] });
+        if (pushed_newline) std.debug.print("\n", .{});
         if (rest) |tail| {
             const next = if (tail.len == 0) std.mem.sliceTo(h.data[1..], 0) else tail[0..@min(std.mem.sliceTo(tail, '\n').len + 1, tail.len, 199)];
             std.debug.print("{s}", .{next});
