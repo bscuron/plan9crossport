@@ -127,7 +127,19 @@ with TemporaryDirectory() as path:
     (tmp / "first").write_bytes(b"BEG")
     (tmp / "second").write_bytes(b"IN{print 73}")
     (tmp / "badre").write_bytes(b'BEGIN{\n print /a|/\n}')
+    (tmp / "newline").write_bytes(b'BEGIN{print /abcdefghijk\n}')
+    (tmp / "eof").write_bytes(b'/[')
     for options in [
+        # EOF supplies a slash. A bare newline inside a regexp is a
+        # syntax error, with its own line and function context.
+        ("/",), ("/BEGIN",), ("$1 ~ /BEGIN",), ("/absent",), ("/[",),
+        ("-f", "eof"), ("-f", "newline"), ("-f", "-", "-f", "newline"),
+        ("/abcdefghijk\n{print}",), ("/abc/\n/xyz\n",),
+        ("function f(){print /abcdefghij\n}",),
+        ("BEGIN{print /abcdefghij\n",), ("BEGIN{print /abc }",),
+        ("BEGIN{ if (1) {print /abc } }",), ("($1 ~ /foo",),
+        ('BEGIN{print match("x",/bad)}',), ('BEGIN{print match("x",/bad',),
+        ('BEGIN{print /a\\\nb/;print 1/0}',),
         ("-f", "badre"), ("-f", "-", "-f", "badre"),
         ('BEGIN { print "before"; if (0) sub("[", "x", a) }',),
         ('BEGIN { if (0) split("x",a,"["); print "ok" }',),

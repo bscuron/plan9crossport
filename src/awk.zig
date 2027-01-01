@@ -1101,6 +1101,19 @@ pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: Ar
 // to the existing stderr without invoking an external shell.
 pub const Embedded = struct { input: ?*Io.Reader = null };
 
+fn patternEof(v: syntax.Violation, line: usize, context: bool) void {
+    const action = v.open[0] != 0;
+    const label = if (v.function.len > 0) " in function " else "";
+    std.debug.print("awk: syntax error at line {d}{s}{s}\n", .{ line, label, v.function });
+    if (context) std.debug.print(" context is\n\t >>>  <<< \n", .{});
+    if (action) std.debug.print("awk: illegal statement at line {d}{s}{s}\n", .{ line, label, v.function });
+    for (v.open, "}])") |count, c| {
+        if (count == 1) std.debug.print("\tmissing {c}\n", .{c});
+        if (count > 1) std.debug.print("\t{d} missing {c}'s\n", .{ count, c });
+    }
+    if (!action) std.debug.print("awk: bailing out at line {d}\n", .{line});
+}
+
 pub fn runProgram(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: Args, out: *Io.Writer, embedded: ?Embedded) !u8 {
     var permanent = std.heap.ArenaAllocator.init(gpa);
     defer permanent.deinit();
@@ -1209,28 +1222,46 @@ pub fn runProgram(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, a
     // Before the first action, the reference reports the program's end.
     e.last_line = 1 + std.mem.countScalar(u8, source, '\n');
     e.program = syntax.parseChecked(a, source, &violation) catch |err| {
-        if (err != error.UnsafeCommand and err != error.InvalidPattern) return err;
+        if (err != error.UnsafeCommand and err != error.InvalidPattern and err != error.PatternNewline and err != error.PatternEof) return err;
         const offset = source.len - violation.remaining;
         const before = source[0..offset];
         const after = source[offset..];
-        if (err == error.InvalidPattern) {
-            std.debug.print("awk: {s}\n source ", .{violation.operation});
-            var start: usize = 0;
-            if (starts.items.len != 0) {
-                var index = starts.items.len - 1;
-                while (index > 0 and starts.items[index] >= offset) index -= 1;
-                start = starts.items[index];
+        if (err != error.UnsafeCommand) {
+            const newline = err == error.PatternNewline;
+            const file = starts.items.len != 0;
+            var index = starts.items.len -| 1;
+            while (index > 0 and starts.items[index] >= offset) index -= 1;
+            const start = if (file) starts.items[index] else 0;
+            const lineno = 1 + std.mem.countScalar(u8, before[start..], '\n');
+            if (err == error.PatternEof) {
+                patternEof(violation, lineno, true);
+                return 2;
+            }
+            if (newline) {
+                std.debug.print("awk: newline in regular expression {s}... at ", .{violation.operation});
+            } else std.debug.print("awk: {s}\n source ", .{violation.operation});
+            if (file and violation.eof == .none) {
                 std.debug.print("{s}:", .{files.items[index]});
             } else std.debug.print("line ", .{});
-            const lineno = 1 + std.mem.countScalar(u8, before[start..], '\n');
+            std.debug.print("{d}", .{lineno});
+            if (newline and violation.function.len != 0) std.debug.print(" in function {s}", .{violation.function});
+            // EOF removes the active -f name. A lookahead after the
+            // synthetic slash leaves just a NUL in the context buffer.
+            if (violation.eof == .lookahead) {
+                std.debug.print("\n context is\n\t >>>  <<< \n", .{});
+                return 2;
+            }
             // lex.c wraps ebuf every 300 bytes. eprint only reads the
             // rest of the line when the buffer has already wrapped.
-            const window = before[(offset - 1) / 300 * 300 ..];
+            const consumed = if (violation.eof == .slash) try std.mem.concat(a, u8, &.{ before, "/" }) else before;
+            const window = consumed[(consumed.len - 1) / 300 * 300 ..];
             const tail = window[0 .. window.len - @intFromBool(window[window.len - 1] == '\n')];
             const context = if (std.mem.findScalarLast(u8, tail, '\n')) |i| window[i + 1 ..] else window;
             const mark = std.mem.findLastAny(u8, context, " \t\n") orelse 0;
             const suffix = if (offset > 300) after[0 .. std.mem.findScalar(u8, after, '\n') orelse after.len] else "";
-            std.debug.print("{d}\n context is\n\t{s} >>> {s} <<< {s}\n", .{ lineno, context[0..mark], context[mark..], suffix });
+            std.debug.print("\n context is\n\t{s} >>> {s} <<< {s}\n", .{ context[0..mark], context[mark..], suffix });
+            if (newline and !std.mem.allEqual(usize, &violation.open, 0) and std.mem.trim(u8, after, " \t\r\n").len == 0)
+                patternEof(violation, lineno + std.mem.countScalar(u8, after, '\n'), false);
             return 2;
         }
         const line = std.mem.countScalar(u8, before, '\n') + 1;
