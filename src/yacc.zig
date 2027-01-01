@@ -167,6 +167,12 @@ const Lexer = struct {
 const Assoc = enum { none, left, right, nonassoc };
 const Symbol = struct { name: Str, code: ?u32 = null, tag: Str = "", prec: usize = 0, assoc: Assoc = .none };
 const Rule = struct { reduced: bool = false, source: usize = 0, lhs: usize, rhs: []const usize = &.{}, action: Str = "", line: usize = 1, prec: usize = 0 };
+const Declaration = union(enum) {
+    code: Str,
+    tokens_until: usize,
+    semantic_type: Str,
+    defaults,
+};
 const Grammar = struct {
     a: Allocator,
     symbols: std.ArrayList(Symbol) = .empty,
@@ -174,9 +180,9 @@ const Grammar = struct {
     rules: std.ArrayList(Rule) = .empty,
     start: ?usize = null,
     next_code: u32 = 0xe002,
-    prologue: Str = "",
+    preamble: std.ArrayList(Declaration) = .empty,
     trailer: Str = "",
-    union_decl: Str = "",
+    has_union: bool = false,
     line: usize = 1,
     message: Str = "syntax error",
     problems: std.ArrayList(Str) = .empty,
@@ -185,8 +191,14 @@ const Grammar = struct {
         g.message = std.fmt.allocPrint(g.a, format, args) catch return error.OutOfMemory;
         return error.InvalidGrammar;
     }
+    fn mentions(g: *const Grammar, name: Str) bool {
+        for (g.preamble.items) |part| {
+            if (part == .code and std.mem.find(u8, part.code, name) != null) return true;
+        }
+        return std.mem.find(u8, g.trailer, name) != null;
+    }
     fn needsDefaultType(g: *const Grammar) bool {
-        if (g.union_decl.len != 0) return false;
+        if (g.has_union) return false;
         // With typed symbols the grammar may supply a YYSTYPE typedef via
         // its prologue. A preprocessor guard cannot detect typedefs.
         for (g.symbols.items) |symbol| if (symbol.tag.len != 0) return false;
@@ -252,17 +264,26 @@ const Grammar = struct {
         _ = try g.intern("$accept", l);
         try g.rules.append(g.a, .{ .lhs = 2 });
         var prec: usize = 0;
+        var emitted: usize = 3;
         while (true) {
             const t = try l.next();
             if (eq(t, "%%")) break;
             if (eq(t, ";")) continue;
             if (starts(t, "%{") or starts(t, "\\{")) {
-                g.prologue = try std.mem.concat(g.a, u8, &.{ g.prologue, t[2 .. t.len - 2], "\n" });
+                emitted = g.symbols.items.len;
+                try g.preamble.append(g.a, .{ .tokens_until = emitted });
+                try g.preamble.append(g.a, .{ .code = t[2 .. t.len - 2] });
                 continue;
             }
             if (eq(t, "%union")) {
-                g.union_decl = try l.next();
-                if (!starts(g.union_decl, "{")) return error.MissingUnion;
+                const rest = l.rest;
+                const body = l.next() catch |err| switch (err) {
+                    error.IncompleteAction => return g.fail("EOF encountered while processing %union", .{}),
+                    else => return err,
+                };
+                if (!starts(body, "{")) return error.MissingUnion;
+                g.has_union = true;
+                try g.preamble.append(g.a, .{ .semantic_type = rest[0 .. rest.len - l.rest.len] });
                 continue;
             }
             if (eq(t, "%start")) {
@@ -298,6 +319,7 @@ const Grammar = struct {
                 }
                 if (std.ascii.isDigit(tok[0])) {
                     const id = previous orelse return error.MissingSymbol;
+                    if (id >= 3 and id < emitted) return g.fail("please define type number of {s} earlier", .{try g.spelling(g.symbols.items[id].name)});
                     g.symbols.items[id].code = try grammarNumber(tok);
                     continue;
                 }
@@ -408,6 +430,7 @@ const Grammar = struct {
     fn parse(g: *Grammar, input: Str) !void {
         var l = Lexer{ .rest = input, .location = &g.line };
         try g.declarations(&l);
+        try g.preamble.append(g.a, .defaults);
         var lhs: ?usize = null;
         while (true) {
             const t = try l.next();
@@ -417,7 +440,7 @@ const Grammar = struct {
             }
             if (eq(t, ";")) continue;
             if (starts(t, "%{") or starts(t, "\\{")) {
-                g.prologue = try std.mem.concat(g.a, u8, &.{ g.prologue, t[2 .. t.len - 2], "\n" });
+                try g.preamble.append(g.a, .{ .code = t[2 .. t.len - 2] });
                 continue;
             }
             if (!eq(t, "|")) {
@@ -772,20 +795,38 @@ const Options = struct {
     argument: bool = false,
     lines: bool = true,
 };
-fn declarations(g: *const Grammar, opts: Options, w: *Io.Writer) !void {
-    if (g.union_decl.len != 0) {
-        try w.print("\ntypedef union  {s}\tYYSTYPE;\n", .{g.union_decl});
-        if (!opts.argument) try w.writeAll("extern\tYYSTYPE\tyylval;\n");
-    }
-    if (opts.argument) {
-        if (g.needsDefaultType()) try w.writeAll("#ifndef YYSTYPE\n#define YYSTYPE int\n#endif\n");
-        try w.writeAll("struct Yyarg {\n\tint\tyynerrs;\n\tint\tyyerrflag;\n\tvoid*\targ;\n\tYYSTYPE\tyyval;\n\tYYSTYPE\tyylval;\n};\n\n");
-    }
-    for (g.symbols.items[3..]) |s| {
-        if (s.code == null or has("'\"", s.name[0])) continue;
+fn tokenDefines(symbols: []const Symbol, w: *Io.Writer) !void {
+    for (symbols) |s| {
+        if (s.code == null or has("'\"$", s.name[0])) continue;
         try w.print("#define\t{s}\t{d}\n", .{ s.name, s.code.? });
     }
-    if (opts.argument) try w.writeAll("#define\tYYARG\t1\n");
+}
+
+// A %{ block flushes pending token definitions. The Yyarg structure
+// follows the declaration section, before code in the rules section.
+fn declarations(g: *const Grammar, opts: Options, w: *Io.Writer, header: bool) !void {
+    if (opts.argument and !header) try w.writeAll("#define\tYYARG\t1\n");
+    var first: usize = 3;
+    for (g.preamble.items) |part| switch (part) {
+        .tokens_until => |end| {
+            try tokenDefines(g.symbols.items[first..end], w);
+            first = end;
+        },
+        .code => |code| if (!header) try w.print("{s}\n", .{code}),
+        .semantic_type => |body| {
+            try w.print("\ntypedef union {s}\tYYSTYPE;\n", .{body});
+            if (header and !opts.argument) try w.writeAll("extern\tYYSTYPE\tyylval;\n");
+        },
+        .defaults => {
+            if (!header) {
+                try w.writeAll("#ifndef YYMAXDEPTH\n#define YYMAXDEPTH 150\n#endif\n");
+                if (g.needsDefaultType()) try w.writeAll("#ifndef YYSTYPE\n#define YYSTYPE int\n#endif\n");
+            }
+            if (opts.argument) try w.writeAll("struct Yyarg {\n\tint\tyynerrs;\n\tint\tyyerrflag;\n\tvoid*\targ;\n\tYYSTYPE\tyyval;\n\tYYSTYPE\tyylval;\n};\n\n");
+            if (!header and !opts.argument) try w.writeAll("int yynerrs, yyerrflag;\nYYSTYPE yylval, yyval;\n");
+        },
+    };
+    try tokenDefines(g.symbols.items[first..], w);
 }
 fn report(m: *const Machine, w: *Io.Writer) !void {
     const g = m.g;
@@ -942,17 +983,15 @@ fn translation(g: *const Grammar, w: *Io.Writer, warnings: *Io.Writer) !void {
 fn generate(m: *const Machine, options: Options, filename: Str, w: *Io.Writer, warnings: *Io.Writer) !void {
     const g = m.g;
     if (options.stdio) try w.writeAll("#include <stdio.h>\n");
-    try w.writeAll(g.prologue);
-    try declarations(g, options, w);
-    if (g.needsDefaultType() and !options.argument) try w.writeAll("#ifndef YYSTYPE\n#define YYSTYPE int\n#endif\n");
-    try w.writeAll("#define YYEOFCODE 1\n#define YYERRCODE 2\n#define YYPRIVATE 57344\n#ifndef YYMAXDEPTH\n#define YYMAXDEPTH 150\n#endif\n");
+    try declarations(g, options, w, false);
+    try w.writeAll("#define YYEOFCODE 1\n#define YYERRCODE 2\n#define YYPRIVATE 57344\n");
     if (options.argument) {
         try w.writeAll("int yyparse(struct Yyarg *);\n");
     } else {
-        try w.writeAll("int yyparse(void);\nint yynerrs, yyerrflag;\nYYSTYPE yylval, yyval;\n");
+        try w.writeAll("int yyparse(void);\n");
     }
-    if (std.mem.find(u8, g.prologue, "yylex") == null and std.mem.find(u8, g.trailer, "yylex") == null) try w.writeAll(if (options.argument) "int yylex(struct Yyarg *);\n" else "int yylex(void);\n");
-    if (std.mem.find(u8, g.prologue, "yyerror") == null and std.mem.find(u8, g.trailer, "yyerror") == null) try w.writeAll("void yyerror(char *);\n");
+    if (!g.mentions("yylex")) try w.writeAll(if (options.argument) "int yylex(struct Yyarg *);\n" else "int yylex(void);\n");
+    if (!g.mentions("yyerror")) try w.writeAll("void yyerror(char *);\n");
     try w.writeAll(g.trailer);
     try w.print("\nstatic const int yytable[{d}][{d}] = {{\n", .{ m.states.items.len, g.symbols.items.len });
     for (m.states.items) |st| {
@@ -1162,7 +1201,7 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
     try cwd.writeFile(io, .{ .sub_path = path, .data = w.written() });
     if (opts.header) {
         var h = Io.Writer.Allocating.init(a);
-        try declarations(&g, opts, &h.writer);
+        try declarations(&g, opts, &h.writer, true);
         try cwd.writeFile(io, .{ .sub_path = try std.mem.concat(a, u8, &.{ opts.stem, ".tab.h" }), .data = h.written() });
     }
     if (opts.verbose) {

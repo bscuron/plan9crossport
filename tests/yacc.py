@@ -245,3 +245,44 @@ int yylex(void) { static int i, t[] = {X, '!', 0}; return t[i++]; }
 void yyerror(char *s) { puts(s); }
 int main(void) { return yyparse(); }
 """, execute=True)
+
+# In argument mode YYARG precedes the prologue in the C file, but the
+# header contains only the caller's structure, union and token defines.
+for args in (("-a", "-d", "-S", "test.y"), ("-d", "-S", "test.y")):
+    compare("%token A\n%{\nint x=A;\n%}\n%token A 100\n%%\ns:A;\n", args)
+    compare("%token A\n%{\nint x=A;\n%}\n%union\n{ int n; }\n%token <n> B\n%%\ns:A B;\n", args)
+    compare("%union {int n;\n", args)
+compare(r"""%token A
+%{
+#include <stdio.h>
+#ifndef YYARG
+#error missing YYARG
+#endif
+struct Yyarg;
+int yyparse(struct Yyarg *);
+static int first = A;
+%}
+%token B
+%%
+%{
+static int done(struct Yyarg *p) {return p->yynerrs;}
+%}
+s: A B { $$ = $1*10+$2; } | A error B { yyerrok; $$ = $1+$3; };
+%%
+int yylex(struct Yyarg *p) {
+    int **cursor = p->arg;
+    p->yylval++;
+    return *(*cursor)++;
+}
+void yyerror(char *s) { puts(s); }
+int main(void) {
+    int input[] = {first,B,0,first,'?',B,0}, *cursor=input;
+    struct Yyarg p = {0};
+    p.arg = &cursor;
+    for(int i=0; i<2; i++){
+        int result=yyparse(&p);
+        printf("%d %d %d %d %d\n", result, p.yyval, p.yylval, done(&p), p.yyerrflag);
+    }
+    return 0;
+}
+""", ("-a", "-d", "-S", "test.y"), execute=True)
