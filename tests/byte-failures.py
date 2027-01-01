@@ -222,6 +222,26 @@ class ByteFailures(unittest.TestCase):
                     if name == "tee":
                         self.assertEqual(self.copy.read_bytes(), data)
 
+    @posix
+    def test_cat_sysfatal(self):
+        # Leave two bytes for a three-byte rune at the 255-byte limit.
+        for cmd in commands("cat", "一" * 100):
+            with self.subTest(cmd=cmd):
+                self.check(cmd, status=1, output=b"",
+                           error=("cat: can't open " + "一" * 81 + "\n").encode())
+
+    @posix
+    def test_libdraw_launch(self):
+        # libdraw supplies its client name as argv[0] and duplicates a
+        # full-duplex pipe onto stdin and stdout. EOF needs no display.
+        parent, child = socket.socketpair()
+        with parent, child:
+            parent.shutdown(socket.SHUT_WR)
+            self.check(["client", "client", "(devdraw)"],
+                       executable=nine.with_name("devdraw"),
+                       env=dict(os.environ, NOLIBTHREADDAEMONIZE="1"),
+                       stdin=child, stdout=child)
+
     def test_devdraw_argument(self):
         # L1. Use bare argv[0] for the direct invocation, as a shell would.
         env = os.environ.copy()
@@ -229,6 +249,9 @@ class ByteFailures(unittest.TestCase):
         for cmd in commands("echo", "echo", "(devdraw)"):
             with self.subTest(cmd=cmd):
                 self.check([cmd[0].stem, *cmd[1:]], executable=cmd[0], env=env,
+                           output=b"echo (devdraw)\n")
+                self.check([cmd[0].stem, *cmd[1:]], executable=cmd[0],
+                           env=dict(env, NOLIBTHREADDAEMONIZE="1"),
                            output=b"echo (devdraw)\n")
 
 
