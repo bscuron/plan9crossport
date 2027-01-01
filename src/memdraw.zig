@@ -1058,7 +1058,14 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
     const packed_color = !solid and dst.depth < 8 and !hasChannel(dst.chan, 3);
     const dst_chan = if (solid) dst.chan else if (packed_color or indexed) scanlineChannel(dst) else grey_chan;
     const dst_map = if (!solid) IndexedAlpha.init(dst.depth, dst_chan) else null;
-    const write_chan = if (indexed and !solid and !packed_color) ignoreMap(dst.chan, false) else dst_chan;
+    const palette_dst = !solid and wideMap(dst_chan, dst.depth);
+    const palette_grey = palette_dst and hasChannel(dst_chan, 3);
+    const write_chan = if (palette_grey)
+        greyScanlineChannel(ignoreMap(dst.chan, false))
+    else if (indexed and !solid and !packed_color)
+        ignoreMap(dst.chan, false)
+    else
+        dst_chan;
     // Only memoptdraw and chardraw use the single-pixel source value.
     const packed_tile = if (src.depth < 8 and solid) source_tile else null;
     const read_chan = if (solid) src.chan else scanlineChannel(src);
@@ -1094,9 +1101,24 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
     // readbyte also uses a finite alpha mask directly when the source
     // does not share the destination storage.
     const live_mask = mask_alias and (aligned or (!source_alias and !mask.?.repl and use_alpha and byteChannels(mask.?.chan)));
+    // For mixed palette destinations, readcmap takes one contiguous
+    // byte per pixel starting at the first clipped pixel. Preserve the
+    // indices before writebyte overwrites them with wider pixels.
+    const indices = if (palette_dst and !raw_copy and !boolean_copy and !zero_tile and
+        (palette_grey or hasChannel(dst_chan, 0) or hasChannel(dst_chan, 1) or hasChannel(dst_chan, 2)))
+    blk: {
+        if (!clipInput(&r, src, wrappedSub(sp, rect.min))) return;
+        if (stencil) |m| if (!clipInput(&r, m, wrappedSub(mp, rect.min))) return;
+        break :blk try dst.a.alloc(u8, @intCast(draw.Dx(r)));
+    } else null;
+    defer if (indices) |bytes| dst.a.free(bytes);
     var iy = r.min.y;
     while (iy < r.max.y) : (iy += 1) {
         const y = if (reverse) r.max.y - 1 - (iy - r.min.y) else iy;
+        if (indices) |bytes| {
+            const first = dst.bit(draw.Pt(r.min.x, y)) / 8;
+            @memcpy(bytes, dst.data[first..][0..bytes.len]);
+        }
         var palette: PaletteRow = .{};
         var mask_palette: PaletteRow = .{};
         var mask_x: ?i32 = null;
@@ -1155,7 +1177,10 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
             // coverage. Converting after the blend changes rounding.
             const input = if (convert_grey) (encode(draw.GREY8, s) * 0x01010100) | (s & 255) else s;
             const pixel = dst.pixel(p);
-            const background = if (dst_map) |fields| fields.rgba(pixel) else decode(dst_chan, pixel);
+            const background = if (indices) |bytes| blk: {
+                const mapped = decode(draw.CMAP8, bytes[@intCast(x - r.min.x)]);
+                break :blk if (palette_grey) decode(draw.GREY8, encode(draw.GREY8, mapped)) else mapped;
+            } else if (dst_map) |fields| fields.rgba(pixel) else decode(dst_chan, pixel);
             const color = compositeLayout(input, background, coverage, op, layout);
             dst.put(p, encode(write_chan, color));
         }
@@ -3164,5 +3189,44 @@ test "repeated palette views wrap within their rectangle for both inputs" {
             }
             try std.testing.expectEqual(expected, crc.final());
         }
+    }
+}
+
+test "mixed palette destinations read indices before writing expanded channels" {
+    const a = std.testing.allocator;
+    const r = draw.Rect(0, 0, 32, 10);
+    var grey = try Image.init(a, r, draw.GREY8);
+    defer grey.deinit();
+    grey.fill(0xbbbbbbff);
+    var rgb = try Image.init(a, r, draw.RGB16);
+    defer rgb.deinit();
+    rgb.fill(0x795e37ff);
+    // C unloadmemimage CRCs for clipped draws, including cases where
+    // the destination supplies its own repeated source or mask.
+    const cases = [_]struct { []const u8, u32 }{
+        .{ "r8m8", 0x421c66a4 },   .{ "m8r8", 0xf9d1764a },
+        .{ "g8m8", 0xd0e13e6d },   .{ "m8b8", 0x2d5e9934 },
+        .{ "k8m8", 0xc970db67 },   .{ "m8k8", 0xcd73041a },
+        .{ "r8m8b8", 0x55c73e67 }, .{ "m8r8g8b8", 0x1050e7b0 },
+        .{ "r4b4m8", 0x785fb16b }, .{ "r8k8m8", 0x1555ffa6 },
+    };
+    for (cases) |case| {
+        var dst = try Image.init(a, r, draw.strtochan(case[0]));
+        defer dst.deinit();
+        dst.clipr = draw.Rect(1, 0, 30, 10);
+        var tile = dst;
+        tile.r.max = draw.Pt(5, 4);
+        tile.repl = true;
+        tile.clipr = draw.Rect(-40, -40, 40, 40);
+        var crc = std.hash.Crc32.init();
+        for ([_]?Image{ grey, null, grey, tile }, 0..) |mask, mode| {
+            const src = if (mode == 2) tile else rgb;
+            for (0..12) |op| {
+                for (dst.data, 0..) |*b, i| b.* = @intCast((13 + i * 45) % 128);
+                try memimagedraw(dst, r, src, draw.Pt(-3, 1), mask, draw.Pt(2, -1), @fromBackingInt(@intCast(op)));
+                crc.update(dst.data);
+            }
+        }
+        try std.testing.expectEqual(case[1], crc.final());
     }
 }
