@@ -479,3 +479,9 @@ kill -0 "$server"
 PLAN9_DISPLAY=x11 DEVDRAW="$PLAN9/bin/devdraw" timeout 10s "$tmp/client" >"$tmp/ref"
 PLAN9_DISPLAY=x11 DEVDRAW="$bin/devdraw" timeout 10s "$tmp/client" >"$tmp/port"
 diff -u "$tmp/ref" "$tmp/port"
+# Reverse the roles and check the Zig client's layer operations with
+# both the original and ported servers on this same private display.
+zig test src/drawclient_test.zig -lc --test-filter 'libdraw named attachment' --test-no-exec -femit-bin="$tmp/layers"
+for drawserver in "$PLAN9/bin/devdraw" "$bin/devdraw"; do
+    PLAN9_DISPLAY=x11 P9_TEST_DEVDRAW="$drawserver" timeout 15s "$tmp/layers"
+done
