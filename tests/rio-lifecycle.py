@@ -75,7 +75,8 @@ int main(int argc, char **argv) {
 
 
 def exercise(manager, mode):
-    with fixture["private_display"](Path(os.environ["PLAN9"])) as (s, env, cwd):
+    chord = mode in ("hide-chord", "delete-chord")
+    with fixture["private_display"](Path(os.environ["PLAN9"]), second=chord) as (s, env, cwd):
         src = cwd / "client.c"
         src.write_text(client)
         sp.run(["cc", "-I/usr/X11R6/include", str(src), "-L/usr/X11R6/lib", "-lX11",
@@ -132,9 +133,35 @@ def exercise(manager, mode):
                 request("r" if mode == "remove" else "a")
             s.move(900, 120)
             s.button(3, True)
-            s.move(900, 168)
+            s.move(900, 184 if mode == "hide-chord" else 168)
             s.button(3, False)
             s.move(160, 220)
+            if chord:
+                x, d = s.x, s.display
+                x.XRootWindow.restype = C.c_ulong
+                second = C.c_ulong(x.XRootWindow(d, 1))
+
+                def cross_screen():
+                    x.XWarpPointer(d, 0, second, 0, 0, 0, 0, 360, 250)
+                    x.XSync(d, 0)
+                    root, child = C.c_ulong(), C.c_ulong()
+                    pos = [C.c_int() for _ in range(4)]
+                    buttons = C.c_uint()
+                    return x.XQueryPointer(d, second, C.byref(root), C.byref(child),
+                                           *(C.byref(v) for v in pos), C.byref(buttons))
+
+                # Cancel the target with button 1. Exercise both release
+                # orders and try to leave the original screen mid-chord.
+                first, last = (3, 1) if mode == "hide-chord" else (1, 3)
+                s.button(3, True)
+                s.button(1, True)
+                s.button(first, False)
+                assert not cross_screen(), mode
+                s.button(last, False)
+                time.sleep(.25)
+                assert cross_screen(), mode
+                assert request()[:2] == (2, 0), mode
+                return
             shift = s.x.XKeysymToKeycode(s.display, C.c_ulong(0xffe1))
 
             def set_shift(down):
@@ -171,7 +198,7 @@ def exercise(manager, mode):
                     proc.wait(timeout=5)
 
 
-for mode in sys.argv[2:] or ["delete", "remove", "late", "last", "long", "type",
+for mode in sys.argv[2:] or ["delete", "hide-chord", "delete-chord", "remove", "late", "last", "long", "type",
                             "shift", "unshift", "withdraw", "remap", "int", "hup"]:
     exercise(str(Path(sys.argv[1]).resolve()), mode)
     print(mode, "passed", flush=True)

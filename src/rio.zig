@@ -290,8 +290,9 @@ const Manager = struct {
                 else => {
                     m.pending = item.action;
                     m.target = 0;
-                    // Subsequent presses over clients must come to the manager.
-                    try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, 0, m.w.id + 12, 0 }, "");
+                    // selectwin confines the pick to its screen until
+                    // ungrab drains the final button of a canceled chord.
+                    try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, m.w.root, m.w.id + 12, 0 }, "");
                 },
             }
             return;
