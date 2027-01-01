@@ -53,9 +53,19 @@ fn tagPath(tag: Str, current: Str) !Str {
     return name;
 }
 
+fn currentPath(a: Alloc, w: *acme.Window, current: Str) !Str {
+    var tag = Io.Writer.Allocating.init(a);
+    try w.read("tag", &tag.writer);
+    return tagPath(tag.written(), current);
+}
+
 fn select(w: *acme.Window, addr: Str) !void {
     if (addr.len != 0) {
-        try w.write("addr", addr);
+        // doplumb still shows the window when Acme rejects an address.
+        w.addr(addr) catch |err| switch (err) {
+            error.Remote => return w.ctl("show\n"),
+            else => return err,
+        };
         try w.ctl("dot=addr\n");
     }
     try w.ctl("show\n");
@@ -102,7 +112,7 @@ const App = struct {
     debug_mutex: Io.Mutex = .init,
     workers: Io.Group = .init,
     mutex: Io.Mutex = .init,
-    windows: std.StringHashMapUnmanaged(u32) = .empty,
+    windows: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
     // All windows share the debug level. Serialize changes and output
     // independently of the registry lock used during file transfers.
@@ -166,10 +176,39 @@ const App = struct {
         app.debugTransfer(if (dir) "netfileget -d" else "netfileget", target);
         return .{ .name = if (dir) try std.mem.concat(a, u8, &.{ target.name, "/" }) else target.name, .body = output.written() };
     }
+    // As in nametowin, the registry identifies our windows, but their
+    // names come from Acme's current index. A tag edit can rename a
+    // window without sending Get or Put. Caller holds app.mutex.
+    fn findWindow(app: *App, a: Alloc, name: Str, except: ?u32) !?u32 {
+        if (app.windows.count() == 0) return null;
+        var session: client.Session = undefined;
+        try session.connect(app.io, app.acme_addr, app.user, "", false);
+        defer session.close(app.io);
+        const c = &session.client;
+        try c.walk("index");
+        try c.open(0);
+        var index: std.ArrayList(u8) = .empty;
+        defer index.deinit(a);
+        while (true) {
+            const part = try c.read(index.items.len);
+            if (part.len == 0) break;
+            try index.appendSlice(a, part);
+        }
+        var lines = std.mem.tokenizeScalar(u8, index.items, '\n');
+        while (true) {
+            const line = lines.next() orelse return null;
+            if (line.len <= 5 * 12) continue;
+            const id = std.fmt.parseInt(u32, std.mem.trim(u8, line[0..12], " "), 10) catch continue;
+            if (except == id or !app.windows.contains(id)) continue;
+            const path = tagPath(line[5 * 12 ..], name) catch continue;
+            if (eq(std.mem.trimEnd(u8, path, "/"), name)) return id;
+        }
+    }
+
     fn show(app: *App, a: Alloc, target: Target, allow_new: bool) anyerror!void {
         try app.mutex.lock(app.io);
         defer app.mutex.unlock(app.io);
-        if (app.windows.get(target.name)) |id| {
+        if (try app.findWindow(a, target.name, null)) |id| {
             var existing: acme.Window = undefined;
             try existing.connect(app.io, app.acme_addr, app.user, id);
             defer existing.close(app.io);
@@ -191,12 +230,12 @@ const App = struct {
         try w.write("tag", " Get Put Look ");
         if (file.body.len != 0) try w.write("body", file.body);
         try w.ctl("clean\n");
-        try select(w, if (target.addr.len == 0) "#0" else target.addr);
+        try select(w, "#0");
+        if (target.addr.len != 0) try select(w, target.addr);
         const name = try app.a.dupe(u8, file.name);
         errdefer app.a.free(name);
-        const key = name[0..target.name.len];
-        try app.windows.put(app.a, key, w.id);
-        errdefer _ = app.windows.remove(key);
+        try app.windows.put(app.a, w.id, {});
+        errdefer _ = app.windows.remove(w.id);
         var events = try acme.Events.open(w);
         errdefer events.close();
         try app.workers.concurrent(app.io, worker, .{ app, w, name, events });
@@ -205,7 +244,7 @@ const App = struct {
         var name = initial_name;
         defer {
             app.mutex.lockUncancelable(app.io);
-            _ = app.windows.remove(std.mem.trimEnd(u8, name, "/"));
+            _ = app.windows.remove(w.id);
             app.mutex.unlock(app.io);
             app.a.free(name);
             w.close(app.io);
@@ -230,19 +269,12 @@ const App = struct {
             }
         }
     }
-    // The window owns its name and the registry borrows it as a key. Change
-    // both together, retaining the old allocation if registration fails.
     fn retarget(app: *App, w: *acme.Window, name: *Str, next: Str) !void {
         if (eq(name.*, next)) return;
-        const replacement = try app.a.dupe(u8, next);
-        errdefer app.a.free(replacement);
         try app.mutex.lock(app.io);
         defer app.mutex.unlock(app.io);
-        const key = std.mem.trimEnd(u8, replacement, "/");
-        if (app.windows.get(key)) |id| if (id != w.id) return error.AlreadyOpen;
-        try app.windows.ensureUnusedCapacity(app.a, 1);
-        _ = app.windows.remove(std.mem.trimEnd(u8, name.*, "/"));
-        app.windows.putAssumeCapacity(key, w.id);
+        if (try app.findWindow(app.a, std.mem.trimEnd(u8, next, "/"), w.id) != null) return error.AlreadyOpen;
+        const replacement = try app.a.dupe(u8, next);
         app.a.free(name.*);
         name.* = replacement;
     }
@@ -252,13 +284,12 @@ const App = struct {
         switch (event.original.op) {
             'l', 'L' => {
                 const arg = try expandArg(a, w, &event);
-                try app.show(a, try Target.parse(a, name.*, arg, null), false);
+                const base = if (std.mem.startsWith(u8, arg, "/")) "" else try currentPath(a, w, name.*);
+                try app.show(a, try Target.parse(a, base, arg, null), false);
             },
             'x', 'X' => {
                 if (eq(text, "Del")) try w.ctl("del\n") else if (eq(text, "Delete")) try w.ctl("delete\n") else if (eq(text, "Get") or eq(text, "Put")) {
-                    var tag = Io.Writer.Allocating.init(a);
-                    try w.read("tag", &tag.writer);
-                    const path = try tagPath(tag.written(), name.*);
+                    const path = try currentPath(a, w, name.*);
                     const target = try Target.parse(a, "", path, null);
                     if (target.addr.len != 0) return error.BadName;
                     const canonical = if (std.mem.endsWith(u8, path, "/")) try std.mem.concat(a, u8, &.{ target.name, "/" }) else target.name;
