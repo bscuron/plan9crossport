@@ -176,7 +176,7 @@ const MacroInput = struct {
 
 // Follow references in the current definitions. An outer loop must
 // collect the raw call even if only a nested macro changes a definition.
-fn changesInput(defs: *const Definitions, text: Str) bool {
+fn mentions(defs: *const Definitions, text: Str, keywords: []const Str) bool {
     var queue: [40]Str = undefined;
     queue[0] = text;
     var count: usize = 1;
@@ -186,7 +186,7 @@ fn changesInput(defs: *const Definitions, text: Str) bool {
         while (true) {
             const token = scan.take();
             if (token.len == 0) break;
-            for ([_]Str{ "define", "undef", "copy", "include" }) |keyword| {
+            for (keywords) |keyword| {
                 if (std.mem.eql(u8, token, keyword)) return true;
             }
             const sub = defs.map.get(token) orelse continue;
@@ -210,7 +210,8 @@ fn deferredTail(defs: *const Definitions, input: Lexer, word: Str) ?Str {
     var end = input;
     const first = body(&end) catch return null;
     const second = if (conditional and end.accept("else")) body(&end) catch return null else "";
-    return if (changesInput(defs, first) or changesInput(defs, second)) end.rest else null;
+    const actions = &[_]Str{ "define", "undef", "copy", "include" };
+    return if (mentions(defs, first, actions) or mentions(defs, second, actions)) end.rest else null;
 }
 
 pub const Definitions = struct {
@@ -222,14 +223,18 @@ pub const Definitions = struct {
     pause: ?struct {
         offset: usize,
         tail: Str,
+        file: ?struct { origin: mapping.Origin, line: usize } = null,
         // Finish post-conditional text from the innermost macro first.
         calls: std.ArrayList(struct { rest: Str, args: bool, following: Str }) = .empty,
     } = null,
     map: std.StringHashMapUnmanaged(Str) = .empty,
-    source: ?struct { out: *std.Io.Writer, file: Str, line: usize } = null,
+    source: ?struct { out: *std.Io.Writer, file: Str, line: usize, resume_at: ?usize = null } = null,
     pub fn expand(self: *Definitions, io: std.Io, a: Alloc, input: Str, depth: usize) anyerror!Str {
         self.pause = null;
-        const origin: ?mapping.Origin = if (self.source) |src| .{ .file = src.file, .first = src.line, .input = input } else null;
+        const origin: ?mapping.Origin = if (self.source) |src| .{ .file = src.file, .first = src.line, .input = input, .resume_at = src.resume_at } else null;
+        if (self.trace) |trace| {
+            if (origin) |loc| if (loc.resume_at != null) try trace.record(a, 0, loc, 0, null);
+        }
         return self.expandAt(io, a, input, depth, 0, origin, &.{}, null);
     }
     fn expandAt(self: *Definitions, io: std.Io, a: Alloc, input: Str, depth: usize, base: usize, origin: ?mapping.Origin, inputs: []Expansion, caller: ?*const MacroInput) anyerror!Str {
@@ -364,6 +369,18 @@ pub const Definitions = struct {
                     l.rest = data;
                     if (self.trace) |trace| if (origin) |loc| try trace.record(a, base + result.items.len, loc, input.len - data.len, null);
                 } else if (data.len != 0) {
+                    // Grap scans a copied file as a new input stream. Run
+                    // controls before resuming the outer file, so its macros
+                    // see only definitions installed by the selected arms.
+                    if (frame.can_pause and parent != null and template == null and mentions(self, data, &.{ "then", "do", "copy", "include" })) {
+                        const line = parent.?.line + std.mem.countScalar(u8, input[0 .. input.len - before.len], '\n');
+                        self.pause = .{
+                            .offset = start,
+                            .tail = l.rest,
+                            .file = .{ .origin = child.?, .line = line },
+                        };
+                        break;
+                    }
                     // Whole-file expansion keeps multiline definitions together.
                     try result.appendSlice(a, try self.expandAt(io, a, data, depth + 1, start, child, &.{}, null));
                     if (!std.mem.endsWith(u8, data, "\n")) try result.append(a, '\n');
