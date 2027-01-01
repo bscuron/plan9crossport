@@ -376,7 +376,46 @@ pub const Kidinfo = struct {
     }
 };
 
-pub const MediaType = enum(u8) { unknown = 8, html = 27, javascript = 28, plain = 29 };
+/// Values follow the media type enumeration in plan9port's html.h.
+pub const MediaType = enum(u8) {
+    appl_msword,
+    appl_octets,
+    appl_pdf,
+    appl_postscript,
+    appl_rtf,
+    appl_framemaker,
+    appl_msexcel,
+    appl_mspowerpoint,
+    unknown,
+    audio_32kadpcm,
+    audio_basic,
+    image_cgm,
+    image_g3fax,
+    image_gif,
+    image_ief,
+    image_jpeg,
+    image_png,
+    image_tiff,
+    image_xbit,
+    image_xbit2,
+    image_xbitmulti,
+    image_xxbitmap,
+    model_vrml,
+    multi_digest,
+    multi_mixed,
+    css,
+    enriched,
+    html,
+    javascript,
+    plain,
+    richtext,
+    sgml,
+    tab_separated_values,
+    xml,
+    video_mpeg,
+    video_quicktime,
+};
+
 const standard_targets = [_]Str{ "_top", "_self", "_parent", "_blank" };
 
 /// Frame targets for a group of related documents. Names are copied into
@@ -1462,16 +1501,37 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
 /// documents. The caller must keep a supplied map alive until all documents
 /// using it have been released. Null selects a private map.
 pub fn parsehtmlWithTargets(allocator: std.mem.Allocator, data: Str, src: Str, encoding: html.Encoding, targets: ?*TargetMap) !Docinfo {
-    return parseDocument(allocator, data, src, encoding, targets, .html);
+    return parseDocument(allocator, data, src, encoding, .{ .targets = targets });
 }
 
 /// TextPlain input uses the same literal line, tab and space handling as PRE,
 /// without interpreting tags or character references.
 pub fn parseplain(allocator: std.mem.Allocator, data: Str, src: Str, encoding: html.Encoding) !Docinfo {
-    return parseDocument(allocator, data, src, encoding, null, .plain);
+    return parseDocument(allocator, data, src, encoding, .{ .media = .plain });
 }
 
-fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: html.Encoding, targets: ?*TargetMap, media: MediaType) !Docinfo {
+pub const ParseOptions = struct {
+    media: MediaType = .html,
+    targets: ?*TargetMap = null,
+    /// Send the level-one dbgbuild checks and item dump to this writer.
+    debug_build: ?*std.Io.Writer = null,
+};
+
+/// Like parsehtml in libhtml, keep the original media type in Docinfo and
+/// use literal line handling for every type other than TextHtml.
+pub fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: html.Encoding, options: ParseOptions) !Docinfo {
+    var doc = try buildDocument(allocator, data, src, encoding, options.targets, options.media);
+    errdefer doc.deinit();
+    if (options.debug_build) |out| {
+        if (!try html.validitems(out, doc.items)) return error.InvalidItems;
+        if (doc.items != null) {
+            try html.printitems(out, doc.items, "getitems returning:");
+        } else try out.writeAll("getitems returning nil\n");
+    }
+    return doc;
+}
+
+fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: html.Encoding, targets: ?*TargetMap, media: MediaType) !Docinfo {
     var doc = Docinfo{ .arena = .init(allocator), .src = undefined, .base = undefined, .chset = encoding, .mediatype = media, .targets = .init(allocator), .shared_targets = targets };
     errdefer doc.deinit();
     const a = doc.arena.allocator();
@@ -1479,7 +1539,7 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
     doc.base = doc.src;
     var shared: Shared = .{};
     var b = Builder{ .doc = &doc, .a = a, .shared = &shared };
-    if (media == .plain) {
+    if (media != .html) {
         const normalized = try html.sourceText(a, data, encoding);
         b.state = 0;
         b.literal = true;
