@@ -612,6 +612,18 @@ pub const FileSearch = struct {
     }
 };
 
+/// Equivalent to ndbopen(nil), with the effective PLAN9 root supplied by
+/// the caller. Preserve the spelling of #9/ndb/local because file= entries
+/// reorder the main database only on an exact string match.
+pub fn ndbopenDefault(io: Io, gpa: Alloc, root: ?Str, out: *Io.Writer) !*Ndb {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix = root orelse std.fs.path.dirname(try std.process.executableDirPathAlloc(io, a)) orelse ".";
+    const path = try @import("path.zig").unsharp(a, prefix, "#9/ndb/local");
+    return ndbopen(io, gpa, path, out);
+}
+
 pub fn ndbopen(io: Io, gpa: Alloc, path: Str, out: *Io.Writer) !*Ndb {
     const main = try Ndb.openOne(io, gpa, path);
     var first = main;
@@ -737,22 +749,22 @@ pub fn run(io: Io, gpa: Alloc, root: ?Str, argv: Args, out: *Io.Writer, ip: bool
         const opt = args[0];
         args = args[1..];
         if (eq(opt, "--")) break;
-        if (opt[1] == 'f') {
-            if (opt.len > 2) path = opt[2..] else if (args.len != 0) {
+        // ARGBEGIN skips unknown options and ARGF takes the rest of the
+        // option word after f, or the next argument when f ends the word.
+        if (std.mem.indexOfScalar(u8, opt, 'f')) |i| {
+            if (i + 1 < opt.len) {
+                path = opt[i + 1 ..];
+            } else if (args.len != 0) {
                 path = args[0];
                 args = args[1..];
-            }
+            } else path = null;
         }
     }
     if (if (ip) args.len < 3 else args.len < 2 or args.len > 4) {
         if (ip) std.debug.print("usage: ipquery attr value rattribute\n", .{}) else std.debug.print("usage: query attr value [returned attribute]\n", .{});
         return 1;
     }
-    if (path == null) {
-        const prefix = root orelse std.fs.path.dirname(try std.process.executableDirPathAlloc(io, a)) orelse ".";
-        path = try std.fs.path.join(a, &.{ prefix, "ndb", "local" });
-    }
-    const db = ndbopen(io, gpa, path.?, out) catch {
+    const db = (if (path) |name| ndbopen(io, gpa, name, out) else ndbopenDefault(io, gpa, root, out)) catch {
         std.debug.print("no db files\n", .{});
         return 1;
     };
