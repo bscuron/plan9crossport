@@ -125,7 +125,6 @@ const Document = struct {
     revision: usize = 0,
     saved_revision: ?usize = 0,
     dirty: bool = false,
-    warned: bool = false,
     stamp: ?DiskState = null,
     generation: u64 = 0,
 
@@ -142,6 +141,12 @@ const Document = struct {
         try d.views.append(a, w);
         return d;
     }
+    // File.mod controls Putall and the modified square. Window.dirty
+    // independently controls winclean and the fifth field of ctl.
+    fn setDirty(d: *Document, dirty: bool) void {
+        d.dirty = dirty;
+        for (d.views.items) |view| view.dirty = dirty;
+    }
     fn resetViews(d: *Document) void {
         for (d.views.items) |view| {
             view.setAddress(zero);
@@ -156,6 +161,7 @@ const Document = struct {
 
 const Window = struct {
     doc: *Document,
+    dirty: bool = false,
     name_len: usize = 0,
     typing_name: ?u64 = null,
     includes: std.ArrayList(Str) = .empty,
@@ -275,7 +281,7 @@ const Window = struct {
                 if (c.after.items.len == 0 and c.before.len == 0) {
                     d.changes.pop().?.free(h.a);
                     d.revision -= 1;
-                    d.dirty = d.saved_revision != d.revision;
+                    d.setDirty(d.saved_revision != d.revision);
                 }
                 if (start > where.start) try w.replace(h, .{ .start = where.start, .end = start }, "");
                 return;
@@ -346,13 +352,12 @@ const Window = struct {
                 try w.renameFrom(h.a, to, h);
                 w.doc.stamp = c.name_stamp;
                 w.doc.changes.items[if (redo) w.doc.revision else w.doc.revision - 1].name_stamp = previous_stamp;
-                w.doc.warned = false;
             } else {
                 try w.editFrom(h, .{ .start = c.at, .end = c.at + from.len }, to, h.event_origin);
                 w.dot = .{ .start = c.at, .end = c.at + to.len };
             }
             w.doc.revision = if (redo) w.doc.revision + 1 else w.doc.revision - 1;
-            w.doc.dirty = w.doc.saved_revision != w.doc.revision;
+            w.doc.setDirty(w.doc.saved_revision != w.doc.revision);
             if (if (redo) w.doc.revision == w.doc.changes.items.len or !w.doc.changes.items[w.doc.revision].continued else !c.continued) break;
         }
     }
@@ -445,6 +450,7 @@ const Window = struct {
         try source.doc.views.ensureUnusedCapacity(a, 1);
         w.detach(a);
         w.doc = source.doc;
+        w.dirty = source.dirty;
         w.doc.views.appendAssumeCapacity(w);
         w.doc.current = w;
     }
@@ -627,8 +633,7 @@ const Window = struct {
         if (w.dir_names) |previous_names| h.a.free(previous_names);
         w.dir_names = original;
         w.dir_layout = null;
-        w.doc.dirty = false;
-        w.doc.warned = false;
+        w.doc.setDirty(false);
         w.resetHistory(h.a);
         w.doc.body.deinit(h.a);
         w.doc.generation +%= 1;
@@ -699,13 +704,13 @@ const Window = struct {
     // Acme warns once per edit in +Errors. Acknowledging a warning does
     // not save the file or extinguish the modified square and Put command.
     fn canDiscard(w: *Window, h: *Host) !bool {
-        if (!w.modified() or w.doc.warned) return true;
+        if (!w.dirty or w.isdir or w.scratch()) return true;
         if (w.name_len == 0 and runes(w.doc.body.items) < 100) return true;
         const name = if (w.name_len == 0) "unnamed file" else w.tag.items[0..w.name_len];
         const message = try std.fmt.allocPrint(h.a, "{s} modified\n", .{name});
         defer h.a.free(message);
         try h.output(0, message);
-        w.doc.warned = true;
+        w.dirty = false;
         return false;
     }
     // Keep per-view positions by line and rune. A selection's second
@@ -748,8 +753,7 @@ const Window = struct {
             const same = try w.sameFileName(h, name);
             try w.replace(h, .{ .start = 0, .end = w.doc.body.items.len }, "");
             w.doc.resetViews();
-            w.doc.warned = false;
-            w.doc.dirty = !same;
+            w.doc.setDirty(!same);
             if (same) {
                 w.doc.stamp = null;
                 w.doc.saved_revision = w.doc.revision;
@@ -764,8 +768,7 @@ const Window = struct {
         const same = try w.sameFileName(h, name);
         const file = try readText(h, name);
         const contents = file.text;
-        w.doc.dirty = !same;
-        w.doc.warned = false;
+        w.doc.setDirty(!same);
         w.resetHistory(h.a);
         if (same) {
             const old = w.doc.body.items;
@@ -866,14 +869,13 @@ const Window = struct {
         const saved = try Stamp.save(h.io, name, disk, w.doc.body.items);
         if (same) {
             w.doc.stamp = .init(saved, w.doc.body.items);
-            w.doc.warned = false;
-            w.doc.dirty = false;
+            w.doc.setDirty(false);
             w.doc.saved_revision = w.doc.revision;
         }
     }
     fn ctl(w: *Window, h: *Host, out: *Io.Writer, verbose: bool) !void {
         try w.syncMenu(h);
-        try out.print("{d:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ w.id, runes(w.tag.items), runes(w.doc.body.items), @intFromBool(w.isdir), @intFromBool(w.doc.dirty and !w.doc.warned) });
+        try out.print("{d:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ w.id, runes(w.tag.items), runes(w.doc.body.items), @intFromBool(w.isdir), @intFromBool(w.dirty) });
         if (!verbose) return;
         const width: u32 = @intCast(@max(0, w.frame_width orelse @as(i32, @intCast(h.size.w))));
         try out.print("{d:>11} ", .{width});
@@ -903,8 +905,8 @@ const Window = struct {
             } else if (eq(line, "put")) {
                 try w.putFile(h);
             } else if (eq(line, "clean") or eq(line, "dirty")) {
-                w.doc.warned = false;
-                w.doc.dirty = eq(line, "dirty");
+                w.dirty = eq(line, "dirty");
+                w.doc.dirty = w.dirty;
                 if (!w.doc.dirty) w.resetHistory(h.a);
                 for (w.doc.views.items) |view| {
                     if (view.deleted) continue;
@@ -1037,8 +1039,7 @@ const Window = struct {
             w.doc.stamp = null;
             w.doc.generation +%= 1;
             w.typing_name = w.doc.generation;
-            w.doc.dirty = true;
-            w.doc.warned = false;
+            w.doc.setDirty(true);
         } else w.typing_name = null;
         if (lo != hi) w.tag_dot = zero;
     }
@@ -1068,10 +1069,10 @@ const Window = struct {
             if (view.deleted) continue;
             if (view != w) view.join_next = false;
             view.menu_origin = if (text.len != 0) insert else remove;
+            view.dirty = true;
             view.rebase(where, text);
         }
         doc.dirty = true;
-        doc.warned = false;
     }
     // The 9P address is a fixed pair of rune numbers, unlike the live
     // selection. Keep byte offsets for sequential data reads. Save rune
@@ -1469,7 +1470,7 @@ const Host = struct {
                 try w.doc.body.appendSlice(h.a, body);
                 // Dirty bodies in the original format have no saved stamp.
                 // Preserve the snapshot without authorizing a blind overwrite.
-                w.doc.dirty = true;
+                w.doc.setDirty(true);
                 w.doc.saved_revision = null;
             } else if (record.clone) {
                 for (h.windows.items[0 .. h.windows.items.len - 1]) |source| {
@@ -1599,7 +1600,7 @@ const Host = struct {
             // cons and errors instead place an empty selection at EOF.
             try w.editFrom(h, where, ins.text, 'F');
             w.resetHistory(h.a);
-            w.doc.dirty = false;
+            w.doc.setDirty(false);
             w.doc.saved_revision = w.doc.revision;
             w.dot = .{ .start = ins.at, .end = w.doc.body.items.len };
             w.reveal_output = true;
@@ -3806,7 +3807,7 @@ const View = struct {
         }
         const w = owner orelse {
             if (eq(cmd, "Exit")) {
-                v.closing = true;
+                try v.requestExit();
             } else if (!v.builtin(cmd)) {
                 Command.start(v.host, null, text, null, null) catch |err| {
                     v.warning = @errorName(err);
@@ -3914,15 +3915,7 @@ const View = struct {
             }
             return;
         }
-        if (eq(cmd, "Exit")) {
-            var clean = true;
-            for (0..v.host.windows.items.len) |i| {
-                const other = v.host.windows.items[i];
-                if (!other.deleted and !try other.canDiscard(v.host)) clean = false;
-            }
-            v.closing = clean;
-            return;
-        }
+        if (eq(cmd, "Exit")) return v.requestExit();
         if (eq(cmd, "Sort")) return v.sortColumn();
         if (eq(cmd, "Zerox")) {
             if (w.isdir) return v.host.warn("{s} is a directory; Zerox illegal\n", .{w.tag.items[0..w.name_len]});
@@ -3986,6 +3979,17 @@ const View = struct {
         if (v.host.get(v.columns[column])) |other| return v.activate(other.id);
         for (v.host.order.items) |other| if (!other.deleted and other.column == column) return v.activate(other.id);
         for (v.host.order.items) |other| if (!other.deleted) return v.activate(other.id);
+    }
+
+    fn requestExit(v: *View) !void {
+        // Exit can also come from a row tag or the window manager when
+        // an empty column has focus. Check every window in either case.
+        var clean = true;
+        for (0..v.host.windows.items.len) |i| {
+            const w = v.host.windows.items[i];
+            if (!w.deleted and !try w.canDiscard(v.host)) clean = false;
+        }
+        v.closing = clean;
     }
 
     fn deleteColumn(v: *View, column: usize) !void {
@@ -4679,8 +4683,7 @@ const View = struct {
             }
             if (!eq(w.tag.items[0..w.name_len], path)) {
                 try w.changeName(h, path);
-                w.doc.dirty = true;
-                w.doc.warned = false;
+                w.doc.setDirty(true);
             }
         }
         try v.editStatus(w, w);
@@ -4894,8 +4897,7 @@ const View = struct {
         if (w.name_len == 0) try w.changeName(h, path);
         if (eq(w.tag.items[0..w.name_len], path)) {
             w.doc.stamp = .init(stamp, w.doc.body.items[where.start..where.end]);
-            w.doc.dirty = !whole;
-            w.doc.warned = false;
+            w.doc.setDirty(!whole);
             // A partial write sets the dirty bit but doesn't advance
             // putseq, which independently controls the Put tag word.
             if (whole) w.doc.saved_revision = w.doc.revision;
@@ -4941,8 +4943,7 @@ const View = struct {
         w.origin = backLines(w.doc.body.items, w.dot.start, 1);
         if (whole and (same or rename)) {
             w.doc.stamp = file.state;
-            w.doc.dirty = file.converted;
-            w.doc.warned = false;
+            w.doc.setDirty(file.converted);
             // Edit e updates the file stamp and clears dirty without
             // recording a Put at the new undo sequence.
             if (op != 'e') w.doc.saved_revision = if (w.doc.dirty) null else w.doc.revision;
@@ -6725,7 +6726,7 @@ fn editLoop(h: *Host, view: *View, x: *XWindow) !void {
                     if (@import("builtin").os.tag != .windows) return;
                     x.closing = false;
                     view.prompt = .none;
-                    if (view.activeWindow()) |w| try view.execute(w, "Exit") else view.closing = true;
+                    try view.requestExit();
                     repaint = true;
                 },
                 .expose => repaint = true,
@@ -9255,6 +9256,62 @@ test "Acme cancels tag drags on extra buttons without changing focus or opening 
             try t.expectEqual(2, h.windows.items.len);
         }
     }
+}
+
+test "Acme Delcol acknowledges only the dirty Zerox views it would close" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test", .visible_columns = 2 };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16, .ncol = 2 };
+    const w = try h.create("file");
+    try w.write(&h, .body, "Delete");
+    const peer = try h.zerox(w);
+    peer.column = 1;
+    w.readers = 1;
+    try v.deleteColumn(0);
+    const messages = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("file modified\n", messages.doc.body.items);
+    try t.expect(!w.dirty and peer.dirty and w.doc.dirty);
+    try v.deleteColumn(0);
+    try t.expect(!w.deleted and !peer.deleted);
+    try t.expect(std.mem.endsWith(u8, messages.doc.body.items, "file is running an external command\n"));
+    try w.reply(&h, "MX0 6\n");
+    w.readers = 0;
+    try v.deleteColumn(0);
+    try v.replay();
+    try t.expect(w.deleted and !peer.deleted);
+    try t.expectEqualStrings("Delete", peer.doc.body.items);
+    try t.expectError(error.Dirty, peer.control(&h, "del"));
+    try t.expect(peer.doc.dirty);
+    try peer.control(&h, "del");
+    try t.expect(peer.deleted);
+}
+
+test "Acme ctl and row Exit check dirty windows independently of focus" {
+    const t = std.testing;
+    var h = Host{ .io = t.io, .a = t.allocator, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16, .focus = 0 };
+    const w = try h.create("file");
+    const peer = try h.zerox(w);
+    try w.write(&h, .body, "edited");
+    try w.control(&h, "clean");
+    try t.expect(!w.dirty and peer.dirty and !w.doc.dirty);
+    var s = Session{ .h = &h };
+    defer s.reset();
+    var ctl = Fid{ .node = .{ .id = peer.id, .kind = .ctl }, .mode = 1 };
+    peer.readers = 1;
+    try t.expectError(error.Dirty, s.control(&ctl, peer, "del"));
+    try t.expect(!peer.deleted and !peer.dirty);
+    try w.write(&h, .body, "!");
+    const messages = h.get(h.error_window.?).?;
+    const before = messages.doc.body.items.len;
+    try v.headerCommand(0, "Exit", null);
+    try t.expect(!v.closing);
+    try t.expectEqualStrings("file modified\nfile modified\n", messages.doc.body.items[before..]);
+    try v.headerCommand(0, "Exit", null);
+    try t.expect(v.closing);
 }
 
 test "Acme Delcol warns all dirty files, refuses clients, and disposes only the target column" {
