@@ -410,10 +410,22 @@ pub const Subfont = struct {
     ascent: i32,
     // The final Fontchar supplies the right edge of the last glyph.
     table: []u8,
+    name: ?Str = null,
+    shared: ?*TextFont.LocalFont.Shared = null,
 
-    pub fn deinit(f: *Subfont) void {
+    fn releaseStorage(f: *Subfont) void {
+        if (f.name) |name| f.bits.display.a.free(name);
         f.bits.display.a.free(f.table);
         f.bits.free() catch {};
+    }
+
+    fn releaseRemote(ptr: *anyopaque) void {
+        const f: *Subfont = @ptrCast(@alignCast(ptr));
+        f.releaseStorage();
+    }
+
+    pub fn deinit(f: *Subfont) void {
+        if (f.shared) |shared| shared.release() else f.releaseStorage();
         f.* = undefined;
     }
 
@@ -487,9 +499,93 @@ pub const Subfont = struct {
     }
 };
 
+/// The packed table includes the terminal Fontchar. On success its
+/// allocation (from d.a) and the image belong to the returned subfont.
+pub fn allocSubfont(d: *Display, name: ?Str, height: i32, ascent: i32, table: []u8, bits: Image) !Subfont {
+    if (bits.display != d) return error.DifferentDisplays;
+    if (height <= 0 or table.len < 6 or table.len % 6 != 0 or table.len / 6 > 65537) return error.BadSubfont;
+    var f = Subfont{ .bits = bits, .height = height, .ascent = ascent, .table = table };
+    if (name) |cache_name| {
+        f.name = try d.a.dupe(u8, cache_name);
+        errdefer d.a.free(f.name.?);
+        // allocsubfont leaves the first copy installed on duplicate names.
+        if (d.findSubfont(cache_name) == null) try d.installSubfont(cache_name, &f);
+    }
+    return f;
+}
+
+fn findSubfont(d: *Display, name: Str) ?*TextFont.LocalFont.Shared {
+    const last = d.subfont_cache.last orelse return null;
+    if (last.scale != 1 or !std.mem.eql(u8, last.path, name)) return null;
+    return last;
+}
+
+/// Return an additional reference. A glyph lookup may have cached a local
+/// bitmap first, in which case create its display image on first use.
+pub fn lookupSubfont(d: *Display, name: Str) !?Subfont {
+    const shared = d.findSubfont(name) orelse return null;
+    if (shared.remote == null) {
+        const sub = shared.sub;
+        const bits = try d.allocImage(sub.bits.r, sub.bits.chan, false, 0);
+        errdefer bits.free() catch {};
+        try d.loadImage(bits.id, sub.bits);
+        const table = try d.a.dupe(u8, sub.table);
+        errdefer d.a.free(table);
+        const stored = try shared.arena.allocator().create(Subfont);
+        stored.* = .{
+            .bits = bits,
+            .height = draw.Dy(bits.r),
+            .ascent = sub.ascent,
+            .table = table,
+            .name = try d.a.dupe(u8, name),
+            .shared = shared,
+        };
+        shared.remote = .{ .ptr = stored, .release = Subfont.releaseRemote };
+    }
+    const stored: *Subfont = @ptrCast(@alignCast(shared.remote.?.ptr));
+    shared.refs += 1;
+    return stored.*;
+}
+
+/// Installation is weak. Replacing a name does not consume its owner's
+/// reference, and the final release uninstalls the current entry.
+pub fn installSubfont(d: *Display, name: Str, f: *Subfont) !void {
+    if (f.bits.display != d) return error.DifferentDisplays;
+    const shared = if (f.shared) |existing| blk: {
+        existing.path = try existing.arena.allocator().dupe(u8, name);
+        break :blk existing;
+    } else blk: {
+        const entry = try d.a.create(TextFont.LocalFont.Shared);
+        errdefer d.a.destroy(entry);
+        entry.* = .{ .arena = .init(d.a), .path = "", .scale = 1, .cache = null, .sub = undefined };
+        errdefer entry.arena.deinit();
+        const a = entry.arena.allocator();
+        entry.path = try a.dupe(u8, name);
+        const pixels = try mem.Image.init(a, f.bits.r, f.bits.chan);
+        try d.unloadImage(f.bits.id, pixels);
+        entry.sub = .{ .bits = pixels, .table = f.table, .ascent = f.ascent };
+        const stored = try a.create(Subfont);
+        f.shared = entry;
+        stored.* = f.*;
+        entry.remote = .{ .ptr = stored, .release = Subfont.releaseRemote };
+        break :blk entry;
+    };
+    d.subfont_cache.clear();
+    shared.cache = &d.subfont_cache;
+    d.subfont_cache.last = shared;
+}
+
+pub fn uninstallSubfont(d: *Display, f: Subfont) void {
+    if (f.shared != null and d.subfont_cache.last == f.shared) d.subfont_cache.clear();
+}
+
 // When a caller has already read the bitmap, ownership passes to the
 // returned subfont only after its metrics have been read successfully.
 pub fn readSubfont(d: *Display, in: *Io.Reader, bitmap: ?Image) !Subfont {
+    return d.readNamedSubfont(null, in, bitmap);
+}
+
+pub fn readNamedSubfont(d: *Display, name: ?Str, in: *Io.Reader, bitmap: ?Image) !Subfont {
     const bits = bitmap orelse try d.readImage(in);
     if (bits.display != d) return error.DifferentDisplays;
     errdefer if (bitmap == null) bits.free() catch {};
@@ -501,7 +597,7 @@ pub fn readSubfont(d: *Display, in: *Io.Reader, bitmap: ?Image) !Subfont {
     const table = try d.a.alloc(u8, @intCast((n + 1) * 6));
     errdefer d.a.free(table);
     try in.readSliceAll(table);
-    return .{ .bits = bits, .height = number(header[12..24]), .ascent = number(header[24..36]), .table = table };
+    return d.allocSubfont(name, number(header[12..24]), number(header[24..36]), table, bits);
 }
 
 pub fn key(d: *Display) !u32 {

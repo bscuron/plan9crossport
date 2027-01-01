@@ -928,7 +928,43 @@ void descriptors(void) {
         if(buildfont(nil,bad[i],"probe.font"))
             sysfatal("buildfont accepted invalid descriptor %d",i);
 }
+void namedsubfonts(void) {
+    char *key="src/font/lucm/latin1.9";
+    char descriptor[]="15 13\n65 66 65 latin1.9\n";
+    int fd=open("src/font/fixed/4x6.0000",OREAD);
+    Subfont *first=readsubfont(display,key,fd,0);
+    close(fd);
+    fd=open("src/font/fixed/8x13.0000",OREAD);
+    Subfont *second=readsubfont(display,key,fd,0);
+    close(fd);
+    if(!first || !second || first==second)sysfatal("named subfonts: %r");
+    Subfont *ref=lookupsubfont(display,key);
+    if(ref!=first || first->ref!=2 || second->ref!=1)sysfatal("duplicate name");
+    freesubfont(first);
+    Font *built=buildfont(display,descriptor,"src/font/lucm/test.font");
+    if(!built || stringwidth(built,"A")!=4)sysfatal("cache reuse: %r");
+    installsubfont("alias",second);
+    uninstallsubfont(ref);
+    freesubfont(ref);
+    ref=lookupsubfont(display,"alias");
+    if(ref!=second || lookupsubfont(display,key) || stringwidth(built,"B")!=4)
+        sysfatal("replace name");
+    freefont(built);
+    uninstallsubfont(second);
+    if(lookupsubfont(display,"alias"))sysfatal("uninstall");
+    installsubfont("last",ref);
+    freesubfont(second);
+    freesubfont(ref);
+    if(lookupsubfont(display,"last"))sysfatal("final uninstall");
+    built=openfont(display,"src/font/lucm/latin1.9.font");
+    if(!built || stringwidth(built,"A")!=9)sysfatal("named load");
+    ref=lookupsubfont(display,key);
+    freefont(built);
+    if(!ref || ref->info['A'].width!=9)sysfatal("retain file subfont");
+    freesubfont(ref);
+}
 void displayformats(void) {
+    namedsubfonts();
     descriptors();
     char *path=getenv("P9_TEST_VIRTUAL_FONT");
     if(path){

@@ -364,18 +364,21 @@ pub const Font = struct {
 
     // Each loaded range owns a reference. Replacing the display's last
     // cached name preserves the bitmap while any range still uses it.
-    const Shared = struct {
+    pub const Shared = struct {
         arena: std.heap.ArenaAllocator,
         refs: usize = 1,
         path: Str,
         scale: i32,
         sub: Subfont,
         cache: ?*SubfontCache,
+        // Display clients may attach the corresponding server-side image.
+        remote: ?struct { ptr: *anyopaque, release: *const fn (*anyopaque) void } = null,
 
-        fn release(shared: *Shared) void {
+        pub fn release(shared: *Shared) void {
             shared.refs -= 1;
             if (shared.refs != 0) return;
             if (shared.cache) |cache| cache.clear();
+            if (shared.remote) |remote| remote.release(remote.ptr);
             const a = shared.arena.child_allocator;
             shared.arena.deinit();
             a.destroy(shared);
