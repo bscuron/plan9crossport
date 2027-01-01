@@ -395,6 +395,10 @@ const Window = struct {
         const fix = std.mem.startsWith(u8, request, "fix ");
         const variable = std.mem.startsWith(u8, request, "var ");
         const font_path = if (fix or variable) request[4..] else if (eq(request, "fix") or eq(request, "var")) h.defaultFont(eq(request, "fix")) else request;
+        return w.setFontPath(h, font_path, !variable);
+    }
+    fn setFontPath(w: *Window, h: *Host, font_path: Str, fixed: bool) !void {
+        if (font_path.len == 0 or std.mem.indexOfAny(u8, font_path, "\x00\r\n") != null) return error.BadFont;
         if (eq(font_path, h.fonts[0]) or eq(font_path, h.fonts[1])) {
             w.fixed = eq(font_path, h.fonts[1]);
             w.clearFont(h.a);
@@ -412,9 +416,9 @@ const Window = struct {
         custom.name = try custom.face.arena.allocator().dupe(u8, font_path);
         w.clearFont(h.a);
         w.custom = custom;
-        w.fixed = !variable;
+        w.fixed = fixed;
     }
-    fn fontCommand(w: *Window, h: *Host, args: Str) !void {
+    fn fontCommand(w: *Window, h: *Host, args: Str, chord: ?Str) !void {
         // Explicit "fix file" and "var file" forms also change the
         // defaults for later commands and windows. Existing faces stay put.
         var flag: ?bool = null;
@@ -423,10 +427,15 @@ const Window = struct {
         while (fields.next()) |item| {
             if (eq(item, "fix") or eq(item, "var")) flag = eq(item, "fix") else file = item;
         }
-        const fix = flag orelse eq(w.fontName(h), h.defaultFont(false));
-        const request = file orelse if (fix) @as(Str, "fix") else "var";
+        // fontx tokenizes the inline command, then takes the whole
+        // chord as a single flag or file name, including any spaces.
+        if (chord) |item| {
+            if (eq(item, "fix") or eq(item, "var")) flag = eq(item, "fix") else file = item;
+        }
+        const fix = flag orelse (file != null or eq(w.fontName(h), h.defaultFont(false)));
+        const request = file orelse h.defaultFont(fix);
         const saved = if (flag != null and file != null) try h.a.dupe(u8, request) else null;
-        w.setFont(h, request) catch |err| {
+        w.setFontPath(h, request, fix) catch |err| {
             if (saved) |name| h.a.free(name);
             var buf: [256]u8 = undefined;
             try h.warn("can't open font file {s}: {s}\n", .{ request, Host.reason(@errorName(err), &buf) });
@@ -1433,7 +1442,7 @@ const Host = struct {
         w.tag_dot = source.tag_dot;
         w.file_menu = source.file_menu;
         w.menu_state = source.menu_state;
-        if (source.custom) |custom| try w.setFont(h, custom.name) else w.clearFont(h.a);
+        if (source.custom) |custom| try w.setFontPath(h, custom.name, source.fixed) else w.clearFont(h.a);
         w.fixed = source.fixed;
         w.indent = source.indent;
         // A Zerox inherits the face, but starts with the global tab width.
@@ -1493,7 +1502,7 @@ const Host = struct {
             w.dump_id = record.window_id;
             w.column = record.column;
             w.dump_top = record.percent;
-            if (record.font.len != 0) w.setFont(h, record.font) catch |err| {
+            if (record.font.len != 0) w.setFontPath(h, record.font, true) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 w.fixed = true;
             };
@@ -2013,7 +2022,7 @@ const Session = struct {
                     if (saving and w.isdir) continue;
                     w.control(h, line) catch |err| try h.fileWarning(saving, w.tag.items[0..w.name_len], err);
                 } else if (std.mem.startsWith(u8, line, "font ")) {
-                    try w.fontCommand(h, line[5..]);
+                    try w.fontCommand(h, line[5..], null);
                 } else {
                     // Unlike the local Del command, ctl del checks even
                     // when the document has another live view.
@@ -3887,6 +3896,7 @@ const View = struct {
             return;
         }
         if (arg.len == 0 and chord != null and (eq(cmd, "Get") or eq(cmd, "Put") or eq(cmd, "Look"))) return;
+        if (eq(cmd, "Font")) return w.fontCommand(v.host, inline_arg, chord);
         if (arg.len == 0 and v.builtin(cmd)) return v.execute(w, cmd);
         if (eq(cmd, "Get") or eq(cmd, "Put")) {
             const h = v.host;
@@ -3915,7 +3925,6 @@ const View = struct {
         }
         if (eq(cmd, "Edit")) return v.submitLocal(w, .edit, arg);
         if (eq(cmd, "Look")) return v.lookCommand(w, arg);
-        if (eq(cmd, "Font")) return w.fontCommand(v.host, arg);
         if (v.builtin(cmd)) return v.execute(w, cmd);
         return v.submitLocal(w, .run, text);
     }
@@ -4007,7 +4016,7 @@ const View = struct {
         if (eq(cmd, "Get")) return w.control(v.host, "get") catch |err| {
             try w.failedGet(v.host, w.tag.items[0..w.name_len], err);
         };
-        if (eq(cmd, "Font")) return w.fontCommand(v.host, "");
+        if (eq(cmd, "Font")) return w.fontCommand(v.host, "", null);
         if (eq(cmd, "Del") or eq(cmd, "Delete")) {
             v.closeFile(w, if (w.readers != 0 or eq(cmd, "Delete")) "delete" else "del") catch |err| {
                 if (err != error.Dirty) v.warning = @errorName(err);
@@ -4453,7 +4462,7 @@ const View = struct {
         const cmd = commandWord(needle);
         const argtext = if (eq(cmd, "Look") or eq(cmd, "Kill")) src.text else src.path orelse src.text;
         if (std.mem.findScalar(u8, needle, 0) != null or std.mem.findScalar(u8, argtext, 0) != null) return error.InvalidCommand;
-        for ([_]Str{ "Tab", "Indent", "Look", "Edit", "Incl", "Dump", "Load", "Put", "Get" }) |name| {
+        for ([_]Str{ "Tab", "Indent", "Look", "Edit", "Font", "Incl", "Dump", "Load", "Put", "Get" }) |name| {
             if (eq(cmd, name)) return v.selectedWithArgument(w, needle, .{ .text = argtext, .location = src.location, .source = src.source });
         }
         var line = Io.Writer.Allocating.init(v.host.a);
@@ -8497,7 +8506,7 @@ test "Acme Tab, Indent, ID and Send act on the selected document and view" {
     try t.expectEqual(0, h.active_commands);
 }
 
-test "Acme builtin arguments follow exec.c rather than concatenating selected words" {
+test "Acme builtin arguments follow exec.c precedence" {
     const t = std.testing;
     const a = t.allocator;
     var h = Host{ .a = a, .io = t.io, .user = "test" };
@@ -11326,6 +11335,19 @@ test "Acme file and command warnings identify the file in +Errors and leave the 
     defer a.free(expected);
     try t.expect(std.mem.endsWith(u8, messages.doc.body.items, expected));
     try t.expectEqualStrings("", v.warning);
+}
+
+test "Acme Font takes a chorded name as one path and preserves its inline flag" {
+    const t = std.testing;
+    var h = Host{ .io = t.io, .a = t.allocator, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("current");
+    try v.executeArgument(w, "Font var ignored", .{ .text = "face", .path = "/mnt/font/Fixed/15/font", .location = "" });
+    try t.expectEqualStrings("/mnt/font/Fixed/15/font", h.defaultFont(false));
+    try v.executeArgument(w, "Font fix", .{ .text = "var missing face", .location = "" });
+    try t.expect(std.mem.startsWith(u8, h.get(h.error_window.?).?.doc.body.items, "can't open font file var missing face: "));
+    try t.expectEqualStrings(h.fonts[1], h.defaultFont(true));
 }
 
 test "Acme Font changes the selected face and future body defaults while Zerox resets Tab" {

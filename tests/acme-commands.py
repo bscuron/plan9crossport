@@ -63,4 +63,20 @@ with acme(prefix, options, ["one"], "\n".join(lines) + "\n") as (screen, _, nine
         screen.click(2, 25, 58 + 16*i)
         time.sleep(.2)
     expect(ninep, "2/body", b". .. \nIndent ON\n")
+
+# fontx parses the command words first, then takes the chord as one name.
+lines = ["missing face", "Font fix"]
+with acme(prefix, options, ["one"], "\n".join(lines) + "\n") as (screen, _, ninep):
+    screen.move(16, 58)
+    screen.button(1, True)
+    screen.move(124, 58)
+    screen.button(1, False)
+    expect(ninep, "1/rdsel", b"missing face")
+    screen.move(16, 74)
+    screen.button(2, True)
+    screen.move(88, 74)
+    screen.button(1, True)
+    screen.button(1, False)
+    screen.button(2, False)
+    expect(ninep, "2/body", b"can't open font file missing face: No such file or directory\n")
 print("Acme command arguments, tab widths and warnings passed")

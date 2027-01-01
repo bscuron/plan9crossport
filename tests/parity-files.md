@@ -261,3 +261,8 @@ and CMD-39 probes exposed these differences.
 
 These checks now pass on both editors. The event reply restrictions
 described above still apply.
+
+The same fixture selects `missing face` with button 1 and supplies it
+to `Font fix` with a 2-1 chord. The original editor reports the entire
+file name. The port used to report only `face`. Inline flags and names
+are parsed first, then the chord replaces one flag or one complete name.
