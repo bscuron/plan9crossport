@@ -465,7 +465,10 @@ pub fn run(io: Io, a: Alloc, env: *const Env, name: Str, args: []const [:0]const
     defer stats.deinit();
     try stats.configure();
     var win: window.Window = undefined;
-    const size = try window.openSized(&win, io, a, env, name, "stats", opt.winsize) orelse return 1;
+    const size = try window.openSized(&win, io, a, env, name, "stats", opt.winsize) orelse {
+        std.debug.print("{s}: initdraw: muxrpc: unexpected eof\n", .{name});
+        return 1;
+    };
     defer win.close();
     var screen = try mem.Image.init(a, d.Rect(0, 0, size.w, size.h), d.XRGB32);
     defer screen.deinit();

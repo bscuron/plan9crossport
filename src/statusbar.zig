@@ -162,7 +162,10 @@ pub fn run(io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, na
     var t = Text{};
     var dims: Size = undefined;
     if (!text) {
-        dims = try @import("window.zig").openSized(&v.win, io, a, env, name, "bar", size) orelse return 1;
+        dims = try @import("window.zig").openSized(&v.win, io, a, env, name, "bar", size) orelse {
+            std.debug.print("{s}: initdraw: muxrpc: unexpected eof\n", .{name});
+            return 1;
+        };
     }
     defer if (!text) v.win.close();
     if (!text) v.im = try mem.Image.init(a, d.Rect(0, 0, dims.w, dims.h), d.XRGB32);

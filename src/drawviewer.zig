@@ -43,9 +43,8 @@ const ExitMenu = struct {
 };
 
 pub fn run(io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, comptime interval: ?i32, app: anytype) !u8 {
-    const dims = try window.initialSize(io, a, env);
     var win: window.Window = undefined;
-    try win.openResizable(io, a, env, title, dims.w, dims.h);
+    const dims = try window.openSized(&win, io, a, env, title, title, "") orelse unreachable;
     defer win.close();
     var screen = try mem.Image.init(a, d.Rect(0, 0, dims.w, dims.h), d.XRGB32);
     defer screen.deinit();

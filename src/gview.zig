@@ -9,7 +9,6 @@ const Image = mem.Image;
 const Font = @import("font.zig").Font;
 const window = @import("window.zig");
 const cursor = @import("cursor.zig");
-const Size = @import("imageview.zig").Size;
 const Format = @import("floatfmt.zig").Format;
 const Pt = d.Pt;
 const Point = struct {
@@ -940,7 +939,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, arg
     var log: ?Io.File = null;
     defer if (log) |file| file.close(io);
     var move = false;
-    var size: ?Size = null;
+    var size: Str = "";
     while (args.len != 0 and args[0].len > 1 and args[0][0] == '-') {
         const opt = args[0];
         args = args[1..];
@@ -953,7 +952,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, arg
                     defer args = args[1..];
                     break :blk args[0];
                 };
-                if (flag == 'W') size = Size.parse(arg) catch return usage(name) else {
+                if (flag == 'W') size = arg else {
                     if (log) |file| file.close(io);
                     log = Io.Dir.cwd().createFile(io, arg, .{}) catch null;
                 }
@@ -962,6 +961,12 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, arg
             else => return usage(name),
         };
     }
+    var win: window.Window = undefined;
+    const dims = try window.openSized(&win, io, a, env, name, "gview", size) orelse {
+        std.debug.print("{s}: initdraw\n", .{name});
+        return 1;
+    };
+    defer win.close();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const storage = arena.allocator();
@@ -977,10 +982,6 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, arg
         return 1;
     }
     var v = Viewer{ .graph = graph, .view = graph.fit() };
-    const dims = size orelse try window.initialSize(io, a, env);
-    var win: window.Window = undefined;
-    try win.openResizable(io, a, env, "gview", dims.w, dims.h);
-    defer win.close();
     var s = try Image.init(a, d.Rect(0, 0, dims.w, dims.h), d.XRGB32);
     defer s.deinit();
     var font = try Font.open(io, a, "*default*");

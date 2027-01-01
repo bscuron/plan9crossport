@@ -1188,11 +1188,10 @@ fn usage() u8 {
     return 1;
 }
 
-pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, _: Str, argv: []const [:0]const u8) !u8 {
+pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, argv: []const [:0]const u8) !u8 {
     const window = @import("window.zig");
-    const Size = @import("imageview.zig").Size;
     var args = argv;
-    var size: ?Size = null;
+    var size: Str = "";
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const arg = args[0];
         args = args[1..];
@@ -1204,11 +1203,13 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, _: Str, argv: 
             val = args[0];
             args = args[1..];
         }
-        size = Size.parse(val) catch return usage();
+        size = val;
     }
-    const dims = size orelse try window.initialSize(io, a, env);
     var win: window.Window = undefined;
-    try win.openResizable(io, a, env, "tweak", dims.w, dims.h);
+    const dims = try window.openSized(&win, io, a, env, name, "tweak", size) orelse {
+        std.debug.print("tweak: initdraw failed: muxrpc: unexpected eof\n", .{});
+        return 1;
+    };
     defer win.close();
     try win.enableDevdrawKeys();
     const x11 = switch (@import("builtin").os.tag) {
