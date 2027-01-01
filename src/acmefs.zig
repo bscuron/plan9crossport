@@ -4700,23 +4700,35 @@ const View = struct {
         } else if (selected_click) {
             lo = selection.start;
             hi = selection.end;
-        } else if (lo == hi) {
-            if (w.isdir and !in_tag) {
-                while (lo > 0 and text[lo - 1] != '\n' and text[lo - 1] != '\t') lo -= 1;
-                while (hi < text.len and text[hi] != '\n' and text[hi] != '\t') hi += 1;
-            } else {
-                const candidate = lookupRange(text, lo, true);
-                const include = candidate.start > 0 and candidate.end < text.len and text[candidate.start - 1] == '<' and text[candidate.end] == '>';
-                literal_word = !try v.canLookFile(w, text[candidate.start..candidate.end], include);
-                const r = if (literal_word) lookupRange(text, lo, false) else candidate;
-                lo = r.start;
-                hi = r.end;
+        }
+        var directory_entry = false;
+        if (lookup and w.isdir and !in_tag) {
+            // Keep literal directory cells (including spaces) while they
+            // resolve. Get may not have refreshed a deleted entry yet.
+            var cell = Range{ .start = lo, .end = hi };
+            if (lo == hi) {
+                while (cell.start > 0 and text[cell.start - 1] != '\n' and text[cell.start - 1] != '\t') cell.start -= 1;
+                while (cell.end < text.len and text[cell.end] != '\n' and text[cell.end] != '\t') cell.end += 1;
+            }
+            if (try v.resolvedPath(w, text[cell.start..cell.end], false)) |path| {
+                v.host.a.free(path);
+                directory_entry = true;
+                lo = cell.start;
+                hi = cell.end;
             }
         }
+        if (lookup and lo == hi) {
+            const candidate = lookupRange(text, lo, true);
+            const include = candidate.start > 0 and candidate.end < text.len and text[candidate.start - 1] == '<' and text[candidate.end] == '>';
+            literal_word = !try v.canLookFile(w, text[candidate.start..candidate.end], include);
+            const r = if (literal_word) lookupRange(text, lo, false) else candidate;
+            lo = r.start;
+            hi = r.end;
+        }
         if (hi == lo) return;
-        if (lookup and (!w.isdir or in_tag)) hi = trimUrl(text, .{ .start = lo, .end = hi }).end;
+        if (lookup and !directory_entry) hi = trimUrl(text, .{ .start = lo, .end = hi }).end;
         const needle = text[lo..hi];
-        const bracketed = !w.isdir and lo > 0 and hi < text.len and text[lo - 1] == '<' and text[hi] == '>';
+        const bracketed = !directory_entry and lo > 0 and hi < text.len and text[lo - 1] == '<' and text[hi] == '>';
         const source = if (argument) |arg| try arg.resolve(v) else null;
         defer if (source) |src| src.deinit(v.host.a);
         const argtext = if (source) |src| src.path orelse src.text else "";
@@ -4726,7 +4738,7 @@ const View = struct {
             // client waiting for a missing expansion, argument or location.
             const queued = w.events.items.len;
             errdefer w.events.shrinkRetainingCapacity(queued);
-            const filename = if (lookup and !literal_word) try v.eventFilename(w, needle, w.isdir and !in_tag, bracketed) else null;
+            const filename = if (lookup and !literal_word) try v.eventFilename(w, needle, directory_entry, bracketed) else null;
             defer if (filename) |name| v.host.a.free(name);
             var flags: u8 = if (source != null) 8 else 0;
             if (lookup) {
@@ -4782,7 +4794,7 @@ const View = struct {
         // A click inside a selected tag expression leaves the pointer
         // there so repeated clicks can step through the body matches.
         const jump = !(in_tag and selected_click);
-        if (isUrl(needle) and (!w.isdir or in_tag)) return v.openUrl(w, needle, jump);
+        if (isUrl(needle) and !directory_entry) return v.openUrl(w, needle, jump);
         if (bracketed) {
             if (try v.includePath(w, needle)) |path| {
                 defer v.host.a.free(path);
@@ -4804,8 +4816,8 @@ const View = struct {
                 try v.openReference(address, dir, false);
                 return v.placeLook(jump);
             }
-            if (v.openReference(needle, if (bracketed) cwd else dir, w.isdir and !in_tag)) |_| return v.placeLook(jump) else |err| {
-                if ((w.isdir and !in_tag) or (err != error.FileNotFound and err != error.NotDir)) return err;
+            if (v.openReference(needle, if (bracketed) cwd else dir, directory_entry)) |_| return v.placeLook(jump) else |err| {
+                if (err != error.FileNotFound and err != error.NotDir) return err;
             }
         }
         {
@@ -7498,6 +7510,37 @@ test "Acme button three opens a directory entry, refreshes Get and wraps literal
     try v.look(dir, file.len + 1);
     try t.expect((try v.current()).isdir);
     try t.expect((try v.current()).doc.body.items.len == 0);
+}
+
+test "Acme directory B3 falls back to a word after the listed file disappears" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "old.txt", .data = "file" });
+    const cwd = try std.process.currentPathAlloc(t.io, a);
+    defer a.free(cwd);
+    const path = try std.fs.path.join(a, &.{ cwd, t.TmpDir.parent_dir_path, &tmp.sub_path });
+    defer a.free(path);
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 420, 500), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    try v.openPath(path);
+    const dir = try v.current();
+    dir.readers = 1;
+    try v.look(dir, 1);
+    try t.expect(std.mem.startsWith(u8, dir.events.items, "ML1 1 7 0 \nML0 7 5 "));
+    dir.events.clearRetainingCapacity();
+    try tmp.dir.deleteFile(t.io, "old.txt");
+    try v.look(dir, 1);
+    try t.expectEqualStrings("ML1 1 2 0 \nML0 3 0 3 old\n", dir.events.items);
+    dir.readers = 0;
+    try v.look(dir, 1);
+    try t.expectEqual(dir.id, v.focus);
+    try t.expectEqualStrings("old", dir.doc.body.items[dir.dot.start..dir.dot.end]);
 }
 
 test "Acme directory columns use the font width, preserve spaces and reflow the same snapshot" {
