@@ -15,31 +15,45 @@ const Pixels = struct {
     stride: usize,
     bottom_up: bool,
     masks: [3]u32,
+    legacy_masks: bool = false,
+    runs: ?[]const u16 = null,
     pub fn pixel(p: Pixels, x: usize, y: usize) ![3]i32 {
         const start = (if (p.bottom_up) p.height - y - 1 else y) * p.stride;
-        const row = p.bytes[start..][0..p.stride];
+        const row = if (p.runs == null) p.bytes[start..][0..p.stride] else "";
         if (p.depth <= 8) {
-            const shift: u3 = @intCast(8 - p.depth - x * p.depth % 8);
-            const index = (row[x * p.depth / 8] >> shift) & @as(u8, @intCast((@as(u16, 1) << @intCast(p.depth)) - 1));
+            const index: usize = if (p.runs) |runs| runs[start + x] else blk: {
+                const shift: u3 = @intCast(8 - p.depth - x * p.depth % 8);
+                break :blk (row[x * p.depth / 8] >> shift) & @as(u8, @intCast((@as(u16, 1) << @intCast(p.depth)) - 1));
+            };
+            if (index == skipped) return @splat(0);
             const off = index * p.entry;
             if (off + 3 > p.palette.len) return error.BadPalette;
             return .{ p.palette[off + 2], p.palette[off + 1], p.palette[off] };
         }
         const off = x * (p.depth / 8);
         if (p.depth == 24) return .{ row[off + 2], row[off + 1], row[off] };
-        const v: u32 = if (p.depth == 16) le(u16, row, off) else le(u32, row, off);
+        var v: u32 = if (p.depth == 16) le(u16, row, off) else le(u32, row, off);
+        // load_32 uses c[1] for both the second and high bytes.
+        if (p.legacy_masks and p.depth == 32) v = (v & 0xffffff) | (@as(u32, row[off + 1]) << 24);
         var rgb: [3]i32 = undefined;
         for (p.masks, 0..) |mask, i| {
-            if (mask == 0) return error.BadMask;
+            if (mask == 0) {
+                if (!p.legacy_masks) return error.BadMask;
+                rgb[i] = 0;
+                continue;
+            }
             rgb[i] = @intCast(((v & mask) << @intCast(@clz(mask))) >> 24);
         }
         return rgb;
     }
 };
-fn unroll(a: std.mem.Allocator, src: Str, width: usize, height: usize, depth: u16) ![]u8 {
-    const dst = try a.alloc(u8, try std.math.mul(usize, width, height));
+// RLE skips leave the calloc'd RGB buffer black, independently of
+// palette entry zero. Reserve an index outside the 8-bit palette.
+const skipped = 256;
+fn unroll(a: std.mem.Allocator, src: Str, width: usize, height: usize, depth: u16) ![]u16 {
+    const dst = try a.alloc(u16, try std.math.mul(usize, width, height));
     errdefer a.free(dst);
-    @memset(dst, 0);
+    @memset(dst, skipped);
     var pos: usize = 0;
     var x: usize = 0;
     var y: usize = 0;
@@ -78,6 +92,12 @@ fn unroll(a: std.mem.Allocator, src: Str, width: usize, height: usize, depth: u1
     return dst;
 }
 pub fn read(a: std.mem.Allocator, bytes: Str, opt: ppm.Options) !mem.Image {
+    return decode(a, bytes, opt, false);
+}
+pub fn readCommand(a: std.mem.Allocator, bytes: Str, opt: ppm.Options) !mem.Image {
+    return decode(a, bytes, opt, true);
+}
+fn decode(a: std.mem.Allocator, bytes: Str, opt: ppm.Options, legacy: bool) !mem.Image {
     if (!std.mem.startsWith(u8, bytes, "BM")) return error.BadBitmapMagic;
     if (bytes.len < 26) return error.BadBitmap;
     const offset: usize = le(u32, bytes, 10);
@@ -98,7 +118,11 @@ pub fn read(a: std.mem.Allocator, bytes: Str, opt: ppm.Options) !mem.Image {
     // The pinned LP64 reader seeks to sizeof(Infohdr) + DIB size for
     // indexed colors. Preserve its offset and EOF fill without out-of-bounds reads.
     var colors: [1024]u8 = @splat(255);
-    if (depth < 16) {
+    const bitfields = mode == 3 and (depth == 16 or depth == 32);
+    // For very short bitfield files C seeks past EOF and uses an
+    // uninitialized pixel buffer. Keep the conventional masks there.
+    const legacy_masks = legacy and bitfields and bytes.len >= size + 104 + 12;
+    if (depth < 16 or legacy_masks) {
         const start = @min(bytes.len, size + 104);
         const n = @min(colors.len, bytes.len - start);
         @memcpy(colors[0..n], bytes[start..][0..n]);
@@ -106,29 +130,54 @@ pub fn read(a: std.mem.Allocator, bytes: Str, opt: ppm.Options) !mem.Image {
         p.entry = 4;
     }
     if (depth == 16) p.stride = @as(usize, width) * 2;
-    var decoded: ?[]u8 = null;
-    defer if (decoded) |buf| a.free(buf);
-    switch (mode) {
-        0 => {},
-        1, 2 => {
-            if ((mode == 1 and depth != 8) or (mode == 2 and depth != 4)) return error.BadDepth;
-            decoded = try unroll(a, p.bytes, width, height, depth);
-            p.bytes = decoded.?;
-            p.depth = 8;
-            p.stride = width;
-        },
-        3 => {
-            if (offset < 66 or (depth != 16 and depth != 32)) return error.BadMask;
-            for (&p.masks, 0..) |*mask, i| mask.* = le(u32, bytes, 54 + 4 * i);
-        },
-        else => return error.BadCompression,
-    }
-    if (p.stride > p.bytes.len / height) return error.Truncated;
+    defer if (p.runs) |buf| a.free(buf);
+    if ((mode == 1 and depth == 8) or (mode == 2 and depth == 4)) {
+        p.runs = try unroll(a, p.bytes, width, height, depth);
+        p.stride = width;
+    } else if (legacy_masks) {
+        // The pinned LP64 reader loads masks as B,G,R palette entries.
+        p.legacy_masks = true;
+        for (&p.masks, 0..) |*mask, i| {
+            const at = 4 * (2 - i);
+            mask.* = if (depth == 16) le(u16, &colors, at) else le(u32, &colors, at);
+        }
+    } else if (bitfields) {
+        if (offset < 66) return error.BadMask;
+        for (&p.masks, 0..) |*mask, i| mask.* = le(u32, bytes, 54 + 4 * i);
+    } else if (!legacy and mode != 0) return error.BadCompression;
+    if (p.runs == null and p.stride > p.bytes.len / height) return error.Truncated;
     return ppm.convert(a, width, height, false, opt, p);
 }
 test "RLE4 absolute, alternating and row padding" {
     const a = std.testing.allocator;
     const raw = try unroll(a, &.{ 0, 5, 0x12, 0x34, 0x50, 0, 0, 0, 5, 0x67, 0, 1 }, 5, 2, 4);
     defer a.free(raw);
-    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6, 7, 6, 7, 6 }, raw);
+    try std.testing.expectEqualSlices(u16, &.{ 1, 2, 3, 4, 5, 6, 7, 6, 7, 6 }, raw);
+}
+
+test "BMP skips leave black rather than palette entry zero" {
+    const a = std.testing.allocator;
+    const raw = try unroll(a, &.{ 1, 0, 0, 2, 1, 0, 1, 255, 0, 1 }, 4, 1, 8);
+    defer a.free(raw);
+    try std.testing.expectEqualSlices(u16, &.{ 0, skipped, 255, skipped }, raw);
+}
+
+test "BMP short bitfields keep standard masks" {
+    const a = std.testing.allocator;
+    var bytes: [70]u8 = @splat(0);
+    @memcpy(bytes[0..2], "BM");
+    bytes[10] = 66;
+    bytes[14] = 40;
+    bytes[18] = 1;
+    bytes[22] = 1;
+    bytes[26] = 1;
+    bytes[28] = 32;
+    bytes[30] = 3;
+    bytes[56] = 255;
+    bytes[59] = 255;
+    bytes[62] = 255;
+    @memcpy(bytes[66..70], "abcd");
+    var im = try readCommand(a, &bytes, .{ .chan = @import("draw.zig").RGB24 });
+    defer im.deinit();
+    try std.testing.expectEqualSlices(u8, "abc", im.data);
 }
