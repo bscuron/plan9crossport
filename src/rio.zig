@@ -672,7 +672,10 @@ const Manager = struct {
         }
         const g = try m.q.dimensions(id);
         const border = X.half(&g, 20);
-        const thickness: u32 = if (X.half(&g, 16) >= m.w.root_width and X.half(&g, 18) >= m.w.root_height) 0 else m.frame.thickness;
+        // manage.c always creates a frame with BORDER on first map.
+        // Only ConfigureRequest suppresses it for screen-sized windows.
+        // A withdrawn client reuses its old frame on remap.
+        const thickness: u32 = if (prior != null and prior.?.outer == null) 0 else m.frame.thickness;
         const frame: i32 = @intCast(thickness);
         var x = X.signed(&g, 12);
         var y = X.signed(&g, 14);
@@ -683,7 +686,7 @@ const Manager = struct {
             x = c.origin.x + offset;
             y = c.origin.y + offset;
         }
-        if (place and x == 0 and y == 0 and frame != 0 and placement == null) {
+        if (place and x == 0 and y == 0 and placement == null) {
             x = 20 * m.placement_state.cascade + frame;
             y = x;
             m.placement_state.cascade = @mod(m.placement_state.cascade + 1, 10);
@@ -735,7 +738,7 @@ const Manager = struct {
         }
         if (resize.terminal) {
             const rect = placement orelse X.Rect{ .x = x - frame, .y = y - frame, .width = X.half(&g, 16), .height = X.half(&g, 18) };
-            try m.sendConfig(id, rect, if (placement != null) m.frame.thickness else frame);
+            try m.sendConfig(id, rect, frame);
         }
     }
     fn forget(m: *Manager, id: u32, unmap: bool) !void {

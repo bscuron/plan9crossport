@@ -208,6 +208,12 @@ reference was plan9port at `5eb5c9fa`.
   reference had no border and restored its frame when the client
   returned to 360×230 at (159,233). The hints test covers these three
   findings on both managers.
+* The `large` case in `tests/rio-hints.py` compares first map with a
+  later ConfigureRequest. C initially framed both 1280×800 and 1340×840
+  clients on a 1280×800 screen. Zig previously omitted the frame and
+  skipped cascade placement. Both now position successive origin
+  windows at (4,4) and (24,24), preserve an explicit (210,110) and
+  remove the frame after a client requests the same size while mapped.
 
 Running `tests/rio-reference.py` with original 9term clients found
 that a right click in the active terminal opened the Zig manager's
