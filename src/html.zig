@@ -3,7 +3,7 @@
 const std = @import("std");
 const utf = @import("utf.zig");
 const Str = []const u8;
-const whitespace = " \t\r\n\x0c";
+const whitespace = " \t\r\n\x0b\x0c";
 
 pub const Item = struct {
     kind: enum { text, start, end },
@@ -39,7 +39,7 @@ pub const Item = struct {
     // The document arena holds decoded values so every consumer sees
     // the same text, including numeric and enumerated attribute readers.
     pub fn decodeAttributes(item: Item, arena: std.mem.Allocator) !Item {
-        if (std.mem.findAny(u8, item.attrs, "&\t\r\n") == null) return item;
+        if (std.mem.findAny(u8, item.attrs, "&\t\r\n\x00") == null) return item;
         var entries: std.ArrayList(Attributes.Entry) = .empty;
         var it = item.attributes();
         while (it.next()) |entry| {
@@ -289,7 +289,9 @@ fn source(a: std.mem.Allocator, s: Str, encoding: Encoding, markup: bool) !Str {
     while (nextRune(&input, encoding)) |r| {
         const skip = cr and r == '\n';
         cr = !markup and r == '\r';
-        if (skip or (r < ' ' and !std.ascii.isWhitespace(@intCast(r)))) continue;
+        // getdata discards controls only after tag and entity recognition.
+        // gettag preserves them in attribute values.
+        if (skip or (!markup and r < ' ' and !std.ascii.isWhitespace(@intCast(r)))) continue;
         try utf.write(&result.writer, if (cr) '\n' else r);
     }
     return result.toOwnedSlice();
@@ -482,7 +484,13 @@ fn decodeToken(a: std.mem.Allocator, s: Str, kind: enum { data, final_data, attr
     var result = std.Io.Writer.Allocating.init(a);
     errdefer result.deinit();
     var input = s;
-    while (std.mem.findAny(u8, input, if (attr) "&\r\n\t" else "&\r")) |index| {
+    while (input.len != 0) {
+        const index = for (input, 0..) |byte, i| {
+            if (byte == '&' or byte == '\r') break i;
+            if (attr) {
+                if (byte == 0 or byte == '\n' or byte == '\t') break i;
+            } else if (byte < ' ' and !std.ascii.isWhitespace(byte)) break i;
+        } else break;
         try result.writer.writeAll(input[0..index]);
         const c = input[index];
         input = input[index + 1 ..];
@@ -493,8 +501,9 @@ fn decodeToken(a: std.mem.Allocator, s: Str, kind: enum { data, final_data, attr
                 input = input[e.size..];
             } else try result.writer.writeByte('&');
         } else if (attr) {
+            if (c == 0) return result.toOwnedSlice();
             if (c != '\r') try result.writer.writeByte(' ');
-        } else if (!std.mem.startsWith(u8, input, "\n")) try result.writer.writeByte('\n');
+        } else if (c == '\r' and !std.mem.startsWith(u8, input, "\n")) try result.writer.writeByte('\n');
     }
     try result.writer.writeAll(input);
     return result.toOwnedSlice();
@@ -781,4 +790,22 @@ test "libhtml image list shares layout items for inline, floating, form and back
     try t.expect(try validitems(&output.writer, doc.items));
     button.item.?.width = 10000;
     try t.expect(!try validitems(&output.writer, doc.items));
+}
+
+test "libhtml filters literal controls in data after recognizing markup and entities" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<b\x01r>x&amp\x01;A&#\x0165;B\x01C\r\x01\n" ++
+        "<img alt='a\x01b' src='a\x00b'><img src=c\x01d><img src\x0b=\x0bx>", "doc", .utf8);
+    defer doc.deinit();
+    const text = doc.items.?.data.text;
+    try t.expectEqual(12, text.fnt);
+    try t.expectEqualStrings("x&;A65;BC ", text.s);
+    const first = doc.items.?.next.?;
+    try t.expectEqualStrings("a\x01b", first.data.image.altrep.?);
+    try t.expectEqualStrings("a", first.data.image.imsrc);
+    try t.expectEqualStrings("c\x01d", first.next.?.data.image.imsrc);
+    try t.expectEqualStrings("x", first.next.?.next.?.data.image.imsrc);
+    const decoded = try decode(t.allocator, "\r\x01\n&#1;", .utf8);
+    defer t.allocator.free(decoded);
+    try t.expectEqualStrings("\n\n\x01", decoded);
 }
