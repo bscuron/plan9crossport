@@ -11117,6 +11117,38 @@ test "Acme Edit failed grouped reads retain prior reports and roll back tag and 
     try t.expect(!w.doc.dirty);
 }
 
+test "Acme Edit quoted group addresses supply rune ranges to each calling window" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    var windows: [3]*Window = undefined;
+    inline for (.{ "first", "second", "template" }, .{ "abc!\n", "🌟λβ?\n", "Ω\nz\nlong\n" }, 0..) |name, body, i| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = body });
+        const path = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, name });
+        defer t.allocator.free(path);
+        windows[i] = try h.create(path);
+        try windows[i].getFile(&h);
+    }
+    const first = windows[0];
+    const second = windows[1];
+    const template = windows[2];
+    try v.editCommand(first, "\"template$\"2p");
+    const log = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("z\n", log.doc.body.items);
+    const old = template.dot;
+    try v.editCommand(first, "X/first$|second$/ \"template$\"2{p\n.p\n}");
+    try t.expectEqualStrings("z\nc!c!β?β?", log.doc.body.items);
+    try t.expectEqualStrings("c!", first.doc.body.items[first.dot.start..first.dot.end]);
+    try t.expectEqualStrings("β?", second.doc.body.items[second.dot.start..second.dot.end]);
+    try t.expectEqual(old, template.dot);
+    try v.editCommand(first, "\"template$\"3{p\n}");
+    try t.expect(std.mem.endsWith(u8, log.doc.body.items, "Edit: dot extends past end of buffer during { command\n"));
+    for (windows) |win| try t.expectEqual(0, win.doc.revision);
+}
+
 test "Acme Edit quoted addresses keep the initiating file current across grouped changes" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});

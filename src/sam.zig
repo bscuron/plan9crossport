@@ -675,6 +675,17 @@ const Editor = struct {
             try group.stage(selected);
             const old = selected.dot;
             const addr = try selected.addressFrom(&p, old, e);
+            // In Acme cmdexec, { takes the addressed rune range but
+            // executes its members in the caller's text. Byte offsets
+            // cannot be shared between files with different UTF-8 widths.
+            if (e.acme_edit and selected != e and p.peek() == '{') {
+                if (p.s.len == 1) return;
+                const range = addr orelse old;
+                const lo = runeCount(selected.text[0..range.start]);
+                const hi = lo + runeCount(selected.text[range.start..range.end]);
+                if (hi > runeCount(e.text)) return e.acmeError("dot extends past end of buffer during {{ command", .{});
+                return e.executeAt(group, p, initial, depth, span(offset(e.text, lo), offset(e.text, hi)));
+            }
             // Acme cmdexec changes the target of this command only.
             // Its global curtext (the dot in a filename match) stays put.
             if (!e.acme_edit and !group.file_loop) menu.current = selected;
