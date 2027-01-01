@@ -96,20 +96,20 @@ const Stamp = @import("metadata.zig").Stamp;
 // require confirmation. Keep a digest with the metadata across renames.
 const DiskState = struct {
     stamp: Stamp,
-    digest: ?[32]u8,
+    contents: ?struct { size: u64, digest: [32]u8 },
 
     fn init(stamp: Stamp, bytes: Str) DiskState {
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-        return .{ .stamp = stamp, .digest = digest };
+        return .{ .stamp = stamp, .contents = .{ .size = bytes.len, .digest = digest } };
     }
 
     fn sameContents(state: DiskState, h: *Host, name: Str, now: Stamp) bool {
-        const original = state.digest orelse return false;
-        if (now.size != state.stamp.size) return false;
+        const original = state.contents orelse return false;
+        if (now.size != original.size) return false;
         const bytes = Io.Dir.cwd().readFileAlloc(h.io, name, h.a, .limited64(now.size +| 1)) catch return false;
         defer h.a.free(bytes);
-        return std.mem.eql(u8, &original, &DiskState.init(now, bytes).digest.?);
+        return std.mem.eql(u8, &original.digest, &DiskState.init(now, bytes).contents.?.digest);
     }
 };
 
@@ -790,7 +790,6 @@ const Window = struct {
     }
 
     fn putFile(w: *Window, h: *Host) !void {
-        if (h.editor) |v| v.commitTyping(w, h.event_origin);
         return w.saveFile(h, try w.path(), false);
     }
     fn trimSpaces(w: *Window, h: *Host) !void {
@@ -811,6 +810,22 @@ const Window = struct {
             pos = std.mem.findScalarLast(u8, w.doc.body.items[0..start], '\n') orelse break;
         }
     }
+    fn checkPut(w: *Window, h: *Host, name: Str, now: Stamp) !void {
+        const prev = w.doc.stamp;
+        if (prev) |old| {
+            if (std.meta.eql(old.stamp, now) or old.sameContents(h, name, now)) return;
+        }
+        // A refusal acknowledges this version only. Keep the contents of
+        // the last read or save in case the original file is restored.
+        const contents = if (prev) |old| old.contents else null;
+        w.doc.stamp = .{ .stamp = now, .contents = contents };
+        if (contents == null) {
+            try h.warn("{s} not written; file already exists\n", .{name});
+            return error.PathAlreadyExists;
+        }
+        try h.warn("{s} modified since last read\n", .{name});
+        return error.FileChanged;
+    }
     fn saveFile(w: *Window, h: *Host, name: Str, automatic: bool) !void {
         if (h.selfMount(name)) return error.SelfMount;
         const same = eq(name, w.tag.items[0..w.name_len]);
@@ -819,21 +834,10 @@ const Window = struct {
             try h.warn("no auto-Put of {s}: No such file or directory\n", .{name});
             return;
         }
+        if (h.editor) |v| v.commitTyping(w, h.event_origin);
         if (w.indent orelse h.autoindent) try w.trimSpaces(h);
-        if (same) if (disk) |now| {
-            const prev = w.doc.stamp;
-            if (prev == null or (!std.meta.eql(prev.?.stamp, now) and !prev.?.sameContents(h, name, now))) {
-                // A repeated Put acknowledges just this version. Stamp.save
-                // rechecks the opened handle before writing any bytes.
-                w.doc.stamp = .{ .stamp = now, .digest = null };
-                if (prev == null) {
-                    try h.warn("{s} not written; file already exists\n", .{name});
-                    return error.PathAlreadyExists;
-                }
-                try h.warn("{s} modified since last read\n", .{name});
-                return error.FileChanged;
-            }
-        };
+        defer h.logWindow(w, "put");
+        if (same) if (disk) |now| try w.checkPut(h, name, now);
         const saved = try Stamp.save(h.io, name, disk, w.doc.body.items);
         if (same) {
             w.doc.stamp = .init(saved, w.doc.body.items);
@@ -841,7 +845,6 @@ const Window = struct {
             w.doc.dirty = false;
             w.doc.saved_revision = w.doc.revision;
         }
-        h.logWindow(w, "put");
     }
     fn ctl(w: *Window, h: *Host, out: *Io.Writer, verbose: bool) !void {
         try w.syncMenu(h);
@@ -3853,7 +3856,8 @@ const View = struct {
             defer seen.deinit(v.host.a);
             for (0..v.host.windows.items.len) |i| {
                 const other = v.host.windows.items[i];
-                if (other.deleted or other.name_len == 0 or other.readers != 0 or !other.modified()) continue;
+                if (other.deleted or other.name_len == 0 or other.readers != 0 or other.isdir or other.scratch()) continue;
+                if (!other.doc.dirty and !v.hasTyping(other)) continue;
                 if ((try seen.getOrPut(v.host.a, other.doc)).found_existing) continue;
                 other.saveFile(v.host, try other.path(), true) catch |err| {
                     try v.host.fileWarning(true, other.tag.items[0..other.name_len], err);
@@ -4824,7 +4828,8 @@ const View = struct {
         if (same and whole) return w.putFile(h);
         // An explicit export may replace an existing file. Recheck its
         // identity on the open handle, as for Put with a filename.
-        const expected = if (!same) Stamp.get(h.io, path) else if (w.doc.stamp) |old| old.stamp else null;
+        const expected = Stamp.get(h.io, path);
+        if (same) if (expected) |now| try w.checkPut(h, path, now);
         const stamp = try Stamp.save(h.io, path, expected, w.doc.body.items[where.start..where.end]);
         if (w.name_len == 0) try w.changeName(h, path);
         if (eq(w.tag.items[0..w.name_len], path)) {
@@ -9547,6 +9552,64 @@ test "Put confirms only the last observed disk version, accepts touches and recr
     try tmp.dir.deleteFile(t.io, "file");
     try w.putFile(&h);
     try t.expectEqualStrings("local!", try tmp.dir.readFile(t.io, "file", &buf));
+}
+
+test "Put remembers unread files and the original contents across warnings" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "file" });
+    defer a.free(path);
+    const w = try h.create(path);
+    try w.write(&h, .body, "local");
+    h.log_readers = 1;
+    for ([_]Str{ "one", "another" }) |bytes| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = bytes });
+        try t.expectError(error.PathAlreadyExists, w.putFile(&h));
+        try t.expect(std.mem.startsWith(u8, h.log_entries.items[h.log_entries.items.len - 1].text, "1 put "));
+    }
+    try w.putFile(&h);
+    try w.write(&h, .body, "!");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "changed" });
+    try t.expectError(error.FileChanged, w.putFile(&h));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "local" });
+    try w.putFile(&h);
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("local!", try tmp.dir.readFile(t.io, "file", &buf));
+
+    const part = Range{ .start = 0, .end = 2 };
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "external" });
+    try t.expectError(error.FileChanged, View.writeEdit(&h, w, part, path));
+    try t.expectEqualStrings("external", try tmp.dir.readFile(t.io, "file", &buf));
+    try View.writeEdit(&h, w, part, path);
+    try t.expectEqualStrings("lo", try tmp.dir.readFile(t.io, "file", &buf));
+}
+
+test "Putall commits pending typing even before the dirty flag is set" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "file" });
+    defer a.free(path);
+    const w = try h.create(path);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "disk" });
+    try w.getFile(&h);
+    try w.write(&h, .body, "!");
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    h.editor = &v;
+    defer h.editor = null;
+    w.doc.dirty = false;
+    v.typed = .{ .id = w.id, .generation = w.doc.generation, .tag = false, .header = null, .span = .{ .start = 4, .end = 5 }, .len = 5 };
+    try v.execute(w, "Putall");
+    try t.expect(!v.hasTyping(w));
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("disk!", try tmp.dir.readFile(t.io, "file", &buf));
 }
 
 test "Putall skips absent, guide and event-client files and cannot acknowledge its own warning" {
