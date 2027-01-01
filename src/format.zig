@@ -183,7 +183,7 @@ pub const Spec = struct {
             }
             try group.insert(&buf, &pos);
             pos -= 1;
-            buf[pos] = digits[v % base];
+            buf[pos] = digits[@intCast(v % base)];
         }
         const zero = s.zero and !s.field.left and s.field.precision == null;
         const prefix: Str = if (hex) (if (s.verb == 'X') "0X" else "0x") else if (oct and buf[pos] != '0' and (s.field.precision orelse 0) <= buf.len - pos - group.excess) "0" else "";

@@ -293,7 +293,7 @@ test "local Fossil transaction reopens nested data and retains the old root on i
     try save(a, try fs.Image.open(disk), &nodes, 6);
     const im = try fs.Image.open(disk);
     try t.expectEqual(6, im.super.qid);
-    try payload.resize(a, disk.size);
+    try payload.resize(a, @intCast(disk.size));
     try t.expectError(error.NoSpaceLeft, save(a, im, &nodes, 7));
     const r = fs.Reader{ .image = try fs.Image.open(disk) };
     var scratch: [512]u8 = undefined;

@@ -138,7 +138,7 @@ pub fn mptoa(a: Alloc, n: mpint, base: u8) ![]u8 {
         for (0..padded / 5) |i| {
             var group = std.mem.readInt(u40, buf[i * 5 ..][0..5], .big);
             for (0..8) |j| {
-                out[start + i * 8 + 7 - j] = base32[group & 31];
+                out[start + i * 8 + 7 - j] = base32[@intCast(group & 31)];
                 group >>= 5;
             }
         }

@@ -426,7 +426,7 @@ test "High Sierra descriptor and flag offsets" {
     const e = image.entries.items[1];
     try t.expectEqualStrings("test", e.stat.name);
     try t.expectEqualStrings("sierra", e.stat.gid);
-    try t.expectEqualStrings("xyz", data[e.offset..][0..e.stat.length]);
+    try t.expectEqualStrings("xyz", data[@intCast(e.offset)..][0..@intCast(e.stat.length)]);
 }
 
 test "interleaved ISO partial reads span multiple gaps" {

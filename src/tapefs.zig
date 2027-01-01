@@ -333,7 +333,7 @@ test "tapefs cpio payload offset and nested path" {
     try t.expectEqual(1, file.parent);
     try t.expectEqualStrings("f", file.stat.name);
     try t.expectEqualStrings("ben", file.stat.uid);
-    try t.expectEqualStrings("xyz", data[file.offset..]);
+    try t.expectEqualStrings("xyz", data[@intCast(file.offset)..]);
 }
 
 test "tap and tp tapes use PDP-11 words and sector offsets" {
