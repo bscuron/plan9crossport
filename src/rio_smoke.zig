@@ -786,8 +786,20 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool, startup: ?
             Sleep(100);
             mouse_event(0x800, 0, 0, @bitCast(@as(i32, -120)), 0);
             Sleep(100);
-            mouse_event(order[2], 0, 0, 0, 0);
+            {
+                defer mouse_event(order[2], 0, 0, 0, 0);
+                if (order[0] == 4) {
+                    // With button 3 still down, pressing button 1 again
+                    // over the inactive client must not activate it.
+                    try moveTo(buttons[0], 220, 350);
+                    mouse_event(2, 0, 0, 0, 0);
+                    mouse_event(4, 0, 0, 0, 0);
+                    Sleep(150);
+                }
+                try expectFocus(top[1], "held border chord");
+            }
             Sleep(200);
+            try expectFocus(top[1], "cancelled border chord");
             if (GetPropW(top[1], leaked_button) != null) return error.LiveChordLeaked;
             for (top, before) |h, box| try expectBox(h, box);
         }
