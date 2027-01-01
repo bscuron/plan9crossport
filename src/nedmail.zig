@@ -5,6 +5,7 @@ const Str = []const u8;
 const Alloc = std.mem.Allocator;
 const Env = std.process.Environ.Map;
 const mailbox = @import("mailbox.zig");
+const snprint = @import("format.zig").snprint;
 const client = @import("client.zig");
 const plumb = @import("plumb.zig");
 const mail = @import("mail.zig");
@@ -382,7 +383,11 @@ fn dateField(io: Io, zone: ?Str, now: i64, date: Str, buf: *[96]u8) !Str {
     const calendar = @import("calendar.zig");
     var it = std.mem.tokenizeAny(u8, date[0..@min(63, date.len)], " \t\r\n");
     var f: [6]Str = undefined;
-    for (&f) |*field| field.* = it.next() orelse return utf8Prefix(date, 10);
+    for (&f) |*field| field.* = it.next() orelse {
+        // cracktime limits an unrecognized date to a 16-byte buffer.
+        const n = try snprint(buf[0..16], "%10.10s", &.{.{ .str = date }});
+        return buf[0..n];
+    };
     const rfc = std.mem.findScalar(u8, f[0], ',') != null and std.mem.findScalar(u8, f[4], ':') != null;
     if (!rfc and std.mem.findScalar(u8, f[3], ':') == null) {
         const local = calendar.localtime(io, zone, now);
@@ -420,36 +425,38 @@ fn utf8Prefix(text: Str, limit: usize) Str {
 fn summary(r: *Reader, out: *Io.Writer, label: Str, m: *const Message) !void {
     const sender = try Sender.read(r.a, m);
     const size = m.raw.len - m.unixheader.len;
-    var buf = Io.Writer.Allocating.init(r.a);
-    defer buf.deinit();
-    const line = &buf.writer;
+    // Both hcmd and summary searches use the same 256-byte C buffer.
+    var buf: [256]u8 = undefined;
     if (sender.from.len == 0) {
-        try line.print("{s:<3}    {s} {d:>6}  {s}", .{ label, m.mime, size, m.filename });
-    } else {
-        var date_buf: [96]u8 = undefined;
-        const zone = if (r.save) |s| s.env.get("timezone") else null;
-        const date = try dateField(r.io, zone, Io.Timestamp.now(r.io, .real).toSeconds(), sender.date, &date_buf);
-        try line.print("{s:<3} {c}{c}{c} {d:>6}  {s:>11} {s}", .{
-            label,                                                    if (m.parts.items.len > 0) @as(u8, 'H') else ' ',
-            if (r.deleted.contains(m.raw.ptr)) @as(u8, 'd') else ' ', if (r.stored.contains(m)) @as(u8, 's') else ' ',
-            size,                                                     utf8Prefix(date, 11),
-            sender.from,
+        const n = try snprint(&buf, "%-3s    %s %6d  %s", &.{
+            .{ .str = label }, .{ .str = m.mime }, .{ .uint = size }, .{ .str = m.filename },
         });
-        if (m.field("subject").len != 0) {
-            if (r.longest_from == 0) {
-                r.longest_from = 12;
-                for (r.messages) |*msg| {
-                    const addr = try Sender.read(r.a, msg);
-                    r.longest_from = @max(r.longest_from, addr.from.len);
-                }
-            }
-            const width = std.unicode.utf8CountCodepoints(sender.from) catch sender.from.len;
-            try line.splatByteAll(' ', (@min(r.longest_from, 255) -| width) + 1);
-            try line.writeAll(utf8Prefix(std.mem.trimStart(u8, m.field("subject"), " "), 50));
-        }
+        return out.writeAll(buf[0..n]);
     }
-    // Both hcmd and summary searches use a 256-byte C buffer.
-    try out.writeAll(utf8Prefix(buf.written(), 255));
+    var date_buf: [96]u8 = undefined;
+    const zone = if (r.save) |s| s.env.get("timezone") else null;
+    const date = try dateField(r.io, zone, Io.Timestamp.now(r.io, .real).toSeconds(), sender.date, &date_buf);
+    var n = try snprint(&buf, "%-3s %c%c%c %6d  %11.11s ", &.{
+        .{ .str = label },
+        .{ .int = if (m.parts.items.len > 0) 'H' else ' ' },
+        .{ .int = if (r.deleted.contains(m.raw.ptr)) 'd' else ' ' },
+        .{ .int = if (r.stored.contains(m)) 's' else ' ' },
+        .{ .uint = size },
+        .{ .str = date },
+    });
+    const subject = m.field("subject");
+    if (subject.len == 0) {
+        n += try snprint(buf[n..], "%s", &.{.{ .str = sender.from }});
+    } else {
+        // dir2message measures top-level addresses in bytes. The fmt
+        // field width and precision both count runes, including on parts.
+        const width = try r.senderWidth();
+        const trimmed = std.mem.trimStart(u8, subject, " ");
+        n += try snprint(buf[n..], "%-*.*s %s", &.{
+            .{ .uint = width }, .{ .uint = width }, .{ .str = sender.from }, .{ .str = trimmed[0..@min(trimmed.len, 50)] },
+        });
+    }
+    try out.writeAll(buf[0..n]);
 }
 
 fn displayable(m: *const Message) bool {
@@ -689,6 +696,18 @@ const Reader = struct {
         try part.display(r.a, &loc.items[loc.id - 1], r.out, finish_line);
     }
 
+    fn senderWidth(r: *Reader) !usize {
+        if (r.longest_from == 0) {
+            var width: usize = 12;
+            for (r.messages) |*msg| {
+                const addr = try Sender.read(r.a, msg);
+                width = @max(width, addr.from.len);
+            }
+            r.longest_from = width;
+        }
+        return r.longest_from;
+    }
+
     fn incorporate(r: *Reader, loc: Location) !void {
         r.cur = loc;
         const save = r.save orelse return;
@@ -782,6 +801,8 @@ const Reader = struct {
         if (count == 0) return;
         const save = r.save orelse return error.InvalidMailbox;
         const old = r.messages;
+        // flushdeleted renumbers messages without recomputing longestfrom.
+        _ = try r.senderWidth();
         const next = try save.gpa.alloc(Message, old.len - count);
         var cur = r.cur;
         const selected = if (cur.depth == 0) cur.id else cur.parents[0];
@@ -1416,6 +1437,38 @@ test "nedmail h aligns sender columns and searches the displayed date and subjec
         "2           20   Wed Jan 2  someone@example.com text\n" ++
         "3           20   1/09  2006 Élodie              test\n" ++
         "4           16   9/07  2017 alice\n1\n", out.written());
+}
+
+test "nedmail h limits nested senders by runes only when a subject follows" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const envelope = "From alice Wed\n";
+    var letter = Message{ .raw = envelope ++ "abc", .unixheader = envelope };
+    try letter.fields.put(a, "subject", "intro");
+    try letter.parts.append(a, .{ .raw = "abcde" });
+    const part = &letter.parts.items[0];
+    try part.fields.put(a, "from", "Élodie@example.invalid");
+    try part.fields.put(a, "date", "März");
+    try part.fields.put(a, "subject", "attached");
+    var out = Io.Writer.Allocating.init(a);
+    const messages = &[_]Message{letter};
+    var reader = Reader{ .io = t.io, .messages = messages, .cur = .{ .items = messages }, .out = &out.writer, .a = a };
+    try t.expect(try reader.command("1h"));
+    try t.expect(try reader.command("1.1h"));
+    try part.fields.put(a, "subject", "");
+    try t.expect(try reader.command("1.1h"));
+    try part.fields.put(a, "subject", "attached");
+    reader.longest_from = 17;
+    try t.expect(try reader.command("1.1h"));
+    try part.fields.put(a, "date", "éééééééééé");
+    try t.expect(try reader.command("1.1h"));
+    try t.expectEqualStrings("1   H        3          Wed alice        intro\n" ++
+        "1.1          5         März Élodie@examp attached\n" ++
+        "1.1          5         März Élodie@example.invalid\n" ++
+        "1.1          5         März Élodie@example.in attached\n" ++
+        "1.1          5      ééééééé Élodie@example.in attached\n", out.written());
 }
 
 test "nedmail incorporation retains selected and stored letters through repeated prepends" {
