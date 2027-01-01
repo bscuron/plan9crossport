@@ -641,16 +641,29 @@ const Window = struct {
         w.edit_busy = false;
     }
 
+    fn tagPosition(pos: usize, lo: usize, hi: usize, len: usize) usize {
+        // textdelete collapses positions through hi onto lo. textinsert
+        // shifts only those strictly beyond the insertion point.
+        if (pos <= lo) return pos;
+        return if (pos <= hi) lo else pos - hi + lo + len;
+    }
     fn moveTagPositions(w: *Window, lo: usize, hi: usize, len: usize) void {
         for ([_]*usize{ &w.tag_origin, &w.tag_last_input }) |pos| {
-            if (pos.* > lo) pos.* = if (pos.* < hi) lo else pos.* - hi + lo + len;
+            pos.* = tagPosition(pos.*, lo, hi, len);
         }
     }
-    fn movePrefix(w: *Window, old: usize, new: usize) void {
-        w.moveTagPositions(0, old, new);
-        inline for (.{ "start", "end" }) |field| {
-            const pos = &@field(w.tag_dot, field);
-            pos.* = if (pos.* >= old) pos.* - old + new else 0;
+    fn rewriteTag(w: *Window, h: ?*Host, lo: usize, hi: usize, len: usize, menu: bool) void {
+        w.moveTagPositions(lo, hi, len);
+        // winsettag1 explicitly preserves a selection starting just
+        // after the bar, even if textdelete moved it to the common prefix.
+        const suffix = menu and w.tag_dot.start >= hi;
+        for ([_]*usize{ &w.tag_dot.start, &w.tag_dot.end }) |pos| {
+            pos.* = if (suffix) pos.* - hi + lo + len else tagPosition(pos.*, lo, hi, len);
+        }
+        const v = (h orelse return).editor orelse return;
+        if (v.focus != w.id or !v.tagging or v.header != null or v.prompt != .none) return;
+        for ([_]*usize{ &v.cursor, &v.tag_anchor }) |pos| {
+            pos.* = if (suffix and pos.* >= hi) pos.* - hi + lo + len else tagPosition(pos.*, lo, hi, len);
         }
     }
     fn rename(w: *Window, a: Alloc, name: Str) !void {
@@ -673,7 +686,7 @@ const Window = struct {
                 view.menu_origin = host.event_origin;
             }
             view.tag.replaceRangeAssumeCapacity(0, view.name_len, name);
-            view.movePrefix(view.name_len, name.len);
+            view.rewriteTag(h, 0, view.name_len, name.len, false);
             view.name_len = name.len;
         }
         w.doc.stamp = null;
@@ -724,8 +737,10 @@ const Window = struct {
         try w.tag.ensureTotalCapacity(a, w.tag.items.len - previous_menu.len + menu.len);
         try w.tagEvents(h, w.name_len + common, old, menu[common..], w.menu_origin);
         w.tag.replaceRangeAssumeCapacity(w.name_len, old - w.name_len, menu);
-        w.movePrefix(old, w.name_len + menu.len);
-        if (common != menu.len or old != w.name_len + menu.len) w.keep_tag_height = false;
+        if (common != menu.len or old != w.name_len + menu.len) {
+            w.rewriteTag(h, w.name_len + common, old, menu.len - common, !missing_bar);
+            w.keep_tag_height = false;
+        }
         w.menu_state = state;
     }
     fn bar(w: *Window) usize {
@@ -1108,10 +1123,9 @@ const Window = struct {
             } else if (eq(line, "cleartag")) {
                 const end = w.bar();
                 try w.tagEvents(h, end, w.tag.items.len, "", 'F');
-                w.moveTagPositions(end, w.tag.items.len, 0);
+                w.rewriteTag(h, end, w.tag.items.len, 0, false);
                 w.tag.shrinkRetainingCapacity(end);
                 w.keep_tag_height = true;
-                w.tag_dot = zero;
                 if (w.doc.pending_mark == .deferred) try w.syncMenu(h);
             } else if (eq(line, "menu") or eq(line, "nomenu")) {
                 w.file_menu = eq(line, "menu");
@@ -1247,7 +1261,7 @@ const Window = struct {
             const name = w.tag.items[0..w.name_len];
             for (w.doc.views.items) |view| if (view != w and !view.deleted) {
                 view.tag.replaceRangeAssumeCapacity(0, view.name_len, name);
-                view.movePrefix(view.name_len, w.name_len);
+                view.rewriteTag(h, 0, view.name_len, w.name_len, false);
                 view.name_len = w.name_len;
             };
             @memcpy(replacement.?, name);
@@ -16163,6 +16177,55 @@ test "Acme event menu follows the last reader, data clunk ends nomark and backsp
     try w.write(&h, .body, "end");
     try w.history(&h, false);
     try t.expectEqualStrings("zaβ", w.doc.body.items);
+}
+
+test "Acme name changes collapse the old name selection but move a Zerox command selection" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("oldλ");
+    const clone = try h.zerox(w);
+    w.tag_dot = .{ .start = 1, .end = w.name_len };
+    clone.tag_dot = .{ .start = w.name_len + 1, .end = w.name_len + 4 };
+    try w.control(&h, "name longer-ψ");
+    try t.expectEqual(zero, w.tag_dot);
+    try t.expectEqualStrings("Del", clone.tag.items[clone.tag_dot.start..clone.tag_dot.end]);
+}
+
+test "Acme menu changes and cleartag keep selections in the unchanged tag text" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    h.editor = &v;
+    const w = try h.create("αfile");
+    v.activate(w.id);
+    v.tagging = true;
+    w.tag_dot = .{ .start = "α".len, .end = w.name_len };
+    v.tag_anchor = w.tag_dot.start;
+    v.cursor = w.tag_dot.end;
+    try w.control(&h, "mark");
+    try t.expectEqualStrings("file", w.tag.items[w.tag_dot.start..w.tag_dot.end]);
+    try w.control(&h, "cleartag");
+    try t.expectEqualStrings("file", w.tag.items[w.tag_dot.start..w.tag_dot.end]);
+    try w.write(&h, .tag, "βeta");
+    w.tag_dot = .{ .start = w.bar(), .end = w.tag.items.len };
+    v.tag_anchor = w.tag_dot.end;
+    v.cursor = w.tag_dot.start;
+    try w.control(&h, "nomenu");
+    try t.expectEqualStrings("βeta", w.tag.items[w.tag_dot.start..w.tag_dot.end]);
+    try t.expectEqual(w.bar(), v.cursor);
+    try t.expectEqual(w.tag.items.len, v.tag_anchor);
+    try w.control(&h, "cleartag");
+    try t.expectEqual(w.bar(), w.tag_dot.start);
+    try t.expectEqual(w.bar(), w.tag_dot.end);
+    try v.key('x');
+    try t.expectEqualStrings("αfile Del Snarf |x", w.tag.items);
 }
 
 test "Acme rebuilds deleted menu words while preserving the custom tag suffix" {
