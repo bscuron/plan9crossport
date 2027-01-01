@@ -1416,7 +1416,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 }
                 if (chord != .none) continue;
                 if (pressed & 24 != 0) {
-                    const step = d.mousescrollsize(env.get("mousescrollsize"), grid.rows);
+                    const step: usize = @intCast(@max(1, d.mousescrollsize(env.get("mousescrollsize"), @intCast(grid.rows))));
                     if (pressed & 8 != 0) text.back_lines = step else text.top +|= step;
                 } else if (buttons & 1 != 0) {
                     if (dirty) try grid.layout(&text);

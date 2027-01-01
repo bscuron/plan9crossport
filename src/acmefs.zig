@@ -6546,11 +6546,13 @@ const View = struct {
         // Only the scrollbar itself consumes the wheel. The four
         // pixels between it and the text belong to the body.
         if (m.x < v.pane(col).min.x + v.scroll_width) return;
-        const lines: usize = @intCast(@divTrunc(draw.Dy(rect), v.bodyFont(w).height));
-        if (lines == 0) return;
+        const lines = @divTrunc(draw.Dy(rect), v.bodyFont(w).height);
+        if (lines <= 0) return;
         const amount = draw.mousescrollsize(v.host.wheel_setting, lines);
-        if (down) return v.scroll(w, true, amount);
-        w.origin = backLines(w.doc.body.items, w.origin, amount);
+        if (down) return v.scroll(w, true, @intCast(@max(1, amount)));
+        // textbacknl seeks the current line on zero and skips its loop
+        // for negative counts. Only wheel-down enforces a minimum of one.
+        if (amount >= 0) w.origin = backLines(w.doc.body.items, w.origin, @intCast(amount));
     }
     fn scroll(v: *View, w: *Window, down: bool, amount: ?usize) !void {
         const rect = v.bodyArea(@min(w.column, v.visible() - 1), w);
@@ -13871,6 +13873,18 @@ test "Acme wheels use the hovered pane height without moving typing focus" {
         try t.expectEqual(focus, v.focus);
         try t.expectEqualStrings("λ", w.doc.body.items[w.dot.start..w.dot.end]);
     }
+    w.origin = 17;
+    h.wheel_setting = "-2";
+    try v.wheel(.{ .x = 22, .y = y, .buttons = 8, .time = 2 }, false);
+    try t.expectEqual(17, w.origin);
+    h.wheel_setting = "1%";
+    try v.wheel(.{ .x = 22, .y = y, .buttons = 8, .time = 2 }, false);
+    try t.expectEqual(15, w.origin);
+    try v.wheel(.{ .x = 22, .y = y, .buttons = 16, .time = 2 }, true);
+    try t.expectEqual(18, w.origin);
+    h.wheel_setting = "0x1line";
+    try v.wheel(.{ .x = 22, .y = y, .buttons = 8, .time = 2 }, false);
+    try t.expectEqual(15, w.origin);
     try v.mouse(.{ .x = 5, .y = y, .buttons = 16, .time = 3 });
     try v.mouse(.{ .x = 5, .y = y, .buttons = 0, .time = 4 });
     try t.expectEqual(15, w.origin);
