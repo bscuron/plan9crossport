@@ -32,15 +32,7 @@ pub fn restoreSigio(io: Io) void {
 // zerotrunc.c makes a single write per read, so a pipe consumer sees
 // each block immediately. It ignores short writes and all I/O errors.
 pub fn zerotrunc(io: Io) u8 {
-    // Threaded installs a no-op SIGPIPE handler at process startup.
-    // Restore the inherited disposition, including an explicit SIG_IGN.
-    if (comptime std.posix.Sigaction != void and @hasField(std.posix.SIG, "PIPE")) {
-        if (io.vtable == Io.Threaded.global_single_threaded.io().vtable) {
-            const threaded: *Io.Threaded = @ptrCast(@alignCast(io.userdata.?));
-            if (threaded.have_signal_handler) std.posix.sigaction(.PIPE, &threaded.old_sig_pipe, null);
-        }
-    }
-
+    @import("byteio.zig").restorePipe(io);
     var buf: [4096]u8 = undefined;
     while (true) {
         const n = Io.File.stdin().readStreaming(io, &.{&buf}) catch break;

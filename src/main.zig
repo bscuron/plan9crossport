@@ -9,23 +9,41 @@ fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
 
+const byteio = @import("byteio.zig");
+
+// lib9 pipe() is a full-duplex socketpair. Ordinary command operands
+// must remain literal even in a client that inherited libdraw's environment.
+fn libdrawSocket(io: Io) bool {
+    if (@import("builtin").os.tag == .windows) return false;
+    const input = Io.File.stdin().stat(io) catch return false;
+    const output = Io.File.stdout().stat(io) catch return false;
+    return input.kind == .unix_domain_socket and output.kind == .unix_domain_socket and input.inode == output.inode;
+}
+
 pub fn main(init: std.process.Init) !u8 {
     defer @import("exits.zig").run();
     const alloc = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(alloc);
     var buf: [8192]u8 = undefined;
     var stdout: Io.File.Writer = .initStreaming(.stdout(), init.io, &buf);
-    const out = &stdout.interface;
+    var out = &stdout.interface;
     const file_name = if (argv.len > 0) std.fs.path.basename(argv[0]) else "";
-    const name = if (@import("builtin").os.tag == .windows) std.fs.path.stem(file_name) else file_name;
+    const name = if (@import("builtin").os.tag == .windows and std.ascii.eqlIgnoreCase(std.fs.path.extension(file_name), ".exe")) std.fs.path.stem(file_name) else file_name;
     // libdraw launches DEVDRAW with its own client name in argv[0].
-    if (argv.len == 3 and eq(argv[0], argv[1]) and eq(argv[2], "(devdraw)")) return @import("devdraw.zig").run(init.io, init.gpa, init.environ_map, &.{}, out);
+    if (argv.len == 3 and eq(argv[0], argv[1]) and eq(argv[2], "(devdraw)") and
+        eq(init.environ_map.get("NOLIBTHREADDAEMONIZE") orelse "", "1") and
+        libdrawSocket(init.io)) return @import("devdraw.zig").run(init.io, init.gpa, init.environ_map, &.{}, out);
+    var command = @import("command.zig").lookupExecutable(if (argv.len > 0) argv[0] else "", name);
     const pty = @import("pty.zig");
-    if (argv.len > 1 and (eq(name, "9") or eq(name, "9term") or eq(name, "9.rc") or eq(name, "win")) and
+    if (argv.len > 1 and (eq(name, "9") or command == .@"9term" or command == .@"9.rc" or command == .win) and
         (eq(argv[1], pty.helper) or eq(argv[1], pty.login_helper)))
         return pty.attach(init.io, init.gpa, init.environ_map, argv[2..], eq(argv[1], pty.login_helper));
     if (@import("builtin").os.tag == .macos) if (try @import("macapp.zig").launch(init, argv)) |result| return result;
-    var command = @import("command.zig").lookupExecutable(if (argv.len > 0) argv[0] else "", name);
+    // Only the launcher may interpret an arbitrary first operand as a command.
+    if (command == null and !eq(name, "9")) {
+        std.debug.print("9: unknown command name {s}\n", .{name});
+        return 1;
+    }
     var args = if (argv.len > 0) argv[1..] else argv;
     const invoked = if (command == null and args.len > 0) @import("command.zig").lookup(args[0]) else command;
     if (invoked == .u or invoked == .@"u.rc" or invoked == .@"9.rc") {
@@ -43,6 +61,17 @@ pub fn main(init: std.process.Init) !u8 {
     // Built-in commands and any children they start inherit the same
     // installation root and PATH as external programs launched via 9.
     if (eq(name, "9") or invoked == .@"9.rc") try @import("launcher.zig").prepare(init, argv[0], false);
+    const selected = command orelse @import("command.zig").lookup(args[0]).?;
+    var silent = byteio.Output.init(init.io, buf[0..256]);
+    if (selected == .cat or selected == .tee) @import("streams.zig").restoreSigio(init.io);
+    switch (selected) {
+        .cat, .echo, .tee, .wc => byteio.restorePipe(init.io),
+        .ascii, .basename, .cleanname => {
+            byteio.restorePipe(init.io);
+            out = &silent.interface;
+        },
+        else => {},
+    }
     const status = dispatch(init.io, init.gpa, init.environ_map, argv[0], command, args, out) catch |err| {
         if (err == error.Usage) {
             std.debug.print("usage: 9 command [args...]\ncommands:", .{});
@@ -224,9 +253,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .echo => {
             const line = try echoLine(alloc, args);
             defer alloc.free(line);
-            // echo.c does one write. A short count is final and even a
-            // failed write reports a diagnostic without failing the command.
-            if (line.len > 0) _ = Io.File.stdout().writeStreaming(io, &.{}, &.{line}, 1) catch |err| {
+            byteio.echo(io, line) catch |err| {
                 std.debug.print("echo: write error: {s}\n", .{@import("metadata.zig").errorText(err)});
                 return 0;
             };
@@ -267,6 +294,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
                 } else try path.writer.writeAll(arg);
                 try @import("utf.zig").writeFmtString(out, @import("path.zig").cleanname(path.written()));
                 try out.writeByte('\n');
+                out.flush() catch {};
             }
         },
         .rm => return fs.rm(io, args),
@@ -461,7 +489,12 @@ const Counter = struct {
 
 // cat uses sysfatal, which formats its path with lib9 %s.
 fn catFailure(action: Str, name: Str, err: anyerror) u8 {
-    std.debug.print("cat: {s} {f}: {s}\n", .{ action, @import("utf.zig").fmtString(name), @import("metadata.zig").errorText(err) });
+    const message = std.fmt.allocPrint(std.heap.page_allocator, "{s} {f}: {s}", .{ action, @import("utf.zig").fmtString(name), @import("metadata.zig").errorText(err) }) catch return 1;
+    defer std.heap.page_allocator.free(message);
+    // sysfatal uses vseprint into a 256-byte buffer.
+    var end = @min(message.len, 255);
+    while (end < message.len and end > 0 and message[end] & 0xc0 == 0x80) end -= 1;
+    std.debug.print("cat: {s}\n", .{message[0..end]});
     return 1;
 }
 
@@ -469,7 +502,7 @@ fn catFailure(action: Str, name: Str, err: anyerror) u8 {
 // the exit status or prevent subsequent input files from being counted.
 fn report(io: Io, flags: [5]bool, values: [5]u64, name: ?Str) void {
     var buf: [1024]u8 = undefined;
-    var stdout = Io.File.stdout().writerStreaming(io, &buf);
+    var stdout = byteio.Output.init(io, &buf);
     const out = &stdout.interface;
     formatCounts(out, flags, values, name) catch return;
     out.flush() catch {};
@@ -534,7 +567,7 @@ fn files(io: Io, cmd: Command, program: Str, argv: Args, out: *Io.Writer) !u8 {
         var sha = @import("libsec.zig").SHA1state.init(.{});
         var buf: [8192]u8 = undefined;
         while (true) {
-            const n = file.readStreaming(io, &.{&buf}) catch |err| switch (err) {
+            const n = (if (cmd == .cat or cmd == .wc) byteio.read(io, file, &buf) else file.readStreaming(io, &.{&buf})) catch |err| switch (err) {
                 error.EndOfStream => break,
                 error.Canceled => return err,
                 else => {
@@ -549,7 +582,7 @@ fn files(io: Io, cmd: Command, program: Str, argv: Args, out: *Io.Writer) !u8 {
             const data = buf[0..n];
             switch (cmd) {
                 .wc => count.update(data),
-                .cat => Io.File.stdout().writeStreamingAll(io, data) catch |err|
+                .cat => byteio.writeAll(io, .stdout(), data) catch |err|
                     return catFailure("write error copying", name orelse "<stdin>", err),
                 .md5sum => md5.update(data),
                 .sha1sum => sha.update(data),
