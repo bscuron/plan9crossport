@@ -224,7 +224,7 @@ const Host = struct {
     mutex: Io.Mutex = .init,
     debug: bool = false,
     fn session(h: *Host, in: *Io.Reader, out: *Io.Writer) !void {
-        var s = Session{ .h = h };
+        var s = Session.init(h);
         defer s.reset();
         try lib.serve(h.io, in, out, .{ .mutex = &h.mutex, .debug_name = if (h.debug) "fontsrv" else null }, &s, Session.dispatch);
     }
@@ -233,23 +233,24 @@ const Fid = struct {
     path: Path = .{},
     state: lib.ReadOnlyFid = .{},
     data: ?[]u8 = null,
-    fn release(f: Fid, a: Alloc) void {
-        if (f.data) |d| a.free(d);
+    fn destroy(f: *Pool.Fid) void {
+        if (f.value.data) |d| f.allocator.free(d);
     }
 };
 fn failure(s: Str) Msg {
     return .{ .kind = .Rerror, .ename = s };
 }
+const Pool = lib.FidPool(Fid);
 const Session = struct {
     h: *Host,
-    fids: std.AutoHashMapUnmanaged(u32, Fid) = .empty,
+    fids: Pool,
     limit: u32 = lib.max_frame,
     buf: [lib.max_frame]u8 = undefined,
+    fn init(h: *Host) Session {
+        return .{ .h = h, .fids = .{ .io = h.io, .allocator = h.a, .destroy = Fid.destroy } };
+    }
     fn reset(s: *Session) void {
-        var it = s.fids.valueIterator();
-        while (it.next()) |f| f.release(s.h.a);
-        s.fids.deinit(s.h.a);
-        s.fids = .empty;
+        s.fids.deinit();
     }
     fn dispatch(s: *Session, t: *const Msg, _: Io) !Msg {
         const a = s.h.a;
@@ -264,18 +265,25 @@ const Session = struct {
             .Tauth => return failure("authentication not required"),
             .Tflush => return .{ .kind = .Rflush },
             .Tattach => {
-                if (s.fids.contains(t.fid)) return failure("duplicate fid");
-                try s.fids.put(a, t.fid, .{});
+                const attached = try s.fids.alloc(t.fid) orelse return failure("duplicate fid");
+                attached.close();
                 return .{ .kind = .Rattach, .qid = (Path{}).qid() };
             },
             else => {},
         }
-        const f = s.fids.getPtr(t.fid) orelse return failure("unknown fid");
+        const ref = s.fids.lookup(t.fid) orelse return failure("unknown fid");
+        defer ref.close();
+        const f = &ref.value;
         if (f.state.check(t, f.path.isDir())) |reason| return failure(reason);
         switch (t.kind) {
             .Twalk => {
                 if (t.fid == t.newfid and t.nwalk == 0) return .{ .kind = .Rwalk };
-                if (t.newfid != t.fid and s.fids.contains(t.newfid)) return failure("duplicate fid");
+                const clone = if (t.newfid == t.fid) null else try s.fids.alloc(t.newfid) orelse return failure("duplicate fid");
+                var complete = false;
+                defer if (clone) |new| {
+                    if (!complete) s.fids.remove(t.newfid).?.close();
+                    new.close();
+                };
                 var r = Msg{ .kind = .Rwalk };
                 var path = f.path;
                 for (t.names[0..t.nwalk]) |name| {
@@ -283,7 +291,8 @@ const Session = struct {
                     r.qids[r.nwalk] = path.qid();
                     r.nwalk += 1;
                 }
-                try s.fids.put(a, t.newfid, .{ .path = path });
+                (clone orelse ref).value = .{ .path = path };
+                complete = true;
                 return r;
             },
             .Tstat => {
@@ -310,8 +319,7 @@ const Session = struct {
                 return .{ .kind = .Rread, .data = data[offset..@min(data.len, offset + count)] };
             },
             .Tclunk, .Tremove => {
-                f.release(a);
-                _ = s.fids.remove(t.fid);
+                s.fids.remove(t.fid).?.close();
                 return if (t.kind == .Tclunk) .{ .kind = .Rclunk } else failure("remove prohibited");
             },
             else => return failure("permission denied"),
@@ -476,12 +484,15 @@ test "moving a generated font preserves its allocator across lazy compose glyph 
 test "fontsrv limits reads to msize minus IOHDRSZ and checks walks on regular files" {
     const t = std.testing;
     var h = Host{ .io = t.io, .a = t.allocator, .faces = &.{} };
-    var s = Session{ .h = &h, .limit = 128 };
+    var s = Session.init(&h);
+    s.limit = 128;
     defer s.reset();
-    try s.fids.put(t.allocator, 1, .{ .path = .{ .kind = .descriptor } });
+    const initial = (try s.fids.alloc(1)).?;
+    defer initial.close();
+    initial.value.path = .{ .kind = .descriptor };
     const bytes = try t.allocator.alloc(u8, 120);
     @memset(bytes, 'x');
-    s.fids.getPtr(1).?.data = bytes;
+    initial.value.data = bytes;
     const read = Msg{ .kind = .Tread, .fid = 1, .count = 1000 };
     try t.expectEqual(104, (try s.dispatch(&read, t.io)).data.len);
     var walk = Msg{ .kind = .Twalk, .fid = 1, .newfid = 1 };
@@ -492,4 +503,31 @@ test "fontsrv limits reads to msize minus IOHDRSZ and checks walks on regular fi
     try t.expectEqual(.Ropen, (try s.dispatch(&.{ .kind = .Topen, .fid = 1 }, t.io)).kind);
     try t.expectEqual(104, (try s.dispatch(&read, t.io)).data.len);
     try t.expectEqualStrings("cannot clone open fid", (try s.dispatch(&walk, t.io)).ename);
+}
+
+test "fontsrv rolls back partial walks and defers cache cleanup until the final fid release" {
+    const t = std.testing;
+    var h = Host{ .io = t.io, .a = t.allocator, .faces = &.{} };
+    var s = Session.init(&h);
+    defer s.reset();
+    const attach = Msg{ .kind = .Tattach, .fid = 1 };
+    try t.expectEqual(.Rattach, (try s.dispatch(&attach, t.io)).kind);
+    try t.expectEqualStrings("duplicate fid", (try s.dispatch(&attach, t.io)).ename);
+    var walk = Msg{ .kind = .Twalk, .fid = 1, .newfid = 2, .nwalk = 2 };
+    walk.names[0] = ".";
+    walk.names[1] = "missing";
+    const partial = try s.dispatch(&walk, t.io);
+    try t.expectEqual(.Rwalk, partial.kind);
+    try t.expectEqual(1, partial.nwalk);
+    walk.nwalk = 0;
+    try t.expectEqual(.Rwalk, (try s.dispatch(&walk, t.io)).kind);
+    const pending = s.fids.lookup(2).?;
+    defer pending.close();
+    pending.value.data = try t.allocator.dupe(u8, "font data");
+    try t.expectEqual(.Rclunk, (try s.dispatch(&.{ .kind = .Tclunk, .fid = 2 }, t.io)).kind);
+    try t.expectEqual(.Rwalk, (try s.dispatch(&walk, t.io)).kind);
+    const replacement = s.fids.lookup(2).?;
+    defer replacement.close();
+    try t.expect(replacement.value.data == null);
+    try t.expectEqualStrings("font data", pending.value.data.?);
 }
