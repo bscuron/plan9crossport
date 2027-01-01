@@ -43,6 +43,7 @@ pub const Frame = struct {
     maxlines: usize = 0,
     nlines: usize = 0,
     end: Point,
+    // Includes clipped text on soft wraps. See lastLineFull for libframe semantics.
     full: bool = false,
     modified: bool = false,
     // Keep both rune positions addressable in clients that edit DOS files.
@@ -136,6 +137,11 @@ pub const Frame = struct {
         if (end.y > start.y + height) paint(dst, draw.Rect(f.r.min.x, start.y + height, f.r.max.x, end.y), color);
         if (end.x > f.r.min.x and end.y < f.r.max.y) paint(dst, draw.Rect(f.r.min.x, end.y, end.x, end.y + height), color);
     }
+    /// libframe's lastlinefull is set when the visible text advances
+    /// past the last row. Rejected runes leave it unchanged.
+    pub fn lastLineFull(f: *const Frame) bool {
+        return f.count() != 0 and f.end.y >= f.r.max.y;
+    }
     pub fn pointOfChar(f: *const Frame, n: usize) Point {
         return if (n < f.count()) f.cells.items[n].point else f.end;
     }
@@ -193,8 +199,9 @@ pub const Frame = struct {
                 else => try f.font.runeWidth(cell.rune),
             };
             if (width > f.r.max.x - p.x) {
+                // A rejected rune cannot advance frptofchar(nchars).
+                if (p.y + f.font.height >= f.r.max.y or width > draw.Dx(f.r)) break;
                 p = draw.Pt(f.r.min.x, p.y + f.font.height);
-                if (p.y >= f.r.max.y or width > draw.Dx(f.r)) break;
             }
             f.nlines = @intCast(1 + @divTrunc(p.y - f.r.min.y, f.font.height));
             cell.point = p;
@@ -397,4 +404,47 @@ test "frselect scroll from caret and edits past visible text" {
     try f.insert(1, "xy");
     try std.testing.expectEqual([2]usize{ 3, 5 }, [2]usize{ f.p0, f.p1 });
     try std.testing.expectEqual(draw.Pt(48, 5), f.end);
+}
+
+test "frptofchar keeps the caret on the last visible row after a clipped soft wrap" {
+    var font = try Font.open(std.testing.io, std.testing.allocator, "src/font/fixed/unicode.9x15.font");
+    defer font.deinit();
+    // plan9port frinsert with two rows and a three-column tab stop.
+    const cases = [_]struct { width: i32, text: []const u8, points: []const Point, lastlinefull: bool }{
+        .{
+            .width = 9,
+            .text = "\t\t\t\t",
+            .points = &.{ draw.Pt(3, 5), draw.Pt(3, 20), draw.Pt(12, 20) },
+            .lastlinefull = false,
+        },
+        .{
+            .width = 18,
+            .text = "ab\tcdef",
+            .points = &.{ draw.Pt(3, 5), draw.Pt(12, 5), draw.Pt(3, 20), draw.Pt(12, 20), draw.Pt(21, 20) },
+            .lastlinefull = false,
+        },
+        .{
+            .width = 18,
+            .text = "ab\t\ncdef",
+            .points = &.{ draw.Pt(3, 5), draw.Pt(12, 5), draw.Pt(3, 20), draw.Pt(12, 20), draw.Pt(3, 35) },
+            .lastlinefull = true,
+        },
+        .{
+            .width = 30,
+            .text = "a\t\tbc",
+            .points = &.{ draw.Pt(3, 5), draw.Pt(12, 5), draw.Pt(3, 20), draw.Pt(30, 20) },
+            .lastlinefull = false,
+        },
+    };
+    for (cases) |case| {
+        var f = try Frame.init(std.testing.allocator, &font, draw.Rect(3, 5, 3 + case.width, 35));
+        defer f.deinit();
+        f.maxtab = 27;
+        try f.insert(0, case.text);
+        try std.testing.expect(f.full);
+        try std.testing.expectEqual(case.lastlinefull, f.lastLineFull());
+        try std.testing.expectEqual(2, f.nlines);
+        try std.testing.expectEqual(case.points.len - 1, f.count());
+        for (case.points, 0..) |pt, i| try std.testing.expectEqual(pt, f.pointOfChar(i));
+    }
 }
