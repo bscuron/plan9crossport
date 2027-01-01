@@ -68,8 +68,11 @@ static int plotcheck(Display *d,Window w){
 }
 static int livejpg(Display *d,Window w,int second){
     for(int i=0;i<100;i++){
-        XImage *im=XGetImage(d,w,50,50,1,1,AllPlanes,ZPixmap);
-        int ok=XGetPixel(im,0,0)==(second ? 0x707070:0x909090);
+        /* jpg -W leaves the pair of 1-pixel fields at the upper left. */
+        XImage *im=XGetImage(d,w,0,0,2,2,AllPlanes,ZPixmap);
+        unsigned long value=second ? 0x707070:0x909090;
+        int ok=XGetPixel(im,0,0)==value && XGetPixel(im,0,1)==value &&
+            XGetPixel(im,1,0)==0xffffff;
         XDestroyImage(im);
         if(ok){
             if(second) key(d,w,'q');
@@ -269,7 +272,8 @@ int main(int argc, char **argv){
             if(s && argc==2 && !strcmp(s,argv[1])){
                 XWindowAttributes a;
                 XGetWindowAttributes(d,w,&a);
-                XImage *im=XGetImage(d,w,a.width/2,a.height/2,1,1,AllPlanes,ZPixmap);
+                int centered=!strcmp(s,"page");
+                XImage *im=XGetImage(d,w,centered ? a.width/2 : 0,centered ? a.height/2 : 0,1,1,AllPlanes,ZPixmap);
                 unsigned long pixel=XGetPixel(im,0,0);
                 XDestroyImage(im);
                 if(pixel==(!strcmp(s,"gif") ? 0xff0000 : 0x68372b)){
@@ -484,7 +488,7 @@ with tempfile.TemporaryDirectory() as tmp:
             p.stdin.close()
             if p.poll() is None: p.kill()
             p.wait()
-    for args in [["plot","-W","100x100",plot],["proof","-m.3",proof],["ico","-W","200x150",icon],["page",path,path],["ppm","-W","200x100",ppm,ppm],["gif",gif]]:
+    for args in [["plot","-W","100x100",plot],["proof","-m.3",proof],["ico","-W","200x150",icon],["page",path,path],["ppm","-W","200x100",ppm,ppm],["gif","-W","200x100",gif]]:
         p=subprocess.Popen([os.path.abspath(sys.argv[1])]+args,cwd=tmp,env=dict(os.environ,PLAN9_DISPLAY="x11"))
         try:
             subprocess.run([sys.argv[2],args[0]],check=True,timeout=5)
