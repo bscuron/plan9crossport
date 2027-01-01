@@ -113,7 +113,9 @@ pub const VtFcall = struct {
     }
 };
 
-fn putText(p: *Packet, text: ?Str) !void {
+/// Encode a C string up to its first NUL. Packet.putString remains the
+/// binary-safe variant for callers that intend to send embedded NULs.
+pub fn vtputstring(p: *Packet, text: ?Str) !void {
     try p.putString(mem.sliceTo(text orelse return error.NullString, 0));
 }
 
@@ -124,11 +126,11 @@ pub fn vtfcallpack(a: Alloc, t: *const VtFcall) !Packet {
     errdefer p.deinit();
     try p.append(&.{ @backingInt(t.msgtype), t.tag });
     switch (t.msgtype) {
-        .Rerror => try putText(&p, t.@"error"),
+        .Rerror => try vtputstring(&p, t.@"error"),
         .Tping, .Rping, .Tgoodbye, .Tsync, .Rsync => {},
         .Thello => {
-            try putText(&p, t.version);
-            try putText(&p, t.uid);
+            try vtputstring(&p, t.version);
+            try vtputstring(&p, t.uid);
             const crypto = t.crypto orelse "";
             const codec = t.codec orelse "";
             try p.append(&.{ t.strength, @truncate(crypto.len) });
@@ -137,7 +139,7 @@ pub fn vtfcallpack(a: Alloc, t: *const VtFcall) !Packet {
             try p.append(codec);
         },
         .Rhello => {
-            try putText(&p, t.sid);
+            try vtputstring(&p, t.sid);
             try p.append(&.{ t.rcrypto, t.rcodec });
         },
         .Tread => {
@@ -158,15 +160,25 @@ pub fn vtfcallpack(a: Alloc, t: *const VtFcall) !Packet {
     return p;
 }
 
-// The C decoder consumes the length even if the body is short. Packet.getString
-// is transactional, so consume the prefix separately here.
-fn getText(p: *Packet, a: Alloc) !Str {
+/// Return the caller-owned bytes and a trailing NUL, retaining any embedded
+/// NULs. Unlike Packet.getString, a valid two-byte prefix is consumed even
+/// when the length exceeds the limit or the rest of the packet is short.
+pub fn vtgetstring(p: *Packet, a: Alloc) ![:0]u8 {
     var buf: [2]u8 = undefined;
     try p.consume(&buf);
     const n = mem.readInt(u16, &buf, .big);
-    if (n > 1024) return error.BadPacket;
+    if (n > 1024) return error.StringTooLong;
     const text = try a.allocSentinel(u8, n, 0);
+    errdefer a.free(text);
     try p.consume(text);
+    return text;
+}
+
+fn getText(p: *Packet, arena: Alloc) !Str {
+    const text = vtgetstring(p, arena) catch |err| switch (err) {
+        error.StringTooLong => return error.BadPacket,
+        else => return err,
+    };
     return mem.sliceTo(text, 0);
 }
 
@@ -1773,4 +1785,34 @@ test "Venti time conversion consumes only signed timestamps and honors long flag
     try t.expectError(error.InvalidArgument, reg.printBounded(&buf, "%+T", &.{.{ .str = "bad" }}));
     try reg.installHandler('T', vttimefmt);
     try t.expectEqual(22, try reg.printBounded(&buf, "%lT", &.{}));
+}
+
+test "Venti packet strings preserve counted data and consume the length on errors" {
+    const t = std.testing;
+    var p = Packet.init(t.allocator);
+    defer p.deinit();
+    try t.expectError(error.NullString, vtputstring(&p, null));
+    const long: [1025]u8 = @splat('a');
+    try t.expectError(error.StringTooLong, vtputstring(&p, &long));
+    try t.expectEqual(0, p.len);
+    try vtputstring(&p, "abc\x00ignored");
+    try p.putString("a\x00c");
+    const first = try vtgetstring(&p, t.allocator);
+    defer t.allocator.free(first);
+    try t.expectEqualStrings("abc", first);
+    const second = try vtgetstring(&p, t.allocator);
+    defer t.allocator.free(second);
+    try t.expectEqualStrings("a\x00c", second);
+    try t.expectEqual(0, second[second.len]);
+    try p.append("\x04");
+    try t.expectError(error.BadPacketSize, vtgetstring(&p, t.allocator));
+    try t.expectEqual(1, p.len);
+    try p.append("\x01\x00\x03ab");
+    try t.expectError(error.StringTooLong, vtgetstring(&p, t.allocator));
+    try t.expectEqual(4, p.len);
+    try t.expectError(error.BadPacketSize, vtgetstring(&p, t.allocator));
+    try t.expectEqual(2, p.len);
+    try p.prefix("\x00\x02");
+    try t.expectError(error.OutOfMemory, vtgetstring(&p, .failing));
+    try t.expectEqual(2, p.len);
 }
