@@ -690,3 +690,26 @@ test "libip eipfmt addresses, masks, words, ethernet and field padding" {
         }
     }
 }
+
+extern fn v4parseip([*]u8, Cstr) Cstr;
+extern fn v4parsecidr([*]u8, [*]u8, Cstr) Cstr;
+
+test "libip classful IPv4 shorthand, masks and unconsumed suffixes" {
+    for ([_]Cstr{ "", "10", "10.2", "10.2.3", "128.5.7", "192.0.2", "192.0.2.7/24", "10.5/0x10tail", "1.2.3.4/0", "172.16.4/33", "0xC0.00.02.010/020", "10.1.2.256/23suffix", "10.0.0.1/32", "10.0.0.1/-1", "1..2.3", "1.2.3.4.5", "abc" }) |s| {
+        for ([_]u8{ 0, 0x77 }) |fill| {
+            var original: [16]u8 = @splat(fill);
+            var got: [4]u8 = @splat(fill);
+            const rest = v4parseip(&original, s);
+            try t.expectEqualStrings(std.mem.span(rest), p9.ip.v4parseip(&got, std.mem.span(s)));
+            try t.expectEqualSlices(u8, original[0..4], &got);
+            @memset(&original, fill);
+            @memset(&got, fill);
+            var expected_mask: [4]u8 = undefined;
+            var actual_mask: [4]u8 = undefined;
+            const suffix = v4parsecidr(&original, &expected_mask, s);
+            try t.expectEqualStrings(std.mem.span(suffix), p9.ip.v4parsecidr(&got, &actual_mask, std.mem.span(s)));
+            try t.expectEqualSlices(u8, original[0..4], &got);
+            try t.expectEqualSlices(u8, &expected_mask, &actual_mask);
+        }
+    }
+}

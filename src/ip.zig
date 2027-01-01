@@ -139,3 +139,39 @@ test "IP formatting retains first longest zero run" {
         try std.testing.expectEqualStrings(text, formatAddress(&buf, try parseip(text)));
     }
 }
+
+/// Legacy libip accepts base-zero octets and leaves omitted bytes alone,
+/// except for its class A and B shorthand. Return the unconsumed suffix.
+pub fn v4parseip(dst: *[4]u8, text: Str) Str {
+    var rest = std.mem.sliceTo(text, 0);
+    var count: usize = 0;
+    while (count < 4 and rest.len != 0) : (count += 1) {
+        const octet = @import("strtol.zig").number(rest, false);
+        dst[count] = @truncate(octet.value);
+        rest = octet.rest;
+        if (rest.len != 0 and rest[0] == '.') rest = rest[1..];
+    }
+    if (dst[0] < 128 and (count == 2 or count == 3)) {
+        dst[3] = dst[count - 1];
+        if (count == 3) dst[2] = dst[1];
+        dst[1] = 0;
+    } else if (dst[0] >= 128 and dst[0] < 192 and count == 3) {
+        dst[3] = dst[2];
+        dst[2] = 0;
+    }
+    return rest;
+}
+
+pub fn v4parsecidr(dst: *[4]u8, netmask: *[4]u8, text: Str) Str {
+    const rest = v4parseip(dst, text);
+    if (rest.len == 0 or rest[0] != '/') {
+        // The original copies the first four bytes of the 16-byte
+        // class mask. All four classes start with four 0xff bytes.
+        netmask.* = @splat(0xff);
+        return rest;
+    }
+    const bits = @import("strtol.zig").number(rest[1..], false);
+    const prefix: i32 = @bitCast(@as(u32, @truncate(bits.value)));
+    netmask.* = mask(@intCast(std.math.clamp(prefix, 0, 32)))[0..4].*;
+    return bits.rest;
+}
