@@ -1000,7 +1000,7 @@ pub fn putBuffer(io: Io, user: Str, address: Str, path: Str, bytes: Str) !void {
     _ = try c.call(.{ .kind = .Tclunk, .fid = c.fid });
 }
 
-/// Netfiles helpers for services already posted in the local 9P namespace.
+/// Prefer posted 9P services before falling back to SFTP.
 pub fn netfile(io: Io, alloc: std.mem.Allocator, user: Str, env: *const std.process.Environ.Map, cmd: @import("command.zig").Command, argv: Args, out: *Io.Writer) !u8 {
     const directory = cmd == .netfileget and argv.len != 0 and eq(argv[0], "-d");
     const args = argv[@intFromBool(directory)..];
@@ -1014,6 +1014,9 @@ pub fn netfile(io: Io, alloc: std.mem.Allocator, user: Str, env: *const std.proc
     const ns = try @import("namespace.zig").getns(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"));
     if (args[0].len == 0 or eq(args[0], ".") or eq(args[0], "..") or std.mem.findAny(u8, args[0], "/\\") != null) return error.InvalidService;
     const path = try std.fs.path.join(a, &.{ ns, args[0] });
+    const sftp = @import("netfilesftp.zig");
+    if (!try sftp.local(io, path))
+        return sftp.run(io, a, env, cmd, directory, args[0], path, args[1], out);
     const address = try std.fmt.allocPrint(a, "unix!{s}", .{path});
     const opts = Options{ .address = address, .operation = if (directory) .ls else if (cmd == .netfileput) .write else .read, .mark_directories = directory };
     if (cmd == .netfilestat) {
