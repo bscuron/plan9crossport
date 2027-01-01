@@ -433,6 +433,19 @@ extern "user32" fn GetDC(?HWND) callconv(.winapi) ?win.HDC;
 extern "user32" fn ReleaseDC(?HWND, win.HDC) callconv(.winapi) i32;
 extern "gdi32" fn GetPixel(win.HDC, i32, i32) callconv(.winapi) u32;
 
+fn expectRedSpan(x: i32, y: i32, width: i32) !void {
+    for (0..12) |_| {
+        Sleep(25);
+        const dc = GetDC(null) orelse return error.NoPreviewDC;
+        defer _ = ReleaseDC(null, dc);
+        var i: i32 = -1;
+        while (i <= width) : (i += 1) {
+            if ((GetPixel(dc, x + i, y) == 0xdd) != (i >= 0 and i < width)) break;
+        } else return;
+    }
+    return error.WrongOutlineWidth;
+}
+
 // The last hidden row begins with 255 spaces. Only its tail has ink.
 fn expectTitleTail(box: Rect) !void {
     const row = @divExact(box.bottom - box.top - 4, 6);
@@ -881,7 +894,16 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool, startup: ?
     const box_cursor = blk: {
         mouse_event(8, 0, 0, 0, 0);
         defer mouse_event(16, 0, 0, 0, 0);
-        break :blk try changedCursor(terminal, aim);
+        const cursor = try changedCursor(terminal, aim);
+        // Terminal previews stay below the minimum until release.
+        // drawbound skips two pixels and overlaps both strips at three.
+        try expectRedSpan(600, 258, 0);
+        if (SetCursorPos(602, 335) == 0) return error.CursorMove;
+        Sleep(100);
+        try expectRedSpan(601, 295, 0);
+        if (SetCursorPos(603, 335) == 0) return error.CursorMove;
+        try expectRedSpan(599, 295, 5);
+        break :blk cursor;
     };
     if (box_cursor == arrow) return error.NoBox;
     try expectCursor(terminal, arrow);
@@ -1018,7 +1040,11 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool, startup: ?
     {
         mouse_event(8, 0, 0, 0, 0);
         defer mouse_event(16, 0, 0, 0, 0);
-        Sleep(140);
+        // An ordinary client's zero minimum still has two frame edges.
+        // Check the initial square and its anchor on a tiny reverse sweep.
+        try expectRedSpan(920, 424, 8);
+        if (SetCursorPos(918, 417) == 0) return error.CursorMove;
+        try expectRedSpan(912, 416, 8);
         for (1..9) |i| {
             const n: i32 = @intCast(i);
             if (SetCursorPos(920 - 95 * n, 420 - @divTrunc(180 * n, 8)) == 0) return error.CursorMove;

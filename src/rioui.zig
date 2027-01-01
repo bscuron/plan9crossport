@@ -162,6 +162,7 @@ const State = struct {
     mode: enum { idle, menu, drain, aim, drag } = .idle,
     popup: ?HWND = null,
     command: usize = 1,
+    terminal: bool = false,
     button: u32 = 0,
     items: [128]Item = undefined,
     n: usize = 0,
@@ -410,16 +411,21 @@ extern "user32" fn BeginDeferWindowPos(i32) callconv(.winapi) ?Handle;
 extern "user32" fn DeferWindowPos(Handle, HWND, HWND, i32, i32, i32, i32, u32) callconv(.winapi) ?Handle;
 extern "user32" fn EndDeferWindowPos(Handle) callconv(.winapi) i32;
 pub fn preview(_: HWND, x: i32, y: i32, width: i32, height: i32) void {
-    if (width <= 0 or height <= 0) return clearOutline();
+    if (width <= 2 or height <= 2) return clearOutline();
     const instance = GetModuleHandleW(null) orelse return;
     if (edges[0] == null) _ = RegisterClassW(&.{ .instance = instance, .name = edge_class, .proc = edgeProc });
     const thickness: i32 = if (nostalgia) 3 else 4;
     const dx = @min(width, thickness);
     const dy = @min(height, thickness);
-    // Each pixel belongs to exactly one window. Overlapping the ends
-    // lets Wine copy client pixels over the corners on reverse sweeps.
+    // Keep normal corners disjoint so Wine cannot copy client pixels
+    // over them during reverse sweeps.
     const side = @max(0, height - dy * 2);
-    const boxes = [_][4]i32{
+    // At three pixels drawbound's full-width strips extend past the
+    // opposite edge. Preserve that overlap for sub-border sweeps.
+    const boxes = if (width < thickness or height < thickness) [_][4]i32{
+        .{ x, y, width, thickness },  .{ x, y + height - thickness, width, thickness },
+        .{ x, y, thickness, height }, .{ x + width - thickness, y, thickness, height },
+    } else [_][4]i32{
         .{ x, y, width, dy },     .{ x, y + @max(dy, height - dy), width, @min(dy, height - dy) },
         .{ x, y + dy, dx, side }, .{ x + @max(dx, width - dx), y + dy, @min(dx, width - dx), side },
     };
@@ -441,7 +447,14 @@ fn outline(host: HWND) void {
     const r = state.rectangle();
     var p = Point{ .x = r.left, .y = r.top };
     _ = ClientToScreen(host, &p);
-    preview(host, p.x, p.y, r.right - r.left, r.bottom - r.top);
+    // sweepcalc clamps an ordinary client to a nonnegative interior
+    // before drawing either border. Terminals can sweep through zero.
+    const minimum: i32 = if (state.terminal) 0 else if (nostalgia) 6 else 8;
+    const w = r.right - r.left;
+    const h = r.bottom - r.top;
+    if (state.end.x < state.start.x) p.x -= @max(0, minimum - w);
+    if (state.end.y < state.start.y) p.y -= @max(0, minimum - h);
+    preview(host, p.x, p.y, @max(minimum, w), @max(minimum, h));
 }
 pub fn cancel(host: HWND) void {
     grabPointer(host, null);
@@ -463,7 +476,8 @@ fn pack(rect: Rect) isize {
     inline for (.{ rect.bottom, rect.right, rect.top, rect.left }) |v| bits = (bits << 16) | @as(u16, @intCast(v));
     return @bitCast(bits);
 }
-pub fn sweep(host: HWND, command: usize) void {
+pub fn sweep(host: HWND, command: usize, terminal: bool) void {
+    state.terminal = terminal;
     state.mode = .aim;
     state.command = command;
     if (GetCapture() != host) _ = SetCapture(host);
@@ -525,7 +539,7 @@ pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
         }
         cancel(host);
         if (id == 1 and ui.sweep_new) {
-            sweep(host, id);
+            sweep(host, id, true);
         } else if (id != 0) _ = SendMessageW(host, 0x111, id, -1);
         return 0;
     }
