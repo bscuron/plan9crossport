@@ -4583,6 +4583,15 @@ const View = struct {
         if (headers[column + 1].text) |*t| t.deinit(h.a);
         std.mem.copyForwards(Header, headers[column + 1 .. v.ncol], headers[column + 2 .. v.ncol + 1]);
         headers[v.ncol] = Header.initial(col_text.len);
+        // textclose clears argtext for a deleted tag. Don't expose the
+        // previous body selection or the tag that slides into its slot.
+        if (v.selection_header) |i| {
+            if (i == column + 1) {
+                v.selection_header = null;
+                v.selection_owner = null;
+                v.selection_tag = false;
+            } else if (i > column + 1) v.selection_header = i - 1;
+        }
         v.columns[end] = 0;
         v.widths[end] = 1000;
         v.ncol = end;
@@ -6980,6 +6989,9 @@ const View = struct {
                 w.column = mapping[w.column];
             };
             v.selected = mapping[v.selected];
+            if (v.selection_header) |i| {
+                if (i != 0) v.selection_header = mapping[i - 1] + 1;
+            }
             if (v.client_column) |i| v.client_column = mapping[i];
         } else {
             // rowdragcol places the divider at the pointer, leaving
@@ -13635,6 +13647,35 @@ test "Acme Delcol warns all dirty files, refuses clients, and disposes only the 
     try t.expectEqual(0, keep.column);
     try t.expectEqual(keep.id, v.focus);
     try t.expectEqual(1, v.ncol);
+}
+
+test "Acme chord argument follows its column tag until Delcol closes it" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 2400, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    v.addColumn();
+    v.addColumn();
+    v.selection_owner = w.id;
+    v.selection_header = 2;
+    try h.headers[2].init(a, "New Cut Paste");
+    h.headers[2].dot = .{ .start = 4, .end = 7 };
+
+    v.dragColumn(1, 2200);
+    for ([_]usize{ 3, 2 }) |i| {
+        const arg = View.Argument.capture(&v).?;
+        try t.expectEqual(i, arg.header.?);
+        const value = try arg.resolve(&v);
+        defer value.deinit(a);
+        try t.expectEqualStrings("Cut", value.text);
+        try v.deleteColumn(1);
+    }
+    try t.expect(View.Argument.capture(&v) == null);
 }
 
 test "Acme column drops retry narrow targets and respect divider hit boundaries" {
