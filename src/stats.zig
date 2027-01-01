@@ -154,13 +154,26 @@ const Machine = struct {
         }
     }
 
+    fn stop(m: *Machine, io: Io) void {
+        const child = &m.child.?;
+        if (@import("builtin").os.tag == .windows) {
+            // Child.kill calls RtlReportSilentProcessExit, which aborts
+            // under Wine before it can stop the auxstats process.
+            const api = struct {
+                extern "kernel32" fn TerminateProcess(std.os.windows.HANDLE, u32) callconv(.winapi) i32;
+            };
+            _ = api.TerminateProcess(child.id.?, 1);
+            _ = child.wait(io) catch {};
+        } else child.kill(io);
+    }
+
     fn start(m: *Machine, io: Io, env: *const Env, group: *Io.Group, name: Str, local: Str) !void {
         const pair = std.mem.cutScalar(u8, name, ':');
         const host = if (pair) |p| p[0] else name;
         m.* = .{ .name = std.mem.sliceTo(host, '.') };
         const argv: []const Str = if (std.mem.eql(u8, name, local)) &.{"auxstats"} else if (pair) |p| &.{ "auxstats", host, p[1] } else &.{ "auxstats", host };
         m.child = try std.process.spawn(io, .{ .argv = argv, .environ_map = env, .stdin = .ignore, .stdout = .pipe });
-        errdefer m.child.?.kill(io);
+        errdefer m.stop(io);
         try group.concurrent(io, read, .{ m, io, m.child.?.stdout.? });
         m.child.?.stdout = null; // owned by the reader
     }
@@ -438,7 +451,7 @@ pub fn run(io: Io, a: Alloc, env: *const Env, name: Str, args: []const [:0]const
     var n: usize = 0;
     var group: Io.Group = .init;
     defer {
-        for (machines[0..n]) |*m| m.child.?.kill(io);
+        for (machines[0..n]) |*m| m.stop(io);
         group.cancel(io);
     }
     for (0..machines.len) |i| {
@@ -470,6 +483,10 @@ pub fn run(io: Io, a: Alloc, env: *const Env, name: Str, args: []const [:0]const
     var win: window.Window = undefined;
     if (@hasDecl(window.Window, "openDevdraw")) {
         try win.openDevdraw(io, a, env, "stats", size.w, size.h, placement);
+    } else if (std.mem.indexOfAny(u8, opt.winsize, ", ") != null) {
+        // Only positioned forms have a coordinate separator. Keep the
+        // desktop's automatic placement for a plain width x height.
+        try win.openResizableAt(a, "stats", size.w, size.h, d.Pt(placement.x, placement.y));
     } else try win.openResizable(io, a, env, "stats", size.w, size.h);
     defer win.close();
     var screen = try mem.Image.init(a, d.Rect(0, 0, size.w, size.h), d.XRGB32);

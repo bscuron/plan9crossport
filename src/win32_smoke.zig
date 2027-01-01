@@ -745,3 +745,31 @@ fn mixedAcmeEdit(comptime script: []const u8) !void {
     try t.expectEqual(0, WaitForSingleObject(editor.id.?, 10000));
     try t.expect((try editor.wait(io)).success());
 }
+
+test "installed stats uses the requested client origin and size" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const api = struct {
+        const Rect = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
+        const Point = extern struct { x: i32, y: i32 };
+        extern "user32" fn GetClientRect(win.HWND, *Rect) callconv(.winapi) i32;
+        extern "user32" fn ClientToScreen(win.HWND, *Point) callconv(.winapi) i32;
+    };
+    const io = t.io;
+    std.Io.Dir.cwd().access(io, "stats.exe", .{}) catch return error.SkipZigTest;
+    for ([_][]const u8{ "320x240@101,119", "101 119 421 359" }) |spec| {
+        var stats = try std.process.spawn(io, .{ .argv = &.{ ".\\stats.exe", "-W", spec } });
+        defer stats.kill(io);
+        const h = try editorWindow(stats.id.?, "stats");
+        var rect: api.Rect = undefined;
+        try t.expect(api.GetClientRect(h, &rect) != 0);
+        try t.expectEqual(320, rect.right);
+        try t.expectEqual(240, rect.bottom);
+        var origin = api.Point{ .x = 0, .y = 0 };
+        try t.expect(api.ClientToScreen(h, &origin) != 0);
+        try t.expectEqual(101, origin.x);
+        try t.expectEqual(119, origin.y);
+        try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
+        try t.expectEqual(0, WaitForSingleObject(stats.id.?, 10000));
+        try t.expect((try stats.wait(io)).success());
+    }
+}
