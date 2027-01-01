@@ -170,6 +170,39 @@ ln -s "$tmp/file/original" "$tmp/file/f/abc_def"
 printf '1,2f\nq\n' | "$nine" upas/nedmail -rf "$tmp/file/inbox" >"$tmp/file/log" 2>"$tmp/file/errors"
 test "$(cat "$tmp/file/f/forward")" = keep
 cat "$tmp/file/abc_def" "$tmp/file/abc_def" | cmp - "$tmp/file/original"
+# Capture rc arguments and pipeline bytes privately. Nothing in the
+# message or command text is interpreted by the capture program.
+(
+    export PLAN9="$tmp/commands"
+    mkdir -p "$PLAN9/bin"
+    cat >"$PLAN9/bin/rc" <<'RC'
+#!/bin/sh
+test "$1" = -c || exit 1
+printf '[%s]\n' "$2" >>"$PLAN9/args"
+case "$2" in
+    'reader input ') IFS= read -r line; printf '%s' "$line" >"$PLAN9/input";;
+    'body ') cat >"$PLAN9/body";;
+    'raw ') cat >"$PLAN9/raw";;
+esac
+RC
+    chmod +x "$PLAN9/bin/rc"
+    "$nine" upas/nedmail -f "$tmp/msg/rawunix" >"$PLAN9/out" <<'COMMANDS'
+!reader    input
+test input
+|
+||cmd
+1.2|body
+1|| raw
+=
+!!oops
+q
+COMMANDS
+    printf '[reader input ]\n[body ]\n[raw ]\n' | cmp - "$PLAN9/args"
+    printf 'test input' | cmp - "$PLAN9/input"
+    printf 'One message.' | cmp - "$PLAN9/body"
+    cmp "$tmp/msg/rawunix" "$PLAN9/raw"
+    printf '1 message\n: !\n: !usage: | cmd\n: !address\n: !\n1.2: !\n1: 1\n1: !illegal command\n1: ' | cmp - "$PLAN9/out"
+)
 # Capture attachment requests in a private file. No viewer or plumb rules.
 (
     export NAMESPACE="$tmp"
