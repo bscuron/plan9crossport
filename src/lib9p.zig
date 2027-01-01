@@ -17,6 +17,23 @@ pub const Options = struct {
     descriptor: ?struct { writer: *Io.net.Stream.Writer, pending: *?Io.net.Stream } = null,
 };
 
+/// Background named-service branch of threadpostmountsrv. Post before
+/// launching the worker and unpost after its last session exits. The
+/// context and allocator must outlive the returned worker.
+pub fn postService(io: Io, allocator: std.mem.Allocator, user: []const u8, env: *const std.process.Environ.Map, name: []const u8, context: anytype, comptime session: anytype) !Io.Future(anyerror!void) {
+    const post = @import("post9p.zig");
+    const Worker = struct {
+        fn run(task_io: Io, posted: post.Service, ctx: @TypeOf(context)) anyerror!void {
+            var service = posted;
+            defer service.deinit(task_io);
+            try service.run(task_io, ctx, session);
+        }
+    };
+    var service = try post.listen(io, allocator, user, env, name);
+    errdefer service.deinit(io);
+    return io.concurrent(Worker.run, .{ io, service, context });
+}
+
 /// Returns null only on clean EOF between messages. Slices borrow buf.
 pub fn receiveFrame(in: *Io.Reader, buf: []u8) !?[]const u8 {
     if (buf.len < 7) return error.InvalidLength;

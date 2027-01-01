@@ -142,16 +142,8 @@ pub const Tree = struct {
             fn session(shared: *Tree, in: *Io.Reader, out: *Io.Writer) !void {
                 try shared.serve(name, in, out);
             }
-
-            fn run(shared: *Tree, posted: post9p.Service) anyerror!void {
-                var service = posted;
-                defer service.deinit(shared.io);
-                try service.run(shared.io, shared, session);
-            }
         };
-        var service = try post9p.listen(tree.io, tree.allocator, user, env, name);
-        errdefer service.deinit(tree.io);
-        return tree.io.concurrent(Worker.run, .{ tree, service });
+        return lib.postService(tree.io, tree.allocator, user, env, name, tree, Worker.session);
     }
 
     fn serveWithLong(tree: *Tree, comptime name: Str, in: *Io.Reader, out: *Io.Writer, comptime ULong: type) !void {
