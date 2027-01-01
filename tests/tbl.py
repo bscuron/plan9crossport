@@ -39,6 +39,17 @@ with tempfile.TemporaryDirectory() as tmp:
         check(table(spec, b"T{\nblock\nT}\tx"))
     check(table("a l", b"heading\trow\nT{\nblock\nT}\tx"))
 
+    # Extra registers for trailing rules, staggered strokes and joins at
+    # the frame and at partial rules. -TX uses a single horizontal stroke.
+    for spec in ("l|l", "l|||l", "|l|l|", "||l||l||", "box; ||l||l||",
+                 "doublebox; |l|l|", "doublebox; l||l", "allbox; l||l",
+                 "expand; l|l|", "linesize(3); l||l"):
+        data = b"".join(table(spec, rows) for rows in (
+            b"left\tright\nA\tB", b"=\nx\ty", b"x\ty\n=", b"x\ty\n_\na\tb",
+            b"x\ty\n=\tb\nc\t=", b"x\ty\n_\tb\nc\t_", b"x\ty\n=\t="))
+        check(data)
+        check(data, "-TX", "-")
+
     # The .fc request and all width measurements must agree, even if
     # both default control characters occur in numeric fields and spans.
     for reserved in (b"\x02", b"\x03", b"\x02\x03", b"\x02\x03\x05\x06\x07",
