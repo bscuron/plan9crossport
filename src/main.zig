@@ -336,6 +336,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .iconv => return @import("iconv.zig").run(io, alloc, if (direct != null) self else argv[0], args, out),
         .img => return @import("img.zig").run(io, alloc, env, if (direct != null) self else argv[0], args),
         .clock => return @import("clock.zig").run(io, alloc, env),
+        .tweak => return @import("tweak.zig").run(io, alloc, env, if (direct != null) self else argv[0], args),
         .stats => return @import("stats.zig").run(io, alloc, env, if (direct != null) self else argv[0], args),
         .gview => return @import("gview.zig").run(io, alloc, env, if (direct != null) self else argv[0], args),
         .cmapcube => return @import("cmapcube.zig").run(io, alloc, env, if (direct != null) self else argv[0], args),
