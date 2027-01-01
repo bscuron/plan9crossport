@@ -709,6 +709,16 @@ fn clipInput(r: *R, im: Image, offset: P) bool {
     return true;
 }
 
+/// Source and destination regions touched after all three draw clips.
+/// Layered sources need these bounds before updating the saved image.
+pub fn drawclip(dst: Image, rect: R, src: Image, sp: P, mask: Image, mp: P) ?struct { dst: R, src: R } {
+    var r = rect;
+    if (!draw.rectclip(&r, dst.clipr) or !draw.rectclip(&r, dst.r)) return null;
+    const offset = wrappedSub(sp, rect.min);
+    if (!clipInput(&r, src, offset) or !clipInput(&r, mask, wrappedSub(mp, rect.min))) return null;
+    return .{ .dst = r, .src = draw.Rpt(wrappedAdd(r.min, offset), wrappedAdd(r.max, offset)) };
+}
+
 fn byteChannels(chan: u32) bool {
     var desc = chan;
     while (desc != 0) : (desc >>= 8) if (desc & 15 != 8) return false;

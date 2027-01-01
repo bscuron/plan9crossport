@@ -687,6 +687,17 @@ pub const Device = struct {
         @memcpy(try d.newReply(w.buffered().len), w.buffered());
         d.info_id = null;
     }
+    fn saveSource(d: *Device, source: View, area: Rect, raw: bool) void {
+        var view = source;
+        var read = area;
+        if (!draw.rectclip(&read, source.window.image.r)) return;
+        while (true) {
+            const stack = d.screens.getPtr(view.screen).?;
+            read = stack.state.readArea(view.window, read, raw) orelse return;
+            view = stack.parent orelse return;
+            stack.state.expose(read);
+        }
+    }
     fn transfer(d: *Device, r: *Io.Reader, op: u8) !void {
         const id = try number(r);
         const im = try d.drawable(id);
@@ -698,14 +709,7 @@ pub const Device = struct {
             const bytes = try d.newReply(n);
             errdefer d.discardReply();
             _ = try mem.unloadmemimage(im, area, bytes);
-            var view = d.views.get(try d.resolve(id));
-            var read = area;
-            while (view) |v| {
-                const stack = d.screens.getPtr(v.screen).?;
-                read = stack.state.unloaded(v.window, read) orelse break;
-                view = stack.parent;
-                if (view != null) stack.state.expose(read);
-            }
+            if (d.views.get(try d.resolve(id))) |v| d.saveSource(v, area, true);
         } else {
             const load = if (op == 'y') mem.loadmemimage(im, area, r.buffered()) else mem.cloadmemimage(im, area, r.buffered());
             const consumed = load catch return error.BadWriteImage;
@@ -933,7 +937,8 @@ pub const Device = struct {
                     const target = try number(&r);
                     const dst = try d.drawable(target);
                     defer d.syncScreen(target, .capture);
-                    const src = try d.drawImage(try number(&r), .source);
+                    const source = try number(&r);
+                    const src = try d.drawImage(source, .source);
                     const mask_id = try number(&r);
                     const mask = try d.drawable(mask_id);
                     const area = try rectangle(&r);
@@ -944,7 +949,21 @@ pub const Device = struct {
                     // libmemlayer ignores window masks, but devdraw has
                     // already consumed the draw operator and flushes dst.
                     if (d.views.contains(try d.resolve(mask_id))) continue;
+                    const view = d.views.get(try d.resolve(source));
+                    var saved_dst: ?Rect = null;
+                    if (view) |v| {
+                        const clipped = mem.drawclip(dst, area, src, sp, mask, mp) orelse continue;
+                        var read = clipped.src;
+                        // Overlapping self-copies hide the bounding rectangle
+                        // and write the result through the same saved image.
+                        if (src.data.ptr == dst.data.ptr) {
+                            if (draw.rectXrect(read, clipped.dst)) draw.combinerect(&read, clipped.dst);
+                            saved_dst = clipped.dst;
+                        }
+                        d.saveSource(v, read, false);
+                    }
                     try mem.memimagedraw(dst, area, src, sp, mask, mp, op);
+                    if (saved_dst) |written| d.saveSource(view.?, written, false);
                 },
                 'y', 'Y', 'r' => try d.transfer(&r, cmd),
                 else => return error.BadDrawCommand,
