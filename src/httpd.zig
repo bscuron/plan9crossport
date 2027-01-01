@@ -195,12 +195,23 @@ pub const MimeLexer = struct {
 
 fn parameterNumber(value: Str) f32 {
     const s = std.mem.trimStart(u8, value, " \t");
+    if (std.ascii.startsWithIgnoreCase(s, "nan")) return std.math.nan(f32);
     var end: usize = 0;
     if (end < s.len and (s[end] == '-' or s[end] == '+')) end += 1;
+    if (std.ascii.startsWithIgnoreCase(s[end..], "inf"))
+        return if (s[0] == '-') -std.math.inf(f32) else std.math.inf(f32);
     while (end < s.len and std.ascii.isDigit(s[end])) end += 1;
     if (end < s.len and s[end] == '.') {
         end += 1;
         while (end < s.len and std.ascii.isDigit(s[end])) end += 1;
+        if (end < s.len and s[end] == '.') {
+            // lib9 strtod resets its decimal point before stopping here.
+            var n: f64 = 0;
+            for (s[0..end]) |c| {
+                if (std.ascii.isDigit(c)) n = n * 10 + @as(f64, @floatFromInt(c - '0'));
+            }
+            return @floatCast(if (s[0] == '-') -n else n);
+        }
     }
     if (end < s.len and (s[end] == 'e' or s[end] == 'E')) {
         var pos = end + 1;
@@ -210,7 +221,7 @@ fn parameterNumber(value: Str) f32 {
             end = pos;
         }
     }
-    return std.fmt.parseFloat(f32, s[0..end]) catch 0;
+    return @floatCast(std.fmt.parseFloat(f64, s[0..end]) catch 0);
 }
 
 // Iterate in wire order. mimeok prepends each entry, so the last matching
@@ -235,13 +246,23 @@ const AcceptParser = struct {
             return null;
         }
         while (l.take(';')) {
-            const key = l.word(false) orelse break;
-            if (!l.take('=')) break;
-            const value = l.word(true) orelse break;
+            const key = l.word(false) orelse {
+                // mimeok consumes one non-word token after a semicolon.
+                if (l.peek() == '"') {
+                    _ = l.word(true);
+                } else if (l.rest.len != 0) l.rest = l.rest[1..];
+                continue;
+            };
+            // Once a key was read, a missing '=' or value ends the
+            // entire list, even when the next token is a comma.
+            const value = (if (l.take('=')) l.word(true) else null) orelse {
+                l.rest = "";
+                break;
+            };
             if (std.mem.eql(u8, key, "q")) rule.q = parameterNumber(value);
             if (std.mem.eql(u8, key, "mxb")) {
                 const n = parameterNumber(value);
-                rule.mxb = if (n >= -2147483648.0 and n < 2147483648.0) @intFromFloat(n) else 0;
+                rule.mxb = if (n >= -2147483648.0 and n < 2147483648.0) @intFromFloat(n) else std.math.minInt(i32);
             }
         }
         if (l.peek() != ',') l.rest = "";
@@ -426,47 +447,83 @@ fn failureReply(out: *Io.Writer, stamp: u32, reason: HReason, detail: Str, conne
     try out.flush();
 }
 
-const weekdays = [_]Str{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
-pub fn hdatefmt(out: *Io.Writer, stamp: u32) !void {
-    const d = calendar.isoDate(stamp);
-    try out.print("{s}, {d:0>2} {s} {d} {d:0>2}:{d:0>2}:{d:0>2} GMT", .{ weekdays[(stamp / 86400 + 4) % 7], d[2], calendar.months[d[1] - 1][0..3], @as(u16, d[0]) + 1900, d[3], d[4], d[5] });
+const weekdays = [_]Str{ "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+
+pub fn hdatefmt(out: *Io.Writer, stamp: u64) !void {
+    const d = calendar.Civil.fromSeconds(std.math.cast(i64, stamp) orelse return error.InvalidDate, .{});
+    try out.print("{s}, {d:0>2} {s} {d} {d:0>2}:{d:0>2}:{d:0>2} GMT", .{
+        weekdays[d.weekday][0..3], d.day,                       calendar.months[d.month - 1][0..3], d.year,
+        d.time.getHoursIntoDay(),  d.time.getMinutesIntoHour(), d.time.getSecondsIntoMinute(),
+    });
 }
-fn decimal(s: Str) !u32 {
-    return std.fmt.parseInt(u32, s, 10);
-}
-pub fn date(s: Str) !u32 {
-    var fields = std.mem.tokenizeAny(u8, s, " \t,-:");
-    const wd = fields.next() orelse return error.InvalidDate;
-    if (wd.len < 3) return error.InvalidDate;
+
+const DateParser = struct {
+    rest: Str,
+
+    fn word(p: *DateParser) Str {
+        while (p.rest.len != 0 and !std.ascii.isAlphanumeric(p.rest[0])) p.rest = p.rest[1..];
+        const start = p.rest;
+        while (p.rest.len != 0 and std.ascii.isAlphabetic(p.rest[0])) p.rest = p.rest[1..];
+        return start[0 .. start.len - p.rest.len];
+    }
+
+    fn number(p: *DateParser, max: i32) !i32 {
+        while (p.rest.len != 0 and !std.ascii.isDigit(p.rest[0])) p.rest = p.rest[1..];
+        if (p.rest.len == 0) return error.InvalidDate;
+        var n: i32 = 0;
+        while (p.rest.len != 0 and std.ascii.isDigit(p.rest[0])) : (p.rest = p.rest[1..])
+            n = n *% 10 +% (p.rest[0] - '0');
+        if (n < 0 or n > max) return error.InvalidDate;
+        return n;
+    }
+
+    fn year(p: *DateParser) !i32 {
+        const y = try p.number(std.math.maxInt(i32));
+        if (y >= 1970) return y - 1900;
+        if (y >= 70 and y <= 99) return y;
+        return error.InvalidDate;
+    }
+
+    fn month(name: Str) ?i32 {
+        for (calendar.months, 0..) |m, i| {
+            if (eq(m[0..3], name)) return @intCast(i);
+        }
+        return null;
+    }
+};
+
+fn parseDate(s: Str) !u64 {
+    var p = DateParser{ .rest = std.mem.sliceTo(s, 0) };
+    const wd = p.word();
     for (weekdays) |day| {
-        if (eq(day, wd[0..3])) break;
+        if (eq(day, wd) or eq(day[0..3], wd)) break;
     } else return error.InvalidDate;
-    var v: [6]Str = undefined;
-    for (&v) |*p| p.* = fields.next() orelse return error.InvalidDate;
-    const asctime = std.ascii.isAlphabetic(v[0][0]);
-    const month = v[if (asctime) @as(usize, 0) else 1];
-    const mon = for (calendar.months, 0..) |name, i| {
-        if (eq(name[0..3], month)) break i;
-    } else return error.InvalidDate;
-    const day = try decimal(v[if (asctime) @as(usize, 1) else 0]);
-    var year = try decimal(v[if (asctime) @as(usize, 5) else 2]);
-    if (year >= 70 and year < 100) year += 1900;
-    const index: usize = if (asctime) 2 else 3;
-    const hour = try decimal(v[index]);
-    const minute = try decimal(v[index + 1]);
-    const second = try decimal(v[index + 2]);
-    if (year < 1970 or year > 2106 or day < 1 or hour >= 24 or minute >= 60 or second >= 60) return error.InvalidDate;
-    const feb: u32 = if (std.time.epoch.isLeapYear(@intCast(year))) 29 else 28;
-    const days = [_]u32{ 31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-    if (day > days[mon]) return error.InvalidDate;
-    var total: u64 = day - 1;
-    for (1970..year) |y| total += std.time.epoch.getDaysInYear(@intCast(y));
-    for (days[0..mon]) |n| total += n;
-    return std.math.cast(u32, total * 86400 + hour * 3600 + minute * 60 + second) orelse error.InvalidDate;
+    const first_month = DateParser.month(p.word());
+    var tm = calendar.Tm{};
+    tm.mday = try p.number(31);
+    if (tm.mday == 0) return error.InvalidDate;
+    tm.mon = first_month orelse DateParser.month(p.word()) orelse return error.InvalidDate;
+    if (first_month == null) tm.year = try p.year();
+    tm.hour = try p.number(23);
+    tm.min = try p.number(59);
+    tm.sec = try p.number(59);
+    if (first_month != null) {
+        tm.year = try p.year();
+    } else if (!std.ascii.startsWithIgnoreCase(p.word(), "gmt")) return error.InvalidDate;
+    // date.c accepts days 1..31 and lets tm2sec normalize month overflow.
+    // A GMT conversion does not consult the local zone or perform I/O.
+    return @intCast(try calendar.tm2sec(Io.failing, null, tm));
 }
-pub fn hdate2sec(s: Str) u32 {
-    return date(s) catch 0;
+
+/// Checked timestamp for callers using 32-bit file metadata.
+pub fn date(s: Str) !u32 {
+    return std.math.cast(u32, try parseDate(s)) orelse error.InvalidDate;
 }
+
+pub fn hdate2sec(s: Str) u64 {
+    return parseDate(s) catch 0;
+}
+
 pub fn header(req: *const Request, name: Str) ?Str {
     var it = req.iterateHeaders();
     while (it.next()) |field| if (eq(name, field.name)) return field.value;
@@ -778,7 +835,7 @@ pub fn hunallowed(req: *Request, allowed: Str) !void {
 test "HTTP dates parse RFC 1123, RFC 850 and asctime" {
     const t = std.testing;
     for ([_]Str{ "Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994" }) |s| try t.expectEqual(784111777, hdate2sec(s));
-    try t.expectEqual(0, hdate2sec("Sat, 29 Feb 2025 12:00:00 GMT"));
+    try t.expectEqual(1740830400, hdate2sec("Sat, 29 Feb 2025 12:00:00 GMT"));
     var buf: [40]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
     try hdatefmt(&out, 784111777);
@@ -1252,4 +1309,56 @@ test "libhttpd braces in comments, quoted strings and free text are literal" {
     try t.expectEqualStrings(" {test}", head.client.?);
     try t.expectEqualStrings("{name}", head.ifnomatch.?.etag);
     try t.expectEqual(2, head.range.len);
+}
+
+test "libhttpd dates distinguish exact weekday and month names and require GMT only after day-first dates" {
+    const t = std.testing;
+    for ([_]Str{
+        "Sun.06/Nov/94_08:49:37 gmt+1",
+        "SUNday Nov  6 08:49:37 1994",
+        "Sun stale 06 Nov 1994 08:49:37 gmtanything",
+    }) |input| try t.expectEqual(784111777, hdate2sec(input));
+    for ([_]Str{
+        "Sun, 06 Nov 1994 08:49:37 UTC",
+        "Sun, 06 Nov 1994 08:49:37",
+        "Sunzz, 06 Nov 1994 08:49:37 GMT",
+        "Sun, 06 November 1994 08:49:37 GMT",
+        "Sun, 32 Nov 1994 08:49:37 GMT",
+    }) |input| try t.expectError(error.InvalidDate, date(input));
+    try t.expectEqual(767782177, hdate2sec("Tue, 31 Apr 1994 08:49:37 GMT"));
+}
+
+test "libhttpd dates retain wide Plan 9 timestamps" {
+    const t = std.testing;
+    const input = "Thu, 01 Jan 2107 00:00:01 GMT";
+    const stamp = hdate2sec(input);
+    try t.expectEqual(4323283201, stamp);
+    try t.expectError(error.InvalidDate, date(input));
+    var buf: [40]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try hdatefmt(&out, stamp);
+    try t.expectEqualStrings("Sat, 01 Jan 2107 00:00:01 GMT", out.buffered());
+}
+
+test "libhttpd mimeok preserves prior rules on incomplete parameters" {
+    const t = std.testing;
+    for ([_]Str{ "image/gif;,text/plain", "image/gif;foo,text/plain", "image/gif;q=,text/plain" }) |value|
+        try t.expect(!hcheckcontent("text/plain", value, 10));
+    for ([_]Str{ "image/gif;;,text/plain", "image/gif;=,text/plain", "image/gif;\"quoted\",text/plain" }) |value|
+        try t.expect(hcheckcontent("text/plain", value, 10));
+}
+
+test "libhttpd numeric Accept parameters use lib9 decimal prefixes and float narrowing" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var rules: ?*HContent = null;
+    try hparseaccept(arena.allocator(), &rules, "text/plain;q=nan;mxb=inf, image/gif;q=-infinity;mxb=99999999999999", true);
+    try t.expectEqual(-std.math.inf(f32), rules.?.q);
+    try t.expectEqual(std.math.minInt(i32), rules.?.mxb);
+    try t.expect(std.math.isNan(rules.?.next.?.q));
+    try t.expectEqual(std.math.minInt(i32), rules.?.next.?.mxb);
+    try t.expect(hcheckcontent("text/plain", "text/plain;mxb=1.2.3", 10));
+    try t.expect(!hcheckcontent("text/plain", "text/plain;mxb=1.2.3", 13));
+    try t.expect(!hcheckcontent("text/plain", "text/plain;mxb=\" 4cats\"", 10));
 }
