@@ -109,7 +109,7 @@ const Packet = struct {
             cursor += 1;
             if (len == 0) {
                 p.pos = next_pos orelse cursor;
-                return p.arena.dupe(u8, out.buffered());
+                return p.arena.dupe(u8, std.mem.sliceTo(out.buffered(), 0));
             }
             if (len & 0xc0 == 0xc0) {
                 if (cursor >= end) return error.CorruptDnsPacket;
@@ -121,9 +121,13 @@ const Packet = struct {
             if (len > 63 or len > end - cursor) return error.CorruptDnsPacket;
             if (out.end != 0) out.writeByte('.') catch return error.CorruptDnsPacket;
             for (p.bytes[cursor..][0..len]) |ch| {
-                if (std.mem.indexOfScalar(u8, "\".$();@\\", ch) != null)
+                // OpenBSD dn_expand quotes only the label separator
+                // and the escape character, passing other bytes through.
+                const openbsd = @import("builtin").os.tag == .openbsd;
+                const special: Str = if (openbsd) ".\\" else "\".$();@\\";
+                if (std.mem.indexOfScalar(u8, special, ch) != null)
                     out.writeByte('\\') catch return error.CorruptDnsPacket;
-                if (ch <= 32 or ch >= 127)
+                if (!openbsd and (ch <= 32 or ch >= 127))
                     out.print("\\{d:0>3}", .{ch}) catch return error.CorruptDnsPacket
                 else
                     out.writeByte(ch) catch return error.CorruptDnsPacket;
@@ -183,10 +187,16 @@ const Packet = struct {
             .sig => try p.decode("SCCLLLSNY", &.{ "type", "alg", "labels", "ttl", "exp", "incep", "tag", "signer", "sig" }),
             .cert => try p.decode("SSCY", &.{ "type", "tag", "alg", "cert" }),
             // The original resolver installs %I only, leaving %H unhandled.
-            .null => try p.append("null", "%H%"),
+            .null => {
+                try p.append("null", "%H%");
+                p.pos = p.end;
+            },
             else => {},
         }
-        p.pos = p.end;
+        // rrnext resumes at the end of the decoded fields. In particular,
+        // TXT consumes one string and RP only the first name. Windows
+        // delivers separate native records, so retain their boundaries.
+        if (@import("builtin").os.tag == .windows) p.pos = p.end;
         p.end = p.bytes.len;
         p.line += 1;
     }
@@ -298,4 +308,41 @@ test "DNS strings are bounded and malformed lengths cannot consume the next reco
 
 test {
     _ = @import("ndbdnswin.zig");
+}
+
+test "OpenBSD dn_expand escapes dots and backslashes but preserves other label bytes" {
+    if (@import("builtin").os.tag != .openbsd) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const packet = comptime header(3) ++
+        rrData(.cname, "\x08.\"$();@\\" ++ owner_ptr) ++
+        rrData(.cname, "\x05a b\tc" ++ owner_ptr) ++
+        rrData(.cname, "\x03a\x00b" ++ owner_ptr);
+    const entry = (try unpack(arena.allocator(), packet)).?;
+    try t.expectEqualStrings("\\.\"$();@\\\\.test.invalid", entry.fields[1].value);
+    try t.expectEqualStrings("a b\tc.test.invalid", entry.fields[3].value);
+    try t.expectEqualStrings("a", entry.fields[5].value);
+}
+
+test "sysdnsquery resumes after the first TXT string or RP name" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const address = comptime rrData(.ip, "\xc0\x00\x02\x01");
+    const txt = comptime header(2) ++ rrData(.txt, "\x03abc\x03def") ++ address;
+    const txt_entry = (try unpack(a, txt)).?;
+    try t.expectEqualStrings("abc", txt_entry.fields[1].value);
+    try t.expectEqualStrings("def.test.invalid", txt_entry.fields[2].value);
+    try t.expectEqualStrings("192.0.2.1", txt_entry.fields[3].value);
+    // C reads the second RP name as the next owner. Use a zero TTL
+    // so even that shifted header describes an in-bounds payload.
+    const zero_ttl = owner_ptr ++ "\x00\x01\x00\x01\x00\x00\x00\x00\x00\x04\xc0\x00\x02\x01";
+    const rp = comptime header(2) ++ rrData(.rp, owner_ptr ++ "\x04mail" ++ owner_ptr) ++ zero_ttl;
+    const rp_entry = (try unpack(a, rp)).?;
+    try t.expectEqual(3, rp_entry.fields.len);
+    try t.expectEqualStrings("test.invalid", rp_entry.fields[1].value);
+    try t.expectEqualStrings("mail.test.invalid", rp_entry.fields[2].value);
 }
