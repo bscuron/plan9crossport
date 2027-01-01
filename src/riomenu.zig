@@ -31,6 +31,7 @@ pub const Menu = struct {
     items: [128]Item = undefined,
     n: usize = 0,
     selected: ?usize = null,
+    draining: bool = false,
     x: i32 = 0,
     y: i32 = 0,
     button: u8 = 0,
@@ -140,19 +141,32 @@ pub const Menu = struct {
         return if (i < menu.n) i else null;
     }
     pub fn motion(menu: *Menu, x: i32, y: i32) !void {
+        if (menu.draining) return;
         const candidate = menu.hit(x, y);
         if (candidate == menu.selected) return;
         if (menu.selected) |i| try menu.paint(i, false);
         if (candidate) |i| try menu.paint(i, true);
         menu.selected = candidate;
     }
-    pub fn release(menu: *Menu, button: u8, x: i32, y: i32) !?Item {
+    pub fn release(menu: *Menu, button: u8, x: i32, y: i32, more: bool) !?Item {
+        var choice: ?Item = null;
+        if (!menu.draining) {
+            if (button != menu.button) return null;
+            if (menu.hit(x, y)) |i| {
+                choice = menu.items[i];
+                if (menu.items[i].action != .version) menu.last[button - 2] = i;
+            }
+        }
+        // menuhit records the row before canceling a chord. ungrab then
+        // waits for the final release with the original menu still up.
+        if (more) {
+            menu.draining = true;
+            return null;
+        }
         try menu.w.request(10, 0, &.{menu.w.id}, "");
-        defer menu.n = 0;
-        if (button != menu.button) return null;
-        const i = menu.hit(x, y) orelse return null;
-        menu.last[button - 2] = i;
-        return menu.items[i];
+        menu.n = 0;
+        menu.draining = false;
+        return choice;
     }
 };
 test "menu release outside or below cancels" {
