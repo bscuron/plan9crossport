@@ -204,7 +204,7 @@ pub const Device = struct {
         const dst = try d.drawable(id);
         defer d.syncScreen(id, .capture);
         const font = d.fonts.get(id) orelse return error.BadFont;
-        const src = try d.drawable(try number(r));
+        const src = try d.drawImage(try number(r), .source);
         const ch = try font.get(try r.takeInt(u16, .little));
         const area = try rectangle(r);
         const sp = try point(r);
@@ -218,14 +218,14 @@ pub const Device = struct {
         const target = try number(r);
         var dst = try d.drawable(target);
         defer d.syncScreen(target, .capture);
-        const src = try d.drawable(try number(r));
+        const src = try d.drawImage(try number(r), .source);
         const id = try number(r);
         const stencil = try d.drawable(id);
         const font = d.fonts.get(id) orelse return error.BadFont;
         var p = try point(r);
         p.y -= font.ascent;
         dst.clipr = try clipRect(r);
-        d.clipWindow(target, &dst);
+        d.clipWindow(try d.resolve(target), &dst, .target);
         var sp = try point(r);
         const count = try r.takeInt(u16, .little);
         const extra: usize = if (background) 12 else 0;
@@ -233,7 +233,7 @@ pub const Device = struct {
         const op = d.op;
         d.op = .SoverD;
         if (background) {
-            const bg = try d.drawable(try number(r));
+            const bg = try d.drawImage(try number(r), .source);
             const bp = try point(r);
             const indexes = try r.peek(@as(usize, count) * 2);
             var width: i32 = 0;
@@ -380,16 +380,27 @@ pub const Device = struct {
         return d.images.getPtr(d.bindings.get(id) orelse id) orelse error.UnknownImage;
     }
     fn drawable(d: *Device, id: u32) !Image {
+        return d.drawImage(id, .target);
+    }
+    const ImageUse = enum { target, source, line_source };
+    fn drawImage(d: *Device, id: u32, use: ImageUse) !Image {
         d.syncScreen(id, .expose);
-        var im = (try d.image(id)).*;
-        d.clipWindow(id, &im);
+        const resolved = try d.resolve(id);
+        var im = (try d.storage(resolved)).*;
+        d.clipWindow(resolved, &im, use);
         return im;
     }
     // Clear windows draw through the screen image. Translate each parent
     // clip into the window's logical coordinates without changing its own.
-    fn clipWindow(d: *Device, id: u32, im: *Image) void {
-        var view = d.views.get(d.resolve(id) catch return) orelse return;
+    fn clipWindow(d: *Device, id: StorageId, im: *Image, use: ImageUse) void {
+        var view = d.views.get(id) orelse return;
         var offset = draw.ZP;
+        // libmemlayer refuses layered line sources. Other draws may read
+        // an obscured source only when it has a backing store.
+        if (use == .line_source) {
+            im.clipr = draw.ZR;
+            return;
+        }
         while (view.window.clear) {
             const stack = d.screens.getPtr(view.screen).?;
             offset = draw.addpt(offset, view.window.delta());
@@ -400,6 +411,7 @@ pub const Device = struct {
             }
             view = stack.parent orelse return;
         }
+        if (use == .source and view.window.refresh != null) im.clipr = draw.ZR;
     }
     // Read a composed base from the innermost windows outward. After a
     // direct draw, propagate updated visible pixels in the reverse order.
@@ -461,7 +473,8 @@ pub const Device = struct {
         if (direction == .expose) stack.state.expose(stack.state.image.r);
     }
     fn fillBackground(d: *Device, stack: *Stack, area: Rect, source: Point) !void {
-        const tile = (try d.storage(stack.fill)).*;
+        var tile = (try d.storage(stack.fill)).*;
+        d.clipWindow(stack.fill, &tile, .source);
         // A clipped fill leaves the old visible pixels outside its coverage.
         const sample = draw.Rpt(source, draw.addpt(source, draw.subpt(area.max, area.min)));
         if (!draw.rectinrect(sample, tile.clipr) or (!tile.repl and !draw.rectinrect(sample, tile.r))) {
@@ -858,7 +871,7 @@ pub const Device = struct {
                     const right = try number(&r);
                     const radius = try r.takeInt(i32, .little);
                     if (radius < 0) return error.NegativeLineWidth;
-                    const src = try d.drawable(try number(&r));
+                    const src = try d.drawImage(try number(&r), .line_source);
                     const sp = try point(&r);
                     const op = d.op;
                     d.op = .SoverD;
@@ -873,7 +886,7 @@ pub const Device = struct {
                     const right = try number(&r);
                     const radius = try r.takeInt(i32, .little);
                     if (cmd == 'p' and radius < 0) return error.NegativePolygonWidth;
-                    const src = try d.drawable(try number(&r));
+                    const src = try d.drawImage(try number(&r), if (cmd == 'P') .source else .line_source);
                     const sp = try point(&r);
                     const vertices = try d.a.alloc(Point, n);
                     defer d.a.free(vertices);
@@ -890,7 +903,7 @@ pub const Device = struct {
                     const target = try number(&r);
                     const dst = try d.drawable(target);
                     defer d.syncScreen(target, .capture);
-                    const src = try d.drawable(try number(&r));
+                    const src = try d.drawImage(try number(&r), .source);
                     const center = try point(&r);
                     const a = try r.takeInt(i32, .little);
                     const b = try r.takeInt(i32, .little);
@@ -913,7 +926,7 @@ pub const Device = struct {
                     const target = try number(&r);
                     const dst = try d.drawable(target);
                     defer d.syncScreen(target, .capture);
-                    const src = try d.drawable(try number(&r));
+                    const src = try d.drawImage(try number(&r), .source);
                     const mask_id = try number(&r);
                     const mask = try d.drawable(mask_id);
                     const area = try rectangle(&r);
