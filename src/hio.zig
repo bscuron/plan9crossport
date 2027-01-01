@@ -39,6 +39,17 @@ pub fn bodyPush(h: *Hio, len: usize, transfer: ?Str) !Hio {
     return body;
 }
 
+/// Offset equivalent of hbuflen(h, h->start + offset).
+pub fn bufLen(h: *const Hio, offset: usize) !usize {
+    const end = switch (h.state) {
+        .read, .end => h.stop,
+        .write => size,
+        else => return error.InvalidState,
+    };
+    if (offset > end) return error.InvalidOffset;
+    return end - offset;
+}
+
 pub fn isError(h: *const Hio) bool {
     return h.state == .failed;
 }
@@ -237,13 +248,21 @@ test "Hio separates chunked flushes and terminates on close" {
 }
 
 const fmt = @import("format.zig");
+const utf = @import("utf.zig");
 
 pub fn print(h: *Hio, a: std.mem.Allocator, pattern: Str, args: []const fmt.Arg) !usize {
     const text = try fmt.smprint(a, pattern, args);
     defer a.free(text);
-    // hprint fills the current block before flushing, unlike hwrite.
-    for (text) |c| try h.putc(c);
-    return text.len;
+    // fmtvprint fills the current block one rune at a time and returns
+    // zero on success. A rune never straddles two output chunks.
+    var rest: Str = text;
+    while (utf.decode(rest)) |rune| {
+        if (h.state != .write or rune.width > size - h.pos) try h.flush();
+        @memcpy(h.buf[h.pos..][0..rune.width], rest[0..rune.width]);
+        h.pos += rune.width;
+        rest = rest[rune.width..];
+    }
+    return 0;
 }
 
 const states = "nrewE";
@@ -319,7 +338,7 @@ test "Hio formats Plan 9 fields and bounds truncated bodies" {
     var buf: [100]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
     var h = writer(&out);
-    try std.testing.expectEqual(4, try h.print(std.testing.allocator, "%d%s", &.{ .{ .int = 23 }, .{ .str = "ms" } }));
+    try std.testing.expectEqual(0, try h.print(std.testing.allocator, "%d%s", &.{ .{ .int = 23 }, .{ .str = "ms" } }));
     try h.close();
     try std.testing.expectEqualStrings("23ms", out.buffered());
     var input = Io.Reader.fixed("abc");
@@ -327,4 +346,20 @@ test "Hio formats Plan 9 fields and bounds truncated bodies" {
     var body = try root.bodyPush(4, "identity");
     try std.testing.expectEqual(null, body.getc());
     try std.testing.expect(body.isError());
+}
+
+test "Hio hprint leaves a multibyte rune intact at the chunk boundary" {
+    const t = std.testing;
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    var h = writer(&out.writer);
+    try h.xferenc(true);
+    const pad: [size - 1]u8 = @splat('a');
+    try t.expectEqual(pad.len, try h.write(&pad));
+    try t.expectEqual(1, try h.bufLen(h.pos));
+    try t.expectEqual(0, try h.print(t.allocator, "%s", &.{.{ .str = "λ!" }}));
+    try t.expectEqual(size - 3, try h.bufLen(h.pos));
+    try h.close();
+    try t.expectEqualStrings("7fff\r\n", out.written()[0..6]);
+    try t.expectEqualStrings("\r\n3\r\nλ!\r\n0\r\n\r\n", out.written()[6 + pad.len ..]);
 }
