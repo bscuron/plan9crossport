@@ -1,5 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
+const utf = @import("utf.zig");
 const Command = @import("command.zig").Command;
 const Args = []const [:0]const u8;
 const Str = []const u8;
@@ -29,15 +30,24 @@ pub fn run(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
     defer for (owned, 0..) |close, i| {
         if (close) files[i].close(io);
     };
-    for (args[0..2], 0..) |path, i| {
-        if (cmd == .comm and std.mem.eql(u8, path, "-")) {
+    for (args[0..2], 0..) |arg, i| {
+        // comm opens #d/0 for each dash, giving each input its own
+        // Bio buffer and, on Linux regular files, an independent offset.
+        const dash = cmd == .comm and std.mem.eql(u8, arg, "-");
+        if (dash and @import("builtin").os.tag == .windows) {
             files[i] = .stdin();
             continue;
         }
+        const path = if (dash) "/dev/fd/0" else arg;
         files[i] = Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
             if (!silent) {
                 const msg = @import("metadata.zig").errorText(err);
-                std.debug.print("{s}{s}: {s}\n", .{ if (cmd == .comm) "comm: cannot open " else "", path, msg });
+                if (cmd == .comm)
+                    std.debug.print("comm: cannot open {f}: {s}\n", .{ utf.fmtString(path), msg })
+                else if (path.len == 0)
+                    std.debug.print("{s}\n", .{msg})
+                else
+                    std.debug.print("{s}: {s}\n", .{ path, msg });
             }
             return 1;
         };
@@ -62,13 +72,25 @@ pub fn run(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
             };
         }
     }
-    var buffers: [2][16384]u8 = undefined;
-    var a = files[0].readerStreaming(io, &buffers[0]);
-    var b = files[1].readerStreaming(io, &buffers[1]);
+    var buffers: [2][65536]u8 = undefined;
+    const size: usize = if (cmd == .comm) 8192 else 65536;
+    var a = files[0].readerStreaming(io, buffers[0][0..size]);
+    var b = files[1].readerStreaming(io, buffers[1][0..size]);
     if (cmd == .comm) return merge(&a.interface, &b.interface, flags, out);
     const left = if (overflow[0]) null else &a.interface;
     const right = if (overflow[1]) null else &b.interface;
     return compare(left, right, args, flags, out);
+}
+
+// Both commands call print directly and ignore short or failed writes.
+fn print(out: *Io.Writer, comptime fmt: Str, args: anytype) void {
+    out.print(fmt, args) catch {
+        out.end = 0;
+        return;
+    };
+    out.flush() catch {
+        out.end = 0;
+    };
 }
 
 // cmp.c compares the signed read lengths, including -1 on failure.
@@ -92,7 +114,7 @@ fn compare(a: ?*Io.Reader, b: ?*Io.Reader, paths: Args, flags: [3]bool, out: *Io
         if (nx <= 0 or ny <= 0) {
             // Upstream -l succeeds for equal lengths even if bytes differed.
             if (nx == ny) return 0;
-            if (!silent) try out.print("EOF on {s}\n", .{paths[@intFromBool(ny < nx)]});
+            if (!silent) print(out, "EOF on {f}\n", .{utf.fmtString(paths[@intFromBool(ny < nx)])});
             return 1;
         }
         const n: usize = @intCast(@min(nx, ny));
@@ -103,16 +125,20 @@ fn compare(a: ?*Io.Reader, b: ?*Io.Reader, paths: Args, flags: [3]bool, out: *Io
             for (x, y, 0..) |left, right, i| {
                 if (left == right) continue;
                 if (list) {
-                    try out.print("{d:>6} 0x{x:0>2} 0x{x:0>2}\n", .{ pos + i, left, right });
+                    print(out, "{d:>6} 0x{x:0>2} 0x{x:0>2}\n", .{ pos + i, left, right });
                 } else {
-                    try out.print("{s} {s} differ: char {d}", .{ paths[0], paths[1], pos + i });
-                    if (lines) try out.print(" line {d}", .{line + std.mem.countScalar(u8, x[0 .. i + 1], '\n')});
-                    try out.writeByte('\n');
+                    print(out, "{f} {f} differ: char {d}", .{ utf.fmtString(paths[0]), utf.fmtString(paths[1]), pos + i });
+                    if (lines)
+                        print(out, " line {d}\n", .{line + std.mem.countScalar(u8, x[0 .. i + 1], '\n')})
+                    else
+                        print(out, "\n", .{});
                     return 1;
                 }
             }
         }
-        if (lines and !list) line += std.mem.countScalar(u8, x, '\n');
+        // cmp.c counts through b1e, including still-uncompared bytes
+        // when the right input delivered a shorter block.
+        if (lines and !list) line += std.mem.countScalar(u8, a.?.buffered(), '\n');
         a.?.toss(n);
         b.?.toss(n);
         pos += n;
@@ -151,9 +177,8 @@ fn merge(a: *Io.Reader, b: *Io.Reader, hide: [3]bool, out: *Io.Writer) !u8 {
             .eq => 2,
         };
         if (!hide[col]) {
-            for (hide[0..col]) |skip| if (!skip) try out.writeByte('\t');
-            try @import("utf.zig").writeFmtString(out, if (col == 1) y.? else x.?);
-            try out.writeByte('\n');
+            const tabs = std.mem.countScalar(bool, hide[0..col], false);
+            print(out, "{s}{f}\n", .{ "\t\t"[0..tabs], utf.fmtString(if (col == 1) y.? else x.?) });
         }
         if (col != 1) x = record(a, &buf[0]);
         if (col != 0) y = record(b, &buf[1]);

@@ -211,3 +211,80 @@ with tempfile.TemporaryDirectory() as directory:
                 finally:
                     os.close(w)
                     os.close(r)
+
+        for name, args in (("cmp", ("-l", "rows", "numbers")),
+                           ("comm", ("numbers", "rows"))):
+            ports = ((nine, name), (nine.with_name(name),))
+            expected = short_write((reference / name,), args)
+            for cmd in ports:
+                assert short_write(cmd, args) == expected, cmd
+            check(name, "", "rows")
+            check(name, os.fsdecode(b"absent\xff"), "rows")
+        bad_name = os.fsdecode(b"bad\xff")
+        Path(directory, bad_name).write_bytes(b"a")
+        check("cmp", bad_name, "rows")
+        check("cmp", bad_name, "numbers")
+
+        if Path("/dev/fd/0").exists():
+            # Each '-' opens a distinct Biobuf. A regular file is shared
+            # on BSD but reopening /dev/fd/0 resets its position on Linux.
+            def duplicate(cmd):
+                with Path(directory, "shared").open("rb") as f:
+                    p = subprocess.run([*cmd, "-", "-"], stdin=f, cwd=directory,
+                                       capture_output=True, timeout=10)
+                    return p.returncode, p.stdout, p.stderr
+
+            Path(directory, "shared").write_bytes(b"a\n" * 4096 + b"b\n" * 4096)
+            expected = duplicate((reference / "comm",))
+            for cmd in ((nine, "comm"), (nine.with_name("comm"),)):
+                assert duplicate(cmd) == expected, cmd
+
+            def live_compare(cmd, args, data):
+                with subprocess.Popen([*cmd, *args], cwd=directory, stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+                    try:
+                        p.stdin.write(data)
+                        p.stdin.flush()
+                        assert select.select([p.stdout], [], [], 5)[0], cmd
+                        first = p.stdout.readline()
+                        tail, err = p.communicate(timeout=10)
+                        return first, tail, err, p.returncode
+                    finally:
+                        p.kill()
+                        p.wait()
+
+            for name, args, data in (("cmp", ("-l", "numbers", "/dev/fd/0"), b"2\n"),
+                                     ("comm", ("-", "empty"), b"alpha\n")):
+                expected = live_compare((reference / name,), args, data)
+                for cmd in ((nine, name), (nine.with_name(name),)):
+                    assert live_compare(cmd, args, data) == expected, cmd
+
+            # cmp -L counts the full remaining left buffer even after a
+            # short read on the right. Synchronize on the first pipe read.
+            import time
+
+            def split_compare(cmd):
+                r, w = os.pipe()
+                try:
+                    os.write(w, b"1\n")
+                    with subprocess.Popen([*cmd, "-L", "numbers", "/dev/fd/0"], stdin=r,
+                                          cwd=directory, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE) as p:
+                        try:
+                            deadline = time.monotonic() + 5
+                            while select.select([r], [], [], 0)[0]:
+                                assert p.poll() is None and time.monotonic() < deadline, cmd
+                                time.sleep(0.01)
+                            os.write(w, b"x\n")
+                            out, err = p.communicate(timeout=5)
+                            return out, err, p.returncode
+                        finally:
+                            p.kill()
+                            p.wait()
+                finally:
+                    os.close(r)
+                    os.close(w)
+
+            expected = split_compare((reference / "cmp",))
+            for cmd in ((nine, "cmp"), (nine.with_name("cmp"),)):
+                assert split_compare(cmd) == expected, cmd
