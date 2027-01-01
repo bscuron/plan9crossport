@@ -152,3 +152,19 @@ test "lib9 paths, parent barriers and sharp prefixes" {
         try t.expectEqualStrings(std.mem.span(expected), actual);
     }
 }
+
+extern fn dirmodefmt(*anyopaque) c_int;
+
+test "lib9 directory mode precedence and permissions" {
+    try t.expectEqual(0, fmtinstall('M', dirmodefmt));
+    for ([_]u32{ 0, 0x80000000, 0x40000000, 0x08000000, 0x00800000, 0x00100000, 0x00200000, 0xfff00000 }) |kind| {
+        for ([_]u32{ 0, 0x02000000, 0x20000000, 0x22000000 }) |flags| {
+            for (0..512) |bits| {
+                const mode = kind | flags | @as(u32, @intCast(bits));
+                var buf: [16]u8 = undefined;
+                const n = snprint(&buf, buf.len, "%M", @as(c_ulong, mode));
+                try t.expectEqualStrings(buf[0..@intCast(n)], &p9.ninep.dirmodefmt(mode));
+            }
+        }
+    }
+}

@@ -22,23 +22,19 @@ const Entry = struct {
     }
 
     fn permissions(e: Entry) [11]u8 {
-        var mode = "-----------".*;
-        mode[0] = switch (e.info.kind) {
-            .directory => 'd',
-            .block_device, .character_device => 'D',
-            .named_pipe => 'P',
-            .unix_domain_socket => 'S',
-            else => '-',
+        const kind: u32 = switch (e.info.kind) {
+            .directory => 0x80000000,
+            .block_device, .character_device => 0x00800000,
+            .named_pipe => 0x00200000,
+            .unix_domain_socket => 0x00100000,
+            .sym_link => 0x02000000,
+            else => 0,
         };
-        if (e.info.kind == .sym_link) mode[1] = 'L';
         const bits: u32 = if (windows)
             meta.windowsMode(e.name, e.info.kind == .directory, e.readonly)
         else
             e.info.permissions.toMode();
-        for ("rwxrwxrwx", 0..) |c, i| {
-            if (bits & (@as(u32, 256) >> @intCast(i)) != 0) mode[i + 2] = c;
-        }
-        return mode;
+        return @import("ninep.zig").dirmodefmt(kind | (bits & 0o777));
     }
 };
 

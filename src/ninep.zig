@@ -5,6 +5,23 @@ const Bytes = []const u8;
 pub const nofid = std.math.maxInt(u32);
 pub const notag = std.math.maxInt(u16);
 pub const max_walk = 16;
+
+/// lib9 %M. The second column gives exclusive access priority over symlink.
+pub fn dirmodefmt(mode: u32) [11]u8 {
+    var result = "-----------".*;
+    for ("daADSP", [_]u32{ 0x80000000, 0x40000000, 0x08000000, 0x00800000, 0x00100000, 0x00200000 }) |ch, mask| {
+        if (mode & mask != 0) {
+            result[0] = ch;
+            break;
+        }
+    }
+    if (mode & 0x20000000 != 0) result[1] = 'l' else if (mode & 0x02000000 != 0) result[1] = 'L';
+    for ("rwxrwxrwx", 0..) |ch, i| {
+        if (mode & (@as(u32, 0o400) >> @intCast(i)) != 0) result[2 + i] = ch;
+    }
+    return result;
+}
+
 pub const Kind = enum(u8) {
     Topenfd = 98,
     Ropenfd,

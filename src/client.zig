@@ -168,21 +168,6 @@ fn before(time: bool, a: p.Stat, b: p.Stat) bool {
 }
 const calendar = @import("calendar.zig");
 
-fn modeString(mode: u32) [11]u8 {
-    var result = "-----------".*;
-    for ("daADSP", [_]u32{ 0x80000000, 0x40000000, 0x08000000, 0x00800000, 0x00100000, 0x00200000 }) |ch, mask| {
-        if (mode & mask != 0) {
-            result[0] = ch;
-            break;
-        }
-    }
-    if (mode & 0x20000000 != 0) result[1] = 'l' else if (mode & 0x02000000 != 0) result[1] = 'L';
-    for ("rwxrwxrwx", 0..) |ch, i| {
-        if (mode & (@as(u32, 0o400) >> @intCast(i)) != 0) result[2 + i] = ch;
-    }
-    return result;
-}
-
 fn digits(n: u64) usize {
     return if (n == 0) 1 else std.math.log10_int(n) + 1;
 }
@@ -199,7 +184,7 @@ fn listEntries(io: Io, entries: []const p.Stat, opts: Options, out: *Io.Writer) 
     for (entries) |d| {
         if (opts.long) {
             // 9p ls reports mounted entries as type M, device zero.
-            try out.print("{s} M 0 {s}", .{ modeString(d.mode), d.uid });
+            try out.print("{s} M 0 {s}", .{ p.dirmodefmt(d.mode), d.uid });
             try out.splatByteAll(' ', uid + 1 - d.uid.len);
             try out.writeAll(d.gid);
             try out.splatByteAll(' ', gid + 1 - d.gid.len + length - digits(d.length));
