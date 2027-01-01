@@ -54,6 +54,50 @@ const Attributes = struct {
     }
 };
 
+const fmtprint = @import("format.zig").fmtprint;
+
+// mkfs parses the prototype before emitting it. Record the trace offsets
+// of entries in traversal order so -v can interleave its own diagnostics.
+pub const MkfsTrace = struct {
+    file: Str,
+    debug: bool,
+    list: bool,
+    line: usize = 0,
+    text: Io.Writer.Allocating,
+    offsets: std.ArrayList(usize) = .empty,
+    index: usize = 0,
+
+    pub fn writeNext(t: *MkfsTrace, out: *Io.Writer) !void {
+        const start = if (t.index == 0) 0 else t.offsets.items[t.index - 1];
+        const end = if (t.index < t.offsets.items.len) t.offsets.items[t.index] else t.text.written().len;
+        try out.writeAll(t.text.written()[start..end]);
+        t.index += 1;
+    }
+
+    fn warn(t: *MkfsTrace, format: Str, args: []const @import("format.zig").Arg) !void {
+        try fmtprint(&t.text.writer, "mkfs: %q:%d: ", &.{ .{ .str = t.file }, .{ .int = @intCast(t.line) } });
+        try fmtprint(&t.text.writer, format, args);
+        try t.text.writer.writeByte('\n');
+    }
+
+    fn getfile(t: *MkfsTrace, a: Allocator, prefix: Str, name: Str, old: Str, attrs: Attributes, bad_mode: ?Str) !void {
+        if (!t.debug) {
+            if (bad_mode) |text| try t.warn("bad mode specification %q", &.{.{ .str = text }});
+            return;
+        }
+        const parent: []u8 = if (prefix.len == 0) &.{} else try std.mem.concat(a, u8, &.{ "/", prefix });
+        if (@import("builtin").os.tag == .windows) std.mem.replaceScalar(u8, parent, '\\', '/');
+        const path = try std.mem.concat(a, u8, &.{ parent, "/", name });
+        const out = &t.text.writer;
+        try fmtprint(out, "getfile: %q root %q\n", &.{ .{ .str = name }, .{ .str = parent } });
+        if (bad_mode) |text| try t.warn("bad mode specification %q", &.{.{ .str = text }});
+        try fmtprint(out, "%q", &.{.{ .str = path }});
+        if (!std.mem.eql(u8, old, "-")) try fmtprint(out, " from %q", &.{.{ .str = old }});
+        try fmtprint(out, " %q %q ", &.{ .{ .str = attrs.uid }, .{ .str = attrs.gid } });
+        if (attrs.permissions) |bits| try out.print("{o}\n", .{bits}) else try out.writeAll("-1\n");
+    }
+};
+
 const Builder = struct {
     io: Io,
     alloc: Allocator,
@@ -62,6 +106,7 @@ const Builder = struct {
     passwd: Str = "",
     groups: Str = "",
     mkfs: bool = false,
+    trace: ?*MkfsTrace = null,
 
     fn field(b: *Builder, text: Str) !Str {
         if (text.len == 0 or text[0] != '$') return text;
@@ -71,7 +116,9 @@ const Builder = struct {
 
     fn child(b: *Builder, parent: *Entry, name: Str, source: Str, attrs: Attributes, wild: bool) !?*Entry {
         const stat = meta.stat(b.io, .cwd(), source) catch |err| {
-            std.debug.print("proto: can't stat file {s}: {s}\n", .{ source, meta.errorText(err) });
+            if (b.trace) |t| {
+                try t.warn("can't stat file %q: %s", &.{ .{ .str = source }, .{ .str = meta.errorText(err) } });
+            } else std.debug.print("proto: can't stat file {s}: {s}\n", .{ source, meta.errorText(err) });
             return null;
         };
         const dir = stat.kind == .directory;
@@ -91,6 +138,7 @@ const Builder = struct {
             e.gid = try @import("ls.zig").account(b.alloc, b.groups, owner.gid);
         }
         attrs.apply(e, wild);
+        if (b.trace) |t| try t.offsets.append(b.alloc, t.text.written().len);
         try parent.children.append(b.alloc, e);
         return e;
     }
@@ -111,17 +159,17 @@ const Builder = struct {
 };
 
 pub fn rdproto(io: Io, arena: Allocator, env: ?*const std.process.Environ.Map, root: Str, prototype: Str) !*Entry {
-    return parse(io, arena, env, root, prototype, false);
+    return parse(io, arena, env, root, prototype, false, null);
 }
 
 // disk/mkfs prefixes only absolute source overrides with -s, and includes
 // immediate subdirectory entries when expanding a non-recursive wildcard.
-pub fn mkfsProto(io: Io, arena: Allocator, env: ?*const std.process.Environ.Map, root: Str, prototype: Str) !*Entry {
-    return parse(io, arena, env, root, prototype, true);
+pub fn mkfsProto(io: Io, arena: Allocator, env: ?*const std.process.Environ.Map, root: Str, prototype: Str, trace: ?*MkfsTrace) !*Entry {
+    return parse(io, arena, env, root, prototype, true, trace);
 }
 
-fn parse(io: Io, arena: Allocator, env: ?*const std.process.Environ.Map, root: Str, prototype: Str, mkfs: bool) !*Entry {
-    var b: Builder = .{ .io = io, .alloc = arena, .env = env, .root = root, .mkfs = mkfs };
+fn parse(io: Io, arena: Allocator, env: ?*const std.process.Environ.Map, root: Str, prototype: Str, mkfs: bool, trace: ?*MkfsTrace) !*Entry {
+    var b: Builder = .{ .io = io, .alloc = arena, .env = env, .root = root, .mkfs = mkfs, .trace = trace };
     if (@import("builtin").os.tag != .windows) {
         b.passwd = Io.Dir.cwd().readFileAlloc(io, "/etc/passwd", arena, .limited(1 << 24)) catch "";
         b.groups = Io.Dir.cwd().readFileAlloc(io, "/etc/group", arena, .limited(1 << 24)) catch "";
@@ -135,6 +183,7 @@ fn parse(io: Io, arena: Allocator, env: ?*const std.process.Environ.Map, root: S
     var skipped: ?usize = null;
     var lines = std.mem.splitScalar(u8, prototype, '\n');
     while (lines.next()) |raw| {
+        if (trace) |t| t.line += 1;
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0 or line[0] == '#') continue;
         var indent: usize = 0;
@@ -147,12 +196,29 @@ fn parse(io: Io, arena: Allocator, env: ?*const std.process.Environ.Map, root: S
             if (indent > level) continue;
             skipped = null;
         }
+        const previous = depth;
         while (depth > 0 and stack[depth].indent >= indent) depth -= 1;
         const parent = stack[depth];
         var tokens = std.mem.tokenizeAny(u8, line, " \t");
         const name = try b.field(tokens.next().?);
-        const attrs: Attributes = .{ .permissions = try mode(try b.field(tokens.next() orelse "-")), .uid = try b.field(tokens.next() orelse "-"), .gid = try b.field(tokens.next() orelse "-") };
+        const mode_text = try b.field(tokens.next() orelse "-");
+        var bad_mode: ?Str = null;
+        const permissions = mode(mode_text) catch |err| blk: {
+            if (trace == null or err != error.InvalidMode) return err;
+            bad_mode = mode_text;
+            break :blk null;
+        };
+        const attrs: Attributes = .{ .permissions = permissions, .uid = try b.field(tokens.next() orelse "-"), .gid = try b.field(tokens.next() orelse "-") };
         const old = tokens.next() orelse "-";
+        if (trace) |t| {
+            // The recursive C parser reads the first sibling at each
+            // parent level and seeks back before returning to its caller.
+            var level = if (t.debug or bad_mode != null) previous else depth;
+            while (true) : (level -= 1) {
+                try t.getfile(arena, stack[level].path, name, old, attrs, bad_mode);
+                if (level == depth) break;
+            }
+        }
         const wild = name.len == 1 and (name[0] == '+' or name[0] == '*');
         const path = if (wild) parent.path else try std.fs.path.join(arena, &.{ parent.path, name });
         const source = if (std.mem.eql(u8, old, "-")) try std.fs.path.join(arena, &.{ root, path }) else if (mkfs) (if (old.len != 0 and old[0] == '/') try std.fs.path.join(arena, &.{ root, old[1..] }) else old) else if (std.fs.path.isAbsolute(old)) old else try std.fs.path.join(arena, &.{ root, old });
@@ -164,8 +230,17 @@ fn parse(io: Io, arena: Allocator, env: ?*const std.process.Environ.Map, root: S
             skipped = indent;
             continue;
         };
+        if (trace) |t| {
+            if (permissions) |bits| {
+                if (!t.list and (bits & dir_bit) != (entry.mode & dir_bit)) {
+                    const dest = try std.mem.concat(arena, u8, &.{ "/", path });
+                    try t.warn("inconsistent mode for %q", &.{.{ .str = dest }});
+                }
+            }
+        }
         if (!entry.directory()) {
-            skipped = indent;
+            // mkfs calls skipdir only when the source stat fails.
+            if (!mkfs) skipped = indent;
             continue;
         }
         if (depth + 1 == stack.len) return error.TreeTooDeep;

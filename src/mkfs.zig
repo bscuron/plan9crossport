@@ -16,6 +16,7 @@ const Options = struct {
     archive: bool = false,
     list: bool = false,
     verbose: bool = false,
+    debug: bool = false,
     times: bool = false,
     force: bool = false,
     modes: bool = false,
@@ -34,9 +35,10 @@ fn parse(extract: bool, argv: Args) !Options {
         args = args[1..];
         if (std.mem.eql(u8, arg, "--")) break;
         for (arg[1..], 2..) |flag, j| {
-            if (std.mem.findScalar(u8, if (extract) "dhvuT" else "advprsxzunU", flag) == null) return error.Usage;
+            if (std.mem.findScalar(u8, if (extract) "dhvuT" else "adDvprsxzunU", flag) == null) return error.Usage;
             switch (flag) {
                 'v' => o.verbose = true,
+                'D' => o.debug = true,
                 'h', 'x' => o.list = true,
                 'a' => {
                     if (o.archive or o.dest != null) return error.ArchiveConflict;
@@ -280,6 +282,7 @@ const Builder = struct {
     out: *Io.Writer,
     err: *Io.Writer,
     buffer: []u8,
+    trace: ?*proto.MkfsTrace = null,
 
     fn emit(b: *Builder, path: Str, e: *proto.Entry) !void {
         const opts = b.o;
@@ -341,6 +344,7 @@ const Builder = struct {
     fn walk(b: *Builder, prefix: Str, parent: *proto.Entry) anyerror!void {
         for (parent.children.items) |e| {
             const name = try std.fmt.allocPrint(b.a, "{s}/{s}", .{ prefix, e.name });
+            if (b.trace) |trace| try trace.writeNext(b.err);
             try b.emit(name, e);
             if (e.directory()) try b.walk(name, e);
         }
@@ -416,9 +420,11 @@ pub fn run(io: Io, a: Allocator, env: *const Env, name: Str, extract: bool, args
         };
         // Brdline only returns complete prototype records.
         const end = if (std.mem.findScalarLast(u8, spec, '\n')) |i| i + 1 else 0;
-        const top = try proto.mkfsProto(io, alloc, env, opts.source, spec[0..end]);
-        var b = Builder{ .io = io, .a = alloc, .root = root, .o = opts, .out = out, .err = &stderr.interface, .buffer = buf };
+        var trace = proto.MkfsTrace{ .file = path, .text = .init(alloc), .debug = opts.debug, .list = opts.list };
+        const top = try proto.mkfsProto(io, alloc, env, opts.source, spec[0..end], &trace);
+        var b = Builder{ .io = io, .a = alloc, .root = root, .o = opts, .out = out, .err = &stderr.interface, .buffer = buf, .trace = &trace };
         try b.walk("", top);
+        try trace.writeNext(&stderr.interface);
     }
     try stderr.interface.writeAll("file system made\n");
     if (opts.archive and status == 0) try out.writeAll("end of archive\n");
