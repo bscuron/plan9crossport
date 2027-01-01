@@ -281,6 +281,23 @@ fn keyword(word: Str) bool {
     while (it.next()) |s| if (std.mem.eql(u8, s, word)) return true;
     return false;
 }
+// In string mode grapl recognizes escaped quotes and backslashes.
+// For any other escape it reads and pushes back the second byte.
+fn stringChars(d: *Debug, text: Str) !void {
+    var start: usize = 0;
+    while (std.mem.findScalarPos(u8, text, start, '\\')) |slash| {
+        const next = slash + 1;
+        if (next == text.len) break;
+        try d.chars(text[start..next]);
+        if (text[next] != '\\' and text[next] != '"') {
+            try d.look(text[next..][0..1]);
+            try d.popChar(text[next]);
+        }
+        try d.chars(text[next..][0..1]);
+        start = next + 1;
+    }
+    try d.chars(text[start..]);
+}
 pub fn scan(d: *Debug, text: Str) !void {
     try d.scanPart(text, "");
 }
@@ -312,6 +329,10 @@ fn scanPart(d: *Debug, text: Str, tail: Str) !void {
             continue;
         }
         const token = l.take();
+        if (ch == '"') {
+            try d.stringChars(token);
+            continue;
+        }
         try d.chars(start[0 .. start.len - l.rest.len]);
         if (std.mem.eql(u8, token, "define")) {
             try d.definition(&l);

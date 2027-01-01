@@ -1427,3 +1427,39 @@ test "grap limits each explicit tick list to 200 entries" {
     try t.expectError(error.TooManyTicks, context.picture(full ++ ",1\n", true));
     try t.expectEqualStrings("too many ticks (200)", context.fault.message);
 }
+
+test "grap bare definitions and forwarded argument lists use the input stack" {
+    const source =
+        \\.G1
+        \\define marker @"<$1>|<$2>" at (1,2)@
+        \\define apply @$1@
+        \\marker
+        \\marker(a\,b)
+        \\apply(marker)(left,right)
+        \\.G2
+        \\
+    ;
+    for ([_]bool{ false, true }) |trace| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out = Writer.Allocating.init(a);
+        var debug = Debug{ .alloc = a, .out = &out.writer };
+        if (trace) try debug.initDefaults();
+        var c = Context{ .io = std.testing.io, .alloc = a, .out = &out.writer, .lib = null, .debug = if (trace) &debug else null };
+        try c.process(source, "-");
+        if (trace) {
+            try std.testing.expect(std.mem.find(u8, out.written(), "arg 1.1 = <left>\narg 1.2 = <right>\n") != null);
+            try std.testing.expect(std.mem.find(u8, out.written(), " <\\> <>>\n  3 push char <>>\n  3 pop char <>>\n <>> <|>") != null);
+            try std.testing.expectEqual(0, debug.macro_depth);
+        } else {
+            const markers =
+                \\box invis wid 0 ht 1*textht "<$1>|<$2>" at xy_gg(1,2)
+                \\box invis wid 0 ht 1*textht "<a\>|<b>" at xy_gg(1,2)
+                \\box invis wid 0 ht 1*textht "<left>|<right>" at xy_gg(1,2)
+                \\
+            ;
+            try std.testing.expect(std.mem.find(u8, out.written(), markers) != null);
+        }
+    }
+}

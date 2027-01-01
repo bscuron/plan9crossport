@@ -26,7 +26,7 @@ pub fn body(l: *Lexer) !Str {
     }
     return error.UnterminatedDefinition;
 }
-fn arguments(l: *Lexer, args: *[32]Str, grap: bool) !usize {
+fn arguments(l: *Lexer, args: *[32]Str) !usize {
     // The lexer looks ahead one character, before skipping whitespace.
     if (at(l.rest) != '(') return 0;
     l.rest = l.rest[1..];
@@ -37,10 +37,6 @@ fn arguments(l: *Lexer, args: *[32]Str, grap: bool) !usize {
     var quote = false;
     var i: usize = 0;
     while (i < s.len) : (i += 1) {
-        if (grap and s[i] == '\\' and i + 1 < s.len) {
-            i += 1;
-            continue;
-        }
         if (s[i] == '"') quote = !quote;
         if (quote) continue;
         if (level == 0 and (s[i] == ',' or s[i] == ')')) {
@@ -330,19 +326,26 @@ pub const Definitions = struct {
                 // the caller even though its own expansion ends at show.
                 const source = frame.remaining();
                 const ahead = source.rest;
-                const n = try arguments(source, &args, self.grap);
+                const n = try arguments(source, &args);
                 const extra = if (source == &l) "" else ahead[0 .. ahead.len - source.rest.len];
                 const here = base + result.items.len;
                 var call: usize = 0;
                 var local: Events = .empty;
-                var following = l.rest;
+                const first = input.len - before.len + ws;
+                const last = input.len - l.rest.len;
+                const invocation = if (extra.len == 0) input[first..last] else try std.mem.concat(a, u8, &.{ word, extra });
+                var following = source.rest;
                 if (self.events) |e| {
-                    const first = input.len - before.len + ws;
-                    const last = input.len - l.rest.len;
+                    // Debug uses argument offsets within a contiguous call.
+                    // The name and arguments can come from different frames.
+                    if (extra.len != 0) {
+                        var joined = Lexer{ .rest = invocation[word.len..] };
+                        _ = try arguments(&joined, &args);
+                    }
                     try pending.emit(a, e, first, here);
                     // Bare identifiers look one character ahead, which
                     // may return to the calling source.
-                    const raw = pending.take(last + @intFromBool(n == 0));
+                    const raw = pending.take(last + @intFromBool(n == 0 or extra.len != 0));
                     for (raw) |*r| {
                         r.offset -= first;
                         if (r.kind == .resume_char or r.kind == .end_macro) following = r.text;
@@ -351,16 +354,16 @@ pub const Definitions = struct {
                     try e.append(a, .{
                         .offset = here,
                         .kind = .call,
-                        .text = input[first..last],
+                        .text = invocation,
                         .body = text,
                         .args = try a.dupe(Str, args[0..n]),
                         .inputs = raw,
                         .following = following,
                     });
                 }
-                // A bare pic definition is pushed as a string. Only a
+                // A bare definition is pushed as a string. Only a
                 // parenthesized call creates a frame for $1, $2, ...
-                const sub = if (!self.grap and n == 0) text else try substitute(a, text, args[0..n], if (self.events != null) &local else null);
+                const sub = if (n == 0) text else try substitute(a, text, args[0..n], if (self.events != null) &local else null);
                 if (self.events != null) {
                     if (n == 0) try local.append(a, .{ .offset = sub.len -| 1, .kind = .end_string });
                     try local.append(a, .{ .offset = sub.len, .kind = if (n == 0) .resume_char else .end_macro, .text = following });
@@ -372,13 +375,12 @@ pub const Definitions = struct {
                 var event: ?usize = null;
                 if (self.trace) |trace| {
                     const offset = input.len - l.rest.len;
-                    const name = input[input.len - before.len + ws .. offset];
-                    try trace.calls.append(a, .{ .at = here, .name = if (extra.len == 0) name else try std.mem.concat(a, u8, &.{ name, extra }) });
+                    try trace.calls.append(a, .{ .at = here, .name = invocation });
                     if (origin) |loc| {
                         if (loc.input.ptr == input.ptr) event = try trace.replace(a, here, loc, offset);
                     }
                 }
-                try result.appendSlice(a, try self.expandAt(io, a, sub, depth + 1, here, origin, local.items, if (self.grap) null else &frame));
+                try result.appendSlice(a, try self.expandAt(io, a, sub, depth + 1, here, origin, local.items, &frame));
                 // Nested calls may have consumed part of our own source.
                 recorded = input.len - l.rest.len;
                 if (self.events) |e| {
