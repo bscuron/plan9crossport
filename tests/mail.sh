@@ -385,6 +385,27 @@ printf '2 messages\n: 1\n: 1\n: 2\n: 1\n2\n: 1\n: 2\n: 1\n: 1\n2\n: !search\n: !
 cmp "$tmp/expected" "$tmp/search"
 printf '2p\n?Hello?=\nq\n' | "$nine" upas/nedmail -r -f "$tmp/mbox" >"$tmp/reverse"
 grep -q '^2: 1$' "$tmp/reverse"
+# Unsigned zero names the mailbox root even inside a MIME part.
+# Signed $ follows the address scope, and signed zero keeps the selection.
+"$nine" upas/nedmail -f "$tmp/msg/rawunix" >"$tmp/root" <<'COMMANDS'
+0.=
+0.1.2=
+0.$=
+1.0=
+1.0,1=
+1.0.1.2=
+1.0+2=
+1.+$=
+1.2+0=
+1.0.2=
+1.2p
++$=
+.-$=
+-=
+-0=
+q
+COMMANDS
+printf '1 message\n: 1\n: 2\n: 1\n: 0\n: 1\n: 2\n: 2\n: 2\n: 2\n: !address\n: One message.\n1.2: 1\n1.2: 1\n1.2: 1\n1.2: 2\n1.2: ' | cmp - "$tmp/root"
 # Multipart locations persist in the prompt. A blank line advances to
 # the next part, then to the next enclosing message when parts run out.
 "$nine" upas/nedmail -r -f "$tmp/mbox" >"$tmp/parts" <<'COMMANDS'
