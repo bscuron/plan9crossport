@@ -373,6 +373,14 @@ const Manager = struct {
     fn property(m: *Manager, atom: u32, ty: u32, value: u32) !void {
         try m.w.request(18, 0, &.{ m.w.root, atom, ty, 32, 1, value }, "");
     }
+    // The Xlib hint readers ask for a particular property type and
+    // consume 32-bit items. Ignore differently typed properties even
+    // when their first few bytes look like a window or hint flags.
+    fn hint(m: *Manager, id: u32, atom: u32, ty: u32, words: u32) !Str {
+        const reply = try m.q.ask(20, &.{ id, atom, ty, 0, words }, "");
+        if (reply.msg[1] != 32 or X.word(&reply.msg, 8) != ty) return "";
+        return reply.data;
+    }
     fn holdMode(m: *Manager, id: u32) !bool {
         const value = try m.q.property(id, m.atoms.hold);
         return value.len == 4 and X.word(value, 0) != 0;
@@ -537,14 +545,15 @@ const Manager = struct {
         const legacy = try m.q.ask(20, &.{ id, net, net, 0, 2 }, "");
         const state = if (legacy.msg[1] == 32 and legacy.data.len >= 4) legacy.data else try m.q.property(id, m.atoms.state);
         const iconic = if (prior != null) false else if (state.len >= 4) X.word(state, 0) == 3 else blk: {
-            const hints = try m.q.property(id, 35); // WM_HINTS
-            break :blk hints.len >= 12 and X.word(hints, 8) == 3;
+            // XGetWMHints accepts the eight-word pre-ICCCM layout too.
+            const hints = try m.hint(id, 35, 35, 9); // WM_HINTS
+            break :blk hints.len >= 8 * 4 and X.word(hints, 8) == 3;
         };
         if (already and attr[26] != 2 and !iconic) return;
         const protocols = if (prior) |c| c.protocols else try m.getProtocols(id);
-        const transient_hint = try m.q.property(id, 68); // WM_TRANSIENT_FOR
+        const transient_hint = try m.hint(id, 68, 33, 1); // WM_TRANSIENT_FOR, WINDOW
         const parent = if (transient_hint.len >= 4) X.word(transient_hint, 0) else 0;
-        const normal = try m.q.property(id, 40); // WM_NORMAL_HINTS
+        const normal = try m.hint(id, 40, 41, 18); // WM_NORMAL_HINTS, WM_SIZE_HINTS
         const flags: u32 = if (normal.len >= 60 and X.word(normal, 0) != 0) X.word(normal, 0) else 8;
         const fixed = flags & (2 | 8) != 0 or (flags & (16 | 32) == (16 | 32) and X.word(normal, 20) == X.word(normal, 28) and X.word(normal, 24) == X.word(normal, 32));
         // manage.c only places unpositioned clients. A fixed-size
@@ -615,7 +624,9 @@ const Manager = struct {
             return;
         }
         try m.show(&m.clients.items[m.clients.items.len - 1], true);
-        if ((prior == null and (m.frame.thickness == 3 or place)) or (parent != 0 and parent == m.focused)) {
+        // current is global in rio, including across X screens.
+        const owner_current = if (m.keyboard.owner) |owner| parent != 0 and parent == owner.focused else false;
+        if ((prior == null and (m.frame.thickness == 3 or place)) or owner_current) {
             try m.focus(id, true);
         } else if (prior == null) try m.focusProtocol(id, false);
     }
@@ -783,7 +794,7 @@ const Manager = struct {
                 if (m.find(window)) |i| {
                     // event.c refreshes size flags but leaves the grid origin
                     // (min_dx, min_dy) established by manage.c unchanged.
-                    const next = Drag.Hints.parse(try m.q.property(window, 40));
+                    const next = Drag.Hints.parse(try m.hint(window, 40, 41, 18));
                     m.clients.items[i].hints.step = next.step;
                     m.clients.items[i].hints.max = next.max;
                 }
