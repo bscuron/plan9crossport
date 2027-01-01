@@ -200,6 +200,11 @@ const Log = struct {
     }
 };
 
+/// Commit a local mailbox edit only if the locked original still matches.
+pub fn replaceMailbox(io: Io, path: Str, expected: Str, kept: Str) !void {
+    try Store.write(io, path, .{ .replace = expected }, kept);
+}
+
 /// Local equivalent of the mailbox ctl "save" request.
 pub fn saveMessage(io: Io, a: Alloc, source: Str, target: Str, m: *const mailbox.Message) !void {
     if (!Registry.valid(target) or std.ascii.eqlIgnoreCase(target, std.fs.path.basename(source))) return error.BadMailboxName;

@@ -45,6 +45,24 @@ fn readRemote(io: Io, a: Alloc, env: *const Env, user: Str, service: Str, name: 
     }
     return messages.items;
 }
+// Mailbox numbers can be reused if a service is restarted. Compare
+// the selected bytes in the same server session before committing.
+pub fn verify(a: Alloc, s: *client.Session, box: Str, m: *const Message) !void {
+    const path = try std.fmt.allocPrint(a, "{s}/{d}/rawunix", .{ box, m.remote_id.? });
+    defer a.free(path);
+    try s.client.walk(path);
+    defer _ = s.client.call(.{ .kind = .Tclunk, .fid = s.client.fid }) catch {};
+    try s.client.open(0);
+    var pos: usize = 0;
+    while (true) {
+        const bytes = try s.client.read(pos);
+        if (bytes.len == 0) break;
+        if (!std.mem.startsWith(u8, m.raw[pos..], bytes)) return error.MailboxChanged;
+        pos += bytes.len;
+    }
+    if (pos != m.raw.len) return error.MailboxChanged;
+}
+
 fn number(s: *Str) !?usize {
     var i: usize = 0;
     while (i < s.len and std.ascii.isDigit(s.*[i])) i += 1;
@@ -201,7 +219,7 @@ const Part = struct {
             }
             return out.print("\n!--- cannot display messages of type {s}\n", .{m.mime});
         }
-        try summary(a, out, part.id, m, false);
+        try summary(a, out, part.id, m, false, false);
         try out.writeByte('\n');
     }
 };
@@ -340,7 +358,7 @@ const Save = struct {
     }
 };
 
-fn summary(a: Alloc, out: *Io.Writer, label: Str, m: *const Message, stored: bool) !void {
+fn summary(a: Alloc, out: *Io.Writer, label: Str, m: *const Message, stored: bool, deleted: bool) !void {
     var words = std.mem.tokenizeAny(u8, m.unixheader, " \t\n\r");
     _ = words.next();
     const fallback = words.next() orelse "";
@@ -353,7 +371,7 @@ fn summary(a: Alloc, out: *Io.Writer, label: Str, m: *const Message, stored: boo
     const subject = std.mem.trimStart(u8, m.field("subject"), " ");
     var end = @min(subject.len, 50);
     while (end != 0 and end < subject.len and subject[end] & 0xc0 == 0x80) end -= 1;
-    try out.print("{s:<3} {c} {c} {d:>6}  {s} {s} {s}", .{ label, if (m.parts.items.len > 0) @as(u8, 'H') else ' ', if (stored) @as(u8, 's') else ' ', m.raw.len - m.unixheader.len, date, from, subject[0..end] });
+    try out.print("{s:<3} {c}{c}{c} {d:>6}  {s} {s} {s}", .{ label, if (m.parts.items.len > 0) @as(u8, 'H') else ' ', if (deleted) @as(u8, 'd') else ' ', if (stored) @as(u8, 's') else ' ', m.raw.len - m.unixheader.len, date, from, subject[0..end] });
 }
 fn displayable(m: *const Message) bool {
     return std.mem.startsWith(u8, m.mime, "text/") or eq(m.mime, "text") or eq(m.mime, "message/delivery-status");
@@ -440,6 +458,9 @@ const Reader = struct {
     reverse: bool = false,
     natural: bool = false,
     grown: []Message = &.{},
+    singleton: bool = false,
+    // Raw bytes stay in the reader arena when root records move on refresh.
+    deleted: std.AutoHashMapUnmanaged([*]const u8, void) = .empty,
     box: Str = "mbox",
     viewer: ?*Viewer = null,
     save: ?Save = null,
@@ -469,7 +490,7 @@ const Reader = struct {
             defer line.deinit();
             const label = try loc.label(r.a);
             defer r.a.free(label);
-            try summary(r.a, &line.writer, label, m, r.stored.contains(m));
+            try summary(r.a, &line.writer, label, m, r.stored.contains(m), r.deleted.contains(m.raw.ptr));
             return try search.re.find(line.written(), 0) != null;
         }
     };
@@ -614,6 +635,82 @@ const Reader = struct {
         r.messages = next;
     }
 
+    fn writeDeletion(r: *Reader, save: Save) !void {
+        var data = Io.Writer.Allocating.init(r.a);
+        if (save.service) |service| {
+            // Verify every ID in this session, then issue a single ctl
+            // request. Never commit just the first part of a deletion list.
+            var session: client.Session = undefined;
+            try session.nsmount(r.io, r.a, save.env, service, null);
+            defer session.close(r.io);
+            try data.writer.writeAll("delete ");
+            try @import("flags.zig").quote(&data.writer, save.box);
+            for (r.messages) |*m| {
+                if (!r.deleted.contains(m.raw.ptr)) continue;
+                try verify(r.a, &session, save.box, m);
+                try data.writer.print(" {d}", .{m.remote_id.?});
+            }
+            try session.client.walk(try std.fmt.allocPrint(r.a, "{s}/ctl", .{save.box}));
+            try session.client.open(1);
+            if (data.written().len > session.client.unit) return error.CommandTooLong;
+            try session.client.write(0, data.written());
+        } else {
+            if (eq(save.source, "-")) return error.InvalidMailbox;
+            var expected = Io.Writer.Allocating.init(r.a);
+            for (0..r.messages.len) |i| {
+                const m = &r.messages[if (r.reverse) r.messages.len - 1 - i else i];
+                if (m.unixheader.len == 0) return error.InvalidMailbox;
+                try expected.writer.writeAll(m.raw);
+                if (!r.deleted.contains(m.raw.ptr)) try data.writer.writeAll(m.raw);
+            }
+            try @import("mailfs.zig").replaceMailbox(r.io, save.source, expected.written(), data.written());
+        }
+    }
+
+    fn flushDeleted(r: *Reader) !void {
+        const count = r.deleted.count();
+        if (count == 0) return;
+        const save = r.save orelse return error.InvalidMailbox;
+        const old = r.messages;
+        const next = try save.gpa.alloc(Message, old.len - count);
+        var cur = r.cur;
+        const selected = if (cur.depth == 0) cur.id else cur.parents[0];
+        var kept: usize = 0;
+        for (old, 1..) |*m, i| {
+            const marked = r.deleted.contains(m.raw.ptr);
+            if (selected == i) {
+                if (marked) cur.depth = 0;
+                if (cur.depth == 0) cur.id = kept + 1 else cur.parents[0] = kept + 1;
+            }
+            if (!marked) {
+                next[kept] = m.*;
+                kept += 1;
+            }
+        }
+        if (cur.depth == 0) {
+            cur.items = next;
+            if (cur.id > kept) cur.id = @min(1, kept);
+        }
+        if (r.natural) cur.natural = next;
+        r.writeDeletion(save) catch |err| {
+            save.gpa.free(next);
+            return err;
+        };
+        kept = 0;
+        for (old) |*m| {
+            const stored = r.stored.remove(m);
+            if (r.deleted.contains(m.raw.ptr)) continue;
+            if (stored) r.stored.putAssumeCapacity(&next[kept], {});
+            kept += 1;
+        }
+        r.deleted.clearRetainingCapacity();
+        save.gpa.free(r.grown);
+        r.grown = next;
+        r.messages = next;
+        r.cur = cur;
+        try r.out.print("!{d} message{s} deleted\n", .{ count, if (count == 1) "" else "s" });
+    }
+
     fn browse(r: *Reader, start: Location) !void {
         // bcmd starts a fresh ten-header window at each selected message.
         var loc = start;
@@ -621,7 +718,7 @@ const Reader = struct {
         const last = @min(loc.items.len, loc.id +| 9);
         while (loc.id <= last) : (loc.id += 1) {
             const m = &loc.items[loc.id - 1];
-            try summary(r.a, r.out, try loc.label(r.a), m, r.stored.contains(m));
+            try summary(r.a, r.out, try loc.label(r.a), m, r.stored.contains(m), r.deleted.contains(m.raw.ptr));
             try r.out.writeByte('\n');
             r.cur = loc;
         }
@@ -633,11 +730,11 @@ const Reader = struct {
         const top = Location{ .items = r.messages, .natural = r.cur.natural };
         switch (op) {
             '=' => try r.out.writeAll("0\n"),
-            'h', 'H' => {},
+            'h', 'H', 'u' => {},
             'b' => try r.browse(top),
             'i', 'y' => try r.incorporate(top),
             'p', 'P', '"' => r.cur = top,
-            'w', 's', 'f' => return error.Address,
+            'w', 's', 'f', 'd' => return error.Address,
             else => return error.IllegalCommand,
         }
     }
@@ -672,17 +769,19 @@ const Reader = struct {
         const cmd = if (s.len == 0) "p" else s[0 .. std.mem.findAny(u8, s, " \t\r") orelse s.len];
         if (cmd.len != 1 and !eq(cmd, "help")) return error.IllegalCommand;
         const op = cmd[0];
-        if (s.len > cmd.len and std.mem.findScalar(u8, "bfhHiyP\"qx", op) != null) {
+        if (s.len > cmd.len and std.mem.findScalar(u8, "bdfhHiuyP\"qx", op) != null) {
             try r.out.print("!{s} doesn't take an argument\n", .{cmd});
             return true;
         }
+        if (op == 'q') try r.flushDeleted();
         if (op == 'x' or op == 'q') return false;
         if (eq(cmd, "help")) {
-            try r.out.writeAll("/re/     search forward in summaries\n?re?     search backward in summaries\n%re%     search raw messages\ng/re/    run a command on each match\nb        print the next 10 headers\nf        file message by from address\nh        print elided message summary (,h for all)\nH        print message's MIME structure\ni        incorporate new mail\ny        synchronize with mail box\np        print the processed message\nP        print the raw message\ns [file] append message to mailbox (default stored)\nw [file] write decoded body (default attachment filename)\n=        print current message number\nq        exit\n");
+            try r.out.writeAll("/re/     search forward in summaries\n?re?     search backward in summaries\n%re%     search raw messages\ng/re/    run a command on each match\nb        print the next 10 headers\nd        mark for deletion\nu        remove deletion mark\nf        file message by from address\nh        print elided message summary (,h for all)\nH        print message's MIME structure\ni        incorporate new mail\ny        synchronize with mail box\np        print the processed message\nP        print the raw message\ns [file] append message to mailbox (default stored)\nw [file] write decoded body (default attachment filename)\n=        print current message number\nq        exit and remove all deleted mail\nx        exit without flushing deleted messages\n");
             return true;
         }
         if ((from == 0 and to == 0) or (global and last == 0)) {
             try r.atTop(op);
+            if (op == 'y') try r.flushDeleted();
             return true;
         }
         if (from == 0 or to < from or to > last) return error.Address;
@@ -698,8 +797,23 @@ const Reader = struct {
                 'H' => try header(r.a, m, label, r.out),
                 'b' => try r.browse(loc),
                 'i', 'y' => {},
+                'd', 'u' => {
+                    const root = if (loc.depth == 0) id else loc.parents[0];
+                    const key = r.messages[root - 1].raw.ptr;
+                    if (op == 'd') {
+                        const save = r.save orelse return error.InvalidMailbox;
+                        if (r.messages[root - 1].raw.len == 0) return error.InvalidMailbox;
+                        try r.deleted.put(save.permanent, key, {});
+                    } else _ = r.deleted.remove(key);
+                    r.cur = .{ .items = r.messages, .id = root, .natural = loc.natural };
+                    if (op == 'd' and r.singleton) {
+                        try r.flushDeleted();
+                        return false;
+                    }
+                    continue;
+                },
                 'h' => {
-                    try summary(r.a, r.out, label, m, r.stored.contains(m));
+                    try summary(r.a, r.out, label, m, r.stored.contains(m), r.deleted.contains(m.raw.ptr));
                     try r.out.writeByte('\n');
                 },
                 'p' => try r.print(&loc, label, true),
@@ -729,6 +843,7 @@ const Reader = struct {
             if (op != 'H' and op != 'h' and op != '=' and op != 'b') r.cur = loc;
         }
         if (!any) try r.atTop(op) else if (op == 'i' or op == 'y') try r.incorporate(r.cur);
+        if (op == 'y') try r.flushDeleted();
         return true;
     }
     fn interact(r: *Reader, gpa: Alloc, in: *Io.Reader) !void {
@@ -741,10 +856,13 @@ const Reader = struct {
             try r.out.writeAll(": ");
             try r.out.flush();
             var line = Io.Writer.Allocating.init(r.a);
-            const n = try in.streamDelimiterEnding(&line.writer, '\n');
-            if (in.bufferedLen() != 0) in.toss(1) else if (n == 0) return;
+            _ = try in.streamDelimiterEnding(&line.writer, '\n');
+            // readline discards an unfinished command on EOF.
+            if (in.bufferedLen() == 0) return r.flushDeleted();
+            in.toss(1);
             if (!(r.command(line.written()) catch |err| {
                 try r.out.writeAll(switch (err) {
+                    error.InvalidMailbox => "!invalid mailbox\n",
                     error.MailboxChanged => "!mailbox changed\n",
                     error.Address, error.Overflow => "!address\n",
                     error.NoParts => "!no sub parts\n",
@@ -870,6 +988,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
     defer viewer.close();
     var reader = Reader{ .io = io, .a = a, .out = out, .viewer = &viewer, .reverse = reverse, .messages = messages, .cur = .{ .items = messages } };
     defer gpa.free(reader.grown);
+    reader.singleton = selection != null;
     reader.natural = natural and path == null;
     reader.box = box;
     if (natural and path == null and selection == null) reader.cur.natural = messages;
@@ -939,6 +1058,43 @@ test "nedmail incorporation retains selected and stored letters through repeated
     try tmp.dir.writeFile(t.io, .{ .sub_path = "inbox", .data = two });
     try t.expectError(error.MailboxChanged, reader.command("i"));
     try t.expectEqualStrings(one, reader.cur.items[reader.cur.id - 1].raw);
+}
+
+test "nedmail deletion refuses stale and concurrently extended local mailboxes" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = Env.init(a);
+    defer env.deinit();
+    const one = "From a Tue\nSubject: first\n\none\n";
+    const two = "From b Wed\nSubject: other\n\ntwo\n";
+    const messages = try mailbox.mbox(a, one);
+    var out = Io.Writer.Allocating.init(a);
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "inbox" });
+    var reader = Reader{
+        .io = t.io,
+        .messages = messages,
+        .cur = .{ .items = messages },
+        .reverse = true,
+        .save = .{ .gpa = t.allocator, .permanent = a, .source = path, .box = "mbox", .env = &env, .user = "fixture", .service = null },
+        .out = &out.writer,
+        .a = a,
+    };
+    defer t.allocator.free(reader.grown);
+    try t.expect(try reader.command("1d"));
+    for ([_]Str{ two, one ++ two }) |changed| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "inbox", .data = changed });
+        try t.expectError(error.MailboxChanged, reader.command("q"));
+        try t.expectEqualStrings(changed, try tmp.dir.readFileAlloc(t.io, "inbox", a, .unlimited));
+        try t.expectEqual(1, reader.deleted.count());
+    }
+    try t.expect(try reader.command("y"));
+    try t.expectEqualStrings(two, try tmp.dir.readFileAlloc(t.io, "inbox", a, .unlimited));
+    try t.expectEqualStrings(two, reader.cur.items[reader.cur.id - 1].raw);
+    try t.expectEqual(0, reader.deleted.count());
 }
 
 test "nedmail raw search matches overlapping reads and terminates at NUL" {

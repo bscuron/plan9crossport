@@ -223,24 +223,6 @@ const App = struct {
         }
         return null;
     }
-    // Mailbox numbers can be reused if a service is restarted. Compare
-    // the selected bytes in the same server session before committing.
-    fn verify(app: *App, s: *@import("client.zig").Session, m: *const Message) !void {
-        const path = try std.fmt.allocPrint(app.allocator, "{s}/{d}/rawunix", .{ app.mailbox_name, m.remote_id.? });
-        defer app.allocator.free(path);
-        try s.client.walk(path);
-        defer _ = s.client.call(.{ .kind = .Tclunk, .fid = s.client.fid }) catch {};
-        try s.client.open(0);
-        var pos: usize = 0;
-        while (true) {
-            const bytes = try s.client.read(pos);
-            if (bytes.len == 0) break;
-            if (!std.mem.startsWith(u8, m.raw[pos..], bytes)) return error.MailboxChanged;
-            pos += bytes.len;
-        }
-        if (pos != m.raw.len) return error.MailboxChanged;
-    }
-
     fn stateById(states: []State, id: usize) ?*State {
         // remoteBox returns its numbered entries in ascending order.
         var left: usize = 0;
@@ -461,9 +443,9 @@ const App = struct {
         try s.connect(app.io, app.mail_address, app.user, "", false);
         defer s.close(app.io);
         if (saving) |m| {
-            try app.verify(&s, m);
+            try @import("nedmail.zig").verify(app.allocator, &s, app.mailbox_name, m);
         } else if (std.mem.startsWith(u8, data, "delete ")) {
-            for (app.states) |item| if (item.marked and !item.opened) try app.verify(&s, item.message);
+            for (app.states) |item| if (item.marked and !item.opened) try @import("nedmail.zig").verify(app.allocator, &s, app.mailbox_name, item.message);
         }
         try s.client.walk(app.control_path);
         try s.client.open(1);
