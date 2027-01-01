@@ -6,7 +6,19 @@ import tempfile
 
 reference = Path(os.environ["PLAN9"]).resolve() / "bin"
 nine = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute()
-documents = [
+# Scalar attributes can omit the direction. Explicit directions are
+# applied when the primitive is built, after attributes have been read.
+lengths = [
+    "line 2*linewid", "move 1.5 then up 2", "up\narrow 1.5",
+    "line up 1 -> 2", "line up 1 then 2", "move up then 2",
+    "line right ->", "line right <->", "line up sqrt(4)",
+    "line right 1 then min(1,2)", "line up !0",
+    "A: box wid 1\nline up A.wid", "A: box wid 1\nline up last box.wid",
+    "A: circle rad .25\nline A.rad", "x=0\nline up x then right 1",
+    "box wid ht", "box size 3", "ellipse down 1", "circle left 1",
+    "up\nbox right 1\nline 1", "arc up 1", "arc clockwise", "arc cw ccw",
+]
+documents = [f".PS\n{body}\nprint Here\n.PE\n" for body in lengths] + [
     # Place aliases retain geometry. Corners and offsets are fresh points.
     """.PS
 A: B: box wid 2 ht 1
@@ -145,7 +157,11 @@ with tempfile.TemporaryDirectory() as tmp:
     Path(tmp, "bad_eof").write_text('copy "missing"\n')
     Path(tmp, "nested_eof").write_text('print 2\ncopy "bad_eof"\n')
     for name in ("pic", "svgpic", "tpic"):
-        for source in [*documents, None]:
+        extra = [] if name == "tpic" else [
+            ".PS\nbox noedge\n.PE\n", ".PS\ncircle noedge fill .3\n.PE\n",
+            ".PS\nA: circle rad .25\nline right 1 chop A\n.PE\n",
+        ]
+        for source in [*documents, *extra, None]:
             args = ("missing",) if source is None else ()
             expected = run((reference / name,), source, *args)
             for command in ((nine, name), (nine.with_name(name),)):

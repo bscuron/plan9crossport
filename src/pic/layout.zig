@@ -181,10 +181,13 @@ pub const Variables = struct {
     parent: ?*Variables = null,
     map: std.StringHashMapUnmanaged(f64) = .empty,
     pub fn get(v: *const Variables, key: Str) f64 {
+        return v.lookup(key) orelse 0;
+    }
+    fn lookup(v: *const Variables, key: Str) ?f64 {
         if (v.map.get(key)) |n| return n;
-        if (v.parent) |parent| return parent.get(key);
+        if (v.parent) |parent| return parent.lookup(key);
         for (defaults) |d| if (eq(key, d[0])) return d[1];
-        return 0;
+        return null;
     }
     // setfval updates the closest existing definition. Implicit
     // defaults live at the outermost scope until shadowed by a block.
@@ -256,6 +259,7 @@ pub const Layout = struct {
     expanded: Str = "",
     io: ?std.Io = null,
     grap: bool = false,
+    tex: bool = false,
     allow_nonfinite: bool = false,
     grap_fallback: ?f64 = null,
     a: Alloc,
@@ -455,10 +459,17 @@ pub const Layout = struct {
         try fmt.print(&buffer.writer, v, false);
         return std.mem.trimEnd(u8, buffer.written(), "\n");
     }
+    fn defaultLength(self: *Layout, kind: Kind, d: P) f64 {
+        if (kind == .move) return self.get(if (d.x != 0) "movewid" else "moveht");
+        return self.get(if (d.x != 0) "linewid" else "lineht");
+    }
+    fn beginsValue(self: *Layout, word: Str) bool {
+        if (word.len == 0) return false;
+        if (std.ascii.isDigit(word[0]) or word[0] == '.' or eq(word, "(") or eq(word, "+") or eq(word, "-") or eq(word, "!")) return true;
+        return isFunction(word) or eq(word, "rand") or self.named(word) or self.vars.lookup(word) != null;
+    }
     fn optional(self: *Layout, l: *Lexer, fallback: f64) !f64 {
-        const word = l.peek();
-        if (word.len == 0) return fallback;
-        if (std.ascii.isDigit(word[0]) or std.mem.findScalar(u8, ".(+-", word[0]) != null or self.vars.map.contains(word) or self.get(word) != 0) return self.value(l, 1);
+        if (self.beginsValue(l.peek())) return self.value(l, 1);
         return fallback;
     }
     fn position(self: *Layout, l: *Lexer) anyerror!P {
@@ -618,7 +629,11 @@ pub const Layout = struct {
         var delta = P{};
         var has = false;
         var cw = false;
+        // An unqualified length uses curdir() while collecting attributes,
+        // before linegen applies any explicit directions on this primitive.
+        const initial_dir = self.dir;
         while (!ends(l.peek())) {
+            const before = l.*;
             const w = l.take();
             if (quoted(w) or eq(w, "sprintf")) {
                 const label = if (quoted(w)) w[1 .. w.len - 1] else try self.sprintf(l, false);
@@ -628,7 +643,7 @@ pub const Layout = struct {
                 const t = &labels.items[labels.items.len - 1];
                 if (eq(w, "above")) t.offset = 1 else if (eq(w, "below")) t.offset = -1 else t.just = if (eq(w, "ljust")) .left else if (eq(w, "rjust")) .right else .center;
             } else if (eq(w, "ht") or eq(w, "height") or eq(w, "wid") or eq(w, "width")) {
-                const num = try self.value(l, 1);
+                const num = try self.optional(l, 0);
                 const size = if (linear or kind == .arc) &o.head_size else &o.size;
                 if (w[0] == 'h') size.y = num else if (kind == .circle) radius = num / 2 else size.x = num;
             } else if (eq(w, "rad") or eq(w, "radius") or eq(w, "diam") or eq(w, "diameter")) {
@@ -669,10 +684,29 @@ pub const Layout = struct {
             } else if (eq(w, "dotted") or eq(w, "dashed") or eq(w, "dot") or eq(w, "dash")) {
                 o.dot = w[1] == 'o';
                 o.dash = @as(f32, @floatCast(try self.optional(l, self.get("dashwid"))));
-            } else if (eq(w, "fill")) o.fill = try self.optional(l, self.get("fillval")) else if (eq(w, "invis") or eq(w, "invisible")) o.invis = true else if (eq(w, "->")) o.heads |= 2 else if (eq(w, "<-")) o.heads |= 1 else if (eq(w, "<->")) o.heads = 3 else if (eq(w, "cw")) cw = true else if (eq(w, "ccw")) cw = false else if (eq(w, "chop")) {
+            } else if (eq(w, "fill")) {
+                o.fill = try self.optional(l, self.get("fillval"));
+            } else if (eq(w, "invis") or eq(w, "invisible") or (!self.tex and eq(w, "noedge"))) {
+                o.invis = true;
+                _ = try self.optional(l, 0);
+            } else if (eq(w, "->")) {
+                o.heads |= 2;
+            } else if (eq(w, "<-")) {
+                o.heads |= 1;
+            } else if (eq(w, "<->")) {
+                o.heads = 3;
+            } else if (eq(w, "cw") or eq(w, "clockwise") or eq(w, "ccw") or eq(w, "size")) {
+                if (eq(w, "cw") or eq(w, "clockwise")) cw = true;
+                _ = try self.optional(l, 0);
+            } else if (eq(w, "chop")) {
                 // The pinned linegen reads chop amounts but leaves its chop counter zero.
-                _ = try self.optional(l, self.get("circlerad"));
+                var trial = l.*;
+                const name = trial.take();
+                if (!self.tex and self.lookup(name) != null and !eq(trial.peek(), ".")) {
+                    l.* = trial;
+                } else _ = try self.optional(l, self.get("circlerad"));
             } else if (eq(w, "then") or eq(w, "by") or eq(w, "to")) {
+                if (eq(w, "then")) _ = try self.optional(l, 0);
                 if (has and kind != .move) {
                     try steps.append(self.a, delta);
                     delta = .{};
@@ -686,19 +720,28 @@ pub const Layout = struct {
                     }
                     has = true;
                 }
-            } else if (direction(w)) |d| {
-                self.dir = d;
-                if (kind == .arc) continue;
-                const amount = try self.optional(l, self.get(if (kind == .move) if (d.x != 0) "movewid" else "moveht" else if (d.x != 0) "linewid" else "lineht"));
-                delta = delta.add(d.mul(amount));
-                has = true;
-            } else return error.UnknownAttribute;
+            } else {
+                const explicit = direction(w);
+                const d = explicit orelse initial_dir;
+                const amount = if (explicit != null)
+                    try self.optional(l, self.defaultLength(kind, d))
+                else blk: {
+                    if (!self.beginsValue(w)) return error.UnknownAttribute;
+                    l.* = before;
+                    break :blk try self.value(l, 1);
+                };
+                if (linear or kind == .arc) self.dir = d;
+                if (linear) {
+                    delta = delta.add(d.mul(amount));
+                    has = true;
+                }
+            }
         }
         o.labels = labels.items;
         if (linear) {
             if (kind == .arrow and o.heads == 0) o.heads = 2;
             if (!has) {
-                delta = self.dir.mul(self.get(if (kind == .move) if (self.dir.x != 0) "movewid" else "moveht" else if (self.dir.x != 0) "linewid" else "lineht"));
+                delta = self.dir.mul(self.defaultLength(kind, self.dir));
             }
             if (kind == .move) self.previous.move = delta else self.previous.line = delta;
             try steps.append(self.a, delta);
