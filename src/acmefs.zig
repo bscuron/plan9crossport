@@ -967,7 +967,13 @@ const Window = struct {
             } else if (eq(line, "clean") or eq(line, "dirty")) {
                 w.dirty = eq(line, "dirty");
                 w.doc.dirty = w.dirty;
-                if (!w.doc.dirty) w.resetHistory(h.a);
+                if (!w.doc.dirty) {
+                    w.resetHistory(h.a);
+                    // QWctl clean clears eq0, leaving ncache intact.
+                    if (h.editor) |v| if (v.typed) |*t| {
+                        if (!t.tag and t.id == w.id) t.anchor = t.caret;
+                    };
+                }
                 for (w.doc.views.items) |view| {
                     if (view.deleted) continue;
                     view.menu_origin = 'F';
@@ -996,9 +1002,11 @@ const Window = struct {
                 if (field.*) |old| h.a.free(old);
                 field.* = copy;
             } else if (eq(line, "dot=addr")) {
-                if (h.editor) |v| v.commitTyping(w, 'F');
+                const anchor = if (h.editor) |v| v.commitForWrite(w) else null;
                 w.dot = w.address();
+                if (anchor) |q| h.editor.?.restoreAnchor(w, q);
             } else if (eq(line, "limit=addr")) {
+                if (h.editor) |v| v.commitTyping(w, 'F');
                 w.search_limit = w.address();
             } else if (eq(line, "addr=dot")) {
                 w.setAddress(w.dot);
@@ -1200,9 +1208,16 @@ const Window = struct {
     }
     fn write(w: *Window, h: *Host, kind: Kind, bytes: Str) !void {
         h.changed = true;
+        const anchor = switch (kind) {
+            .body, .data, .xdata => if (h.editor) |v| v.commitForWrite(w) else null,
+            else => null,
+        };
         switch (kind) {
             .ctl => try w.control(h, bytes),
-            .addr => w.setAddress(try @import("sam.zig").resolveAddrWrite(h.a, w.doc.body.items, w.address(), bytes, w.search_limit)),
+            .addr => {
+                if (h.editor) |v| v.commitTyping(w, 'F');
+                w.setAddress(try @import("sam.zig").resolveAddrWrite(h.a, w.doc.body.items, w.address(), bytes, w.search_limit));
+            },
             .tag => try w.changeTag(h, w.tag.items.len, w.tag.items.len, bytes, 'E'),
             .body => {
                 const end = w.doc.body.items.len;
@@ -1224,6 +1239,7 @@ const Window = struct {
             .event => try w.reply(h, bytes),
             else => return error.PermissionDenied,
         }
+        if (anchor) |q| h.editor.?.restoreAnchor(w, q);
     }
 };
 
@@ -5813,6 +5829,13 @@ const View = struct {
             // and loses the preceding lines of context.
             if (edits_text and dot.start < w.origin) try v.reveal(w);
             const pending = cache_start < dot.start;
+            // After ctl clean the old marks are gone, but a new mark
+            // still covers the uncommitted prefix in the typing cache.
+            if (pending and edits_text and w.doc.revision == 0 and w.doc.changes.items.len == 0) {
+                const a = v.host.a;
+                try w.doc.changes.ensureUnusedCapacity(a, 1);
+                w.recordChange(v.host, cache_start, "", try a.dupe(u8, text[cache_start..dot.start]), false);
+            }
             try v.bodyKey(w, k, pending);
             if (w.doc.generation != generation) {
                 w.last_input = w.dot.end;
@@ -5864,6 +5887,26 @@ const View = struct {
         if (!v.hasTyping(w)) return;
         v.typed.?.cache_start = v.typed.?.caret;
         for (w.doc.views.items) |view| view.menu_origin = origin;
+    }
+    // xfid commits cached typing, but textinsert and textdelete leave
+    // eq0 at its absolute rune number even when they move the caret.
+    fn commitForWrite(v: *View, w: *Window) ?usize {
+        v.commitTyping(w, 'F');
+        const t = v.typed orelse return null;
+        if (t.tag or t.generation != w.doc.generation) return null;
+        const owner = v.host.get(t.id) orelse return null;
+        if (owner.doc != w.doc or owner.dot.end != t.caret or owner.dot.start != t.caret) return null;
+        return runes(w.doc.body.items[0..t.anchor]);
+    }
+    fn restoreAnchor(v: *View, w: *Window, q: usize) void {
+        if (v.typed == null) return;
+        const t = &v.typed.?;
+        const owner = v.host.get(t.id) orelse return;
+        t.generation = w.doc.generation;
+        t.len = w.doc.body.items.len;
+        t.anchor = advance(w.doc.body.items, 0, q);
+        t.caret = owner.dot.end;
+        t.cache_start = t.caret;
     }
     // mousethread commits on leaving a Text even when the pointer
     // comes back before the next key and no button is pressed.
@@ -11054,6 +11097,53 @@ test "Acme Undo groups typed runs and Redo selects the restored UTF-8 text" {
     for (0..1025) |_| try w.replace(&h, zero, "x");
     for (0..1025) |_| try w.history(&h, false);
     try t.expectEqualStrings("", w.doc.body.items);
+}
+
+test "Acme 9P writes preserve absolute rune anchors and commit typing independently" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    h.editor = &v;
+    defer v.clip.deinit(a);
+    for ([_]struct { addr: ?Str = null, control: ?Str = null, data: ?Str = null, selection: Str, undo: ?Str = null }{
+        .{ .addr = "#1", .selection = "xyz", .undo = "rowxy" },
+        .{ .control = "limit=addr", .selection = "xyz", .undo = "rowxy" },
+        .{ .control = "addr=dot", .selection = "xyz", .undo = "row" },
+        .{ .control = "clean", .selection = "z", .undo = "row" },
+        .{ .addr = "#1", .control = "dot=addr", .selection = "o" },
+        .{ .addr = "#1", .data = "ξ", .selection = "wxyz" },
+        .{ .addr = "#1,#3", .data = "ξ", .selection = "yz" },
+    }) |case| {
+        const w = try v.newWindow();
+        try w.replace(&h, zero, "row");
+        try v.key('x');
+        try v.key('y');
+        if (case.addr) |addr| try w.write(&h, .addr, addr);
+        if (case.control) |ctl| try w.control(&h, ctl);
+        if (case.data) |data| try w.write(&h, .data, data);
+        try v.key('z');
+        try v.key(27);
+        try t.expectEqualStrings(case.selection, w.doc.body.items[w.dot.start..w.dot.end]);
+        if (case.undo) |undo| {
+            try v.key(26);
+            try t.expectEqualStrings(undo, w.doc.body.items);
+        }
+    }
+
+    const w = try v.newWindow();
+    try w.replace(&h, zero, "row");
+    try v.key('x');
+    try v.key('y');
+    try w.write(&h, .addr, "#0,#2");
+    try w.control(&h, "dot=addr");
+    try v.key(27);
+    try t.expectEqualStrings("wxy", w.doc.body.items);
+    try t.expectEqual(zero, w.dot);
 }
 
 test "Acme typing separates committed history from the Escape selection" {
