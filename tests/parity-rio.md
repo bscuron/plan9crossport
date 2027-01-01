@@ -269,6 +269,13 @@ hidden-window restoration passed on both managers.
   The probe also checks iconification and desktop switching during
   menus. A terminal waiting for New can start a sweep while events
   are queued. A later application then waits for the sweep to finish.
+* The `menu-unmap`, `menu-withdraw`, `sweep-unmap` and `sweep-withdraw`
+  cases in `tests/rio-grab-focus.py` unmap the active client while rio
+  holds the pointer. Both managers already reverted focus on release
+  and kept the old position after canceling a menu. After a completed
+  Reshape, C withdrew the client at (114,379) and remapped it at
+  (113,378). Zig used the old origin (390,100) until it began saving
+  the new position before processing the queued UnmapNotify.
 * RIO-11 did not reproduce. Pressing button 2 during a button 1
   right-edge pull and releasing it first canceled the resize in both
   builds, leaving the original 360×230 client unchanged.

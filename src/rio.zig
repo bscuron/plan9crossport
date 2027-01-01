@@ -338,6 +338,9 @@ const Manager = struct {
                 const g = try m.q.dimensions(id);
                 break :blk r.width == X.half(&g, 16) and r.height == X.half(&g, 18);
             };
+            // A queued UnmapNotify can withdraw the client before the
+            // server reports this configure. Keep the completed gesture.
+            m.clients.items[i].origin = .{ .x = r.x + drag.border, .y = r.y + drag.border };
             // Translate the logical frame back to native window coordinates.
             r.x += m.clients.items[i].client_offset;
             r.y += m.clients.items[i].client_offset;
