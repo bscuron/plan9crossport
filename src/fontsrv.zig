@@ -447,7 +447,9 @@ fn catalogue(io: Io, a: Alloc, root: Str, system: bool) ![]Face {
         .{ "Times-Bold", "times/latin1.bold.10.font" }, .{ "Times-Roman", "times/latin1.7.font" },
     }) |spec| {
         const path = try std.fs.path.join(a, &.{ root, "font", spec[1] });
-        const source = font.Font.openLocal(io, a, path) catch continue;
+        var source = font.Font.openLocal(io, a, path) catch continue;
+        // A catalogue face cannot recursively request itself from fontsrv.
+        source.service = .disabled;
         try faces.append(a, try Face.init(a, spec[0], source));
     }
     if (system) {
@@ -528,15 +530,26 @@ test "font catalogue scales bitmap and grayscale blocks with packed metrics" {
 pub const Generator = struct {
     faces: []Face,
     path: Path,
-    pub fn open(io: Io, a: Alloc, root: Str, path: Str) !*Generator {
+    fn resolve(io: Io, a: Alloc, root: Str, path: Str) !Generator {
         const faces = try catalogue(io, a, root, true);
         var dest = Path{};
         var parts = std.mem.tokenizeScalar(u8, path, '/');
         while (parts.next()) |part| dest = try dest.walk(faces, part);
-        if (dest.kind != .descriptor or dest.size == 0) return error.BadFont;
+        return .{ .faces = faces, .path = dest };
+    }
+    pub fn open(io: Io, a: Alloc, root: Str, path: Str) !*Generator {
+        const resolved = try resolve(io, a, root, path);
+        if (resolved.path.kind != .descriptor or resolved.path.size == 0) return error.BadFont;
         const g = try a.create(Generator);
-        g.* = .{ .faces = faces, .path = dest };
+        g.* = resolved;
         return g;
+    }
+    pub fn readSubfont(io: Io, scratch: Alloc, a: Alloc, root: Str, path: Str) anyerror!font.Subfont {
+        const g = try resolve(io, scratch, root, path);
+        if (g.path.kind != .subfont) return error.BadSubfont;
+        var w = Io.Writer.Allocating.init(a);
+        try g.path.write(g.faces, scratch, &w.writer);
+        return font.Subfont.load(a, w.written());
     }
     pub fn blocks(g: Generator) []const u21 {
         return g.faces[g.path.face].blocks;

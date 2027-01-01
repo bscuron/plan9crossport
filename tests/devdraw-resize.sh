@@ -930,6 +930,13 @@ void descriptors(void) {
 }
 void displayformats(void) {
     descriptors();
+    char *path=getenv("P9_TEST_VIRTUAL_FONT");
+    if(path){
+        Font *mixed=openfont(display,path);
+        if(!mixed || stringwidth(mixed,"AB")!=23 || mixed->cacheimage->depth!=8)
+            sysfatal("local descriptor and fontsrv subfont: %r");
+        freefont(mixed);
+    }
     int depth=screen->depth;
     int limits[]={0,1,2,4,8,32}, widths[]={4,5,6,7,8,8};
     for(int i=0; i<nelem(limits); i++){
@@ -1286,6 +1293,11 @@ kill -0 "$server"
 unset font visibleclicks
 # Different advances identify the selected subfont independently of its name.
 export P9_TEST_FONT="$tmp/choices.font"
+unset P9_TEST_VIRTUAL_FONT
+if [ -x "$PLAN9/bin/fontsrv" ] && [ -f /usr/X11R6/lib/X11/fonts/TTF/DejaVuSans.ttf ]; then
+    export P9_TEST_VIRTUAL_FONT="$tmp/mixed.font"
+    printf '24 19\n65 65 1 /mnt/font/DejaVuSans/15a/x000040.bit\n66 66 66 *default*\n' > "$P9_TEST_VIRTUAL_FONT"
+fi
 # C has a missing file, D an invalid offset, and E and G zero-width glyphs.
 # Each also has a later usable range. Rune 0 maps to the default 'F'.
 cat >"$P9_TEST_FONT" <<'FONT'
@@ -1342,8 +1354,8 @@ check_subfont_reads() {
     fi
     sed "s/getsubfont: can't read .*//; /^$/d" "$tmp/subfont.err" >&2
 }
-check_subfont_reads env P9_TEST_CURVES="$tmp/ref.pixels" PLAN9_DISPLAY=x11 DEVDRAW="$PLAN9/bin/devdraw" timeout 10s "$tmp/client" >"$tmp/ref"
-check_subfont_reads env P9_TEST_CURVES="$tmp/port.pixels" PLAN9_DISPLAY=x11 DEVDRAW="$bin/devdraw" timeout 10s "$tmp/client" >"$tmp/port"
+check_subfont_reads env PATH="$PLAN9/bin:$PATH" P9_TEST_CURVES="$tmp/ref.pixels" PLAN9_DISPLAY=x11 DEVDRAW="$PLAN9/bin/devdraw" timeout 10s "$tmp/client" >"$tmp/ref"
+check_subfont_reads env PATH="$PLAN9/bin:$PATH" P9_TEST_CURVES="$tmp/port.pixels" PLAN9_DISPLAY=x11 DEVDRAW="$bin/devdraw" timeout 10s "$tmp/client" >"$tmp/port"
 diff -u "$tmp/ref" "$tmp/port"
 cmp "$tmp/ref.pixels" "$tmp/port.pixels"
 # Compare startup and layer operations from both clients against

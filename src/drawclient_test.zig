@@ -229,6 +229,12 @@ test "libdraw named attachment, public screen, stacking and window origins" {
         try mix.free();
     }
     try checkFontDpi(&d);
+    if (env.get("P9_TEST_VIRTUAL_FONT")) |path| {
+        const mixed = try d.openFontAt("src", path);
+        defer mixed.deinit();
+        try t.expectEqual(draw.Pt(23, 24), try mixed.measure(.{ .utf8 = "AB" }, 2));
+        try t.expectEqual(draw.GREY8, mixed.cache.?.image.chan);
+    }
     if (env.get("P9_TEST_FONT")) |spec| try checkDisplayFormats(&d, spec);
 }
 
