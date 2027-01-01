@@ -73,6 +73,25 @@ fn number(tok: Token, attr: Str, default: u32) u32 {
     return digits(&value) orelse 0;
 }
 
+// A bare flag is 1. With an explicit value libhtml uses decimal conversion.
+fn flag(tok: Token, key: Str) i64 {
+    var value = tok.attribute(key) orelse return 0;
+    if (value.len == 0) return 1;
+    value = std.mem.trimStart(u8, value, white);
+    const minus = std.mem.startsWith(u8, value, "-");
+    if (minus or std.mem.startsWith(u8, value, "+")) value = value[1..];
+    const n: i64 = digits(&value) orelse 0;
+    return if (minus) -n else n;
+}
+
+fn inputType(tok: Token) FieldType {
+    const value = tok.attribute("type") orelse return .text;
+    inline for (@typeInfo(FieldType).@"enum".field_names[0..10]) |name| {
+        if (std.ascii.eqlIgnoreCase(value, name)) return @field(FieldType, name);
+    }
+    return .text;
+}
+
 pub const Align = enum(u8) { none, left, center, right, justify, char, top, middle, bottom, baseline };
 
 fn alignment(tok: Token, default: Align) Align {
@@ -101,15 +120,64 @@ pub const Map = struct {
     next: ?*Map,
     name: Str,
     areas: ?*Area = null,
+};
 
-    fn finish(m: *Map) void {
-        var current = m.areas;
-        m.areas = null;
-        while (current) |area| {
-            current = area.next;
-            area.next = m.areas;
-            m.areas = area;
-        }
+fn reverseList(head: anytype) void {
+    var current = head.*;
+    head.* = null;
+    while (current) |entry| {
+        current = entry.next;
+        entry.next = head.*;
+        head.* = entry;
+    }
+}
+
+pub const FFchecked = 1 << 7;
+pub const FFmultiple = 1 << 6;
+pub const FieldType = enum { text, password, checkbox, radio, submit, hidden, image, reset, file, button, select, textarea };
+
+pub const Option = struct {
+    next: ?*Option,
+    selected: i64,
+    value: ?Str,
+    display: ?Str,
+};
+
+pub const Formfield = struct {
+    next: ?*Formfield,
+    ftype: FieldType,
+    fieldid: usize,
+    form: *Form,
+    name: ?Str,
+    value: ?Str = null,
+    size: u32 = 0,
+    maxlength: u32 = 0,
+    rows: u32 = 0,
+    cols: u32 = 0,
+    flags: u8 = 0,
+    options: ?*Option = null,
+    image: ?*Iimage = null,
+    ctlid: i32 = -1,
+};
+
+pub const Form = struct {
+    next: ?*Form,
+    formid: usize,
+    name: ?Str,
+    action: Str,
+    target: usize,
+    method: enum { get, post },
+    nfields: usize = 0,
+    fields: ?*Formfield = null,
+
+    // libhtml builds fields and options backwards and reverses them on
+    // closing tags. An unfinished form retains the original prepend order.
+    fn newField(f: *Form, a: std.mem.Allocator, kind: FieldType, name: ?Str) !*Formfield {
+        const field = try a.create(Formfield);
+        f.nfields += 1;
+        field.* = .{ .next = f.fields, .ftype = kind, .fieldid = f.nfields, .form = f, .name = name };
+        f.fields = field;
+        return field;
     }
 };
 
@@ -146,6 +214,7 @@ pub const Item = struct {
         text: Itext,
         rule: Irule,
         image: *Iimage,
+        formfield: *Formfield,
         float: *Iimage,
         spacer: Spacer,
     };
@@ -168,6 +237,7 @@ pub const Docinfo = struct {
     dests: ?*DestAnchor = null,
     images: ?*Iimage = null,
     maps: ?*Map = null,
+    forms: ?*Form = null,
 
     pub fn deinit(doc: *Docinfo) void {
         doc.arena.deinit();
@@ -180,6 +250,7 @@ const Builder = struct {
     a: std.mem.Allocator,
     last: ?*Item = null,
     current_map: ?*Map = null,
+    current_form: ?*Form = null,
     anchor: usize = 0,
     serial: usize = 0,
     state: u32 = IFwrap,
@@ -429,6 +500,125 @@ const Builder = struct {
         map.areas = entry;
     }
 
+    // Consume only adjacent character data. The next tag must remain
+    // available to the normal parser even for an unterminated control.
+    fn pcdata(b: *Builder, scan: *html.Scanner) !?Str {
+        var result: std.ArrayList(u8) = .empty;
+        var ahead = scan.*;
+        while (ahead.next()) |tok| {
+            if (tok.kind != .text) break;
+            try result.appendSlice(b.a, try html.decode(b.a, tok.text, b.doc.chset));
+            scan.* = ahead;
+        }
+        if (result.items.len == 0) return null;
+        const trimmed = std.mem.trim(u8, result.items, white);
+        return if (trimmed.len == 0) result.items else trimmed;
+    }
+
+    fn newForm(b: *Builder, tok: Token) !*Form {
+        const index = tok.is("isindex");
+        const f = try b.a.create(Form);
+        const name = if (index) null else if (tok.attribute("name") != null) try b.attr(tok, "name") else try b.attr(tok, "id");
+        f.* = .{
+            .next = b.doc.forms,
+            .formid = if (b.doc.forms) |last| last.formid + 1 else 1,
+            .name = name,
+            .action = if (index) b.doc.base else try b.url(tok, "action") orelse b.doc.base,
+            .target = try b.target(tok),
+            .method = if (!index and std.ascii.eqlIgnoreCase(tok.attribute("method") orelse "", "post")) .post else .get,
+        };
+        b.doc.forms = f;
+        return f;
+    }
+
+    fn inputField(b: *Builder, tok: Token) !void {
+        const f = b.current_form orelse return;
+        const field = try f.newField(b.a, inputType(tok), try b.attr(tok, "name"));
+        field.value = try b.attr(tok, "value");
+        field.size = number(tok, "size", 0);
+        field.maxlength = number(tok, "maxlength", 1000);
+        if (flag(tok, "checked") != 0) field.flags = FFchecked;
+
+        // Invalid fields still consume a field ID but have no layout item.
+        switch (field.ftype) {
+            .text, .password, .file => if (field.size == 0) {
+                field.size = 20;
+            },
+            .checkbox => {
+                if (field.name == null) return;
+                if (field.value == null) field.value = "1";
+            },
+            .radio => if (field.name == null or field.value == null) return,
+            .submit => {
+                if (field.value == null) field.value = "Submit";
+                if (field.name == null) field.name = "_no_name_submit_";
+            },
+            .image => {
+                const src = try b.url(tok, "src") orelse return;
+                const img = try b.a.create(Iimage);
+                img.* = .{
+                    .imsrc = src,
+                    .altrep = if (tok.attribute("alt") != null) try b.attr(tok, "alt") else "Submit",
+                    .alignment = alignment(tok, .bottom),
+                    .imwidth = number(tok, "width", 0),
+                    .imheight = number(tok, "height", 0),
+                    .hspace = 0,
+                    .vspace = 0,
+                    .border = 0,
+                    .usemap = null,
+                    .map = null,
+                    .ismap = false,
+                    .nextimage = b.doc.images,
+                };
+                b.doc.images = img;
+                field.image = img;
+            },
+            .reset => if (field.value == null) {
+                field.value = "Reset";
+            },
+            .button => if (field.value == null) {
+                field.value = " ";
+            },
+            .hidden => {},
+            .select, .textarea => unreachable,
+        }
+        _ = try b.add(.{ .formfield = field });
+    }
+
+    fn control(b: *Builder, tok: Token, scan: *html.Scanner) !void {
+        const f = b.current_form orelse return;
+        if (tok.is("option") or tok.kind == .end) {
+            const field = f.fields orelse return;
+            if (field.ftype != .select) return;
+            if (tok.kind == .end) {
+                if (tok.is("select")) reverseList(&field.options);
+                return;
+            }
+            const option = try b.a.create(Option);
+            const display = try b.pcdata(scan);
+            option.* = .{
+                .next = field.options,
+                .selected = flag(tok, "selected"),
+                .display = display,
+                .value = try b.attr(tok, "value") orelse display,
+            };
+            field.options = option;
+            return;
+        }
+        const select = tok.is("select");
+        const field = try f.newField(b.a, if (select) .select else .textarea, try b.attr(tok, "name"));
+        if (select) {
+            field.size = number(tok, "size", 0);
+            if (flag(tok, "multiple") != 0) field.flags = FFmultiple;
+            _ = try b.pcdata(scan);
+        } else {
+            field.rows = number(tok, "rows", 3);
+            field.cols = number(tok, "cols", 50);
+            field.value = try b.pcdata(scan);
+        }
+        _ = try b.add(.{ .formfield = field });
+    }
+
     fn image(b: *Builder, tok: Token) !void {
         const old = b.anchor;
         defer b.anchor = old;
@@ -454,7 +644,7 @@ const Builder = struct {
             .border = @truncate(number(tok, "border", if (b.anchor != 0) 2 else 0)),
             .usemap = if (map) |m| m.name else null,
             .map = map,
-            .ismap = tok.attribute("ismap") != null,
+            .ismap = flag(tok, "ismap") != 0,
             .nextimage = b.doc.images,
         };
         b.doc.images = img;
@@ -537,10 +727,31 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
                 d.* = .{ .next = doc.dests, .index = b.serial, .name = dest, .item = try b.add(.{ .spacer = .none }) };
                 doc.dests = d;
             }
+        } else if (tok.is("form")) {
+            b.block(true);
+            if (open) {
+                if (b.current_form == null) b.current_form = try b.newForm(tok);
+            } else if (b.current_form) |f| {
+                reverseList(&f.fields);
+                b.current_form = null;
+            }
+        } else if (open and tok.is("isindex")) {
+            b.block(true);
+            try b.textItem(try b.attr(tok, "prompt") orelse "Index search terms:");
+            const f = try b.newForm(tok);
+            const field = try f.newField(a, .text, "_ISINDEX_");
+            field.size = 50;
+            field.maxlength = 1000;
+            _ = try b.add(.{ .formfield = field });
+            b.lineBreak(true);
+        } else if (open and tok.is("input")) {
+            try b.inputField(tok);
+        } else if (tok.is("select") or (open and (tok.is("option") or tok.is("textarea")))) {
+            try b.control(tok, &scan);
         } else if (tok.is("map")) {
             if (open) {
                 if (try b.attr(tok, "name")) |name| b.current_map = try b.getMap(name);
-            } else if (b.current_map) |map| map.finish();
+            } else if (b.current_map) |map| reverseList(&map.areas);
         } else if (open and tok.is("area")) {
             try b.area(tok);
         } else if (open and tok.is("img")) {
@@ -551,7 +762,7 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             _ = try b.add(.{ .rule = .{
                 .alignment = alignment(tok, .center),
                 .size = number(tok, "size", 2),
-                .noshade = tok.attribute("noshade") != null,
+                .noshade = flag(tok, "noshade") != 0,
                 .wspec = if (dimenkind(width) == .none) Dimen.make(.percent, 100) else width,
             } });
             b.lineBreak(false);
@@ -811,4 +1022,8 @@ test "libhtml preformatted tabs and breaks" {
         try t.expectEqual(@as(u8, if (state & IFwrap == 0) 17 else 2), it.?.data.text.fnt);
         it = it.?.next;
     }
+}
+
+test {
+    _ = @import("htmlforms_test.zig");
 }
