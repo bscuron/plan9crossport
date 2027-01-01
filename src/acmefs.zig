@@ -4795,6 +4795,7 @@ const View = struct {
         const result = sam.editAcme(h.io, a, h.a, buffers, script, h.edit_pattern.items, local) catch |err| switch (err) {
             error.AcmeMarkAddress => return h.output(0, "Edit: can't handle '\n"),
             error.AcmeMarkCommand => return h.output(0, "Edit: unknown command k\n"),
+            error.AcmePosition => return h.output(0, "Edit: newline expected\n"),
             else => return err,
         };
         if (!eq(h.edit_pattern.items, result.pattern)) {
@@ -7632,6 +7633,37 @@ test "Acme pages preserve selection and Home and End scroll long UTF-8 lines in 
     try v.key(0xf00d);
     try t.expectEqual(0, w.origin);
     try t.expectEqual(Range{ .start = 3, .end = 4 }, w.dot);
+}
+
+test "Acme Edit = reports line and rune positions across newline boundaries" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("file");
+    try w.doc.body.appendSlice(h.a, "αβ\nλ🦊x\n");
+    w.dot = .{ .start = 2, .end = 4 };
+    const dot = w.dot;
+    try v.editCommand(w, "=+\n1=\n1=+\n#1,#5=+\n#1,#5=#\n$=\n$=+");
+    const messages = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("file:1+#1\nfile:1\nfile:1+#0,2+#0\nfile:1+#1,2+#2\nfile:#1,#5\nfile:3\nfile:3+#0\n", messages.doc.body.items);
+    try t.expectEqual(dot, w.dot);
+    try v.editCommand(w, "#4 - #1,#4 + #1=#");
+    try t.expect(std.mem.endsWith(u8, messages.doc.body.items, "file:#3,#5\n"));
+    try v.editCommand(w, "#3;+#2=+");
+    try t.expectEqual(Range{ .start = 5, .end = 5 }, w.dot);
+    try t.expect(std.mem.endsWith(u8, messages.doc.body.items, "file:2+#0\n"));
+    try v.editCommand(w, ",x =+");
+    try t.expect(std.mem.endsWith(u8, messages.doc.body.items, "file:1+#0,2+#0\nfile:2+#0,3+#0\n"));
+    const empty = try h.create("");
+    const offset = messages.doc.body.items.len;
+    try v.editCommand(empty, "=\n=#\n=+");
+    try t.expectEqualStrings("1\n#0\n1+#0\n", messages.doc.body.items[offset..]);
+    for ([_]Str{ "= #", "=++", "=# ", "=?", "=foo" }) |invalid| {
+        const before = messages.doc.body.items.len;
+        try v.editCommand(w, invalid);
+        try t.expectEqualStrings("Edit: newline expected\n", messages.doc.body.items[before..]);
+    }
 }
 
 test "Acme Edit selects, prints addresses, reuses patterns and groups changes across files" {

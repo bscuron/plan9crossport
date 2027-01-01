@@ -321,6 +321,33 @@ const Editor = struct {
         }
         return span(pos, endLine(e.text, pos));
     }
+    // Acme's =, =# and =+ report different endpoints. A terminating
+    // newline belongs to its line for = and starts the next line for =+.
+    fn acmePosition(e: *Editor, d: Range, suffix: Str) !void {
+        const chars = std.mem.eql(u8, suffix, "#");
+        const relative = std.mem.eql(u8, suffix, "+");
+        if (suffix.len != 0 and !chars and !relative) return error.AcmePosition;
+        if (e.name.len > 0) try e.out.print("{s}:", .{e.name});
+        const prefix = e.text[0..d.start];
+        const selection = e.text[d.start..d.end];
+        if (chars) {
+            const start = runeCount(prefix);
+            try e.out.print("#{d}", .{start});
+            if (selection.len != 0) try e.out.print(",#{d}", .{start + runeCount(selection)});
+        } else {
+            const first = 1 + std.mem.countScalar(u8, prefix, '\n');
+            const after = first + std.mem.countScalar(u8, selection, '\n');
+            if (relative) {
+                try e.out.print("{d}+#{d}", .{ first, runeCount(prefix[lineStart(e.text, d.start)..]) });
+                if (after != first) try e.out.print(",{d}+#{d}", .{ after, runeCount(e.text[lineStart(e.text, d.end)..d.end]) });
+            } else {
+                const last = if (std.mem.endsWith(u8, selection, "\n")) after - 1 else after;
+                try e.out.print("{d}", .{first});
+                if (last != first) try e.out.print(",{d}", .{last});
+            }
+        }
+        try e.out.writeByte('\n');
+    }
     fn searchAddress(e: *Editor, p: *Parser, dot: Range, negative: bool) !Range {
         const delim = p.take();
         const reverse = negative != (delim == '?');
@@ -381,6 +408,7 @@ const Editor = struct {
                 '/', '?', '#', '0'...'9' => true,
                 else => break,
             };
+            if (e.acme_edit) p.skip();
             if (p.peek() == '/' or p.peek() == '?') {
                 d = try e.searchAddress(p, d, !positive);
             } else if (p.peek() == '#') {
@@ -539,6 +567,7 @@ const Editor = struct {
         var p = rest;
         p.skip();
         const cmd = p.take();
+        if (e.acme_edit and cmd == '=') return e.acmePosition(addr orelse initial, p.s);
         const blank = std.ascii.isWhitespace(p.peek());
         p.skip();
         const d = addr orelse initial;
@@ -625,29 +654,18 @@ const Editor = struct {
                 }
             },
             '=' => {
-                if (e.quiet and !e.acme_edit) return;
+                if (e.quiet) return;
                 const chars = p.peek() == '#';
                 if (chars) _ = p.take();
                 try p.finish();
-                if (e.acme_edit and e.name.len > 0) try e.out.print("{s}:", .{e.name});
                 if (!chars) {
                     const first = std.mem.countScalar(u8, e.text[0..d.start], '\n') + 1;
                     const last = first + std.mem.countScalar(u8, s, '\n') - @as(usize, @intFromBool(std.mem.endsWith(u8, s, "\n")));
-                    if (e.acme_edit) {
-                        try e.out.print("{d}", .{first});
-                        if (last > first) try e.out.print(",{d}", .{last});
-                        return e.out.writeByte('\n');
-                    }
                     e.message("{d}", .{first});
                     if (last > first) e.message(",{d}", .{last});
                     e.message("; ", .{});
                 }
                 const start = runeCount(e.text[0..d.start]);
-                if (e.acme_edit) {
-                    try e.out.print("#{d}", .{start});
-                    if (s.len != 0) try e.out.print(",#{d}", .{start + runeCount(s)});
-                    return e.out.writeByte('\n');
-                }
                 e.message("#{d}", .{start});
                 if (s.len != 0) e.message(",#{d}", .{start + runeCount(s)});
                 e.message("\n", .{});
@@ -1181,7 +1199,7 @@ pub fn editorIO(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: Str
     if (std.mem.indexOfAny(u8, script, "<>|erw") == null) return null;
     if (dot.start > dot.end or dot.end > text.len) return error.Address;
     var unused = Io.Writer.fixed(&.{});
-    var e = Editor{ .a = arena, .scratch = scratch, .text = text, .dot = dot, .out = &unused };
+    var e = Editor{ .acme_edit = true, .a = arena, .scratch = scratch, .text = text, .dot = dot, .out = &unused };
     var p = Parser{ .s = script };
     p.skip();
     const address = try e.address(&p, dot);
@@ -2217,6 +2235,10 @@ test "sam rejects trailing text before changing the addressed range" {
         try t.expectEqualStrings("first\nsecond\n", e.text);
         try t.expectEqual(span(6, 13), e.dot);
     }
+    // Standalone sam has no Acme =+ mode. Enable position output
+    // as in Menu.create so the quiet editor does not bypass the command.
+    e.quiet = false;
+    try t.expectError(error.Newline, e.command("1=+"));
     try t.expectEqual(0, e.history.items.len);
     try t.expectEqualStrings("", out.written());
 }
