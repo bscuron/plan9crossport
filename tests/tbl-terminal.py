@@ -70,3 +70,14 @@ with tempfile.TemporaryDirectory() as tmp:
         for rows in ("left\tright", "left\tright\na\tb", "a\tb\nc\td\ne\tf",
                      "_\na\tb", "a\tb\n_", "a\tb\n=\nc\td", "=\na\tb\n="):
             check(spec, rows, block=False)
+
+    for spec in ("l|l,l l", "l||l,l l", "|l|l|,l l", "l|l,l||l",
+                 "l l,l|l,l l", "l|l,l l,l|l", "l|l,l|l,l l", "l||l,l||l,l l",
+                 "|l|l|,|l|l|,l l", "box; l|l,l l", "allbox; l||l,l l"):
+        for rows in ("a\tb\nc\td\ne\tf", "left\tright\n_\na\tb\nend\tmore",
+                     "left\tright\n=\na\tb", "left\tright\na\tb"):
+            check(spec, rows, block=False)
+    for first, second in (("l|l", "l l"), ("l||l", "l|l"), ("|l|l|", "l l"),
+                          ("l l", "l|l"), ("l|l", "l||l")):
+        for prefix in ("a\tb", "a\tb\nc\td"):
+            check(first, f"{prefix}\n.T&\n{second}.\nend\tmore", block=False)
