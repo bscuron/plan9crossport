@@ -582,9 +582,11 @@ const Selection = struct {
         if (pos.y < 1) {
             const count: usize = @intCast(1 + @divTrunc(1 - pos.y, g.lh));
             try g.setOrigin(t, t.back(previous, count));
-        } else if (pos.y > bottom and !g.visible(t.len())) {
+        } else if (pos.y > bottom and g.frameEnd(t) < t.len()) {
+            // wframescroll uses frcharofpt within the current frame only.
+            // A final newline filling its last row already reaches EOF.
             const rows: usize = @intCast(1 + @divTrunc(pos.y - bottom, g.lh));
-            g.first = @min(g.first + rows, g.lines.items.len - 1);
+            g.first += @min(rows, g.rows);
         }
         if (g.lines.items[g.first] == previous) {
             s.outside = null;
@@ -714,9 +716,13 @@ const Grid = struct {
         // frcharofpt cannot advance beyond the visible frame.
         t.top +|= @min(step, g.rows);
     }
+    fn frameEnd(g: *const Grid, t: *const Text) usize {
+        const row = g.first + g.rows;
+        return if (row < g.lines.items.len) g.lines.items[row] else t.len();
+    }
     fn jump(g: *Grid, t: *Text, home: bool) void {
         const lines = g.lines.items;
-        const end = if (g.first + g.rows < lines.len) lines[g.first + g.rows] else t.len();
+        const end = g.frameEnd(t);
         if (if (home) lines[g.first] > t.last_input else end < t.last_input) {
             t.origin = t.back(t.last_input, 1);
         } else {
@@ -790,7 +796,7 @@ const Grid = struct {
     }
     fn hit(g: *Grid, t: *Text, p: d.Point) usize {
         const y = g.first + @as(usize, @intCast(@divTrunc(@max(0, p.y - 1), g.lh)));
-        if (y >= g.first + g.rows) return if (g.first + g.rows < g.lines.items.len) g.lines.items[g.first + g.rows] else t.len();
+        if (y >= g.first + g.rows) return g.frameEnd(t);
         if (y >= g.lines.items.len) return t.len();
         var i = g.lines.items[y];
         const end = if (y + 1 < g.lines.items.len) g.lines.items[y + 1] else t.len();
@@ -827,7 +833,7 @@ const Grid = struct {
         const track = h - 2;
         const total = t.len();
         const start = lines[g.first];
-        const end = if (g.first + g.rows < lines.len) lines[g.first + g.rows] else total;
+        const end = g.frameEnd(t);
         var y0 = if (total == 0) 0 else track * start / total;
         var y1 = if (total == 0) track else track - track * (total - end) / total;
         if (y1 < y0 + 2) {
@@ -1925,6 +1931,29 @@ test "9term selection tracks whole glyphs and repeats across frame edges" {
     try t.expectEqual(4, text.anchor);
     selection.release(&text, 0);
     try t.expectEqual(-1, try selection.scroll(&text, &grid, 400));
+}
+
+test "9term selection drag advances one frame at most and stops on the last newline" {
+    const t = std.testing;
+    var text = Text{ .a = t.allocator };
+    defer text.deinit();
+    for (0..9) |_| try text.receive("\n");
+    var grid = Grid{ .a = t.allocator, .rows = 3, .cols = 10, .tab = 8, .cw = 8, .lh = 15 };
+    defer grid.lines.deinit(t.allocator);
+    try grid.layout(&text);
+    var selection: Selection = .{};
+    selection.update(&text, 0, d.Pt(left, 1), 0, true);
+    selection.track(&grid, d.Pt(left, 46 + 99 * 15));
+    for ([_]usize{ 3, 6 }, 0..) |origin, i| {
+        try t.expectEqual(0, try selection.scroll(&text, &grid, @intCast(100 * i)));
+        try grid.layout(&text);
+        try t.expectEqual(origin, text.visible_start);
+        try t.expectEqual(origin + 3, text.end);
+    }
+    try t.expectEqual(-1, try selection.scroll(&text, &grid, 200));
+    try t.expectEqual(6, text.top);
+    try t.expectEqual(0, text.anchor);
+    try t.expectEqual(9, text.end);
 }
 
 test "9term held scrollbar waits 300 ms, repeats every 100 ms and pauses off track" {
