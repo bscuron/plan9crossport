@@ -108,6 +108,7 @@ const Device = struct {
     pre_page: bool = false,
     active: bool = false,
     current: Style = .{},
+    initial_style: ?Style = null,
     ascii_space: bool = false,
     fn begin(d: *Device) !void {
         if (d.mode == .terminal) {
@@ -169,8 +170,9 @@ const Device = struct {
         if (d.page == 1 and !d.pre_page) try d.out.writeAll("V0\n");
         try d.out.print("p{d}\n", .{d.page});
         for (d.mounts, 1..) |face, i| try d.out.print("x font {d} {s}\n", .{ i, face });
-        d.current = style;
-        try d.out.print("s{d}\nf{d}\n", .{ style.size, style.face });
+        d.current = d.initial_style orelse style;
+        d.initial_style = null;
+        try d.out.print("s{d}\nf{d}\n", .{ d.current.size, d.current.face });
     }
     fn pageEnd(d: *Device, final: bool) !void {
         if (d.mode == .device) {
@@ -223,6 +225,7 @@ const Device = struct {
         const typeset = d.mode == .device;
         if (typeset) try w.print("H{d}\n", .{d.offset});
         d.y += spacing;
+        if (d.mode == .terminal) try repeat(w, '\n', spacing - 1);
         d.ascii_space = false;
         var x = d.offset;
         var motion = indent;
@@ -266,7 +269,6 @@ const Device = struct {
         if (typeset) d.printed_y = d.y;
         if (typeset) try w.print("n{d} 0\n", .{spacing}) else {
             try w.writeByte('\n');
-            if (d.mode == .terminal) try repeat(w, '\n', spacing - 1);
         }
     }
 };
@@ -329,6 +331,7 @@ const Formatter = struct {
     patterns: @import("troff/hyphen.zig") = .{},
     adjust: Adjust = .both,
     spacing: i64 = 120,
+    prior_spacing: i64 = 120,
     line_spacing: i64 = 1,
     prior_line_spacing: i64 = 1,
     trap_runs: usize = 0,
@@ -381,6 +384,12 @@ const Formatter = struct {
     tabs: [32]i64 = @splat(0),
     last_condition: bool = false,
     stopped: bool = false,
+    environments: ?*[3]Environment = null,
+    environment: u8 = 0,
+    env_stack: [10]u8 = undefined,
+    env_depth: usize = 0,
+    invalid_env: ?i64 = null,
+    error_line: usize = 0,
     fuel: usize = 1000000,
     manual: bool = false,
     manuscript: bool = false,
@@ -394,24 +403,120 @@ const Formatter = struct {
             try f.macros.put(f.d.a, "font", @import("htmlroff.zig").default_font);
             try f.macros.put(f.d.a, "eof", ".sp 0.5i\n");
         }
+        f.initEnvironment();
+        try f.d.begin();
+    }
+    fn initEnvironment(f: *Formatter) void {
         if (f.terminal()) {
             f.hy = 0;
             f.spacing = 1;
+            f.prior_spacing = 1;
             f.margin_gap = 2;
             f.length = 65;
             f.prior_length = 65;
             f.title_length = 65;
         }
         for (&f.tabs, 1..) |*tab, i| tab.* = @as(i64, @intCast(i)) * (if (f.terminal()) @as(i64, 8) else 360);
-        try f.d.begin();
     }
+
+    // tdef.h Env holds the line being filled as well as the settings
+    // that affect its layout. Registers, definitions, page traps and
+    // the output device are shared by all three environments.
+    const Environment = struct {
+        style: Style,
+        prev: Style,
+        fill: bool,
+        hy: u8,
+        hyphen_char: ?u21,
+        no_break: bool,
+        inner_gap: i64,
+        adjust: Adjust,
+        spacing: i64,
+        prior_spacing: i64,
+        line_spacing: i64,
+        prior_line_spacing: i64,
+        numbering: @FieldType(Formatter, "numbering"),
+        margin: ?Glyph,
+        margin_state: @FieldType(Formatter, "margin_state"),
+        margin_gap: i64,
+        length: i64,
+        prior_length: i64,
+        line_length: i64,
+        title_length: i64,
+        indent: i64,
+        prior_indent: i64,
+        underline: i64,
+        temp: ?i64,
+        center: i64,
+        input_left: i64,
+        input_macro: Str,
+        pending: i64,
+        input_x: i64,
+        input_markers: u8,
+        continued: bool,
+        position: i64,
+        line: std.ArrayList(Glyph),
+        word: std.ArrayList(Glyph),
+        tabs: [32]i64,
+        tex: bool,
+
+        fn save(e: *Environment, f: *const Formatter) void {
+            inline for (comptime std.meta.fieldNames(Environment)) |field| {
+                @field(e, field) = if (comptime eq(field, "tex")) f.patterns.tex else @field(f, field);
+            }
+        }
+
+        fn restore(e: *const Environment, f: *Formatter) void {
+            inline for (comptime std.meta.fieldNames(Environment)) |field| {
+                if (comptime eq(field, "tex")) f.patterns.tex = e.tex else @field(f, field) = @field(e, field);
+            }
+        }
+    };
+
+    fn switchEnvironment(f: *Formatter, arg: Str) !void {
+        const next: u8 = if (arg.len == 0 or std.mem.findScalar(u8, "+-.0123456789", arg[0]) == null) pop: {
+            if (f.env_depth == 0) return;
+            f.env_depth -= 1;
+            break :pop f.env_stack[f.env_depth];
+        } else push: {
+            const id = f.value(arg, 'E');
+            if (id < 0 or id >= 3 or f.env_depth == f.env_stack.len) {
+                f.invalid_env = id;
+                f.stopped = true;
+                return;
+            }
+            f.env_stack[f.env_depth] = f.environment;
+            f.env_depth += 1;
+            break :push @intCast(id);
+        };
+        if (next == f.environment) return;
+        if (f.environments == null) {
+            var defaults = Formatter{ .d = f.d, .io = f.io, .root = f.root };
+            defaults.initEnvironment();
+            const slots = try f.d.a.create([3]Environment);
+            for (slots) |*slot| slot.save(&defaults);
+            f.environments = slots;
+        }
+        // ptpage chooses its initial font before the first glyph is
+        // written, which can happen in a different environment.
+        if (!f.d.active and f.d.initial_style == null) {
+            f.d.initial_style = if (f.line.items.len != 0) f.line.items[0].style else f.style;
+            if (f.underline > 0) f.d.initial_style.?.face = f.underline_face;
+        }
+        const slots = f.environments.?;
+        slots[f.environment].save(f);
+        f.environment = next;
+        slots[next].restore(f);
+    }
+
     fn unit(f: *Formatter, c: u8, vertical: bool) f64 {
         // tab.utf has 240 units per inch. Keep vertical expressions
         // in device units until quantizing the final result to lines.
         if (f.terminal() and vertical) return switch (c) {
             'i' => 240,
             'c' => 240.0 / 2.54,
-            'P', 'v' => 40,
+            'P' => 40,
+            'v' => @floatFromInt(f.spacing * 40),
             'p' => 240.0 / 72.0,
             'm', 'n' => 24,
             else => 1,
@@ -470,8 +575,10 @@ const Formatter = struct {
             }
             // Vertical terminal measurements and htmlroff truncate
             // operands before applying the operator.
-            const scaled = std.math.clamp(amt * f.unit(units, default == 'v'), -1e8, 1e8);
-            var val: i64 = @intFromFloat(if (f.html != null or (f.terminal() and default == 'v')) scaled else @round(scaled));
+            const vertical = default == 'v' or default == 'p';
+            const scale = if (default == 'E') 1 else f.unit(units, vertical);
+            const scaled = std.math.clamp(amt * scale, -1e8, 1e8);
+            var val: i64 = @intFromFloat(if (default == 'E' or f.html != null or (f.terminal() and vertical)) scaled else @round(scaled));
             if (absolute) val = std.math.clamp(val - f.positionUnits(), -100000000, 100000000);
             total = std.math.clamp(switch (op) {
                 '-' => total - val,
@@ -487,7 +594,7 @@ const Formatter = struct {
             }, -100000000, 100000000);
         }
         // quant in n4.c rounds a half-step toward zero.
-        if (f.terminal() and default == 'v') return @divTrunc(total + @as(i64, 19) * std.math.sign(total), 40);
+        if (f.terminal() and (default == 'v' or default == 'p')) return @divTrunc(total + @as(i64, 19) * std.math.sign(total), 40);
         return total;
     }
     fn verticalPosition(f: *Formatter) i64 {
@@ -734,12 +841,14 @@ const Formatter = struct {
         }
         f.prev.face = f.style.face;
         f.style.face = next;
+        if (f.before_first_page and f.d.initial_style != null) f.d.initial_style = f.style;
     }
     pub fn size(f: *Formatter, sz: Str) void {
         if (f.terminal()) return;
         const next = if (sz.len == 0 or eq(sz, "0")) f.prev.size else f.relative(sz, 'u', f.style.size);
         f.prev.size = f.style.size;
         f.style.size = std.math.clamp(next, 4, 160);
+        if (f.before_first_page and f.d.initial_style != null) f.d.initial_style = f.style;
     }
     fn divert(f: *Formatter, key: Str, append: bool) !void {
         if (key.len == 0) {
@@ -1187,6 +1296,7 @@ const Formatter = struct {
     // available while a trap reads control lines or starts new text.
     const Word = struct {
         glyphs: []Glyph,
+        environment: u8,
         start: usize = 0,
         width: i64 = 0,
         explicit: bool = false,
@@ -1197,7 +1307,7 @@ const Formatter = struct {
 
     fn appendWord(f: *Formatter) !void {
         if (f.word.items.len == 0) return;
-        var w = Word{ .glyphs = f.word.items, .no_break = f.no_break };
+        var w = Word{ .glyphs = f.word.items, .environment = f.environment, .no_break = f.no_break };
         f.no_break = false;
         if (f.fill and f.center == 0) {
             for (w.glyphs, 0..) |g, i| {
@@ -1211,6 +1321,7 @@ const Formatter = struct {
 
     fn resumeWord(f: *Formatter, single: bool) anyerror!void {
         const w = f.interrupted orelse return;
+        if (w.environment != f.environment) return;
         f.interrupted = null;
         try f.moveWord(w, single);
         if (w.start < w.glyphs.len) f.interrupted = w;
@@ -1606,6 +1717,7 @@ const Formatter = struct {
                 return;
             }
         }
+        if (f.html == null and eq(cmd, "ev")) return f.switchEnvironment(arg);
         if (eq(cmd, "lt")) {
             f.title_length = std.math.clamp(f.relative(arg, 'm', f.title_length), 1, 1000000);
             return;
@@ -1812,7 +1924,9 @@ const Formatter = struct {
             return;
         }
         if (eq(cmd, "vs")) {
-            if (!f.terminal()) f.spacing = std.math.clamp(f.relative(arg, 'p', f.spacing), 1, 100000);
+            const next = if (arg.len == 0) f.prior_spacing else f.relative(arg, 'p', f.spacing);
+            f.prior_spacing = f.spacing;
+            f.spacing = std.math.clamp(next, 1, 100000);
             return;
         }
         if (eq(cmd, "pl")) {
@@ -1912,6 +2026,10 @@ const Formatter = struct {
         var lines = std.mem.splitScalar(u8, input, '\n');
         while (lines.next()) |record| {
             var raw = record;
+            defer if (f.invalid_env != null and depth == 0 and f.error_line == 0) {
+                const offset = (lines.index orelse input.len) - record.len - @as(usize, @intFromBool(lines.index != null));
+                f.error_line = 1 + std.mem.countScalar(u8, input[0..offset], '\n');
+            };
             defer if (physical) {
                 source.?.line +|= 1;
             };
@@ -2042,6 +2160,9 @@ const Formatter = struct {
                 try f.process(page.body, depth);
             } else try formatManual(f.io, f.d.a, f.root, input, f.d.out, f.d.mode, false);
         } else try f.process(input, depth);
+        if (depth == 0) if (f.invalid_env) |id| {
+            std.debug.print("troff: cannot do .ev {d}; {s}:{d}\n", .{ id, if (eq(path, "-")) "stdin" else path, f.error_line });
+        };
     }
     fn finish(f: *Formatter) !void {
         // An explicit break at the bottom has already advanced to the
@@ -2215,7 +2336,7 @@ pub fn render(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, arg
         try f.file(path, 0);
     }
     if (!f.manual) try f.finish();
-    return 0;
+    return if (f.invalid_env != null) 32 else 0;
 }
 test "terminal formatter macro arguments, register expansion and paragraph spacing" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

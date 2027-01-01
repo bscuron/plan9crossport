@@ -1006,3 +1006,128 @@ end=\n(.d
 ROFF
 compare nroff
 compare troff
+# Three environments retain separate partial lines. Returning from the
+# same environment still pops one entry off the stack.
+cat >"$tmp/in" <<'ROFF'
+.pl 12v
+one
+.ev 1
+two
+.ev 1
+.ev
+.ev 2
+three
+.br
+.ev
+next
+.br
+.ev
+end
+.br
+.ev
+ROFF
+compare nroff
+compare troff
+# Formatting and input traps belong to the current environment, but
+# register and string definitions are shared.
+cat >"$tmp/in" <<'ROFF'
+.pl 15v
+.de YY
+hit
+.br
+..
+.it 2 YY
+.in 2n
+one
+.ev 1
+.nr ZZ 4
+.ds XX yes
+.nf
+other
+.ev
+three\n(ZZ\*(XX
+.br
+.ev 1
+last
+.ev
+end
+.br
+ROFF
+compare nroff
+compare troff
+# A page trap may enter an environment with its own text buffers while
+# the caller's partly hyphenated word remains suspended.
+cat >"$tmp/in" <<'ROFF'
+.pl 12v
+.de YY
+.ev 1
+.nf
+header
+.ev
+..
+.wh 1v YY
+.na
+.ll 7n
+.hw ab-cd-ef-gh-ij-kl-mn-op
+.hy 1
+x abcdefghijklmnop end
+.br
+ROFF
+compare nroff
+compare troff
+# Vertical spacing and its previous value follow the active environment.
+cat >"$tmp/in" <<'ROFF'
+.pl 14v
+.nf
+.vs 20p
+.ev 1
+.nf
+first
+.ev
+second
+.vs
+third
+.ev 1
+last
+.ev
+ROFF
+compare nroff
+compare troff
+# The tenth saved environment fits. Out-of-range indices and a further
+# push end input with status 040 and flush the active environment.
+for index in 3 -1 overflow; do
+    {
+        printf '.pl 4v\nabc\n'
+        if [ "$index" = overflow ]; then
+            for i in 1 2 3 4 5 6 7 8 9 10 11; do printf '.ev 1\n'; done
+        else
+            printf '.ev %s\n' "$index"
+        fi
+        printf 'ignored\n'
+    } >"$tmp/in"
+    for tool in nroff troff; do
+        status=0
+        "$ref/$tool" <"$tmp/in" >"$tmp/want" 2>/dev/null || status=$?
+        test "$status" = 32
+        status=0
+        "$nine" "$tool" <"$tmp/in" >"$tmp/have" 2>/dev/null || status=$?
+        test "$status" = 32
+        cmp "$tmp/want" "$tmp/have"
+    done
+done
+# The initial device font comes from the environment that began the
+# page, even if a second environment emits its line first.
+cat >"$tmp/in" <<'ROFF'
+.pl 8v
+.ft B
+.ps 14
+one two
+.ev 1
+other
+.br
+.ev
+three
+.br
+ROFF
+compare troff
+compare nroff
