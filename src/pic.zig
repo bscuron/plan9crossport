@@ -328,3 +328,29 @@ test "picture macros preserve literal arguments and require adjacent parentheses
         try std.testing.expectEqualStrings(if (mode == 0) ".lf 1 -\n" ++ expected ++ ".lf 14\n" else expected, out.written());
     }
 }
+
+test "picture macros take arguments from the caller after nested name expansion" {
+    for (0..3) |mode| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var out = Io.Writer.Allocating.init(arena.allocator());
+        var c = Context{ .io = std.testing.io, .a = arena.allocator(), .out = &out.writer, .svg = mode == 1, .tex = mode == 2 };
+        try c.process(
+            \\.PS
+            \\define show @print "<$1>|<$2>"@
+            \\define apply @$1@
+            \\define invoke @apply(show)@
+            \\apply(show)(left,right)
+            \\apply(apply)(show)( spaced ,(x,y))
+            \\invoke()(end,yes)
+            \\apply(show)()
+            \\define firstcall @apply(apply)(show)@
+            \\firstcall()(three,frames)
+            \\.PE
+            \\
+        , "-", 0);
+        try std.testing.expectEqual(0, c.warnings);
+        const expected = "<left>|<right>\n< spaced >|<(x,y)>\n<end>|<yes>\n<>|<>\n<three>|<frames>\n";
+        try std.testing.expectEqualStrings(if (mode == 0) ".lf 1 -\n" ++ expected ++ ".lf 12\n" else expected, out.written());
+    }
+}
