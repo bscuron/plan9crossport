@@ -15,9 +15,10 @@ cat >"$tmp/probe.c" <<'C'
 #include <stdio.h>
 #include <unistd.h>
 
-static int capture(Display *d, Window w, int width, int height){
+static int capture(Display *d, Window w, int width, int height, int colors){
     XResizeWindow(d,w,width,height);
     XSync(d,False);
+    int clicked=0;
     for(int i=0;i<150;i++){
         usleep(20000);
         XWindowAttributes a;
@@ -25,8 +26,30 @@ static int capture(Display *d, Window w, int width, int height){
         if(a.width!=width || a.height!=height) continue;
         XImage *im=XGetImage(d,w,0,0,width,height,AllPlanes,ZPixmap);
         int radius=(width<height ? width : height)/2-8;
-        if(XGetPixel(im,width/2+radius,height/2)==0x0000ff &&
-           XGetPixel(im,0,0)==0xeaffff){
+        int ready=XGetPixel(im,width/2+radius,height/2)==0x0000ff &&
+            XGetPixel(im,0,0)==0xeaffff;
+        if(colors){
+            ready=0;
+            if(!clicked && XGetPixel(im,0,0)==0xffffff && XGetPixel(im,width-10,height-10)==0){
+                XEvent e={0};
+                e.xbutton.type=ButtonPress;
+                e.xbutton.button=1;
+                e.xbutton.window=w;
+                e.xbutton.x=width/3;
+                e.xbutton.y=height/2;
+                XSendEvent(d,w,False,ButtonPressMask,&e);
+                e.xbutton.type=ButtonRelease;
+                e.xbutton.state=Button1Mask;
+                XSendEvent(d,w,False,ButtonReleaseMask,&e);
+                XSync(d,False);
+                clicked=1;
+            }else if(clicked){
+                for(int y=2;y<22;y++)
+                    for(int x=2;x<50;x++)
+                        if(XGetPixel(im,x,y)==0) ready=1;
+            }
+        }
+        if(ready){
             for(int y=0;y<height;y++)
                 for(int x=0;x<width;x++){
                     unsigned long pixel=XGetPixel(im,x,y);
@@ -42,7 +65,7 @@ static int capture(Display *d, Window w, int width, int height){
     return 0;
 }
 
-int main(void){
+int main(int argc, char **argv){
     Display *d=XOpenDisplay(0);
     if(!d) return 1;
     Window root=DefaultRootWindow(d), parent, *wins, w=None;
@@ -57,7 +80,10 @@ int main(void){
         }
         XFree(wins);
     }
-    if(!w || !capture(d,w,240,200) || !capture(d,w,201,301)) return 2;
+    if(!w) return 2;
+    if(argc>1){
+        if(!capture(d,w,530,334,1)) return 3;
+    }else if(!capture(d,w,240,200,0) || !capture(d,w,201,301,0)) return 4;
     XEvent e={0};
     e.xbutton.type=ButtonPress;
     e.xbutton.button=3;
@@ -84,7 +110,10 @@ reference = pathlib.Path(os.environ['PLAN9']) / 'bin/clock'
 def capture(*command):
     p = subprocess.Popen(command)
     try:
-        data = subprocess.check_output([sys.argv[2]], timeout=12)
+        probe = [sys.argv[2]]
+        if command[0].name == "colors":
+            probe.append("colors")
+        data = subprocess.check_output(probe, timeout=12)
         assert p.wait(timeout=5)==0, command
         return data
     finally:
@@ -102,4 +131,9 @@ for _ in range(3):
         break
 else:
     raise AssertionError("clock samples crossed a minute boundary")
+for args in ([], ["-r"], ["-x"], ["-rx"]):
+    expected = capture(reference.with_name("colors"), *args)
+    actual = capture(nine.with_name("colors"), *args)
+    assert expected == actual, (args, sum(a!=b for a,b in zip(expected,actual)),
+                                next(i//3 for i,(a,b) in enumerate(zip(expected,actual)) if a!=b))
 PY

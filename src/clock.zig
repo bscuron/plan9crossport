@@ -2,8 +2,6 @@ const std = @import("std");
 const Io = std.Io;
 const d = @import("draw.zig");
 const mem = @import("memdraw.zig");
-const window = @import("window.zig");
-const Menu = @import("viewmenu.zig").Menu;
 const Font = @import("font.zig").Font;
 const calendar = @import("calendar.zig");
 
@@ -33,61 +31,19 @@ fn redraw(screen: mem.Image, hour: i32, minute: i32) !void {
     try mem.memline(screen, c, circle(c, @divTrunc(radius, 2), 90 - hour_ticks * 6), 0, 0, 1, ink, d.ZP, .SoverD);
 }
 
-pub fn run(io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map) !u8 {
-    const dims = try window.initialSize(io, a, env);
-    var win: window.Window = undefined;
-    try win.openResizable(io, a, env, "clock", dims.w, dims.h);
-    defer win.close();
-    var screen = try mem.Image.init(a, d.Rect(0, 0, dims.w, dims.h), d.XRGB32);
-    defer screen.deinit();
-    var font = try Font.open(io, a, "*default*");
-    defer font.deinit();
-    var menu: ?Menu = null;
-    var dirty = true;
-    var tick = Io.Timestamp.now(io, .awake).toMilliseconds();
-    while (true) {
-        const now = Io.Timestamp.now(io, .awake).toMilliseconds();
-        if (now >= tick) {
-            tick = now + 30000;
-            dirty = true;
-        }
-        if (dirty) {
-            const tm = calendar.localtime(io, env.get("timezone"), Io.Timestamp.now(io, .real).toSeconds());
-            try redraw(screen, tm.hour, tm.min);
-            if (menu) |popup| try popup.draw(screen, &font, 0);
-            try win.present(screen);
-            dirty = false;
-        }
-        if (!try win.waitEvent(@intCast(tick - now))) continue;
-        switch (try win.event()) {
-            .close => return 0,
-            .expose => try win.present(screen),
-            .ignored => if (win.takeResize()) |s| {
-                const next = try mem.Image.init(a, d.Rect(0, 0, s.w, s.h), d.XRGB32);
-                screen.deinit();
-                screen = next;
-                menu = null;
-                dirty = true;
-            },
-            .mouse => |m| {
-                const p = d.Pt(m.x, m.y);
-                if (menu) |*popup| {
-                    const old = popup.selected;
-                    popup.hit(p);
-                    dirty = old != popup.selected;
-                    if (m.buttons & 4 == 0) {
-                        if (m.buttons == 0 and popup.selected != null) return 0;
-                        menu = null;
-                        dirty = true;
-                    }
-                } else if (m.buttons & 4 != 0) {
-                    menu = Menu.open(screen, p, 4, 0, 0, &.{"exit"}, &font);
-                    dirty = true;
-                }
-            },
-            else => {},
-        }
+const Clock = struct {
+    io: Io,
+    timezone: ?[]const u8,
+
+    pub fn draw(self: Clock, screen: mem.Image, _: *Font) !void {
+        const tm = calendar.localtime(self.io, self.timezone, Io.Timestamp.now(self.io, .real).toSeconds());
+        try redraw(screen, tm.hour, tm.min);
     }
+};
+
+pub fn run(io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map) !u8 {
+    const clock = Clock{ .io = io, .timezone = env.get("timezone") };
+    return @import("drawviewer.zig").run(io, a, env, "clock", 30000, &clock);
 }
 
 test "clock advances the hour hand every twelve minutes" {

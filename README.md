@@ -166,6 +166,7 @@ are separate processes and require an installation of their own.
 | `img [-W winsize] [file]` | Display a Plan 9 image at native size from a file or standard input. Press q or Delete to quit. |
 | `iconv [-u] [-c chanstr] [file]` | Convert Plan 9 image channels and write compressed or raw pixels. |
 | `clock` | Display an analog clock in local time. Use the right-button menu to exit. |
+| `colors [-rx]` | Inspect the Plan 9 palette or grayscale ramp with the left mouse button. Use the right-button menu to exit. |
 | `resample [-x size] [-y size] [-a size] [file]` | Resize Plan 9 images using dimensions or percentages |
 | `nobs [file ...]` | Remove overstruck characters |
 | `file [-m] [file ...]` | Identify file formats, text and MIME types |
