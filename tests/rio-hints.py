@@ -487,6 +487,45 @@ def exercise(manager, kind=None):
                 s.move(1000, 500)
                 s.button(3, False)
                 return
+            if kind == "move-chord":
+                a = probe("move", 220, 170)
+                b = probe("other", 630, 170)
+                # Interrupt a menu move, a border move and a missed
+                # menu pick, releasing button 3 before button 1.
+                width = 240
+                for i, x in enumerate((320, 218, 530)):
+                    if x != 218:
+                        s.move(830, 450)
+                        s.button(3, True)
+                        if not i:
+                            s.move(830, 482)
+                        s.button(3, False)
+                    s.move(x, 210)
+                    s.button(3, True)
+                    s.move(390, 310)
+                    s.button(1, True)
+                    s.button(3, False)
+                    s.move(960, 490)
+                    s.button(5, True)
+                    s.button(5, False)
+                    # The grab must also defer client requests until
+                    # button 1 comes up, including after a missed pick.
+                    s.x.XResizeWindow(s.display, int(b, 0), width + 10, 150)
+                    s.x.XSync(s.display, 0)
+                    time.sleep(.3)
+                    root = C.c_ulong()
+                    geom = [C.c_int() for _ in range(6)]
+                    assert s.x.XGetGeometry(s.display, int(b, 0), C.byref(root),
+                                            *(C.byref(v) for v in geom))
+                    during = geom[2].value
+                    s.button(1, False)
+                    time.sleep(.3)
+                    assert during == width, (x, during, width)
+                    width += 10
+                    assert dimensions(b) == ([630, 170, width, 150], True), dimensions(b)
+                    assert dimensions(a) == ([220, 170, 240, 150], True), dimensions(a)
+                    assert focus() == b and not (cwd / "config").exists()
+                return
             if kind == "move":
                 a = probe("move", 220, 170)
                 b = probe("other", 630, 170)
@@ -861,5 +900,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("move", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "LineTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "LineTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)

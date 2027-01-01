@@ -394,7 +394,12 @@ const Manager = struct {
                 }
                 return;
             }
-            const i = m.find(if (target == m.w.root) child else target) orelse return m.cancel();
+            const i = m.find(if (target == m.w.root) child else target) orelse {
+                // A missed selectwin pick still drains the pressed buttons
+                // before returning to client requests in the event loop.
+                m.chord_end = p;
+                return;
+            };
             const id = m.clients.items[i].id;
             switch (action) {
                 .move => {
