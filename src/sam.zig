@@ -133,6 +133,17 @@ const Parser = struct {
     }
 };
 
+// Acme regx.c lex treats an unpaired final backslash as a literal.
+// Quote it for the shared compiler, keeping getregexp's original lastpat.
+fn compilePattern(a: Alloc, pattern: Str, acme_edit: bool) !re.Regex {
+    if (acme_edit and (pattern.len - std.mem.trimEnd(u8, pattern, "\\").len) % 2 != 0) {
+        const quoted = try std.mem.concat(a, u8, &.{ pattern, "\\" });
+        defer a.free(quoted);
+        return re.compile(a, quoted, .{});
+    }
+    return re.compile(a, pattern, .{});
+}
+
 const Change = struct { range: Range, text: Str, replace: bool = false };
 const acme_rbufsize = (32 * 1024 + 24) / 4; // (Maxblock + IOHDRSZ) / sizeof(Rune)
 const Shell = struct {
@@ -358,7 +369,7 @@ const Editor = struct {
         const pat = try p.field(e.a, delim, .pattern);
         if (pat.len != 0) e.last = pat;
         if (e.last.len == 0) return error.NoPattern;
-        return re.compile(e.scratch, e.last, .{});
+        return compilePattern(e.scratch, e.last, e.acme_edit);
     }
     fn line(e: *Editor, start: usize, n: usize) !Range {
         var pos = start;
@@ -1213,7 +1224,7 @@ const Menu = struct {
         const pattern = try p.field(m.a, delim, .pattern);
         if (pattern.len != 0) m.last_pattern = pattern;
         if (m.last_pattern.len == 0) return error.NoPattern;
-        return re.compile(m.scratch, m.last_pattern, .{});
+        return compilePattern(m.scratch, m.last_pattern, if (m.current) |e| e.acme_edit else false);
     }
     fn fullPath(m: *Menu, name: Str) !Str {
         if (m.shell.dir) |dir| return std.fs.path.resolve(m.a, &.{ dir, name });

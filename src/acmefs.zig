@@ -9070,6 +9070,27 @@ test "Acme Edit groups accept inline members and discard queued writes on a synt
     try t.expectEqual(0, w.doc.revision);
 }
 
+test "Acme Edit reverse searches retain a final backslash across wrap and reuse" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("");
+    const body = "λ\\ α λ\\ β λ";
+    try w.doc.body.appendSlice(h.a, body);
+    try v.editCommand(w, "#0?λ\\");
+    try t.expectEqualStrings("λ\\", body[w.dot.start..w.dot.end]);
+    try t.expectEqual("λ\\ α ".len, w.dot.start);
+    try t.expectEqualStrings("λ\\", h.edit_pattern.items);
+    try v.editCommand(w, "??");
+    try t.expectEqualStrings("λ\\", body[w.dot.start..w.dot.end]);
+    try t.expectEqual(0, w.dot.start);
+    try v.editCommand(w, "$//");
+    try t.expectEqualStrings("λ\\", body[w.dot.start..w.dot.end]);
+    try t.expectEqual(0, w.dot.start);
+    try t.expectError(error.Search, v.editCommand(w, "#0?β\\"));
+}
+
 test "Acme Edit backward relative regexp addresses require a newline before dollar" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
