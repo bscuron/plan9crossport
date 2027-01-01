@@ -180,6 +180,128 @@ pub fn plumbfree(owned: *OwnedMessage) void {
     owned.* = undefined;
 }
 
+const fs = @import("client.zig");
+
+/// A caller-owned plumber mount. Borrow the address (e.g. unix!$NAMESPACE/plumb)
+/// and user until unmount. Keep this object stationary, serialize operations,
+/// and close every returned File or EventPort before unmounting.
+pub const Plumber = struct {
+    io: Io,
+    address: Str,
+    user: Str,
+    session: fs.Session = undefined,
+    mounted: bool = false,
+
+    pub fn plumbopenfid(p: *Plumber, name: Str, mode: u8) !fs.File {
+        if (!p.mounted) {
+            try p.session.connect(p.io, p.address, p.user, "", false);
+            p.mounted = true;
+        }
+        const c = &p.session.client;
+        if (c.fid == @import("ninep.zig").nofid) return error.OutOfFids;
+        try c.walk(name);
+        const file = c.file();
+        errdefer file.close();
+        try c.open(mode);
+        c.fid += 1;
+        return file;
+    }
+
+    pub fn plumbunmount(p: *Plumber) void {
+        if (p.mounted) p.session.close(p.io);
+        p.mounted = false;
+    }
+
+    pub fn eplumb(p: *Plumber, a: Allocator, key: u32, port: Str) !EventPort {
+        return .{ .allocator = a, .key = key, .file = try p.plumbopenfid(port, 0) };
+    }
+};
+pub const plumbopenfid = Plumber.plumbopenfid;
+pub const plumbunmount = Plumber.plumbunmount;
+pub const eplumb = Plumber.eplumb;
+
+pub fn plumbsendtofid(a: Allocator, fid: ?*fs.File, msg: Message) !usize {
+    const file = fid orelse return error.InvalidFid;
+    var frame = Io.Writer.Allocating.init(a);
+    defer frame.deinit();
+    try msg.pack(&frame.writer);
+    return file.write(frame.written());
+}
+
+pub fn plumbrecvfid(a: Allocator, fid: ?*fs.File) !?OwnedMessage {
+    const file = fid orelse return error.InvalidFid;
+    var buf: [8192]u8 = undefined;
+    const n = try file.read(&buf);
+    if (n == 0) return null;
+    var more: usize = 0;
+    const result = try plumbunpackpartial(a, buf[0..n], &more);
+    if (more == 0) return result;
+    // Grow only as bytes arrive, even for a very large advertised count.
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(a);
+    try data.appendSlice(a, buf[0..n]);
+    while (more > 0) {
+        const want = @min(more, buf.len);
+        if (try file.readn(buf[0..want]) != want) return null;
+        try data.appendSlice(a, buf[0..want]);
+        more -= want;
+    }
+    return plumbunpack(a, data.items);
+}
+
+pub const Event = struct { key: u32, value: OwnedMessage };
+
+/// Each event source owns the partial payload for its key. Call next from
+/// the event loop, or feed chunks directly. Release each value with plumbfree.
+pub const EventPort = struct {
+    allocator: Allocator,
+    key: u32,
+    file: fs.File,
+    partial: std.ArrayList(u8) = .empty,
+    remaining: usize = 0,
+
+    pub fn close(port: *EventPort) void {
+        port.partial.deinit(port.allocator);
+        port.file.close();
+        port.* = undefined;
+    }
+
+    pub fn next(port: *EventPort) !?Event {
+        var buf: [8192]u8 = undefined;
+        while (true) {
+            const n = try port.file.read(&buf);
+            if (n == 0) return null;
+            if (try port.feed(buf[0..n])) |event| return event;
+        }
+    }
+
+    pub fn feed(port: *EventPort, chunk: Str) !?Event {
+        const a = port.allocator;
+        if (port.remaining != 0) {
+            if (chunk.len < port.remaining) {
+                try port.partial.appendSlice(a, chunk);
+                port.remaining -= chunk.len;
+                return null;
+            }
+            defer {
+                port.remaining = 0;
+                port.partial.clearAndFree(a);
+            }
+            if (chunk.len > port.remaining) return null;
+            try port.partial.appendSlice(a, chunk);
+            return .{ .key = port.key, .value = try plumbunpack(a, port.partial.items) orelse return null };
+        }
+        var more: usize = 0;
+        if (try plumbunpackpartial(a, chunk, &more)) |value|
+            return .{ .key = port.key, .value = value };
+        if (more > 0) {
+            try port.partial.appendSlice(a, chunk);
+            port.remaining = more;
+        }
+        return null;
+    }
+};
+
 test "binary message framing, quoted attributes, duplicate keys and short reads" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -418,4 +540,108 @@ pub fn vwhois(io: Io, gpa: Allocator, user: Str, env: *const std.process.Environ
         status = try run(io, gpa, user, env, &.{ "-d", "seemail", "-a", attrs, "Mail/mbox/XXXvwhois" });
     }
     return status;
+}
+
+test "plumber fids receive exact remainders and send to an independent open port" {
+    const t = std.testing;
+    const Rpc = @import("ninep.zig").Message;
+    const start = "a\nb\n/\ntext\n\n3\nx";
+    var replies: [512]u8 = undefined;
+    var len: usize = 0;
+    for ([_]Rpc{
+        .{ .kind = .Rwalk, .nwalk = 1 },
+        .{ .kind = .Ropen },
+        .{ .kind = .Rwalk, .nwalk = 1 },
+        .{ .kind = .Ropen },
+        .{ .kind = .Rread, .data = start },
+        .{ .kind = .Rread, .data = "y" },
+        .{ .kind = .Rread, .data = "z" },
+        .{ .kind = .Rwrite, .count = 17 },
+        .{ .kind = .Rread, .data = start },
+        .{ .kind = .Rread },
+        .{ .kind = .Rclunk },
+        .{ .kind = .Rclunk },
+    }) |msg| len += (try msg.encode(replies[len..])).len;
+    var input = Io.Reader.fixed(replies[0..len]);
+    var requests = Io.Writer.Allocating.init(t.allocator);
+    defer requests.deinit();
+    var p = Plumber{ .io = t.io, .address = "", .user = "" };
+    plumbunmount(&p);
+    p.session.client = .{ .reader = &input, .writer = &requests.writer };
+    p.mounted = true;
+    var reader = try plumbopenfid(&p, "edit", 0);
+    var sender = try plumbopenfid(&p, "send", 1);
+    try t.expectError(error.InvalidFid, plumbrecvfid(t.allocator, null));
+    try t.expectError(error.InvalidFid, plumbsendtofid(t.allocator, null, .{}));
+    var m = (try plumbrecvfid(t.allocator, &reader)).?;
+    defer plumbfree(&m);
+    try t.expectEqualStrings("xyz", m.message.data);
+    try t.expectEqual(17, try plumbsendtofid(t.allocator, &sender, m.message));
+    try t.expect(try plumbrecvfid(t.allocator, &reader) == null);
+    reader.close();
+    sender.close();
+    try t.expectEqual(0, input.bufferedLen());
+    var wire: Str = requests.written();
+    for (0..12) |i| {
+        const n = std.mem.readInt(u32, wire[0..4], .little);
+        const msg = try Rpc.decode(wire[0..n]);
+        wire = wire[n..];
+        switch (i) {
+            5 => try t.expectEqual(2, msg.count),
+            6 => try t.expectEqual(1, msg.count),
+            7 => {
+                try t.expectEqual(3, msg.fid);
+                try t.expectEqual(0, msg.offset);
+                try t.expectEqualStrings(start ++ "yz", msg.data);
+            },
+            8 => try t.expectEqual(17, msg.offset),
+            else => {},
+        }
+    }
+}
+
+test "eplumb interleaved event keys, oversized continuations and incomplete headers" {
+    const t = std.testing;
+    const Rpc = @import("ninep.zig").Message;
+    const start = "a\nb\n/\ntext\n\n3\nx";
+    var replies: [512]u8 = undefined;
+    var len: usize = 0;
+    for ([_]Rpc{
+        .{ .kind = .Rwalk, .nwalk = 1 },
+        .{ .kind = .Ropen },
+        .{ .kind = .Rwalk, .nwalk = 1 },
+        .{ .kind = .Ropen },
+        .{ .kind = .Rread, .data = "a\nb\n" },
+        .{ .kind = .Rread, .data = start },
+        .{ .kind = .Rread, .data = "yz" },
+        .{ .kind = .Rclunk },
+        .{ .kind = .Rclunk },
+    }) |msg| len += (try msg.encode(replies[len..])).len;
+    var input = Io.Reader.fixed(replies[0..len]);
+    var requests = Io.Writer.Allocating.init(t.allocator);
+    defer requests.deinit();
+    var p = Plumber{ .io = t.io, .address = "", .user = "", .mounted = true };
+    p.session.client = .{ .reader = &input, .writer = &requests.writer };
+    var first = try eplumb(&p, t.allocator, 2, "edit");
+    defer first.close();
+    var second = try eplumb(&p, t.allocator, 4, "show");
+    defer second.close();
+    try t.expect(try first.feed(start) == null);
+    try t.expect(try second.feed(start) == null);
+    try t.expect(try first.feed("y") == null);
+    var b = (try second.feed("ab")).?;
+    defer plumbfree(&b.value);
+    try t.expectEqual(4, b.key);
+    try t.expectEqualStrings("xab", b.value.message.data);
+    var a = (try first.feed("z")).?;
+    defer plumbfree(&a.value);
+    try t.expectEqual(2, a.key);
+    try t.expectEqualStrings("xyz", a.value.message.data);
+    try t.expect(try second.feed(start) == null);
+    try t.expect(try second.feed("zzz") == null);
+    var c = (try second.next()).?;
+    defer plumbfree(&c.value);
+    try t.expectEqual(4, c.key);
+    try t.expectEqualStrings("xyz", c.value.message.data);
+    try t.expect(try first.feed(start) == null);
 }
