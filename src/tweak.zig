@@ -57,11 +57,97 @@ const Metrics = struct {
     }
 };
 
+// Cursor masks are byte lists. Faces are square rasters with a depth
+// inferred from the first row, and the opposite input polarity.
+const Format = enum { image, face, cursor };
+
+fn unpackHex(bytes: Str, dest: []u8, face: bool) !usize {
+    const invalid = if (face) error.InvalidFace else error.InvalidCursor;
+    var src = bytes;
+    var n: usize = 0;
+    while (src.len > 0) {
+        if (std.mem.startsWith(u8, src, "0x")) {
+            src = src[2..];
+        } else if (std.ascii.isHex(src[0])) {
+            if (n >= dest.len or src.len < 2) return invalid;
+            const value = std.fmt.parseInt(u8, src[0..2], 16) catch return invalid;
+            dest[n] = if (face) ~value else value;
+            n += 1;
+            src = src[2..];
+        } else {
+            if (face and std.mem.findScalar(u8, ", \t", src[0]) == null) return invalid;
+            src = src[1..];
+        }
+    }
+    return n;
+}
+
+fn readHex(a: Alloc, bytes: Str, format: Format) !mem.Image {
+    if (format == .cursor) {
+        var data: [256]u8 = undefined;
+        const n = try unpackHex(std.mem.sliceTo(bytes, 0), &data, false);
+        const side: i32 = switch (n) {
+            64 => 16,
+            256 => 32,
+            else => return error.InvalidCursor,
+        };
+        const im = try mem.Image.init(a, d.Rect(0, 0, side, 2 * side), d.GREY1);
+        @memcpy(im.data, data[0..n]);
+        return im;
+    }
+    const side = std.mem.countScalar(u8, bytes, '\n');
+    if (side == 0 or side > std.math.maxInt(i32)) return error.InvalidFace;
+    var rows = std.mem.splitScalar(u8, bytes, '\n');
+    var first = try a.alloc(u8, side);
+    defer a.free(first);
+    const width = try unpackHex(rows.first(), first, true);
+    if (width * 8 % side != 0 or width > bytes.len / 2 / side) return error.InvalidFace;
+    const channel = switch (width * 8 / side) {
+        1 => d.GREY1,
+        2 => d.GREY2,
+        4 => d.GREY4,
+        8 => d.CMAP8,
+        else => return error.InvalidFace,
+    };
+    var im = try mem.Image.init(a, d.Rect(0, 0, @intCast(side), @intCast(side)), channel);
+    errdefer im.deinit();
+    @memcpy(im.data[0..width], first[0..width]);
+    for (1..side) |i| {
+        if (try unpackHex(rows.next().?, im.data[i * width ..][0..width], true) != width) return error.InvalidFace;
+    }
+    return im;
+}
+
+fn writeHex(im: mem.Image, format: Format, out: *Io.Writer) !void {
+    const cursor = format == .cursor;
+    const word: usize = if (cursor) 1 else if (d.Dx(im.r) < 32 or im.depth == 1) 2 else 4;
+    const buf = try im.a.alloc(u8, d.bytesperline(im.r, im.depth) + word);
+    defer im.a.free(buf);
+    @memset(buf, 0);
+    if (cursor) try out.writeByte('{');
+    var y = im.r.min.y;
+    while (y < im.r.max.y) : (y += 1) {
+        _ = try mem.unloadmemimage(im, d.Rect(im.r.min.x, y, im.r.max.x, y + 1), buf);
+        var j: usize = 0;
+        while (j * 8 < @as(usize, @intCast(d.Dx(im.r))) * im.depth) : (j += word) {
+            try out.print("0x{x}, ", .{buf[j..][0..word]});
+        }
+        if (!cursor) {
+            try out.writeByte('\n');
+        } else if (y == @divTrunc(d.Dy(im.r), 2) - 1) {
+            try out.writeAll("},\n{");
+        } else if (y == d.Dy(im.r) - 1) {
+            try out.writeAll("}\n");
+        } else try out.writeAll("\n\t");
+    }
+}
+
 // All magnified views refer to their original document. Character views
 // use an index, so changing an earlier glyph's physical width moves them too.
 const Document = struct {
     image: mem.Image,
     metrics: ?Metrics = null,
+    format: Format = .image,
     name: []u8,
     modified: bool = false,
 
@@ -81,6 +167,16 @@ const Document = struct {
     }
 
     fn read(a: Alloc, name: Str, in: *Io.Reader) !Document {
+        const prefix = try in.peek(11);
+        const body = prefix[@intFromBool(prefix[0] == '{')..];
+        const format: Format = if (std.mem.startsWith(u8, body, "0x") and body[4] == ',') .cursor else if (std.mem.startsWith(u8, prefix, "0x")) .face else .image;
+        if (format != .image) {
+            const data = try in.allocRemaining(a, .unlimited);
+            defer a.free(data);
+            var image = try readHex(a, data, format);
+            errdefer image.deinit();
+            return .{ .image = image, .format = format, .name = try a.dupe(u8, name) };
+        }
         var image = try mem.readmemimage(a, in);
         errdefer image.deinit();
         const path = try a.dupe(u8, name);
@@ -102,7 +198,19 @@ const Document = struct {
         return doc;
     }
 
+    fn scaledCursor(doc: Document) !Document {
+        const cursor = @import("cursor.zig");
+        const large = cursor.scalecursor(.{ .offset = d.ZP, .clr = doc.image.data[0..32].*, .set = doc.image.data[32..64].* });
+        const a = doc.image.a;
+        var image = try mem.Image.init(a, d.Rect(0, 0, 32, 64), d.GREY1);
+        errdefer image.deinit();
+        @memcpy(image.data[0..128], &large.clr);
+        @memcpy(image.data[128..], &large.set);
+        return .{ .image = image, .format = .cursor, .name = try a.dupe(u8, "") };
+    }
+
     fn write(doc: Document, out: *Io.Writer) !void {
+        if (doc.format != .image and doc.image.depth <= 4) return writeHex(doc.image, doc.format, out);
         try mem.writememimage(doc.image, out);
         if (doc.metrics) |m| {
             try out.print("{d:>11} ", .{m.n()});
@@ -310,7 +418,8 @@ const View = struct {
         if (!second) {
             var suffix: [24]u8 = undefined;
             const zoom = if (v.root()) "" else try std.fmt.bufPrint(&suffix, "mag: {d} ", .{v.mag});
-            return std.fmt.bufPrint(buf, "depth:{d} r:{d} {d}  {d} {d} {s} file: {s}", .{ v.doc.image.depth, r.min.x, r.min.y, r.max.x, r.max.y, zoom, v.doc.name });
+            const suffix_text = if (v.root() and v.doc.format == .cursor) try std.fmt.bufPrint(&suffix, " cursor:{d}", .{d.Dx(r)}) else "";
+            return std.fmt.bufPrint(buf, "depth:{d} r:{d} {d}  {d} {d} {s} file: {s}{s}", .{ v.doc.image.depth, r.min.x, r.min.y, r.max.x, r.max.y, zoom, v.doc.name, suffix_text });
         }
         const m = v.doc.metrics.?;
         if (v.index) |i| {
@@ -416,12 +525,32 @@ const Editor = struct {
         e.message_visible = true;
         e.message_len = if (std.fmt.bufPrint(&e.message, format, args)) |msg| msg.len else |_| 0;
     }
-    fn open(e: *Editor, path: Str) !void {
+    fn load(e: *Editor, path: Str) ?Document {
+        return Document.open(e.io, e.a, path) catch |err| {
+            switch (err) {
+                error.InvalidFace => e.say("ill-formed face file {s}", .{path}),
+                error.InvalidCursor => e.say("ill-formed cursor file {s}", .{path}),
+                else => e.say("can't open {s}: {s}", .{ path, @import("metadata.zig").errorText(err) }),
+            }
+            return null;
+        };
+    }
+    fn open(e: *Editor, path: Str, initial: bool) !void {
         const doc = try e.a.create(Document);
         errdefer e.a.destroy(doc);
-        doc.* = try Document.open(e.io, e.a, path);
+        doc.* = e.load(path) orelse {
+            e.a.destroy(doc);
+            return;
+        };
         errdefer doc.deinit();
-        try e.views.append(e.a, .{ .doc = doc });
+        try e.views.ensureUnusedCapacity(e.a, 2);
+        if (initial and doc.format == .cursor and d.Dx(doc.image.r) == 16) {
+            const extra = try e.a.create(Document);
+            errdefer e.a.destroy(extra);
+            extra.* = try doc.scaledCursor();
+            e.views.appendAssumeCapacity(.{ .doc = doc });
+            e.views.appendAssumeCapacity(.{ .doc = extra });
+        } else e.views.appendAssumeCapacity(.{ .doc = doc });
     }
     fn children(e: *Editor, doc: *Document) void {
         var i = e.views.items.len;
@@ -479,7 +608,7 @@ const Editor = struct {
         const f = p.field;
         const v = if (p.index) |i| &e.views.items[i] else null;
         switch (f) {
-            .open => return e.open(text),
+            .open => return e.open(text, false),
             .mag => {
                 const n = try std.fmt.parseInt(u8, text, 10);
                 if (n == 0 or n > 20) return error.InvalidMagnification;
@@ -584,7 +713,7 @@ const Editor = struct {
         const doc = view.doc;
         switch (action) {
             .read => {
-                const next = try Document.open(e.io, e.a, doc.name);
+                const next = e.load(doc.name) orelse return;
                 e.children(doc);
                 doc.deinit();
                 doc.* = next;
@@ -798,7 +927,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, _: Str, argv: 
     defer font.deinit();
     var e = Editor{ .io = io, .a = a };
     defer e.deinit();
-    for (args) |path| e.open(path) catch |err| e.say("can't open {s}: {s}", .{ path, @import("metadata.zig").errorText(err) });
+    for (args) |path| try e.open(path, true);
     var dirty = true;
     while (true) {
         if (dirty) {
@@ -842,7 +971,7 @@ test "tweak opens and paints a character through the folded screen layout" {
     defer screen.deinit();
     var e = Editor{ .io = t.io, .a = t.allocator };
     defer e.deinit();
-    try e.open("src/font/lucm/latin1.9");
+    try e.open("src/font/lucm/latin1.9", true);
     try e.draw(screen, &font);
     const parent = e.views.items[0];
     const x = parent.doc.rect('A').min.x;
@@ -862,4 +991,68 @@ test "tweak opens and paints a character through the folded screen layout" {
     try t.expectEqual(7, parent.doc.metrics.?.info['A'].width);
     try t.expect(!e.confirm());
     try t.expect(e.confirm());
+}
+
+test "tweak reads faces with reversed polarity and writes the displayed pixels" {
+    const t = std.testing;
+    for ([_]struct { Str, usize, u8, Str }{
+        .{ "0x0180,\n", 16, 1, "0xfe7f, \n" },
+        .{ "0xaabbccdd,\n", 16, 2, "0x5544, 0x3322, \n" },
+        .{ "0x11223344,0x778899aa,\n", 32, 2, "0xeeddccbb, 0x88776655, \n" },
+        .{ "0x01234567,\n", 8, 4, "0xfedc, 0xba98, \n" },
+        .{ "0x01234567,\n", 4, 8, "compressed\n" },
+    }) |case| {
+        var bytes: Io.Writer.Allocating = .init(t.allocator);
+        defer bytes.deinit();
+        for (0..case[1]) |_| try bytes.writer.writeAll(case[0]);
+        var in = Io.Reader.fixed(bytes.written());
+        var doc = try Document.read(t.allocator, "face", &in);
+        defer doc.deinit();
+        try t.expectEqual(Format.face, doc.format);
+        try t.expectEqual(case[2], doc.image.depth);
+        var out: Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        try doc.write(&out.writer);
+        try t.expect(std.mem.startsWith(u8, out.written(), case[3]));
+        if (case[2] < 8) try t.expectEqual(case[1] * case[3].len, out.written().len);
+    }
+    var buffer: [128]u8 = undefined;
+    var short = Io.Writer.fixed(&buffer);
+    for (0..15) |_| try short.writeAll("0x00ff,\n");
+    try short.writeAll("0x01,\n");
+    var bad = Io.Reader.fixed(short.buffered());
+    try t.expectError(error.InvalidFace, Document.read(t.allocator, "face", &bad));
+}
+
+test "tweak cursor masks stay independent through doubling and text output" {
+    const t = std.testing;
+    var buffer: [512]u8 = undefined;
+    var data = Io.Writer.fixed(&buffer);
+    try data.writeByte('{');
+    for (0..16) |_| try data.writeAll("0x81,0x03,\n");
+    try data.writeAll("},\n{");
+    for (0..16) |_| try data.writeAll("0x00,0xff,\n");
+    try data.writeAll("}\n");
+    var input = Io.Reader.fixed(data.buffered());
+    var small = try Document.read(t.allocator, "cursor", &input);
+    defer small.deinit();
+    try t.expectEqual(Format.cursor, small.format);
+    try t.expectEqual(d.Rect(0, 0, 16, 32), small.image.r);
+    var large = try small.scaledCursor();
+    defer large.deinit();
+    try t.expectEqualStrings("", large.name);
+    try t.expectEqualSlices(u8, &.{ 0xc0, 3, 0, 15 }, large.image.data[0..4]);
+    try t.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, large.image.data[128..132]);
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    try large.write(&out.writer);
+    try t.expect(std.mem.startsWith(u8, out.written(), "{0xc0, 0x03, 0x00, 0x0f, \n\t"));
+    try t.expect(std.mem.find(u8, out.written(), "},\n{0x00, 0x00, 0xff, 0xff, ") != null);
+    try t.expect(std.mem.endsWith(u8, out.written(), "}\n"));
+    input = Io.Reader.fixed(out.written());
+    var loaded = try Document.read(t.allocator, "large", &input);
+    defer loaded.deinit();
+    try t.expectEqualSlices(u8, large.image.data, loaded.image.data);
+    input = Io.Reader.fixed("0x01,0x02,0x03,");
+    try t.expectError(error.InvalidCursor, Document.read(t.allocator, "short", &input));
 }
