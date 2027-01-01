@@ -145,3 +145,14 @@ with tempfile.TemporaryDirectory() as tmp:
         src.write_bytes((b"x" * (n - 1) + b" \n") * 2 +
                         ("界" * 10 + "\t \n").encode())
         check(b",l\n,nl\n1l\n2ln\n1l\n=l\n1b2l\nQ\n", "src")
+
+    # getchr reads fullrune bytes even for a bad lead, which can swallow
+    # delimiters or physical newlines in commands as well as typed lines.
+    for cmd in (b"s/a/\x80Y/p", b"s/a/hi\x80\nthere/p", b"s/a/\xffabc/gp",
+                b"s/a/X\\\n\xe2ab/p", b"g/a/s/a/\x80Z/p", b"f bad\x80Y\nf",
+                b"s/a/hi\\\0x/p", b"s/a\0b/hi/p", b"s/\0a/hi/p",
+                b"s/a/abc\0xyz/gp", b"g/a/p\0n", b"f name\0suffix\nf",
+                b"f \0suffix\nf", b"f name\0bad space\nf"):
+        check(b"a\nabab\n.\n" + cmd + b"\n,p\nw dest\nQ\n")
+    check(b"a\nabab\n.\nw dest\0suffix\nf\nQ\n")
+    check(b"a\n\x80z\n.\n/\x80y/p\ns/\x80y/X/p\nQ\n")

@@ -46,13 +46,6 @@ fn validSuffix(s: Str) bool {
     return s.len == 0 or (s.len == 1 and std.mem.findScalar(u8, "pln", s[0]) != null);
 }
 
-fn readLine(a: Allocator, r: *Io.Reader) !?Str {
-    var w = Io.Writer.Allocating.init(a);
-    const n = try r.streamDelimiterEnding(&w.writer, '\n');
-    if (r.bufferedLen() > 0) r.toss(1) else if (n == 0) return null;
-    return w.written();
-}
-
 fn escapedNewline(line: Str) bool {
     return (line.len - std.mem.trimEnd(u8, line, "\\").len) % 2 == 1;
 }
@@ -175,6 +168,17 @@ const Editor = struct {
         const lead = reader.peekByte() catch |err| if (err == error.EndOfStream) return null else return err;
         const bytes = reader.take(utf.required(lead)) catch |err| if (err == error.EndOfStream) return null else return err;
         return utf.decode(bytes);
+    }
+
+    // Command text also goes through getchr. A bad lead can consume
+    // the following newline, so splitting on raw bytes changes commands.
+    fn readLine(a: Allocator, reader: *Io.Reader) !?Str {
+        var w = Io.Writer.Allocating.init(a);
+        while (try readRune(reader, false)) |r| {
+            if (r.value == '\n') return w.written();
+            try utf.write(&w.writer, r.value);
+        }
+        return if (w.written().len == 0) null else w.written();
     }
 
     fn inputLines(e: *Editor, reader: *Io.Reader, start: usize, remove: usize, file: bool) !void {
@@ -418,7 +422,9 @@ const Editor = struct {
                     // untouched suffix, before looking for the next match.
                     length -= runes(text[span.start..span.end]);
                     var rhs = replacement;
-                    while (rhs.len != 0) {
+                    // dosub stops at NUL. A quoted NUL passes into the
+                    // edited line and terminates it instead, in putline.
+                    while (rhs.len != 0 and rhs[0] != 0) {
                         const part = try replacementPart(&rhs, subject, &match.groups);
                         length += runes(part);
                         if (length >= line_size) return error.LineTooLong;
@@ -435,7 +441,7 @@ const Editor = struct {
             }
             if (n == 0 or n < nth) continue;
             try w.writer.writeAll(text[at..]);
-            var parts = std.mem.splitScalar(u8, w.written(), '\n');
+            var parts = std.mem.splitScalar(u8, std.mem.sliceTo(w.written(), 0), '\n');
             const updated = e.make(parts.next().?);
             // Marks follow the new record. Undo restores only the old
             // record, leaving the marks on the discarded substitution.
@@ -605,7 +611,7 @@ const Editor = struct {
                 if (global_cmd or s.len == 0) return error.Syntax;
                 const delim = try delimiter(&s);
                 try e.compile(&s, delim);
-                const script = try e.globalScript(s, input);
+                const script = std.mem.sliceTo(try e.globalScript(s, input), 0);
                 for (e.lines.items, 1..) |*line, i| line.selected = i >= first and i <= last and ((try e.re.?.find(line.text, 0) != null) == (op == 'g'));
                 if (std.mem.eql(u8, script, "d\n")) return e.globalDelete();
                 while (!e.quitting) {
@@ -631,7 +637,7 @@ const Editor = struct {
                     break :blk q;
                 } else 0;
                 if (s.len > 0 and s[0] != ' ') return error.Syntax;
-                const path = if (s.len == 0) e.saved else std.mem.trimStart(u8, s, " ");
+                var path = if (s.len == 0) e.saved else std.mem.trimStart(u8, s, " ");
                 if (s.len != 0) {
                     if (path.len == 0 or std.mem.findScalar(u8, path, ' ') != null) return error.Syntax;
                     // filename() tests the byte offset before encoding each rune.
@@ -640,6 +646,9 @@ const Editor = struct {
                         if (pos >= 122) return error.Syntax;
                         pos += r.width;
                     }
+                    // filename validates the entire field before passing
+                    // the NUL-terminated bytes to savedfile and open.
+                    path = std.mem.sliceTo(path, 0);
                 }
                 if (path.len == 0 and op != 'f') return error.NoFile;
                 if (e.saved.len == 0 or op == 'e' or op == 'E' or op == 'f') e.saved = path;
