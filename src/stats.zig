@@ -39,7 +39,7 @@ const Options = struct {
     labels: bool = false,
     interval: i32 = 1000,
     font: ?Str = null,
-    size: ?Size = null,
+    winsize: Str = "",
     flags: [100]u8 = undefined,
     count: usize = 0,
     machines: []const [:0]const u8 = &.{},
@@ -71,7 +71,7 @@ const Options = struct {
                             if (!std.math.isFinite(opt.scale) or opt.scale <= 0) return error.Usage;
                         },
                         'F' => opt.font = value,
-                        'W' => opt.size = try Size.parse(value),
+                        'W' => opt.winsize = value,
                         else => unreachable,
                     }
                     break;
@@ -426,7 +426,7 @@ fn openFont(io: Io, a: Alloc, root: Str, name: ?Str) !Font {
     return Font.openAt(io, a, root, "/lib/font/bit/pelm/latin1.8.font") catch Font.openAt(io, a, root, "*default*");
 }
 
-pub fn run(io: Io, a: Alloc, env: *const Env, _: Str, args: []const [:0]const u8) !u8 {
+pub fn run(io: Io, a: Alloc, env: *const Env, name: Str, args: []const [:0]const u8) !u8 {
     const opt = Options.parse(args) catch {
         std.debug.print("usage: stats [-LY] [-F font] [-O] [-S scale] [-W winsize] [-8bcCeEfiIlmnsw] [machine...]\n", .{});
         return 1;
@@ -452,9 +452,25 @@ pub fn run(io: Io, a: Alloc, env: *const Env, _: Str, args: []const [:0]const u8
     var stats = Stats{ .a = a, .opt = &opt, .machines = machines[0..n] };
     defer stats.deinit();
     try stats.configure();
-    const size = opt.size orelse try window.initialSize(io, a, env);
+    const x11 = window.Window == @import("xwindow.zig") or std.mem.eql(u8, env.get("PLAN9_DISPLAY") orelse "", "x11");
+    var placement: @import("xwindow.zig").Placement = .{};
+    const size: Size = if (opt.winsize.len != 0) explicit: {
+        const target = @import("xshove.zig").windowSize(opt.winsize) catch {
+            std.debug.print("{s}: bad syntax in window size '{s}'\n{s}: initdraw: muxrpc: unexpected eof\n", .{ name, opt.winsize, name });
+            return 1;
+        };
+        if (target.width < 1 or target.height < 1 or target.width > 8192 or target.height > 8192) return error.InvalidSize;
+        placement = .{ .mode = .explicit, .x = target.x, .y = target.y };
+        break :explicit .{ .w = @intCast(target.width), .h = @intCast(target.height) };
+    } else if (@hasDecl(window.Window, "openDevdraw") and x11) defaults: {
+        const initial = try window.xDefaults(io, a, env, "stats");
+        placement = initial.placement;
+        break :defaults initial.size;
+    } else try window.initialSize(io, a, env);
     var win: window.Window = undefined;
-    try win.openResizable(io, a, env, "stats", size.w, size.h);
+    if (@hasDecl(window.Window, "openDevdraw")) {
+        try win.openDevdraw(io, a, env, "stats", size.w, size.h, placement);
+    } else try win.openResizable(io, a, env, "stats", size.w, size.h);
     defer win.close();
     var screen = try mem.Image.init(a, d.Rect(0, 0, size.w, size.h), d.XRGB32);
     defer screen.deinit();
@@ -565,7 +581,7 @@ test "expand stats flags, keep history through resize and retain the last graph"
     const opt = try Options.parse(&.{ "-OYnI", "-T2", "-S", "0.5", "-W320x240", "host" });
     try t.expectEqual(2000, opt.interval);
     try t.expectEqual(0.5, opt.scale);
-    try t.expectEqual(320, opt.size.?.w);
+    try t.expectEqualStrings("320x240", opt.winsize);
     try t.expectEqualStrings("host", opt.machines[0]);
     var machines = [_]Machine{.{ .name = "local" }};
     var stats = Stats{ .a = t.allocator, .machines = &machines, .opt = &opt };
