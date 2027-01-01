@@ -809,7 +809,11 @@ const Graph = struct {
             } else {
                 // The parser has already looked for an optional else.
                 var ahead = Lexer{ .rest = d.rest };
-                if (ahead.accept(";")) try d.through(ahead.rest.len);
+                if (ahead.accept(";")) {
+                    try d.through(ahead.rest.len);
+                } else if (d.rest.len == 0) {
+                    try graph.context.debugLookahead(d);
+                }
             }
             try d.out.print("if {f} then <{s}> else <{s}>\n", .{ g(value), then_part, else_part });
         }
@@ -1162,6 +1166,27 @@ const Context = struct {
             };
         }
     }
+    // An if without else reads one token ahead. That token can come
+    // from a suspended caller, after one or more completed macro calls.
+    fn debugLookahead(c: *Context, d: *Debug) !void {
+        const p = if (c.defs.pause) |*pause| pause else return;
+        while (p.calls.items.len != 0) {
+            const call = p.calls.items[0];
+            if (call.rest.len != 0) break;
+            try d.endCall(call.args, call.following);
+            p.calls.items = p.calls.items[1..];
+        }
+        const tail = if (p.calls.items.len != 0) &p.calls.items[0].rest else &p.tail;
+        var ahead = Lexer{ .rest = tail.* };
+        if (ahead.accept(";")) {
+            const consumed = tail.*[0 .. tail.len - ahead.rest.len];
+            try d.scan(consumed);
+            if (p.calls.items.len == 0) {
+                if (c.defs.source) |*src| src.line += std.mem.countScalar(u8, consumed, '\n');
+            }
+            tail.* = ahead.rest;
+        }
+    }
     const Picture = struct { template: *const Graph, body: *Writer.Allocating };
     fn runParts(c: *Context, graph: *Graph, source: Str, depth: usize, picture_state: ?Picture) anyerror!void {
         // A copied file can start a new graph, resetting the parser nesting
@@ -1172,6 +1197,7 @@ const Context = struct {
         const a = c.alloc;
         const saved_trace = c.trace;
         const saved_events = c.defs.events;
+        const saved_pause = c.defs.pause;
         const parent_trace = c.defs.trace;
         const saved_fault = c.fault;
         const saved_source = c.defs.source;
@@ -1179,6 +1205,7 @@ const Context = struct {
         var failed = false;
         defer {
             c.defs.events = saved_events;
+            c.defs.pause = saved_pause;
             c.defs.trace = parent_trace;
             c.raw = saved_raw;
             c.defs.source = saved_source;
@@ -1213,6 +1240,7 @@ const Context = struct {
             }
             if (c.debug) |d| {
                 d.begin(data, events.items);
+                d.mapBodyEnd(remaining, if (pause) |p| remaining.len - p.tail.len else remaining.len);
                 d.statement_end = null;
             }
             c.fault = .{ .source = data };
@@ -1262,7 +1290,7 @@ const Context = struct {
                 return error.CopyFailed;
             }
             if (c.debug) |d| try d.through(0);
-            const p = pause orelse break;
+            const p = c.defs.pause orelse break;
             if (p.stream) |stream| {
                 const parent = c.defs.source.?;
                 defer c.defs.source = parent;
