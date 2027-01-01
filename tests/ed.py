@@ -69,3 +69,21 @@ with tempfile.TemporaryDirectory() as tmp:
                     rb"s/(a)/\1\&\q&/", rb"s/a/\8/", rb"s/a/\//"):
         check(b"a\na\n.\n" + command + b"\np\nQ\n")
     check(b"a\na\n.\n/a/p\n/" + b"a" * 257 + b"/p\n//p\nQ\n")
+
+    # Substitutions advance every mark on the replaced record. Undo
+    # restores the old record without moving those marks back.
+    src.write_bytes(b"a\nb\naba\n")
+    for command in (
+        "1ka\n1kb\n1s/a/A/\n'ap\n'bp\n1u\n'ap\n'bp",
+        "1s/a/A/\n1ka\n1u\n'ap", "1s/a/A/\n2u\n1up\n1up",
+        "1ka\n1s/a/A/\n1m3\n3u\n'ap", "1ka\n1s/a/A/\n1t3\n4u\n1u\n'ap",
+        "1ka\n1s/a/A\\\nZ/\n1u\n'ap", "1,3s/a/A/\n1u\n3u",
+        "1s/a/A/\n1s/n/N/\n1u", "1s/a/A/\n1s/A/Z/\n1u\n1u",
+        "1s/a/A/\nE src\n1u", "2ka\n1kax\n'ap", "1m0\nq", "1,2m0p\nq",
+        "g/a/1,3s/a/A/p\n3u", "g/a/1,3m0p", "g/a/,p", "g/a/1,3t0",
+        "1;2;3p", "1;2,3p", "1,2;3p", "1;2;3", "1+ 2p", "1 2p",
+        "1+/a/p", "3-?b?p", "2- /a/p", "1/a/p", "1?b?p", "1++p",
+        "3--p", "3- -1p", "0-1=", "1-2+2p", "1,3ln", "1,3nl",
+        "0w dest", "0,2g/a/p", "1,3b-+1",
+    ):
+        check((command + "\n.=\n,p\nw dest\nQ\n").encode(), "src")
