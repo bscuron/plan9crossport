@@ -337,8 +337,8 @@ are separate processes and require an installation of their own.
 | `import [-dfx] [-n namespace] [-p program] [-s service] host` | Import or export a namespace service through SSH |
 | `9import -A [-d] [-s service] system tree` | Import a clear, unauthenticated exportfs tree to the local namespace |
 | `9pserve [-lnuv] [-c address] [-M msize] address` | Share one upstream 9P stream over a Unix or TCP socket |
-| `Netfiles [-9D]` | Listen on the plumber’s `netfileedit` port for `/n/service/path`, open files and directories in Acme, follow relative paths, and Get or Put files on named 9P services. Put uses the current tag name and creates missing files in existing directories |
-| `netfileget [-d] system path`, `netfileput system path`, `netfilestat system path` | Read, list, create, replace or classify paths on a named 9P service |
+| `Netfiles [-9D]` | Listen on the plumber’s `netfileedit` port for `/n/service/path`, open files and directories in Acme, follow relative paths, and Get or Put files over 9P or SFTP. Put uses the current tag name and creates missing files in existing directories |
+| `netfileget [-d] system path`, `netfileput system path`, `netfilestat system path` | Read, list, create, replace or classify paths. If no local 9P service answers, try a posted SFTP cache, then run the external `sftp` batch client directly. Start `sftpcache` explicitly for persistent sessions with compatible clients. |
 | `9p [-n] [-D] [-a address] [-A aname] command path` | Access a 9P2000 service |
 | `sleep [seconds]` | Wait for an integer number of seconds |
 | `time command [arg ...]` | Report child CPU and elapsed time on standard error |
@@ -924,6 +924,15 @@ comma-separated names or doubles the size of a single font.
 `plan9.httpd` exposes Zig HTTP server and request streams with helpers
 for parsing queries, matching content types, formatting dates, escaping
 URLs and HTML, and sending redirects or method errors.
+`plan9.httpd.Hio.reader` and `writer` borrow Zig streams. Use `bodyPush`
+to read a fixed-length or chunked body without consuming the next request.
+Keep the parent alive until the body is finished. On output, `xferenc(true)`
+starts chunking and `close` emits the final empty chunk. The caller owns
+the underlying stream. Run `sh tests/hio.sh` to check the C and Zig fixtures.
+
+`plan9.fileio.p9open` and `p9create` accept Plan 9 mode bits such as
+`OLOCK` and `ORCLOSE`. The latter removes the directory entry immediately.
+The returned file belongs to the caller.
 
 `plan9.lib9p.serve` dispatches one request at a time per stream to a
 callback, checks negotiated message sizes and sets reply tags. Pass a
@@ -1130,8 +1139,8 @@ and errors replace explicit initialization and numeric return codes.
 For a DEFLATE block trace on stderr, use `deflateDebug` or pass `-D`
 to `gzip` or `zip`. The trace reports literal and match counts plus
 estimated bit costs for stored, fixed, dynamic and literal-only blocks.
-The estimates use plan9port’s length-limited Huffman model with Zig’s
-block boundaries and matches. `-DD` adds the emitted block type and
+The encoder uses plan9port’s lazy match selection, block boundaries
+and length-limited Huffman model. `-DD` adds the emitted block type and
 bit cost. `-DDD` also prints input literals and distance/length pairs.
 
 ## Regular expressions
