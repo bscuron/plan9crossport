@@ -18,7 +18,7 @@ cat >auxstats <<'SH'
 echo "$*" >>"$PWD/args"
 /bin/sleep 0.45
 printf 'mem =50 100\nswap =25 100\n'
-if [ -f overflow ]; then printf 'cpu =130 100\nbattery =-1 100\n'; fi
+printf 'cpu =130 100\nbattery =-1 100\n'
 SH
 chmod +x auxstats
 # Keep threadmain attached on OpenBSD while updateproc and keyboard run.
@@ -80,7 +80,10 @@ int main(int argc, char **argv){
         usleep(1250000);
         capture(d,w);
     }else{
-        usleep(450000);
+        /* libdraw retries the initial display lock after a second. Add
+           the over-limit CPU graph after the first sample in both builds,
+           well before the next -T30 sample can scroll it into view. */
+        usleep(1500000);
         XWarpPointer(d,None,w,0,0,0,0,160,120);
         XTestFakeButtonEvent(d,3,True,CurrentTime);
         capture(d,w);
@@ -138,14 +141,12 @@ def run(cmd,args,*mode):
         p.wait()
 
 size=320*240*3
-Path("overflow").touch()
 a=run("./ref",["-YCb"],"overflow","resize")
 b=run(sys.argv[1],["-YCb"],"overflow","resize")
 assert a[1:] == b[1:]
 for i in range(3):
     x,y=(data[0][i*size:(i+1)*size] for data in (a,b))
     assert len(x)==size and x==y, (i, sum(c!=d for c,d in zip(x,y)))
-Path("overflow").unlink()
 for args in (["-Ymw","-W320x240"],["-LS2","-nI","local.example","other.example:fixture"]):
     a=run("./ref",args)
     b=run(sys.argv[1],args)
