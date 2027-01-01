@@ -792,3 +792,14 @@ and a duplicate fid takes precedence over an unknown afid. The last
 two attaches succeed with an existing afid and with afid equal to
 the newly allocated fid. The mntgen test exercises the same lib9p
 helpers with its additional attach name check.
+
+### lib9p version renegotiation
+
+Drive the C mntgen Srv over private pipes with Tversion 9P2000 at
+msize 512 and attach fid 1. Renegotiate with 9P2000.u at msize 24,
+open fid 1, then renegotiate again with 9P2000.u at msize 128.
+Both replies use 9P2000 and the requested size. A second attach of
+fid 1 reports duplicate fid, and reading the empty root still works.
+The Zig responder keeps its frame cap and rejects unsupported versions
+and sizes below IOHDRSZ. The C server aborted on version wrong and
+when opening the root after negotiating msize 21.

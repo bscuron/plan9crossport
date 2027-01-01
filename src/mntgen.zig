@@ -149,17 +149,12 @@ const Session = struct {
     fn handle(s: *Session, server: *Server, request: *Server.Request, t: *const Msg) !?Msg {
         const h = s.host;
         switch (t.kind) {
-            .Tversion => {
-                s.fids.deinit();
-                if (t.msize <= 24 or !std.mem.startsWith(u8, t.version, "9P2000")) return failure("unknown 9P version");
-                return .{ .kind = .Rversion, .msize = @min(t.msize, max), .version = "9P2000" };
-            },
             .Tauth => return try lib.rejectAuth(&s.fids, request, t, "mntgen"),
             .Tattach => return try lib.attachRoot(&s.fids, request, t, qid(0), if (t.aname.len > 0) "invalid attach specifier" else null),
             else => {},
         }
         // Only operations on shared generated directories need this lock.
-        // Version reset and final fid destruction acquire it independently.
+        // Final fid destruction acquires it independently.
         try h.mutex.lock(h.io);
         defer h.mutex.unlock(h.io);
         request.value.fid = switch (t.kind) {
@@ -362,4 +357,29 @@ test "mntgen responder checks auth and attach fids before validating names" {
         if (msg.kind == .Rread) try t.expectEqual(0, msg.data.len);
     }
     try t.expectEqual(0, replies.bufferedLen());
+}
+
+test "mntgen lib9p renegotiation retains attached and open fids at IOHDRSZ" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .root = .{ .name = "/", .time = 0, .path = 0 } };
+    defer h.deinit();
+    var buf: [max]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var s = Session.init(&h, &out);
+    defer s.reset();
+    var version = Msg{ .kind = .Tversion, .tag = p.notag, .version = "9P2000", .msize = 512 };
+    const attach = Msg{ .kind = .Tattach, .fid = 1 };
+    try t.expectEqual(512, (try s.dispatch(&version)).msize);
+    try t.expectEqual(.Rattach, (try s.dispatch(&attach)).kind);
+    version.msize = 24;
+    version.version = "9P2000.u";
+    const reply = try s.dispatch(&version);
+    try t.expectEqual(.Rversion, reply.kind);
+    try t.expectEqual(24, reply.msize);
+    try t.expectEqualStrings("9P2000", reply.version);
+    try t.expectEqual(.Ropen, (try s.dispatch(&.{ .kind = .Topen, .fid = 1 })).kind);
+    version.msize = 128;
+    try t.expectEqual(128, (try s.dispatch(&version)).msize);
+    try t.expectEqualStrings("duplicate fid", (try s.dispatch(&attach)).ename);
+    try t.expectEqual(.Rread, (try s.dispatch(&.{ .kind = .Tread, .fid = 1, .count = 104 })).kind);
 }

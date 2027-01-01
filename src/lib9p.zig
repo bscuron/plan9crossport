@@ -251,6 +251,7 @@ pub fn Responder(comptime Fid: type) type {
         /// Run the lib9p request loop. Optional start and end hooks receive
         /// (context, server). dispatch(context, server, request, message)
         /// returns a reply or null to take ownership of the pending request.
+        /// Like lib9p srv, handle version negotiation and flush internally.
         /// The message and its strings remain valid until request.close().
         /// The end hook must join deferred handlers before deinit.
         pub fn serve(s: *Self, in: *Io.Reader, context: anytype, comptime hooks: anytype) !void {
@@ -267,17 +268,21 @@ pub fn Responder(comptime Fid: type) type {
                 req.value.bytes = bytes;
                 req.value.input = msg;
                 owned = false;
+                if (msg.kind == .Tversion) {
+                    // C sversion changes the buffer size without resetting
+                    // open fids. Keep the bounded frame and error policy for
+                    // sizes and versions that cannot encode a safe reply.
+                    if (msg.msize < 24 or !std.mem.startsWith(u8, msg.version, "9P2000")) {
+                        try s.respond(req, .{ .kind = .Rerror, .ename = "unknown 9P version" });
+                    } else {
+                        try s.respond(req, .{ .kind = .Rversion, .version = "9P2000", .msize = @min(msg.msize, max_frame) });
+                    }
+                    continue;
+                }
                 const reply = hooks.dispatch(context, s, req, &req.value.input) catch |err| {
                     req.close();
                     return err;
                 } orelse continue;
-                if (reply.kind == .Rversion) {
-                    if (msg.kind != .Tversion or reply.msize < 24 or reply.msize > @min(max_frame, msg.msize)) {
-                        req.close();
-                        return error.InvalidLength;
-                    }
-                    s.limit = reply.msize;
-                }
                 try s.respond(req, reply);
             }
         }
@@ -318,7 +323,12 @@ pub fn Responder(comptime Fid: type) type {
             const io = s.requests.io;
             try s.write_lock.lock(io);
             defer s.write_lock.unlock(io);
-            if (!req.value.responded) try s.finish(req, reply);
+            if (req.value.responded) return;
+            if (reply.kind == .Rversion) {
+                if (req.value.kind != .Tversion or reply.msize < 24 or reply.msize > max_frame) return error.InvalidLength;
+                s.limit = reply.msize;
+            }
+            try s.finish(req, reply);
         }
         fn encode(s: *Self, msg: Msg, buf: *[max_frame]u8) ![]const u8 {
             if (s.limit > buf.len) return error.InvalidLength;
@@ -645,7 +655,6 @@ test "lib9p server lifecycle keeps deferred write bytes and processes the follow
         }
         fn dispatch(service: *@This(), server: *Server, req: *Server.Request, msg: *const Msg) !?Msg {
             switch (msg.kind) {
-                .Tversion => return .{ .kind = .Rversion, .version = "9P2000", .msize = msg.msize },
                 .Tattach => return .{ .kind = .Rattach },
                 .Topen => return .{ .kind = .Ropen },
                 .Twrite => {
