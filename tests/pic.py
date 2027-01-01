@@ -50,7 +50,19 @@ radius_warnings = [
     'copy "warn"\nprint 2', 'copy "warn_eof"\nprint 2',
     "A: ellipse wid 3 ht 0", "print 42\ncircle diam -2.5",
 ]
+# The warning consumes the physical line after one token of lookahead.
+# Completed expressions can still print or assign a fallback result.
+expression_warnings = [
+    "print 1/0", "print 4%0", "print -3%0", "print 3%-.75", "print 8/(4-4)",
+    "print 1/0 + 2", "print 1/0+2", "print 1/0; print 3", "print 1/0\nprint 2",
+    "print 1+(3/0)*3", "print 3 + 2/0", "print 1/0 # comment",
+    "x=4/0\n.PE\n.PS\nprint x", "box ht 1/0 wid 3", "box\nprint 1/0",
+    "print 1/z", "print 3%(a)", "print z", "print z+2", "print 2+a", "print (a)+3", "print sqrt(a)",
+    "b=a\n.PE\n.PS\nprint b", "box wid a", "line up a",
+]
 documents = [
+    *(f"before\n.PS\n{body}\n.PE\nafter\n" for body in expression_warnings),
+    ".PS\nprint sqrt(-1)\nprint log(0)\nprint exp(500)\nprint -4%2\n.PE\n",
     *(f"before\n.PS\n{body}\n.PE\nafter\n" for body in radius_warnings),
     "".join(f".PS{opts}\nbox wid 2 ht 1\n.PE\n" for opts in sizes),
     ".PS\nline right 13\n.PE\n.PS\nline up 14\n.PE\n",

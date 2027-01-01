@@ -275,6 +275,7 @@ pub const Previous = struct {
 pub const Layout = struct {
     previous: Previous = .{},
     warning: ?Str = null,
+    warning_input: ?Lexer = null,
     out: ?*std.Io.Writer = null,
     source_trace: ?*@import("trace.zig").Trace = null,
     expanded: Str = "",
@@ -370,6 +371,19 @@ pub const Layout = struct {
     fn boolean(condition: bool) f64 {
         return if (condition) 1 else 0;
     }
+    // yacc has already scanned one token when it reduces an expression.
+    // eprint consumes the rest of the line. A completed expression can
+    // still reach print or assignment with the replacement value.
+    fn expressionWarning(self: *Layout, l: *Lexer, message: Str) !void {
+        // A substituted zero may itself be a divisor. Keep the initial warning.
+        if (self.warning_input != null) return;
+        self.warning = message;
+        self.warning_input = l.*;
+        var look = l.*;
+        const token = look.take();
+        if (!ends(token) and !eq(token, ")")) return error.PictureWarning;
+        l.rest = l.rest[0 .. l.rest.len - look.rest.len];
+    }
     pub fn value(self: *Layout, l: *Lexer, min: u8) anyerror!f64 {
         if (self.depth >= 100) return error.TooDeep;
         self.depth += 1;
@@ -417,16 +431,25 @@ pub const Layout = struct {
                 const y = if (l.accept(",")) try self.value(l, 1) else 0;
                 try l.expect(")");
                 v = if (eq(w, "sin")) @sin(x) else if (eq(w, "cos")) @cos(x) else if (eq(w, "sqrt")) @sqrt(x) else if (eq(w, "atan2")) std.math.atan2(x, y) else if (eq(w, "log")) @log10(x) else if (eq(w, "exp")) std.math.pow(f64, 10, x) else if (eq(w, "int")) @trunc(x) else if (eq(w, "max")) @max(x, y) else if (eq(w, "min")) @min(x, y) else return error.UnknownFunction;
-            } else v = self.get(w);
+            } else if (self.vars.lookup(w)) |n| {
+                v = n;
+            } else {
+                try self.expressionWarning(l, try std.fmt.allocPrint(self.a, "no such variable as {s}", .{w}));
+                v = 0;
+            }
         }
         while (true) {
             const prec = precedence(l.peek());
             if (prec < min) break;
             const op = l.take();
-            const rhs = try self.value(l, if (op[0] == '^') prec else prec + 1);
-            if (self.grap and ((op[0] == '/' and rhs == 0) or (op[0] == '%' and @trunc(rhs) == 0))) {
-                self.grap_fallback = if (op[0] == '/') v else 0;
-                return if (op[0] == '/') error.DivisionByZero else error.ModuloByZero;
+            var rhs = try self.value(l, if (op[0] == '^') prec else prec + 1);
+            if ((op[0] == '/' and rhs == 0) or (op[0] == '%' and @trunc(rhs) == 0)) {
+                if (self.grap) {
+                    self.grap_fallback = if (op[0] == '/') v else 0;
+                    return if (op[0] == '/') error.DivisionByZero else error.ModuloByZero;
+                }
+                try self.expressionWarning(l, if (op[0] == '/') "division by 0" else "mod division by 0");
+                rhs = 1;
             }
             v = switch (op[0]) {
                 '|' => boolean(v != 0 or rhs != 0),
@@ -439,7 +462,9 @@ pub const Layout = struct {
                 '-' => v - rhs,
                 '*' => v * rhs,
                 '/' => v / rhs,
-                '%' => if (@trunc(rhs) == 0) return error.DivisionByZero else @rem(@trunc(v), @trunc(rhs)),
+                // The C grammar takes a signed integer remainder. Its
+                // zero is positive even when the dividend was negative.
+                '%' => @rem(@trunc(v), @trunc(rhs)) + 0.0,
                 '^' => std.math.pow(f64, v, rhs),
                 else => unreachable,
             };
@@ -598,7 +623,15 @@ pub const Layout = struct {
             const p = try self.position(l);
             try out.print("{s}, {s}", .{ try self.formatted("%g", p.x), try self.formatted("%g", p.y) });
         } else {
-            try out.writeAll(try self.formatted("%g", try self.value(l, 1)));
+            self.allow_nonfinite = true;
+            defer self.allow_nonfinite = false;
+            const v = try self.value(l, 1);
+            if (std.math.isFinite(v)) {
+                try out.writeAll(try self.formatted("%g", v));
+            } else {
+                if (std.math.signbit(v)) try out.writeByte('-');
+                try out.writeAll(if (std.math.isNan(v)) "nan" else "inf");
+            }
         }
         try out.writeByte('\n');
     }
@@ -767,7 +800,9 @@ pub const Layout = struct {
                 const amount = if (explicit != null)
                     try self.optional(l, self.defaultLength(kind, d))
                 else blk: {
-                    if (!self.beginsValue(w)) return error.UnknownAttribute;
+                    // A lowercase identifier not matched by the attribute
+                    // vocabulary is a variable, even on its first use.
+                    if (!self.beginsValue(w) and !std.ascii.isLower(w[0])) return error.UnknownAttribute;
                     l.* = before;
                     break :blk try self.value(l, 1);
                 };
@@ -829,6 +864,7 @@ pub const Layout = struct {
             }
             if ((kind == .circle or kind == .ellipse) and (o.size.x <= 0 or o.size.y <= 0)) {
                 const r = @min(o.size.x, o.size.y) / 2;
+                if (self.warning_input != null) return error.PictureWarning;
                 self.warning = try std.fmt.allocPrint(self.a, "{s} has invalid radius {s}\n", .{ @tagName(kind), try self.formatted("%g", r) });
                 return error.PictureWarning;
             }
@@ -910,6 +946,7 @@ pub const Layout = struct {
     pub fn parse(self: *Layout, l: *Lexer, level: usize) anyerror!void {
         if (level > 40) return error.TooDeep;
         while (true) {
+            if (self.warning_input != null) return error.PictureWarning;
             while (l.accept(";")) {}
             if (l.peek().len == 0 or l.accept("]") or l.accept("}")) break;
             var saved = l.*;
