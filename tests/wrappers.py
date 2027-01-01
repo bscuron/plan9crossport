@@ -398,6 +398,33 @@ with tempfile.TemporaryDirectory() as home:
         b"x\n.EN\n.EQ\n.EN\n.EQ\nx sub\n",
     ):
         compare("eqn", data=b".EQ\n" + expression, normalize_program=True)
+    # At the field limit the failure belongs to the included file.
+    # One byte earlier, getstr or cstr resumes in the parent.
+    for keyword, limit in (
+        ("define ", 1000), ("define x /", 1000), ("ifdef ", 100),
+        ("space ", 1000), ("delim ", 1000), ("gfont ", 20), ("gsize ", 20),
+    ):
+        for size in (limit - 1, limit, limit + 1):
+            (root / "part.eq").write_text(keyword + "a" * size)
+            compare("eqn", data=b".EQ\ninclude part.eq\nbcdef/ trailing\n.EN\n",
+                    normalize_program=True)
+    for fragment, rest in (
+        ("define f /ab\nc", "d" * 1000 + "/ tail\n.EN\n"),
+        ("define f /", "a" * 999 + "/ x\n.EN\n"),
+        ("define f ", " " * 2300 + "/x/ f\n.EN\n"),
+        ("define f /ab", "cd\n.EN\n"), ("define f /ab", "cd"), ("gfont 1", "2"),
+        ("delim ", "x\n.EN\n"), ("include abc", "def\n.EN\n"),
+        ('include "abc', 'def" + x\n.EN\n'),
+        ('include "' + "a" * 90, "a" * 9 + '" tail\n.EN\n'),
+        ("ndefine f /" + "a" * 999, "btail/ x\n.EN\n"),
+        ("ifdef foo /" + "a" * 999, "btail/ x\n.EN\n"),
+        ("ifdef post /" + "a" * 999, "btail/ x\n.EN\n"),
+    ):
+        (root / "part.eq").write_text(fragment)
+        compare("eqn", data=b".EQ\ninclude part.eq\n" + rest.encode(), normalize_program=True)
+    (root / "part.eq").write_text("define f /" + "a" * 997)
+    (root / "middle.eq").write_text("include part.eq\nbc")
+    compare("eqn", data=b".EQ\ninclude middle.eq\nde/ x\n.EN\n", normalize_program=True)
     tables = [
         ("c s l, l l l", "header\tend\na\tb\tc"),
         ("c s s, l n l", "wide heading\nb\t2.3\tc"),
