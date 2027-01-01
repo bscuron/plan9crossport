@@ -5,6 +5,8 @@ const Bytes = []const u8;
 pub const nofid = std.math.maxInt(u32);
 pub const notag = std.math.maxInt(u16);
 pub const max_walk = 16;
+pub const fcallfmt = @import("fcallfmt.zig").fcallfmt;
+pub const dirfmt = @import("fcallfmt.zig").dirfmt;
 
 /// lib9 %M. The second column gives exclusive access priority over symlink.
 pub fn dirmodefmt(mode: u32) [11]u8 {

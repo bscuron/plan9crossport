@@ -39,6 +39,7 @@ pub const Client = struct {
     limit: u32 = capacity,
     unit: u32 = 4096,
     tag: u16 = 0,
+    root_fid: u32 = 1,
     fid: u32 = 2,
     debug: bool = false,
     quiet: bool = false,
@@ -51,19 +52,30 @@ pub const Client = struct {
             if (tag != pending) return tag;
         }
     }
+    fn trace(prefix: Str, msg: *const Msg) void {
+        var buf: [512]u8 = undefined;
+        std.debug.print("{s} {s}\n", .{ prefix, p.fcallfmt(&buf, msg) });
+    }
+
     fn send(c: *Client, request: Msg, pending: ?u16) !u16 {
         var t = request;
+        // lib9pclient prints the request before mux assigns its wire tag.
+        if (c.debug) {
+            t.tag = 0;
+            trace("<-", &t);
+        }
         t.tag = if (t.kind == .Tversion) p.notag else c.nextTag(pending);
-        if (c.debug) std.debug.print("9p -> {s} {d}\n", .{ @tagName(t.kind), t.tag });
         try c.writer.writeAll(try t.encode(c.frame[0..c.limit]));
         try c.writer.flush();
         return t.tag;
     }
     /// Forward a request preserving an Rerror for a downstream 9P client.
     pub fn exchange(c: *Client, request: Msg) !Msg {
+        // A synchronous exchange has no other outstanding tags.
+        c.tag = 0;
         const tag = try c.send(request, null);
         const r = try receive(c.reader, c.frame[0..c.limit]);
-        if (c.debug) std.debug.print("9p <- {s} {d}\n", .{ @tagName(r.kind), r.tag });
+        if (c.debug) trace("->", &r);
         if (r.tag != tag) return error.InvalidTag;
         if (r.kind != .Rerror and @as(u16, @backingInt(r.kind)) != @as(u16, @backingInt(request.kind)) + 1) return error.UnexpectedReply;
         return r;
@@ -78,15 +90,15 @@ pub const Client = struct {
         return r;
     }
     pub fn mount(c: *Client, user: Str, aname: Str) !void {
-        const r = try c.call(.{ .kind = .Tversion, .msize = capacity, .version = "9P2000" });
+        const r = try c.call(.{ .kind = .Tversion, .msize = 8192, .version = "9P2000" });
         if (!eq(r.version, "9P2000") or r.msize <= 24 or r.msize > capacity) return error.BadVersion;
         c.limit = r.msize;
         c.unit = @min(4096, c.limit - 24);
-        _ = try c.call(.{ .kind = .Tattach, .fid = 1, .uname = user, .aname = aname });
+        _ = try c.call(.{ .kind = .Tattach, .fid = c.root_fid, .uname = user, .aname = aname });
     }
     pub fn walk(c: *Client, path: Str) !void {
         var it = std.mem.tokenizeScalar(u8, path, '/');
-        var t = Msg{ .kind = .Twalk, .fid = 1, .newfid = c.fid };
+        var t = Msg{ .kind = .Twalk, .fid = c.root_fid, .newfid = c.fid };
         while (it.next()) |part| {
             if (eq(part, ".")) continue;
             if (t.nwalk == p.max_walk) {
@@ -131,9 +143,8 @@ pub const Client = struct {
 };
 
 fn printStat(out: *Io.Writer, d: p.Stat) !void {
-    try out.print("'{s}' '{s}' '{s}' '{s}' q ({x:0>16} {d} ", .{ d.name, d.uid, d.gid, d.muid, d.qid.path, d.qid.version });
-    for ("dalA", [_]u8{ 128, 64, 32, 8 }) |ch, flag| if (d.qid.kind & flag != 0) try out.writeByte(ch);
-    try out.print(") m 0{o} at {d} mt {d} l {d} t {d} d {d}\n", .{ d.mode, d.atime, d.mtime, d.length, d.kind, d.dev });
+    var buf: [160]u8 = undefined;
+    try out.print("{s}\n", .{p.dirfmt(&buf, d)});
 }
 fn printName(out: *Io.Writer, name: Str) !void {
     const quoted = for (name) |ch| {
@@ -249,7 +260,7 @@ fn console(io: Io, c: *Client, preserve_cr: bool, out: *Io.Writer) !void {
         },
         .remote => |result| {
             const r = result catch |err| if (err == error.EndOfStream) return else return err;
-            if (c.debug) std.debug.print("9p <- {s} {d}\n", .{ @tagName(r.kind), r.tag });
+            if (c.debug) Client.trace("->", &r);
             if (r.tag == read_tag) {
                 if (r.kind == .Rerror) return;
                 if (r.kind != .Rread) return error.UnexpectedReply;
@@ -357,11 +368,15 @@ pub const Session = struct {
     client: Client,
 
     pub fn connect(s: *Session, io: Io, address: Str, user: Str, aname: Str, debug: bool) !void {
+        try s.connectAt(io, address, user, aname, debug, 1);
+    }
+
+    fn connectAt(s: *Session, io: Io, address: Str, user: Str, aname: Str, debug: bool, root_fid: u32) !void {
         s.stream = try dial(io, address);
         errdefer s.stream.close(io);
         s.input = s.stream.reader(io, &s.rb);
         s.output = s.stream.writer(io, &s.wb);
-        s.client = .{ .reader = &s.input.interface, .writer = &s.output.interface, .debug = debug };
+        s.client = .{ .reader = &s.input.interface, .writer = &s.output.interface, .debug = debug, .root_fid = root_fid, .fid = root_fid + 1 };
         try s.client.mount(user, aname);
     }
     pub fn close(s: *Session, io: Io) void {
@@ -392,18 +407,18 @@ fn transferDescriptor(io: Io, session: *Session, read: bool, out: *Io.Writer) !v
 fn execute(io: Io, a: std.mem.Allocator, user: Str, opts: Options, path: Str, out: *Io.Writer) !void {
     if ((opts.operation == .readfd or opts.operation == .writefd) and !std.mem.startsWith(u8, opts.address, "unix!")) return error.Unsupported;
     var session: Session = undefined;
-    try session.connect(io, opts.address, user, opts.aname, opts.debug);
+    try session.connectAt(io, opts.address, user, opts.aname, opts.debug, 0);
     defer session.close(io);
     const c = &session.client;
     if (opts.operation == .create) {
         const parts = std.mem.cutScalarLast(u8, path, '/') orelse .{ "", path };
         try c.walk(parts[0]);
-        _ = try c.call(.{ .kind = .Tcreate, .fid = 2, .name = parts[1], .perm = 0o666 });
+        _ = try c.call(.{ .kind = .Tcreate, .fid = c.fid, .name = parts[1], .perm = 0o666 });
     } else {
         try c.walk(path);
         switch (opts.operation) {
             .rm => {
-                _ = try c.call(.{ .kind = .Tremove, .fid = 2 });
+                _ = try c.call(.{ .kind = .Tremove, .fid = c.fid });
                 return;
             },
             .readfd, .writefd => return transferDescriptor(io, &session, opts.operation == .readfd, out),
@@ -414,7 +429,7 @@ fn execute(io: Io, a: std.mem.Allocator, user: Str, opts: Options, path: Str, ou
             .create => unreachable,
         }
     }
-    _ = try c.call(.{ .kind = .Tclunk, .fid = 2 });
+    _ = try c.call(.{ .kind = .Tclunk, .fid = c.fid });
 }
 pub fn run(io: Io, a: std.mem.Allocator, user: Str, namespace: ?Str, display: ?Str, argv: Args, out: *Io.Writer) !u8 {
     return runWithZone(io, a, user, namespace, display, null, argv, out);

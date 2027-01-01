@@ -298,3 +298,47 @@ test "lib9 Fcall sizing and in-place conversions" {
         }
     }
 }
+
+extern fn fcallfmt(*anyopaque) c_int;
+extern fn dirfmt(*anyopaque) c_int;
+fn compareFcall(msg: p9.ninep.Message) !void {
+    var wire: [2048]u8 = undefined;
+    const n = try msg.convS2M(&wire);
+    var fcall: [2048]u8 align(16) = @splat(0);
+    try t.expectEqual(n, convM2S(&wire, @intCast(n), &fcall));
+    var expected: [1024]u8 = undefined;
+    var got: [512]u8 = undefined;
+    const printed = snprint(&expected, expected.len, "%F", &fcall);
+    try t.expectEqualStrings(expected[0..@intCast(printed)], p9.ninep.fcallfmt(&got, &msg));
+}
+
+test "lib9 Fcall and directory diagnostic formats" {
+    const p = p9.ninep;
+    try t.expectEqual(0, fmtinstall('F', fcallfmt));
+    try t.expectEqual(0, fmtinstall('M', dirmodefmt));
+    try t.expectEqual(0, fmtinstall('D', dirfmt));
+    var d: Dir = undefined;
+    nulldir(&d);
+    d.name = "α";
+    d.mode = 0o755;
+    d.qid.version = 0xffffffff;
+    d.atime = 0xffffffff;
+    d.mtime = 0xffffffff;
+    var stat: [200]u8 = undefined;
+    const record = stat[0..convD2M(&d, &stat, stat.len)];
+    var expected: [256]u8 = undefined;
+    var got: [160]u8 = undefined;
+    const printed = snprint(&expected, expected.len, "%D", &d);
+    try t.expectEqualStrings(expected[0..@intCast(printed)], p.dirfmt(&got, try p.Stat.decode(record)));
+    for (std.enums.values(p.Kind)) |kind| {
+        var msg = p.Message{ .kind = kind, .tag = 0x1234, .version = "9P2000", .fid = p.nofid, .msize = 8192, .uname = "u", .aname = "", .name = "α", .ename = "error", .nwalk = 3, .offset = 0xabcdef12345, .data = "a\x00b", .stat = record, .qid = .{ .kind = 0xff, .version = 2, .path = 12345 }, .count = 3, .unixfd = 47, .perm = 0o777 };
+        msg.names[0] = "α";
+        msg.names[2] = "file";
+        msg.qids[1].path = 0x123456789;
+        try compareFcall(msg);
+    }
+    try compareFcall(.{ .kind = .Rstat, .stat = "xxx" });
+    try compareFcall(.{ .kind = .Twrite, .data = "hello\nworld" });
+    try compareFcall(.{ .kind = .Rread, .data = &@as([90]u8, @splat(0xff)) });
+    try compareFcall(.{ .kind = .Rerror, .ename = &@as([600]u8, @splat('a')) });
+}
