@@ -123,11 +123,14 @@ import os, pathlib, subprocess, sys, time, tempfile
 nine = pathlib.Path(sys.argv[1]).resolve()
 reference = pathlib.Path(os.environ['PLAN9']) / 'bin/clock'
 
-def capture(*command):
-    p = subprocess.Popen(command)
+def capture(*command, server=None, log=None):
+    env = os.environ.copy()
+    if server is not None:
+        env['DEVDRAW'] = str(server)
+    p = subprocess.Popen(command, env=env, stderr=log)
     try:
         probe = [sys.argv[2]]
-        if command[0].name == "colors":
+        if command[0].name in ("colors", "tcolors") or "tcolors" in command:
             probe.append("colors")
         data = subprocess.check_output(probe, timeout=12)
         assert p.wait(timeout=5)==0, command
@@ -147,11 +150,21 @@ for _ in range(3):
         break
 else:
     raise AssertionError("clock samples crossed a minute boundary")
-for args in ([], ["-r"], ["-x"], ["-rx"]):
-    expected = capture(reference.with_name("colors"), *args)
-    actual = capture(nine.with_name("colors"), *args)
-    assert expected == actual, (args, sum(a!=b for a,b in zip(expected,actual)),
-                                next(i//3 for i,(a,b) in enumerate(zip(expected,actual)) if a!=b))
+for program in ("colors", "tcolors"):
+    for args in ([], ["-r"], ["-x"], ["-rx"]):
+        expected = capture(reference.with_name(program), *args)
+        actual = capture(nine.with_name(program), *args)
+        assert expected == actual, (program, args, sum(a!=b for a,b in zip(expected,actual)),
+                                    next(i//3 for i,(a,b) in enumerate(zip(expected,actual)) if a!=b))
+    if program == "tcolors":
+        assert capture(nine, program, "-rx") == expected
+        for path, server in ((reference, nine), (nine, reference)):
+            with tempfile.TemporaryFile() as log:
+                assert capture(path.with_name(program), "-Drx", server=server.with_name("devdraw"), log=log) == expected
+                log.seek(0)
+                trace = log.read()
+                for msg in (b"Tinit", b"Rinit", b"Twrdraw", b"Rwrdraw", b"Trdmouse", b"Rrdmouse"):
+                    assert msg in trace, (path, msg, trace[:300])
 def bar(path):
     p = subprocess.Popen([path,"-W","300x40","copy"],stdin=subprocess.PIPE)
     try:

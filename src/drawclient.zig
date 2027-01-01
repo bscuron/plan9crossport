@@ -13,6 +13,7 @@ a: Alloc,
 child: std.process.Child,
 response: std.ArrayList(u8) = .empty,
 tag: u8 = 0,
+trace: bool = false,
 pending: std.EnumSet(Input) = .empty,
 ready: [2]Completion = undefined,
 ready_count: usize = 0,
@@ -28,7 +29,11 @@ clicks: ?VisibleClicks = null,
 window: ?struct { base: Image, stack: Screen, image: Image } = null,
 
 pub fn open(io: Io, a: Alloc, argv: []const Str, env: ?*const std.process.Environ.Map, size: Str, title: Str) !Display {
-    var d = Display{ .io = io, .a = a, .child = try std.process.spawn(io, .{ .argv = argv, .environ_map = env, .stdin = .pipe, .stdout = .pipe }) };
+    return openClient(io, a, argv, env, size, title, false);
+}
+
+fn openClient(io: Io, a: Alloc, argv: []const Str, env: ?*const std.process.Environ.Map, size: Str, title: Str, trace: bool) !Display {
+    var d = Display{ .io = io, .a = a, .trace = trace, .child = try std.process.spawn(io, .{ .argv = argv, .environ_map = env, .stdin = .pipe, .stdout = .pipe }) };
     errdefer d.close();
     var buf = Io.Writer.Allocating.init(a);
     defer buf.deinit();
@@ -40,6 +45,7 @@ pub fn open(io: Io, a: Alloc, argv: []const Str, env: ?*const std.process.Enviro
 
 pub const Setup = struct {
     title: Str,
+    trace: bool = false,
     size: Str = "",
     font: ?Str = null,
 };
@@ -47,7 +53,7 @@ pub const Setup = struct {
 /// Initialize in place so the window and font retain a stable display
 /// address. The caller supplies uninitialized storage and closes it once.
 pub fn initDraw(d: *Display, io: Io, a: Alloc, argv: []const Str, env: *const std.process.Environ.Map, setup: Setup) !*Image {
-    d.* = try open(io, a, argv, env, setup.size, setup.title);
+    d.* = try openClient(io, a, argv, env, setup.size, setup.title, setup.trace);
     errdefer d.close();
     const base = try d.screenImage();
     _ = try d.constant(true);
@@ -95,8 +101,44 @@ pub const Input = enum(u8) {
 pub const Event = union(Input) { mouse: Mouse, key: u32 };
 const Completion = struct { input: Input, result: error{ServerError}!Event };
 
+// The client traces the request before the multiplexer assigns its tag.
+fn traceMessage(tag: u8, kind: u8, bytes: Str) void {
+    const prefix: Str = if (kind & 1 == 0) "<-" else "->";
+    const names = [_]Str{
+        "unknown",      "Rerror",       "Trdmouse", "Rrdmouse", "Tmoveto",  "Rmoveto",  "Tcursor", "Rcursor",
+        "Tbouncemouse", "Rbouncemouse", "Trdkbd",   "Rrdkbd",   "Tlabel",   "Rlabel",   "Tinit",   "Rinit",
+        "Trdsnarf",     "Rrdsnarf",     "Twrsnarf", "Rwrsnarf", "Trddraw",  "Rrddraw",  "Twrdraw", "Rwrdraw",
+        "Ttop",         "Rtop",         "Tresize",  "Rresize",  "Tcursor2", "Rcursor2", "Tctxt",   "Rctxt",
+        "Trdkbd4",      "Rrdkbd4",
+    };
+    const name = if (kind < names.len) names[kind] else "unknown";
+    const header = "{s} tag={d} {s}";
+    const fields = .{ prefix, tag, name };
+    if (kind == 3) {
+        const m = decodeMouse(bytes) catch return;
+        return std.debug.print(header ++ " x={d} y={d} buttons={d} msec={d} resized={d}\n", fields ++ .{ m.xy.x, m.xy.y, m.buttons, @as(i32, @bitCast(m.time)), @intFromBool(m.resized) });
+    }
+    if (bytes.len >= 4) {
+        const n = std.mem.readInt(u32, bytes[0..4], .big);
+        switch (kind) {
+            1 => return std.debug.print(header ++ " error='{s}'\n", fields ++ .{bytes[4..]}),
+            4 => if (bytes.len >= 8) return std.debug.print(header ++ " x={d} y={d}\n", fields ++ .{ @as(i32, @bitCast(n)), std.mem.readInt(i32, bytes[4..8], .big) }),
+            14 => if (n <= bytes.len - 4) {
+                const label_text = payload(bytes[4..][n..]) catch return;
+                return std.debug.print(header ++ " label='{s}' winsize='{s}'\n", fields ++ .{ label_text, bytes[4..][0..n] });
+            },
+            20, 23 => return std.debug.print(header ++ " {d}\n", fields ++ .{n}),
+            21, 22 => return std.debug.print(header ++ " {d} {x}\n", fields ++ .{ n, bytes[4..] }),
+            33 => if (n <= 0x10ffff) return std.debug.print(header ++ " rune={u}\n", fields ++ .{@as(u21, @intCast(n))}),
+            else => {},
+        }
+    }
+    std.debug.print(header ++ "\n", fields);
+}
+
 fn send(d: *Display, tag: u8, kind: u8, body: Str) !void {
     if (body.len > 32 * 1024 * 1024 - 6) return error.TooLarge;
+    if (d.trace) traceMessage(0, kind, body);
     var header: [6]u8 = undefined;
     std.mem.writeInt(u32, header[0..4], @intCast(6 + body.len), .big);
     header[4] = tag;
@@ -118,6 +160,7 @@ fn receive(d: *Display, waiting: ?u8) !bool {
     const reply = d.response.items;
     try output.interface.readSliceAll(reply);
     const code = header[5];
+    if (d.trace) traceMessage(header[4], code, reply);
     if (waiting) |kind| {
         if (header[4] == d.tag) {
             if (code == 1) return error.ServerError;

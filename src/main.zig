@@ -336,7 +336,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .iconv => return @import("iconv.zig").run(io, alloc, if (direct != null) self else argv[0], args, out),
         .img => return @import("img.zig").run(io, alloc, env, if (direct != null) self else argv[0], args),
         .clock => return @import("clock.zig").run(io, alloc, env),
-        .colors => return @import("colors.zig").run(io, alloc, env, if (direct != null) self else argv[0], args),
+        .colors, .tcolors => return @import("colors.zig").run(io, alloc, env, if (direct != null) self else argv[0], args, cmd == .tcolors),
         .statusbar => return @import("statusbar.zig").run(io, alloc, env, args, out),
         .toppm => return @import("ppm.zig").toppm(io, alloc, args, out),
         .snarfer => return @import("snarfer.zig").run(io, alloc, env, args, out),
