@@ -165,6 +165,7 @@ const mapping = @import("trace.zig");
 const MacroInput = struct {
     lexer: *Lexer,
     parent: ?*const MacroInput,
+    can_pause: bool,
 
     fn remaining(frame: *const MacroInput) *Lexer {
         var current = frame;
@@ -173,26 +174,43 @@ const MacroInput = struct {
     }
 };
 
-fn changesInput(text: Str) bool {
-    var scan = Lexer{ .rest = text };
-    while (true) {
-        const token = scan.take();
-        if (token.len == 0) return false;
-        for ([_]Str{ "define", "undef", "copy", "include" }) |keyword| {
-            if (std.mem.eql(u8, token, keyword)) return true;
+// Follow references in the current definitions. An outer loop must
+// collect the raw call even if only a nested macro changes a definition.
+fn changesInput(defs: *const Definitions, text: Str) bool {
+    var queue: [40]Str = undefined;
+    queue[0] = text;
+    var count: usize = 1;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        var scan = Lexer{ .rest = queue[i] };
+        while (true) {
+            const token = scan.take();
+            if (token.len == 0) break;
+            for ([_]Str{ "define", "undef", "copy", "include" }) |keyword| {
+                if (std.mem.eql(u8, token, keyword)) return true;
+            }
+            const sub = defs.map.get(token) orelse continue;
+            for (queue[0..count]) |seen| {
+                if (sub.ptr == seen.ptr and sub.len == seen.len) break;
+            } else {
+                if (count == queue.len) return true;
+                queue[count] = sub;
+                count += 1;
+            }
         }
     }
+    return false;
 }
 
 // Look ahead without consuming the source. Leave malformed delimiters
 // to the normal parser, which may still be waiting on a macro expansion.
-fn deferredTail(input: Lexer, word: Str) ?Str {
+fn deferredTail(defs: *const Definitions, input: Lexer, word: Str) ?Str {
     const conditional = std.mem.eql(u8, word, "then");
     if (!conditional and !std.mem.eql(u8, word, "do")) return null;
     var end = input;
     const first = body(&end) catch return null;
     const second = if (conditional and end.accept("else")) body(&end) catch return null else "";
-    return if (changesInput(first) or changesInput(second)) end.rest else null;
+    return if (changesInput(defs, first) or changesInput(defs, second)) end.rest else null;
 }
 
 pub const Definitions = struct {
@@ -201,7 +219,12 @@ pub const Definitions = struct {
     grap: bool = false,
     // Stop at a control body that can change the input stream. Grap resumes
     // expansion after it has run the selected arm or all loop iterations.
-    pause: ?struct { offset: usize, tail: Str } = null,
+    pause: ?struct {
+        offset: usize,
+        tail: Str,
+        // Finish post-conditional text from the innermost macro first.
+        calls: std.ArrayList(struct { rest: Str, args: bool, following: Str }) = .empty,
+    } = null,
     map: std.StringHashMapUnmanaged(Str) = .empty,
     source: ?struct { out: *std.Io.Writer, file: Str, line: usize } = null,
     pub fn expand(self: *Definitions, io: std.Io, a: Alloc, input: Str, depth: usize) anyerror!Str {
@@ -213,7 +236,7 @@ pub const Definitions = struct {
         var pending = Pending{ .rest = inputs };
         if (depth >= 40) return error.RecursionLimit;
         var l = Lexer{ .rest = input };
-        const frame = MacroInput{ .lexer = &l, .parent = caller };
+        const frame = MacroInput{ .lexer = &l, .parent = caller, .can_pause = if (caller) |parent| parent.can_pause else self.grap and depth == 0 };
         const history = if (self.trace) |trace| trace.history else null;
         var recorded: usize = 0;
         var result: std.ArrayList(u8) = .empty;
@@ -249,11 +272,12 @@ pub const Definitions = struct {
                 l.rest = l.rest[raw.len..];
                 continue;
             }
-            if (self.grap and depth == 0) {
-                if (deferredTail(l, word)) |tail| {
+            if (frame.can_pause) {
+                if (deferredTail(self, l, word)) |tail| {
                     try result.appendSlice(a, word);
-                    self.pause = .{ .offset = result.items.len, .tail = tail };
+                    self.pause = .{ .offset = base + result.items.len, .tail = tail };
                     try result.appendSlice(a, l.rest[0 .. l.rest.len - tail.len]);
+                    l.rest = tail;
                     break;
                 }
             }
@@ -427,13 +451,26 @@ pub const Definitions = struct {
                     change.offset = input.len - l.rest.len;
                     change.replacement_end = base + result.items.len;
                 }
+                if (self.pause) |*pause| {
+                    try pause.calls.append(a, .{ .rest = pause.tail, .args = n != 0, .following = following });
+                    pause.tail = l.rest;
+                    break;
+                }
             } else try result.appendSlice(a, word);
             if (result.items.len > 64 * 1024 * 1024) return error.ExpansionLimit;
         }
         if (history) |h| {
             if (self.trace.?.failure == null) h.add(input[recorded..]);
         }
-        if (self.events) |e| try pending.emit(a, e, input.len + 1, base + result.items.len + 1);
+        if (self.events) |e| {
+            if (self.pause != null) {
+                // The caller pops a suspended macro after replaying its tail.
+                // A bare invocation normally pops on its final byte.
+                if (pending.rest.len >= 2 and pending.rest[pending.rest.len - 1].kind == .resume_char)
+                    pending.rest = pending.rest[0 .. pending.rest.len - 2];
+                try pending.emit(a, e, input.len - l.rest.len, base + result.items.len);
+            } else try pending.emit(a, e, input.len + 1, base + result.items.len + 1);
+        }
         return result.items;
     }
 };
