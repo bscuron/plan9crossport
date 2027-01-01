@@ -8,6 +8,8 @@ pub const Options = struct {
     // Use libregexp's C-string syntax and class limits without imposing
     // those limits on the editor and grep dialects.
     libregexp: bool = false,
+    // Follow regexec1's line-start scan when no threads remain.
+    libregexp_bol_scan: bool = false,
     literal: bool = false,
     dot_newline: bool = false,
     // grep(1) accepts a literal leading dash and limits complements to
@@ -729,6 +731,12 @@ fn Workspace(comptime groups: usize) type {
             var best: ?State = null;
             var pos = start;
             while (pos <= end) {
+                // libregexp/regexec.c restarts a leading BOL search at
+                // the next newline, even if this position is already the
+                // start of a line after a failed match on an empty line.
+                if (T == u8 and re.options.libregexp_bol_scan and pos != start and current.items.len == 0 and re.code.items[re.start].op == .bol) {
+                    pos = (std.mem.findScalarPos(u8, input[0..end], pos, '\n') orelse break) + 1;
+                }
                 const rune: ?utf.Rune = if (pos == input.len) null else if (T == u8) decode(input[pos..], re.options.grep) else .{ .value = input[pos], .width = 1 };
                 const c = if (rune) |r| r.value else 0;
                 // In sam's address machine, forward starts are before EOF

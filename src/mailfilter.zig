@@ -205,25 +205,53 @@ const Envelope = struct {
     }
 };
 
+// A rejected -h match leaves a range in the body even though filter.c
+// passes the sender as the next regexec's beginning-of-line pointer.
+// libregexp's initial literal/anchor scan can jump past the saved end;
+// regexec1 tests for equality with that end after advancing.
+fn resumeRule(re: *const regexp.Regex, text: Str, range: regexp.Span) ?regexp.Span {
+    const start = switch (re.code.items[re.start].op) {
+        .bol => (std.mem.findScalarPos(u8, text, range.start, '\n') orelse return null) + 1,
+        .char => |c| if (c < 128) std.mem.findScalarPos(u8, text, range.start, @intCast(c)) orelse return null else return range,
+        else => return range,
+    };
+    if (range.start == range.end) return null;
+    return .{ .start = start, .end = if (start > range.end) text.len else range.end };
+}
+
 fn destination(a: Alloc, m: *const Envelope, args: []const [:0]const u8, header: bool, body: bool) !Str {
     // findbody looks for a blank line, even for non-RFC headers. The
     // match may cross that boundary as long as it begins in the header.
     const text = std.mem.sliceTo(m.raw, 0);
     const boundary = if (std.mem.startsWith(u8, text, "\n")) 0 else if (std.mem.find(u8, text, "\n\n")) |i| i + 1 else text.len;
+    // MAXPATHLEN in upas/common/sys.h includes the terminating NUL.
+    const path = try a.alloc(u8, 128);
+    var captures: [10]regexp.Resub = @splat(null);
     var i: usize = 2;
     while (i < args.len) : (i += 2) {
-        var re = regexp.compile(a, args[i], .{ .libregexp = true }) catch continue;
+        var diagnostic: Str = undefined;
+        var re = regexp.compileDiagnostic(a, args[i], .{ .libregexp = true, .libregexp_bol_scan = true }, &diagnostic) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            std.debug.print("regerror: {s}\n", .{diagnostic});
+            return error.BadRule;
+        };
         defer re.deinit();
-        for ([_]Str{ m.sender, text }, 0..) |target, j| {
+        // filter.c reuses match[0] even after -h rejects a body match.
+        // Its byte range then bounds the next rule's first regexec.
+        const first = if (captures[0] != null) text else m.sender;
+        for ([_]Str{ first, text }, 0..) |target, j| {
             if (j != 0 and !header) break;
-            const match = try re.find(target, 0) orelse continue;
-            if (j != 0 and !body and match.groups[0].?.start >= boundary) continue;
-            var path = Io.Writer.Allocating.init(a);
-            try match.substitute(target, args[i + 1], &path.writer);
-            return path.written();
+            if (captures[0]) |range| {
+                captures[0] = resumeRule(&re, text, range);
+                if (captures[0] == null) continue;
+            }
+            if (!try regexp.regexec(&re, target, &captures)) continue;
+            if (j != 0 and !body and captures[0].?.start >= boundary) continue;
+            if (i + 1 == args.len) return error.MissingDestination;
+            return regexp.regsub(target, args[i + 1], path, &captures);
         }
     }
-    return args[1];
+    return path[0..@import("utf.zig").strecpy(path, args[1])];
 }
 const calendar = @import("calendar.zig");
 
@@ -535,6 +563,11 @@ fn writeHeaders(a: Alloc, message: Envelope, date: Str, zone: calendar.Zone, pas
     }
 }
 
+fn filterUsage() u8 {
+    std.debug.print("usage: filter rcvr mailfile [regexp mailfile ...]\n", .{});
+    return 1;
+}
+
 pub fn filter(io: Io, gpa: Alloc, env: *const Env, user: Str, argv: []const [:0]const u8) !u8 {
     var args = argv;
     var header = false;
@@ -553,10 +586,7 @@ pub fn filter(io: Io, gpa: Alloc, env: *const Env, user: Str, argv: []const [:0]
             else => {},
         };
     }
-    if (args.len < 2 or args.len % 2 != 0) {
-        std.debug.print("usage: filter rcvr mailfile [regexp mailfile ...]\n", .{});
-        return 1;
-    }
+    if (args.len < 2) return filterUsage();
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -573,7 +603,11 @@ pub fn filter(io: Io, gpa: Alloc, env: *const Env, user: Str, argv: []const [:0]
     defer if (spill.file) |f| f.close(io);
     const equiv = try loadEquivalentHosts(io, a, env, message.raw);
     message.raw = try equiv.rewrite(a, message.raw, &message.headers);
-    const path = try destination(a, &message, args, header, body);
+    const path = destination(a, &message, args, header, body) catch |err| switch (err) {
+        error.BadRule => return 1,
+        error.MissingDestination => return filterUsage(),
+        else => return err,
+    };
     var data = Io.Writer.Allocating.init(a);
     const now = Io.Timestamp.now(io, .real).toSeconds();
     const zone = calendar.Zone.local(io, null, now);
@@ -825,4 +859,27 @@ test "filter recovers malformed keywords but stops on whitespace inside an optio
     const expected = "BadHeader: Date: (missing date)\nSubject note: hello\nTo: bob\n\nBad field: hi\nFrom: outer!alice\n\nbody\n";
     try std.testing.expectEqualStrings(expected, try equiv.rewrite(a, raw, &headers));
     try std.testing.expect(!headers.date and !headers.from);
+}
+
+test "filter truncates the default and expanded paths at MAXPATHLEN minus one bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msg = Envelope{ .sender = "λ", .raw = "", .date = null };
+    const prefix: [126]u8 = @splat('x');
+    const expected = prefix ++ "\xce";
+    try std.testing.expectEqualStrings(expected, try destination(a, &msg, &.{ "reader", prefix ++ "λ" }, false, false));
+    try std.testing.expectEqualStrings(expected, try destination(a, &msg, &.{ "reader", "default", "(λ)", prefix ++ "\\1" }, false, false));
+}
+
+test "filter reuses rejected body captures and follows libregexp line-start scans" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msg = Envelope{ .sender = "user", .raw = "Subject: cake\n\nsales\ndetail\n", .date = null };
+    try std.testing.expectEqualStrings("default", try destination(a, &msg, &.{ "reader", "default", "sales", "skip", "user", "sender" }, true, false));
+    try std.testing.expectEqualStrings("got-sales", try destination(a, &msg, &.{ "reader", "default", "sales", "skip", "(sales)", "got-\\1" }, true, false));
+    try std.testing.expectEqualStrings("got-detail", try destination(a, &msg, &.{ "reader", "default", "sales", "skip", "^detail", "got-&" }, true, false));
+    try std.testing.expectEqualStrings("default", try destination(a, &msg, &.{ "reader", "default", "^sales", "skip" }, true, true));
+    try std.testing.expectEqualStrings("first", try destination(a, &msg, &.{ "reader", "default", "user", "first", "[" }, true, true));
 }
