@@ -19,7 +19,7 @@ def string(data):
     return struct.pack(">I", len(data)) + data
 
 
-def check_restore(screen, stream, expect, window):
+def check_restore(screen, stream, expect, window, resized):
     x, d = screen.x, screen.display
     x.XGetImage.restype = C.c_void_p
     x.XSetWindowBackground(d, window, 0x456789)
@@ -81,6 +81,33 @@ def check_restore(screen, stream, expect, window):
         if stage == "focus":
             # A write without v still updates the backing store.
             draw(load + struct.pack("<I", 0x777777))
+    def resize(width, height):
+        x.XResizeWindow(d, window, width, height)
+        x.XSync(d, 0)
+        resized((0, 0, width, height))
+
+    def refocus(stage, expected):
+        x.XClearArea(d, window, 43, 56, 1, 1, False)
+        x.XSetInputFocus(d, 1, 0, 0)
+        x.XSetInputFocus(d, window, 0, 0)
+        x.XSync(d, 0)
+        wait_pixel(stage, expected)
+
+    # A bare v does not switch pixmaps. Writes through the original
+    # binding still reach the visible backing store while resizing.
+    draw(b"v")
+    resize(220, 190)
+    draw(b"v")
+    refocus("empty flush", 0x777777)
+    draw(load + struct.pack("<I", 0x998877))
+    refocus("old binding", 0x998877)
+    resize(160, 140)
+    draw(b"f" + bytes(4) + b"J")
+    refocus("reattached", 0x998877)
+    draw(load + struct.pack("<I", 0x558899))
+    refocus("pending frame", 0x998877)
+    draw(b"v")
+    wait_pixel("first flush after resize", 0x558899)
     draw(b"f" + bytes(4))
 
 
@@ -190,8 +217,6 @@ def exercise(server, plan9, fullscreen=False):
                 focus = C.c_ulong()
                 screen.x.XGetInputFocus(screen.display, C.byref(focus), C.byref(C.c_int()))
 
-                check_restore(screen, proc.stdin, expect, focus)
-
                 def resized(bounds):
                     proc.stdin.write(packet(1, 2))
                     tag, kind, body = receive()
@@ -209,6 +234,7 @@ def exercise(server, plan9, fullscreen=False):
                     expect(1, 33, struct.pack(">I", ord("a")))
                     resized(bounds)
 
+                check_restore(screen, proc.stdin, expect, focus, resized)
                 screen.x.XMoveResizeWindow(screen.display, focus, 57, 63, 260, 190)
                 screen.x.XSync(screen.display, 0)
                 resized((57, 63, 317, 253))

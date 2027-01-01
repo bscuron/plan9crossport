@@ -154,6 +154,11 @@ pub const Device = struct {
     // J binds the current display to zero, and a resize can leave the
     // client referring to an older display until it sends f0 and J.
     display_id: ?StorageId = null,
+    // X11 keeps screenpm across resizes until rpc_flush promotes the
+    // new pixmap. Only the visible and latest frames need host references.
+    x11: bool = false,
+    retained_id: ?StorageId = null,
+    display_dirty: bool = false,
     // Each J creates a separate named-image lifetime. An old screen
     // or alias can retain a freed binding to the same framebuffer.
     bindings: std.AutoHashMapUnmanaged(StorageId, StorageId) = .empty,
@@ -269,6 +274,7 @@ pub const Device = struct {
     }
     fn initLabeledScreen(d: *Device, size: Str, title: Str) !void {
         if (d.display_id != null) return error.AlreadyInitialized;
+        if (d.display) |host| d.x11 = std.mem.eql(u8, host.env.get("PLAN9_DISPLAY") orelse "", "x11");
         var width: i32 = 800;
         var height: i32 = 600;
         // xattach skips X resources entirely when winsize is supplied.
@@ -281,7 +287,7 @@ pub const Device = struct {
             d.placement = .{ .mode = .explicit, .x = target.x, .y = target.y };
         } else if (@import("builtin").os.tag != .windows) {
             if (d.display) |host| {
-                if (std.mem.eql(u8, host.env.get("PLAN9_DISPLAY") orelse "", "x11")) {
+                if (d.x11) {
                     const defaults = try @import("window.zig").xDefaults(host.io, d.a, host.env, title);
                     d.placement = defaults.placement;
                     width = defaults.size.w;
@@ -304,11 +310,24 @@ pub const Device = struct {
     fn displayImage(d: *Device) !Image {
         return (try d.storage(d.display_id orelse return error.UnknownImage)).*;
     }
+    fn visibleImage(d: *Device) !Image {
+        const id = d.retained_id orelse d.display_id orelse return error.UnknownImage;
+        if (d.x11) d.composeDisplay(id);
+        return (try d.storage(id)).*;
+    }
+    fn composeDisplay(d: *Device, id: StorageId) void {
+        var stacks = d.screens.valueIterator();
+        while (stacks.next()) |stack| {
+            const frame = d.bindings.get(stack.base) orelse continue;
+            if (frame == id) d.syncStack(stack, .expose);
+        }
+    }
     fn resize(d: *Device, width: u16, height: u16) !bool {
         const old = (try d.displayImage()).r;
         if (draw.Dx(old) == width and draw.Dy(old) == height) return false;
         const previous = d.display_id.?;
         try d.installDisplay(draw.Rect(0, 0, width, height));
+        if (d.x11 and d.retained_id == null) d.retained_id = previous;
         try d.collectImage(previous);
         return true;
     }
@@ -367,7 +386,17 @@ pub const Device = struct {
     // direct draw, propagate updated visible pixels in the reverse order.
     const Direction = enum { expose, capture };
     fn syncScreen(d: *Device, id: u32, comptime direction: Direction) void {
-        if (d.screenForBase(d.resolve(id) catch return)) |stack| d.syncStack(stack, direction);
+        const resolved = d.resolve(id) catch return;
+        if (direction == .capture and d.x11) {
+            if (id == 0) d.display_dirty = true else if (d.views.get(resolved)) |v| d.windowChanged(v.screen);
+        }
+        if (d.screenForBase(resolved)) |stack| d.syncStack(stack, direction);
+    }
+    fn windowChanged(d: *Device, screen: u32) void {
+        if (!d.x11 or d.display_dirty) return;
+        var stack = d.screens.getPtr(screen) orelse return;
+        while (stack.parent) |parent| stack = d.screens.getPtr(parent.screen) orelse return;
+        d.display_dirty = d.bindings.get(stack.base) == d.display_id;
     }
     fn syncStack(d: *Device, stack: *Stack, comptime direction: Direction) void {
         if (direction == .capture) stack.state.capture();
@@ -419,6 +448,7 @@ pub const Device = struct {
         // memlorigin deletes a shadow at the old physical origin.
         if (!draw.eqpt(old.min, physical)) try d.fillBackground(stack, old, old.min);
         _ = try stack.state.origin(v.window, logical, physical);
+        d.windowChanged(v.screen);
 
         if (child) |s| {
             s.state.image = v.window.image;
@@ -435,6 +465,7 @@ pub const Device = struct {
         const stack = d.screens.getPtr(v.screen).?;
         try d.fillBackground(stack, v.window.screenr, v.window.image.r.min);
         stack.state.delete(v.window);
+        d.windowChanged(v.screen);
     }
     fn collectScreen(d: *Device, id: u32) !void {
         const stack = d.screens.getPtr(id) orelse return error.UnknownScreen;
@@ -462,6 +493,7 @@ pub const Device = struct {
             if (v.screen != list[0].screen) return error.MixedScreens;
         }
         const stack = &d.screens.getPtr(list[0].screen).?.state;
+        d.windowChanged(list[0].screen);
         var i = list.len;
         while (i > 0) {
             i -= 1;
@@ -498,7 +530,7 @@ pub const Device = struct {
         }
     }
     fn referenced(d: *Device, id: StorageId) bool {
-        if (d.display_id == id) return true;
+        if (d.display_id == id or d.retained_id == id) return true;
         var frames = d.bindings.valueIterator();
         while (frames.next()) |frame| if (frame.* == id) return true;
         var aliases = d.aliases.valueIterator();
@@ -618,11 +650,14 @@ pub const Device = struct {
                 },
                 'N', 'n' => try d.nameImage(&r, cmd == 'n'),
                 'v' => {
-                    var stacks = d.screens.valueIterator();
-                    while (stacks.next()) |stack| {
-                        const frame = d.bindings.get(stack.base) orelse continue;
-                        if (frame == d.display_id) d.syncStack(stack, .expose);
+                    if (d.retained_id) |old| {
+                        // A bare v with no pending damage does not call rpc_flush.
+                        if (!d.display_dirty) continue;
+                        d.retained_id = null;
+                        try d.collectImage(old);
                     }
+                    if (d.display_id) |id| d.composeDisplay(id);
+                    d.display_dirty = false;
                     d.flush = true;
                 },
                 't' => try d.restack(&r),
@@ -702,6 +737,7 @@ pub const Device = struct {
                         if (method > 2) return error.UnknownRefreshMethod;
                         try d.views.ensureUnusedCapacity(d.a, 1);
                         const view = try stack.state.create(area, color);
+                        d.windowChanged(screen);
                         // Refnone and Refmesg both leave exposed pixels in place.
                         // The devdraw wire protocol has no separate refresh reader.
                         if (method != 0) stack.state.setRefresh(view, .{});
@@ -1001,7 +1037,7 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
                     if (@hasField(Window.Mouse, "abort_compose") and m.abort_compose) events.compose = .{};
                     events.track(m, (try device.displayImage()).r);
                 },
-                .expose => try window.present(try device.displayImage()),
+                .expose => try window.present(try device.visibleImage()),
                 .close => return,
                 .ignored => {
                     if (window.lostFocus()) events.compose = .{};
@@ -1009,7 +1045,7 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
                         if (try device.resize(size.w, size.h)) {
                             const frame = try device.displayImage();
                             events.resized(frame.r);
-                            try window.present(frame);
+                            try window.present(try device.visibleImage());
                         }
                     }
                 },
@@ -1071,8 +1107,7 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
             }
             if (@hasDecl(Window, "setCursor") and active and (kind == 6 or kind == 28)) {
                 const cursor = @import("cursor.zig");
-                const x11 = std.mem.eql(u8, display.?.env.get("PLAN9_DISPLAY") orelse "", "x11");
-                const shape = if (x11) try cursor.decodeX11(body) else try cursor.decode(body);
+                const shape = if (device.x11) try cursor.decodeX11(body) else try cursor.decode(body);
                 window.setCursor(shape) catch |err| {
                     code = 1;
                     try putString(&reply.writer, @errorName(err));
@@ -1472,4 +1507,36 @@ test "drawfcall snarf stops at NUL without changing the next message" {
     try d.request(18, "\x00\x00\x00\x07one\x00two", &out);
     try d.request(16, "", &out);
     try std.testing.expectEqualStrings("\x00\x00\x00\x03one", out.buffered());
+}
+
+test "X11 retains the visible frame across resize and discards intermediate buffers" {
+    var d = Device{ .a = std.testing.allocator, .x11 = true };
+    defer d.deinit();
+    try d.initScreen("32x24");
+    try d.write("J");
+    const old = (try d.visibleImage()).data.ptr;
+    try std.testing.expect(try d.resize(44, 38));
+    try std.testing.expect(try d.resize(28, 16));
+    try d.write("f\x00\x00\x00\x00Jv");
+    try std.testing.expect(!d.flush);
+    try std.testing.expectEqual(old, (try d.visibleImage()).data.ptr);
+    try std.testing.expectEqual(2, d.images.count());
+    // A newly allocated screen window also creates damage.
+    var screen: [14]u8 = @splat(0);
+    screen[0] = 'A';
+    screen[1] = 1;
+    try d.write(&screen);
+    var alloc: [51]u8 = @splat(0);
+    alloc[0] = 'b';
+    alloc[1] = 1;
+    alloc[5] = 1;
+    std.mem.writeInt(u32, alloc[10..14], draw.XRGB32, .little);
+    alloc[23] = 4;
+    alloc[27] = 4;
+    @memcpy(alloc[31..47], alloc[15..31]);
+    try d.write(&alloc);
+    try d.write("v");
+    try std.testing.expect(d.flush);
+    try std.testing.expectEqual((try d.displayImage()).data.ptr, (try d.visibleImage()).data.ptr);
+    try std.testing.expectEqual(1, d.images.count());
 }
