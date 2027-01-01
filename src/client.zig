@@ -123,18 +123,58 @@ pub const Multiplexer = struct {
         defer m.fid_lock.unlock(io);
         m.free_fids.appendAssumeCapacity(id);
     }
-    /// Use managed file operations on a session with only its root attached.
-    /// Each returned File owns a fid until close or remove, including on
-    /// remove failure. Do not interleave manually numbered clients.
-    pub fn walk(m: *Multiplexer, path: Str) !File {
+    // Reserve an unpublished fid. Failed requests return it to the pool
+    // without issuing a Tclunk for a fid the server never established.
+    fn reserve(m: *Multiplexer) !File {
         const a = m.transport.allocator;
         const c = try a.create(Client);
         errdefer a.destroy(c);
         c.* = m.client(try m.getFid());
-        errdefer m.putFid(c.fid);
-        const qid = try c.walkQid(path);
-        return .{ .client = c, .fid = c.fid, .managed = true, .qid = qid };
+        return .{ .client = c, .fid = c.fid, .managed = true };
     }
+
+    /// fsauth returns a managed file for the caller's authentication
+    /// exchange. Close it separately after attach, including on failure.
+    pub fn auth(m: *Multiplexer, user: Str, aname: Str) !File {
+        var f = try m.reserve();
+        errdefer f.release();
+        f.qid = (try f.client.call(.{ .kind = .Tauth, .afid = f.fid, .uname = user, .aname = aname })).qid;
+        return f;
+    }
+
+    /// fsattach borrows the optional authentication fid. The returned
+    /// root can be walked independently of the original session's root.
+    pub fn attach(m: *Multiplexer, auth_file: ?*const File, user: Str, aname: ?Str) !File {
+        if (auth_file) |a| if (a.client.shared != m) return error.WrongSession;
+        var f = try m.reserve();
+        errdefer f.release();
+        f.qid = (try f.client.call(.{
+            .kind = .Tattach,
+            .fid = f.fid,
+            .afid = if (auth_file) |a| a.fid else p.nofid,
+            .uname = user,
+            .aname = aname orelse "",
+        })).qid;
+        return f;
+    }
+
+    /// Each managed file owns its fid until close or remove. Do not
+    /// interleave manually numbered clients with managed operations.
+    pub fn walk(m: *Multiplexer, path: Str) !File {
+        const base = m.transport.base;
+        return m.walkFrom(base.root_fid, base.root_qid, path);
+    }
+
+    fn walkFrom(m: *Multiplexer, fid: u32, qid: p.Qid, path: Str) !File {
+        if (fid == p.nofid) return error.NoRoot;
+        var f = try m.reserve();
+        errdefer f.release();
+        f.client.root_fid = fid;
+        f.client.root_qid = qid;
+        f.qid = try f.client.walkQid(path);
+        return f;
+    }
+
     pub fn open(m: *Multiplexer, path: Str, mode: u8) !File {
         var f = try m.walk(path);
         errdefer f.close();
@@ -228,11 +268,16 @@ pub const Client = struct {
         }
         return r;
     }
-    pub fn mount(c: *Client, user: Str, aname: Str) !void {
+    /// Negotiate before initializing a Multiplexer for authentication.
+    /// Set root_fid to nofid on a client without a preallocated root.
+    pub fn negotiate(c: *Client) !void {
         const r = try c.call(.{ .kind = .Tversion, .msize = 8192, .version = "9P2000" });
         if (!eq(r.version, "9P2000") or r.msize <= 24 or r.msize > capacity) return error.BadVersion;
         c.limit = r.msize;
         c.unit = @min(4096, c.limit - 24);
+    }
+    pub fn mount(c: *Client, user: Str, aname: Str) !void {
+        try c.negotiate();
         c.root_qid = (try c.call(.{ .kind = .Tattach, .fid = c.root_fid, .uname = user, .aname = aname })).qid;
     }
     pub fn walk(c: *Client, path: Str) !void {
@@ -335,6 +380,12 @@ pub const File = struct {
         m.putFid(f.fid);
         m.transport.allocator.destroy(f.client);
     }
+    /// fswalk clones an unopened fid, including for an empty path.
+    pub fn walk(f: File, path: Str) !File {
+        const shared = f.client.shared orelse return error.NotMultiplexed;
+        return shared.walkFrom(f.fid, f.qid, path);
+    }
+
     /// Like fsfopen and fsfcreate, retain the qid obtained by walking.
     pub fn open(f: *File, mode: u8) !void {
         _ = try f.client.call(.{ .kind = .Topen, .fid = f.fid, .mode = mode });
@@ -1542,6 +1593,63 @@ test "lib9pclient fsprint buffers whole runes and rejects incomplete flushes" {
         try t.expectEqual(f.fid, msg.fid);
         try t.expectEqual(off, msg.offset);
         try t.expectEqualStrings(bytes, msg.data);
+    }
+    try t.expectEqual(0, wire.bufferedLen());
+}
+
+test "lib9pclient auth and attach borrow afids and recycle failed reservations" {
+    const t = std.testing;
+    var replies: [512]u8 = undefined;
+    var len: usize = 0;
+    const denied = Msg{ .kind = .Rerror, .ename = "no" };
+    const root = p.Qid{ .kind = 128, .path = 42 };
+    for ([_]Msg{
+        .{ .kind = .Rversion, .tag = p.notag, .msize = 8192, .version = "9P2000" },
+        denied,
+        .{ .kind = .Rauth, .qid = .{ .kind = 8, .path = 7 } },
+        denied,
+        .{ .kind = .Rattach, .qid = root },
+        .{ .kind = .Rclunk },
+        .{ .kind = .Rwalk },
+        .{ .kind = .Rclunk },
+        .{ .kind = .Rclunk },
+        .{ .kind = .Rattach, .qid = root },
+        .{ .kind = .Rclunk },
+    }) |msg| len += (try msg.encode(replies[len..])).len;
+    var input = Io.Reader.fixed(replies[0..len]);
+    var requests = Io.Writer.Allocating.init(t.allocator);
+    defer requests.deinit();
+    var base = Client{ .reader = &input, .writer = &requests.writer, .root_fid = p.nofid, .quiet = true };
+    try base.negotiate();
+    var shared: Multiplexer = undefined;
+    try shared.init(t.io, t.allocator, &base);
+    defer shared.deinit();
+    try t.expectError(error.NoRoot, shared.walk(""));
+    try t.expectError(error.Remote, shared.auth("ann", "vol"));
+    const auth = try shared.auth("ann", "vol");
+    try t.expectEqual(7, auth.qid.path);
+    try t.expectError(error.Remote, shared.attach(&auth, "ann", "vol"));
+    const attached = try shared.attach(&auth, "ann", "vol");
+    auth.close();
+    const clone = try attached.walk("");
+    try t.expectEqual(root, clone.qid);
+    clone.close();
+    attached.close();
+    (try shared.attach(null, "ann", null)).close();
+
+    var wire = Io.Reader.fixed(requests.written());
+    var frame: [128]u8 = undefined;
+    try t.expectEqual(p.Kind.Tversion, (try receive(&wire, &frame)).kind);
+    for ([_]p.Kind{ .Tauth, .Tauth, .Tattach, .Tattach, .Tclunk, .Twalk, .Tclunk, .Tclunk, .Tattach, .Tclunk }, [_]u32{ 0, 0, 1, 1, 0, 1, 0, 1, 1, 1 }, 0..) |kind, id, i| {
+        const msg = try receive(&wire, &frame);
+        try t.expectEqual(kind, msg.kind);
+        try t.expectEqual(id, if (kind == .Tauth) msg.afid else msg.fid);
+        if (kind == .Tattach or kind == .Tauth) {
+            try t.expectEqualStrings("ann", msg.uname);
+            try t.expectEqualStrings(if (i == 8) "" else "vol", msg.aname);
+            try t.expectEqual(if (i == 8) @as(u32, p.nofid) else 0, msg.afid);
+        }
+        if (kind == .Twalk) try t.expectEqual(0, msg.newfid);
     }
     try t.expectEqual(0, wire.bufferedLen());
 }
