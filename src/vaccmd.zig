@@ -124,7 +124,7 @@ const Extract = struct {
             }
             if (item.children) |children| {
                 try x.walk(children, name, depth + 1);
-                if (x.times and dest != null) try dest.?.dir.setTimestamps(x.io, ".", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, d.mtime) * std.time.ns_per_s } } });
+                if (x.times and dest != null) try dest.?.setExistingMtime(x.io, d.mtime);
             } else if (!x.table) try x.restore(item, if (dest) |*d2| d2 else null);
         }
     }

@@ -95,6 +95,19 @@ pub const Destination = struct {
         return dest;
     }
 
+    // Target the opened directory or the existing destination, never the
+    // temporary file. Keep the lookup relative to the validated parent.
+    pub fn setExistingMtime(self: *const Destination, io: Io, seconds: u32) !void {
+        const name = if (self.file) |f| f.dest_sub_path else ".";
+        const stamp: Io.File.SetTimestamp = .{ .new = .{ .nanoseconds = @as(i96, seconds) * std.time.ns_per_s } };
+        if (@import("builtin").os.tag == .windows) {
+            const handle = try @import("metadata.zig").openAttributesNoFollow(self.dir, name);
+            defer handle.close(io);
+            return handle.setTimestamps(io, .{ .modify_timestamp = stamp });
+        }
+        try self.dir.setTimestamps(io, name, .{ .follow_symlinks = false, .modify_timestamp = stamp });
+    }
+
     pub fn finish(self: *Destination, io: Io, mtime: ?i64, keep: bool) !void {
         if (self.file) |*f| {
             if (mtime) |stamp| try f.file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, stamp) * std.time.ns_per_s } } });
