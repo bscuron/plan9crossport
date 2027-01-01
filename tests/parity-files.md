@@ -985,3 +985,12 @@ leading byte 1 followed by all 100 names and directory suffixes.
 Calling dump on Face0/not-a-size/font reports Face0/not-a-size as the
 failed path and emits no marker. The Zig test also compares a packed
 subfont larger than 4096 bytes against the concatenated local reads.
+
+### fontsrv size and subfont walks
+
+Use the same C fixture with a single face named Face and range[2] set.
+Call xwalk1 from Qfontdir for the decimal spellings in the Zig test.
+Compare qid.path, QSIZE and QANTIALIAS, including 009, 257, 513 and -1.
+From Qsizedir at size 12, compare subfont names with a sign, whitespace,
+a 0x prefix and extra leading zeroes. The private 9P test also compares
+Fixed/+015/x0x0040.bit with the canonical Fixed/15/x000040.bit.

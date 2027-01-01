@@ -30,6 +30,9 @@ while ! test -S "$tmp/testfont"; do
     sleep .05
 done
 "$nine" 9p ls testfont/Fixed/15 | grep -x 'font' >/dev/null
+"$nine" fontsrv -p Fixed/15/x000040.bit > "$tmp/file"
+"$nine" 9p read testfont/Fixed/+015/x0x0040.bit > "$tmp/remote"
+cmp "$tmp/file" "$tmp/remote"
 for file in Fixed/15/font Fixed/15/x000040.bit Fixed/61a/x000040.bit Lucida/17a/x000020.bit Times-Roman/12/font; do
     "$nine" fontsrv -p "$file" > "$tmp/file"
     "$nine" 9p read "testfont/$file" > "$tmp/remote"
