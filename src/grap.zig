@@ -1228,13 +1228,20 @@ const Context = struct {
             }
             if (c.debug) |d| try d.through(0);
             const p = pause orelse break;
-            if (p.file) |file| {
+            if (p.stream) |stream| {
                 const parent = c.defs.source.?;
                 defer c.defs.source = parent;
-                const child = file.origin;
+                const child = stream.origin;
                 c.defs.source = .{ .out = c.out, .file = child.file, .line = child.first, .resume_at = child.resume_at };
-                try c.runParts(graph, child.input, depth + 1, picture_state);
-                try c.out.print(".lf {d} {s}\n", .{ file.line, parent.file });
+                for (stream.rows) |row| {
+                    c.defs.source.?.line = row.line;
+                    try c.runParts(graph, row.text, depth + 1, picture_state);
+                }
+                if (child.input.len != 0) {
+                    c.defs.source.?.line = child.first;
+                    try c.runParts(graph, child.input, depth + 1, picture_state);
+                }
+                if (stream.return_line) |line| try c.out.print(".lf {d} {s}\n", .{ line, parent.file });
             }
             for (p.calls.items) |call| {
                 if (call.rest.len != 0) try c.runParts(graph, call.rest, depth + 1, null);
@@ -1720,4 +1727,59 @@ test "grap nested copy executes selected branches and resumes each source file" 
     const change = c.trace.locate(&position) orelse return error.TestUnexpectedResult;
     try t.expectEqualStrings(leaf, change.origin.file);
     try t.expectEqual(caller.len, change.origin.resume_at.?);
+}
+
+test "grap copy thru executes each conditional row before resuming the caller" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rows = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "rows" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "rows", .data = "1\n0\n" });
+    var out = Writer.Allocating.init(a);
+    var c = Context{ .io = t.io, .alloc = a, .out = &out.writer, .lib = null };
+    try c.process(try std.fmt.allocPrint(a,
+        \\.G1
+        \\define mark @"before" at 1,1@
+        \\define row {{if $1 then {{define mark @"after" at 2,2@}} else {{define mark @"mid" at 3,3@}}
+        \\mark}}
+        \\copy "{s}" thru row
+        \\mark
+        \\copy thru row until "STOP"
+        \\1
+        \\0
+        \\STOP
+        \\mark
+        \\.G2
+        \\
+    , .{rows}), "-");
+    const text = out.written();
+    const lines = try std.fmt.allocPrint(a, ".lf 1 {s}\n.lf 5 -\n", .{rows});
+    try t.expect(std.mem.find(u8, text, lines) != null);
+    const sequence =
+        \\box invis wid 0 ht 1*textht "after" at xy_gg(2,2)
+        \\box invis wid 0 ht 1*textht "mid" at xy_gg(3,3)
+        \\box invis wid 0 ht 1*textht "mid" at xy_gg(3,3)
+        \\
+    ;
+    try t.expectEqual(2, std.mem.count(u8, text, sequence));
+
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "rows", .data = "1\nSTOP\n\"tail\" at 3,3\n" });
+    out.clearRetainingCapacity();
+    try c.process(try std.fmt.allocPrint(a,
+        \\.G1
+        \\copy "{s}" thru {{if $1 then {{"row" at 1,1}} else {{copy "missing-grap-row"}}}} until "STOP"
+        \\"outer" at 2,2
+        \\.G2
+        \\
+    , .{rows}), "-");
+    const resumed =
+        \\box invis wid 0 ht 1*textht "row" at xy_gg(1,1)
+        \\box invis wid 0 ht 1*textht "tail" at xy_gg(3,3)
+        \\box invis wid 0 ht 1*textht "outer" at xy_gg(2,2)
+        \\
+    ;
+    try t.expect(std.mem.find(u8, out.written(), resumed) != null);
 }
