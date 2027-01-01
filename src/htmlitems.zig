@@ -165,6 +165,7 @@ pub const Formfield = struct {
     flags: u8 = 0,
     options: ?*Option = null,
     image: ?*Iimage = null,
+    events: ?*SEvent = null,
     ctlid: i32 = -1,
 };
 
@@ -213,9 +214,52 @@ pub const Iimage = struct {
     nextimage: ?*Iimage,
 };
 pub const Spacer = enum { none, vline, hspace, general };
+/// Inert event metadata, in attribute order. No scripts are evaluated.
+pub const SEvent = struct {
+    next: ?*SEvent = null,
+    type: Kind,
+    script: ?Str,
+    pub const Kind = enum {
+        onblur,
+        onchange,
+        onclick,
+        ondblclick,
+        onfocus,
+        onkeypress,
+        onkeyup,
+        onload,
+        onmousedown,
+        onmousemove,
+        onmouseout,
+        onmouseover,
+        onmouseup,
+        onreset,
+        onselect,
+        onsubmit,
+        onunload,
+    };
+
+    fn lookup(name: Str) ?Kind {
+        if (name.len < 2 or !std.ascii.eqlIgnoreCase(name[0..2], "on")) return null;
+        inline for (@typeInfo(Kind).@"enum".field_names) |key| {
+            if (std.ascii.eqlIgnoreCase(name, key)) return @field(Kind, key);
+        }
+        return null;
+    }
+};
+
+pub const Genattr = struct {
+    id: ?Str = null,
+    class: ?Str = null,
+    style: ?Str = null,
+    title: ?Str = null,
+    events: ?*SEvent = null,
+};
+
 pub const Item = struct {
     next: ?*Item = null,
     anchorid: usize,
+    genattr: ?*Genattr = null,
     state: u32,
     data: Data,
     pub const Data = union(enum) {
@@ -361,6 +405,48 @@ const Builder = struct {
         return item;
     }
 
+    fn metadata(b: *Builder, tok: Token, consumed: bool) !?*Genattr {
+        var attrs = tok.attributes();
+        var gen: Genattr = .{};
+        var tail = &gen.events;
+        const fields = .{ "id", "class", "style", "title" };
+        var seen: [fields.len]bool = @splat(false);
+        attributes: while (attrs.next()) |entry| {
+            const raw = if (consumed) "" else entry.value;
+            if (SEvent.lookup(entry.key)) |kind| {
+                const e = try b.a.create(SEvent);
+                e.* = .{ .type = kind, .script = if (raw.len == 0) null else try html.decode(b.a, raw, b.doc.chset) };
+                tail.* = e;
+                tail = &e.next;
+                continue;
+            }
+            // Repeated events survive, ordinary attributes keep the first
+            // occurrence even when its value is empty.
+            inline for (fields, 0..) |key, i| {
+                if (std.ascii.eqlIgnoreCase(key, entry.key)) {
+                    if (!seen[i] and raw.len != 0) @field(gen, key) = try html.decode(b.a, raw, b.doc.chset);
+                    seen[i] = true;
+                    continue :attributes;
+                }
+            }
+        }
+        if (gen.events == null and std.mem.findScalar(bool, &seen, true) == null) return null;
+        const result = try b.a.create(Genattr);
+        result.* = gen;
+        return result;
+    }
+
+    fn tagged(b: *Builder, tok: Token, data: Item.Data) !*Item {
+        const item = try b.add(data);
+        // ISINDEX first transfers attribute values to its prompt, then
+        // builds the synthetic control from the same, now empty, attributes.
+        item.genattr = try b.metadata(tok, tok.is("isindex"));
+        if (data == .formfield and !tok.is("isindex")) {
+            if (item.genattr) |attrs| data.formfield.events = attrs.events;
+        }
+        return item;
+    }
+
     fn indent(b: *Builder, delta: i32) void {
         const old: i32 = @intCast((b.state & IFindentmask) >> IFindentshift);
         const next: u32 = @intCast(std.math.clamp(old + delta, 0, 255));
@@ -491,13 +577,17 @@ const Builder = struct {
                 if (item.data == .text and std.mem.endsWith(u8, item.data.text.s, " ")) return;
             }
         }
-        _ = try b.add(.{ .text = .{
+        _ = try b.add(b.textData(s));
+    }
+
+    fn textData(b: *Builder, s: Str) Item.Data {
+        return .{ .text = .{
             .s = s,
             .fnt = (b.fonts.getLastOrNull() orelse 0) * 5 + @as(u8, @intCast(std.math.clamp(b.sizes.getLastOrNull() orelse 2, 0, 4))),
             .fg = b.colors.getLastOrNull() orelse b.doc.text,
             .voff = b.offsets.getLastOrNull() orelse 128,
             .ul = b.lines.getLastOrNull() orelse 0,
-        } });
+        } };
     }
 
     fn nbsp(b: *Builder) !void {
@@ -740,7 +830,7 @@ const Builder = struct {
             .hidden => {},
             .select, .textarea => unreachable,
         }
-        _ = try b.add(.{ .formfield = field });
+        _ = try b.tagged(tok, .{ .formfield = field });
     }
 
     fn control(b: *Builder, tok: Token, scan: *html.Scanner) !void {
@@ -774,7 +864,7 @@ const Builder = struct {
             field.cols = number(tok, "cols", 50);
             field.value = try b.pcdata(scan);
         }
-        _ = try b.add(.{ .formfield = field });
+        _ = try b.tagged(tok, .{ .formfield = field });
     }
 
     fn image(b: *Builder, tok: Token) !void {
@@ -807,11 +897,11 @@ const Builder = struct {
         };
         b.doc.images = img;
         if (floating) {
-            _ = try b.add(.{ .float = img });
+            _ = try b.tagged(tok, .{ .float = img });
         } else {
             b.skip_white = false;
             if (img.ismap) b.state |= IFsmap;
-            _ = try b.add(.{ .image = img });
+            _ = try b.tagged(tok, .{ .image = img });
         }
     }
 };
@@ -883,7 +973,7 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             if (name) |dest| {
                 const d = try a.create(DestAnchor);
                 b.serial += 1;
-                d.* = .{ .next = doc.dests, .index = b.serial, .name = dest, .item = try b.add(.{ .spacer = .none }) };
+                d.* = .{ .next = doc.dests, .index = b.serial, .name = dest, .item = try b.tagged(tok, .{ .spacer = .none }) };
                 doc.dests = d;
             }
         } else if (tok.is("blockquote")) {
@@ -906,12 +996,13 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         } else if (open and tok.is("isindex")) {
             b.block(true);
             b.skip_white = false;
-            try b.textItem(try b.attr(tok, "prompt") orelse "Index search terms:");
+            const prompt = try b.add(b.textData(try b.attr(tok, "prompt") orelse "Index search terms:"));
+            prompt.genattr = try b.metadata(tok, false);
             const f = try b.newForm(tok);
             const field = try f.newField(a, .text, "_ISINDEX_");
             field.size = 50;
             field.maxlength = 1000;
-            _ = try b.add(.{ .formfield = field });
+            _ = try b.tagged(tok, .{ .formfield = field });
             b.lineBreak(true);
         } else if (open and tok.is("input")) {
             b.skip_white = false;
@@ -929,7 +1020,7 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         } else if (open and tok.is("hr")) {
             b.block(false);
             const width = Dimen.parse(tok.attribute("width") orelse "");
-            _ = try b.add(.{ .rule = .{
+            _ = try b.tagged(tok, .{ .rule = .{
                 .alignment = alignment(tok, .center),
                 .size = number(tok, "size", 2),
                 .noshade = flag(tok, "noshade") != 0,
@@ -1198,4 +1289,58 @@ test "libhtml preformatted tabs and breaks" {
 test {
     _ = @import("htmlforms_test.zig");
     _ = @import("htmllists_test.zig");
+}
+
+test "libhtml generic attributes remain on the originating item" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<hr id='' id=second title=first title=second class=bar class=baz>" ++
+        "<a name=anchor id=go href=v title=link onclick=handler>text</a>" ++
+        "<img src=x align=left style='s' onclick=one onclick=two>", "", .utf8);
+    defer doc.deinit();
+    const rule = doc.items.?;
+    try t.expect(rule.genattr.?.id == null);
+    try t.expectEqualStrings("bar", rule.genattr.?.class.?);
+    try t.expectEqualStrings("first", rule.genattr.?.title.?);
+    const dest = rule.next.?;
+    try t.expectEqualStrings("go", dest.genattr.?.id.?);
+    try t.expectEqualStrings("link", dest.genattr.?.title.?);
+    try t.expectEqualStrings("handler", dest.genattr.?.events.?.script.?);
+    try t.expect(dest.next.?.genattr == null);
+    const float = dest.next.?.next.?;
+    try t.expectEqualStrings("s", float.genattr.?.style.?);
+    try t.expectEqualStrings("one", float.genattr.?.events.?.script.?);
+    try t.expectEqualStrings("two", float.genattr.?.events.?.next.?.script.?);
+}
+
+test "libhtml passive events preserve source order and share formfield metadata" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<ul id=y><li class=foo>item</ul><img src=x class=c id=i style=t title='x &amp; y' " ++
+        "onclick=one onchange=two onload=three><form><input id=z onclick=first onfocus=second></form>", "", .utf8);
+    defer doc.deinit();
+    const marker = doc.items.?;
+    try t.expect(marker.genattr == null and marker.next.?.genattr == null);
+    const img = marker.next.?.next.?;
+    try t.expectEqualStrings("x & y", img.genattr.?.title.?);
+    var events = img.genattr.?.events;
+    for ([_]SEvent.Kind{ .onclick, .onchange, .onload }, [_]Str{ "one", "two", "three" }) |kind, value| {
+        try t.expectEqual(kind, events.?.type);
+        try t.expectEqualStrings(value, events.?.script.?);
+        events = events.?.next;
+    }
+    try t.expect(events == null);
+    const control = img.next.?;
+    try t.expect(control.genattr.?.events == doc.forms.?.fields.?.events);
+    try t.expectEqual(.onfocus, control.genattr.?.events.?.next.?.type);
+}
+
+test "libhtml isindex prompt consumes attribute values before creating field" {
+    var doc = try parsehtml(std.testing.allocator, "<isindex title=q onclick=hi>", "", .utf8);
+    defer doc.deinit();
+    const prompt = doc.items.?;
+    try std.testing.expectEqualStrings("q", prompt.genattr.?.title.?);
+    try std.testing.expectEqualStrings("hi", prompt.genattr.?.events.?.script.?);
+    const field = prompt.next.?;
+    try std.testing.expect(field.genattr.?.title == null);
+    try std.testing.expect(field.genattr.?.events.?.script == null);
+    try std.testing.expect(field.data.formfield.events == null);
 }
