@@ -240,6 +240,9 @@ const Text = struct {
         while (t.output.items.len != 0 and t.output.items[t.output.items.len - 1] != '\n') _ = t.output.pop();
     }
     fn receive(t: *Text, data: Str) !void {
+        return t.receiveHost(data, null);
+    }
+    fn receiveHost(t: *Text, data: Str, follow_end: ?usize) !void {
         if (data.len != 0) t.keep_thumb = false;
         const boundary = t.output.items.len;
         var inserted_at = boundary;
@@ -352,8 +355,13 @@ const Text = struct {
             t.output.items.len + (t.last_input - boundary)
         else
             @min(t.last_input, t.output.items.len);
+        // wind.c checks qh inclusively after any initial backspaces and
+        // before inserting the new output. Deleting into the visible page
+        // brings qh back into view even if it was initially below it.
+        const follow = if (follow_end) |end| boundary >= t.visible_start and inserted_at <= end else false;
         t.adjustViewport(inserted_at, boundary, t.output.items.len - inserted_at);
         if (t.output.items.len > inserted_at) t.trim(inserted_at, inserted_at);
+        if (follow) t.show = t.output.items.len;
         t.anchor = @min(t.anchor, t.len());
         t.end = @min(t.end, t.len());
     }
@@ -819,7 +827,7 @@ const Grid = struct {
         if (t.show) |q| {
             t.show = null;
             const at = @min(q, t.len());
-            if (!g.visible(at)) {
+            if (!g.visible(t, at)) {
                 // wshow leaves a fifth of the frame for more output,
                 // then advances past wrapped lines until the target fits.
                 const start = t.back(at, 4 * g.rows / 5);
@@ -854,10 +862,10 @@ const Grid = struct {
         }
         g.first = @min(t.top, g.lines.items.len - 1);
     }
-    fn visible(g: *const Grid, at: usize) bool {
-        const lines = g.lines.items;
-        return lines.len != 0 and lines[g.first] <= at and
-            (g.first + g.rows >= lines.len or at < lines[g.first + g.rows]);
+    fn visible(g: *const Grid, t: *const Text, at: usize) bool {
+        // wshow treats the frame end as visible only at transcript EOF.
+        const end = g.frameEnd(t);
+        return g.lines.items[g.first] <= at and (at < end or (at == end and end == t.len()));
     }
     fn hit(g: *Grid, t: *Text, p: d.Point) usize {
         const y = g.first + @as(usize, @intCast(@divTrunc(@max(0, p.y - 1), g.lh)));
@@ -1364,9 +1372,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
             const count = try session.read(&buf);
             if (count == 0) return 0;
             const n = if (windows) count else text.echo.cancel(buf[0..count]);
-            const follow = editor.scroll and grid.visible(text.output.items.len);
-            try text.receive(buf[0..n]);
-            if (follow) text.show = text.output.items.len;
+            try text.receiveHost(buf[0..n], if (editor.scroll) grid.frameEnd(&text) else null);
             if (text.relabel) {
                 try win.label(text.title.items);
                 text.relabel = false;
@@ -1908,6 +1914,32 @@ test "9term wheel down stops at the frame end while wheel up counts lines" {
     try t.expectEqual(1, text.visible_start);
 }
 
+test "9term -s follows a host boundary at the frame end even with pending input" {
+    const t = std.testing;
+    const Case = struct { host: usize, pending: usize = 0, origin: usize = 0, bytes: Str, expected: usize };
+    for ([_]Case{
+        .{ .host = 2, .bytes = "\n", .expected = 0 },
+        .{ .host = 2, .pending = 1, .bytes = "\n", .expected = 1 },
+        .{ .host = 3, .bytes = "\n", .expected = 2 },
+        .{ .host = 3, .pending = 1, .bytes = "\n\n", .expected = 3 },
+        .{ .host = 4, .bytes = "\n\n", .expected = 0 },
+        .{ .host = 4, .bytes = "\x08\n\n", .expected = 3 },
+        .{ .host = 2, .pending = 2, .origin = 3, .bytes = "\n\n", .expected = 5 },
+    }) |case| {
+        var text = Text{ .a = t.allocator, .conpty = false };
+        defer text.deinit();
+        for (0..case.host) |_| try text.receive("\n");
+        for (0..case.pending) |_| try text.insert('\n');
+        var grid = Grid{ .a = t.allocator, .rows = 3, .cols = 10, .tab = 8, .cw = 8, .lh = 15 };
+        defer grid.lines.deinit(t.allocator);
+        text.origin = case.origin;
+        try grid.layout(&text);
+        try text.receiveHost(case.bytes, grid.frameEnd(&text));
+        try grid.layout(&text);
+        try t.expectEqual(case.expected, text.visible_start);
+    }
+}
+
 test "9term only follows visible host output, leaving space after the last row" {
     const t = std.testing;
     var text = Text{ .a = t.allocator };
@@ -1917,22 +1949,22 @@ test "9term only follows visible host output, leaving space after the last row" 
     for (0..150) |_| try text.receive("line 0000\n");
     try grid.layout(&text);
     try t.expectEqual(0, grid.first);
-    try t.expect(!grid.visible(text.output.items.len));
+    try t.expect(!grid.visible(&text, text.output.items.len));
     text.show = text.output.items.len;
     try grid.layout(&text);
     try t.expectEqual(127, grid.first);
-    try t.expect(grid.visible(text.output.items.len));
+    try t.expect(grid.visible(&text, text.output.items.len));
     grid.scrollAt(&text, 150, 440, 2);
     try grid.layout(&text);
     try t.expectEqual(51, grid.first);
-    try t.expect(!grid.visible(text.output.items.len));
+    try t.expect(!grid.visible(&text, text.output.items.len));
     for (0..150) |_| try text.receive("line 0000\n");
     try grid.layout(&text);
     try t.expectEqual(51, grid.first);
     grid.scrollAt(&text, 436, 440, 2);
     try grid.layout(&text);
     try t.expectEqual(299, grid.first);
-    try t.expect(grid.visible(text.output.items.len));
+    try t.expect(grid.visible(&text, text.output.items.len));
 }
 
 test "9term cuts preserve the visible rune or pin the viewport to the deletion" {
