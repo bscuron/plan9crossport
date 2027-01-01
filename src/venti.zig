@@ -585,8 +585,14 @@ const Io = std.Io;
 pub const Version = enum { v02, v04 };
 
 pub fn negotiate(in: *Io.Reader, out: *Io.Writer) !Version {
-    try out.writeAll("venti-04:02-libventi\n");
+    return negotiateVersion(in, out, null);
+}
+
+fn negotiateVersion(in: *Io.Reader, out: *Io.Writer, conn: ?*const VtConn) !Version {
+    const greeting = "venti-04:02-libventi\n";
+    try out.writeAll(greeting);
     try out.flush();
+    if (conn) |z| vtdebug(z, "version string out: %s", &.{.{ .str = greeting }});
     // vtreadversion reserves room for both the newline and a trailing NUL.
     const prefix = "venti-";
     var line: [1024]u8 = undefined;
@@ -597,6 +603,7 @@ pub fn negotiate(in: *Io.Reader, out: *Io.Writer) !Version {
         if (c < ' ' or c > 0x7f or (n < prefix.len and prefix[n] != c)) return error.InvalidVersion;
         line[n] = c;
     } else return error.InvalidVersion;
+    if (conn) |z| vtdebug(z, "version string in: %s", &.{.{ .str = line[0..n] }});
     if (n < prefix.len) return error.InvalidVersion;
     var versions = mem.tokenizeAny(u8, line[prefix.len..n], ":-");
     while (versions.next()) |v| {
@@ -628,6 +635,8 @@ pub const VtConn = struct {
     reason: [1024]u8 = undefined,
     reason_len: usize = 0,
     debug: bool = false,
+    debug_writer: ?*Io.Writer = null,
+    debug_registry: ?*const @import("format.zig").Registry = null,
 
     pub fn setUid(z: *VtConn, uid: ?Str) !void {
         const name = mem.sliceTo(uid orelse "", 0);
@@ -655,10 +664,27 @@ pub fn vtreconn(z: *VtConn, in: *Io.Reader, out: *Io.Writer) void {
     z.sid_len = 0;
 }
 
+/// As in libventi, debug output defaults to stderr and failures must not
+/// interfere with the protocol. Alternate writers are flushed by the caller.
+pub fn vtdebug(z: *const VtConn, pattern: Str, args: []const @import("format.zig").Arg) void {
+    if (!z.debug) return;
+    const fmt = @import("format.zig");
+    var threaded: Io.Threaded = .init_single_threaded;
+    var buf: [256]u8 = undefined;
+    var file = fmt.fmtfdinit(threaded.io(), .stderr(), &buf);
+    const out = z.debug_writer orelse &file.out;
+    if (z.debug_registry) |reg| {
+        reg.print(out, pattern, args) catch return;
+    } else {
+        fmt.fmtprint(out, pattern, args) catch return;
+    }
+    if (z.debug_writer == null) _ = fmt.fmtfdflush(&file) catch return;
+}
+
 pub fn vtversion(z: *VtConn) !void {
     if (z.state != .alloc) return error.BadSessionState;
     errdefer z.state = .closed;
-    z.version = try negotiate(z.in, z.out);
+    z.version = try negotiateVersion(z.in, z.out, z);
     z.state = .connected;
 }
 
@@ -695,7 +721,7 @@ pub fn vtsrvhello(z: *VtConn, a: Alloc) !void {
     const n = wire.len;
     var call = try vtfcallunpack(&wire);
     defer vtfcallclear(&call);
-    if (z.debug) std.debug.print("venti: request {d} tag {d}, {d} bytes\n", .{ @backingInt(call.msgtype), call.tag, n - 2 });
+    vtdebug(z, "venti: request %ud tag %ud, %ud bytes\n", &.{ .{ .uint = @backingInt(call.msgtype) }, .{ .uint = call.tag }, .{ .uint = n - 2 } });
     if (call.msgtype != .Thello or call.tag != 0) return error.InvalidHello;
     if (!mem.eql(u8, call.version.?, if (z.version == .v02) "02" else "04")) return error.InvalidVersion;
     try z.setUid(call.uid);
@@ -742,7 +768,7 @@ pub fn vtgetreq(z: *VtConn, a: Alloc, max_packet: usize) !?VtReq {
             error.BadPacketSize, error.BadPacket, error.UnknownPacketType => continue,
             else => return err,
         };
-        if (z.debug) std.debug.print("venti: request {d} tag {d}, {d} bytes\n", .{ @backingInt(tx.msgtype), tx.tag, n - 2 });
+        vtdebug(z, "venti: request %ud tag %ud, %ud bytes\n", &.{ .{ .uint = @backingInt(tx.msgtype) }, .{ .uint = tx.tag }, .{ .uint = n - 2 } });
         if (tx.msgtype == .Tgoodbye) {
             vtfcallclear(&tx);
             vthangup(z);
@@ -1815,4 +1841,30 @@ test "Venti packet strings preserve counted data and consume the length on error
     try p.prefix("\x00\x02");
     try t.expectError(error.OutOfMemory, vtgetstring(&p, .failing));
     try t.expectEqual(2, p.len);
+}
+
+test "Venti debug diagnostics follow version exchange and do not disrupt transport" {
+    const t = std.testing;
+    var in = Io.Reader.fixed("venti-02-peer\n");
+    var bytes: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&bytes);
+    var trace: [128]u8 = undefined;
+    var debug = Io.Writer.fixed(&trace);
+    var conn = vtconn(&in, &out);
+    conn.debug_writer = &debug;
+    vtdebug(&conn, "silent", &.{});
+    try t.expectEqual(0, debug.buffered().len);
+    var reg: @import("format.zig").Registry = .{};
+    try reg.installHandler('V', vtscorefmt);
+    conn.debug_registry = &reg;
+    conn.debug = true;
+    try vtversion(&conn);
+    vtdebug(&conn, " %V", &.{.{ .score = null }});
+    try t.expectEqualStrings("version string out: venti-04:02-libventi\nversion string in: venti-02-peer *", debug.buffered());
+    try t.expectEqualStrings("venti-04:02-libventi\n", out.buffered());
+    debug = Io.Writer.fixed(&.{});
+    in = Io.Reader.fixed("venti-04\n");
+    vtreconn(&conn, &in, &out);
+    try vtversion(&conn);
+    try t.expectEqual(Version.v04, conn.version);
 }
