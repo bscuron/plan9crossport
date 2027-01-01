@@ -971,7 +971,7 @@ const Manager = struct {
         c.state = .mapped;
     }
     fn picking(m: *Manager) bool {
-        return m.select != null or ui.sweeping() or (m.drag != null and m.drag.?.down == 0x204);
+        return m.select != null or ui.sweeping() or m.drag != null;
     }
     fn grabbingPick(m: *Manager) bool {
         return m.pick_hook != null and (m.picking() or ui.draining());
@@ -1076,14 +1076,19 @@ const Manager = struct {
             captureForeground(host);
             _ = SetCapture(host);
         }
-        // A border Move starts with a native press. Leave its button
+        // Border gestures start with a native press. Leave their button
         // releases to capture, but keep wheel ticks from being routed
         // to the foreground client during the drag or a cancelled chord.
-        if (!resize and m.pick_hook == null) {
+        if (m.pick_hook == null) {
             m.grabPick(host);
             if (m.pick_hook != null) {
                 m.wheel_only = true;
-                m.pick_buttons = 2;
+                m.pick_buttons = switch (down) {
+                    0x201 => 1,
+                    0x204 => 2,
+                    0x207 => 16,
+                    else => unreachable,
+                };
             }
         } else _ = SetTimer(host, 2, 16, null);
         if (!resize) ui.grabPointer(host, .box) else m.drag.?.pointer();
@@ -1259,6 +1264,9 @@ const Manager = struct {
     fn cancel(m: *Manager) void {
         const drag = m.drag;
         m.endGesture();
+        m.restoreDrag(drag);
+    }
+    fn restoreDrag(m: *Manager, drag: ?Drag) void {
         if (!m.live_resize) return;
         const d = drag orelse return;
         if (d.down == 0x204) return;
@@ -1358,11 +1366,14 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
     }
     // selectwin, sweep and sweepdrag cancel on any other button.
     // Like ungrab, swallow the rest of a chord until all buttons are up.
-    if (m.picking() and msg >= 0x201 and msg <= 0x20e and msg != 0x204 and msg != 0x205) {
+    const down = if (m.drag) |d| d.down else 0x204;
+    if (m.picking() and msg >= 0x201 and msg <= 0x20e and msg != down and msg != down + 1) {
+        const drag = m.drag;
         m.select = null;
         m.picked = null;
         m.drag = null;
         ui.cancelButtons(hwnd, w);
+        m.restoreDrag(drag);
         return 0;
     }
     if (m.track(hwnd, msg, w, l)) return 0;

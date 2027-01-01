@@ -857,11 +857,12 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8) !void {
     if (!red) return error.MissingRedOutline;
     std.debug.print("two-stage Reshape over foreign child controls passed\n", .{});
 
-    // Like the X11 move-chord probe, release button 3 first and scroll
-    // over a foreign control while the cancelling button is still down.
-    const Move = enum { menu, missed, border };
-    for ([_]Move{ .menu, .missed, .border }) |start| {
-        if (start == .border) {
+    // A wheel tick cancels a button 1 pull. For button 2 pulls and
+    // button 3 Moves, cancel with button 1 and scroll while it stays down.
+    const Gesture = enum { menu, missed, border, left_pull, middle_pull };
+    for ([_]Gesture{ .menu, .missed, .border, .left_pull, .middle_pull }) |start| {
+        const on_border = start != .menu and start != .missed;
+        if (on_border) {
             const edge = WindowFromPoint(.{ .x = 162, .y = 310 }) orelse return error.MissingEdge;
             var pid_edge: u32 = 0;
             _ = GetWindowThreadProcessId(edge, &pid_edge);
@@ -871,22 +872,29 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8) !void {
             try beginPick(manager_pid, host, top[1], buttons[0], 2);
             if (start == .missed) try moveTo(host, 610, 140);
         }
-        mouse_event(8, 0, 0, 0, 0);
+        const down: u32 = switch (start) {
+            .left_pull => 2,
+            .middle_pull => 0x20,
+            else => 8,
+        };
+        mouse_event(down, 0, 0, 0, 0);
         Sleep(120);
         if (SetCursorPos(310, 315) == 0) {
-            mouse_event(16, 0, 0, 0, 0);
+            mouse_event(down << 1, 0, 0, 0, 0);
             return error.CursorMove;
         }
         Sleep(100);
-        mouse_event(2, 0, 0, 0, 0);
-        mouse_event(16, 0, 0, 0, 0);
+        if (start != .left_pull) {
+            mouse_event(2, 0, 0, 0, 0);
+            mouse_event(down << 1, 0, 0, 0, 0);
+        }
         {
             defer mouse_event(4, 0, 0, 0, 0);
-            if (start == .border) {
+            if (on_border) {
                 // Wheel input follows the foreground queue even when
                 // native capture owns the remaining button release.
                 if (PostMessageW(top[1], activate_helper, manager_pid, 0) == 0) return error.HelperActivation;
-                try expectFocus(top[1], "foreign foreground during Move chord");
+                try expectFocus(top[1], "foreign foreground during border gesture");
             }
             try moveTo(buttons[1], 920, 420);
             mouse_event(0x800, 0, 0, @bitCast(@as(i32, -120)), 0);
@@ -894,8 +902,8 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8) !void {
         }
         Sleep(150);
         if (GetPropW(top[1], leaked_button) != null) {
-            std.debug.print("Move chord leaked after {s} pick\n", .{@tagName(start)});
-            return error.MoveChordLeaked;
+            std.debug.print("Button input leaked during {s}\n", .{@tagName(start)});
+            return error.GestureLeaked;
         }
         try expectBox(top[0], .{ .left = 164, .top = 244, .right = 916, .bottom = 416 });
         try expectBox(top[1], before[1]);
