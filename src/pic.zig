@@ -7,6 +7,7 @@ const mapping = @import("pic/trace.zig");
 const Context = struct {
     program: Str = "pic",
     history: mapping.History = .{},
+    warnings: u8 = 0,
     io: Io,
     a: std.mem.Allocator,
     out: *Io.Writer,
@@ -16,7 +17,7 @@ const Context = struct {
     variables: layout.Variables = .{},
     previous: layout.Previous = .{},
     macros: @import("pic/expand.zig").Definitions = .{},
-    fn diagnose(c: *Context, file: Str, line: usize, rest: ?Str, err: ?anyerror, comptime fmt: Str, args: anytype) !void {
+    fn report(c: *Context, file: Str, line: usize, rest: ?Str, err: ?anyerror, comptime fmt: Str, args: anytype) !void {
         try c.out.flush();
         std.debug.print("{s}: ", .{c.program});
         std.debug.print(fmt, args);
@@ -26,6 +27,9 @@ const Context = struct {
         }
         if (c.tex) std.debug.print(" near line {d}, file {s}\n", .{ line -| 1, file }) else std.debug.print(" near {s}:{d}\n", .{ file, line });
         c.history.context(rest);
+    }
+    fn diagnose(c: *Context, file: Str, line: usize, rest: ?Str, err: ?anyerror, comptime fmt: Str, args: anytype) !void {
+        try c.report(file, line, rest, err, fmt, args);
         return error.PictureFailed;
     }
 
@@ -35,7 +39,7 @@ const Context = struct {
         if (!c.svg and !c.tex) try c.out.print(".lf 1 {s}\n", .{name});
         var rest = source;
         var n: usize = 0;
-        while (rest.len > 0) {
+        document: while (rest.len > 0) {
             const start = rest;
             const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
             const line = rest[0..end];
@@ -76,6 +80,7 @@ const Context = struct {
             }
             const eof = count == body.len;
             if (eof) count = if (std.mem.findScalarLast(u8, body, '\n')) |i| i + 1 else 0;
+            const history = c.history;
             var trace = mapping.Trace{ .history = &c.history };
             c.macros.trace = &trace;
             defer c.macros.trace = null;
@@ -83,7 +88,45 @@ const Context = struct {
             var l = layout.Lexer{ .rest = expanded };
             const directives = !c.svg and !c.tex;
             var drawing = layout.Layout{ .tex = c.tex, .previous = c.previous, .a = c.a, .vars = &c.variables, .io = c.io, .out = c.out, .source_trace = if (directives) &trace else null, .expanded = expanded };
-            try drawing.parse(&l, 0);
+            while (true) {
+                drawing.parse(&l, 0) catch |err| {
+                    if (err != error.PictureWarning) return err;
+                    c.previous = drawing.previous;
+                    // circgen warns after reading the statement terminator.
+                    // eprint consumes the rest of that physical input line,
+                    // then the injected .PE returns control to the roff reader.
+                    _ = l.take();
+                    // Locate the terminator itself, before any return from copy.
+                    const consumed = expanded.len - l.rest.len;
+                    var offset = consumed -| 1;
+                    if (directives) try trace.emit(c.out, offset);
+                    const change = trace.locate(&offset);
+                    const origin = if (change) |event| event.origin else mapping.Origin{ .file = name, .first = first, .input = body };
+                    offset = @min(offset + @as(usize, @intFromBool(consumed > 0)), origin.input.len);
+                    const prefix = origin.input[0..offset];
+                    const at = origin.first + std.mem.countScalar(u8, prefix, '\n');
+                    const tail = if (origin.resume_at != null) origin.input[offset..] else body[offset..];
+                    c.history = history;
+                    if (origin.resume_at) |pos| c.history.add(body[0..pos]);
+                    c.history.add(prefix);
+                    try c.report(origin.file, at, tail, null, "{s}", .{drawing.warning.?});
+                    c.history = .{};
+                    c.history.add("\n.PE\n");
+                    c.warnings +|= 1;
+                    const skip = @min(std.mem.sliceTo(tail, '\n').len + 1, tail.len, 199);
+                    if (origin.resume_at != null) {
+                        // .PE in a copied file is ignored. Keep parsing the
+                        // remaining statements, including print and .lf.
+                        l.rest = l.rest[@min(skip, l.rest.len)..];
+                        continue;
+                    }
+                    n = at -| 1;
+                    rest = tail[skip..];
+                    if (directives) try c.out.print(".lf {d}\n", .{at});
+                    continue :document;
+                };
+                break;
+            }
             c.previous = drawing.previous;
             if (directives) try trace.emit(c.out, expanded.len);
             if (trace.failure) |failure| {
@@ -96,7 +139,7 @@ const Context = struct {
             }
             c.history.add(body[count .. body.len - rest.len]);
             if (eof) return c.diagnose(name, first + std.mem.countScalar(u8, body, '\n'), "", null, "end of file inside .PS/.PE", .{});
-            if (drawing.objects.items.len != 0) {
+            if (drawing.warning == null and drawing.objects.items.len != 0) {
                 if (c.tex) {
                     try @import("pic/tpic.zig").render(c.out, &drawing, line[3..], &c.pen);
                 } else {
@@ -145,7 +188,7 @@ pub fn run(io: Io, gpa: std.mem.Allocator, program: Str, args: []const [:0]const
         var in = Io.File.stdin().readerStreaming(io, &buf);
         c.process(try in.interface.allocRemaining(a, .unlimited), "-", 0) catch |err| return if (err == error.PictureFailed) 1 else err;
     }
-    return 0;
+    return c.warnings;
 }
 test "svgpic scales and labels" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

@@ -274,6 +274,7 @@ pub const Previous = struct {
 };
 pub const Layout = struct {
     previous: Previous = .{},
+    warning: ?Str = null,
     out: ?*std.Io.Writer = null,
     source_trace: ?*@import("trace.zig").Trace = null,
     expanded: Str = "",
@@ -687,7 +688,7 @@ pub const Layout = struct {
                     height_set = true;
                 } else if (kind == .circle) radius = num / 2 else size.x = num;
             } else if (eq(w, "rad") or eq(w, "radius") or eq(w, "diam") or eq(w, "diameter")) {
-                radius = try self.value(l, 1);
+                radius = try self.optional(l, 0);
                 if (w[0] == 'd') radius /= 2;
                 if (kind == .ellipse) o.size.x = radius * 2;
             } else if (eq(w, "at") or eq(w, "from")) {
@@ -825,6 +826,11 @@ pub const Layout = struct {
                 .circle => self.previous.circle = o.size,
                 .ellipse => self.previous.ellipse = o.size,
                 else => {},
+            }
+            if ((kind == .circle or kind == .ellipse) and (o.size.x <= 0 or o.size.y <= 0)) {
+                const r = @min(o.size.x, o.size.y) / 2;
+                self.warning = try std.fmt.allocPrint(self.a, "{s} has invalid radius {s}\n", .{ @tagName(kind), try self.formatted("%g", r) });
+                return error.PictureWarning;
             }
             const half = P{ .x = o.size.x * self.dir.x / 2, .y = o.size.y * self.dir.y / 2 };
             o.center = at orelse self.pos.add(half);
