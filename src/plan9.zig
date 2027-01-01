@@ -16,6 +16,7 @@ pub const ndb = @import("ndb.zig");
 pub const regexp = @import("regexp.zig");
 pub const quote = @import("quote.zig");
 pub const fields = @import("fields.zig");
+pub const encoding = @import("encoding.zig");
 pub const bio = @import("bio.zig");
 pub const string = @import("string.zig");
 pub const memdraw = @import("memdraw.zig");
@@ -95,6 +96,7 @@ test {
     _ = memlayer;
     _ = quote;
     _ = fields;
+    _ = encoding;
     _ = bio;
     _ = string;
     _ = regexp;

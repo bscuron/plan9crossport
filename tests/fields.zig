@@ -83,3 +83,30 @@ test "lib9 comparisons, substring positions and byte copies" {
         }
     }
 }
+
+extern fn enc16([*]u8, c_int, [*]const u8, c_int) c_int;
+extern fn enc32([*]u8, c_int, [*]const u8, c_int) c_int;
+extern fn enc64([*]u8, c_int, [*]const u8, c_int) c_int;
+extern fn dec16([*]u8, c_int, [*]const u8, c_int) c_int;
+extern fn dec32([*]u8, c_int, [*]const u8, c_int) c_int;
+extern fn dec64([*]u8, c_int, [*]const u8, c_int) c_int;
+
+test "lib9 binary conversions at every output boundary" {
+    inline for (.{ enc16, enc32, enc64, dec16, dec32, dec64 }, .{ "enc16", "enc32", "enc64", "dec16", "dec32", "dec64" }) |reference, name| {
+        for ([_][]const u8{ "\xff\xb3\x82\x7f\xce\xab\xc0\xde\xff\xff", "z2q34tvrbs78xp9j", "Ab+! /cd==ef0Zf7" }) |input| {
+            for (0..input.len + 1) |n| {
+                for (1..36) |limit| {
+                    if (comptime reference == dec32) {
+                        if (limit < n * 5 / 8) continue;
+                    }
+                    var expected: [36]u8 = @splat(0xab);
+                    var got = expected;
+                    const count = reference(&expected, @intCast(limit), input.ptr, @intCast(n));
+                    const written: ?usize = @field(p9.encoding, name)(got[0..limit], input[0..n]);
+                    try t.expectEqual(count, if (written) |w| @as(c_int, @intCast(w)) else -1);
+                    try t.expectEqualSlices(u8, &expected, &got);
+                }
+            }
+        }
+    }
+}
