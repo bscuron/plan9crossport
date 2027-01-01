@@ -97,3 +97,19 @@ do
     test ! -e '[1=2]'
     cmp ref out && cmp ref.err out.err && cmp ref.log log || { echo "$script"; exit 1; }
 done
+
+# rc uses the external echo even without a redirect in the rc script.
+script="x=(a b); fn show { echo \$1^'!' }; for(i in \$x) show \$i; if (~ \$2 b*) echo \$#x \$x(2) 'it''s'"
+PATH="$PLAN9/bin:$PATH" "$PLAN9/bin/rc" -c "$script" a bee >ref
+"$bin/rc" -c "$script" a bee >out
+cmp ref out
+
+# A read-only stdout must yield echo's diagnostic and successful exit.
+# Exercise installed aliases and a standalone 9 without sibling commands.
+PATH="$PLAN9/bin:$PATH" "$PLAN9/bin/rc" -c 'echo hello' 1<both 2>ref.err
+grep -q '^echo: write error:' ref.err
+"$bin/rc" -c 'echo hello' 1<both 2>out.err
+cmp ref.err out.err
+cp "$bin/9" ./9
+./9 rc -c 'echo hello' 1<both 2>out.err
+cmp ref.err out.err
