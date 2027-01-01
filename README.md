@@ -18,6 +18,11 @@ Acme rc helpers, hyphenation data, and lex and yacc templates. The word
 list, units database and fortunes are also built into the executable.
 Set `PLAN9` to use data from another installation.
 
+The original book indexing examples are in `lib/index/`. The historical
+`ix.macro` and `ix.test` use an older record format. For `make.index`,
+supply a page number, a tab, then `IX ` and the term. Run it in a working
+directory where it can replace its intermediate files.
+
 Set `PLAN9_DISPLAY=x11` for local 24-bit X11 windows,
 `PLAN9_DISPLAY=cocoa` for native macOS AppKit windows, or
 `PLAN9_DISPLAY=win32` for native Win32 windows. This enables interactive

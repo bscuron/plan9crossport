@@ -11,6 +11,10 @@ if [ -z "$ext" ]; then
     test "$("$prefix/bin/echo" hello)" = hello
     test "$("$prefix/bin/9" echo hello)" = hello
 fi
-for file in src/data/* src/amspell src/brspell src/troff/hyphen.tex; do
+for file in src/data/* src/data/index/*; do
+    test -f "$file" || continue
+    cmp "$file" "$prefix/lib/${file#src/data/}"
+done
+for file in src/amspell src/brspell src/troff/hyphen.tex; do
     cmp "$file" "$prefix/lib/${file##*/}"
 done
