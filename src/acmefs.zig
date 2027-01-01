@@ -3342,7 +3342,7 @@ const View = struct {
     lookup_owner: ?u32 = null,
     // exec.c Snarf redirects argtext without changing seltext. Resolve
     // its live selection only when button 1 joins an Execute sweep.
-    snarf_source: ?struct { id: u32, tag: bool } = null,
+    snarf_source: ?union(enum) { body: u32, tag: u32, header: usize, closed } = null,
     selection_owner: ?u32 = null,
     selection_tag: bool = false,
     selection_header: ?usize = null,
@@ -3388,14 +3388,20 @@ const View = struct {
         header: ?usize,
 
         fn capture(v: *View) ?Argument {
-            if (v.snarf_source) |src| return captureWindow(v, src.id, src.tag);
-            if (v.selection_header) |i| {
-                const state = &v.host.headers[i];
-                return .{ .id = 0, .dot = state.dot, .generation = std.hash.Wyhash.hash(0, state.contents(i)), .tag = true, .header = i };
-            }
+            if (v.snarf_source) |src| return switch (src) {
+                .body => |id| captureWindow(v, id, false),
+                .tag => |id| captureWindow(v, id, true),
+                .header => |i| captureHeader(v, i),
+                .closed => null,
+            };
+            if (v.selection_header) |i| return captureHeader(v, i);
             // textselect2 supplies argtext only after an argument
             // selection. The executing window is not a default argument.
             return captureWindow(v, v.selection_owner orelse return null, v.selection_tag);
+        }
+        fn captureHeader(v: *View, i: usize) Argument {
+            const state = &v.host.headers[i];
+            return .{ .id = 0, .dot = state.dot, .generation = std.hash.Wyhash.hash(0, state.contents(i)), .tag = true, .header = i };
         }
         fn captureWindow(v: *View, id: u32, in_tag: bool) ?Argument {
             const w = v.host.get(id) orelse return null;
@@ -4387,21 +4393,15 @@ const View = struct {
             if (data.len == 0) return;
             try v.paste(w, where, data, marked);
             w.dot.start = where.start;
-            // exec.c paste selects the inserted text without changing
-            // seltext. A later command still uses the last B1 selection.
-            if (!command) {
-                v.lookup_owner = null;
-                v.selection_owner = w.id;
-                v.selection_tag = false;
-                v.selection_header = null;
-            }
+            // paste changes dot, not seltext or argtext. A B1 chord
+            // updates those separately in mouseChord.
         } else {
             if (where.start == where.end) return;
             v.clip.write(v.host.a, w.doc.body.items[where.start..where.end]) catch |err| {
                 std.debug.print("acme: Snarf: {s}\n", .{@errorName(err)});
                 return;
             };
-            if (op == .snarf) v.snarf_source = .{ .id = w.id, .tag = false };
+            if (op == .snarf) v.snarf_source = .{ .body = w.id };
             if (op == .cut) {
                 if (marked) try w.replace(v.host, where, "") else try w.editFrom(v.host, where, "", v.host.event_origin);
             }
@@ -4420,7 +4420,7 @@ const View = struct {
         if (dot.start == dot.end) return;
         try v.clip.write(v.host.a, w.tag.items[dot.start..dot.end]);
         if (!cut) {
-            v.snarf_source = .{ .id = w.id, .tag = true };
+            v.snarf_source = .{ .tag = w.id };
             return;
         }
         _ = v.commandMark();
@@ -4432,7 +4432,7 @@ const View = struct {
         const body = w.doc.body.items;
         if (w.dot.start != w.dot.end) {
             try v.clip.write(a, body[w.dot.start..w.dot.end]);
-            v.snarf_source = .{ .id = w.id, .tag = false };
+            v.snarf_source = .{ .body = w.id };
         }
         const text = try v.clip.read(a);
         const marked = v.commandMark();
@@ -4618,6 +4618,11 @@ const View = struct {
                 v.selection_owner = null;
                 v.selection_tag = false;
             } else if (i > column + 1) v.selection_header = i - 1;
+        }
+        if (v.snarf_source) |src| {
+            if (src == .header and src.header >= column + 1) {
+                v.snarf_source = if (src.header == column + 1) .closed else .{ .header = src.header - 1 };
+            }
         }
         v.columns[end] = 0;
         v.widths[end] = 1000;
@@ -6171,7 +6176,7 @@ const View = struct {
                     3, 24, 0xf100 + 'c', 0xf100 + 'x' => {
                         v.clip.write(v.host.a, text[selection.start..selection.end]) catch return;
                         if (k == 3 or k == 0xf100 + 'c') {
-                            v.snarf_source = if (v.header == null) .{ .id = w.?.id, .tag = true } else null;
+                            v.snarf_source = if (v.header) |i| .{ .header = i } else .{ .tag = w.?.id };
                             return;
                         }
                         return v.changeEntry(w, selection.start, selection.end, "");
@@ -6622,10 +6627,8 @@ const View = struct {
                 };
                 if (k == 27) {
                     dot.* = .{ .start = @min(t.anchor, caret), .end = @max(t.anchor, caret) };
-                    v.lookup_owner = null;
-                    v.selection_owner = id;
-                    v.selection_tag = v.tagging;
-                    v.selection_header = v.header;
+                    // Escape selects the typed run in its own Text.
+                    // Only a mouse selection sets seltext and argtext.
                     if (!v.tagging) {
                         const w = owner.?;
                         w.last_input = w.dot.start;
@@ -7027,6 +7030,9 @@ const View = struct {
             v.selected = mapping[v.selected];
             if (v.selection_header) |i| {
                 if (i != 0) v.selection_header = mapping[i - 1] + 1;
+            }
+            if (v.snarf_source) |*src| {
+                if (src.* == .header and src.header != 0) src.header = mapping[src.header - 1] + 1;
             }
             if (v.client_column) |i| v.client_column = mapping[i];
         } else {
@@ -14946,6 +14952,50 @@ test "Acme overtyping a chord paste separates the cut on the second key" {
     try t.expectEqualStrings("", w.doc.body.items);
     try v.key(26);
     try t.expectEqualStrings("αβ", w.doc.body.items[w.dot.start..w.dot.end]);
+}
+
+test "Acme keyboard paste and Escape preserve the mouse target while Copy changes the chord argument" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 2400, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    defer v.clip.deinit(a);
+    const source = try v.newWindow();
+    try source.doc.body.appendSlice(a, "mouse");
+    source.dot = .{ .start = 0, .end = 5 };
+    v.selection_owner = source.id;
+    const other = try v.newWindow();
+    try v.clip.write(a, "pasted");
+    try v.typeKey(0xf100 + 'v');
+    try t.expectEqualStrings("pasted", other.doc.body.items[other.dot.start..other.dot.end]);
+    try t.expectEqual(source.id, View.Argument.capture(&v).?.id);
+    try v.typeKey('λ');
+    try v.typeKey(27);
+    try t.expectEqualStrings("λ", other.doc.body.items[other.dot.start..other.dot.end]);
+    try t.expectEqual(source.id, View.Argument.capture(&v).?.id);
+    try v.typeKey(0xf100 + 'c');
+    try t.expectEqual(other.id, View.Argument.capture(&v).?.id);
+
+    v.addColumn();
+    v.addColumn();
+    try h.headers[2].init(a, "New Paste");
+    h.headers[2].dot = .{ .start = 4, .end = 9 };
+    v.focusHeader(2);
+    try v.typeKey(0xf100 + 'c');
+    try t.expectEqualStrings("Paste", try v.clip.read(a));
+    v.dragColumn(1, 2200);
+    try t.expectEqual(3, View.Argument.capture(&v).?.header.?);
+    try v.deleteColumn(1);
+    try t.expectEqual(2, View.Argument.capture(&v).?.header.?);
+    try v.deleteColumn(1);
+    try t.expect(View.Argument.capture(&v) == null);
+    try v.headerCommand(0, "Snarf", null);
+    try t.expectEqualStrings("mouse", try v.clip.read(a));
 }
 
 test "Acme overtyping snarfs, Paste selects, Backspace and Escape cut" {
