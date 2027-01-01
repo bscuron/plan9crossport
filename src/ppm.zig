@@ -419,7 +419,7 @@ const Input = struct {
                 self.failed((mem.ReadDiagnostic{}).previous);
                 return null;
             },
-            .bmp => try @import("bmp.zig").read(self.a, data, self.opt),
+            .bmp => try @import("bmp.zig").readCommand(self.a, data, self.opt),
             .gif => @import("gif.zig").read(self.a, data, self.opt, if (self.output) self.path() else null) catch |err| {
                 try self.gifFailure(data, err);
                 return null;
