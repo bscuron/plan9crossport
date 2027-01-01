@@ -145,3 +145,45 @@ for sep in ("�", b"\xff", b"\xe2\x82"):
     for field in ("1,1", "2,2", "2,2f"):
         check("-v", "-u", "-t", sep, "-k" + field,
               data=b"a\xffz\nb\x80a\nc\xef\xbf\xbdx\nd\xe2p\n")
+
+if os.name == "posix":
+    import resource
+    import signal
+
+    with tempfile.TemporaryDirectory() as tmp:
+        for name in (b"absent\xff", b"absent\x80z"):
+            check(name, cwd=tmp)
+            check("-o", name + b"/out", cwd=tmp)
+
+        def check_write(limit, data, *options):
+            def restrict_output():
+                signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+                resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
+            def run(*command):
+                with tempfile.TemporaryFile(dir=tmp) as dest:
+                    p = subprocess.run([*command, *options], input=data, cwd=tmp,
+                                       stdout=dest, stderr=subprocess.PIPE, timeout=15,
+                                       preexec_fn=restrict_output)
+                    dest.seek(0)
+                    output = dest.read()
+                    if "-o" in options:
+                        path = Path(tmp, "out")
+                        output += path.read_bytes()
+                        path.unlink()
+                    return p.returncode, output, p.stderr
+
+            expected = run(reference)
+            for cmd in ((nine, "sort"), (nine.with_name("sort"),)):
+                actual = run(*cmd)
+                assert actual == expected, (cmd, options, limit, len(data), actual[0], actual[2])
+
+        # Bterm silently ignores the last short write, even for an
+        # exactly full block. The next byte forces Bwrite to check it.
+        for size in (8191, 8192, 8193, 16384, 16385):
+            for limit in (12, 8192):
+                data = b"a" * (size - 1) + b"\n"
+                check_write(limit, data)
+                check_write(limit, data, "-o", "out")
+        check_write(10, b"z\n" * 4097)
+        assert not list(Path(tmp).iterdir())
