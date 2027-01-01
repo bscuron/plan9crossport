@@ -8,10 +8,10 @@ reference = Path(os.environ.get("PLAN9", "../plan9port")).resolve()
 man = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute().with_name("man")
 
 
-def check(spec, text, before="", *, block=True):
+def check(spec, text, before="", *, block=True, after=""):
     rows = f"T{{\n{text}\nT}}" if block else text
     source = (f".TH BLOCK 1\n.SH TABLE\n{before}.TS\n{spec}.\n"
-              f"{rows}\n.TE\n.SH END\n").encode()
+              f"{rows}\n.TE\n{after}.SH END\n").encode()
     page.write_bytes(source)
 
     def run(program, *args, data=None, root=reference):
@@ -86,3 +86,11 @@ with tempfile.TemporaryDirectory() as tmp:
                      "T{\nleft\nT}\tT{\nright\nT}", "a\tb\nT{\nleft\nT}\tright\n_\nx\ty",
                      "T{\nleft\n.br\na\nT}\tT{\nright\nT}", "T{\nleft\nT}\t_\nx\ty"):
             check(spec, rows, block=False)
+
+    # Rounding a centered diversion affects later fields, rows and borders,
+    # but the saved indentation is restored after the table.
+    for spec in ("c l", "c c", "c r", "r c", "n c", "c|c", "box; c c", "allbox; c r"):
+        for width in (5, 6):
+            pair = "T{\na\nT}\tT{\nb\nT}\nx\ty"
+            word = "a" * width
+            check(spec, f"{word}\t{word}\n{pair}\n{pair}\n{pair}", block=False, after="After\n")

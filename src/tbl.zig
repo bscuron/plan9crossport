@@ -587,7 +587,7 @@ const Table = struct {
 
     // tbl prints ordinary fields first. Return to the row mark before
     // drawing each diversion and resume below the tallest one.
-    fn terminalBlocks(t: *Table, row: Row, columns: anytype) !usize {
+    fn terminalBlocks(t: *Table, row: Row, columns: anytype, lost_indent: *usize) !usize {
         var previous: usize = 1;
         var tallest: usize = 1;
         for (row.cells, 0..) |cell, i| {
@@ -615,6 +615,15 @@ const Table = struct {
                 previous += 1;
             }
             tallest = @max(tallest, previous);
+            // nroff rounds both .in +offset and .in -offset down at
+            // half a column. Each such pair loses one column until .TE.
+            // Reapply the cumulative change from the saved indent so
+            // that .in can restore it even after clamping at zero.
+            if (any("cn", cell.fmt.kind) and gap % 2 != 0) {
+                if (lost_indent.* != 0) try t.out.writeAll(".in\n");
+                lost_indent.* += 1;
+                try t.out.print(".in -{d}n\n", .{lost_indent.*});
+            }
         }
         if (previous < tallest) try t.out.print(".sp {d}\n", .{tallest - previous});
         return tallest - 1;
@@ -730,6 +739,7 @@ const Table = struct {
         try t.markRules();
         const heights = try t.a.alloc(usize, t.rows.items.len);
         var height: usize = 0;
+        var lost_indent: usize = 0;
         var saw_data = false;
         const out = t.out;
         try out.writeAll(".nf\n");
@@ -818,7 +828,7 @@ const Table = struct {
             if (restore > 0) try out.print(".sp {d}\n", .{restore});
             if (has_blocks) {
                 if (pos == 0 and restore == 0) try out.writeAll(".rs\n.sp\n");
-                height += try t.terminalBlocks(row, columns);
+                height += try t.terminalBlocks(row, columns, &lost_indent);
             }
         }
         if (t.box and (t.rows.items.len == 0 or !t.rows.items[t.rows.items.len - 1].fullRule())) {
@@ -826,6 +836,7 @@ const Table = struct {
             height += 1;
         }
         try t.terminalBars(columns, table_width, heights, height);
+        if (lost_indent != 0) try out.writeAll(".in\n");
         if (t.fill) try out.writeAll(".fi\n");
     }
     fn startCapture(t: *Table, cell: Cell, i: usize, span: usize) !void {
