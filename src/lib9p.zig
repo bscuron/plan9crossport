@@ -126,6 +126,8 @@ fn ReferencePool(comptime kind: enum { fid, request }, comptime Value: type) typ
             } = .{},
             allocator: std.mem.Allocator,
             destroy: ?Destroy,
+            context: ?*anyopaque = null,
+            aux: ?*anyopaque = null,
             refs: std.atomic.Value(usize) = .init(1),
 
             pub fn retain(f: *Entry) *Entry {
@@ -149,6 +151,9 @@ fn ReferencePool(comptime kind: enum { fid, request }, comptime Value: type) typ
         io: Io,
         allocator: std.mem.Allocator,
         destroy: ?Destroy = null,
+        /// Copied into each entry, including a rejected duplicate. Keep
+        /// this context alive until the final retained reference closes.
+        context: ?*anyopaque = null,
         mutex: Io.Mutex = .init,
         map: std.AutoHashMapUnmanaged(Key, *Entry) = .empty,
 
@@ -156,7 +161,7 @@ fn ReferencePool(comptime kind: enum { fid, request }, comptime Value: type) typ
         /// a duplicate destroys the unused blank entry and returns null.
         pub fn alloc(pool: *Pool, id: Key) !?*Entry {
             const f = try pool.allocator.create(Entry);
-            f.* = .{ .id = id, .allocator = pool.allocator, .destroy = pool.destroy };
+            f.* = .{ .id = id, .allocator = pool.allocator, .destroy = pool.destroy, .context = pool.context };
             var inserted = false;
             defer if (!inserted) f.close();
             pool.mutex.lockUncancelable(pool.io);
@@ -350,11 +355,12 @@ pub fn Responder(comptime Fid: type) type {
             };
             req.value.kind = t.kind;
             if (t.kind != .Tflush) return req;
+            // Automatic flush replies also expose their input to destroyreq.
+            // Tflush has no strings or byte slices to retain.
+            req.value.input = t.*;
             if (t.oldtag == t.tag) {
                 // C queues a self-flush indefinitely. Keep the tag pending
                 // without creating a self-reference that would leak at EOF.
-                // Tflush has no strings or byte slices to retain.
-                req.value.input = t.*;
                 req.value.queued = true;
                 req.close();
                 return null;

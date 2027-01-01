@@ -941,3 +941,15 @@ The 105-byte write reports 104. Reject reopening or cloning the open
 auth fid. After clunk, attach reports unknown fid. Reuse the number
 for another auth and check that remove reports remove prohibited.
 The destroy callback observes three auth states in total.
+
+### lib9p tree cleanup hooks
+
+Use the pinned C Srv on private pipes with root ann/staff mode 0755
+and file x mode 0600. Mark the fid and request auxiliary pointers
+separately during attach and open. Log destroyfid, destroyreq and the
+tree destroy callback while replaying the ten requests in the tree
+cleanup test. Duplicate attach destroys a blank fid. Clunk releases
+the opened fid with file x still visible. Successful removal destroys
+x before the fid, and the fid no longer points to a file. Failed
+removal of the root also clears its file pointer. Each request is
+released after its fid, including the immediate flush response.

@@ -27,6 +27,10 @@ pub const Tree = struct {
         /// Called once before and after each connection with its current msize.
         start: ?*const fn (*Tree, u32) void = null,
         end: ?*const fn (*Tree, u32) void = null,
+        /// Cleanup receives borrowed fields at final release, possibly
+        /// under a server lock. Do not re-enter the responder here.
+        destroyfid: ?*const fn (*Tree, FidInfo) void = null,
+        destroyreq: ?*const fn (*Tree, RequestInfo) void = null,
         /// Handles Tauth and reads and writes on its fid. The service
         /// must still validate the resulting state in its attach handler.
         auth: ?*const fn (*AuthCall) anyerror!?Str = null,
@@ -40,6 +44,32 @@ pub const Tree = struct {
         remove: ?Handler = null,
     };
 
+    pub const FidInfo = struct {
+        id: u32,
+        file: ?*File,
+        user: Str,
+        mode: ?u8,
+        aux: ?*anyopaque,
+    };
+    pub const RequestInfo = struct {
+        tag: u16,
+        input: ?*const Msg,
+        responded: bool,
+        aux: ?*anyopaque,
+    };
+
+    /// Handler-owned state for this fid and for the current request.
+    /// The corresponding destroy hook can release it after the last use.
+    pub const Aux = struct {
+        fid: *?*anyopaque,
+        request: *?*anyopaque,
+
+        fn init(req: *Server.Request) Aux {
+            const ref = req.value.fid orelse req.value.afid.?;
+            return .{ .fid = &ref.aux, .request = &req.aux };
+        }
+    };
+
     /// Per-authentication-fid state. A Tauth callback sets the reply qid
     /// and any open mode needed for subsequent reads and writes. Cleanup
     /// runs even on failed authentication and connection teardown.
@@ -50,6 +80,7 @@ pub const Tree = struct {
         destroy: ?*const fn (*Auth) void = null,
     };
     pub const AuthCall = struct {
+        aux: Aux,
         tree: *Tree,
         auth: *Auth,
         input: Msg,
@@ -66,6 +97,7 @@ pub const Tree = struct {
     /// Attach receives the root in file and may transfer a different file
     /// reference in attached. The optional afid is borrowed for this call.
     pub const Call = struct {
+        aux: Aux,
         // The user is the name supplied by the client. A regular fid
         // referenced by number has a file but no authentication state.
         afid: ?struct { user: Str, file: ?*File, auth: ?*Auth } = null,
@@ -102,12 +134,26 @@ pub const Tree = struct {
         const Session = TreeSession(name, ULong);
         var session = Session{
             .tree = tree,
-            .fids = .{ .io = tree.io, .allocator = tree.allocator, .destroy = State.destroy },
+            .fids = .{ .io = tree.io, .allocator = tree.allocator, .destroy = State.destroy, .context = tree },
         };
         defer session.fids.deinit();
         var server = Server.init(tree.io, tree.allocator, out);
         defer server.deinit();
+        if (tree.callbacks.destroyreq != null) {
+            server.requests.destroy = destroyRequest;
+            server.requests.context = tree;
+        }
         try server.serve(in, &session, .{ .start = Session.start, .end = Session.end, .dispatch = Session.dispatch });
+    }
+
+    fn destroyRequest(req: *Server.Request) void {
+        const tree: *Tree = @ptrCast(@alignCast(req.context.?));
+        tree.callbacks.destroyreq.?(tree, .{
+            .tag = req.id,
+            .input = if (req.value.bytes != null or req.value.kind == .Tflush) &req.value.input else null,
+            .responded = req.value.responded,
+            .aux = req.aux,
+        });
     }
 
     fn alloc(tree: *Tree, name: Str, uid: Str, gid: Str, muid: Str, mode: u32) !*File {
@@ -290,10 +336,18 @@ const State = struct {
     offset: u64 = 0,
 
     fn destroy(ref: *Pool.Fid) void {
+        if (ref.value.cursor) |*cursor| cursor.closedirfile();
+        const tree: *Tree = @ptrCast(@alignCast(ref.context.?));
+        if (tree.callbacks.destroyfid) |drop| drop(tree, .{
+            .id = ref.id,
+            .user = ref.value.user,
+            .mode = if (ref.value.auth) |a| a.mode else ref.value.mode,
+            .file = ref.value.file,
+            .aux = ref.aux,
+        });
         if (ref.value.auth) |*auth| {
             if (auth.destroy) |drop| drop(auth);
         }
-        if (ref.value.cursor) |*cursor| cursor.closedirfile();
         if (ref.value.file) |file| file.closefile();
         ref.allocator.free(ref.value.user);
     }
@@ -344,7 +398,7 @@ fn TreeSession(comptime name: Str, comptime ULong: type) type {
             afid.value.user = try s.tree.allocator.dupe(u8, t.uname);
             afid.value.auth = .{};
             const auth = &afid.value.auth.?;
-            var call = Tree.AuthCall{ .tree = s.tree, .auth = auth, .input = t.*, .user = afid.value.user };
+            var call = Tree.AuthCall{ .aux = .init(req), .tree = s.tree, .auth = auth, .input = t.*, .user = afid.value.user };
             if (try hook(&call)) |reason| {
                 s.fids.remove(t.afid).?.close();
                 return s.callbackError(reason);
@@ -352,10 +406,10 @@ fn TreeSession(comptime name: Str, comptime ULong: type) type {
             return .{ .kind = .Rauth, .qid = auth.qid };
         }
 
-        fn authOperation(s: *Self, server: *Server, f: *State, t: *const Msg) !Msg {
+        fn authOperation(s: *Self, server: *Server, req: *Server.Request, f: *State, t: *const Msg) !Msg {
             const auth = &f.auth.?;
             const mode: u32 = auth.mode orelse std.math.maxInt(u32);
-            var call = Tree.AuthCall{ .tree = s.tree, .auth = auth, .input = t.*, .user = f.user };
+            var call = Tree.AuthCall{ .aux = .init(req), .tree = s.tree, .auth = auth, .input = t.*, .user = f.user };
             const count = lib.ReadOnlyFid.readCount(t.count, server.limit);
             switch (t.kind) {
                 .Tread => {
@@ -397,7 +451,7 @@ fn TreeSession(comptime name: Str, comptime ULong: type) type {
             state.user = try s.tree.allocator.dupe(u8, t.uname);
             state.file = s.tree.root.retain();
             if (s.tree.callbacks.attach) |hook| {
-                var call = Tree.Call{ .file = state.file.?, .user = state.user, .input = t.* };
+                var call = Tree.Call{ .aux = .init(req), .file = state.file.?, .user = state.user, .input = t.* };
                 defer if (call.attached) |f| f.closefile();
                 if (req.value.afid) |afid| call.afid = .{
                     .user = afid.value.user,
@@ -458,11 +512,11 @@ fn TreeSession(comptime name: Str, comptime ULong: type) type {
                 else => req.value.fid = s.fids.lookup(t.fid),
             }
             const f = &(req.value.fid orelse return failure("unknown fid")).value;
-            if (f.auth != null) return try s.authOperation(server, f, t);
+            if (f.auth != null) return try s.authOperation(server, req, f, t);
             const file = f.file.?;
             const is_dir = file.dir.qid.kind & 0x80 != 0;
             const hooks = s.tree.callbacks;
-            var call = Tree.Call{ .file = file, .user = f.user, .input = t.* };
+            var call = Tree.Call{ .aux = .init(req), .file = file, .user = f.user, .input = t.* };
             switch (t.kind) {
                 .Twalk => return try s.walk(req, t),
                 .Tstat => {
@@ -542,6 +596,12 @@ fn TreeSession(comptime name: Str, comptime ULong: type) type {
                     if (!f.canRemove()) return failure(denied);
                     if (hooks.remove) |remove| {
                         if (try remove(&call)) |reason| return s.callbackError(reason);
+                    }
+                    // rremove clears the file even when unlinking fails.
+                    // Keep it alive while formatting the error.
+                    defer {
+                        f.file = null;
+                        file.closefile();
                     }
                     file.retain().removefile() catch |err| {
                         const reason: Str = switch (err) {
@@ -855,4 +915,81 @@ test "lib9p auth fids survive rejected attaches and are destroyed on rejection, 
         }
     }
     try t.expectEqual(0, replies.bufferedLen());
+}
+
+test "tree destruction hooks see auxiliary state and C file release ordering" {
+    const t = std.testing;
+    const Hooks = struct {
+        var log: [15]u8 = undefined;
+        var n: usize = 0;
+        var markers = [_]u8{ 'A', 'a', 'O', 'o' };
+
+        fn record(c: u8) void {
+            log[n] = c;
+            n += 1;
+        }
+        fn attach(c: *Tree.Call) !?Str {
+            c.aux.fid.* = &markers[0];
+            c.aux.request.* = &markers[1];
+            return null;
+        }
+        fn open(c: *Tree.Call) !?Str {
+            try t.expect(c.aux.fid.* == null);
+            c.aux.fid.* = &markers[2];
+            c.aux.request.* = &markers[3];
+            return null;
+        }
+        fn dropFile(file: *File) void {
+            if (std.mem.eql(u8, file.dir.name, "x")) record('x');
+        }
+        fn dropFid(_: *Tree, f: Tree.FidInfo) void {
+            if (f.aux) |ptr| {
+                std.debug.assert(std.mem.eql(u8, f.user, "ann"));
+                if (f.id == 2) {
+                    std.debug.assert(f.mode.? == 0 and std.mem.eql(u8, f.file.?.dir.name, "x"));
+                } else std.debug.assert(f.file == null);
+                record(@as(*u8, @ptrCast(ptr)).*);
+            } else {
+                std.debug.assert(f.file == null);
+                record(if (f.user.len == 0) 'D' else 'R');
+            }
+        }
+        fn dropRequest(_: *Tree, r: Tree.RequestInfo) void {
+            std.debug.assert(r.responded and r.input.?.tag == r.tag);
+            if (r.aux) |ptr| {
+                record(@as(*u8, @ptrCast(ptr)).*);
+            } else record(if (r.input.?.kind == .Tflush) 'F' else @intCast('0' + r.tag));
+        }
+    };
+    Hooks.n = 0;
+    const tree = try Tree.init(t.io, t.allocator, "ann", "staff", 0o755, Hooks.dropFile);
+    defer tree.deinit();
+    tree.callbacks = .{ .attach = Hooks.attach, .open = Hooks.open, .destroyfid = Hooks.dropFid, .destroyreq = Hooks.dropRequest };
+    (try tree.root.createfile("x", "ann", 0o600, null)).closefile();
+    const attach = Msg{ .kind = .Tattach, .fid = 1, .uname = "ann" };
+    var walk = Msg{ .kind = .Twalk, .fid = 1, .newfid = 2, .nwalk = 1 };
+    walk.names[0] = "x";
+    var wire: [512]u8 = undefined;
+    var len: usize = 0;
+    for ([_]Msg{
+        .{ .kind = .Tversion, .msize = 128, .version = "9P2000" },
+        attach,
+        attach,
+        walk,
+        .{ .kind = .Topen, .fid = 2 },
+        .{ .kind = .Tclunk, .fid = 2 },
+        walk,
+        .{ .kind = .Tremove, .fid = 2 },
+        .{ .kind = .Tremove, .fid = 1 },
+        .{ .kind = .Tflush, .oldtag = 2 },
+    }, 1..) |msg, tag| {
+        var request = msg;
+        request.tag = @intCast(tag);
+        len += (try request.encode(wire[len..])).len;
+    }
+    var input = Io.Reader.fixed(wire[0..len]);
+    var output = Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    try tree.serve("tree", &input, &output.writer);
+    try t.expectEqualStrings("1aD34oO67xR8A9F", Hooks.log[0..Hooks.n]);
 }
