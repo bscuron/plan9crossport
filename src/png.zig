@@ -71,35 +71,32 @@ fn usage() u8 {
     std.debug.print("usage: topng [-c 'comment'] [-g 'gamma'] [file]\n", .{});
     return 1;
 }
-pub fn topng(io: Io, a: Alloc, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+pub fn topng(io: Io, a: Alloc, name: Str, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
     var args = argv;
     var info: Info = .{};
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const flag = args[0];
         args = args[1..];
         if (std.mem.eql(u8, flag, "--")) break;
-        if (std.mem.eql(u8, flag, "-t")) continue;
-        const value: Str = if (flag.len > 2) flag[2..] else blk: {
+        const options = std.mem.trimStart(u8, flag[1..], "t");
+        if (options.len == 0) continue;
+        const value: Str = if (options.len > 1) options[1..] else blk: {
             if (args.len == 0) return usage();
             const arg = args[0];
             args = args[1..];
             break :blk arg;
         };
-        switch (flag[1]) {
+        switch (options[0]) {
             'c' => info.comment = value,
             'g' => {
-                const gamma = std.fmt.parseFloat(f64, value) catch return usage();
-                if (!(gamma > 0 and gamma < 42949.67296)) return usage();
-                info.gamma = @intFromFloat(gamma * 100000);
+                const gamma = @import("atof.zig").atof(value);
+                if (gamma == 0 or !std.math.isFinite(gamma * 100000)) return usage();
+                info.gamma = @intFromFloat(@mod(@trunc(gamma * 100000), 4294967296.0));
             },
             else => return usage(),
         }
     }
-    const file = if (args.len == 0) Io.File.stdin() else try Io.Dir.cwd().openFile(io, args[0], .{});
-    defer if (args.len > 0) file.close(io);
-    var buf: [8192]u8 = undefined;
-    var input = file.readerStreaming(io, &buf);
-    var im = try mem.readmemimage(a, &input.interface);
+    var im = try @import("ppm.zig").readConverterInput(io, a, name, if (args.len == 0) null else args[0], .png) orelse return 1;
     defer im.deinit();
     try write(a, out, im, info, @intCast(Io.Timestamp.now(io, .real).toSeconds()));
     return 0;

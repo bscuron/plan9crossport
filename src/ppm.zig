@@ -42,7 +42,29 @@ fn usage() u8 {
     std.debug.print("usage: toppm [-c 'comment'] [file]\n", .{});
     return 1;
 }
-pub fn toppm(io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
+// toppm and togif give stdin its own diagnostic. topng treats it as
+// a named file even when called through the multicall binary.
+pub fn readConverterInput(io: Io, a: Alloc, name: Str, path: ?Str, format: enum { ppm, gif, png }) !?mem.Image {
+    const metadata = @import("metadata.zig");
+    const file = if (path) |p| Io.Dir.cwd().openFile(io, p, .{}) catch |err| {
+        if (err == error.Canceled) return err;
+        std.debug.print("{s}: can't open {s}: {s}\n", .{ name, p, metadata.errorText(metadata.pathError(io, p, err)) });
+        return null;
+    } else Io.File.stdin();
+    defer if (path != null) file.close(io);
+    var buf: [8192]u8 = undefined;
+    var reader = file.readerStreaming(io, &buf);
+    var diag: mem.ReadDiagnostic = .{};
+    return mem.readWithDiagnostic(a, &reader.interface, &diag) catch |err| {
+        if (path == null and format != .png)
+            std.debug.print("{s}: reading input: {s}\n", .{ name, diag.message(err) })
+        else
+            std.debug.print("{s}: can't readimage {s}: {s}\n", .{ name, path orelse "<stdin>", diag.message(err) });
+        return null;
+    };
+}
+
+pub fn toppm(io: Io, a: Alloc, name: Str, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var comment: ?Str = null;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
@@ -61,11 +83,7 @@ pub fn toppm(io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
         }
     }
     if (args.len > 1) return usage();
-    const file = if (args.len == 0) Io.File.stdin() else try Io.Dir.cwd().openFile(io, args[0], .{});
-    defer if (args.len > 0) file.close(io);
-    var buf: [8192]u8 = undefined;
-    var input = file.readerStreaming(io, &buf);
-    var im = try mem.readmemimage(a, &input.interface);
+    var im = try readConverterInput(io, a, name, if (args.len == 0) null else args[0], .ppm) orelse return 1;
     defer im.deinit();
     var desc: [256]u8 = undefined;
     if (args.len != 0 and comment == null) comment = try std.fmt.bufPrint(&desc, "Converted by Plan 9 from {s}", .{args[0][0..@min(args[0].len, 230)]});

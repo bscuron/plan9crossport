@@ -106,7 +106,7 @@ fn usage() u8 {
     std.debug.print("usage: togif [-l loopcount] [-c 'comment'] [-d Δt (ms)] [-t transparency-index] [file ... [-d Δt] file ...]\n", .{});
     return 1;
 }
-pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8, w: *Io.Writer) !u8 {
+pub fn run(io: Io, a: Alloc, name: Str, argv: []const [:0]const u8, w: *Io.Writer) !u8 {
     var args = argv;
     var loop: ?i32 = null;
     var comment: ?Str = null;
@@ -115,7 +115,10 @@ pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8, w: *Io.Writer) !u8 {
     var base: ?d.Point = null;
     var options = true;
     while (true) {
-        while (options and args.len != 0 and args[0].len > 1 and args[0][0] == '-') {
+        while (args.len != 0 and args[0].len > 1 and args[0][0] == '-') {
+            // After the first image only delay changes are options, including
+            // after --. Other dash-prefixed operands are filenames.
+            if (!options and args[0][1] != 'd') break;
             const flag = args[0];
             args = args[1..];
             if (std.mem.eql(u8, flag, "--")) {
@@ -128,24 +131,22 @@ pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8, w: *Io.Writer) !u8 {
                 args = args[1..];
                 break :blk v;
             };
+            if (flag[1] != 'c' and (arg.len == 0 or (!std.ascii.isDigit(arg[0]) and !(flag[1] == 'l' and arg[0] == '-')))) return usage();
+            const n = @import("strtol.zig").atoi(arg);
             switch (flag[1]) {
-                'l' => loop = std.fmt.parseInt(i32, arg, 10) catch return usage(),
-                't' => trans = std.fmt.parseInt(u8, arg, 10) catch return usage(),
-                'd' => delay = std.fmt.parseInt(u32, arg, 10) catch return usage(),
+                'l' => loop = n,
+                't' => trans = if (n > 255) return usage() else if (n < 0) null else @intCast(n),
+                'd' => delay = if (n < 0) null else @intCast(n),
                 'c' => comment = arg,
                 else => return usage(),
             }
         }
         const stdin = args.len == 0;
         if (stdin and base != null) return usage();
-        const file = if (stdin) Io.File.stdin() else try Io.Dir.cwd().openFile(io, args[0], .{});
-        defer if (!stdin) file.close(io);
-        var buf: [8192]u8 = undefined;
-        var reader = file.readerStreaming(io, &buf);
-        var im = try mem.readmemimage(a, &reader.interface);
+        var im = try @import("ppm.zig").readConverterInput(io, a, name, if (args.len == 0) null else args[0], .gif) orelse return 1;
         defer im.deinit();
         if (d.Dx(im.r) > 65535 or d.Dy(im.r) > 65535) return error.BadSize;
-        if (im.chan == d.RGB16 or im.chan == d.RGB24 or im.chan == d.RGBA32 or im.chan == d.ARGB32) {
+        if (im.chan != d.GREY1 and im.chan != d.GREY2 and im.chan != d.GREY4 and im.chan != d.GREY8 and im.chan != d.CMAP8) {
             var mapped = try @import("ppm.zig").convert(a, @intCast(d.Dx(im.r)), @intCast(d.Dy(im.r)), false, .{}, ColorSource{ .im = im });
             mapped.r = im.r;
             mapped.clipr = im.r;
@@ -176,6 +177,7 @@ pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8, w: *Io.Writer) !u8 {
         try encode(a, w, im, depth);
         if (args.len <= 1) break;
         args = args[1..];
+        options = false;
         comment = null;
     }
     try w.writeByte(0x3b);
