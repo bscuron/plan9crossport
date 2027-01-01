@@ -76,7 +76,17 @@ def exercise(case):
             create("C")
             return first, create("D", mapped=False)
 
-        if case in ("startup-late", "startup-forget", "startup-raise", "startup-lower"):
+        if case == "startup-iconic":
+            a = create("A", mapped=False)
+            b = create("B")
+            c = create("C", mapped=False)
+            iconic = (C.c_ulong * 2)(3, 0)
+            for w in (a, b, c):
+                x.XChangeProperty(d, w, state, state, 32, 0, iconic, 2)
+            wm = x.XInternAtom(d, b"WM_STATE", 0)
+            x.XChangeProperty(d, c, wm, wm, 32, 0, iconic, 2)
+            x.XSync(d, 0)
+        elif case in ("startup-late", "startup-forget", "startup-raise", "startup-lower"):
             first, last = delayed()
         elif startup:
             create("A")
@@ -85,6 +95,37 @@ def exercise(case):
         rio = sp.Popen([str(Path(sys.argv[1]).resolve()), "-virtuals", "2", "-term", "true"], cwd=cwd, env=env)
         try:
             time.sleep(.8)
+            if case == "startup-iconic":
+                def visible(expected):
+                    for w, name in names.items():
+                        info = sp.check_output(["xwininfo", "-id", hex(w)], env=env,
+                                               text=True, timeout=5)
+                        assert ("IsViewable" in info) == (name in expected), (name, expected, info)
+
+                # scanwins only hid B. The first request for A applies
+                # its initial state, and the second unhides it.
+                check("startup", "-", "")
+                visible("")
+                x.XMapWindow(d, a)
+                check("initial map", "-", "")
+                visible("")
+                x.XMapWindow(d, a)
+                check("unhide", "A", "A")
+                visible("A")
+                sp.run([str(Path(sys.argv[1]).resolve()), "restart"], env=env,
+                       cwd=cwd, check=True, timeout=5)
+                time.sleep(1)
+                check("restart", "-", "A")
+                visible("A")
+                x.XMapWindow(d, b)
+                check("restore B", "B", "AB")
+                visible("AB")
+                # C never requested a map, so exit must leave it alone.
+                rio.terminate()
+                rio.wait(timeout=5)
+                visible("AB")
+                print(case, "passed", flush=True)
+                return
             if case in ("startup-raise", "startup-lower"):
                 # A leaves the root before its first map, then returns
                 # with a fresh position. D never maps at all.
@@ -298,7 +339,7 @@ def exercise(case):
 
 
 for case in sys.argv[2:] or ("before", "after", "owner-destroy", "dual", "sweep", "terminal", "desktop", "hide",
-                              "startup-late", "startup-forget", "startup-raise", "startup-lower", "late-map",
+                              "startup-iconic", "startup-late", "startup-forget", "startup-raise", "startup-lower", "late-map",
                               "startup-0", "startup-1", "startup-2", "startup-3", "startup-dual",
                               "owner-remap-0", "owner-remap-1", "owner-remap-2", "owner-remap-3",
                               "menu-unmap", "menu-withdraw", "sweep-unmap", "sweep-withdraw"):

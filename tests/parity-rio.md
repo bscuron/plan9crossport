@@ -39,6 +39,13 @@ reference was plan9port at `5eb5c9fa`.
   withdrawn client unmapped. These checks use visibility because the
   reference reassigns its WM_STATE atom to _NET_WM_STATE in main.c.
   The port keeps its existing WM_STATE and EWMH support.
+  The `startup-iconic` case in `tests/rio-grab-focus.py` creates three
+  windows with IconicState before startup. Only B is mapped. C rio managed B on
+  startup and waited for A's first map request to hide it. Zig showed
+  A one request too soon and exposed never-mapped C on exit. Both now
+  restore A on its second request, restore B on its first request after
+  restart, and leave C unmapped. X remaps hidden save-set clients when
+  the old manager disconnects so the replacement can adopt them.
 * The additional Delete probes found two differences. In the reference,
   Delete sent the release timestamp and used the first 20 WM_PROTOCOLS
   atoms read when managing a window. Zig sent CurrentTime and reread
