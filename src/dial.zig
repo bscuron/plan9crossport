@@ -40,7 +40,7 @@ fn exchange(io: Io, input: *Io.Reader, output: *Io.Writer, remote_in: *Io.Reader
 
 const dial = @import("dialparse.zig");
 
-fn connect(io: Io, endpoint: dial.Address) !Io.net.Stream {
+pub fn connect(io: Io, endpoint: dial.Address) !Io.net.Stream {
     switch (endpoint) {
         .unix => |path| {
             const socket = try Io.net.UnixAddress.init(path);

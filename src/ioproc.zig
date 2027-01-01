@@ -148,3 +148,90 @@ test "ioproc cancellation withdraws a queued operation without losing the active
     g.release.set(t.io);
     try t.expectEqual(42, try active.await(t.io));
 }
+
+const openfd = @import("openfd.zig");
+pub const Connection = union(enum) { file: Io.File, stream: Io.net.Stream };
+
+fn connect(io: Io, address: []const u8) !Connection {
+    const endpoint = try @import("dialparse.zig").parse(io, address);
+    if (endpoint == .unix) {
+        if (Io.Dir.cwd().openFile(io, endpoint.unix, .{ .mode = .read_write })) |file| {
+            return .{ .file = file };
+        } else |err| if (err == error.Canceled) return err;
+    }
+    return .{ .stream = try @import("dial.zig").connect(io, endpoint) };
+}
+
+pub fn dial(p: *Ioproc, address: []const u8) !Connection {
+    return p.call(connect, .{ p.io, address });
+}
+
+fn sendDescriptor(io: Io, socket: Io.net.Stream, file: Io.File) !void {
+    if (!openfd.supported) return error.Unsupported;
+    var byte: [1]u8 = undefined;
+    var writer = socket.writer(io, &byte);
+    try openfd.send(&writer, .{ .socket = .{ .handle = file.handle, .address = undefined } });
+}
+
+pub fn sendfd(p: *Ioproc, socket: Io.net.Stream, file: Io.File) !void {
+    return p.call(sendDescriptor, .{ p.io, socket, file });
+}
+
+pub fn recvfd(p: *Ioproc, socket: Io.net.Stream) !Io.File {
+    if (!openfd.supported) return error.Unsupported;
+    return p.call(openfd.receive, .{ p.io, socket });
+}
+
+fn readMessage(io: Io, file: Io.File, buf: []u8) usize {
+    // libthread/iorw.c returns the supplied capacity, even at EOF.
+    // Do not read ahead into the next message when dropping this reader.
+    var reader = file.readerStreaming(io, &.{});
+    _ = @import("ninep.zig").read9pmsg(&reader.interface, buf) catch {};
+    return buf.len;
+}
+
+pub fn read9pmsg(p: *Ioproc, file: Io.File, buf: []u8) !usize {
+    if (buf.len < 4) return error.ShortBuffer;
+    return p.call(readMessage, .{ p.io, file, buf });
+}
+
+test "ioproc reads one 9P message at a time and reports the supplied capacity" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const packets = "\x05\x00\x00\x00a\x06\x00\x00\x00bc";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "messages", .data = packets });
+    const file = try tmp.dir.openFile(t.io, "messages", .{});
+    defer file.close(t.io);
+    var p: Ioproc = undefined;
+    try p.init(t.io);
+    defer p.deinit();
+    var buf: [16]u8 = @splat(0);
+    try t.expectEqual(16, try p.read9pmsg(file, &buf));
+    try t.expectEqualStrings(packets[0..5], buf[0..5]);
+    try t.expectEqual(16, try p.read9pmsg(file, &buf));
+    try t.expectEqualStrings(packets[5..], buf[0..6]);
+    try t.expectEqual(16, try p.read9pmsg(file, &buf));
+    try t.expectError(error.Malformed, p.dial("invalid"));
+}
+
+test "ioproc sends a file through a private Unix socket pair" {
+    if (!openfd.supported) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "sample", .data = "file" });
+    const original = try tmp.dir.openFile(t.io, "sample", .{});
+    defer original.close(t.io);
+    const sockets = try openfd.pair(t.io);
+    defer for (sockets) |s| s.close(t.io);
+    var p: Ioproc = undefined;
+    try p.init(t.io);
+    defer p.deinit();
+    try p.sendfd(sockets[0], original);
+    const received = try p.recvfd(sockets[1]);
+    defer received.close(t.io);
+    var buf: [4]u8 = undefined;
+    try t.expectEqual(4, try p.readn(received, &buf));
+    try t.expectEqualStrings("file", &buf);
+}
