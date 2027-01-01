@@ -121,14 +121,20 @@ pub fn maskip(ip: Address, m: Address) Address {
 }
 pub fn parseether(s: Str) ![6]u8 {
     var bytes: [6]u8 = undefined;
+    try parseetherInto(&bytes, s);
+    return bytes;
+}
+
+/// Like C parseether, commit each completed pair before checking whether
+/// the next pair exists. On a short input the remaining bytes are untouched.
+pub fn parseetherInto(dst: *[6]u8, s: Str) !void {
     var rest = std.mem.sliceTo(s, 0);
-    for (&bytes) |*b| {
+    for (dst) |*b| {
         if (rest.len < 2) return error.InvalidAddress;
         b.* = @truncate(@import("strtol.zig").unsignedHex(rest[0..2]).value);
         rest = rest[2..];
         if (rest.len != 0 and rest[0] == ':') rest = rest[1..];
     }
-    return bytes;
 }
 pub fn ptclbsum(data: Str) u16 {
     var sum: u32 = 0;
@@ -180,6 +186,11 @@ pub fn formatAddress(buf: *[40]u8, ip: Address) Str {
 /// Pass raw address bytes as a .str argument. For %i the input holds
 /// four native unsigned longs, each contributing its low 32 bits.
 pub fn eipfmt(out: *std.Io.Writer, spec: fmt.Spec, args: *[]const fmt.Arg) !void {
+    // A fallback conversion does not consume an address argument.
+    switch (spec.verb) {
+        'E', 'V', 'i', 'I', 'M' => {},
+        else => return spec.field.fmtstrcpy(out, "(eipfmt)"),
+    }
     const arg = try fmt.next(args);
     if (arg != .str) return error.InvalidArgument;
     const data = arg.str orelse return error.InvalidArgument;
@@ -213,7 +224,7 @@ pub fn eipfmt(out: *std.Io.Writer, spec: fmt.Spec, args: *[]const fmt.Arg) !void
             }
             break :blk formatAddress(&buf, data[0..16].*);
         },
-        else => "(eipfmt)",
+        else => unreachable,
     };
     try spec.field.fmtstrcpy(out, text);
 }
@@ -282,8 +293,20 @@ pub fn v4tov6(v4: [4]u8) Address {
     return v4prefix[0..IPv4off].* ++ v4;
 }
 pub fn v6tov4(addr: Address) ![4]u8 {
-    if (isv4(addr) or std.mem.eql(u8, &addr, &IPnoaddr)) return addr[12..16].*;
-    return error.NotIPv4;
+    var bytes: [IPv4addrlen]u8 = undefined;
+    try v6tov4Into(&bytes, addr);
+    return bytes;
+}
+
+/// A non-mapped address clears the destination even when conversion fails.
+/// IPnoaddr is the only non-mapped address accepted by C v6tov4.
+pub fn v6tov4Into(dst: *[IPv4addrlen]u8, addr: Address) !void {
+    if (isv4(addr)) {
+        dst.* = addr[IPv4off..].*;
+        return;
+    }
+    dst.* = @splat(0);
+    if (!std.mem.eql(u8, &addr, &IPnoaddr)) return error.NotIPv4;
 }
 pub fn equivip(a: [4]u8, b: [4]u8) bool {
     return std.mem.eql(u8, &a, &b);
