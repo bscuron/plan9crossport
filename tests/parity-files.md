@@ -560,3 +560,18 @@ The empty click uses the second record with flags 10, original range
 `{f}` produce `Mx 1 6 10 5 'a λ''b'`. The reply is `Mx1 6 \n`.
 The explicit selection consumes its expansion but formats as
 `ML 2 3 2 1 λ` and replies with `ML2 3 \n`.
+
+### libacme window file offsets
+
+Use fresh private windows containing `aλbλc`. Compare C `winread`,
+`winwrite` and `winseek` with Zig `readBytes`, `write` and `seek`.
+Read one then two bytes from body. Its offset reaches 3. Seek back
+two bytes, then attempt another three backwards. The latter fails
+and a three-byte read still returns `λb`. Seeking to the end returns
+0, the length reported by the Acme file stat.
+
+Set the rune address to `#1,#4`. A one-byte xdata read returns
+nothing. A three-byte read returns `λb`, then a two-byte data read
+returns `λ`. Replace `#1,#3` with `Ω` via data. The data offset is
+4. Write bytes CE and BC separately to body. Its offset reaches 2.
+Seek to the beginning and read back `aΩλcμ` in eight bytes.

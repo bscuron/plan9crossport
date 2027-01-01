@@ -125,7 +125,7 @@ pub const Client = struct {
         var at = offset;
         try c.writeAt(&at, bytes);
     }
-    fn writeAt(c: *Client, offset: *u64, bytes: Str) !void {
+    pub fn writeAt(c: *Client, offset: *u64, bytes: Str) !void {
         var rest = bytes;
         while (true) {
             const data = rest[0..@min(rest.len, c.unit)];
