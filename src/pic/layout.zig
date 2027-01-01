@@ -24,6 +24,13 @@ pub const Object = struct {
     arc_radius: f64 = 0,
     head_count: usize = 2,
     fn anchor(o: Object, side: Str) P {
+        // Bare line names denote the initial point. Moves denote
+        // their destination for every corner.
+        if (o.kind == .move) return o.center;
+        if (side.len == 0) return switch (o.kind) {
+            .line, .arrow, .spline => o.path[0],
+            else => o.center,
+        };
         if (o.path.len != 0) {
             if (eq(side, "start")) return if (o.clockwise) o.path[1] else o.path[0];
             if (eq(side, "end")) return if (o.clockwise) o.path[0] else o.path[o.path.len - 1];
@@ -39,6 +46,7 @@ pub const Object = struct {
         if (o.kind == .line or o.kind == .arrow or o.kind == .spline) {
             const a = o.path[0];
             const b = o.path[o.path.len - 1];
+            if (offset.x != 0 and offset.y != 0) return asPlace(o.center);
             if (offset.x != 0 or offset.y != 0) return if (offset.x * (b.x - a.x) + offset.y * (b.y - a.y) > 0) b else a;
         }
         if ((o.kind == .circle or o.kind == .ellipse or o.kind == .arc) and offset.x * offset.y != 0) offset = offset.mul(0.707);
@@ -143,8 +151,12 @@ pub const Lexer = struct {
         if (!l.accept(w)) return error.Syntax;
     }
 };
-const defaults = [_]struct { Str, f64 }{
+const Default = struct { Str, f64 };
+const scalable = [_]Default{
     .{ "lineht", 0.5 }, .{ "linewid", 0.5 }, .{ "moveht", 0.5 }, .{ "movewid", 0.5 }, .{ "dashwid", 0.05 }, .{ "boxht", 0.5 }, .{ "boxwid", 0.75 }, .{ "circlerad", 0.25 }, .{ "arcrad", 0.25 }, .{ "ellipseht", 0.5 }, .{ "ellipsewid", 0.75 }, .{ "arrowht", 0.1 }, .{ "arrowwid", 0.05 }, .{ "textht", 0 }, .{ "textwid", 0 },
+};
+const defaults = scalable ++ [_]Default{
+    .{ "scale", 1 }, .{ "fillval", 0.7 }, .{ "arrowhead", 2 }, .{ "maxpswid", 8.5 }, .{ "maxpsht", 11 },
 };
 const Places = std.StringHashMapUnmanaged(Object);
 const Block = struct {
@@ -167,18 +179,44 @@ const Outer = struct {
     parent: ?*const Outer,
 };
 pub const Variables = struct {
-    parent: ?*const Variables = null,
+    parent: ?*Variables = null,
     map: std.StringHashMapUnmanaged(f64) = .empty,
     pub fn get(v: *const Variables, key: Str) f64 {
         if (v.map.get(key)) |n| return n;
         if (v.parent) |parent| return parent.get(key);
-        if (eq(key, "scale")) return 1;
-        if (eq(key, "fillval")) return 0.7;
-        if (eq(key, "arrowhead")) return 2;
-        if (eq(key, "maxpswid")) return 8.5;
-        if (eq(key, "maxpsht")) return 11;
-        for (defaults) |d| if (eq(key, d[0])) return d[1] * (v.map.get("scale") orelse 1);
+        for (defaults) |d| if (eq(key, d[0])) return d[1];
         return 0;
+    }
+    // setfval updates the closest existing definition. Implicit
+    // defaults live at the outermost scope until shadowed by a block.
+    fn setDefault(v: *Variables, a: Alloc, key: Str, n: f64) !void {
+        var scope = v;
+        while (scope.parent) |parent| {
+            if (scope.map.contains(key)) break;
+            scope = parent;
+        }
+        try scope.map.put(a, key, n);
+    }
+    fn assign(v: *Variables, a: Alloc, key: Str, n: f64) !void {
+        try v.map.put(a, key, n);
+        if (eq(key, "scale")) {
+            // Scale is applied at assignment time. A later "reset scale"
+            // changes only scale, leaving the other dimensions alone.
+            for (scalable) |d| try v.setDefault(a, d[0], d[1] * n);
+        }
+    }
+    fn reset(v: *Variables, a: Alloc, l: *Lexer) !void {
+        if (ends(l.peek())) {
+            for (defaults) |d| try v.map.put(a, d[0], d[1]);
+            return;
+        }
+        while (!ends(l.peek())) {
+            const name = l.take();
+            for (defaults) |d| if (eq(name, d[0])) {
+                try v.setDefault(a, d[0], d[1]);
+                break;
+            };
+        }
     }
 };
 fn ends(w: Str) bool {
@@ -204,6 +242,7 @@ fn dist(d: P) f64 {
     return @sqrt(d.x * d.x + d.y * d.y);
 }
 pub const Layout = struct {
+    out: ?*std.Io.Writer = null,
     io: ?std.Io = null,
     grap: bool = false,
     allow_nonfinite: bool = false,
@@ -323,7 +362,7 @@ pub const Layout = struct {
             try l.expect(".");
             var key = l.take();
             const has_corner = l.accept(".");
-            const p = if (corner) |side| obj.anchor(side) else if (has_corner) obj.anchor(key) else if (obj.kind == .line or obj.kind == .arrow or obj.kind == .spline) obj.path[0] else obj.center;
+            const p = if (corner) |side| obj.anchor(side) else if (has_corner) obj.anchor(key) else obj.anchor("");
             if (has_corner) key = l.take();
             v = if (eq(key, "x")) p.x else if (eq(key, "y")) p.y else if (eq(key, "ht") or eq(key, "height")) obj.size.y else if (eq(key, "wid") or eq(key, "width")) obj.size.x else if (eq(key, "rad") or eq(key, "radius")) obj.size.x / 2 else if (obj.block) |block| block.vars.map.get(key) orelse return error.UnknownDimension else return error.UnknownDimension;
         } else {
@@ -331,7 +370,7 @@ pub const Layout = struct {
             if (w.len == 0) return error.Syntax;
             if (std.ascii.isDigit(w[0]) or w[0] == '.') v = try std.fmt.parseFloat(f64, w) else if (min == 1 and l.accept("=")) {
                 v = try self.value(l, 1);
-                try self.vars.map.put(self.a, w, v);
+                if (self.grap) try self.vars.map.put(self.a, w, v) else try self.vars.assign(self.a, w, v);
             } else if (eq(w, "rand") and l.accept("(")) {
                 try l.expect(")");
                 const io = self.io orelse return error.MissingRandomSource;
@@ -408,6 +447,7 @@ pub const Layout = struct {
         var buffer = std.Io.Writer.Allocating.init(self.a);
         var fmt = try @import("../floatfmt.zig").Format.parse(format);
         fmt.printf = true;
+        if (v == 0 and std.math.signbit(v)) fmt.sign = '-';
         try fmt.print(&buffer.writer, v, false);
         return std.mem.trimEnd(u8, buffer.written(), "\n");
     }
@@ -462,6 +502,53 @@ pub const Layout = struct {
         }
         return p;
     }
+    // Decide which grammar production follows print without evaluating
+    // expressions twice. Commas in function argument lists are not pairs.
+    fn printsPosition(self: *Layout, input: Lexer) !bool {
+        var l = input;
+        while (!ends(l.peek())) {
+            if (l.accept(",") or l.accept("between")) return true;
+            if (self.named(l.peek())) {
+                const o = try self.place(&l);
+                if (!l.accept(".")) return true;
+                const key = l.take();
+                if (l.accept(".")) {
+                    _ = l.take();
+                    continue;
+                }
+                if (o.block) |block| if (block.vars.map.contains(key)) continue;
+                for ([_]Str{ "x", "y", "wid", "width", "ht", "height", "rad", "radius" }) |dimension| {
+                    if (eq(key, dimension)) break;
+                } else return true;
+                continue;
+            }
+            const word = l.take();
+            if (isFunction(word) and l.accept("(")) {
+                var depth: usize = 1;
+                while (depth > 0) {
+                    const arg = l.take();
+                    if (ends(arg)) return error.Syntax;
+                    if (eq(arg, "(")) depth += 1;
+                    if (eq(arg, ")")) depth -= 1;
+                }
+            }
+        }
+        return false;
+    }
+
+    fn printStatement(self: *Layout, l: *Lexer) !void {
+        const out = self.out orelse return error.MissingOutput;
+        if (quoted(l.peek()) or eq(l.peek(), "sprintf")) {
+            try out.writeAll(try self.textOperand(l));
+        } else if (try self.printsPosition(l.*)) {
+            const p = try self.position(l);
+            try out.print("{s}, {s}", .{ try self.formatted("%g", p.x), try self.formatted("%g", p.y) });
+        } else {
+            try out.writeAll(try self.formatted("%g", try self.value(l, 1)));
+        }
+        try out.writeByte('\n');
+    }
+
     fn finish(self: *Layout, o: Object, name: Str) !void {
         if (o.path.len != 0) {
             for (o.path) |pt| self.bounds.include(pt);
@@ -568,7 +655,7 @@ pub const Layout = struct {
             for (steps.items, 0..) |step, i| o.path[i + 1] = o.path[i].add(step);
             const last = o.path.len - 1;
             self.pos = o.path[last];
-            o.center = o.path[0].midpoint(self.pos);
+            o.center = if (kind == .move) self.pos else o.path[0].midpoint(self.pos);
             o.size = self.pos.sub(o.path[0]);
         } else if (kind == .arc) {
             const sign: f64 = if (cw) -1 else 1;
@@ -688,19 +775,19 @@ pub const Layout = struct {
             if (try self.control(self, l, word, level, true)) continue;
             if (l.accept("=")) {
                 const n = try self.value(l, 1);
-                if (eq(word, "scale")) for (defaults) |d| {
-                    _ = self.vars.map.remove(d[0]);
-                };
-                try self.vars.map.put(self.a, word, n);
+                try self.vars.assign(self.a, word, n);
                 continue;
             }
             if (direction(word)) |d| {
                 self.dir = d;
                 continue;
             }
+            if (eq(word, "print")) {
+                try self.printStatement(l);
+                continue;
+            }
             if (eq(word, "reset")) {
-                self.vars.map.clearRetainingCapacity();
-                while (!ends(l.peek())) _ = l.take();
+                try self.vars.reset(self.a, l);
                 continue;
             }
             if (eq(word, "{") or eq(word, "[")) {

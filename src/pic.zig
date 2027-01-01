@@ -53,7 +53,7 @@ const Context = struct {
                 }
             }
             var l = layout.Lexer{ .rest = try c.macros.expand(c.io, c.a, body[0..count], 0) };
-            var drawing = layout.Layout{ .a = c.a, .vars = &c.variables, .io = c.io };
+            var drawing = layout.Layout{ .a = c.a, .vars = &c.variables, .io = c.io, .out = c.out };
             try drawing.parse(&l, 0);
             if (drawing.objects.items.len != 0) {
                 if (c.tex) {
@@ -136,4 +136,22 @@ test "tpic carries the pen across pictures and expands dots to solid discs" {
     try std.testing.expectEqual(3, std.mem.count(u8, text, "\\special{bk}"));
     try std.testing.expect(std.mem.find(u8, text, "\\special{ar 100 -2147483648 7 7 0.0 6.2832}") != null);
     try std.testing.expect(std.mem.find(u8, text, "\\special{pa 99 500}\\special{pa 150 500}") != null);
+}
+
+test "pic prints values before rendering and reset keeps user variables across pictures" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out = Io.Writer.Allocating.init(arena.allocator());
+    var c = Context{ .io = std.testing.io, .a = arena.allocator(), .out = &out.writer, .svg = false };
+    try c.process(
+        \\.PS
+        \\foo=17; scale=2; reset boxht; print boxht; print boxwid
+        \\reset scale; print scale; print boxwid; print Here
+        \\.PE
+        \\.PS
+        \\print boxwid; reset; print boxwid; print sprintf("foo=%g",foo)
+        \\.PE
+        \\
+    , "-", 0);
+    try std.testing.expectEqualStrings(".lf 1 -\n0.5\n1.5\n1\n1.5\n0, 0\n.lf 5\n1.5\n0.75\nfoo=17\n.lf 8\n", out.written());
 }
