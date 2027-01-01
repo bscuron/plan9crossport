@@ -154,21 +154,8 @@ const Session = struct {
                 if (t.msize <= 24 or !std.mem.startsWith(u8, t.version, "9P2000")) return failure("unknown 9P version");
                 return .{ .kind = .Rversion, .msize = @min(t.msize, max), .version = "9P2000" };
             },
-            .Tauth => {
-                request.value.afid = try s.fids.alloc(t.afid) orelse return failure("duplicate fid");
-                s.fids.remove(t.afid).?.close();
-                return failure("mntgen: authentication not required");
-            },
-            .Tattach => {
-                request.value.fid = try s.fids.alloc(t.fid) orelse return failure("duplicate fid");
-                if (t.afid != p.nofid) request.value.afid = s.fids.lookup(t.afid);
-                const missing = t.afid != p.nofid and request.value.afid == null;
-                if (missing or t.aname.len > 0) {
-                    s.fids.remove(t.fid).?.close();
-                    return failure(if (missing) "unknown fid" else "invalid attach specifier");
-                }
-                return .{ .kind = .Rattach, .qid = qid(0) };
-            },
+            .Tauth => return try lib.rejectAuth(&s.fids, request, t, "mntgen"),
+            .Tattach => return try lib.attachRoot(&s.fids, request, t, qid(0), if (t.aname.len > 0) "invalid attach specifier" else null),
             else => {},
         }
         // Only operations on shared generated directories need this lock.

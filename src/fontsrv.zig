@@ -274,13 +274,9 @@ const Session = struct {
                 s.limit = @min(t.msize, lib.max_frame);
                 return .{ .kind = .Rversion, .msize = s.limit, .version = "9P2000" };
             },
-            .Tauth => return failure("authentication not required"),
+            .Tauth => return try lib.rejectAuth(&s.fids, request, t, "fontsrv"),
             .Tflush => return .{ .kind = .Rflush },
-            .Tattach => {
-                const attached = try s.fids.alloc(t.fid) orelse return failure("duplicate fid");
-                attached.close();
-                return .{ .kind = .Rattach, .qid = (Path{}).qid() };
-            },
+            .Tattach => return try lib.attachRoot(&s.fids, request, t, (Path{}).qid(), null),
             else => {},
         }
         const ref = s.fids.lookup(t.fid) orelse return failure("unknown fid");
@@ -566,6 +562,41 @@ test "fontsrv responder drops session fids on truncated input" {
         const msg = (try lib.receive(&replies, &wire)).?;
         try t.expectEqual(kind, msg.kind);
         if (kind == .Rerror) try t.expectEqualStrings("9P protocol botch", msg.ename);
+    }
+    try t.expectEqual(0, replies.bufferedLen());
+}
+
+test "fontsrv auth and attach preserve lib9p fid validation order" {
+    const t = std.testing;
+    var h = Host{ .io = t.io, .a = t.allocator, .faces = &.{} };
+    const cases = [_]struct { Msg, ?Str }{
+        .{ .{ .kind = .Tauth, .afid = 1 }, "fontsrv: authentication not required" },
+        .{ .{ .kind = .Tattach, .fid = 1, .afid = 77 }, "unknown fid" },
+        .{ .{ .kind = .Tattach, .fid = 1 }, null },
+        .{ .{ .kind = .Tattach, .fid = 1, .afid = 77 }, "duplicate fid" },
+        .{ .{ .kind = .Tauth, .afid = 1 }, "duplicate fid" },
+        .{ .{ .kind = .Tattach, .fid = 2, .afid = 1 }, null },
+        .{ .{ .kind = .Tattach, .fid = 3, .afid = 3 }, null },
+    };
+    var wire: [256]u8 = undefined;
+    var len: usize = 0;
+    for (cases) |case| {
+        var msg = case[0];
+        msg.tag = 1;
+        msg.aname = "x";
+        len += (try msg.encode(wire[len..])).len;
+    }
+    var input = Io.Reader.fixed(wire[0..len]);
+    var output = Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    try h.session(&input, &output.writer);
+    var replies = Io.Reader.fixed(output.written());
+    for (cases) |case| {
+        const msg = (try lib.receive(&replies, &wire)).?;
+        if (case[1]) |reason| {
+            try t.expectEqual(.Rerror, msg.kind);
+            try t.expectEqualStrings(reason, msg.ename);
+        } else try t.expectEqual(.Rattach, msg.kind);
     }
     try t.expectEqual(0, replies.bufferedLen());
 }

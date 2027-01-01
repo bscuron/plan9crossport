@@ -192,6 +192,38 @@ fn ReferencePool(comptime kind: enum { fid, request }, comptime Value: type) typ
     };
 }
 
+/// Default Tauth for servers without authentication. Even a rejected auth
+/// must attempt to allocate the afid first, as in lib9p sauth and rauth.
+pub fn rejectAuth(pool: anytype, request: ?*RequestPool(@TypeOf(pool.*).Fid).Entry, t: *const Msg, comptime name: []const u8) !Msg {
+    const afid = try pool.alloc(t.afid) orelse return .{ .kind = .Rerror, .ename = "duplicate fid" };
+    defer if (request) |r| {
+        r.value.afid = afid;
+    } else afid.close();
+    pool.remove(t.afid).?.close();
+    return .{ .kind = .Rerror, .ename = name ++ ": authentication not required" };
+}
+
+/// Attach a default-initialized root fid. Check the optional authentication
+/// fid after allocation and before reporting any server-specific rejection.
+/// The request owns both references through response completion.
+pub fn attachRoot(pool: anytype, request: ?*RequestPool(@TypeOf(pool.*).Fid).Entry, t: *const Msg, root: p.Qid, reject: ?[]const u8) !Msg {
+    const fid = try pool.alloc(t.fid) orelse return .{ .kind = .Rerror, .ename = "duplicate fid" };
+    const afid = if (t.afid != p.nofid) pool.lookup(t.afid) else null;
+    defer if (request) |r| {
+        r.value.fid = fid;
+        r.value.afid = afid;
+    } else {
+        fid.close();
+        if (afid) |a| a.close();
+    };
+    const reason = if (t.afid != p.nofid and afid == null) "unknown fid" else reject;
+    if (reason) |err| {
+        pool.remove(t.fid).?.close();
+        return .{ .kind = .Rerror, .ename = err };
+    }
+    return .{ .kind = .Rattach, .qid = root };
+}
+
 /// Response side of a lib9p server with outstanding requests. Call begin
 /// in wire order. Handlers may respond concurrently. The caller owns any
 /// input data it needs beyond begin, which retains only the kind and tag.
