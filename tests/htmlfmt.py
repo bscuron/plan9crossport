@@ -105,3 +105,17 @@ for listing in (
 ):
     check(listing)
     check(listing, "-a")
+
+for markup in (
+    '<a href="a b &amp; c">one <i>two</i></a><img src="x y">',
+    '<a href=x><hr>text</a>',
+    '<a href=x><img src=i align=left>text</a>',
+    '<a href=x><table><tr><td>word<td>text</table>after</a>',
+    '<a href=x><br>one<br>two</a>',
+    '<a href=x><form><input type=hidden><input name=q></form></a>',
+    'a<pre>one\ttwo\nthree\n\nfour</pre>end',
+    'one ' + 'x' * 205 + ' end',
+    'abc &#256; &#289; &#300; def',
+):
+    check(markup, '-a', '-w13')
+    check(markup, '-u', 'https://host/dir/file', '-w60')

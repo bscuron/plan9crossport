@@ -1414,7 +1414,9 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         } else if (open and tok.is("isindex")) {
             b.block(true);
             b.skip_white = false;
-            const prompt = try b.add(b.textData(try b.attr(tok, "prompt") orelse "Index search terms:"));
+            // Keep an explicitly empty prompt distinct from the default.
+            const value = if (tok.attribute("prompt")) |text| try html.decodeEntities(a, text) else "Index search terms:";
+            const prompt = try b.add(b.textData(value));
             prompt.genattr = try b.metadata(tok, false);
             const f = try b.newForm(tok);
             const field = try f.newField(a, .text, "_ISINDEX_");
@@ -1435,8 +1437,9 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             try b.area(tok);
         } else if (open and tok.is("img")) {
             try b.image(tok);
-        } else if (open and tok.is("hr")) {
+        } else if (tok.is("hr")) {
             b.block(false);
+            if (!open) continue;
             const width = Dimen.parse(tok.attribute("width") orelse "");
             _ = try b.tagged(tok, .{ .rule = .{
                 .alignment = alignment(tok, .center),
