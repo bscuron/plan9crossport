@@ -420,6 +420,39 @@ pub const Device = struct {
             }
         }
     }
+    // libmemlayer clips once per clear layer, wrapping the mask origin
+    // between clips. Keep the final coordinates local to the original
+    // images since the port draws into their private pixel storage.
+    fn clipLayerMask(d: *Device, target: u32, source: u32, mask: Image, area: *Rect, sp: *Point, mp: *Point) !bool {
+        var dv = d.views.get(try d.resolve(target));
+        var sv = d.views.get(try d.resolve(source));
+        var dst = (try d.image(target)).*;
+        var src = (try d.image(source)).*;
+        var delta = draw.ZP;
+        var offset = draw.ZP;
+        while (true) {
+            const move_dst = dv != null and dv.?.window.clear;
+            const move_src = sv != null and sv.?.window.clear and (!move_dst or dv.?.window == sv.?.window);
+            if (!move_dst and !move_src) return true;
+            const r = draw.rectaddpt(area.*, delta);
+            const clipped = mem.drawclip(dst, r, src, draw.addpt(sp.*, offset), mask, mp.*) orelse return false;
+            mp.* = draw.drawrepl(mask.r, draw.addpt(mp.*, draw.subpt(clipped.dst.min, r.min)));
+            area.* = draw.rectsubpt(clipped.dst, delta);
+            sp.* = draw.subpt(clipped.src.min, offset);
+            if (move_dst) {
+                const stack = d.screens.getPtr(dv.?.screen).?;
+                delta = draw.addpt(delta, dv.?.window.delta());
+                dst = stack.state.image;
+                dv = stack.parent;
+            }
+            if (move_src) {
+                const stack = d.screens.getPtr(sv.?.screen).?;
+                offset = draw.addpt(offset, sv.?.window.delta());
+                src = stack.state.image;
+                sv = stack.parent;
+            }
+        }
+    }
     fn saveLayerSource(context: *anyopaque, id: StorageId, area: Rect) void {
         const d: *Device = @ptrCast(@alignCast(context));
         d.saveSource(d.views.get(id).?, area, false);
@@ -1038,14 +1071,15 @@ pub const Device = struct {
                     const src = try d.drawImage(source, .source);
                     const mask_id = try number(&r);
                     const mask = try d.drawable(mask_id);
-                    const area = try rectangle(&r);
-                    const sp = try point(&r);
-                    const mp = try point(&r);
+                    var area = try rectangle(&r);
+                    var sp = try point(&r);
+                    var mp = try point(&r);
                     const op = d.op;
                     d.op = .SoverD;
                     // libmemlayer ignores window masks, but devdraw has
                     // already consumed the draw operator and flushes dst.
                     if (d.views.contains(try d.resolve(mask_id))) continue;
+                    if (mask.repl and !try d.clipLayerMask(target, source, mask, &area, &sp, &mp)) continue;
                     try mem.memimagedraw(dst, area, src, sp, mask, mp, op);
                 },
                 'y', 'Y', 'r' => try d.transfer(&r, cmd),
