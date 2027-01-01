@@ -175,3 +175,41 @@ with tempfile.TemporaryDirectory() as tmp:
     compare("re", stdin=b"/.*/H\n/[/\np\n")
     (root / "reindex").write_text("cat\t0suffix\ndog\t11\n" + "x" * 200 + "\t10\n")
     compare("re", "-c", "/.*/A")
+
+    # Movie tags print in a fixed order. Repeated credits split on the
+    # last underscore, with a special case for people playing themselves.
+    movie = root / "movie"
+    movie.mkdir()
+    first = (b"$$\nTI First   title\n continued\nAN ignored\nTX First paragraph\n"
+             b" with continuation\nCA Captain_Smith_Jane Doe\nCO Canada\n"
+             b"CA Sam_Himself\nCA Ada_Herself\nCR Effects_Artist\n"
+             b"AW Prize_Winner\nAU Novel_Writer\nAU Screenplay_Author\n"
+             b"RD 1998\nMP PG\nRT 96 min\nBW C\nVD Tape\nCN Camera\n"
+             b"DR One\nDR Ignored\nPR Two\nAB Summary\nNT Note\n"
+             b"CR Uncredited\nTX Second   paragraph\n")
+    second = b"$$\nTI Second\nBW bw\nCA Plain Name\nTX " + b"word " * 20 + b"\n"
+    (movie / "data").write_bytes(first + second + b"$$\nTI Last\n")
+    heads = f"0\tFirst title continued\n{len(first)}\tSecond\n{len(first)+len(second)}\tLast\n".encode()
+    for name, index in (("movie", "movtindex"), ("movied", "movdindex"), ("moviea", "movaindex")):
+        (root / index).write_text(f"first\t0\nsecond\t{len(first)}\n")
+        compare(name, "-c", "/.*/P")
+        check_index(name, heads)
+    # The C formatter can crash after the last complete record. Keep
+    # address comparisons within records that have a following marker.
+    def exercise_tagged(name):
+        compare(name, "-k")
+        for command in ("#0p", "#0h", "#0r", "#0+p", "#0+h", "#0+r", "/.*/H", "/.*/P", "/.*/R", "/.*/A"):
+            compare(name, "-c", command)
+
+    exercise_tagged("movie")
+
+    # Slang retains the space before each next tag and treats unknown
+    # two-letter tags as continuations, even in raw mode.
+    first = (b"me fir@st\npr pro\nps noun\nnu 1\nla old\ndf foo  bar\n"
+             b"  baz\nzz xyz\nex example\ndx other\net source\nxr see\nxx end\n")
+    second = b"me second\n continued\ndf " + b"more  " * 18 + b"\n"
+    (root / "slang").write_bytes(first + second + b"me last\n")
+    (root / "slangindex").write_text(f"first\t0\nsecond\t{len(first)}\n")
+    exercise_tagged("slang")
+    check_index("slang", f"0\tfirst \n{len(first)}\tsecond continued \n{len(first)+len(second)}\tlast\n".encode())
+    compare("slang", "-D", "-c", "#0p")

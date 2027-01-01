@@ -47,8 +47,8 @@ fn nextEntry(format: data.Format, book: Str, start: usize) usize {
         if (switch (format) {
             .collins => starts(line, ">H<") and pos + line.len < book.len,
             .thesaurus => starts(line, "*L") and pos + line.len < book.len,
-            .slang => starts(line, "me "),
-            .movie => starts(line, "$$"),
+            .slang => starts(line, "me ") and pos + line.len < book.len,
+            .movie => starts(line, "$$") and pos + line.len < book.len,
             .roget => line.len > 0 and std.ascii.isDigit(line[0]) and std.mem.find(u8, line, " -- ") != null,
             else => false,
         }) return pos;
@@ -189,47 +189,6 @@ const Printer = struct {
         }
         try p.nl(0);
     }
-    fn tagged(p: *Printer, entry: Str, cmd: u8, movie: bool) !void {
-        if (movie and cmd == 'r') return p.out.writeAll(entry);
-        var lines = std.mem.splitScalar(u8, entry, '\n');
-        while (lines.next()) |line| {
-            if (line.len < 3) continue;
-            const tag = line[0..2];
-            const value = std.mem.trimStart(u8, line[2..], " \t");
-            if (eq(tag, if (movie) "TI" else "me")) {
-                try p.put(value);
-                try p.nl(0);
-                if (cmd == 'h') return;
-                continue;
-            }
-            if (cmd == 'h') continue;
-            if (movie) {
-                const labels = [_]Str{ "RD", "DR", "PR", "VD", "AU", "RT", "TX" };
-                for (labels, [_]Str{ "Released: ", "Director: ", "Producer: ", "Video: ", "By: ", "Running time: ", "" }) |key, label| {
-                    if (eq(key, tag)) {
-                        try p.nl(1);
-                        try p.put(label);
-                        try p.put(value);
-                    }
-                }
-                continue;
-            }
-            if (eq(tag, "nu")) try p.nl(2);
-            if (eq(tag, "ps")) try p.nl(1);
-            const tags = [_]Str{ "df", "dx", "et", "ex", "la", "nu", "pr", "ps", "xr", "xx" };
-            for (tags, [_]Str{ "", "", "[", "E.g., ", "(", "", "[", "", "See ", "See " }, [_]Str{ ".  ", ".  ", "] ", ".  ", ") ", ".  ", "] ", ". ", ".  ", ".  " }) |key, before, after| {
-                if (eq(key, tag)) {
-                    try p.put(before);
-                    for (value) |c| if (c != '@') {
-                        try p.put(&.{c});
-                    };
-                    try p.put(after);
-                    break;
-                }
-            }
-        }
-        try p.nl(0);
-    }
     fn thesaurus(p: *Printer, entry: Str, cmd: u8) !void {
         var text = entry;
         while (text.len != 0) {
@@ -294,7 +253,8 @@ const Printer = struct {
             .world => try world.print(p, entry, cmd),
             .thesaurus => try p.thesaurus(entry, cmd),
             .roget => try p.roget(entry, cmd),
-            .slang, .movie => try p.tagged(entry, cmd, format == .movie),
+            .slang => try @import("dicttagged.zig").slang(p, entry, cmd),
+            .movie => try @import("dicttagged.zig").movie(p, entry, cmd),
             .ahd => try ahd.print(p, entry, cmd),
         }
     }
@@ -327,9 +287,12 @@ const Session = struct {
         if (s.format == .german) return collins.germanEnd(s.book, pos);
         const end = nextEntry(s.format, s.book, pos);
         if (s.format == .robert and end - pos < 16) return null;
-        // Both tagged formats require a following header. Only mkindex falls
+        // These tagged formats require a following header. Only mkindex falls
         // back to EOF when the marker is missing.
-        if ((s.format == .thesaurus or s.format == .collins) and end == s.book.len) return null;
+        if (end == s.book.len) switch (s.format) {
+            .thesaurus, .collins, .movie, .slang => return null,
+            else => {},
+        };
         if (s.format == .world and end - pos < 6) return null;
         return end;
     }
@@ -645,4 +608,19 @@ test "dictionary prefix lookup preserves or clears the current address like loca
     try std.testing.expectEqualSlices(usize, &.{ 2, 4 }, offsets.items);
     try std.testing.expectError(error.NoMatch, index_search.search(a, index, "CAFE", false, false, &offsets));
     try std.testing.expectEqual(0, offsets.items.len);
+}
+
+test "movie and slang lookup require a complete following header" {
+    var buf: [256]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var s = Session{ .a = std.testing.allocator, .book = "$$\nTI One\n$$", .index = "", .out = &out, .format = .movie };
+    try std.testing.expect(s.entryEnd(0) == null);
+    s.book = "$$\nTI One\n$$\nTI Two\n";
+    try std.testing.expectEqual(10, s.entryEnd(0).?);
+    try std.testing.expect(s.entryEnd(10) == null);
+    s.format = .slang;
+    s.book = "me one\nme two";
+    try std.testing.expect(s.entryEnd(0) == null);
+    s.book = "me one\nme two\n";
+    try std.testing.expectEqual(7, s.entryEnd(0).?);
 }
