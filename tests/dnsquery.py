@@ -1,6 +1,7 @@
 """Compare the interactive DNS file protocol on a private namespace socket."""
 import os
 from pathlib import Path
+import select
 import socket
 from struct import pack, unpack
 import subprocess
@@ -18,13 +19,14 @@ def exercise(cmd, service, fail=None):
         argv = [] if service == "dns" else ["-x" + service]
         with subprocess.Popen(cmd + argv, env=dict(os.environ, NAMESPACE=ns),
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            visible = []
             writes = []
             setup = []
             conn, _ = server.accept()
             with conn, conn.makefile("rb") as pipe:
                 conn.settimeout(5)
                 proc.stdin.write(b"\nx\nalpha.test\n192.0.2.7\n2001:db8::1\nalpha.test mx\n"
-                                 b"7.2.0.192.in-addr.arpa ptr\nalpha.test ptr\nno-newline")
+                                 b"alpha.test mx\x00ignored\n7.2.0.192.in-addr.arpa ptr\nalpha.test ptr\nno-newline")
                 proc.stdin.close()
                 while header := pipe.read(7):
                     size, kind, tag = unpack("<IBH", header)
@@ -62,6 +64,11 @@ def exercise(cmd, service, fail=None):
                     elif kind == 116:
                         num, offset, count = unpack("<IQI", data)
                         assert (num, count) == (fid, 1024)
+                        if len(writes) == 1:
+                            # Each earlier answer must already be on stdout
+                            # before the service responds to the next read.
+                            assert select.select([proc.stdout], [], [], 2)[0], offset
+                            visible.append(os.read(proc.stdout.fileno(), 4096))
                         if len(writes) == 3:
                             reply, body = 107, b"\x04\x00read"
                         else:
@@ -72,7 +79,7 @@ def exercise(cmd, service, fail=None):
                     conn.sendall(pack("<IBH", len(body) + 7, reply, tag) + body)
             assert proc.wait(timeout=5) == (0 if fail is None else 1)
             stderr = proc.stderr.read().replace(os.fsencode(original[0]) + b": ", b"dnsquery: ")
-            return setup, writes, proc.stdout.read(), stderr
+            return setup, writes, visible, proc.stdout.read(), stderr
 
 
 for service in ("dns", "other"):
