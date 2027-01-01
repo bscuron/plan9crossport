@@ -116,7 +116,16 @@ fn direction(word: Str) ?P {
 }
 pub const Lexer = struct {
     rest: Str,
+    pic_words: bool = false,
     pub fn take(l: *Lexer) Str {
+        while (true) {
+            const word = l.raw();
+            // picl ignores these words outside quoted strings. Keep them
+            // visible to grap and to the macro expansion pass.
+            if (!l.pic_words or !(eq(word, "of") or eq(word, "the") or eq(word, "way") or eq(word, "solid"))) return word;
+        }
+    }
+    fn raw(l: *Lexer) Str {
         while (true) {
             l.rest = std.mem.trimStart(u8, l.rest, " \r\t");
             if (l.rest.len == 0) return "";
@@ -309,7 +318,9 @@ pub const Layout = struct {
     fn prefix(l: *Lexer) ?Str {
         var ahead = l.*;
         const word = ahead.take();
-        if (ahead.accept("of")) {
+        // Corner phrases consume their own "of" before the lexer can
+        // discard it. A fraction followed by "of the way" is a value.
+        if ((!l.pic_words or !dimension(word)) and eq(ahead.raw(), "of")) {
             l.* = ahead;
             return word;
         }
@@ -636,7 +647,7 @@ pub const Layout = struct {
             if (eq(word, "(")) nesting += 1;
             if (eq(word, ")")) {
                 nesting -= 1;
-                if (nesting == 0) return self.printsPosition(.{ .rest = body[0 .. body.len - l.rest.len - 1] });
+                if (nesting == 0) return self.printsPosition(.{ .rest = body[0 .. body.len - l.rest.len - 1], .pic_words = input.pic_words });
             }
         }
     }
@@ -1038,6 +1049,7 @@ pub const Layout = struct {
     }
     pub fn parse(self: *Layout, l: *Lexer, level: usize) anyerror!void {
         if (level > 40) return error.TooDeep;
+        l.pic_words = !self.grap;
         while (true) {
             if (self.warning_input != null) return error.PictureWarning;
             while (l.accept(";")) {}

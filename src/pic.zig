@@ -265,3 +265,28 @@ test "pic prints values before rendering and reset keeps user variables across p
     , "-", 0);
     try std.testing.expectEqualStrings(".lf 1 -\n0.5\n1.5\n1\n1.5\n0, 0\n.lf 5\n1.5\n0.75\nfoo=17\n.lf 8\n", out.written());
 }
+
+test "pic svgpic and tpic interpolate between named and numbered corners with optional words" {
+    for (0..3) |mode| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var out = Io.Writer.Allocating.init(arena.allocator());
+        var c = Context{ .io = std.testing.io, .a = arena.allocator(), .out = &out.writer, .svg = mode == 1, .tex = mode == 2 };
+        try c.process(
+            \\.PS
+            \\A: box wid 2 ht 2 at 1,1
+            \\B: box wid 2 ht 2 at 5,5
+            \\M: .25 of the way between right of the 1st box and left of the last box
+            \\print M
+            \\print the top of the last box
+            \\print the last box.wid
+            \\line solid from M to 1/2 of the way between A and B
+            \\print last line.end
+            \\print "of the way"
+            \\.PE
+            \\
+        , "-", 0);
+        try std.testing.expectEqual(0, c.warnings);
+        try std.testing.expect(std.mem.find(u8, out.written(), "2.5, 2\n5, 6\n2\n3, 3\nof the way\n") != null);
+    }
+}
