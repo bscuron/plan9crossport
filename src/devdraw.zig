@@ -748,7 +748,7 @@ pub const Device = struct {
                 try out.writeInt(u32, len, .big);
             },
             6, 28 => if (body.len != @as(usize, if (kind == 6) 73 else 337)) return error.InvalidCursor,
-            4, 8, 12, 24, 30 => {},
+            8, 12, 30 => {},
             else => return error.UnsupportedRequest,
         }
     }
@@ -823,6 +823,12 @@ const Events = struct {
     }
 };
 
+fn requestMove(window: ?*Window, body: Str) !void {
+    if (body.len < 8) return error.BadMessage;
+    const x = std.mem.readInt(i32, body[0..4], .big);
+    const y = std.mem.readInt(i32, body[4..8], .big);
+    if (window) |w| try w.warpPointer(draw.Pt(x, y));
+}
 fn requestResize(device: *Device, window: ?*Window, events: *Events, body: Str) !void {
     var r = Io.Reader.fixed(body);
     const x = try r.takeInt(i32, .big);
@@ -881,7 +887,13 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
         var reply = Io.Writer.Allocating.init(a);
         defer reply.deinit();
         var code = kind +% 1;
-        const result = if (kind == 26) requestResize(&device, if (active) &window else null, &events, body) else device.request(kind, body, &reply.writer);
+        const host = if (active) &window else null;
+        const result = switch (kind) {
+            4 => requestMove(host, body),
+            24 => if (host) |w| w.foreground() else {},
+            26 => requestResize(&device, host, &events, body),
+            else => device.request(kind, body, &reply.writer),
+        };
         result catch |err| {
             code = 1;
             reply.writer.end = 0;

@@ -170,6 +170,9 @@ fn replaceCursor(self: *W, next: ?Handle) void {
 }
 pub fn warp(self: *W, p: @import("draw.zig").Point) void {
     if (p.x < 0 or p.y < 0 or p.x >= self.width or p.y >= self.height) return;
+    self.warpPointer(p) catch {};
+}
+pub fn warpPointer(self: *W, p: @import("draw.zig").Point) !void {
     var pt = Point{ .x = p.x, .y = p.y };
     if (api.ClientToScreen(self.hwnd, &pt) == 0) return;
     // Wine skips the X11 warp if the requested client point matches

@@ -57,6 +57,11 @@ pub const Window = union(enum) {
             inline else => |*window| window.warp(p),
         }
     }
+    pub fn warpPointer(w: *Window, p: @import("draw.zig").Point) !void {
+        switch (w.*) {
+            inline else => |*window| try window.warpPointer(p),
+        }
+    }
     pub fn setCursor(w: *Window, shape: ?@import("cursor.zig").Cursor2) !void {
         switch (w.*) {
             inline else => |*window| try window.setCursor(shape),

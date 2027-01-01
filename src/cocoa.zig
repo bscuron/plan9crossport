@@ -268,6 +268,9 @@ fn rgbaCursor(dst: [*]u8, stride: usize, c: Cursor) void {
 }
 pub fn warp(w: *Cocoa, p: @import("draw.zig").Point) void {
     if (p.x < 0 or p.y < 0 or p.x >= w.width or p.y >= w.height) return;
+    w.warpPointer(p) catch {};
+}
+pub fn warpPointer(w: *Cocoa, p: @import("draw.zig").Point) !void {
     const move = w.o.warp_cursor orelse return;
     const pool = w.o.pool();
     defer w.o.drain(pool);
@@ -278,7 +281,7 @@ pub fn warp(w: *Cocoa, p: @import("draw.zig").Point) void {
     // CoreGraphics uses the top left of that screen, including on Retina.
     const frame: *const fn (Id, Id) callconv(.c) Rect = @ptrCast(@alignCast(w.o.send_rect));
     const height = frame(main, w.o.selector("frame")).size.height;
-    const point = Point{ .x = @floatFromInt(p.x), .y = @floatFromInt(@as(i32, w.height) - p.y) };
+    const point = Point{ .x = @floatFromInt(p.x), .y = @as(f64, @floatFromInt(w.height)) - @as(f64, @floatFromInt(p.y)) };
     const absolute = w.o.msg(Point, w.window, "convertPointToScreen:", .{point});
     _ = move(.{ .x = absolute.x, .y = height - absolute.y });
 }

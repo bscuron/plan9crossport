@@ -375,6 +375,9 @@ void drawreplies(void) {
     freeimage(tile);
     freeimage(base);
 }
+void coverwindow(void);
+void checktop(void);
+void checkpointer(int,int);
 void main(int argc, char **argv) {
   Mouse m;
   Rectangle r;
@@ -404,11 +407,68 @@ void main(int argc, char **argv) {
   sharedimages();
   stalescreens();
   drawreplies();
+  coverwindow();
+  if(_displaytop(display)<0)sysfatal("top: %r");
+  checktop();
+  if(_displaymoveto(display,Pt(57,89))<0)sysfatal("move pointer: %r");
+  checkpointer(57,89);
+  if(_displaymoveto(display,Pt(-9,245))<0)sysfatal("move outside: %r");
+  checkpointer(-9,245);
   closedisplay(display);
   exits(nil);
 }
 C
-cc -I"$PLAN9/include" "$tmp/client.c" -L"$PLAN9/lib" -lmemlayer -lmemdraw -ldraw -lmux -lthread -l9 -lm -lpthread -o "$tmp/client"
+cat >"$tmp/observe.c" <<'C'
+#include <X11/Xlib.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+static Display *d;
+static Window target,root;
+static Window top(void) {
+    Window parent,r,*children,w;
+    unsigned int count;
+    if(!XQueryTree(d,root,&r,&parent,&children,&count) || !count)abort();
+    w=children[count-1];
+    XFree(children);
+    return w;
+}
+void coverwindow(void) {
+    Window cover;
+    d=XOpenDisplay(NULL);
+    if(!d)abort();
+    root=DefaultRootWindow(d);
+    target=top();
+    XMoveWindow(d,target,100,100);
+    cover=XCreateSimpleWindow(d,root,100,100,300,250,0,0,0);
+    XMapRaised(d,cover);
+    XSetInputFocus(d,cover,RevertToPointerRoot,CurrentTime);
+    XSync(d,False);
+}
+void checktop(void) {
+    Window focus;
+    int mode;
+    for(int i=0;i<100;i++){
+        XGetInputFocus(d,&focus,&mode);
+        if(focus==target && top()==target)return;
+        usleep(10000);
+    }
+    fprintf(stderr,"devdraw did not raise and focus the window\n");
+    exit(1);
+}
+void checkpointer(int x,int y) {
+    Window r,child;
+    int rx,ry,wx,wy;
+    unsigned int mask;
+    for(int i=0;i<100;i++){
+        if(XQueryPointer(d,target,&r,&child,&rx,&ry,&wx,&wy,&mask) && wx==x && wy==y)return;
+        usleep(10000);
+    }
+    fprintf(stderr,"expected pointer %d,%d got %d,%d\n",x,y,wx,wy);
+    exit(1);
+}
+C
+cc -I"$PLAN9/include" -I/usr/X11R6/include "$tmp/client.c" "$tmp/observe.c" -L/usr/X11R6/lib -lX11 -L"$PLAN9/lib" -lmemlayer -lmemdraw -ldraw -lmux -lthread -l9 -lm -lpthread -o "$tmp/client"
 export DISPLAY=:$((5000+$$%3000)) XAUTHORITY="$tmp/auth"
 touch "$XAUTHORITY"
 xauth add "$DISPLAY" . "$(openssl rand -hex 16)"
