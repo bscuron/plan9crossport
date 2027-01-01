@@ -300,7 +300,10 @@ const Parser = struct {
                 }
                 if (try p.take("[")) return p.node(.{ .kind = .array, .text = t.text, .args = try p.list("]", "") });
                 if (eq(t.text, "system") and p.is("(")) try p.restricted("system");
-                if (try p.take("(")) return p.node(.{ .kind = .call, .text = t.text, .args = try p.list(")", t.text) });
+                // lex.c returns CALL for ordinary names only when '('
+                // immediately follows the name. Builtins are keywords.
+                const builtin = recordBuiltin(t.text) or oneOf(t.text, &.{ "sprintf", "sub", "gsub", "close", "system", "split", "match", "index", "substr" });
+                if ((p.token.adjacent or builtin) and try p.take("(")) return p.node(.{ .kind = .call, .text = t.text, .args = try p.list(")", t.text) });
                 if (recordBuiltin(t.text)) return p.node(.{ .kind = .call, .text = t.text });
                 return p.node(.{ .kind = .name, .text = t.text });
             },
@@ -411,7 +414,14 @@ const Parser = struct {
             const parens = print and try p.take("(");
             const empty = p.is("}") or p.is(";") or p.is("\n") or p.token.kind == .eof or (print and (p.is(">") or p.is(">>") or p.is("|")));
             p.printing = if (print and !parens) p.depth + 1 else 0;
-            const args = if (empty) &.{} else try p.list(if (parens) ")" else "", "");
+            var args: []const *Node = if (empty) &.{} else try p.list(if (parens) ")" else "", "");
+            // In print (expr), expr the parentheses group just the
+            // first argument, leaving the remaining list at print depth.
+            if (parens and args.len == 1 and try p.take(",")) {
+                p.printing = p.depth + 1;
+                try p.breaks();
+                args = try std.mem.concat(p.a, *Node, &.{ args, try p.list("", "") });
+            }
             p.printing = 0;
             const stmt = try p.node(.{ .kind = .stmt, .text = keyword, .args = args });
             if (print and (p.is(">") or p.is(">>") or p.is("|"))) {

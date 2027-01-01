@@ -130,6 +130,22 @@ with TemporaryDirectory() as path:
     (tmp / "newline").write_bytes(b'BEGIN{print /abcdefghijk\n}')
     (tmp / "eof").write_bytes(b'/[')
     for options in [
+        # Keep a live cell across side effects and resolve subscripts once.
+        ('BEGIN{a[0]=4;print a[i++]++,i,a[0],a[1]}',),
+        ('BEGIN{a[1,1]=4;print ++a[++i,++j],i,j,a[1,1]}',),
+        ('BEGIN{i=1;a[1]=3;a[2]=9;print (a[i++] += i++),i,a[1],a[2]}',),
+        ('BEGIN{i=1;a[1]=4;print (a[i++] += i),i,a[1]}',),
+        ('BEGIN{i=1;a[i++]=i;print i,a[1];i+=i++;print i}',),
+        ('BEGIN{a[0]="abc";print sub(/a/,"x",a[i++]),i,a[0]}',),
+        ('BEGIN{a[0]="aaa";print gsub(/a/,++i,a[i++]),i,a[0]}',),
+        ('BEGIN{x="a";print x (x="b");print (x==(x="c")),x}',),
+        ('BEGIN{i=1;print (i==i++),i;print i+i++,i}',),
+        ('BEGIN{x=1/3;CONVFMT="%.2f";print (x=="z");CONVFMT="%.5f";print x ""}',),
+        ('BEGIN{x=1/3;CONVFMT="%.2f";print (x~/^0/);CONVFMT="%.5f";print x ""}',),
+        ('{i=1;print $(i++)++,i,$0}',),
+        ('{i=1;print gsub(/E/,"x",$(i++)),i,$0}',),
+        ('BEGIN{x=1;x/=0}',), ('BEGIN{x=1;x%=0}',),
+        ('BEGIN{print 1%0.1,9.9%3.3;x=1;x%=0.1;print x}',),
         # EOF supplies a slash. A bare newline inside a regexp is a
         # syntax error, with its own line and function context.
         ("/",), ("/BEGIN",), ("$1 ~ /BEGIN",), ("/absent",), ("/[",),

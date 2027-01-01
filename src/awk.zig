@@ -342,16 +342,30 @@ const Engine = struct {
         return @intCast(value);
     }
 
+    // execute() can return a live cell or a temporary. Preserve the
+    // resolved subscript across side effects, without retaining pointers
+    // into tables or field buffers that a later expression may resize.
+    const Operand = union(enum) {
+        name: Str,
+        field: usize,
+        array: struct { name: Str, key: Str },
+        literal: Str,
+        temporary: Value,
+    };
+
     fn assign(e: *Engine, node: *Node, v: Value) anyerror!void {
-        switch (node.kind) {
-            .name => {
+        try e.store(try e.operand(node), v);
+    }
+
+    fn store(e: *Engine, target: Operand, v: Value) !void {
+        switch (target) {
+            .name => |name| {
                 // Changing NF alone neither discards the existing fields nor
                 // invalidates $0. A later field edit uses the current NF.
-                if (eq(node.text, "NF") and natural(v.number) > 10000000) return error.FieldTooLarge;
-                try e.set(node.text, v);
+                if (eq(name, "NF") and natural(v.number) > 10000000) return error.FieldTooLarge;
+                try e.set(name, v);
             },
-            .field => {
-                const n = try e.fieldNumber(node);
+            .field => |n| {
                 if (n == 0) return e.splitRecord(try e.convert(v));
                 if (n > 10000000) return error.FieldTooLarge;
                 while (e.fields.items.len <= n) try e.fields.append(e.scratch, .{ .text = "" });
@@ -359,10 +373,7 @@ const Engine = struct {
                 if (n > natural(e.get("NF").number)) try e.set("NF", Value.count(n));
                 e.record_dirty = true;
             },
-            .array => {
-                const k = try e.key(node.args);
-                try (try e.array(node.text)).set(e.gpa, k, v);
-            },
+            .array => |entry| try (try e.array(entry.name)).set(e.gpa, entry.key, v),
             else => return error.NotAssignable,
         }
     }
@@ -432,9 +443,8 @@ const Engine = struct {
         return text;
     }
 
-    fn arrayCell(e: *Engine, n: *Node) anyerror!*Value {
-        const k = try e.key(n.args);
-        const t = try e.array(n.text);
+    fn arrayCell(e: *Engine, name: Str, k: Str) !*Value {
+        const t = try e.array(name);
         if (t.getPtr(k)) |v| return v;
         try t.set(e.gpa, k, .{ .text = "" });
         return t.getPtr(k).?;
@@ -442,23 +452,70 @@ const Engine = struct {
 
     fn string(e: *Engine, n: *Node) anyerror!Str {
         e.last_line = n.line;
-        switch (n.kind) {
-            .name => {
-                const cell = e.scope(n.text).variables.getPtr(n.text) orelse return "";
+        return e.textOf(try e.operand(n));
+    }
+
+    fn textOf(e: *Engine, ref: Operand) !Str {
+        switch (ref) {
+            .name => |name| {
+                const cell = e.scope(name).variables.getPtr(name) orelse return "";
                 return e.cellString(cell);
             },
-            .field => return e.fieldString(try e.fieldNumber(n)),
-            .array => return e.cellString(try e.arrayCell(n)),
-            .number => {
+            .field => |index| return e.fieldString(index),
+            .array => |entry| return e.cellString(try e.arrayCell(entry.name, entry.key)),
+            .literal => |text| {
                 // The original symbol table interns literals by spelling.
-                if (e.literals.getPtr(n.text)) |cell| return e.cellString(cell);
-                const v = Value.num(try std.fmt.parseFloat(f64, n.text));
+                if (e.literals.getPtr(text)) |cell| return e.cellString(cell);
+                const v = Value.num(try std.fmt.parseFloat(f64, text));
                 if (v.number == @trunc(v.number)) return v.str(e.scratch);
-                try Variables.set(e.gpa, &e.literals, n.text, v);
-                return e.cellString(e.literals.getPtr(n.text).?);
+                try Variables.set(e.gpa, &e.literals, text, v);
+                return e.cellString(e.literals.getPtr(text).?);
             },
-            else => return e.convert(try e.eval(n)),
+            .temporary => |v| return e.convert(v),
         }
+    }
+
+    fn valueOf(e: *Engine, ref: Operand) !Value {
+        return switch (ref) {
+            .literal => |text| if (e.literals.get(text)) |v| e.copy(v) else Value.num(try std.fmt.parseFloat(f64, text)),
+            .name => |name| e.copy(e.get(name)),
+            .array => |entry| e.copy((try e.arrayCell(entry.name, entry.key)).*),
+            .field => |index| e.field(index),
+            .temporary => |v| v,
+        };
+    }
+
+    fn operand(e: *Engine, n: *Node) anyerror!Operand {
+        const op = n.text;
+        switch (n.kind) {
+            .name => return .{ .name = op },
+            .field => return .{ .field = try e.fieldNumber(n) },
+            .array => {
+                const k = try e.key(n.args);
+                _ = try e.arrayCell(op, k);
+                return .{ .array = .{ .name = op, .key = k } };
+            },
+            .number => return .{ .literal = op },
+            .conditional => return e.operand(if ((try e.eval(n.x.?)).truth()) n.y.? else n.z.?),
+            .unary, .postfix => if (eq(op, "++") or eq(op, "--")) {
+                const target = try e.operand(n.x.?);
+                const old = (try e.valueOf(target)).number;
+                try e.store(target, Value.num(old + @as(f64, if (eq(op, "++")) 1 else -1)));
+                return if (n.kind == .postfix) .{ .temporary = Value.num(old) } else target;
+            },
+            .binary => if (oneOf(op, &.{ "=", "+=", "-=", "*=", "/=", "%=", "^=" })) {
+                // assign() executes the right side first, but reads its
+                // value only after evaluating the left subscript.
+                const rhs = try e.operand(n.y.?);
+                const target = try e.operand(n.x.?);
+                const y = try e.valueOf(rhs);
+                const result = if (eq(op, "=")) y else try e.arithmetic(n, try e.valueOf(target), y);
+                try e.store(target, result);
+                return target;
+            },
+            else => {},
+        }
+        return .{ .temporary = try e.evaluate(n) };
     }
     fn pattern(e: *Engine, n: *Node) anyerror!Str {
         return if (n.kind == .regex) n.text else e.string(n);
@@ -469,15 +526,15 @@ const Engine = struct {
         return re.matches(s);
     }
     fn eval(e: *Engine, n: *Node) anyerror!Value {
+        return e.valueOf(try e.operand(n));
+    }
+
+    fn evaluate(e: *Engine, n: *Node) anyerror!Value {
         const a = e.scratch;
         const op = n.text;
         switch (n.kind) {
-            .number => return if (e.literals.get(op)) |v| e.copy(v) else Value.num(try std.fmt.parseFloat(f64, op)),
             .string => return Value.string(op),
             .regex => return Value.boolean(try e.match(try e.record(), op)),
-            .name => return e.copy(e.get(op)),
-            .array => return e.copy((try e.arrayCell(n)).*),
-            .field => return e.field(try e.fieldNumber(n)),
             .getline => {
                 const row = if (n.y) |source| blk: {
                     const pipe = eq(n.text, "|");
@@ -499,33 +556,21 @@ const Engine = struct {
                 return Value.num(1);
             },
             .call => return e.call(op, n.args),
-            .conditional => return e.eval(if ((try e.eval(n.x.?)).truth()) n.y.? else n.z.?),
-            .unary, .postfix => {
+            .unary => {
                 const v = try e.eval(n.x.?);
                 if (eq(op, "!")) return Value.boolean(!v.truth());
-                if (eq(op, "-")) return Value.num(-v.number);
-                if (eq(op, "+")) return Value.num(v.number);
-                const next = Value.num(v.number + @as(f64, if (eq(op, "++")) 1 else -1));
-                try e.assign(n.x.?, next);
-                return if (n.kind == .postfix) Value.num(v.number) else next;
+                return Value.num(if (eq(op, "-")) -v.number else v.number);
             },
             .binary => {},
             else => return error.InvalidExpression,
         }
-        if (eq(op, "=")) {
-            const value = try e.eval(n.y.?);
-            try e.assign(n.x.?, value);
-            return value;
-        }
-        if (eq(op, "concat")) return Value.string(try std.mem.concat(a, u8, &.{ try e.string(n.x.?), try e.string(n.y.?) }));
-        const x = try e.eval(n.x.?);
-        if (eq(op, "&&")) return Value.boolean(x.truth() and (try e.eval(n.y.?)).truth());
-        if (eq(op, "||")) return Value.boolean(x.truth() or (try e.eval(n.y.?)).truth());
-        if (eq(op, "in")) return Value.boolean((try e.array(n.y.?.text)).getPtr(try e.convert(x)) != null);
-        if (eq(op, "~") or eq(op, "!~")) return Value.boolean((try e.match(try e.convert(x), try e.pattern(n.y.?))) != eq(op, "!~"));
-        const y = try e.eval(n.y.?);
-        if (oneOf(op, &.{ "==", "!=", "<", ">", "<=", ">=" })) {
-            const order = if (x.numeric and y.numeric) std.math.order(x.number, y.number) else std.mem.order(u8, try e.convert(x), try e.convert(y));
+        if (eq(op, "concat") or oneOf(op, &.{ "==", "!=", "<", ">", "<=", ">=" })) {
+            const left = try e.operand(n.x.?);
+            const right = try e.operand(n.y.?);
+            if (eq(op, "concat")) return Value.string(try std.mem.concat(a, u8, &.{ try e.textOf(left), try e.textOf(right) }));
+            const x = try e.valueOf(left);
+            const y = try e.valueOf(right);
+            const order = if (x.numeric and y.numeric) std.math.order(x.number, y.number) else std.mem.order(u8, try e.textOf(left), try e.textOf(right));
             return Value.boolean(switch (op[0]) {
                 '=' => order == .eq,
                 '!' => order != .eq,
@@ -533,17 +578,36 @@ const Engine = struct {
                 else => order == .lt or (op.len == 2 and order == .eq),
             });
         }
-        const result = Value.num(switch (op[0]) {
+        if (eq(op, "in")) {
+            _ = try e.array(n.y.?.text);
+            const k = try e.string(n.x.?);
+            return Value.boolean((try e.array(n.y.?.text)).getPtr(k) != null);
+        }
+        if (eq(op, "~") or eq(op, "!~")) return Value.boolean((try e.match(try e.string(n.x.?), try e.pattern(n.y.?))) != eq(op, "!~"));
+        const x = try e.eval(n.x.?);
+        if (eq(op, "&&")) return Value.boolean(x.truth() and (try e.eval(n.y.?)).truth());
+        if (eq(op, "||")) return Value.boolean(x.truth() or (try e.eval(n.y.?)).truth());
+        return e.arithmetic(n, x, try e.eval(n.y.?));
+    }
+
+    fn arithmetic(e: *Engine, n: *Node, x: Value, y: Value) !Value {
+        const op = n.text;
+        if (y.number == 0) {
+            if (eq(op, "/=")) return e.runtimeError(n, "division by zero in /=", .{});
+            if (eq(op, "%=")) return e.runtimeError(n, "division by zero in %=", .{});
+            if (eq(op, "/")) return e.runtimeError(n, "division by zero", .{});
+            if (eq(op, "%")) return e.runtimeError(n, "division by zero in mod", .{});
+        }
+        return Value.num(switch (op[0]) {
             '+' => x.number + y.number,
             '-' => x.number - y.number,
             '*' => if (eq(op, "**")) std.math.pow(f64, x.number, y.number) else x.number * y.number,
-            '/' => if (y.number == 0) return e.runtimeError(n, "division by zero", .{}) else x.number / y.number,
-            '%' => if (y.number == 0) return e.runtimeError(n, "division by zero in mod", .{}) else @rem(x.number, y.number),
+            '/' => x.number / y.number,
+            // Both arith() and assign() truncate the rounded quotient.
+            '%' => x.number - y.number * @trunc(x.number / y.number),
             '^' => std.math.pow(f64, x.number, y.number),
             else => return error.InvalidOperator,
         });
-        if (op.len == 2 and op[1] == '=') try e.assign(n.x.?, result);
-        return result;
     }
 
     fn recordBuiltin(e: *Engine, name: Str, args: []const *Node) anyerror!Value {
@@ -688,7 +752,8 @@ const Engine = struct {
     }
     fn substitute(e: *Engine, args: []const *Node, global: bool) !Value {
         if (args.len < 2) return error.MissingArgument;
-        const s = if (args.len > 2) try e.string(args[2]) else try e.record();
+        const target = if (args.len > 2) try e.operand(args[2]) else Operand{ .field = 0 };
+        const s = try e.textOf(target);
         const pat = try e.pattern(args[0]);
         const replacement = try e.string(args[1]);
         const re = try e.compiled(pat);
@@ -712,7 +777,7 @@ const Engine = struct {
         }
         if (count > 0) {
             try result.writer.writeAll(s[at..]);
-            if (args.len > 2) try e.assign(args[2], Value.string(result.written())) else try e.splitRecord(result.written());
+            try e.store(target, Value.string(result.written()));
         }
         return Value.count(count);
     }
