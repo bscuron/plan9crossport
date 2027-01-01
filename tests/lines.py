@@ -41,6 +41,16 @@ with tempfile.TemporaryDirectory() as directory:
     check("uniq", ".")
     check("uniq", "missing")
     check("uniq", "rows", "extra")
+    if os.name == "posix":
+        check("uniq", os.fsdecode(b"missing\xff"))
+        check("uniq", "rows", os.fsdecode(b"extra\x80z"))
+        # A full Brdline buffer terminates input while the pipe is still open.
+        for command in ((reference / "uniq",), (nine, "uniq"), (nine.with_name("uniq"),)):
+            with subprocess.Popen(command, cwd=directory, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE) as p:
+                p.stdin.write(b"x" * 8192)
+                p.stdin.flush()
+                assert p.wait(timeout=5) == 0 and p.stdout.read() == b"", command
 
     Path(directory, "empty").write_bytes(b"")
     Path(directory, "numbers").write_bytes(b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n")

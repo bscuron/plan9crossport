@@ -119,12 +119,12 @@ pub fn uniq(io: Io, argv: Args, out: *Io.Writer) !u8 {
         }
     }
     const file = if (args.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, args[0], .{}) catch {
-        std.debug.print("cannot open {s}\n", .{args[0]});
+        std.debug.print("cannot open {f}\n", .{@import("utf.zig").fmtString(args[0])});
         return 1;
     };
     defer if (args.len != 0) file.close(io);
     if (args.len > 1) {
-        std.debug.print("unexpected argument {s}\n", .{args[1]});
+        std.debug.print("unexpected argument {f}\n", .{@import("utf.zig").fmtString(args[1])});
         return 1;
     }
     var buf: [8192]u8 = undefined;
@@ -133,23 +133,16 @@ pub fn uniq(io: Io, argv: Args, out: *Io.Writer) !u8 {
 }
 
 fn groups(in: *Io.Reader, out: *Io.Writer, opts: Options) !u8 {
-    var buffers: [2][8192]u8 = undefined;
-    var index: u1 = 0;
+    var input = @import("bio.zig").Biobuf{ .reader = in };
+    var saved: [8000]u8 = undefined;
     var first: []const u8 = "";
     var count: usize = 0;
-    while (true) {
-        var record = Io.Writer.fixed(&buffers[index]);
-        // Brdline ends input both on read failure and when a record
-        // fills the buffer without a delimiter.
-        const len = in.streamDelimiterEnding(&record, '\n') catch break;
-        // Brdline only returns complete records.
-        if (in.seek == in.end or len >= 8192) break;
-        in.toss(1);
-        if (len >= 7998) {
+    while (input.rdline('\n') catch null) |record| {
+        if (record.len >= saved.len - 1) {
             std.debug.print("line too long\n", .{});
             return 1;
         }
-        const line = std.mem.sliceTo(record.buffered(), 0);
+        const line = std.mem.sliceTo(record[0 .. record.len - 1], 0);
         if (count != 0) {
             const a = opts.key(first);
             const b = opts.key(line);
@@ -159,8 +152,8 @@ fn groups(in: *Io.Reader, out: *Io.Writer, opts: Options) !u8 {
             }
             try opts.emit(out, first, count);
         }
-        first = line;
-        index ^= 1;
+        @memcpy(saved[0..line.len], line);
+        first = saved[0..line.len];
         count = 1;
     }
     if (count != 0) try opts.emit(out, first, count);
