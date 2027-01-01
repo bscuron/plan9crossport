@@ -415,9 +415,15 @@ const Formatter = struct {
         var total: i64 = 0;
         var op: u8 = '+';
         while (s.len != 0) {
-            if (std.mem.findScalar(u8, "+-*/%", s[0]) != null) {
+            const operators: Str = if (f.html != null) "+-*/%<>=&:" else "+-*/%";
+            var equal = false;
+            if (std.mem.findScalar(u8, operators, s[0]) != null) {
                 op = s[0];
                 s = s[1..];
+                if ((op == '<' or op == '>' or op == '=') and starts(s, "=")) {
+                    equal = true;
+                    s = s[1..];
+                }
             }
             const absolute = default == 'v' and f.html == null and starts(s, "|");
             if (absolute) s = s[1..];
@@ -443,6 +449,11 @@ const Formatter = struct {
                 '*' => total * val,
                 '/' => if (val == 0) 0 else @divTrunc(total, val),
                 '%' => if (val == 0) 0 else @rem(total, val),
+                '=' => @intFromBool(total == val),
+                '<' => @intFromBool(total < val or (equal and total == val)),
+                '>' => @intFromBool(total > val or (equal and total == val)),
+                '&' => total & val,
+                ':' => total | val,
                 else => total + val,
             }, -100000000, 100000000);
         }
@@ -1672,6 +1683,7 @@ const Formatter = struct {
                     try html.text(f, try f.expandLine(raw, 0, false, true), &lines, physical);
                     continue;
                 }
+                raw = try html.conditionalLine(f, raw) orelse continue;
             }
             const control = f.controlWidth(raw);
             if ((control != 0 and starts(raw[control..], "\\\"")) or (f.html == null and starts(raw, "\\\""))) continue;
@@ -2001,13 +2013,17 @@ pub fn htmlRun(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, pr
     }
     for (args) |path| try f.file(path, 0);
     if (args.len == 0 or stdin) try f.file("-", 0);
+    if (f.html.?.overflow) return 1;
     try f.html.?.finishDefinition(&f, true);
     f.html.?.fragment = "";
+    f.html.?.skip_depth = 0;
+    f.html.?.skip_next = false;
     f.stopped = false;
     f.html.?.dot = ".";
     f.html.?.at_eof = true;
     f.html.?.continued = false;
     if (f.macros.get("eof")) |body| try f.invoke(body, "", 0);
+    if (f.html.?.overflow) return 1;
     try f.html.?.finishDefinition(&f, true);
     try f.html.?.close();
     try f.html.?.closeBlocks(0);
