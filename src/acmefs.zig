@@ -9279,6 +9279,35 @@ test "Acme Edit cross-file move accepts numerically overlapping rune addresses" 
     try t.expectEqualStrings("Ω!\n", two.doc.body.items);
 }
 
+test "Acme Edit merges nearby replacements before overlapping edits and rolls back failed groups" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const a = try h.create("one");
+    const b = try h.create("two");
+    for ([_]*Window{ a, b }) |w| try w.doc.body.appendSlice(h.a, "aλcdef");
+    try v.editCommand(a, ",{#0,#1c/X/\n#3,#4c/Y/\n#1i/Z/\n}");
+    try t.expectEqualStrings("XλcYdef", a.doc.body.items);
+    try t.expect(h.error_window == null);
+    const revision = a.doc.revision;
+    try t.expectError(error.Substitution, v.editCommand(a, ",{#0,#3c/A/\n#1,#2c/B/\ns/missing/C/\n}"));
+    try t.expectEqualStrings("XλcYdef", a.doc.body.items);
+    try t.expectEqual(revision, a.doc.revision);
+    try t.expect(h.error_window == null);
+    try a.history(&h, false);
+    try t.expectEqualStrings("aλcdef", a.doc.body.items);
+    try v.editCommand(a, ",{#0,#1d\n#1,#3d\n#0i/Z/\n}");
+    try t.expectEqualStrings("cdef", a.doc.body.items);
+    try t.expect(h.error_window == null);
+    try a.history(&h, false);
+    try v.editCommand(a, "X/one|two/{#0,#3c/Q/\n#1,#2d\n}");
+    try t.expectEqualStrings("warning: changes out of sequence\n", h.get(h.error_window.?).?.doc.body.items);
+    for ([_]*Window{ a, b }) |w| try t.expectEqualStrings("Qef", w.doc.body.items);
+    try b.history(&h, false);
+    for ([_]*Window{ a, b }) |w| try t.expectEqualStrings("aλcdef", w.doc.body.items);
+}
+
 test "Acme Edit out of order cross-window transfers track the destination selection" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };

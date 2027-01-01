@@ -199,6 +199,8 @@ const Editor = struct {
     allow_marks: bool = true,
     nested: ?*AcmeNested = null,
     unordered: bool = false,
+    merged_text: std.ArrayList(u8) = .empty,
+    merged_runes: usize = 0,
     last: Str = "",
     changes: std.ArrayList(Change) = .empty,
     owner: ?*Menu = null,
@@ -542,25 +544,55 @@ const Editor = struct {
         return span(first.start, lhs.end);
     }
     fn change(e: *Editor, d: Range, s: Str) !void {
-        if (d.start == d.end and s.len == 0) return;
-        if (e.nested) |plan| {
-            if (plan.op != 0) return plan.append(e.a, 'c', d, s);
-        }
-        if (e.changes.getLastOrNull()) |prev| if (prev.range.end > d.start) {
-            if (!e.acme_edit) return error.Sequence;
-            if (!e.unordered) try e.out.writeAll("warning: changes out of sequence\n");
-            e.unordered = true;
-        };
-        try e.changes.append(e.a, .{ .range = d, .text = s });
+        try e.recordChange(d, s, false);
     }
     fn replace(e: *Editor, d: Range, text: Str) !void {
         if (e.acme_edit and text.len > acme_rbufsize) {
             const count = runeCount(text);
             if (count > acme_rbufsize) return e.acmeError("internal error: replacement string too large({d})", .{count});
         }
-        const before = e.changes.items.len;
-        try e.change(d, text);
-        if (e.changes.items.len > before) e.changes.items[before].replace = true;
+        try e.recordChange(d, text, true);
+    }
+    fn recordChange(e: *Editor, d: Range, s: Str, replacing: bool) !void {
+        if (d.start == d.end and s.len == 0) return;
+        if (e.nested) |plan| {
+            if (plan.op != 0) return plan.append(e.a, 'c', d, s);
+        }
+        if (e.changes.items.len != 0) {
+            const prev = &e.changes.items[e.changes.items.len - 1];
+            if (prev.range.end > d.start) {
+                if (!e.acme_edit) return error.Sequence;
+                // elogdelete checks the previous end. eloginsert and
+                // elogreplace warn only when the start moves backwards.
+                if ((!replacing and s.len == 0) or prev.range.start > d.start)
+                    try e.owner.?.warnSequence();
+                e.unordered = true;
+            } else if (e.acme_edit) {
+                if (!replacing and !prev.replace and prev.text.len == 0 and s.len == 0 and d.start == prev.range.end) {
+                    prev.range.end = d.end;
+                    return;
+                }
+                // elogreplace copies short gaps into the pending record.
+                // A later overlapping edit sees this as one replacement.
+                if (replacing and prev.replace) {
+                    const gap = e.text[prev.range.end..d.start];
+                    const n = runeCount(gap);
+                    const total = e.merged_runes + n + runeCount(s);
+                    if (n < 16 and total < acme_rbufsize) {
+                        if (e.merged_text.items.len == 0) try e.merged_text.appendSlice(e.a, prev.text);
+                        try e.merged_text.appendSlice(e.a, gap);
+                        try e.merged_text.appendSlice(e.a, s);
+                        e.merged_runes = total;
+                        prev.text = e.merged_text.items;
+                        prev.range.end = d.end;
+                        return;
+                    }
+                }
+            }
+        }
+        e.merged_text = .empty;
+        e.merged_runes = if (e.acme_edit and replacing) runeCount(s) else 0;
+        try e.changes.append(e.a, .{ .range = d, .text = s, .replace = replacing });
     }
     // elogapply adjusts the existing selection for each deletion and
     // insertion. Only an empty dot at the requested point selects new text.
@@ -571,31 +603,14 @@ const Editor = struct {
         }
         if (!clipped and dot.start == range.start and dot.end == range.start) dot.end += bytes;
     }
-    // elogreplace coalesces nearby replacements. Although the resulting
-    // text is identical, the combined deletion can collapse the selection.
-    fn acmeSelection(e: *Editor) !Range {
-        const Log = struct { range: Range, bytes: usize, runes: usize, replace: bool };
-        var log: std.ArrayList(Log) = .empty;
-        defer log.deinit(e.scratch);
-        for (e.changes.items) |c| {
-            const runes = runeCount(c.text);
-            if (log.items.len != 0 and c.replace) {
-                const last = &log.items[log.items.len - 1];
-                if (last.replace) {
-                    const gap = e.text[last.range.end..c.range.start];
-                    const n = runeCount(gap);
-                    if (n < 16 and last.runes + n + runes < acme_rbufsize) {
-                        last.range.end = c.range.end;
-                        last.bytes += gap.len + c.text.len;
-                        last.runes += n + runes;
-                        continue;
-                    }
-                }
-            }
-            try log.append(e.scratch, .{ .range = c.range, .bytes = c.text.len, .runes = runes, .replace = c.replace });
-        }
+    fn acmeSelection(e: *Editor) Range {
         var dot = e.dot;
-        while (log.pop()) |entry| adjustAcmeSelection(&dot, entry.range, entry.bytes, false);
+        var i = e.changes.items.len;
+        while (i != 0) {
+            i -= 1;
+            const c = e.changes.items[i];
+            adjustAcmeSelection(&dot, c.range, c.text.len, false);
+        }
         return dot;
     }
     fn beginChanges(e: *Editor) void {
@@ -634,7 +649,7 @@ const Editor = struct {
     fn prepare(e: *Editor) !Str {
         try e.history.ensureUnusedCapacity(e.a, 1);
         if (e.unordered) return e.applyUnordered();
-        const selection = if (e.acme_edit) try e.acmeSelection() else null;
+        const selection = if (e.acme_edit) e.acmeSelection() else null;
         var result = Io.Writer.Allocating.init(e.a);
         var pos: usize = 0;
         var substart: ?usize = null;
@@ -1215,6 +1230,7 @@ fn readCommandFrom(a: Alloc, r: *Io.Reader, depth: usize, patterns: ?*AcmePatter
 }
 const Menu = struct {
     acme_error: ?Str = null,
+    sequence_warned: bool = false,
     serial: usize = 0,
     shell: Shell,
     a: Alloc,
@@ -1224,6 +1240,10 @@ const Menu = struct {
     files: std.ArrayList(*Editor) = .empty,
     current: ?*Editor = null,
     last_pattern: Str = "",
+    fn warnSequence(m: *Menu) !void {
+        if (!m.sequence_warned) try m.out.writeAll("warning: changes out of sequence\n");
+        m.sequence_warned = true;
+    }
     fn regex(m: *Menu, p: *Parser, delim: Str) !re.Regex {
         if (delim.len == 0) return error.PatternExpected;
         const pattern = try p.field(m.a, delim, .pattern);
@@ -1748,7 +1768,7 @@ pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script:
     try group.commit();
     for (files, editors) |*f, *e| {
         if (!e.unordered and AcmeNested.unordered(f.nested.ranges.items))
-            try output.writer.writeAll("warning: changes out of sequence\n");
+            try menu.warnSequence();
         f.name = e.name;
         f.text = e.text;
         f.dot = e.dot;
