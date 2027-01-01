@@ -110,3 +110,23 @@ test "lib9 binary conversions at every output boundary" {
         }
     }
 }
+
+extern fn snprint([*]u8, c_int, Cstr, ...) c_int;
+extern fn encodefmt(*anyopaque) c_int;
+extern fn fmtinstall(c_int, *const fn (*anyopaque) callconv(.c) c_int) c_int;
+
+test "lib9 encodefmt byte precision, case and padding" {
+    const input = "Hello\x00\xff world, hello again. The longer string exercises dynamic allocation.";
+    inline for (.{ "H", "lH", "<", "[" }) |verb| {
+        const v = verb[verb.len - 1];
+        try t.expectEqual(0, fmtinstall(v, encodefmt));
+        for (0..input.len + 1) |n| {
+            var expected: [256]u8 = undefined;
+            const count = snprint(&expected, expected.len, "%-20.*" ++ verb, @as(c_int, @intCast(n)), input.ptr);
+            var buf: [256]u8 = undefined;
+            var out = std.Io.Writer.fixed(&buf);
+            try p9.encoding.encodefmt(t.allocator, &out, .{ .width = 20, .precision = n, .left = true }, v, verb.len == 2, input);
+            try t.expectEqualStrings(expected[0..@intCast(count)], out.buffered());
+        }
+    }
+}
