@@ -2,6 +2,7 @@
 // keyword ties, and sort lexically only when serializing the hash table.
 const std = @import("std");
 const Io = std.Io;
+const strtol = @import("strtol.zig");
 const Alloc = std.mem.Allocator;
 const Str = []const u8;
 const Args = []const [:0]const u8;
@@ -26,13 +27,22 @@ pub const Profile = struct {
         if (data.len == 0) return;
         var lines = std.mem.splitScalar(u8, data, '\n');
         if (!eq(lines.next().?, "# hash table")) return error.BadHashTable;
-        while (lines.next()) |line| {
-            if (line.len == 0) continue;
+        while (lines.next()) |raw| {
+            // Brdline stops on an incomplete record or a full Bio buffer.
+            if (lines.index == null or raw.len >= 8192) break;
+            const line = std.mem.sliceTo(raw, 0);
             const i = std.mem.findScalarLast(u8, line, '\t') orelse return error.BadHashTable;
-            var fields = std.mem.tokenizeScalar(u8, line[i + 1 ..], ' ');
-            const count = try std.fmt.parseInt(u32, fields.next() orelse return error.BadHashTable, 10);
-            const date = if (fields.next()) |s| try std.fmt.parseInt(i64, s, 10) else now;
-            if (fields.next() != null) return error.BadHashTable;
+            const fields = line[i + 1 ..];
+            if (fields.len == 0 or !std.ascii.isDigit(fields[0])) return error.BadHashTable;
+            const number = strtol.signedDecimal(fields);
+            const count: i32 = @truncate(@as(i64, @bitCast(number.value)));
+            var date = now;
+            if (number.rest.len != 0) {
+                if (number.rest[0] != ' ') return error.BadHashTable;
+                const timestamp = strtol.signedDecimal(number.rest[1..]);
+                if (timestamp.rest.len != 0) return error.BadHashTable;
+                date = @as(i32, @truncate(@as(i64, @bitCast(timestamp.value))));
+            }
             try p.increment(a, line[0..i], try std.math.mul(i64, count, scale), date);
         }
     }
@@ -142,6 +152,24 @@ pub fn addhash(io: Io, gpa: Alloc, argv: Args, out: *Io.Writer) !u8 {
     if (path) |file| try p.save(io, a, file, now) else try p.write(a, now, out);
     return 0;
 }
+fn usage() u8 {
+    std.debug.print("usage: bayes [-D] [-m maxword] boxhash ... ~ msghash ...\n", .{});
+    return 1;
+}
+
+fn loadProfile(io: Io, a: Alloc, file: Str, now: i64) !?Profile {
+    var p = Profile{};
+    p.load(io, a, file, 1, now) catch |err| {
+        switch (err) {
+            error.OutOfMemory => return err,
+            error.BadHashTable => std.debug.print("bayes: bad hash table format\n", .{}),
+            else => std.debug.print("bayes: open {s}: {s}\n", .{ file, @import("metadata.zig").errorText(err) }),
+        }
+        return null;
+    };
+    return p;
+}
+
 pub fn bayes(io: Io, gpa: Alloc, argv: Args, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -153,34 +181,46 @@ pub fn bayes(io: Io, gpa: Alloc, argv: Args, out: *Io.Writer) !u8 {
     while (args.len > 0 and args[0].len >= 2 and args[0][0] == '-') {
         const flags = args[0];
         args = args[1..];
-        for (flags[1..]) |flag| switch (flag) {
+        if (eq(flags, "--")) break;
+        for (flags[1..], 2..) |flag, i| switch (flag) {
             'k' => keywords = true,
             'D' => debug = true,
             'm' => {
-                if (args.len == 0) return error.Usage;
-                max = try std.fmt.parseInt(usize, args[0], 10);
-                args = args[1..];
+                const value = if (i < flags.len) flags[i..] else blk: {
+                    if (args.len == 0) return usage();
+                    const value = args[0];
+                    args = args[1..];
+                    break :blk value;
+                };
+                max = @intCast(@max(0, strtol.atoi(value)));
+                if (max > 32) {
+                    std.debug.print("bayes: cannot keep more than 32 words\n", .{});
+                    return 1;
+                }
+                break;
             },
-            else => return error.Usage,
+            else => return usage(),
         };
     }
-    const now = Io.Timestamp.now(io, .real).toSeconds();
-    var boxes: std.ArrayList(Profile) = .empty;
-    while (args.len != 0 and !eq(args[0], "~")) : (args = args[1..]) {
-        var p = Profile{};
-        try p.load(io, a, args[0], 1, now);
-        try boxes.append(a, p);
+    var n: usize = 0;
+    while (n < args.len and !eq(args[n], "~")) n += 1;
+    if (n > 256) {
+        std.debug.print("bayes: cannot handle more than 256 tables\n", .{});
+        return 1;
     }
-    if (args.len < 2 or boxes.items.len == 0) return error.Usage;
-    for (args[1..]) |file| {
+    if (n == 0 or n + 1 >= args.len) return usage();
+    const now = Io.Timestamp.now(io, .real).toSeconds();
+    const boxes = try a.alloc(Profile, n);
+    for (args[0..n], boxes) |path, *box| box.* = try loadProfile(io, a, path, now) orelse return 1;
+    const messages = args[n + 1 ..];
+    for (messages) |file| {
         var message_arena = std.heap.ArenaAllocator.init(gpa);
         defer message_arena.deinit();
-        var msg = Profile{};
-        try msg.load(io, message_arena.allocator(), file, 1, now);
+        const msg = try loadProfile(io, message_arena.allocator(), file, now) orelse return 1;
         var score = Score{};
-        try score.classify(boxes.items, &msg, max);
-        if (args.len > 2) try out.print("{s}: ", .{file});
-        try score.print(boxes.items, keywords, debug, out);
+        try score.classify(boxes, &msg, max);
+        if (messages.len > 1) try out.print("{s}: ", .{file});
+        try score.print(boxes, keywords, debug, out);
     }
     return 0;
 }
@@ -205,4 +245,17 @@ test "weighted profile subtraction drops stale words and reproduces Upas scores"
     w.clearRetainingCapacity();
     try boxes[0].write(a, 2000000000, &w.writer);
     try std.testing.expectEqualStrings("# hash table\nwork\t8 2000000000\n", w.written());
+}
+test "Breadhash parses complete records through the last tab and stops at partial lines" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = Profile{};
+    try p.read(a, "# hash table\na\tb\t010  +12\nignored\t1", 1, 42);
+    try std.testing.expectEqual(1, p.table.count());
+    try std.testing.expectEqual(Entry{ .count = 10, .date = 12 }, p.table.get("a\tb").?);
+    for ([_]Str{ "", "a\t+1", "a\t 1", "a\t1_0", "a\t1 2 " }) |record| {
+        const file = try std.mem.concat(a, u8, &.{ "# hash table\n", record, "\n" });
+        try std.testing.expectError(error.BadHashTable, p.read(a, file, 1, 42));
+    }
 }
