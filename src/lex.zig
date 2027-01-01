@@ -42,6 +42,21 @@ fn escaped(s: *Str) !u8 {
         else => c,
     };
 }
+// Lex has a byte alphabet. Reserve a non-byte rune for a zero-width
+// trailing-context marker in the intermediate regexp.
+const marker = "\u{100}";
+const Context = struct {
+    begin: usize,
+    cut: usize,
+    end: ?usize = null,
+    dollar: bool = false,
+
+    fn close(ctx: *?Context, begin: usize, end: usize) void {
+        if (ctx.*) |*c| {
+            if (c.begin == begin and c.end == null) c.end = end;
+        }
+    }
+};
 const Rule = struct { re: regex.Regex, start: usize, states: u64, bol: bool, trailing: bool, action: Str };
 // Track braces while ignoring C strings and block comments.
 pub const Braces = struct {
@@ -88,12 +103,30 @@ const Generator = struct {
     states: std.StringHashMapUnmanaged(u6) = .empty,
     rules: std.ArrayList(Rule) = .empty,
     nodes: usize = 0,
-    fn translate(g: *Generator, w: *Io.Writer.Allocating, input: Str, boundary: *?usize, depth: u8) anyerror!void {
+    line: usize = 0,
+    warnings: ?*Io.Writer = null,
+
+    fn diagnostic(g: *Generator, comptime fmt: Str, args: anytype) !void {
+        if (g.warnings) |out| try out.print(fmt ++ "\n", args) else std.debug.print(fmt ++ "\n", args);
+    }
+
+    fn mark(g: *Generator, ctx: *?Context, begin: usize, cut: usize, dollar: bool) !void {
+        if (ctx.*) |old| {
+            try g.diagnostic("{d}: (Warning) Extra slash removed", .{g.line + 1});
+            // Slash is left-associative and has lower precedence than
+            // alternation, dollar and operations inside parentheses.
+            if (old.end != null or (begin <= old.begin and !dollar)) return;
+        }
+        ctx.* = .{ .begin = begin, .cut = cut, .dollar = dollar };
+    }
+
+    fn translate(g: *Generator, w: *Io.Writer.Allocating, input: Str, boundary: *?Context, depth: u8) anyerror!void {
         if (depth >= 32) return error.RecursiveDefinition;
         var s = input;
         var cls = false;
         var quote = false;
-        var last: usize = 0;
+        const begin = w.written().len;
+        var last: usize = begin;
         var groups: [128]usize = undefined;
         var group: usize = 0;
         while (s.len > 0) {
@@ -105,8 +138,7 @@ const Generator = struct {
                 continue;
             }
             if (!cls and !quote and c == '/') {
-                if (boundary.* != null or group != 0 or depth > 0) return error.InvalidTrailingContext;
-                boundary.* = w.written().len;
+                try g.mark(boundary, if (group == 0) begin else groups[group - 1] + 1, w.written().len, false);
                 continue;
             }
             if (!cls and !quote and c == '{' and s.len > 0) {
@@ -119,6 +151,10 @@ const Generator = struct {
                     try g.translate(w, definition, boundary, depth + 1);
                     try w.writer.writeByte(')');
                 } else {
+                    if (key.len == 0 or !std.ascii.isDigit(key[0])) {
+                        try g.diagnostic("{d}: (Warning) Definition {s} not found", .{ g.line, key });
+                        continue;
+                    }
                     var range = std.mem.splitScalar(u8, key, ',');
                     const min = try std.fmt.parseInt(usize, range.next().?, 10);
                     const top = range.next();
@@ -157,9 +193,10 @@ const Generator = struct {
             if (c == ')' and group > 0) {
                 group -= 1;
                 last = groups[group];
+                Context.close(boundary, last + 1, w.written().len);
             }
-            if (c == '$' and s.len == 0) {
-                if (boundary.* == null) boundary.* = w.written().len;
+            if (c == '$' and (s.len == 0 or has("|/", s[0]))) {
+                try g.mark(boundary, if (group == 0) begin else groups[group - 1] + 1, w.written().len, true);
                 try w.writer.writeByte('\n');
                 continue;
             }
@@ -167,6 +204,7 @@ const Generator = struct {
             try @import("utf.zig").write(&w.writer, c);
         }
         if (quote or cls) return error.InvalidPattern;
+        Context.close(boundary, begin, w.written().len);
     }
     fn rule(g: *Generator, pattern: Str, action: Str) !void {
         var s = pattern;
@@ -175,17 +213,29 @@ const Generator = struct {
             const end = std.mem.findScalar(u8, s, '>') orelse return error.UnknownState;
             var keys = std.mem.tokenizeScalar(u8, s[1..end], ',');
             mask = 0;
-            while (keys.next()) |key| mask |= @as(u64, 1) << (g.states.get(key) orelse return error.UnknownState);
+            while (keys.next()) |key| {
+                const state = g.states.get(key) orelse {
+                    try g.diagnostic("{d}: (Warning) Undefined start condition {s}", .{ g.line, key });
+                    continue;
+                };
+                mask |= @as(u64, 1) << state;
+            }
             s = s[end + 1 ..];
         }
         const bol = starts(s, "^");
         if (bol) s = s[1..];
         var pattern_out = Io.Writer.Allocating.init(g.a);
-        var boundary: ?usize = null;
+        var boundary: ?Context = null;
         try g.translate(&pattern_out, s, &boundary, 0);
         const translated = pattern_out.written();
-        // The outer capture closes exactly at the head/context boundary.
-        const expression = if (boundary) |cut| try std.mem.concat(g.a, u8, &.{ "(", translated[0..cut], ")(", translated[cut..], ")" }) else translated;
+        const expression = if (boundary) |ctx| blk: {
+            const cut = ctx.cut;
+            if (ctx.dollar) break :blk try std.mem.concat(g.a, u8, &.{ translated[0..cut], marker, translated[cut..] });
+            const end = ctx.end orelse return error.InvalidTrailingContext;
+            break :blk try std.mem.concat(g.a, u8, &.{
+                translated[0..ctx.begin], "(", translated[ctx.begin..cut], ")" ++ marker ++ "(", translated[cut..end], ")", translated[end..],
+            });
+        } else translated;
         const re = try regex.compile(g.a, expression, .{});
         try g.rules.append(g.a, .{ .re = re, .states = mask, .start = g.nodes, .bol = bol, .trailing = boundary != null, .action = action });
         g.nodes += re.code.items.len;
@@ -201,11 +251,12 @@ const Generator = struct {
                 switch (inst.op) {
                     .accept => try w.print("{{-{d},-1,{{0}}}},\n", .{id}),
                     .split => |alt| try w.print("{{{d},{d},{{0}}}},\n", .{ r.start + inst.next, r.start + alt }),
-                    .close => |group| {
-                        if (r.trailing and group == 1) try w.print("{{{d},-2,{{0}}}},\n", .{r.start + inst.next}) else try w.print("{{{d},{d},{{0}}}},\n", .{ r.start + inst.next, r.start + inst.next });
-                    },
-                    .jump, .open => try w.print("{{{d},{d},{{0}}}},\n", .{ r.start + inst.next, r.start + inst.next }),
+                    .jump, .open, .close => try w.print("{{{d},{d},{{0}}}},\n", .{ r.start + inst.next, r.start + inst.next }),
                     else => {
+                        if (inst.op == .char and inst.op.char == 0x100) {
+                            try w.print("{{{d},-2,{{0}}}},\n", .{r.start + inst.next});
+                            continue;
+                        }
                         var bits: [32]u8 = @splat(0);
                         for (0..256) |c| {
                             const ok = switch (inst.op) {
@@ -238,6 +289,7 @@ const Generator = struct {
         var local = Io.Writer.Allocating.init(g.a);
         var trailer = Io.Writer.Allocating.init(g.a);
         while (lines.next()) |raw| {
+            g.line += 1;
             const line = std.mem.trimEnd(u8, raw, "\r");
             if (section == 2) {
                 try trailer.writer.print("{s}\n", .{line});
@@ -276,8 +328,13 @@ const Generator = struct {
                         try w.print("#define {s} {d}\n", .{ key, id });
                     }
                 } else if (line[0] != '%') {
-                    const n = std.mem.findAny(u8, line, " \t") orelse return error.MissingDefinition;
-                    try g.defs.put(g.a, line[0..n], std.mem.trim(u8, line[n..], " \t"));
+                    const n = std.mem.findAny(u8, line, " \t") orelse continue;
+                    const value = std.mem.trim(u8, line[n..], " \t");
+                    if (std.ascii.isDigit(line[0])) try g.diagnostic("{d}: (Warning) Substitution strings may not begin with digits", .{g.line + 1});
+                    if (value.len == 0) try g.diagnostic("{d}: (Warning) No translation given - null string assumed", .{g.line + 1});
+                    try g.defs.put(g.a, line[0..n], value);
+                } else if (line.len < 2 or !has("pPnNeEoOaAkK", line[1])) {
+                    try g.diagnostic("{d}: (Warning) Invalid request {s}", .{ g.line + 1, line });
                 }
                 continue;
             }
@@ -301,16 +358,28 @@ const Generator = struct {
                 if (braces.scan(action) == null) {
                     var more = Io.Writer.Allocating.init(g.a);
                     try more.writer.writeAll(action);
+                    var previous = action;
                     while (lines.next()) |part| {
+                        if (braces.quote != 0 and !std.mem.endsWith(u8, previous, "\\")) return error.UnterminatedQuote;
+                        g.line += 1;
+                        previous = part;
                         try more.writer.print("\n{s}", .{part});
                         if (braces.scan(part) != null) break;
-                    } else return error.IncompleteAction;
+                    } else {
+                        if (braces.comment) return error.IncompleteComment;
+                        if (braces.quote != 0) return error.IncompleteQuote;
+                        return error.IncompleteAction;
+                    }
                     action = more.written();
                 }
             }
             try g.rule(line[0..i], action);
         }
-        if (g.rules.items.len == 0) return error.NoRules;
+        if (embedded) return error.PrematureEof;
+        if (section == 0) return error.NoRules;
+        // The reference scanner consumes input silently for an empty
+        // rules section. A negated empty class includes newlines in lex.
+        if (g.rules.items.len == 0) try g.rule("[^]", "");
         try g.tables(w);
         if (std.mem.find(u8, input, "yywrap") == null) try w.writeAll("#define yywrap() 1\n");
         try w.writeAll(scanner_start);
@@ -470,24 +539,38 @@ pub fn run(io: Io, alloc: Allocator, args: []const [:0]const u8, out: *Io.Writer
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var g = Generator{ .a = a };
+    var g = Generator{ .a = a, .warnings = out };
     var verbose = false;
     var terminal = false;
     var nine = false;
     var input = Io.Writer.Allocating.init(a);
     var files = false;
+    var options = true;
     for (args) |arg| {
-        if (arg.len > 1 and arg[0] == '-') {
+        if (options and eq(arg, "--")) {
+            options = false;
+            continue;
+        }
+        if (options and arg.len > 1 and arg[0] == '-') {
             for (arg[1..]) |flag| switch (std.ascii.toLower(flag)) {
-                't' => terminal = true,
+                't' => {
+                    terminal = true;
+                    g.warnings = null;
+                },
                 'v' => verbose = true,
                 'n' => verbose = false,
                 '9' => nine = true,
-                else => return error.Usage,
+                else => try g.diagnostic("0: (Warning) Unknown option {c}", .{flag}),
             };
         } else {
+            options = false;
+            const bytes = Io.Dir.cwd().readFileAlloc(io, arg, a, .unlimited) catch {
+                try g.diagnostic("0: (Error) Can't read input file {s}", .{arg});
+                return 1;
+            };
+            if (!files and bytes.len == 0) return 0;
             files = true;
-            try input.writer.writeAll(try Io.Dir.cwd().readFileAlloc(io, arg, a, .unlimited));
+            try input.writer.writeAll(bytes);
         }
     }
     if (!files) {
@@ -495,11 +578,26 @@ pub fn run(io: Io, alloc: Allocator, args: []const [:0]const u8, out: *Io.Writer
         var r = Io.File.stdin().readerStreaming(io, &buf);
         _ = try r.interface.streamRemaining(&input.writer);
     }
+    if (input.written().len == 0) return 0;
     var source = Io.Writer.Allocating.init(a);
-    try g.generate(input.written(), &source.writer, nine);
-    if (terminal) try out.writeAll(source.written()) else try Io.Dir.cwd().writeFile(io, .{ .sub_path = "lex.yy.c", .data = source.written() });
+    var status: u8 = 0;
+    g.generate(input.written(), &source.writer, nine) catch |err| {
+        switch (err) {
+            error.IncompleteAction => try g.diagnostic("(Error) Action does not terminate", .{}),
+            error.IncompleteComment => try g.diagnostic("(Error) EOF inside comment", .{}),
+            error.IncompleteQuote => try g.diagnostic("(Error) EOF in string or character constant", .{}),
+            error.UnterminatedQuote => try g.diagnostic("{d}: (Error) Non-terminated string or character constant", .{g.line}),
+            error.PrematureEof => try g.diagnostic("(Error) Premature eof", .{}),
+            else => return err,
+        }
+        status = 1;
+    };
+    if (terminal) try out.writeAll(source.written()) else Io.Dir.cwd().writeFile(io, .{ .sub_path = "lex.yy.c", .data = source.written() }) catch {
+        try g.diagnostic("{d}: (Error) Can't open lex.yy.c", .{g.line});
+        return 1;
+    };
     if (verbose) std.debug.print("{d} rules, {d} start conditions, {d} NFA states\n", .{ g.rules.items.len, g.states.count(), g.nodes });
-    return 0;
+    return status;
 }
 test "definitions, start conditions, repetitions and multiline actions" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -512,4 +610,27 @@ test "definitions, start conditions, repetitions and multiline actions" {
     try std.testing.expectEqual(@as(u64, 2), g.rules.items[1].states);
     try std.testing.expect(g.rules.items[2].trailing);
     try std.testing.expect(std.mem.find(u8, w.written(), "return 123;") != null);
+}
+
+test "nested trailing context emits a single marker and preserves literal slashes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diagnostics = Io.Writer.Allocating.init(a);
+    var g = Generator{ .a = a, .warnings = &diagnostics.writer };
+    var source = Io.Writer.Allocating.init(a);
+    try g.generate(
+        \\D a/b
+        \\%%
+        \\a/(b/c) ;
+        \\{D}c ;
+        \\a(b/c|d)e ;
+        \\"a/b" ;
+        \\a\/b ;
+        \\[/] ;
+        \\%%
+    , &source.writer, false);
+    try std.testing.expectEqualStrings("4: (Warning) Extra slash removed\n", diagnostics.written());
+    try std.testing.expectEqual(3, std.mem.count(u8, source.written(), ",-2,{0}}"));
+    for (g.rules.items, 0..) |r, i| try std.testing.expectEqual(i < 3, r.trailing);
 }
