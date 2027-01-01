@@ -451,7 +451,7 @@ const Table = struct {
     }
     // tbl moves a vertically spanning value to the final row, retaining
     // its original format and the row marks needed to position the value.
-    fn spans(t: *Table, terminal_output: bool) !void {
+    fn spans(t: *Table) !void {
         for (0..t.cols.len) |j| {
             var previous: ?usize = null;
             var i: usize = 0;
@@ -471,18 +471,11 @@ const Table = struct {
                     end += 1;
                 }
                 const value = t.rows.items[start].cells[j];
-                const alignment = t.rows.items[end].cells[j].fmt.alignment;
-                var target = end;
-                if (terminal_output and value.block == 0) target = switch (alignment) {
-                    't' => start,
-                    'd' => end,
-                    else => start + (end - start) / 2,
-                };
                 for (t.rows.items[start .. end + 1], start..) |row, k| {
                     if (row.cells.len == 0) continue;
                     var dst = &row.cells[j];
                     const position = dst.fmt;
-                    dst.* = if (k == target) value else .{ .fmt = value.fmt, .text = "", .reserve = value.block };
+                    dst.* = if (k == end) value else .{ .fmt = value.fmt, .text = "", .reserve = value.block };
                     dst.fmt.alignment = position.alignment;
                     dst.fmt.zero_width = position.zero_width;
                     dst.fmt.half_up = position.half_up;
@@ -590,9 +583,7 @@ const Table = struct {
         if (from < to) try t.out.print(".sp {d}\n", .{to - from});
     }
 
-    // tbl prints ordinary fields first. Return to the row mark before
-    // drawing each diversion and resume below the tallest one.
-    fn terminalBlocks(t: *Table, row: Row, columns: anytype, row_top: usize, height: usize, lost_indent: *usize) !usize {
+    fn rowBottom(row: Row, columns: anytype, row_top: usize) usize {
         // tbl's #- mark starts before an allbox separator. Include any
         // taller diversion sharing this row when centering a spanned one.
         var bottom = row_top + 1;
@@ -601,7 +592,13 @@ const Table = struct {
             const top = if (cell.continued) column.span_top else row_top;
             bottom = @max(bottom, top + std.mem.countScalar(u8, cell.text, '\n'));
         }
-        var previous = height;
+        return bottom;
+    }
+
+    // tbl prints ordinary fields first. Return to the row mark before
+    // drawing each diversion and resume below the tallest one.
+    fn terminalBlocks(t: *Table, row: Row, columns: anytype, bottom: usize, height: usize, cursor: usize, lost_indent: *usize) !usize {
+        var previous = cursor;
         var tallest = height;
         for (row.cells, 0..) |cell, i| {
             if (cell.block == 0 or cell.text.len == 0) continue;
@@ -689,6 +686,21 @@ const Table = struct {
         return columns[col - 1].start + columns[col - 1].size + t.cols[col - 1].gap / 2;
     }
 
+    // nroff can move up between fields without returning to the left
+    // margin. A downward move instead starts a fresh terminal line.
+    fn positionField(t: *Table, cursor: *usize, pos: *usize, target: usize) !void {
+        if (cursor.* == target) return;
+        if (target < cursor.* and pos.* != 0) {
+            for (target..cursor.*) |_| try t.out.writeAll("\x1b7");
+        } else {
+            try t.out.writeByte('\n');
+            try t.moveTo(cursor.* + @intFromBool(pos.* != 0), target);
+            try t.out.writeAll("\\&");
+            pos.* = 0;
+        }
+        cursor.* = target;
+    }
+
     fn resumeRow(out: *Io.Writer, restore: *usize) !void {
         if (restore.* == 0) return;
         try out.writeByte('\n');
@@ -731,7 +743,7 @@ const Table = struct {
     // terminal columns without emitting typesetter field-control requests.
     fn terminal(t: *Table) !void {
         if (t.cols.len == 0) return error.BadFormat;
-        try t.spans(true);
+        try t.spans();
         if (t.blocks > 0) try t.fillBlocks();
         const width = @import("manmacros.zig").terminalWidth;
         const Measure = struct { size: usize = 0, left: usize = 0, right: usize = 0, start: usize = 0, span_top: usize = 0 };
@@ -803,16 +815,22 @@ const Table = struct {
             }
             saw_data = true;
             height += 1;
+            const baseline = height - 1;
+            const bottom = rowBottom(row, columns, top.*);
+            var cursor = baseline;
             var has_blocks = false;
+            var has_span = false;
             try out.writeAll("\\&");
             var pos: usize = 0;
             var restore: usize = 0;
             var ends: []const Vertical = if (idx + 1 < t.rows.items.len) row.ends.items else &.{};
             for (row.cells, 0..) |cell, i| {
+                has_span = has_span or cell.top or cell.continued;
                 // A rule ending before the last row is printed inline,
                 // just before the cell on its right. A multi-row stroke
                 // leaves the cursor above the row until the next glyph.
                 if (ends.len > 0 and ends[0].col == i) {
+                    try t.positionField(&cursor, &pos, baseline);
                     const line = ends[0];
                     ends = ends[1..];
                     const x = t.terminalBarX(columns, table_width, i);
@@ -837,6 +855,7 @@ const Table = struct {
                     var last = i;
                     while (last + 1 < row.cells.len and (row.continues(last) or (!short and row.cells[last + 1].stroke() == stroke))) last += 1;
                     try resumeRow(out, &restore);
+                    try t.positionField(&cursor, &pos, baseline);
                     // nroff rounds each half of the gap down to a whole cell.
                     const left = if (short) columns[i].start else if (i == 0) 0 else columns[i].start - t.cols[i - 1].gap / 2;
                     const column_end = columns[last].start + columns[last].size;
@@ -850,6 +869,11 @@ const Table = struct {
                 if (cell.text.len + tail.len == 0) continue;
                 try resumeRow(out, &restore);
                 const col = columns[i];
+                const target = if (!cell.continued) baseline else if (cell.fmt.alignment != 0)
+                    col.span_top
+                else
+                    col.span_top + (bottom - col.span_top) / 2;
+                try t.positionField(&cursor, &pos, target);
                 var last = i;
                 while (last + 1 < row.cells.len and row.cells[last + 1].fmt.kind == 's') last += 1;
                 const size = columns[last].start + columns[last].size - col.start;
@@ -868,10 +892,10 @@ const Table = struct {
             }
             try out.writeByte('\n');
             if (restore > 0) try out.print(".sp {d}\n", .{restore});
+            if ((has_blocks or has_span) and pos == 0 and restore == 0) try out.writeAll(".rs\n.sp\n");
             if (has_blocks) {
-                if (pos == 0 and restore == 0) try out.writeAll(".rs\n.sp\n");
-                height = try t.terminalBlocks(row, columns, top.*, height, &lost_indent);
-            }
+                height = try t.terminalBlocks(row, columns, bottom, height, cursor + 1, &lost_indent);
+            } else try t.moveTo(cursor + 1, height);
         }
         if (t.box and (t.rows.items.len == 0 or !t.rows.items[t.rows.items.len - 1].fullRule())) {
             try t.terminalBorder(table_width, t.doublebox);
@@ -962,7 +986,7 @@ const Table = struct {
     fn widths(t: *Table) !void {
         const out = t.out;
         if (t.blocks > 0) try out.writeAll(untext);
-        try t.spans(false);
+        try t.spans();
         try t.chooseFields();
         var sep: usize = 0;
         var even = false;
@@ -1542,7 +1566,7 @@ test "center vertically spanned terminal fields" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try std.testing.expectEqualStrings(".nf\n\\&    B\n\\&A   C\n\\&    D\n.fi\n", try terminalManual(a, ".TS\nl l, ^ l.\nA\tB\n\tC\n\tD\n.TE\n"));
+    try std.testing.expectEqualStrings(".nf\n\\&    B\n\\&    C\n\\&\n.sp -1\n\\&A\n\\&    D\n.fi\n", try terminalManual(a, ".TS\nl l, ^ l.\nA\tB\n\tC\n\tD\n.TE\n"));
     try std.testing.expectError(error.BadFormat, terminalManual(a, ".TS\n^ l.\n\tbad\n.TE\n"));
 }
 
