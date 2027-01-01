@@ -1170,7 +1170,7 @@ fn heading(tok: Token) ?u8 {
 }
 
 fn color(tok: Token, key: Str, default: u32) u32 {
-    var value = tok.attribute(key) orelse return default;
+    var value = tok.value(key) orelse return default;
     const names = [_]struct { Str, u32 }{
         .{ "aqua", 0x00ffff },   .{ "black", 0 },        .{ "blue", 0xcc },       .{ "fuchsia", 0xff00ff },
         .{ "gray", 0x808080 },   .{ "green", 0x008000 }, .{ "lime", 0x00ff00 },   .{ "maroon", 0x800000 },
@@ -1179,7 +1179,25 @@ fn color(tok: Token, key: Str, default: u32) u32 {
     };
     for (names) |entry| if (std.ascii.eqlIgnoreCase(value, entry[0])) return entry[1];
     if (std.mem.startsWith(u8, value, "#")) value = value[1..];
-    return std.fmt.parseInt(u32, value, 16) catch default;
+    // color() accepts _Strtol(..., 16) only when it consumes the whole
+    // suffix. A bare '#' leaves an empty suffix and therefore gives zero.
+    if (value.len == 0) return 0;
+    value = std.mem.trimStart(u8, value, white);
+    const neg = std.mem.startsWith(u8, value, "-");
+    if (neg or std.mem.startsWith(u8, value, "+")) value = value[1..];
+    if (std.ascii.startsWithIgnoreCase(value, "0x")) value = value[2..];
+    if (value.len == 0) return default;
+    var n: i64 = 0;
+    var overflow = false;
+    for (value) |c| {
+        const digit = std.fmt.charToDigit(c, 16) catch return default;
+        const next = n *% 16 +% digit;
+        if (next < n) overflow = true;
+        n = next;
+    }
+    if (overflow) return if (neg) 0 else 0xffffffff;
+    const bits: u64 = @bitCast(if (neg) -%n else n);
+    return @truncate(bits);
 }
 
 fn font(tok: Token) ?u8 {
@@ -1503,11 +1521,12 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             doc.background.color = color(tok, "bgcolor", doc.background.color);
             try b.backgroundImage(tok);
             b.background = doc.background;
+            const current_fg = b.colors.getLastOrNull() orelse doc.text;
             doc.text = color(tok, "text", doc.text);
             doc.link = color(tok, "link", doc.link);
             doc.vlink = color(tok, "vlink", doc.vlink);
             doc.alink = color(tok, "alink", doc.alink);
-            b.colors.clearRetainingCapacity();
+            if (doc.text != current_fg) b.colors.clearRetainingCapacity();
         } else if (open and tok.is("basefont")) {
             b.size_adjust = @as(i64, number(tok, "size", 3)) - 3;
         } else if (tok.is("font")) {
@@ -1884,4 +1903,45 @@ test "libhtml shared target map owns names across document lifetimes" {
     var independent = try parsehtml(t.allocator, "<base target=new>", "", .utf8);
     defer independent.deinit();
     try t.expectEqual(4, independent.target);
+}
+
+test "libhtml body color conversion requires the full hexadecimal suffix" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<body bgcolor=# text=' 0xff' link='#-1' vlink='1_2' alink=100000002>x", "", .utf8);
+    defer doc.deinit();
+    try t.expectEqual(0, doc.background.color);
+    try t.expectEqual(0xff, doc.text);
+    try t.expectEqual(0xff, doc.items.?.data.text.fg);
+    try t.expectEqual(0xffffffff, doc.link);
+    try t.expectEqual(0xcc, doc.vlink);
+    try t.expectEqual(2, doc.alink);
+    var empty = try parsehtml(t.allocator, "<body bgcolor='' text=#0xFf link=' +ff' vlink='# 1' alink='1 '>", "", .utf8);
+    defer empty.deinit();
+    try t.expectEqual(0xffffff, empty.background.color);
+    try t.expectEqual(0xff, empty.text);
+    try t.expectEqual(0xff, empty.link);
+    try t.expectEqual(1, empty.vlink);
+    try t.expectEqual(0xcc, empty.alink);
+    var limits = try parsehtml(t.allocator, "<body bgcolor=#8000000000000000 text='#-8000000000000000' link='#-ffffffffffffffff' vlink=' #ff' alink='#0x'>", "", .utf8);
+    defer limits.deinit();
+    try t.expectEqual(0xffffffff, limits.background.color);
+    try t.expectEqual(0, limits.text);
+    try t.expectEqual(0, limits.link);
+    try t.expectEqual(0xcc, limits.vlink);
+    try t.expectEqual(0xcc, limits.alink);
+}
+
+test "libhtml repeated body preserves the active font stack when its foreground matches" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<body text=red><font color=green size=4>x<font color=blue>y<body text=blue>z</font>a</font>b", "", .utf8);
+    defer doc.deinit();
+    var item = doc.items;
+    for ([_]u32{ 0x8000, 0xcc, 0xcc, 0x8000, 0xcc }, "xyzab", 0..) |fg, letter, i| {
+        const text = item.?.data.text;
+        try t.expectEqualStrings(&.{letter}, text.s);
+        try t.expectEqual(fg, text.fg);
+        try t.expectEqual(@as(u8, if (i == 4) 2 else 3), text.fnt);
+        item = item.?.next;
+    }
+    try t.expect(item == null);
 }
