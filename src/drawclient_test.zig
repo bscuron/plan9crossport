@@ -175,6 +175,7 @@ test "libdraw named attachment, public screen, stacking and window origins" {
     try target.free();
     try checkOutline(&d);
     try checkPrimitives(&d);
+    try screen.free();
     try checkCurves(&d, env.get("P9_TEST_CURVES"));
     try checkText(&d);
     try checkImageFiles(&d);
@@ -193,6 +194,43 @@ test "libdraw named attachment, public screen, stacking and window origins" {
         }
         try mix.free();
     }
+    try checkFontDpi(&d);
+}
+
+fn checkFontDpi(d: *Display) !void {
+    const spec = "src/font/lucm/latin1.9.font";
+    d.dpi = 198;
+    const f = try d.openFontAt("src", spec);
+    defer f.deinit();
+    const text = Display.TextFont.Text{ .utf8 = "AA" };
+    try t.expectEqual(draw.Pt(18, 15), try f.measure(text, 2));
+    const low_id = f.cache.?.image.id;
+    f.loadHiDpi();
+    try t.expectEqual(draw.Pt(36, 30), try f.measure(text, 2));
+    const high_id = f.cache.?.image.id;
+    try t.expect(high_id != low_id);
+
+    d.dpi = 199;
+    const named = try d.openFontAt("src", spec ++ ",src/font/lucm/unicode.9.font");
+    defer named.deinit();
+    try t.expectEqual(17, named.font.height);
+    const missing = try d.openFontAt("src", spec ++ ",src/font/no-such-font");
+    try t.expectEqual(15, missing.font.height);
+    missing.deinit();
+    const doubled = try d.openFont(spec);
+    try t.expectEqual(draw.Pt(36, 30), try doubled.measure(text, 2));
+
+    // Reattachment gets the server's normal DPI and switches all open
+    // fonts back in place. Each face retains its own cache image.
+    _ = try d.getWindow(.backup);
+    try t.expectEqual(15, named.font.height);
+    try t.expectEqual(15, doubled.font.height);
+    try t.expectEqual(low_id, f.cache.?.image.id);
+    try t.expectEqual(draw.Pt(18, 15), try f.measure(text, 2));
+    f.loadHiDpi();
+    try t.expectEqual(high_id, f.cache.?.image.id);
+    try t.expectEqual(draw.Pt(36, 30), try f.measure(text, 2));
+    // Leave doubled open to exercise display shutdown.
 }
 
 fn checkOutline(d: *Display) !void {
@@ -590,6 +628,12 @@ fn checkCurves(d: *Display, reference: ?[]const u8) !void {
     try t.expectEqual(pt(27, local.height), try font.measure(.{ .runes = &runes }, 3));
     try t.expectEqual(pt(30, 29), try font.stringN(dst, pt(3, 29), dst.r, .{ .runes = &runes }, 3, fg, .{ .image = ink, .point = pt(1, 1) }, .SoverD));
     try t.expectEqual(pt(92, 28), try font.stringN(dst, pt(74, 28), dst.r, .{ .utf8 = "éAgZ" }, 2, fg, null, .SoverD));
+    const bitmap = try d.openFontAt("src", "src/font/lucm/latin1.9.font");
+    defer bitmap.deinit();
+    bitmap.loadHiDpi();
+    _ = try bitmap.string(dst, pt(76, 33), dst.r, "Wg", .{ .image = ink }, null, .SoverD);
+    _ = try d.getWindow(.backup);
+    _ = try bitmap.string(dst, pt(2, 45), dst.r, "Wg", .{ .image = ink }, null, .SoverD);
     var pixels = try mem.Image.init(t.allocator, dst.r, dst.chan);
     defer pixels.deinit();
     try d.unloadImage(dst.id, pixels);

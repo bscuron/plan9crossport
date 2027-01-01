@@ -21,6 +21,7 @@ screen_id: u32 = 0,
 constants: [2]?Image = .{ null, null },
 quarter_mask: ?Image = null,
 dpi: i32 = 100,
+fonts: std.DoublyLinkedList = .{},
 window: ?struct { base: Image, stack: Screen, image: Image } = null,
 
 pub fn open(io: Io, a: Alloc, argv: []const Str, env: ?*const std.process.Environ.Map, size: Str, title: Str) !Display {
@@ -34,6 +35,10 @@ pub fn open(io: Io, a: Alloc, argv: []const Str, env: ?*const std.process.Enviro
     return d;
 }
 pub fn close(d: *Display) void {
+    while (d.fonts.first) |node| {
+        const pair: *FontPair = @fieldParentPtr("node", node);
+        pair.destroy(true);
+    }
     d.response.deinit(d.a);
     d.child.kill(d.io);
     d.* = undefined;
@@ -844,6 +849,74 @@ pub fn allocFontCache(d: *Display, count: u16, cell: u16, height: u16, ascent: u
     return .{ .image = im, .ascent = ascent, .cell = cell, .widths = widths };
 }
 
+// libdraw keeps a stable Font pointer and swaps the glyphs, metrics
+// and server cache together. Allocate the second cache only on demand.
+const FontPair = struct {
+    node: std.DoublyLinkedList.Node = .{},
+    root: Str,
+    spec: Str,
+    low: TextFont.LocalFont,
+    high: TextFont.LocalFont = undefined,
+    active: TextFont = undefined,
+    other: ?*TextFont = null,
+
+    fn select(pair: *FontPair, high: bool) void {
+        if ((pair.active.font == &pair.high) == high) return;
+        const d = pair.active.display;
+        if (pair.other == null) {
+            const other = d.a.create(TextFont) catch return;
+            pair.high = TextFont.LocalFont.openDpiAt(d.io, d.a, pair.root, pair.spec, true) catch {
+                // Keep the low DPI face and retry on the next attachment.
+                d.a.destroy(other);
+                return;
+            };
+            other.* = .{ .display = d, .font = &pair.high, .pair = pair };
+            pair.other = other;
+        }
+        std.mem.swap(TextFont, &pair.active, pair.other.?);
+    }
+
+    fn destroy(pair: *FontPair, closing: bool) void {
+        const d = pair.active.display;
+        d.fonts.remove(&pair.node);
+        pair.active.releaseCache(closing);
+        if (pair.other) |other| {
+            other.releaseCache(closing);
+            d.a.destroy(other);
+            pair.high.deinit();
+        }
+        pair.low.deinit();
+        d.a.free(pair.root);
+        d.a.free(pair.spec);
+        d.a.destroy(pair);
+    }
+};
+
+/// The display owns this handle until TextFont.deinit or Display.close.
+pub fn openFontAt(d: *Display, root: Str, spec: Str) !*TextFont {
+    const pair = try d.a.create(FontPair);
+    errdefer d.a.destroy(pair);
+    const root_copy = try d.a.dupe(u8, root);
+    errdefer d.a.free(root_copy);
+    const spec_copy = try d.a.dupe(u8, spec);
+    errdefer d.a.free(spec_copy);
+    pair.* = .{
+        .root = root_copy,
+        .spec = spec_copy,
+        .low = try TextFont.LocalFont.openAt(d.io, d.a, root_copy, spec_copy),
+    };
+    pair.active = .{ .display = d, .font = &pair.low, .pair = pair };
+    d.fonts.append(&pair.node);
+    pair.select(d.dpi >= default_dpi * 3 / 2);
+    return &pair.active;
+}
+
+pub fn openFont(d: *Display, spec: Str) !*TextFont {
+    const bin = try std.process.executableDirPathAlloc(d.io, d.a);
+    defer d.a.free(bin);
+    return d.openFontAt(std.fs.path.dirname(bin) orelse ".", spec);
+}
+
 // The display and local font must outlive this cache. Keep the five-slot
 // probe and flush a pending string before reusing one of its glyphs.
 pub const TextFont = struct {
@@ -855,13 +928,28 @@ pub const TextFont = struct {
 
     display: *Display,
     font: *LocalFont,
+    pair: ?*FontPair = null,
     cache: ?FontCache = null,
     entries: [1024 + look]Entry = @splat(.{}),
     capacity: u16 = 64,
     age: u16 = 1,
 
+    /// Select the high-DPI face of an opened font. Borrowed local
+    /// fonts have no alternate specification.
+    pub fn loadHiDpi(f: *TextFont) void {
+        if (f.pair) |pair| pair.select(true);
+    }
+
+    fn releaseCache(f: *TextFont, closing: bool) void {
+        if (f.cache) |*c| {
+            // Closing the connection drops all server images at once.
+            if (closing) f.display.a.free(c.widths) else c.deinit();
+        }
+    }
+
     pub fn deinit(f: *TextFont) void {
-        if (f.cache) |*c| c.deinit();
+        if (f.pair) |pair| return pair.destroy(false);
+        f.releaseCache(false);
         f.* = undefined;
     }
 
@@ -1134,6 +1222,11 @@ pub fn getWindow(d: *Display, refresh: Refresh) !*Image {
         try d.flush();
     }
     d.window = .{ .base = base, .stack = stack, .image = im };
+    var node = d.fonts.first;
+    while (node) |n| : (node = n.next) {
+        const pair: *FontPair = @fieldParentPtr("node", n);
+        pair.select(d.dpi >= default_dpi * 3 / 2);
+    }
     return &d.window.?.image;
 }
 

@@ -913,6 +913,31 @@ void drawreplies(void) {
     freeimage(tile);
     freeimage(base);
 }
+void fontdpi(void) {
+    #define FACE "src/font/lucm/latin1.9.font"
+    display->dpi=198;
+    Font *f=openfont(display,FACE);
+    if(!f || f->height!=15 || stringwidth(f,"AA")!=18)sysfatal("low dpi: %r");
+    Image *low=f->cacheimage;
+    loadhidpi(f);
+    if(f->height!=30 || stringwidth(f,"AA")!=36)sysfatal("high dpi: %r");
+    Image *high=f->cacheimage;
+    display->dpi=199;
+    Font *pair=openfont(display,FACE ",src/font/lucm/unicode.9.font");
+    Font *missing=openfont(display,FACE ",src/font/no-such-font");
+    Font *doubled=openfont(display,FACE);
+    if(!pair || pair->height!=17 || !missing || missing->height!=15 ||
+       !doubled || doubled->height!=30)sysfatal("dpi font choice: %r");
+    freefont(missing);
+    if(getwindow(display,Refbackup)<0 || pair->height!=15 || doubled->height!=15 ||
+       f->cacheimage!=low || stringwidth(f,"AA")!=18)sysfatal("dpi reattach: %r");
+    loadhidpi(f);
+    if(f->cacheimage!=high || stringwidth(f,"AA")!=36)sysfatal("dpi cache: %r");
+    freefont(doubled);
+    freefont(pair);
+    freefont(f);
+    #undef FACE
+}
 void clientops(void) {
     int dpi=display->dpi, fd[2];
     char data[]="          0           0         -10          32          -8 "
@@ -969,6 +994,13 @@ void curves(void) {
     if(end.x!=30 || end.y!=29)sysfatal("limited rune text");
     end=stringn(dst,Pt(74,28),display->black,ZP,font,"éAgZ",2);
     if(end.x!=92 || end.y!=28)sysfatal("limited UTF-8 text");
+    Font *bitmap=openfont(display,"src/font/lucm/latin1.9.font");
+    if(!bitmap)sysfatal("bitmap font: %r");
+    loadhidpi(bitmap);
+    string(dst,Pt(76,33),ink,ZP,bitmap,"Wg");
+    if(getwindow(display,Refbackup)<0)sysfatal("restore normal DPI: %r");
+    string(dst,Pt(2,45),ink,ZP,bitmap,"Wg");
+    freefont(bitmap);
     if(unloadimage(dst,dst->r,pixels,sizeof pixels)!=sizeof pixels)
         sysfatal("read pixels: %r");
     freefont(font);
@@ -1001,6 +1033,7 @@ void main(int argc, char **argv) {
     draw(screen,screen->r,display->black,nil,ZP);
     if(flushimage(display,1)<0)sysfatal("flush %r");
   }
+  fontdpi();
   clientops();
   curves();
   refreshwindows();
