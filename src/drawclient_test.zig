@@ -210,7 +210,7 @@ test "libdraw named attachment, public screen, stacking and window origins" {
     try checkOutline(&d);
     try checkPrimitives(&d);
     try screen.free();
-    try checkCurves(&d, env.get("P9_TEST_CURVES"));
+    try checkCurves(&d, env.get("P9_TEST_CURVES"), env.get("P9_TEST_FONT"));
     try checkText(&d);
     try checkImageFiles(&d);
     for ([_]u32{ draw.XRGB32, draw.GREY8, draw.RGB24 }) |chan| {
@@ -240,10 +240,17 @@ fn checkDisplayFormats(d: *Display, spec: []const u8) !void {
         local.subfont_depth = limit;
         try t.expectEqual(width, try local.runeWidth('A'));
         try t.expectEqual(9, try local.runeWidth('B'));
+        for ("CCDG") |rune| {
+            try t.expect(try local.glyphExact(rune) == null);
+            try t.expectEqual(9, try local.runeWidth(rune));
+        }
+        try t.expectEqual(0, try local.runeWidth('E'));
+        try t.expectEqual(width, try local.runeWidth('F'));
     }
     const f = try d.openFont(spec);
     defer f.deinit();
     try t.expectEqual(draw.Pt(17, 20), try f.measure(.{ .utf8 = "AB" }, 2));
+    try t.expectEqual(draw.Pt(52, 20), try f.measure(.{ .utf8 = "CCDEFGH" }, 7));
     const base = try d.allocImage(draw.Rect(0, 0, 8, 8), draw.GREY8, false, 0x000000ff);
     const stack = try d.allocScreen(base, try d.constant(false), false);
     try t.expectError(error.ServerError, stack.allocWindow(base.r, .backup, 0xffffffff));
@@ -653,7 +660,7 @@ fn checkImageFiles(d: *Display) !void {
     try mono.free();
 }
 
-fn checkCurves(d: *Display, reference: ?[]const u8) !void {
+fn checkCurves(d: *Display, reference: ?[]const u8, font_spec: ?[]const u8) !void {
     const pt = draw.Pt;
     const dst = try d.allocImage(draw.Rect(0, 0, 112, 64), draw.GREY8, false, 0xffffffff);
     const ink = try d.allocImage(draw.Rect(0, 0, 4, 2), draw.GREY8, true, 0x000000ff);
@@ -688,6 +695,11 @@ fn checkCurves(d: *Display, reference: ?[]const u8) !void {
     _ = try bitmap.string(dst, pt(76, 33), dst.r, "Wg", .{ .image = ink }, null, .SoverD);
     _ = try d.getWindow(.backup);
     _ = try bitmap.string(dst, pt(2, 45), dst.r, "Wg", .{ .image = ink }, null, .SoverD);
+    if (font_spec) |spec| {
+        const overlap = try d.openFont(spec);
+        defer overlap.deinit();
+        try t.expectEqual(pt(77, 1), try overlap.string(dst, pt(25, 1), dst.r, "CCDEFGH", fg, null, .SoverD));
+    }
     var pixels = try mem.Image.init(t.allocator, dst.r, dst.chan);
     defer pixels.deinit();
     try d.unloadImage(dst.id, pixels);
