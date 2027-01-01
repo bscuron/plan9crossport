@@ -540,6 +540,15 @@ const Manager = struct {
                 }
             }
         }
+        // With no current client, a later activation starts a fresh
+        // revert chain. A remap must not resurrect the old one.
+        if (!switching and previous == 0) {
+            for (m.screens) |*screen| {
+                for (screen.manager.clients.items) |*c| {
+                    if (c.desktop == m.desktop) c.activation = 0;
+                }
+            }
+        }
         // nofocus deactivates current before calling active, which
         // deactivates it again when there is a client to revert to.
         if (!switching and previous != 0 and m.focused != 0) try m.focusProtocol(m.focused, false);
@@ -605,7 +614,12 @@ const Manager = struct {
         if (!m.history.push(c.id)) return;
         c.state = .hidden;
         try m.show(c, false);
-        if (c.id == m.focused) try m.fallback(false);
+        if (c.id == m.focused) {
+            // hide sets IconicState before nofocus, so active skips
+            // this client. Withdrawal changes state after nofocus.
+            c.activation = 0;
+            try m.fallback(false);
+        }
     }
     fn activate(m: *Manager, i: usize) !void {
         const c = &m.clients.items[i];
@@ -711,6 +725,7 @@ const Manager = struct {
         try m.clients.append(m.a, .{
             .id = id,
             .desktop = if (prior) |c| c.desktop else initial.desktop,
+            .activation = if (prior) |c| c.activation else 0,
             .border = if (prior) |c| c.border else initial.border orelse border,
             .hints = resize,
             .outer = if (thickness != 0) outer else null,
