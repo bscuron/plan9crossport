@@ -1760,6 +1760,7 @@ const Fid = struct {
     partial: [3]u8 = undefined,
     pending: usize = 0,
     output: Range = zero,
+    output_runes: ?Range = null,
     generation: u64 = 0,
     marked: bool = false,
 
@@ -1783,17 +1784,29 @@ const Fid = struct {
         const ins = try Insertion.init(h.a, w.doc.body.items, f.output.end, input);
         defer ins.deinit(h.a);
         const bytes = ins.text;
-        if (ins.at < f.output.end) {
+        if (ins.at == f.output.end and bytes.len == 0) return;
+        if (ins.at < f.output.end or f.output_runes != null) {
+            // textbsinsert moves the insertion point back, but xfidwrite
+            // advances wrselrange only by the surviving input runes.
+            // Keep the unclamped range for later frames and clamp its
+            // byte offsets to the current file, as on write and clunk.
+            const body = w.doc.body.items;
+            var q = f.output_runes orelse Range{
+                .start = runes(body[0..f.output.start]),
+                .end = runes(body[0..f.output.end]),
+            };
+            q.end += runes(bytes);
             w.join_next = f.marked;
             defer w.join_next = false;
             try w.replaceFrom(h, .{ .start = ins.at, .end = f.output.end }, bytes, 'F');
-            f.output = .{ .start = @min(f.output.start, ins.at), .end = ins.at + bytes.len };
+            f.output_runes = q;
+            const start = advance(w.doc.body.items, 0, q.start);
+            f.output = .{ .start = start, .end = advance(w.doc.body.items, start, q.end - q.start) };
             f.generation = w.doc.generation;
             f.marked = true;
             h.changed = true;
             return;
         }
-        if (bytes.len == 0) return;
         const at = Range{ .start = f.output.end, .end = f.output.end };
         if (f.marked and w.doc.revision != 0 and w.doc.saved_revision != w.doc.revision) {
             // Keep a single undo record even across many protocol frames.
@@ -8632,6 +8645,40 @@ test "Acme rdsel snapshots, multi-frame wrsel and empty filter output" {
     _ = try s.dispatch(&.{ .kind = .Topen, .fid = 2, .mode = 1 }, h.io);
     _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 2 }, h.io);
     try t.expectEqualStrings("xz", w.doc.body.items);
+}
+
+test "Acme wrsel leading backspaces retain the original rune range across writes" {
+    const t = std.testing;
+    for ([_]struct { addr: Str = "#3,#5", frames: []const Str, body: Str, selected: Str }{
+        .{ .frames = &.{"\x08Z"}, .body = "abZΩfg", .selected = "Ω" },
+        .{ .frames = &.{"\x08\x08λ"}, .body = "aλΩfg", .selected = "f" },
+        .{ .frames = &.{"Z\x08X"}, .body = "abλXΩfg", .selected = "X" },
+        .{ .frames = &.{ "αβ", "\x08Z", "Y" }, .body = "abλαZΩYfg", .selected = "αZΩY" },
+        .{ .addr = "#6,#8", .frames = &.{ "\x08\x08", "XYZ" }, .body = "abλcXYZ", .selected = "Z" },
+    }) |case| {
+        var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+        defer h.deinit();
+        const w = try h.create("");
+        const original = "abλcdΩfg";
+        try w.write(&h, .body, original);
+        try w.write(&h, .addr, case.addr);
+        try w.control(&h, "dot=addr");
+        var s = Session{ .h = &h };
+        defer s.reset();
+        try s.fids.put(h.a, 1, .{ .node = .{ .kind = .wrsel, .id = w.id } });
+        _ = try s.dispatch(&.{ .kind = .Topen, .fid = 1, .mode = 1 }, h.io);
+        for (case.frames) |data| {
+            const reply = try s.dispatch(&.{ .kind = .Twrite, .fid = 1, .data = data }, h.io);
+            try t.expectEqual(.Rwrite, reply.kind);
+        }
+        _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
+        try t.expectEqualStrings(case.body, w.doc.body.items);
+        try t.expectEqualStrings(case.selected, w.doc.body.items[w.dot.start..w.dot.end]);
+        try w.history(&h, false);
+        try t.expectEqualStrings(original, w.doc.body.items);
+        try w.history(&h, true);
+        try t.expectEqualStrings(case.body, w.doc.body.items);
+    }
 }
 
 test "Acme log readers track separate offsets and start with new events" {
