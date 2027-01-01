@@ -538,15 +538,15 @@ fn show(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, n
         if (try viewer.browse(io, a, env, @tagName(format), size, &input)) return 0;
         return input.status;
     }
-    var gif_session = viewer.Session{};
-    defer gif_session.close();
+    var session = viewer.Session{};
+    defer session.close();
     while (try input.open()) |file| {
         defer if (args.len != 0) file.close(io);
         var buf: [8192]u8 = undefined;
         var reader = file.readerStreaming(io, &buf);
         var sequence = input.jpeg(&reader.interface);
         if (movie and display) {
-            const quit = viewer.follow(io, a, env, "jpg", size, &sequence) catch |err| {
+            const quit = session.follow(io, a, env, "jpg", size, &sequence) catch |err| {
                 try input.jpegFailure(&sequence, err);
                 continue;
             };
@@ -570,7 +570,7 @@ fn show(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, n
             const playback = try frames.toOwnedSlice();
             defer a.free(playback);
             anim.delays.shrinkAndFree(a, anim.delays.items.len);
-            if (try gif_session.playGif(io, a, env, playback, size, anim.delays.items, anim.loops)) return 0;
+            if (try session.playGif(io, a, env, playback, size, anim.delays.items, anim.loops)) return 0;
             continue;
         }
         const data = try input.contents(file, &reader.interface);

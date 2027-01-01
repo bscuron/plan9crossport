@@ -1,8 +1,10 @@
 """Compare still-image and GIF keyboard handling under private Xvfb."""
+import ctypes
 import os
 from pathlib import Path
 import re
 import runpy
+import shutil
 import subprocess as sp
 import time
 import tempfile
@@ -54,6 +56,54 @@ def exercise(program, files, stay, finish, status=0, resize=False):
                 p.kill()
             p.wait()
             p.stderr.close()
+
+
+def movies(program):
+    """A failed field stream leaves initdraw's window open for the next operand."""
+    with private_display(plan9) as (screen, env, cwd):
+        env["PLAN9_DISPLAY"] = "x11"
+        for name in ("first", "last"):
+            os.mkfifo(cwd / name)
+        (cwd / "bad").write_bytes(b"x")
+        p = sp.Popen([program, "-F", "-W", "150x100@20,30", "first", "bad", "last"],
+                     cwd=cwd, env=env, stderr=sp.PIPE)
+        try:
+            for name, shade in (("first", 10), ("last", 220)):
+                jpg = sp.check_output(["cjpeg"], input=b"P5\n16 12\n255\n" + bytes([shade]) * 192)
+                with (cwd / name).open("r+b", buffering=0) as stream:
+                    stream.write(jpg * 2)
+                    for _ in range(80):
+                        time.sleep(.05)
+                        tree = sp.check_output(["xwininfo", "-root", "-tree"], env=env, text=True)
+                        match = re.search(r'(0x[0-9a-f]+).* 150x100\+20\+30', tree)
+                        if match:
+                            break
+                    else:
+                        raise AssertionError((name, tree))
+                    time.sleep(.4)
+                    assert screen.snapshot(name).row(20, 30, 1) == bytes([shade]) * 3
+                    if name == "first":
+                        screen.x.XSetInputFocus(screen.display, int(match[1], 16), 2, 0)
+                        screen.x.XSync(screen.display, 0)
+                    else:
+                        # Reopening the display can recycle the window ID,
+                        # but only a retained window keeps keyboard focus.
+                        focus, revert = ctypes.c_ulong(), ctypes.c_int()
+                        screen.x.XGetInputFocus(screen.display, ctypes.byref(focus), ctypes.byref(revert))
+                        assert focus.value == int(match[1], 16)
+                    stream.write(b"x")
+            assert p.wait(timeout=4) == 1
+            return p.stderr.read()
+        finally:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+            p.stderr.close()
+
+
+if shutil.which("cjpeg"):
+    a, b = (movies(directory / "jpg") for directory in (source, ported))
+    assert a == b, (a, b)
 
 
 ppm = b"P6\n16 12\n255\n" + b"\xff\0\0" * (16 * 12)
