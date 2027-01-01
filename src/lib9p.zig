@@ -88,6 +88,124 @@ test "distinguish clean EOF from truncated frame and enforce size" {
     try t.expectError(error.InvalidLength, receive(&r, &buf));
 }
 
+/// lib9p/intmap.c. Successful lookup retains a value under the shared
+/// lock. Insertion transfers ownership to the map. Replacement and deletion
+/// return the old value without adjusting its references.
+pub fn Intmap(comptime Value: type) type {
+    return struct {
+        const Map = @This();
+        const Node = struct { id: c_ulong, value: Value, next: ?*Node };
+        const Hook = *const fn (Value) void;
+        const buckets = 128;
+
+        lock: Io.RwLock = .init,
+        heads: [buckets]?*Node = @splat(null),
+        inc: ?Hook = null,
+
+        pub fn allocmap(inc: ?Hook) Map {
+            return .{ .inc = inc };
+        }
+
+        fn find(map: *Map, id: c_ulong) *?*Node {
+            var slot = &map.heads[id % buckets];
+            while (slot.*) |node| {
+                if (node.id == id) break;
+                slot = &node.next;
+            }
+            return slot;
+        }
+
+        pub fn lookupkey(map: *Map, io: Io, id: c_ulong) ?Value {
+            map.lock.lockSharedUncancelable(io);
+            defer map.lock.unlockShared(io);
+            const node = map.find(id).* orelse return null;
+            if (map.inc) |retain| retain(node.value);
+            return node.value;
+        }
+
+        fn add(map: *Map, a: std.mem.Allocator, id: c_ulong, value: Value) !void {
+            const node = try a.create(Node);
+            const head = &map.heads[id % buckets];
+            node.* = .{ .id = id, .value = value, .next = head.* };
+            head.* = node;
+        }
+
+        pub fn insertkey(map: *Map, io: Io, a: std.mem.Allocator, id: c_ulong, value: Value) !?Value {
+            map.lock.lockUncancelable(io);
+            defer map.lock.unlock(io);
+            if (map.find(id).*) |node| {
+                const old = node.value;
+                node.value = value;
+                return old;
+            }
+            try map.add(a, id, value);
+            return null;
+        }
+
+        pub fn caninsertkey(map: *Map, io: Io, a: std.mem.Allocator, id: c_ulong, value: Value) !bool {
+            map.lock.lockUncancelable(io);
+            defer map.lock.unlock(io);
+            if (map.find(id).* != null) return false;
+            try map.add(a, id, value);
+            return true;
+        }
+
+        pub fn deletekey(map: *Map, io: Io, a: std.mem.Allocator, id: c_ulong) ?Value {
+            map.lock.lockUncancelable(io);
+            defer map.lock.unlock(io);
+            const slot = map.find(id);
+            const node = slot.* orelse return null;
+            defer a.destroy(node);
+            slot.* = node.next;
+            return node.value;
+        }
+
+        /// Detach all buckets before invoking callbacks outside the lock.
+        pub fn freemap(map: *Map, io: Io, a: std.mem.Allocator, destroy: ?Hook) void {
+            map.lock.lockUncancelable(io);
+            const heads = map.heads;
+            map.heads = @splat(null);
+            map.lock.unlock(io);
+            for (heads) |head| {
+                var next = head;
+                while (next) |node| {
+                    next = node.next;
+                    if (destroy) |drop| drop(node.value);
+                    a.destroy(node);
+                }
+            }
+        }
+    };
+}
+
+test "lib9p intmap retains only lookups and preserves collision order on replacement" {
+    const t = std.testing;
+    const Hooks = struct {
+        var trace: [5]u8 = undefined;
+        var n: usize = 0;
+        fn record(value: u8) void {
+            trace[n] = value;
+            n += 1;
+        }
+    };
+    Hooks.n = 0;
+    var map = Intmap(u8).allocmap(Hooks.record);
+    defer map.freemap(t.io, t.allocator, null);
+    try t.expect(try map.caninsertkey(t.io, t.allocator, 129, 'a'));
+    try t.expect(!try map.caninsertkey(t.io, t.allocator, 129, 'b'));
+    try t.expect(try map.insertkey(t.io, t.allocator, 1, 'c') == null);
+    try t.expect(try map.insertkey(t.io, t.allocator, 128, 'd') == null);
+    try t.expect(try map.insertkey(t.io, t.allocator, 257, 'e') == null);
+    try t.expectEqual('a', (try map.insertkey(t.io, t.allocator, 129, 'f')).?);
+    try t.expectEqual('f', map.lookupkey(t.io, 129).?);
+    try t.expectEqual('c', map.deletekey(t.io, t.allocator, 1).?);
+    try t.expect(map.lookupkey(t.io, 1) == null);
+    try t.expect(map.deletekey(t.io, t.allocator, 1) == null);
+    try t.expect(try map.insertkey(t.io, t.allocator, std.math.maxInt(c_ulong), 'g') == null);
+    map.freemap(t.io, t.allocator, Hooks.record);
+    try t.expectEqualStrings("fdefg", Hooks.trace[0..Hooks.n]);
+}
+
 /// lib9p fid pool. The map and each request hold separate references.
 /// Pool operations synchronize membership and lifetime. The server remains
 /// responsible for synchronizing updates to the per-fid value.
@@ -154,51 +272,60 @@ fn ReferencePool(comptime kind: enum { fid, request }, comptime Value: type) typ
         /// Copied into each entry, including a rejected duplicate. Keep
         /// this context alive until the final retained reference closes.
         context: ?*anyopaque = null,
-        mutex: Io.Mutex = .init,
-        map: std.AutoHashMapUnmanaged(Key, *Entry) = .empty,
+        map: Intmap(*Entry) = .allocmap(increment),
+
+        fn increment(entry: *Entry) void {
+            _ = entry.retain();
+        }
 
         /// On success the caller must close its reference. As in allocfid and allocreq,
         /// a duplicate destroys the unused blank entry and returns null.
         pub fn alloc(pool: *Pool, id: Key) !?*Entry {
             const f = try pool.allocator.create(Entry);
             f.* = .{ .id = id, .allocator = pool.allocator, .destroy = pool.destroy, .context = pool.context };
+            // Reserve both the map and caller references before publishing.
             var inserted = false;
-            defer if (!inserted) f.close();
-            pool.mutex.lockUncancelable(pool.io);
-            defer pool.mutex.unlock(pool.io);
-            const result = try pool.map.getOrPut(pool.allocator, id);
-            if (result.found_existing) return null;
-            result.value_ptr.* = f.retain();
-            inserted = true;
-            return f;
+            defer if (!inserted) {
+                f.close();
+                f.close();
+            };
+            inserted = try pool.map.caninsertkey(pool.io, pool.allocator, id, f.retain());
+            return if (inserted) f else null;
         }
 
         pub fn lookup(pool: *Pool, id: Key) ?*Entry {
-            pool.mutex.lockUncancelable(pool.io);
-            defer pool.mutex.unlock(pool.io);
-            const f = pool.map.get(id) orelse return null;
-            return f.retain();
+            return pool.map.lookupkey(pool.io, id);
         }
 
         /// Return the map's reference. The number can be reused immediately.
         pub fn remove(pool: *Pool, id: Key) ?*Entry {
-            pool.mutex.lockUncancelable(pool.io);
-            defer pool.mutex.unlock(pool.io);
-            const pair = pool.map.fetchRemove(id) orelse return null;
-            return pair.value;
+            return pool.map.deletekey(pool.io, pool.allocator, id);
         }
 
         /// Drop all map references outside the lock, leaving an empty pool.
         pub fn deinit(pool: *Pool) void {
-            pool.mutex.lockUncancelable(pool.io);
-            var old = pool.map;
-            pool.map = .empty;
-            pool.mutex.unlock(pool.io);
-            defer old.deinit(pool.allocator);
-            var it = old.valueIterator();
-            while (it.next()) |f| f.*.close();
+            pool.map.freemap(pool.io, pool.allocator, Entry.close);
         }
     };
+}
+
+test "lib9p pool releases unpublished references when map allocation fails" {
+    const t = std.testing;
+    const Case = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var pool = FidPool(struct {}){ .io = t.io, .allocator = a };
+            defer pool.deinit();
+            const first = (try pool.alloc(3)).?;
+            defer first.close();
+            const second = (try pool.alloc(131)).?;
+            defer second.close();
+            try t.expect(try pool.alloc(131) == null);
+            const found = pool.lookup(3).?;
+            defer found.close();
+            try t.expect(first == found);
+        }
+    };
+    try t.checkAllAllocationFailures(t.allocator, Case.run, .{});
 }
 
 /// Default Tauth for servers without authentication. Even a rejected auth
