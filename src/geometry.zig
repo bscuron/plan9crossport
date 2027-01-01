@@ -204,7 +204,7 @@ pub const Quaternion = struct {
         return .from(q.r * s, mul3(q.vector(), s));
     }
     fn dot(q: Quaternion, b: Quaternion) f64 {
-        return q.r * b.r + dot3(q.vector(), b.vector());
+        return q.r * b.r + q.i * b.i + q.j * b.j + q.k * b.k;
     }
 };
 pub fn qadd(q: Quaternion, b: Quaternion) Quaternion {
@@ -217,19 +217,24 @@ pub fn qneg(q: Quaternion) Quaternion {
     return q.scaled(-1);
 }
 pub fn qmul(q: Quaternion, b: Quaternion) Quaternion {
-    const u = q.vector();
-    const v = b.vector();
-    return .from(q.r * b.r - dot3(u, v), add3(add3(mul3(v, q.r), mul3(u, b.r)), cross3(u, v)));
+    // Keep libgeometry's evaluation order when large terms cancel.
+    return .{
+        .r = q.r * b.r - q.i * b.i - q.j * b.j - q.k * b.k,
+        .i = q.r * b.i + b.r * q.i + q.j * b.k - q.k * b.j,
+        .j = q.r * b.j + b.r * q.j + q.k * b.i - q.i * b.k,
+        .k = q.r * b.k + b.r * q.k + q.i * b.j - q.j * b.i,
+    };
 }
 pub fn qlen(q: Quaternion) f64 {
     return @sqrt(q.dot(q));
 }
 pub fn qunit(q: Quaternion) Quaternion {
-    return q.scaled(1 / qlen(q));
+    const len = qlen(q);
+    return .from(q.r / len, div3(q.vector(), len));
 }
 pub fn qinv(q: Quaternion) Quaternion {
-    const conjugate = Quaternion.from(q.r, neg3(q.vector()));
-    return conjugate.scaled(1 / q.dot(q));
+    const norm = q.dot(q);
+    return .from(q.r / norm, div3(neg3(q.vector()), norm));
 }
 pub fn qdiv(q: Quaternion, b: Quaternion) Quaternion {
     return qmul(q, qinv(b));
@@ -363,6 +368,10 @@ pub fn viewport(s: *Space, lo: [2]f64, hi: [2]f64, aspect: f64) void {
     const size = 0.5 * @min((hi[0] - lo[0]) * aspect, hi[1] - lo[1]);
     xform(s, .{ .{ size, 0, 0, (lo[0] + hi[0]) / 2 }, .{ 0, 0, -size, (lo[1] + hi[1]) / 2 }, .{ 0, 1, 0, 0 }, .{ 0, 0, 0, 1 } });
 }
+/// Apply the Plan 9 viewport transform to a draw rectangle.
+pub fn viewportRect(s: *Space, r: draw.Rectangle, aspect: f64) void {
+    viewport(s, .{ @floatFromInt(r.min.x), @floatFromInt(r.min.y) }, .{ @floatFromInt(r.max.x), @floatFromInt(r.max.y) }, aspect);
+}
 fn apply(m: Matrix, p: Point3) Point3 {
     var r: [4]f64 = undefined;
     for (m, 0..) |row, i| r[i] = row[0] * p.x + row[1] * p.y + row[2] * p.z + row[3] * p.w;
@@ -453,7 +462,6 @@ pub fn qball(source: anytype, r: draw.Rectangle, mouse: *Window.Mouse, result: *
             mouse.* = m;
             if (m.buttons == 0) return;
             const next = ball.project(m);
-            if (qlen(next) == 0) continue;
             result.* = qmul(initial, qmul(down, next));
             try renderer.redraw(result.*);
         },
@@ -464,24 +472,10 @@ pub fn qball(source: anytype, r: draw.Rectangle, mouse: *Window.Mouse, result: *
 }
 
 test "qball tracks a constrained drag relative to the initial rotation" {
-    const Events = struct {
-        pending: []const Window.Event,
-        frames: [3]Quaternion = undefined,
-        n: usize = 0,
-        fn event(self: *@This()) !Window.Event {
-            const e = self.pending[0];
-            self.pending = self.pending[1..];
-            return e;
-        }
-        fn redraw(self: *@This(), orientation: Quaternion) !void {
-            self.frames[self.n] = orientation;
-            self.n += 1;
-        }
-    };
     const r = draw.Rect(10, 20, 118, 168);
     const press = Window.Mouse{ .x = 64, .y = 94, .buttons = 1, .time = 0 };
     var mouse = press;
-    var events = Events{ .pending = &.{
+    var events = BallEvents{ .pending = &.{
         .{ .key = 'a' },
         .{ .mouse = .{ .x = 94, .y = 94, .buttons = 1, .time = 1 } },
         .expose,
@@ -499,4 +493,60 @@ test "qball tracks a constrained drag relative to the initial rotation" {
     try std.testing.expectEqual(0, mouse.buttons);
     try std.testing.expectError(error.WindowClosed, qball(&events, r, &mouse, &q, &events, null));
     try std.testing.expectError(error.SmallControl, qball(&events, draw.ZR, &mouse, &q, &events, null));
+}
+
+const BallEvents = struct {
+    pending: []const Window.Event,
+    frames: [3]Quaternion = undefined,
+    n: usize = 0,
+    fn event(self: *@This()) !Window.Event {
+        const e = self.pending[0];
+        self.pending = self.pending[1..];
+        return e;
+    }
+    fn redraw(self: *@This(), orientation: Quaternion) !void {
+        self.frames[self.n] = orientation;
+        self.n += 1;
+    }
+};
+
+test "qball redraws at the constraint pole and tracks through a chord" {
+    var events = BallEvents{ .pending = &.{
+        .{ .mouse = .{ .x = 30, .y = 30, .buttons = 1, .time = 1 } },
+        .{ .mouse = .{ .x = 30, .y = 50, .buttons = 3, .time = 2 } },
+        .{ .mouse = .{ .x = 60, .y = 60, .buttons = 0, .time = 3 } },
+    } };
+    var mouse = Window.Mouse{ .x = 40, .y = 30, .buttons = 1, .time = 0 };
+    var q = Quaternion.one;
+    try qball(&events, draw.Rect(0, 0, 60, 60), &mouse, &q, &events, Quaternion.from(0, point(0, 0, 1)));
+    try std.testing.expectEqual(2, events.n);
+    try std.testing.expectEqual(Quaternion.from(0, point(0, 0, 0)), events.frames[0]);
+    try std.testing.expectEqual(Quaternion.from(0, point(0, 0, -1)), events.frames[1]);
+    try std.testing.expectEqual(events.frames[1], q);
+    try std.testing.expectEqual(0, mouse.buttons);
+    try std.testing.expectEqual(draw.Pt(60, 60), draw.Pt(mouse.x, mouse.y));
+}
+
+test "libgeometry quaternion cancellation and direct component division" {
+    const product_q = qmul(.from(1e16, point(1e16, 1, 1)), .from(1, point(1, 1, 1)));
+    try std.testing.expectEqual(Quaternion.from(-2, point(2e16, 0, 2e16)), product_q);
+    const unit = qunit(.from(1, point(1, 3, 2)));
+    try std.testing.expectEqual(@as(f64, 0.7745966692414834), unit.j);
+    // The reciprocal squared norm overflows while the quotient stays finite.
+    const inverse = qinv(.from(1e-155, point(0, 0, 0)));
+    try std.testing.expectApproxEqRel(1.0000000000000031e155, inverse.r, 1e-14);
+    try std.testing.expectEqual(point(0, 0, 0), inverse.vector());
+}
+
+test "viewport rectangle and quaternion rotation on a child space" {
+    const a = std.testing.allocator;
+    const base = try pushmat(a, null);
+    defer std.debug.assert(popmat(a, base) == null);
+    viewportRect(base, draw.Rect(-12, 5, 89, 120), 0.75);
+    const child = try pushmat(a, base);
+    defer std.debug.assert(popmat(a, child) == base);
+    qrot(child, .from(0.5, point(0.5, 0.5, 0.5)));
+    const pixel = xformpoint(point(1, 2, 3), null, child);
+    try std.testing.expectEqual(point(114.25, 24.625, 3), pixel);
+    try std.testing.expect(closept3(point(2, 3, 1), xformpoint(pixel, base, null), 1e-14));
 }
