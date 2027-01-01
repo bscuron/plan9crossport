@@ -4255,12 +4255,7 @@ const View = struct {
             }
             return;
         };
-        if (eq(cmd, "Tab")) {
-            const value = if (arg.len > 0) arg else inline_arg;
-            const n = if (value.len > 0 and std.ascii.isDigit(value[0])) @import("strtol.zig").atoi(value) else 0;
-            if (n > 0) w.tabstop = @intCast(n) else return v.execute(w, "Tab");
-            return;
-        }
+        if (eq(cmd, "Tab")) return v.tabCommand(w, if (arg.len > 0) arg else inline_arg);
         if (arg.len == 0 and chord != null and (eq(cmd, "Get") or eq(cmd, "Put") or eq(cmd, "Look"))) return;
         if (eq(cmd, "Font")) return w.fontCommand(v.host, inline_arg, chord);
         if (arg.len == 0 and v.builtin(cmd)) return v.execute(w, cmd);
@@ -4293,6 +4288,10 @@ const View = struct {
         if (eq(cmd, "Look")) return v.lookCommand(w, arg);
         if (v.builtin(cmd)) return v.execute(w, cmd);
         return v.submitLocal(w, .run, text);
+    }
+    fn tabCommand(v: *View, w: *Window, value: Str) !void {
+        const n = if (value.len > 0 and std.ascii.isDigit(value[0])) @import("strtol.zig").atoi(value) else 0;
+        if (n > 0) w.tabstop = @intCast(n) else return v.execute(w, "Tab");
     }
     fn includeDirectory(v: *View, w: *Window, dir: Str) !void {
         const h = v.host;
@@ -5143,11 +5142,15 @@ const View = struct {
         if (!lookup) {
             if (!external) if (source) |src| return v.executeArgument(w, needle, src);
             if (external) {
-                // Unsolicited Edit events can evaluate in-memory commands.
-                // Never route these through the file or process dispatcher.
-                const line = std.mem.trim(u8, needle, " \t\r\n");
-                if (line.len > 4 and eq(commandWord(line), "Edit"))
-                    return v.evaluateEdit(w, std.mem.trimStart(u8, line[4..], " \t\r\n"), false);
+                // xfideventwrite passes inline arguments to builtins. Keep
+                // these replies out of the file and process dispatchers.
+                const line = std.mem.trimStart(u8, needle, " \t\r\n");
+                const cmd = commandWord(line);
+                const arg = std.mem.trimStart(u8, line[cmd.len..], " \t\r\n");
+                if (eq(cmd, "Tab")) return v.tabCommand(w, arg);
+                if (eq(cmd, "Look")) return if (arg.len == 0) v.execute(w, "Look") else v.lookCommand(w, arg);
+                if (eq(cmd, "Edit") and arg.len != 0)
+                    return v.evaluateEdit(w, std.mem.trimEnd(u8, arg, " \t\r\n"), false);
                 if (!v.builtin(needle) or eq(needle, "Load") or eq(needle, "Dump") or eq(needle, "Run") or eq(needle, "Send")) return;
                 return v.execute(w, needle);
             }
@@ -9858,6 +9861,34 @@ test "Acme 9P show reveals the address without taking typing focus" {
     try other.write(&h, .ctl, "show\ndelete\n");
     try t.expect(!try v.showRequested());
     try t.expectEqual(first, try v.current());
+}
+
+test "Acme 9P Execute replies handle inline Look and Tab in the body and tag" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    try w.write(&h, .body, "Look bravo\nTab 7\nTab\nalpha bravo λκ\n");
+    try w.write(&h, .tag, " Look λκ");
+    w.readers = 1;
+    try w.write(&h, .event, "MX0 10\n");
+    try v.replay();
+    try t.expectEqualStrings("bravo", w.doc.body.items[w.dot.start..w.dot.end]);
+    const end = runes(w.tag.items);
+    var buf: [80]u8 = undefined;
+    const events = try std.fmt.bufPrint(&buf, "Mx{d} {d}\nMX11 16\nMX17 20\n", .{ end - 7, end });
+    try w.write(&h, .event, events);
+    try v.replay();
+    try t.expectEqualStrings("λκ", w.doc.body.items[w.dot.start..w.dot.end]);
+    try t.expectEqual(7, w.tabstop.?);
+    try t.expectEqualStrings(": Tab 7\n", h.get(h.error_window.?).?.doc.body.items);
+    try t.expectEqual(0, w.events.items.len);
+    try t.expectEqual(0, h.active_commands);
 }
 
 test "Acme B2 submits local commands and never executes unsolicited external 9P event replies" {
