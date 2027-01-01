@@ -10,7 +10,6 @@ const white = " \t\r\n\x0c\x0b";
 pub const Dimen = struct {
     kindspec: u32,
     pub const Kind = enum(u32) { none = 0, pixels = 1 << 29, percent = 2 << 29, relative = 3 << 29 };
-    const mask = 3 << 29;
 
     fn make(kind: Kind, spec: u64) Dimen {
         return .{ .kindspec = @backingInt(kind) | @as(u32, if (spec >= 1 << 29) 0 else @intCast(spec)) };
@@ -66,11 +65,14 @@ pub const Dimen = struct {
     }
 };
 
+pub const Dkindmask: u32 = 3 << 29;
+pub const Dspecmask: u32 = ~Dkindmask;
+
 pub fn dimenkind(d: Dimen) Dimen.Kind {
-    return @fromBackingInt(@intCast(d.kindspec & Dimen.mask));
+    return @fromBackingInt(@intCast(d.kindspec & Dkindmask));
 }
 pub fn dimenspec(d: Dimen) u32 {
-    return d.kindspec & ~@as(u32, Dimen.mask);
+    return d.kindspec & Dspecmask;
 }
 
 fn digits(rest: *Str) ?u32 {
@@ -256,12 +258,14 @@ pub const Formfield = struct {
 };
 
 pub const Form = struct {
+    pub const Method = enum { get, post };
+
     next: ?*Form,
     formid: usize,
     name: ?Str,
     action: Str,
     target: usize,
-    method: enum { get, post },
+    method: Method,
     nfields: usize = 0,
     fields: ?*Formfield = null,
 
@@ -277,11 +281,14 @@ pub const Form = struct {
 };
 
 pub const Area = struct {
+    pub const Shape = enum { rect, circle, poly };
+
     next: ?*Area,
-    shape: enum { rect, circle, poly },
+    shape: Shape,
     href: ?Str,
     target: usize,
     coords: []const Dimen,
+    ncoords: usize,
 };
 
 pub const Iimage = struct {
@@ -415,7 +422,9 @@ pub const Kidinfo = struct {
     framebd: u32 = 1,
     flags: u8 = FRhscrollauto | FRvscrollauto,
     rows: []const Dimen = &.{},
+    nrows: usize = 0,
     cols: []const Dimen = &.{},
+    ncols: usize = 0,
     kidinfos: ?*Kidinfo = null,
     nextframeset: ?*Kidinfo = null,
 
@@ -427,7 +436,7 @@ pub const Kidinfo = struct {
     }
 
     fn finish(parent: *Kidinfo, a: std.mem.Allocator) !void {
-        var remaining = parent.rows.len * parent.cols.len;
+        var remaining = parent.nrows * parent.ncols;
         var kid = parent.kidinfos;
         while (kid) |child| : (kid = child.next) remaining -|= 1;
         while (remaining > 0) : (remaining -= 1) _ = try parent.insert(a);
@@ -475,6 +484,14 @@ pub const MediaType = enum(u8) {
     video_quicktime,
 };
 
+pub const NMEDIATYPES = @typeInfo(MediaType).@"enum".field_names.len;
+pub const Numscriptev = @typeInfo(SEvent.Kind).@"enum".field_names.len;
+
+pub const FTtop = 0;
+pub const FTself = 1;
+pub const FTparent = 2;
+pub const FTblank = 3;
+
 const standard_targets = [_]Str{ "_top", "_self", "_parent", "_blank" };
 
 /// Frame targets for a group of related documents. Names are copied into
@@ -493,7 +510,7 @@ pub const TargetMap = struct {
     }
 
     pub fn targetid(map: *TargetMap, name: Str) !usize {
-        if (name.len == 0) return 1;
+        if (name.len == 0) return FTself;
         for (standard_targets, 0..) |key, i| if (std.mem.eql(u8, name, key)) return i;
         for (map.names.items, standard_targets.len..) |key, i| if (std.mem.eql(u8, name, key)) return i;
         const a = map.arena.allocator();
@@ -515,7 +532,7 @@ pub const Docinfo = struct {
     base: Str,
     doctitle: ?Str = null,
     chset: html.Encoding,
-    target: usize = 1,
+    target: usize = FTself,
     targets: TargetMap,
     shared_targets: ?*TargetMap,
     mediatype: MediaType = .html,
@@ -1124,6 +1141,8 @@ const Builder = struct {
         const parent = b.shared.frameset;
         const set = try b.a.create(Kidinfo);
         const full = &[_]Dimen{comptime Dimen.make(.percent, 100)};
+        const rows = try b.dimensions(tok, "rows", full);
+        const cols = try b.dimensions(tok, "cols", full);
         set.* = .{
             .isframeset = true,
             .marginw = 0,
@@ -1131,8 +1150,10 @@ const Builder = struct {
             .framebd = 0,
             .flags = 0,
             .nextframeset = parent,
-            .rows = try b.dimensions(tok, "rows", full),
-            .cols = try b.dimensions(tok, "cols", full),
+            .rows = rows,
+            .nrows = rows.len,
+            .cols = cols,
+            .ncols = cols.len,
         };
         if (parent) |outer| {
             set.next = outer.kidinfos;
@@ -1224,12 +1245,14 @@ const Builder = struct {
         const shape = tok.value("shape") orelse "";
         const eq = std.ascii.eqlIgnoreCase;
         const entry = try b.a.create(Area);
+        const coords = try b.dimensions(tok, "coords", &.{});
         entry.* = .{
             .next = map.areas,
             .shape = if (eq(shape, "circ") or eq(shape, "circle")) .circle else if (eq(shape, "poly") or eq(shape, "polygon")) .poly else .rect,
             .href = try b.url(tok, "href"),
             .target = try b.target(tok),
-            .coords = try b.dimensions(tok, "coords", &.{}),
+            .coords = coords,
+            .ncoords = coords.len,
         };
         map.areas = entry;
     }
@@ -2588,4 +2611,35 @@ test "libhtml destination names decoded from NUL depend on link ownership" {
     try t.expectEqualStrings("both", both.data.text.s);
     try t.expectEqual(2, both.anchorid);
     try t.expect(both.next.? == dest.item);
+}
+
+test "libhtml frame and map dimension counts and target IDs match html.h" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<base target=_blank><map name=m><area coords='1, ,2,3' shape=circ>" ++
+        "<area target=_top><area coords='4,,5' shape=poly target=_parent></map>" ++
+        "<frameset rows='1%,*,2*' cols='50,50'><frame><frameset></frameset></frameset>", "", .utf8);
+    defer doc.deinit();
+    try t.expectEqual(36, NMEDIATYPES);
+    try t.expectEqual(17, Numscriptev);
+    try t.expectEqual(FTself, try doc.targetid(""));
+    var area = doc.maps.?.areas;
+    for ([_]usize{ 3, 0, 2 }, [_]Area.Shape{ .circle, .rect, .poly }, [_]usize{ FTblank, FTtop, FTparent }) |n, shape, target_id| {
+        try t.expectEqual(shape, area.?.shape);
+        try t.expectEqual(target_id, area.?.target);
+        try t.expectEqual(n, area.?.ncoords);
+        try t.expectEqual(n, area.?.coords.len);
+        area = area.?.next;
+    }
+    const set = doc.kidinfo.?;
+    try t.expectEqual(3, set.nrows);
+    try t.expectEqual(2, set.ncols);
+    try t.expectEqual(@as(u32, @backingInt(Dimen.Kind.percent)), set.rows[0].kindspec & Dkindmask);
+    try t.expectEqual(2, set.rows[2].kindspec & Dspecmask);
+    var child = set.kidinfos;
+    for ([_]usize{ 0, 1, 0, 0, 0, 0 }) |n| {
+        try t.expectEqual(n, child.?.nrows);
+        try t.expectEqual(n, child.?.ncols);
+        child = child.?.next;
+    }
+    try t.expect(child == null);
 }
