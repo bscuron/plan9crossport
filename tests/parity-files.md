@@ -883,3 +883,15 @@ a temporary copy of srv.c with the two swstat casts from ulong to
 uint. This simulates the comparison width on the same host. In that
 fixture, the length 12 update succeeds despite an incorrect inner
 size word and stat returns 19. Both fixtures reject trailing bytes.
+
+### lib9p tree connection and attach hooks
+
+Serve an ann/staff tree on private pipes using the pinned C Srv.
+Create x followed by a private directory with mode 0700. Have start
+and end log msize. In attach, reject aname private unless an existing
+afid belongs to ann. On success use walkfile to replace the root fid's
+file and copy its qid to the fid and reply. The 11 requests in the
+tree lifecycle test invoke attach four times and report sizes 8216
+then 256. Unknown afids and duplicate fids fail before the callback.
+The rejected attach releases fid 2. Both bob and ann can subsequently
+attach to private using afid 1, but only ann can open the directory.
