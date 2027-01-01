@@ -293,6 +293,14 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
         invalid = run(nine, [cmd, "-d"], status=1)
         if invalid.stderr != f"usage: {cmd} {synopsis}\n".encode():
             raise RuntimeError(f"unexpected {cmd} usage: {invalid.stderr!r}")
+    rect = b"%11d %11d %11d %11d " % (-1, 5, 3, 6)
+    pixels = bytes([0, 10, 26, 255])
+    gray = b"%11s " % b"k8" + rect + pixels
+    rgb = b"%11s " % b"r8g8b8" + rect + b"".join(bytes([v]) * 3 for v in pixels)
+    packed = run(nine, ["iconv", "-c", "r8g8b8"], gray, output=None).stdout
+    if not packed.startswith(b"compressed\n"):
+        raise RuntimeError("iconv did not produce a compressed image")
+    run(prefix / "bin" / ("iconv" + ext), ["-u"], packed, output=rgb)
     run(nine, ["uniq", "+0x1"], b"ab\ncb\nzz\n", output=b"ab\nzz\n")
     run(nine, ["read", "-n", "0x2"], b"one\ntwo\nthree\n", output=b"one\ntwo\n")
     run(nine, ["pr", "-ta2", "-w5", "-s:"], b"abc\nxyz\n123\n", output=b"abxy\n12\n")
