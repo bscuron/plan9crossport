@@ -846,8 +846,12 @@ a sealed destination or one containing more data than the source.
 `venti/wrarena -h /dev/null` checks clumps without sending them.
 `venti/clumpstats` uses the `arenas` lines in a Venti configuration.
 `venti/verifyarena` accepts a partition file
-with optional arena names or one raw arena on stdin. It returns a failing
-status for malformed records or mismatched checksums. The tools accept
+with optional arena names or one raw arena on stdin. Use `-v` to see
+each result or `-vv` for arena statistics. As in plan9port, the command
+reports checksum mismatches and missing names on stderr and continues
+with a successful exit status. Check stderr when scripting it. Malformed
+records can still return a failing status. Repair and copy operations
+continue to reject mismatched checksums by default. The tools accept
 regular files and limit the partition table to 16 MiB.
 
 `plan9.serveVenti` serves a stream using a caller-provided store.
