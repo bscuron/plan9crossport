@@ -322,8 +322,9 @@ pub const Definitions = struct {
                 var until: ?Str = null;
                 while (true) {
                     if (l.accept("thru") or l.accept("through")) {
+                        var name: Str = "nameless";
                         if (self.map.get(l.peek())) |text| {
-                            _ = l.take();
+                            name = l.take();
                             template = text;
                         } else {
                             if (history) |h| {
@@ -336,6 +337,14 @@ pub const Definitions = struct {
                                 }
                             }
                             template = try body(&l);
+                        }
+                        if (self.grap) {
+                            // grap/input.c copythru stores the newline in the
+                            // definition itself. Subsequent calls see it too.
+                            const text = template.?;
+                            if (!std.mem.endsWith(u8, text, "\n"))
+                                template = try std.mem.concat(a, u8, &.{ text, "\n" });
+                            try self.map.put(a, name, template.?);
                         }
                     } else if (l.accept("until")) {
                         until = try quoted(&l);
@@ -374,11 +383,6 @@ pub const Definitions = struct {
                 const debug_stream = frame.can_pause and parent != null and self.events != null;
                 const defer_stream = debug_stream or (frame.can_pause and parent != null and mentions(self, template orelse data, &.{ "then", "do", "copy", "include" }));
                 var stop_args: []const Str = &.{};
-                if (debug_stream) {
-                    if (template) |text| if (!std.mem.endsWith(u8, text, "\n")) {
-                        template = try std.mem.concat(a, u8, &.{ text, "\n" });
-                    };
-                }
                 var rows: std.ArrayList(ThruRow) = .empty;
                 var row_line: usize = if (file != null) 1 else if (parent) |loc| loc.line + std.mem.countScalar(u8, input[0..resume_at], '\n') else 1;
                 if (template) |text| {
@@ -417,7 +421,12 @@ pub const Definitions = struct {
                         }
                         const row = if (self.trace) |trace| if (child) |loc| try trace.replace(a, base + result.items.len, loc, loc.input.len -| after) else null else null;
                         try result.appendSlice(a, try self.expandAt(io, a, sub, depth + 1, base + result.items.len, child, &.{}, null));
-                        if (row) |event| self.trace.?.changes.items[event].replacement_end = base + result.items.len;
+                        if (row) |event| {
+                            // A thru row's final newline is the statement
+                            // terminator, outside the diagnostic text.
+                            const terminator = self.grap and std.mem.endsWith(u8, result.items, "\n");
+                            self.trace.?.changes.items[event].replacement_end = base + result.items.len - @as(usize, @intFromBool(terminator));
+                        }
                         if (!std.mem.endsWith(u8, sub, "\n")) try result.append(a, '\n');
                         if (result.items.len > 64 * 1024 * 1024) return error.ExpansionLimit;
                     }
@@ -580,4 +589,28 @@ test "copy thru preserves quoted fields and stops on the first field" {
         \\circle
     , 0);
     try std.testing.expectEqualStrings("\nbox \"red, green\" at 1,2\nbox \"quoted \\\"word\\\"\" at 3,4\ncircle", result);
+}
+
+test "grap stores named and anonymous thru bodies with a single trailing newline" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var defs = Definitions{ .grap = true };
+    _ = try defs.expand(t.io, a,
+        \\define row {print $1}
+        \\copy thru row until "stop"
+        \\stop
+        \\copy thru row until "stop"
+        \\stop
+        \\copy thru {print $1+1} until "stop"
+        \\stop
+    , 0);
+    try t.expectEqualStrings("print $1\n", defs.map.get("row").?);
+    try t.expectEqualStrings("print $1+1\n", defs.map.get("nameless").?);
+    try t.expectEqualStrings("print 2\n print 3+1\n", try defs.expand(t.io, a, "row(2) nameless(3)", 0));
+
+    var pic = Definitions{};
+    _ = try pic.expand(t.io, a, "copy thru {box wid $1}\n2\n", 0);
+    try t.expect(!pic.map.contains("nameless"));
 }
