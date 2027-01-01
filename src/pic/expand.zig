@@ -132,6 +132,8 @@ pub const Definitions = struct {
     fn expandAt(self: *Definitions, io: std.Io, a: Alloc, input: Str, depth: usize, base: usize, origin: ?mapping.Origin) anyerror!Str {
         if (depth >= 40) return error.RecursionLimit;
         var l = Lexer{ .rest = input };
+        const history = if (self.trace) |trace| trace.history else null;
+        var recorded: usize = 0;
         var result: std.ArrayList(u8) = .empty;
         while (l.rest.len > 0) {
             if (self.trace) |trace| if (trace.failure != null) break;
@@ -172,7 +174,18 @@ pub const Definitions = struct {
                         if (self.map.get(l.peek())) |text| {
                             _ = l.take();
                             template = text;
-                        } else template = try body(&l);
+                        } else {
+                            if (history) |h| {
+                                // copythru pushes back the opening delimiter,
+                                // so delimstr reads it a second time.
+                                const marker = input.len - space(l.rest).len;
+                                if (marker < input.len) {
+                                    h.add(input[recorded .. marker + 1]);
+                                    recorded = marker;
+                                }
+                            }
+                            template = try body(&l);
+                        }
                     } else if (l.accept("until")) {
                         until = try quoted(&l);
                     } else if (at(l.peek()) == '"') {
@@ -183,11 +196,15 @@ pub const Definitions = struct {
                 const copy_end = input.len - l.rest.len;
                 _ = l.accept(";");
                 const resume_at = input.len - l.rest.len;
+                if (history) |h| {
+                    h.add(input[recorded..resume_at]);
+                    recorded = resume_at;
+                }
                 const start = base + result.items.len;
                 var data = if (file) |path| std.Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch |err| {
                     if (err == error.Canceled or err == error.OutOfMemory) return err;
                     const trace = self.trace orelse return err;
-                    try trace.record(a, start, origin orelse return err, copy_end, null);
+                    try trace.record(a, start, origin orelse return err, if (self.grap) copy_end else resume_at, null);
                     trace.failure = .{ .path = path, .err = err };
                     break;
                 } else l.rest;
@@ -231,7 +248,8 @@ pub const Definitions = struct {
                     if (parent) |loc| {
                         const line = loc.line + std.mem.countScalar(u8, input[0 .. input.len - before.len], '\n');
                         if (self.trace) |trace| {
-                            if (trace.failure == null) try trace.record(a, base + result.items.len, origin.?, resume_at, line);
+                            const return_line = if (!self.grap and !std.mem.endsWith(u8, input[0..resume_at], "\n")) line -| 1 else line;
+                            if (trace.failure == null) try trace.record(a, base + result.items.len, origin.?, resume_at, return_line);
                         } else try loc.out.print(".lf {d} {s}\n", .{ line, loc.file });
                     }
                 }
@@ -239,6 +257,10 @@ pub const Definitions = struct {
                 var args: [32]Str = undefined;
                 const n = try arguments(&l, &args);
                 const sub = try substitute(a, text, args[0..n]);
+                if (history) |h| {
+                    h.add(input[recorded .. input.len - l.rest.len]);
+                    recorded = input.len - l.rest.len;
+                }
                 const here = base + result.items.len;
                 var event: ?usize = null;
                 if (self.trace) |trace| {
@@ -252,6 +274,9 @@ pub const Definitions = struct {
                 if (event) |index| self.trace.?.changes.items[index].replacement_end = base + result.items.len;
             } else try result.appendSlice(a, word);
             if (result.items.len > 64 * 1024 * 1024) return error.ExpansionLimit;
+        }
+        if (history) |h| {
+            if (self.trace.?.failure == null) h.add(input[recorded..]);
         }
         return result.items;
     }

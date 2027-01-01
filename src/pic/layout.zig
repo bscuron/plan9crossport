@@ -243,6 +243,8 @@ fn dist(d: P) f64 {
 }
 pub const Layout = struct {
     out: ?*std.Io.Writer = null,
+    source_trace: ?*@import("trace.zig").Trace = null,
+    expanded: Str = "",
     io: ?std.Io = null,
     grap: bool = false,
     allow_nonfinite: bool = false,
@@ -758,6 +760,13 @@ pub const Layout = struct {
             if (l.peek().len == 0 or l.accept("]") or l.accept("}")) break;
             var saved = l.*;
             var word = l.take();
+            if (self.source_trace) |trace| {
+                // Nested blocks and control bodies are slices of the
+                // expanded source. Emit transitions after leading spaces.
+                const end = @intFromPtr(word.ptr) + word.len;
+                const start = @intFromPtr(self.expanded.ptr);
+                if (end >= start and end <= start + self.expanded.len) try trace.emit(self.out.?, end - start);
+            }
             var name: Str = "";
             while (l.accept(":")) {
                 name = word;

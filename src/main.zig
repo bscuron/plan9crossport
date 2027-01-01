@@ -170,7 +170,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .@"9p" => return @import("client.zig").runWithZone(io, alloc, user, namespace, env.get("DISPLAY"), env.get("timezone"), args, out),
         .Netfiles => return @import("netfiles.zig").run(io, alloc, user, env, args),
         .netfileget, .netfileput, .netfilestat => return @import("client.zig").netfile(io, alloc, user, env, cmd, args, out),
-        .pic, .svgpic, .tpic => return @import("pic.zig").run(io, alloc, args, cmd == .svgpic, cmd == .tpic, out),
+        .pic, .svgpic, .tpic => return @import("pic.zig").run(io, alloc, if (direct != null) self else argv[0], args, cmd == .svgpic, cmd == .tpic, out),
         .scat => return @import("scat.zig").run(io, alloc, env, args, out),
         .astro => return @import("astro.zig").run(io, alloc, env, args, out),
         .date => return @import("calendar.zig").date(io, env.get("timezone"), args, out),
