@@ -123,6 +123,8 @@ const Document = struct {
     body: Buffer = .empty,
     changes: std.ArrayList(Window.Change) = .empty,
     revision: usize = 0,
+    // filemark advances the sequence even before the first delta.
+    pending_mark: enum { none, unsaved, saved } = .none,
     saved_revision: ?usize = 0,
     dirty: bool = false,
     stamp: ?DiskState = null,
@@ -146,6 +148,15 @@ const Document = struct {
     fn setDirty(d: *Document, dirty: bool) void {
         d.dirty = dirty;
         for (d.views.items) |view| view.dirty = dirty;
+    }
+    fn saveRevision(d: *Document) void {
+        if (d.pending_mark == .none) {
+            d.saved_revision = d.revision;
+        } else {
+            // Put saved the empty sequence, not the previous delta.
+            d.pending_mark = .saved;
+            d.saved_revision = null;
+        }
     }
     fn resetViews(d: *Document) void {
         for (d.views.items) |view| {
@@ -247,6 +258,7 @@ const Window = struct {
         for (w.doc.changes.items) |change| change.free(a);
         w.doc.changes.clearRetainingCapacity();
         w.doc.revision = 0;
+        w.doc.pending_mark = .none;
         w.join_next = false;
         w.doc.saved_revision = if (w.doc.dirty) null else 0;
     }
@@ -334,11 +346,15 @@ const Window = struct {
         w.recordChange(h, 0, old, new, true);
         w.doc.changes.items[w.doc.revision - 1].name_stamp = stamp;
     }
-    fn recordChange(w: *Window, h: *Host, at: usize, old: Str, new: []u8, is_name: bool) void {
+    fn discardRedo(w: *Window, a: Alloc) void {
         if (w.doc.saved_revision) |n| if (n > w.doc.revision) {
             w.doc.saved_revision = null;
         };
-        while (w.doc.changes.items.len > w.doc.revision) w.doc.changes.pop().?.free(h.a);
+        while (w.doc.changes.items.len > w.doc.revision) w.doc.changes.pop().?.free(a);
+    }
+    fn recordChange(w: *Window, h: *Host, at: usize, old: Str, new: []u8, is_name: bool) void {
+        w.discardRedo(h.a);
+        w.doc.pending_mark = .none;
         const continued = w.join_next and w.doc.revision > 0 and w.doc.saved_revision != w.doc.revision;
         w.join_next = false;
         w.doc.changes.appendAssumeCapacity(.{ .at = at, .before = old, .after = Buffer.fromOwnedSlice(new), .continued = continued, .rename = is_name });
@@ -350,6 +366,12 @@ const Window = struct {
         return doc.changes.items[if (redo) doc.revision else doc.revision - 1].edit_group;
     }
     fn history(w: *Window, h: *Host, redo: bool) !void {
+        if (!redo and w.doc.pending_mark != .none) {
+            // fileundo stops at the prior sequence without consuming it.
+            w.doc.pending_mark = .none;
+            for (w.doc.views.items) |view| view.dirty = w.doc.saved_revision != w.doc.revision;
+            return;
+        }
         const group = w.historyGroup(redo);
         try w.historyOne(h, redo);
         if (group == 0) return;
@@ -594,7 +616,12 @@ const Window = struct {
         const menu_enabled = w.file_menu and !w.isdir and !std.mem.endsWith(u8, w.tag.items[0..w.name_len], "+Errors");
         const undo = menu_enabled and (cached or w.doc.revision > 0);
         const redo = menu_enabled and w.doc.revision < w.doc.changes.items.len;
-        const put = menu_enabled and w.name_len > 0 and (cached or w.doc.saved_revision != w.doc.revision);
+        const changed = switch (w.doc.pending_mark) {
+            .none => w.doc.saved_revision != w.doc.revision,
+            .unsaved => true,
+            .saved => false,
+        };
+        const put = menu_enabled and w.name_len > 0 and (cached or changed);
         const state: u4 = @as(u4, @intFromBool(undo)) | (@as(u4, @intFromBool(redo)) << 1) |
             (@as(u4, @intFromBool(put)) << 2) | (@as(u4, @intFromBool(w.isdir)) << 3);
         if (w.menu_state == state) return;
@@ -930,7 +957,7 @@ const Window = struct {
         if (same) {
             w.doc.stamp = .init(saved, w.doc.body.items);
             w.doc.setDirty(false);
-            w.doc.saved_revision = w.doc.revision;
+            w.doc.saveRevision();
         }
     }
     fn ctl(w: *Window, h: *Host, out: *Io.Writer, verbose: bool) !void {
@@ -947,7 +974,7 @@ const Window = struct {
                 break;
             }
         } else if (font.len == 0) try out.writeAll("''") else try out.writeAll(font);
-        try out.print(" {d:>11} {d:>11} {d:>11} ", .{ @as(u32, @intCast(w.tabWidth(h))), @intFromBool(w.doc.revision != 0), @intFromBool(w.doc.revision < w.doc.changes.items.len) });
+        try out.print(" {d:>11} {d:>11} {d:>11} ", .{ @as(u32, @intCast(w.tabWidth(h))), @intFromBool(w.doc.pending_mark != .none or w.doc.revision != 0), @intFromBool(w.doc.revision < w.doc.changes.items.len) });
     }
     fn control(w: *Window, h: *Host, bytes: Str) !void {
         const prior = h.event_origin;
@@ -1026,9 +1053,16 @@ const Window = struct {
                 w.delegated.clearAndFree(h.a);
                 h.ready.broadcast(h.io);
                 return;
-            } else if (eq(line, "mark") or eq(line, "nomark")) {
-                w.nomark = eq(line, "nomark");
-                w.join_next = false;
+            } else if (eq(line, "nomark")) {
+                w.nomark = true;
+            } else if (eq(line, "mark")) {
+                w.discardRedo(h.a);
+                w.doc.pending_mark = .unsaved;
+                for (w.doc.views.items) |view| {
+                    if (view.deleted) continue;
+                    view.menu_origin = 'F';
+                    try view.syncMenu(h);
+                }
             } else if (std.mem.startsWith(u8, line, "name ")) {
                 // A name supplied by a 9P client is a label. Mail/mbox/
                 // and similar names do not indicate a directory listing.
@@ -1115,8 +1149,19 @@ const Window = struct {
     }
     fn edit(w: *Window, h: *Host, where: Range, text: Str, source: u8) !void {
         if (where.start == where.end and text.len == 0) return;
+        // nomark suppresses the automatic filemark. Writes share the
+        // current sequence, or make no delta at all when it is zero.
+        if (w.nomark and w.doc.pending_mark == .none and w.doc.revision == 0) {
+            const append = where.start == w.doc.body.items.len;
+            try w.editFrom(h, where, text, source);
+            // An unrecorded replacement can invalidate the byte offsets
+            // of earlier undone changes. Appends preserve those offsets.
+            if (!append) w.discardRedo(h.a);
+            return;
+        }
+        w.join_next = w.nomark and w.doc.pending_mark == .none;
+        defer w.join_next = false;
         try w.replaceFrom(h, where, text, source);
-        w.join_next = w.nomark;
     }
     fn editFrom(w: *Window, h: *Host, where: Range, text: Str, source: u8) !void {
         return w.editPair(h, where, text, source, source);
@@ -5217,7 +5262,7 @@ const View = struct {
             w.doc.stamp = .init(stamp, bytes);
             w.doc.setDirty(!whole);
             // putfile advances putseq even for a partial write.
-            w.doc.saved_revision = w.doc.revision;
+            w.doc.saveRevision();
             h.logWindow(w, "put");
         }
     }
@@ -8846,19 +8891,20 @@ test "Acme log readers track separate offsets and start with new events" {
     try t.expectEqual(0, h.log_entries.items.len);
 }
 
-test "Acme 9P nomark groups disjoint writes and preserves prior edits" {
+test "Acme 9P explicit marks group disjoint writes under nomark" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
     defer h.deinit();
     const w = try h.create("file");
     try w.write(&h, .body, "ab");
-    try w.write(&h, .ctl, "nomark");
+    try w.write(&h, .ctl, "nomark\nmark");
     try w.write(&h, .body, "λ");
     try w.write(&h, .addr, "#0,#1");
     try w.write(&h, .data, "Ω");
     try w.write(&h, .ctl, "mark");
     try w.write(&h, .body, "Z");
-    try t.expectEqualStrings("ΩbλZ", w.doc.body.items);
+    try w.write(&h, .body, "!");
+    try t.expectEqualStrings("ΩbλZ!", w.doc.body.items);
     try w.history(&h, false);
     try t.expectEqualStrings("Ωbλ", w.doc.body.items);
     try w.history(&h, false);
@@ -8870,11 +8916,46 @@ test "Acme 9P nomark groups disjoint writes and preserves prior edits" {
     try t.expectEqualStrings("Ωbλ", w.doc.body.items);
     try w.control(&h, "clean");
     try t.expectEqual(0, w.doc.changes.items.len);
-    try w.control(&h, "nomark");
+    try w.control(&h, "nomark\nmark");
     for (0..1025) |_| try w.write(&h, .body, "x");
     try w.history(&h, false);
     try t.expectEqualStrings("Ωbλ", w.doc.body.items);
     try t.expect(!w.doc.dirty);
+}
+
+test "Acme 9P mark clears redo and nomark reuses the file sequence" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("file");
+    try w.write(&h, .body, "a");
+    try w.control(&h, "nomark");
+    try w.write(&h, .body, "b");
+    try w.history(&h, false);
+    try t.expectEqualStrings("", w.doc.body.items);
+    try w.control(&h, "mark");
+    try w.history(&h, true);
+    try t.expectEqualStrings("", w.doc.body.items);
+    try t.expect(!w.dirty and w.nomark);
+    try t.expect(std.mem.find(u8, w.tag.items, "Snarf Put |") != null);
+    try w.history(&h, false);
+    try w.syncMenu(&h);
+    try t.expect(std.mem.find(u8, w.tag.items, "Snarf |") != null);
+
+    try w.control(&h, "mark");
+    w.doc.saveRevision();
+    try w.syncMenu(&h);
+    try t.expect(std.mem.find(u8, w.tag.items, "Snarf |") != null);
+    try w.history(&h, false);
+    try w.syncMenu(&h);
+    try t.expect(w.dirty and std.mem.find(u8, w.tag.items, "Snarf Put |") != null);
+
+    try w.control(&h, "dirty\nclean");
+    try w.write(&h, .body, "a");
+    try w.write(&h, .body, "b");
+    try w.history(&h, false);
+    try t.expectEqualStrings("ab", w.doc.body.items);
+    try t.expect(w.dirty and w.doc.changes.items.len == 0);
 }
 
 test "Acme ctl writes require complete string arguments and dirty does not add Put" {
