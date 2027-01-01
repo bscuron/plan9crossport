@@ -66,6 +66,14 @@ pub const Image = struct {
         const x: usize = @intCast(p.x - im.r.min.x);
         return row * im.stride * 8 + x * im.depth + @as(usize, @intCast(@mod(@as(i64, im.r.min.x) * im.depth, 8)));
     }
+    fn byteAddress(im: Image, p: P) usize {
+        return @intFromPtr(im.data.ptr) + im.bit(p) / 8;
+    }
+    fn sharesStorage(im: Image, other: Image) bool {
+        const a = @intFromPtr(im.data.ptr);
+        const b = @intFromPtr(other.data.ptr);
+        return a < b + other.data.len and b < a + im.data.len;
+    }
     pub fn pixel(im: Image, p: P) u32 {
         const offset = im.bit(p);
         const index = offset / 8;
@@ -912,13 +920,20 @@ fn tilePixel(im: Image) ?u32 {
     return im.pixel(im.r.min);
 }
 
+// A borrowed view can start partway through a scanline or several
+// rows into its owner's data. Map by byte address before comparing rows.
+fn storageRow(dst: Image, input: Image, p: P) ?i64 {
+    const address = input.byteAddress(p);
+    const start = @intFromPtr(dst.data.ptr);
+    if (address < start or address - start >= dst.data.len) return null;
+    return @as(i64, dst.r.min.y) + @as(i64, @intCast((address - start) / dst.stride));
+}
+
 // For an overlapping view, replread retains the first value read
 // from each row of tiles up to MAXBCACHE rows tall. Select the live
 // pixels only if that row had already been written at its first read.
-fn rowWasWritten(im: Image, dst_min_y: i32, r: R, y: i32, input_y: i32, reverse: bool) bool {
-    // Views sharing storage can use different coordinate origins.
-    // Translate the sampled row to destination coordinates first.
-    const sample_y = @as(i64, dst_min_y) + (input_y - im.r.min.y);
+fn rowWasWritten(im: Image, dst: Image, r: R, y: i32, at: P, reverse: bool) bool {
+    const sample_y = storageRow(dst, im, at) orelse return false;
     const height = draw.Dy(im.r);
     if (!im.repl or height > 16 or height >= draw.Dy(r)) return sample_y != y;
     if (sample_y < r.min.y or sample_y >= r.max.y) return false;
@@ -978,14 +993,27 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
     if ((op == .D and !hasPadding(dst.chan) and !indexed and grey_chan == dst.chan) or !draw.rectclip(&r, dst.clipr) or !draw.rectclip(&r, dst.r)) return;
     var src = source;
     var stencil = mask;
-    const source_alias = source.data.ptr == dst.data.ptr;
-    const mask_alias = mask != null and mask.?.data.ptr == dst.data.ptr;
+    const source_alias = source.sharesStorage(dst);
+    const mask_alias = mask != null and mask.?.sharesStorage(dst);
     const alias = source_alias or mask_alias;
-    const saved = if (alias) try dst.a.dupe(u8, dst.data) else null;
+    // Preserve a single snapshot of the shared storage, including any
+    // bytes before or after the destination belonging to borrowed views.
+    const inputs = [_]?*Image{ if (source_alias) &src else null, if (mask_alias) &stencil.? else null };
+    var start = @intFromPtr(dst.data.ptr);
+    var end = start + dst.data.len;
+    for (inputs) |input| if (input) |im| {
+        start = @min(start, @intFromPtr(im.data.ptr));
+        end = @max(end, @intFromPtr(im.data.ptr) + im.data.len);
+    };
+    const saved = if (alias) try dst.a.alloc(u8, end - start) else null;
     defer if (saved) |bytes| dst.a.free(bytes);
     var reverse = false;
     if (saved) |bytes| {
-        if (source_alias) src.data = bytes;
+        for (inputs) |input| if (input) |im| {
+            const copy = bytes[@intFromPtr(im.data.ptr) - start ..][0..im.data.len];
+            @memcpy(copy, im.data);
+            im.data = copy;
+        };
         // A wrapped input or aliased mask can observe completed rows.
         // C chooses traversal order by comparing the first byte addresses
         // after clipping and wrapping the source origin.
@@ -995,12 +1023,9 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
             if (mask) |m| if (!clipInput(&r, m, wrappedSub(mp, rect.min))) return;
             if (source_alias) {
                 const first = samplePoint(src, wrappedAdd(r.min, offset)) orelse return;
-                reverse = dst.bit(r.min) / 8 > src.bit(first) / 8;
+                reverse = dst.byteAddress(r.min) > source.byteAddress(first);
             }
         }
-        if (stencil) |*m| if (m.data.ptr == dst.data.ptr) {
-            m.data = bytes;
-        };
     }
     // The C fast paths copy packed pixels verbatim, including ignored
     // channel bits. Its ordinary read/compose/write path repacks them.
@@ -1081,7 +1106,7 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
             const source_point = samplePoint(src, wrappedAdd(sp, delta)) orelse continue;
             const coverage: u8 = if (stencil) |m| blk: {
                 const at = samplePoint(m, wrappedAdd(mp, delta)) orelse continue;
-                const input = if (live_mask or (mask_alias and rowWasWritten(m, dst.r.min.y, r, y, at.y, reverse))) mask.? else m;
+                const input = if (live_mask or (mask_alias and rowWasWritten(mask.?, dst, r, y, at, reverse))) mask.? else m;
                 // chardraw always consumes individual mask bits.
                 if (solid_masked) break :blk @intCast(255 * input.pixel(at));
                 // readalphafn uses readbyte even for sub-byte masks.
@@ -1107,15 +1132,15 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
             const palette_color = if (palette_source and !raw_copy) palette.next(src, source_point, boolean_copy) else null;
             if (zero_tile or ((boolean_copy or solid_masked) and coverage == 0)) continue;
             if (raw_copy) {
-                const same_row = source_point.y - src.r.min.y == y - dst.r.min.y;
-                dst.put(p, if (live_copy and same_row) source.pixel(source_point) else src.pixel(source_point));
+                const live = live_copy and storageRow(dst, source, source_point) == y;
+                dst.put(p, if (live) source.pixel(source_point) else src.pixel(source_point));
                 continue;
             }
             // C buffers the current row before composing. Keep the
             // snapshot for same-row reads and observe earlier writes
             // when a replicated source wraps onto another row.
             const s = palette_color orelse blk: {
-                const row = if (source_alias and src.repl and rowWasWritten(src, dst.r.min.y, r, y, source_point.y, reverse)) source else src;
+                const row = if (source_alias and src.repl and rowWasWritten(source, dst, r, y, source_point, reverse)) source else src;
                 const bits = packed_tile orelse row.pixel(source_point);
                 if (src_map) |fields| break :blk fields.rgba(bits);
                 const color = decode(read_chan, bits);
@@ -3036,5 +3061,61 @@ test "boolean copies compare storage rows across translated source views" {
                 for (dst.data, 0..) |b, i| try std.testing.expectEqual(expected[i / bytes], b);
             }
         }
+    }
+}
+
+test "shifted destination slices share storage with their source and mask" {
+    // C Memimage views with zero increased by one byte or one scanline.
+    var im = try Image.init(std.testing.allocator, draw.Rect(0, 0, 8, 4), draw.GREY8);
+    defer im.deinit();
+    const expected = [_][]const u8{
+        "aabcdefg00123456iijklmnoAABCDEFG",
+        "abcdefghabcdefgh01234567ijklmnop",
+        "abcdefgh01234567ijklmnopABCDEFGH",
+        "abcdefghCDEFGIJK^_`aabcdQSTUVWXZ",
+    };
+    for (expected, 0..) |want, mode| {
+        @memcpy(im.data, "abcdefgh01234567ijklmnopABCDEFGH");
+        var view = im;
+        if (mode & 1 == 0) {
+            view.data = im.data[1..];
+            view.r.max.x -= 1;
+        } else {
+            view.data = im.data[im.stride..];
+            view.r.max.y -= 1;
+        }
+        view.clipr = view.r;
+        try memimagedraw(view, view.r, im, draw.ZP, if (mode >= 2) im else null, draw.ZP, .SoverD);
+        try std.testing.expectEqualStrings(want, im.data);
+    }
+}
+
+test "aliased source and mask starting on different destination rows" {
+    // C unloadmemimage CRCs for views starting one and two rows
+    // into a shared Memdata, with finite and replicated inputs.
+    const channels = [_]u32{ draw.GREY1, draw.GREY8, draw.RGB16, draw.RGBA32 };
+    const checksums = [_]u32{ 0xf63b63c7, 0x6606d197, 0x9891c76d, 0x5aa62f19 };
+    for (channels, checksums) |chan, expected| {
+        var crc = std.hash.Crc32.init();
+        var dst = try Image.init(std.testing.allocator, draw.Rect(0, 0, 32, 6), chan);
+        defer dst.deinit();
+        for (0..4) |mode| {
+            var src = dst;
+            src.data = dst.data[dst.stride..];
+            src.repl = mode & 1 != 0;
+            src.r.max.y = if (src.repl) 2 else 5;
+            src.clipr = draw.Rect(-40, -40, 40, 40);
+            var mask = dst;
+            mask.data = dst.data[2 * dst.stride ..];
+            mask.repl = mode & 2 != 0;
+            mask.r.max.y = if (mask.repl) 3 else 4;
+            mask.clipr = src.clipr;
+            for (0..12) |op| {
+                for (dst.data, 0..) |*b, i| b.* = @intCast((13 + i * 53 + i / 19) % 128);
+                try memimagedraw(dst, dst.r, src, draw.Pt(-1, -2), mask, draw.Pt(1, -1), @fromBackingInt(@intCast(op)));
+                crc.update(dst.data);
+            }
+        }
+        try std.testing.expectEqual(expected, crc.final());
     }
 }
