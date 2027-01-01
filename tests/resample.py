@@ -38,8 +38,8 @@ def pixels(data, port):
     stride = (width * depth + 7) // 8
     assert len(rowdata) == stride * height
     if channel == b"x8r8g8b8":
-        if port:
-            assert not any(rowdata[::4])
+        # Only the reference leaves blue undefined. Identity preservation
+        # in the port is checked by the Zig unit test.
         rowdata[::4] = bytes(width * height)
     unused = -(width * depth) % 8
     if unused:

@@ -78,11 +78,10 @@ fn resize(im: Image, w: i32, h: i32) !Image {
     defer if (chan != im.chan) result.deinit();
     const weights = kaiser();
     const step = input.depth / 8;
-    // resample.c skips byte 0 (blue on the wire) for XRGB32.
-    // Keep that byte and any unused packed row bits zero-initialized.
-    const start: usize = @intFromBool(chan == draw.XRGB32);
+    // resample.c leaves byte zero of XRGB32 uninitialized. It holds
+    // visible blue in a Plan 9 scanline, so filter it like red and green.
     for (0..@intCast(ih)) |y| {
-        for (start..step) |k| pass(input.data[y * input.stride + k ..], tmp.data[y * tmp.stride + k ..], step, @intCast(iw), @intCast(w), &weights);
+        for (0..step) |k| pass(input.data[y * input.stride + k ..], tmp.data[y * tmp.stride + k ..], step, @intCast(iw), @intCast(w), &weights);
     }
     for (0..tmp.stride) |x| pass(tmp.data[x..], result.data[x..], tmp.stride, @intCast(ih), @intCast(h), &weights);
     return if (chan == im.chan) result else convert(result, im.chan);
@@ -204,7 +203,7 @@ test "identity dimensions preserve byte channels and reset the origin" {
     try std.testing.expectEqualSlices(u8, src.data, dest.data);
 }
 
-test "resample keeps unused row bits and skipped XRGB32 bytes zero" {
+test "resample zeros unused row bits and preserves XRGB32 blue" {
     const a = std.testing.allocator;
     var grey = try Image.init(a, draw.Rect(-1, 2, 2, 3), draw.GREY2);
     defer grey.deinit();
@@ -218,7 +217,7 @@ test "resample keeps unused row bits and skipped XRGB32 bytes zero" {
     @memcpy(rgb.data, "abcdefgh");
     var result = try resize(rgb, 2, 1);
     defer result.deinit();
-    try std.testing.expectEqualSlices(u8, "\x00bcd\x00fgh", result.data);
+    try std.testing.expectEqualSlices(u8, rgb.data, result.data);
 }
 
 test "resample dimensions use lib9 integer prefixes and a trailing percent" {
