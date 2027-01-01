@@ -87,6 +87,8 @@ pub const Renderer = struct {
     line_started: bool = false,
     continued: bool = false,
     input_depth: u8 = 0,
+    at_eof: bool = false,
+    requests: std.StringHashMapUnmanaged(Str) = .empty,
     tags: std.ArrayList(Tag) = .empty,
     blocks: std.ArrayList(Tag) = .empty,
     offset: i64 = 0,
@@ -350,12 +352,37 @@ pub const Renderer = struct {
         if (eq(key, ".j")) return &r.adjust;
         return null;
     }
+    // Regular and raw requests have disjoint names in htmlroff. Both
+    // take precedence over strings and can be moved or removed by name.
+    pub fn initRequests(r: *Renderer) !void {
+        const names = "ad af am bd bp br c2 cc ce cf ch cs da de di dt ec em eo ev ex fi fl fp ft " ++
+            "hc hw hy ig in it lf lg ll ls lt margin mc mk na ne nf nh nm nn nr ns nx os pc pl pm " ++
+            "pn pnr po ps rd rm rn rr rs rt so sp ss sv ti tl tr ul vs wh " ++
+            "ab as ds el html ie if ihtml inputpipe pi sy tm";
+        var words = std.mem.tokenizeScalar(u8, names, ' ');
+        while (words.next()) |word| try r.requests.put(r.a, word, word);
+    }
+    pub fn rename(r: *Renderer, from: Str, to: Str) !void {
+        _ = r.requests.remove(to);
+        if (r.requests.fetchRemove(from)) |old| try r.requests.put(r.a, to, old.value);
+    }
+    pub fn resolve(r: *Renderer, label: Str) Str {
+        const cmd = r.requests.get(label) orelse return "";
+        // Several handlers select their operation by the spelling at
+        // the call site, even when .rn changed the original name.
+        if (eq(cmd, "html") or eq(cmd, "ihtml")) return if (label[0] == 'i') "ihtml" else "html";
+        if (eq(cmd, "ds") or eq(cmd, "as")) return if (label[0] == 'd') "ds" else "as";
+        if (eq(cmd, "if") or eq(cmd, "ie")) return if (eq(label, "ie")) "ie" else "if";
+        if (eq(cmd, "de") or eq(cmd, "am") or eq(cmd, "ig")) return if (eq(label, "am") or eq(label, "ig")) label else "de";
+        return cmd;
+    }
     fn warn(r: *Renderer, msg: Str, cmd: Str) void {
+        if (r.at_eof) return std.debug.print("htmlroff: <no input>: {s} .{s}\n", .{ msg, cmd });
         std.debug.print("htmlroff: {s}:{d}: {s} .{s}\n", .{ r.source.path, r.source.line +| 1, msg, cmd });
     }
     // htmlroff/t3.c through t6.c use different default units and
     // break rules from the typesetter, including signed indents.
-    pub fn layout(r: *Renderer, f: anytype, cmd: Str, arg: Str, rest: Str) !bool {
+    pub fn layout(r: *Renderer, f: anytype, cmd: Str, label: Str, arg: Str, rest: Str) !bool {
         if (eq(cmd, "ft")) {
             try r.selectFont(f, arg, r.source.line +| 1);
         } else if (eq(cmd, "fp")) {
@@ -369,14 +396,22 @@ pub const Renderer = struct {
             }
         } else if (eq(cmd, "ps")) {
             try r.pointSize(f, f.relative(arg, 'u', f.style.size));
-        } else if (eq(cmd, "ss") or eq(cmd, "cs") or eq(cmd, "bd")) {
-            r.warn("ignoring", cmd);
-        } else if (eq(cmd, "margin") or eq(cmd, "ti")) {
+        } else if (eq(cmd, "ss") or eq(cmd, "cs") or eq(cmd, "bd") or eq(cmd, "mc") or eq(cmd, "nm") or eq(cmd, "nn") or eq(cmd, "tr") or eq(cmd, "tl")) {
+            r.warn("ignoring", label);
+        } else if (eq(cmd, "em")) {
             if (arg.len == 0) {
-                r.warn("not enough arguments for", cmd);
+                r.warn("not enough arguments for", label);
                 return true;
             }
-            if (rest.len != 0) r.warn("too many arguments for", cmd);
+            if (rest.len != 0) r.warn("too many arguments for", label);
+            const old = f.macros.get("eof") orelse "";
+            try f.macros.put(r.a, "eof", try std.fmt.allocPrint(r.a, "{s}.{s}\n", .{ old, arg }));
+        } else if (eq(cmd, "margin") or eq(cmd, "ti")) {
+            if (arg.len == 0) {
+                r.warn("not enough arguments for", label);
+                return true;
+            }
+            if (rest.len != 0) r.warn("too many arguments for", label);
             if (eq(cmd, "margin")) {
                 r.margins = f.value(arg, 'u');
             } else {
@@ -429,13 +464,13 @@ pub const Renderer = struct {
                 },
             };
         } else if (eq(cmd, "pl") or eq(cmd, "pn") or eq(cmd, "rt")) {
-            r.warn("ignoring", cmd);
+            r.warn("ignoring", label);
         } else if (eq(cmd, "bp") or eq(cmd, "ne") or eq(cmd, "mk") or eq(cmd, "os")) {
             return true;
         } else if (eq(cmd, "ce")) {
             f.center = if (arg.len == 0) 1 else f.value(arg, 'u');
         } else if (eq(cmd, "na") or eq(cmd, "fi") or eq(cmd, "nf") or eq(cmd, "br") or eq(cmd, "ns") or eq(cmd, "rs")) {
-            if (arg.len != 0) r.warn("too many arguments for", cmd);
+            if (arg.len != 0) r.warn("too many arguments for", label);
             if (eq(cmd, "na")) r.adjust &= ~@as(i64, 1);
             if (eq(cmd, "fi") or eq(cmd, "nf")) f.fill = eq(cmd, "fi");
             if (eq(cmd, "ns") or eq(cmd, "rs")) f.no_space = eq(cmd, "ns");

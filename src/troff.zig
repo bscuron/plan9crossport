@@ -353,7 +353,11 @@ const Formatter = struct {
         return f.d.mode == .terminal;
     }
     fn init(f: *Formatter) !void {
-        if (f.html != null) try f.macros.put(f.d.a, "font", @import("htmlroff.zig").default_font);
+        if (f.html) |*html| {
+            try html.initRequests();
+            try f.macros.put(f.d.a, "font", @import("htmlroff.zig").default_font);
+            try f.macros.put(f.d.a, "eof", ".sp 0.5i\n");
+        }
         if (f.terminal()) {
             f.hy = 0;
             f.spacing = 1;
@@ -485,7 +489,7 @@ const Formatter = struct {
         if (depth > 32) return error.StringRecursion;
         const markup = f.html != null and depth == 0 and input.len > 1 and (input[0] == '.' or input[0] == 39) and blk: {
             var rest = input[1..];
-            const request_name = takeWord(&rest);
+            const request_name = f.html.?.resolve(takeWord(&rest));
             break :blk eq(request_name, "html") or eq(request_name, "ihtml");
         };
         if (std.mem.findScalar(u8, input, '\\') == null) return input;
@@ -1189,13 +1193,17 @@ const Formatter = struct {
     }
     fn request(f: *Formatter, line_input: Str, depth: u8) anyerror!void {
         var line_text = line_input[1..];
-        const cmd = if (starts(line_text, "ti") and line_text.len > 2 and std.ascii.isDigit(line_text[2])) blk: {
+        const label = if (f.html == null and starts(line_text, "ti") and line_text.len > 2 and std.ascii.isDigit(line_text[2])) blk: {
             line_text = line_text[2..];
             break :blk "ti";
         } else takeWord(&line_text);
-        if (cmd.len == 0) return;
-        if (f.saved.get(cmd)) |lines| return f.replay(lines);
-        if (f.macros.get(cmd)) |body| return f.invoke(body, line_text, depth);
+        if (label.len == 0) return;
+        const cmd = if (f.html) |*html| html.resolve(label) else label;
+        if (f.html == null or cmd.len == 0) {
+            if (f.saved.get(label)) |lines| return f.replay(lines);
+            if (f.macros.get(label)) |body| return f.invoke(body, line_text, depth);
+            if (cmd.len == 0) return;
+        }
         if (eq(cmd, "if") or eq(cmd, "ie") or eq(cmd, "el")) {
             const yes = if (eq(cmd, "el")) !f.last_condition else blk: {
                 var test_expr = try f.expand(conditionWord(&line_text), 0, false);
@@ -1220,11 +1228,11 @@ const Formatter = struct {
             const path = if (eq(cmd, "so")) line_text else try std.fs.path.join(f.d.a, &.{ f.root, "tmac", line_text });
             return f.file(path, depth + 1);
         }
-        if (eq(cmd, "tl")) return f.title(line_text);
+        if (f.html == null and eq(cmd, "tl")) return f.title(line_text);
         const arg = takeWord(&line_text);
         if (f.html) |*html| {
             if (eq(cmd, "html") or eq(cmd, "ihtml")) return html.request(cmd[0] == 'i', arg, line_text);
-            if (try html.layout(f, cmd, arg, line_text)) return;
+            if (try html.layout(f, cmd, label, arg, line_text)) return;
             if (eq(cmd, "lf") and arg.len != 0) {
                 const path = takeWord(&line_text);
                 if (line_text.len == 0) {
@@ -1252,8 +1260,8 @@ const Formatter = struct {
         }
         if (eq(cmd, "fp")) {
             const pos = std.fmt.parseInt(usize, arg, 10) catch return;
-            const label = takeWord(&line_text);
-            return f.mount(pos, label, takeWord(&line_text));
+            const font_label = takeWord(&line_text);
+            return f.mount(pos, font_label, takeWord(&line_text));
         }
         if (eq(cmd, "ul")) {
             f.underline = if (arg.len == 0) 1 else f.value(arg, 'u');
@@ -1343,12 +1351,18 @@ const Formatter = struct {
                 _ = f.macros.remove(key);
                 _ = f.strings.remove(key);
                 _ = f.saved.remove(key);
-                if (f.html == null) break;
+                if (f.html) |*html| {
+                    _ = html.requests.remove(key);
+                } else break;
             }
             return;
         }
         if (eq(cmd, "rn")) {
             const key = takeWord(&line_text);
+            if (f.html) |*html| {
+                if (arg.len == 0 or key.len == 0) return;
+                try html.rename(arg, key);
+            }
             if (f.saved.get(arg)) |v| {
                 try f.saved.put(f.d.a, key, v);
                 _ = f.saved.remove(arg);
@@ -1529,13 +1543,21 @@ const Formatter = struct {
                 }
             }
             if (starts(raw, ".\\\"") or starts(raw, "\\\"")) continue;
-            if (starts(raw, ".de ") or starts(raw, ".am ") or starts(raw, ".ig")) {
-                var rest = trim(raw[3..]);
-                const ignore = starts(raw, ".ig");
+            var rest = if (raw.len != 0 and (raw[0] == '.' or raw[0] == 39)) raw[1..] else "";
+            const label = takeWord(&rest);
+            const cmd = if (f.html) |*html| html.resolve(label) else label;
+            const defining = if (f.html != null)
+                eq(cmd, "de") or eq(cmd, "am") or eq(cmd, "ig")
+            else
+                starts(raw, ".de ") or starts(raw, ".am ") or starts(raw, ".ig");
+            if (defining) {
+                if (f.html == null) rest = trim(raw[3..]);
+                const ignore = if (f.html != null) eq(cmd, "ig") else starts(raw, ".ig");
                 const key = if (ignore) "" else takeWord(&rest);
+                if (f.html) |*html| _ = html.requests.remove(key);
                 const stop = if (rest.len == 0 or starts(rest, "\\\"")) ".." else if (f.html != null) takeWord(&rest) else try std.mem.concat(f.d.a, u8, &.{ ".", takeWord(&rest) });
                 var body = Io.Writer.Allocating.init(f.d.a);
-                if (starts(raw, ".am")) try body.writer.writeAll(f.macros.get(key) orelse "");
+                if (eq(cmd, "am")) try body.writer.writeAll(f.macros.get(key) orelse "");
                 while (lines.next()) |part| {
                     if (physical) source.?.line +|= 1;
                     if (eq(part, stop)) break;
@@ -1554,14 +1576,15 @@ const Formatter = struct {
             if (raw.len == 0 or (raw[0] != '.' and raw[0] != 39)) try f.pageStart();
             // Expand only the test before selecting a conditional branch.
             // Register increments in a skipped body must have no effect.
-            if (raw.len >= 3 and (raw[0] == '.' or raw[0] == 39) and (raw.len == 3 or raw[3] == ' ' or raw[3] == '\t') and
-                (eq(raw[1..3], "if") or eq(raw[1..3], "ie") or eq(raw[1..3], "el")))
+            if ((f.html != null or (raw.len > 1 and raw[1] != ' ' and raw[1] != '\t')) and
+                (eq(cmd, "if") or eq(cmd, "ie") or eq(cmd, "el")))
             {
                 try f.request(raw, depth);
                 continue;
             }
             const html_text = f.html != null and raw.len > 0 and raw[0] != '.' and raw[0] != 39;
-            const expanded = try f.expandLine(raw, 0, starts(raw, ".ds ") or starts(raw, ".as "), html_text);
+            const copy = if (f.html != null) eq(cmd, "ds") or eq(cmd, "as") else starts(raw, ".ds ") or starts(raw, ".as ");
+            const expanded = try f.expandLine(raw, 0, copy, html_text);
             if (f.html != null and std.mem.findScalar(u8, expanded, '\n') != null) {
                 const inserted = if (lines.index == null) expanded else try std.mem.concat(f.d.a, u8, &.{ expanded, "\n" });
                 // A string expansion is still on its caller's source line.
@@ -1573,8 +1596,9 @@ const Formatter = struct {
             } else if (expanded.len > 0 and (expanded[0] == '.' or expanded[0] == '\'')) {
                 if (f.html != null) {
                     var args = expanded[1..];
-                    const cmd = takeWord(&args);
-                    if (f.macros.get(cmd)) |body| {
+                    const called = takeWord(&args);
+                    const macro = if (f.html.?.requests.contains(called)) null else f.macros.get(called);
+                    if (macro) |body| {
                         // .ds adds no newline. A trailing request reads its
                         // arguments through the next input record.
                         const tail = if (std.mem.findScalarLast(u8, body, '\n')) |i| body[i + 1 ..] else body;
@@ -1837,7 +1861,11 @@ pub fn htmlRun(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, pr
     }
     for (args) |path| try f.file(path, 0);
     if (args.len == 0 or stdin) try f.file("-", 0);
-    try f.html.?.space(360);
+    f.stopped = false;
+    f.html.?.at_eof = true;
+    f.html.?.continued = false;
+    if (f.macros.get("eof")) |body| try f.invoke(body, "", 0);
+    try f.html.?.close();
     try f.html.?.closeBlocks(0);
     try out.writeByte(10);
     return 0;
@@ -1849,6 +1877,7 @@ test "HTML renderer shares roff strings and escapes Unicode" {
     const a = arena.allocator();
     var w = Io.Writer.Allocating.init(a);
     var f = Formatter{ .io = std.testing.io, .root = ".", .d = .{ .a = a, .out = &w.writer, .mode = .ascii }, .html = .{ .a = a, .out = &w.writer } };
+    try f.init();
     try f.process(".ds X café\n\\*X & test\n", 0);
     try std.testing.expect(std.mem.find(u8, w.written(), "caf&eacute; &amp; test") != null);
 }
