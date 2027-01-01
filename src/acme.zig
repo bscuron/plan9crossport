@@ -175,12 +175,14 @@ const Alloc = std.mem.Allocator;
 pub const Window = struct {
     session: @import("client.zig").Session,
     id: u32,
-    addr_open: bool = false,
+    offsets: [@typeInfo(File).@"enum".field_names.len]?u64 = @splat(null),
+
+    pub const File = enum { addr, body, tag, data, xdata };
 
     pub const Address = struct { q0: u32, q1: u32 };
 
     pub fn connect(w: *Window, io: Io, address: Str, user: Str, id: ?u32) !void {
-        w.addr_open = false;
+        w.offsets = @splat(null);
         try w.session.connect(io, address, user, "", false);
         errdefer w.close(io);
         const c = &w.session.client;
@@ -214,33 +216,37 @@ pub const Window = struct {
         errdefer w.clunk();
         try c.open(mode);
     }
-    // libacme's wfid keeps addr open. The server resets both addr and
-    // limit on the first open, so even a failed search must keep the fid.
+    // wfid keeps one read/write fid per window file. The server resets
+    // addr and limit on first open and buffers unfinished runes by fid.
     // Fids 2, 3 and 4 belong to ctl, transient files and Events.
-    const addr_fid = 5;
-    fn useAddr(w: *Window) !void {
-        w.session.client.fid = addr_fid;
-        if (w.addr_open) return;
-        try w.openFile("addr", 2);
-        w.addr_open = true;
+    fn useFile(w: *Window, file: File) !*u64 {
+        const index = @backingInt(file);
+        w.session.client.fid = 5 + @as(u32, index);
+        if (w.offsets[index] == null) {
+            try w.openFile(@tagName(file), 2);
+            w.offsets[index] = 0;
+        }
+        return &w.offsets[index].?;
     }
-    pub fn closeAddr(w: *Window) void {
-        if (!w.addr_open) return;
-        w.session.client.fid = addr_fid;
+    pub fn closeFile(w: *Window, file: File) void {
+        const index = @backingInt(file);
+        if (w.offsets[index] == null) return;
+        w.session.client.fid = 5 + @as(u32, index);
         defer w.session.client.fid = 3;
         w.clunk();
-        w.addr_open = false;
+        w.offsets[index] = null;
+    }
+    pub fn closeAddr(w: *Window) void {
+        w.closeFile(.addr);
     }
     /// Set the current rune address, relative to the previous one when requested.
     pub fn addr(w: *Window, expression: Str) !void {
-        defer w.session.client.fid = 3;
-        try w.useAddr();
-        try w.session.client.write(0, expression);
+        try w.write("addr", expression);
     }
     /// Like winreadaddr, read both endpoints at offset zero without advancing data.
     pub fn readAddr(w: *Window) !Address {
         defer w.session.client.fid = 3;
-        try w.useAddr();
+        _ = try w.useFile(.addr);
         var fields = std.mem.tokenizeAny(u8, try w.session.client.read(0), " \t\n");
         const q0 = fields.next() orelse return error.InvalidAddress;
         const q1 = fields.next() orelse return error.InvalidAddress;
@@ -249,11 +255,44 @@ pub const Window = struct {
             .q1 = std.fmt.parseInt(u32, q1, 10) catch return error.InvalidAddress,
         };
     }
+    /// winread consumes at most one 9P read, advancing by bytes returned.
+    pub fn readBytes(w: *Window, file: File, buf: []u8) !usize {
+        const c = &w.session.client;
+        defer c.fid = 3;
+        const offset = try w.useFile(file);
+        const count: u32 = @intCast(@min(buf.len, c.limit - 24));
+        const r = try c.call(.{ .kind = .Tread, .fid = c.fid, .offset = offset.*, .count = count });
+        if (r.data.len > count) return error.InvalidLength;
+        @memcpy(buf[0..r.data.len], r.data);
+        offset.* += r.data.len;
+        return r.data.len;
+    }
+    /// Seek the file's byte cursor. Acme's rune address is independent.
+    pub fn seek(w: *Window, file: File, delta: i64, base: @import("bio.zig").Whence) !u64 {
+        const c = &w.session.client;
+        defer c.fid = 3;
+        const offset = try w.useFile(file);
+        const origin: u64 = switch (base) {
+            .start => 0,
+            .current => offset.*,
+            .end => blk: {
+                const r = try c.call(.{ .kind = .Tstat, .fid = c.fid });
+                break :blk (try @import("ninep.zig").Stat.decode(r.stat)).length;
+            },
+        };
+        const next = @as(i128, origin) + delta;
+        if (next < 0 or next > std.math.maxInt(i64)) return error.InvalidOffset;
+        offset.* = @intCast(next);
+        return offset.*;
+    }
+    /// Read a complete snapshot from offset zero without changing the byte cursor.
     pub fn read(w: *Window, name: Str, out: *Io.Writer) !void {
-        const address = std.mem.eql(u8, name, "addr");
+        const file = std.meta.stringToEnum(File, name);
         defer w.session.client.fid = 3;
-        if (address) try w.useAddr() else try w.openFile(name, 0);
-        defer if (!address) w.clunk();
+        if (file) |key| {
+            _ = try w.useFile(key);
+        } else try w.openFile(name, 0);
+        defer if (file == null) w.clunk();
         var off: u64 = 0;
         while (true) {
             const data = try w.session.client.read(off);
@@ -263,12 +302,64 @@ pub const Window = struct {
         }
     }
     pub fn write(w: *Window, name: Str, data: Str) !void {
-        if (std.mem.eql(u8, name, "addr")) return w.addr(data);
+        if (std.meta.stringToEnum(File, name)) |file| {
+            defer w.session.client.fid = 3;
+            const offset = try w.useFile(file);
+            return w.session.client.writeAt(offset, data);
+        }
         try w.openFile(name, 1);
         defer w.clunk();
         try w.session.client.write(0, data);
     }
 };
+
+test "libacme sequential reads, seeks and split writes use independent file offsets" {
+    const t = std.testing;
+    const p = @import("ninep.zig");
+    var stat: [128]u8 = undefined;
+    var responses: [512]u8 = undefined;
+    var len: usize = 0;
+    for ([_]p.Message{
+        .{ .kind = .Rwalk, .nwalk = 2 },
+        .{ .kind = .Ropen },
+        .{ .kind = .Rread, .data = "a" },
+        .{ .kind = .Rread, .data = "λ" },
+        .{ .kind = .Rread, .data = "λb" },
+        .{ .kind = .Rstat, .stat = try (p.Stat{ .name = "body" }).encode(&stat) },
+        .{ .kind = .Rwalk, .nwalk = 2 },
+        .{ .kind = .Ropen },
+        .{ .kind = .Rread },
+        .{ .kind = .Rread, .data = "λb" },
+        .{ .kind = .Rwrite, .count = 1 },
+        .{ .kind = .Rwrite, .count = 1 },
+        .{ .kind = .Rread, .data = "aλbλcμ" },
+        .{ .kind = .Rread },
+    }) |msg| len += (try msg.encode(responses[len..])).len;
+    var input = Io.Reader.fixed(responses[0..len]);
+    var requests = Io.Writer.Allocating.init(t.allocator);
+    defer requests.deinit();
+    var w = Window{ .id = 7, .session = undefined };
+    w.session.client = .{ .reader = &input, .writer = &requests.writer, .fid = 3 };
+    var buf: [32]u8 = undefined;
+    try t.expectEqual(1, try w.readBytes(.body, buf[0..1]));
+    try t.expectEqual(2, try w.readBytes(.body, buf[0..2]));
+    try t.expectEqual(1, try w.seek(.body, -2, .current));
+    try t.expectError(error.InvalidOffset, w.seek(.body, -3, .current));
+    try t.expectEqual(3, try w.readBytes(.body, &buf));
+    try t.expectEqualStrings("λb", buf[0..3]);
+    try t.expectEqual(4, try w.seek(.body, 0, .current));
+    try t.expectEqual(0, try w.seek(.body, 0, .end));
+    try t.expectEqual(0, try w.readBytes(.xdata, buf[0..1]));
+    try t.expectEqual(3, try w.readBytes(.xdata, buf[0..3]));
+    try w.write("body", "\xce");
+    try w.write("body", "\xbc");
+    var out = Io.Writer.fixed(&buf);
+    try w.read("body", &out);
+    try t.expectEqualStrings("aλbλcμ", out.buffered());
+    try t.expectEqual(2, try w.seek(.body, 0, .current));
+    try t.expectEqual(3, try w.seek(.xdata, 0, .current));
+    try t.expectEqual(0, input.bufferedLen());
+}
 
 test "libacme retains the address fid across failed searches and explicit reads" {
     const t = std.testing;
