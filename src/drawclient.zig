@@ -15,6 +15,7 @@ response: std.ArrayList(u8) = .empty,
 tag: u8 = 0,
 image_id: u32 = 0,
 screen_id: u32 = 0,
+constants: [2]?Image = .{ null, null },
 
 pub fn open(io: Io, a: Alloc, argv: []const Str, env: ?*const std.process.Environ.Map, size: Str, title: Str) !Display {
     var d = Display{ .io = io, .a = a, .child = try std.process.spawn(io, .{ .argv = argv, .environ_map = env, .stdin = .pipe, .stdout = .pipe }) };
@@ -210,6 +211,95 @@ pub const Image = struct {
         im.r = draw.rectaddpt(im.r, delta);
         im.clipr = draw.rectaddpt(im.clipr, delta);
     }
+    fn begin(im: Image, w: *Io.Writer, cmd: u8, op: mem.Op) !void {
+        // O affects only the next draw command. Keep them in one request.
+        if (op != .SoverD) try w.writeAll(&.{ 'O', @backingInt(op) });
+        try w.writeByte(cmd);
+        try w.writeInt(u32, im.id, .little);
+    }
+
+    pub fn genDraw(im: Image, r: draw.Rectangle, src: ?Image, sp: draw.Point, mask: ?Image, mp: draw.Point, op: mem.Op) !void {
+        const d = im.display;
+        const source = src orelse try d.constant(false);
+        const stencil = mask orelse try d.constant(true);
+        if (source.display != d or stencil.display != d) return error.DifferentDisplays;
+        var buf: [47]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        try im.begin(&w, 'd', op);
+        try w.writeInt(u32, source.id, .little);
+        try w.writeInt(u32, stencil.id, .little);
+        for ([_]draw.Point{ r.min, r.max, sp, mp }) |p| try writePoint(&w, p);
+        try d.writeDraw(w.buffered());
+    }
+
+    pub const Stroke = struct { start: u32 = 0, end: u32 = 0, radius: i32 = 0 };
+
+    fn brush(w: *Io.Writer, style: Stroke, src: Image, sp: draw.Point) !void {
+        try w.writeInt(u32, style.start, .little);
+        try w.writeInt(u32, style.end, .little);
+        try w.writeInt(i32, style.radius, .little);
+        try w.writeInt(u32, src.id, .little);
+        try writePoint(w, sp);
+    }
+
+    pub fn line(im: Image, from: draw.Point, to: draw.Point, style: Stroke, src: Image, sp: draw.Point, op: mem.Op) !void {
+        if (src.display != im.display) return error.DifferentDisplays;
+        var buf: [47]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        try im.begin(&w, 'L', op);
+        try writePoint(&w, from);
+        try writePoint(&w, to);
+        try brush(&w, style, src, sp);
+        try im.display.writeDraw(w.buffered());
+    }
+
+    pub const Arc = struct { start: i32, sweep: i32 };
+    // A null thickness fills the shape. A null arc draws the whole ellipse.
+    pub fn ellipse(im: Image, center: draw.Point, axes: draw.Point, thickness: ?u31, arc: ?Arc, src: Image, sp: draw.Point, op: mem.Op) !void {
+        if (src.display != im.display) return error.DifferentDisplays;
+        var buf: [47]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        try im.begin(&w, if (thickness == null) 'E' else 'e', op);
+        try w.writeInt(u32, src.id, .little);
+        try writePoint(&w, center);
+        try writePoint(&w, axes);
+        try w.writeInt(u32, thickness orelse 0, .little);
+        try writePoint(&w, sp);
+        try w.writeInt(u32, if (arc) |a| @as(u32, @bitCast(a.start)) | 0x80000000 else 0, .little);
+        try w.writeInt(i32, if (arc) |a| a.sweep else 0, .little);
+        try im.display.writeDraw(w.buffered());
+    }
+
+    pub const Polygon = union(enum) { stroke: Stroke, fill: i32 };
+    pub fn poly(im: Image, points: []const draw.Point, style: Polygon, src: Image, sp: draw.Point, op: mem.Op) !void {
+        if (points.len == 0) return;
+        if (src.display != im.display) return error.DifferentDisplays;
+        const count = std.math.cast(u16, points.len - 1) orelse return error.TooLarge;
+        var buf = Io.Writer.Allocating.init(im.display.a);
+        defer buf.deinit();
+        const w = &buf.writer;
+        try im.begin(w, if (style == .fill) 'P' else 'p', op);
+        try w.writeInt(u16, count, .little);
+        try brush(w, switch (style) {
+            .stroke => |s| s,
+            .fill => |wind| .{ .start = @bitCast(wind) },
+        }, src, sp);
+        var prev = draw.ZP;
+        for (points) |p| {
+            try coordinate(w, prev.x, p.x);
+            try coordinate(w, prev.y, p.y);
+            prev = p;
+        }
+        try im.display.writeDraw(buf.written());
+    }
+
+    fn coordinate(w: *Io.Writer, old: i32, new: i32) !void {
+        const delta = @as(i64, new) - old;
+        if (std.math.cast(i7, delta)) |short| return w.writeByte(@as(u7, @bitCast(short)));
+        const bits: u32 = @bitCast(new);
+        try w.writeByte(0x80 | @as(u8, @truncate(bits)));
+        try w.writeInt(u16, @truncate(bits >> 7), .little);
+    }
 };
 
 pub const Screen = struct {
@@ -235,6 +325,12 @@ fn release(d: *Display, op: u8, id: u32, visible: bool) !void {
     std.mem.writeInt(u32, buf[1..5], id, .little);
     buf[5] = 'v';
     try d.writeDraw(buf[0..if (visible) @as(usize, 6) else 5]);
+}
+// libdraw uses black and opaque replicated pixels for omitted operands.
+fn constant(d: *Display, white: bool) !Image {
+    const slot = &d.constants[@intFromBool(white)];
+    if (slot.* == null) slot.* = try d.allocImage(draw.Rect(0, 0, 1, 1), draw.GREY1, true, if (white) 0xffffffff else 0x000000ff);
+    return slot.*.?;
 }
 pub fn allocImage(d: *Display, r: draw.Rectangle, chan: u32, repl: bool, color: u32) !Image {
     return d.allocate(0, r, chan, repl, .backup, color);
@@ -323,13 +419,13 @@ pub fn publicScreen(d: *Display, id: u32, chan: u32) !Screen {
     return .{ .display = d, .id = id, .chan = chan };
 }
 
-pub fn stackWindows(d: *Display, windows: []const Image, top: bool) !void {
+pub fn stackWindows(d: *Display, windows: []const Image, to_front: bool) !void {
     if (windows.len == 0) return;
     const n = std.math.cast(u16, windows.len) orelse return error.TooLarge;
     var buf = Io.Writer.Allocating.init(d.a);
     defer buf.deinit();
     try buf.writer.writeByte('t');
-    try buf.writer.writeByte(@intFromBool(top));
+    try buf.writer.writeByte(@intFromBool(to_front));
     try buf.writer.writeInt(u16, n, .little);
     for (windows) |im| {
         if (im.display != d) return error.DifferentDisplays;

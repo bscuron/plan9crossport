@@ -153,4 +153,44 @@ test "libdraw named attachment, public screen, stacking and window origins" {
     try owner.nameImage("other", false);
     try t.expectError(error.ServerError, d.namedImage("other"));
     try owner.free();
+    try checkPrimitives(&d);
+}
+
+fn checkPrimitives(d: *Display) !void {
+    const pt = draw.Pt;
+    const r = draw.Rect(-12, -10, 120, 92);
+    const dst = try d.allocImage(r, draw.GREY8, false, 0xffffffff);
+    const ink = try d.allocImage(draw.Rect(0, 0, 1, 1), draw.GREY8, true, 0x000000ff);
+    var brush = try mem.Image.init(t.allocator, ink.r, ink.chan);
+    defer brush.deinit();
+    brush.repl = true;
+    brush.clipr = ink.clipr;
+    brush.fill(0x000000ff);
+    var expected = try mem.Image.init(t.allocator, r, dst.chan);
+    defer expected.deinit();
+    expected.fill(0xffffffff);
+    var pixels = try mem.Image.init(t.allocator, r, dst.chan);
+    defer pixels.deinit();
+
+    const area = draw.Rect(-9, -7, 12, 4);
+    const z = draw.ZP;
+    try dst.genDraw(area, null, z, null, z, .S);
+    try mem.memimagedraw(expected, area, brush, z, null, z, .S);
+    const style = Display.Image.Stroke{ .start = 1, .end = 1, .radius = 2 };
+    try dst.line(pt(-6, 9), pt(33, 20), style, ink, z, .SoverD);
+    try mem.memline(expected, pt(-6, 9), pt(33, 20), 1, 1, 2, brush, z, .SoverD);
+    try dst.ellipse(pt(55, 10), pt(12, 9), 1, null, ink, z, .SoverD);
+    try mem.memellipse(expected, pt(55, 10), 12, 9, 1, brush, z, .SoverD);
+    try dst.ellipse(pt(95, 10), pt(16, 13), null, .{ .start = 30, .sweep = 200 }, ink, z, .SoverD);
+    try mem.memarc(expected, pt(95, 10), 16, 13, -1, brush, z, 30, 200, .SoverD);
+    const triangle = [_]draw.Point{ pt(103, 31), pt(-7, 34), pt(17, 54) };
+    try dst.poly(&triangle, .{ .fill = -1 }, ink, z, .SoverD);
+    try mem.memfillpoly(expected, &triangle, -1, brush, z, .SoverD);
+    const path = [_]draw.Point{ pt(105, 65), pt(41, 82), pt(104, 85) };
+    try dst.poly(&path, .{ .stroke = style }, ink, z, .SoverD);
+    try mem.mempoly(expected, &path, 1, 1, 2, brush, z, .SoverD);
+    try d.unloadImage(dst.id, pixels);
+    try t.expectEqualSlices(u8, expected.data, pixels.data);
+    try ink.free();
+    try dst.free();
 }
