@@ -105,3 +105,23 @@ with tempfile.TemporaryDirectory() as tmp:
                         ["-u", "-k1,1", "-l32"]):
             check("-T", tmp, *options, data=source)
             assert not list(Path(tmp).iterdir())
+
+# -l uses lib9 atol. A zero limit creates an empty first temporary
+# run, shifting the ten-way merge boundary and the -u representative.
+with tempfile.TemporaryDirectory() as tmp:
+    for limit in ("010", "0x2", "2more", " +3", "1_2", "09", "bad", "0", "-1"):
+        check("-T", ".", "-v", "-l", limit, cwd=tmp)
+        check("-T", ".", "-v", "-l" + limit, "-c", data=b"a\nb\n", cwd=tmp)
+        assert not list(Path(tmp).iterdir())
+    for size in (9, 10, 11, 19, 20):
+        data = b"".join(f"{i % 3} line{i}\n".encode() for i in range(size))
+        check("-T.", "-l0", "-u", "-k1,1", "-v", cwd=tmp, data=data)
+        assert not list(Path(tmp).iterdir())
+    for data in (b"", b"single\n", b"last"):
+        check("-Tmissing", "-l0", "-v", cwd=tmp, data=data)
+    check("-l-1", "missing", cwd=tmp)
+    check("-l-1", "-l0x2", "-T.", cwd=tmp)
+    check("-c", ".", cwd=tmp)
+    check("-v", ".", "-", cwd=tmp)
+    check("-T.", "-l1", ".", "-", cwd=tmp)
+    assert not list(Path(tmp).iterdir())

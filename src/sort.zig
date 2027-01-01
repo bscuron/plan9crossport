@@ -271,7 +271,7 @@ const Options = struct {
     output: ?Str = null,
     tmp: Str,
     explicit_tmp: bool = false,
-    limit: usize = 500000,
+    limit: i64 = 500000,
 
     fn newField(o: *Options, a: Allocator) !void {
         if (o.fields.items.len >= 19) return reject("too many fields specified", .{});
@@ -332,7 +332,7 @@ const Options = struct {
                                 o.explicit_tmp = true;
                             },
                             'o' => o.output = value,
-                            'l' => o.limit = @max(1, try std.fmt.parseInt(usize, value, 10)),
+                            'l' => o.limit = @import("strtol.zig").atol(value),
                             't' => {
                                 const r = utf.decode(value) orelse {
                                     o.sep = null;
@@ -574,7 +574,8 @@ const Sorter = struct {
     }
 
     fn spill(s: *Sorter) !void {
-        if (s.lines.items.len == 0) return;
+        // With -l0, sort.c spills an empty run before the first line.
+        // Its position counts toward the ten-way merge boundary.
         if (s.temp == null) try s.createTemp();
         const start = if (s.runs.items.len == 0) 0 else s.runs.items[s.runs.items.len - 1].end;
         var buf: [16384]u8 = undefined;
@@ -652,6 +653,9 @@ const Sorter = struct {
     }
 
     fn input(s: *Sorter, r: *Io.Reader) !bool {
+        // dofile allocates its line pointer array after opening an
+        // input and only when sorting, never for a check-only pass.
+        if (!s.o.check and s.o.limit < 0) return reject("out of memory", .{});
         var prev: List = .empty;
         defer prev.deinit(s.alloc);
         // sort.c builds the next line's key before trying the first
@@ -717,6 +721,8 @@ pub fn run(io: Io, alloc: Allocator, tmp: Str, args: Args, out: *Io.Writer) !u8 
         var reader = file.readerStreaming(io, &buf);
         const ordered = sorter.input(&reader.interface) catch |err| {
             if (err == error.Reported) return 1;
+            // Brdline sees an open directory as an empty input.
+            if (err == error.ReadFailed and (reader.err orelse return err) == error.IsDir) continue;
             return err;
         };
         if (!ordered) {
@@ -792,4 +798,22 @@ test "sort multibyte delimiter leaves cursor on the last byte of the rune" {
     const end = Position{ .field = 1 };
     try std.testing.expectEqual(2, end.offset("aλβ", "λ", true, false));
     try std.testing.expectEqual(4, end.offset("aλβ", "λ", false, false));
+}
+
+test "sort retains the initial empty run for a zero line limit" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var o = Options{ .tmp = "." };
+    try o.parse(arena.allocator(), &.{"-l09"});
+    try std.testing.expectEqual(0, o.limit);
+    var s = Sorter{ .io = std.testing.io, .alloc = std.testing.allocator, .o = &o, .arena = std.heap.ArenaAllocator.init(std.testing.allocator) };
+    defer s.deinit();
+    var r = Io.Reader.fixed("only\n");
+    try std.testing.expect(try s.input(&r));
+    try std.testing.expectEqual(1, s.runs.items.len);
+    try std.testing.expectEqual(0, s.runs.items[0].end);
+    var buf: [32]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    try s.output(&w);
+    try std.testing.expectEqualStrings("only\n", w.buffered());
 }
