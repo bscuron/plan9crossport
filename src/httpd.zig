@@ -315,9 +315,87 @@ pub fn hokheaders(out: *Io.Writer, req: *const Request, stamp: u32) !void {
     try out.writeAll("HTTP/1.1 200 OK\r\nServer: Plan9\r\nDate: ");
     try hdatefmt(out, stamp);
     try out.writeAll("\r\n");
-    if (connectionToken(req, "close")) {
-        try out.writeAll("Connection: close\r\n");
-    } else if (!http11(req)) try out.writeAll("Connection: Keep-Alive\r\n");
+    try connectionHeader(out, req);
+}
+
+/// Codes and messages from libhttpd/fail.c. HOK is a success sentinel,
+/// handled by hokheaders instead of the diagnostic formatter.
+pub const HReason = enum(u8) {
+    HInternal,
+    HTempFail,
+    HUnimp,
+    HBadReq,
+    HBadSearch,
+    HNotFound,
+    HUnauth,
+    HSyntax,
+    HNoSearch,
+    HNoData,
+    HExpectFail,
+    HUnkVers,
+    HBadCont,
+    HOK,
+};
+
+const Diagnostic = struct { status: Str, title: Str, message: Str };
+const diagnostics = [_]Diagnostic{
+    .{ .status = "500 Internal Error", .title = "Internal Error", .message = "This server could not process your request due to an internal error." },
+    .{ .status = "500 Internal Error", .title = "Temporary Failure", .message = "The object %s is currently inaccessible.<p>Please try again later." },
+    .{ .status = "501 Not implemented", .title = "Command not implemented", .message = "This server does not implement the %s command." },
+    .{ .status = "400 Bad Request", .title = "Strange Request", .message = "Your client sent a query that this server could not understand." },
+    .{ .status = "400 Bad Request", .title = "Inapplicable Search", .message = "Your client sent a search that cannot be applied to %s." },
+    .{ .status = "404 Not Found", .title = "Object not found", .message = "The object %s does not exist on this server." },
+    .{ .status = "403 Forbidden", .title = "Forbidden", .message = "You are not allowed to see the object %s." },
+    .{ .status = "400 Bad Request", .title = "Garbled Syntax", .message = "Your client sent a query with incoherent syntax." },
+    .{ .status = "403 Forbidden", .title = "Search not supported", .message = "The object %s does not support the search command." },
+    .{ .status = "403 Forbidden", .title = "No data supplied", .message = "Search or forms data must be supplied to %s." },
+    .{ .status = "403 Expectation Failed", .title = "Expectation Failed", .message = "This server does not support some of your request's expectations." },
+    .{ .status = "501 Not Implemented", .title = "Unknown http version", .message = "This server does not know how to respond to http version %s." },
+    .{ .status = "501 Not Implemented", .title = "Impossible format", .message = "This server cannot produce %s in any of the formats your client accepts." },
+};
+
+fn connectionHeader(out: *Io.Writer, req: ?*const Request) !void {
+    if (req) |r| {
+        const close = if (r.server.reader.state == .received_head) connectionToken(r, "close") else !r.head.keep_alive;
+        if (close) return out.writeAll("Connection: close\r\n");
+        if (http11(r)) return;
+    }
+    try out.writeAll("Connection: Keep-Alive\r\n");
+}
+
+// snprint leaves room for a terminating NUL and writes whole runes only.
+fn truncatedBody(writer: *Io.Writer) Str {
+    const bytes = writer.buffered();
+    var start = bytes.len - 1;
+    while (start != 0 and bytes[start] & 0xc0 == 0x80) start -= 1;
+    return if (utf.fullrune(bytes[start..])) bytes else bytes[0..start];
+}
+
+fn failureBody(buf: *[Hio.size - 1]u8, diagnostic: Diagnostic, detail: Str) Str {
+    var w = Io.Writer.fixed(buf);
+    const parts = std.mem.cut(u8, diagnostic.message, "%s") orelse .{ diagnostic.message, "" };
+    const arg = if (parts[0].len == diagnostic.message.len) "" else std.mem.sliceTo(detail, 0);
+    w.print("<head><title>{s}</title></head>\n<body><h1>{s}</h1>\n{s}{s}{s}</body>\n", .{
+        diagnostic.title, diagnostic.title, parts[0], arg, parts[1],
+    }) catch return truncatedBody(&w);
+    return w.buffered();
+}
+
+/// Write a complete Plan 9 error reply to a raw response stream. Like the
+/// reference %s, detail is inserted verbatim. Escape untrusted text first.
+/// Pass null when the request line could not be parsed.
+pub fn hfail(out: *Io.Writer, req: ?*const Request, stamp: u32, reason: HReason, detail: Str) !void {
+    if (reason == .HOK) return error.NotFailure;
+    const diagnostic = diagnostics[@backingInt(reason)];
+    var buf: [Hio.size - 1]u8 = undefined;
+    const body = failureBody(&buf, diagnostic, detail);
+    try out.print("HTTP/1.1 {s}\r\nDate: ", .{diagnostic.status});
+    try hdatefmt(out, stamp);
+    try out.print("\r\nServer: Plan9\r\nContent-Type: text/html\r\nContent-Length: {d}\r\n", .{body.len});
+    try connectionHeader(out, req);
+    try out.writeAll("\r\n");
+    if (req == null or req.?.head.method != .HEAD) try out.writeAll(body);
+    try out.flush();
 }
 
 const weekdays = [_]Str{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
@@ -378,9 +456,67 @@ pub fn hmoved(req: *Request, a: Alloc, uri: Str) !void {
     try body.writer.writeAll("\"> here</a>.<p></body>\r\n");
     try req.respond(body.written(), .{ .status = .moved_permanently, .extra_headers = &.{ .{ .name = "Location", .value = uri }, .{ .name = "Server", .value = "Plan9" }, .{ .name = "Content-Type", .value = "text/html" } } });
 }
+// Reproduce the path used in libhttpd's diagnostics. This is a display
+// path, never a filesystem authorization check.
+fn diagnosticPath(a: Alloc, req: *const Request) !Str {
+    // A body reader can invalidate the request strings. Use the retained
+    // header buffer only while it still belongs to this request.
+    if (req.server.reader.state != .received_head) return a.dupe(u8, "/");
+    const head = try Request.Head.parse(req.head_buffer);
+    var target = std.mem.sliceTo(head.target, '#');
+    if (http11(req)) {
+        if (std.ascii.startsWithIgnoreCase(target, "http://")) target = target[5..];
+        if (std.mem.startsWith(u8, target, "//")) {
+            target = if (std.mem.findScalarPos(u8, target, 2, '/')) |i| target[i..] else "/";
+        }
+    }
+    const decoded = try hurlunesc(a, std.mem.sliceTo(target, '?'));
+    defer a.free(decoded);
+    const path = decoded[0 .. std.mem.findAny(u8, decoded, "\x60;| ") orelse decoded.len];
+    var result = Io.Writer.Allocating.init(a);
+    errdefer result.deinit();
+    const out = &result.writer;
+    try out.writeByte('/');
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        if (std.mem.eql(u8, part, "..")) {
+            out.end = @max(1, std.mem.findScalarLast(u8, out.buffered(), '/').?);
+        } else {
+            if (out.end != 1) try out.writeByte('/');
+            try out.writeAll(part);
+        }
+    }
+    if (std.mem.startsWith(u8, out.buffered(), "/bin/")) out.end = 1;
+    return result.toOwnedSlice();
+}
+
+fn methodBody(buf: *[Hio.size - 1]u8, method: Str, path: Str) Str {
+    var w = Io.Writer.fixed(buf);
+    w.print("<head><title>Method Not Allowed</title></head>\r\n" ++
+        "<body><h1>Method Not Allowed</h1>\r\nYou can't {s} on <a href=\"", .{method}) catch unreachable;
+    // Keep decoded quotes inside the href attribute.
+    var parts = std.mem.splitScalar(u8, path, '"');
+    while (parts.next()) |part| {
+        hurlfmt(&w, part) catch return truncatedBody(&w);
+        if (parts.peek() != null) w.writeAll("%22") catch return truncatedBody(&w);
+    }
+    w.writeAll("\"> here</a>.<p></body>\r\n") catch return truncatedBody(&w);
+    return w.buffered();
+}
+
 pub fn hunallowed(req: *Request, allowed: Str) !void {
     if (std.mem.findAny(u8, allowed, "\r\n") != null) return error.InvalidMethod;
-    try req.respond("Method Not Allowed\n", .{ .status = .method_not_allowed, .extra_headers = &.{.{ .name = "Allow", .value = allowed }} });
+    const a = std.heap.page_allocator;
+    const path = try diagnosticPath(a, req);
+    defer a.free(path);
+    var buf: [Hio.size - 1]u8 = undefined;
+    const body = methodBody(&buf, @tagName(req.head.method), path);
+    try req.respond(body, .{ .status = .method_not_allowed, .extra_headers = &.{
+        .{ .name = "Server", .value = "Plan9" },
+        .{ .name = "Content-Type", .value = "text/html" },
+        .{ .name = "Allow", .value = allowed },
+    } });
 }
 test "HTTP dates parse RFC 1123, RFC 850 and asctime" {
     const t = std.testing;
@@ -495,4 +631,61 @@ test "libhttpd content matching applies the last matching size limit regardless 
     const req = try server.receiveHead();
     try hokheaders(&out, &req, 0);
     try t.expectEqualStrings("HTTP/1.1 200 OK\r\nServer: Plan9\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\n", out.buffered());
+}
+
+test "libhttpd failure replies preserve the status, length, and mixed line endings" {
+    const t = std.testing;
+    var in = Io.Reader.fixed("GET /demo HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n");
+    var buf: [2048]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var server = Server.init(&in, &out);
+    const req = try server.receiveHead();
+    try hfail(&out, &req, 0, .HNotFound, "/demo");
+    try t.expectEqualStrings("HTTP/1.1 404 Not Found\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nServer: Plan9\r\n" ++
+        "Content-Type: text/html\r\nContent-Length: 132\r\nConnection: close\r\n\r\n" ++
+        "<head><title>Object not found</title></head>\n<body><h1>Object not found</h1>\n" ++
+        "The object /demo does not exist on this server.</body>\n", out.buffered());
+    try t.expectError(error.NotFailure, hfail(&out, &req, 0, .HOK, ""));
+}
+
+test "libhttpd HEAD error includes the body length without sending the body" {
+    var in = Io.Reader.fixed("HEAD / HTTP/1.0\r\n\r\n");
+    var buf: [2048]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var server = Server.init(&in, &out);
+    const req = try server.receiveHead();
+    try hfail(&out, &req, 0, .HExpectFail, "");
+    try std.testing.expectEqualStrings("HTTP/1.1 403 Expectation Failed\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nServer: Plan9\r\n" ++
+        "Content-Type: text/html\r\nContent-Length: 154\r\nConnection: Keep-Alive\r\n\r\n", out.buffered());
+}
+
+test "libhttpd failure lengths and bounded UTF-8 truncation" {
+    var buf: [Hio.size - 1]u8 = undefined;
+    for (diagnostics, [_]usize{ 149, 156, 148, 146, 149, 132, 115, 129, 146, 132, 154, 156, 162 }) |diagnostic, len|
+        try std.testing.expectEqual(len, failureBody(&buf, diagnostic, "/demo").len);
+    const long: [17000][2]u8 = @splat("λ".*);
+    const result = failureBody(&buf, diagnostics[@backingInt(HReason.HNotFound)], std.mem.asBytes(&long));
+    try std.testing.expectEqual(32766, result.len);
+    try std.testing.expect(std.mem.endsWith(u8, result, "λ"));
+}
+
+test "libhttpd 405 page links to the normalized request path" {
+    const t = std.testing;
+    var in = Io.Reader.fixed("POST /a/../caf%C3%A9?q=test HTTP/1.1\r\nHost: local\r\nContent-Length: 0\r\n\r\n");
+    var buf: [2048]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var server = Server.init(&in, &out);
+    var req = try server.receiveHead();
+    try hunallowed(&req, "GET, HEAD");
+    const reply = std.mem.cut(u8, out.buffered(), "\r\n\r\n").?;
+    try t.expect(std.mem.find(u8, reply[0], "Allow: GET, HEAD") != null);
+    try t.expectEqualStrings("<head><title>Method Not Allowed</title></head>\r\n" ++
+        "<body><h1>Method Not Allowed</h1>\r\n" ++
+        "You can't POST on <a href=\"/caf%e9\"> here</a>.<p></body>\r\n", reply[1]);
+}
+
+test "libhttpd method diagnostic keeps decoded quotes inside the link" {
+    var buf: [Hio.size - 1]u8 = undefined;
+    const body = methodBody(&buf, "POST", "/a\"b");
+    try std.testing.expect(std.mem.find(u8, body, "href=\"/a%22b\"") != null);
 }
