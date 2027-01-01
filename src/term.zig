@@ -705,6 +705,17 @@ const Grid = struct {
         // extend beyond the right edge of the text rectangle.
         return if (col + step <= g.cols) step else 1;
     }
+    fn wheel(g: *const Grid, t: *Text, up: bool, setting: ?[]const u8) void {
+        const step: usize = @intCast(@max(1, d.mousescrollsize(setting, @intCast(g.rows))));
+        if (up) {
+            t.back_lines = step;
+            return;
+        }
+        // wkeyctl asks frcharofpt for the left edge of the target row.
+        // The frame ends after its last visible rune, even on a partial row.
+        const row = g.first + @min(step, g.rows);
+        t.origin = if (row < g.lines.items.len) g.lines.items[row] else t.len();
+    }
     fn jump(g: *Grid, t: *Text, home: bool) void {
         const lines = g.lines.items;
         const end = if (g.first + g.rows < lines.len) lines[g.first + g.rows] else t.len();
@@ -1436,8 +1447,8 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 }
                 if (chord != .none) continue;
                 if (pressed & 24 != 0) {
-                    const step: usize = @intCast(@max(1, d.mousescrollsize(env.get("mousescrollsize"), @intCast(grid.rows))));
-                    if (pressed & 8 != 0) text.back_lines = step else text.top +|= step;
+                    if (dirty) try grid.layout(&text);
+                    grid.wheel(&text, pressed & 8 != 0, env.get("mousescrollsize"));
                 } else if (buttons & 1 != 0) {
                     if (dirty) try grid.layout(&text);
                     const expanding = selection.expanded;
@@ -1810,6 +1821,27 @@ test "default terminal uses Lucida bitmap, white page, I-beam caret and rune scr
         }
     }
     try t.expect(blue > 0);
+}
+
+test "9term wheel down stops at the frame end while wheel up counts lines" {
+    const t = std.testing;
+    var text = Text{ .a = t.allocator };
+    defer text.deinit();
+    var grid = Grid{ .a = t.allocator, .rows = 3, .cols = 10, .tab = 8, .cw = 8, .lh = 15 };
+    defer grid.lines.deinit(t.allocator);
+    try text.receive("\n\n\n\n\n\ntail");
+    try grid.layout(&text);
+    for ([_]usize{ 3, 6, 10, 10 }) |expected| {
+        grid.wheel(&text, false, "100");
+        try grid.layout(&text);
+        try t.expectEqual(expected, text.visible_start);
+    }
+    grid.wheel(&text, true, "100");
+    try grid.layout(&text);
+    try t.expectEqual(0, text.visible_start);
+    grid.wheel(&text, false, "-2");
+    try grid.layout(&text);
+    try t.expectEqual(1, text.visible_start);
 }
 
 test "9term only follows visible host output, leaving space after the last row" {
