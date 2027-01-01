@@ -635,7 +635,7 @@ fn compositeLayout(src: u32, dst: u32, coverage: u8, op: Op, layout: u32) u32 {
         .D, .DoverS => 255,
         else => 0,
     };
-    if (layout != 0 and missingRgb(layout) != 0) {
+    if (layout == draw.GREY8 or (layout != 0 and missingRgb(layout) != 0)) {
         // readbyte points absent colors at byte zero. Each calculator
         // stores red, green then blue, observing any earlier writes to
         // the same byte. Declared components use their byte offsets.
@@ -730,13 +730,33 @@ const pad_map = draw.strtochan("x8m8");
 // readbyte ignores palette fields narrower than eight bits.
 fn scanlineChannel(im: Image) u32 {
     if (im.depth < 8) return (draw.GREY8 & 0xf0) | im.depth;
-    var chan = im.chan;
+    return ignoreMap(im.chan, true);
+}
+
+// Replace CMap fields with CIgnore of the same width. readbyte ignores
+// narrow indices, while writebyte ignores every palette field.
+fn ignoreMap(channel: u32, narrow_only: bool) u32 {
+    var chan = channel;
     inline for (.{ 0, 8, 16, 24 }) |shift| {
         const field = (chan >> shift) & 255;
-        // Replace a narrow CMap with CIgnore of the same width.
-        if (field >> 4 == 5 and field & 15 < 8) chan += 0x10 << shift;
+        if (field >> 4 == 5 and (!narrow_only or field & 15 < 8)) chan += 0x10 << shift;
     }
     return chan;
+}
+
+fn indexedDestinationChannel(dst: Image) u32 {
+    const chan = scanlineChannel(dst);
+    if (dst.depth != 16 or !hasChannel(chan, 5) or !alphaChannel(chan)) return chan;
+    // readcmap fetches the whole byte containing the first alpha bit,
+    // even when the field shares that byte with padding or the index.
+    // Only alpha is written back by writebyte.
+    var desc = chan;
+    var shift: u8 = 0;
+    while (desc != 0) : (desc >>= 8) {
+        if ((desc >> 4) & 15 == 4) return if (shift < 8) comptime draw.strtochan("m8a8") else comptime draw.strtochan("a8m8");
+        shift += @intCast(desc & 15);
+    }
+    unreachable;
 }
 
 fn wideMap(chan: u32, depth: u8) bool {
@@ -797,11 +817,9 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
         mask != null and mask.?.chan == draw.GREY1 and !mask.?.repl and
         (rect.min.x & 7) == (sp.x & 7) and (rect.min.x & 7) == (mp.x & 7);
     const op: Op = if (aligned) .SoverD else requested;
-    const map_alpha = comptime draw.strtochan("m8a8");
-    const alpha_map = comptime draw.strtochan("a8m8");
-    const indexed_alpha = dst.chan == map_alpha or dst.chan == alpha_map;
+    const indexed = dst.chan != draw.CMAP8 and hasChannel(dst.chan, 5);
     var r = rect;
-    if ((op == .D and !hasPadding(dst.chan) and !indexed_alpha) or !draw.rectclip(&r, dst.clipr) or !draw.rectclip(&r, dst.r)) return;
+    if ((op == .D and !hasPadding(dst.chan) and !indexed) or !draw.rectclip(&r, dst.clipr) or !draw.rectclip(&r, dst.r)) return;
     var src = source;
     var stencil = mask;
     const source_alias = source.data.ptr == dst.data.ptr;
@@ -845,22 +863,19 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
     const mask_pixel = if (stencil) |m| tilePixel(m) else null;
     const zero_tile = @backingInt(op) & @backingInt(Op.DoutS) != 0 and (mask_pixel == 0 or tile_alpha == 0);
     const full_mask = stencil == null or mask_pixel == @as(u32, 0xffffffff) >> @as(u5, @intCast(32 - stencil.?.depth));
-    // Only plain CMAP8 uses writecmap. For indexed images with alpha
-    // or padding, writebyte only packs any alpha. Solid draws instead
-    // use _rgbatoimg, which also fills the palette byte.
     const solid_fill = opaque_tile and full_mask and (op == .S or op == .SoverD);
-    const write_mask: u32 = if (solid_masked or solid_fill) 0xffffffff else switch (dst.chan) {
-        map_alpha => 0xff,
-        alpha_map => 0xff00,
-        pad_map, map_pad => 0,
-        else => 0xffffffff,
-    };
+    const solid = solid_fill or solid_masked;
+    // Packed destinations share one expanded byte for RGB and write
+    // its high bits. Only plain CMAP8 uses writecmap. Solid fills
+    // instead use _rgbatoimg, which populates the palette field.
+    const packed_index = indexed and !solid and dst.depth < 8;
+    const write_chan = if (!indexed or solid) dst.chan else if (packed_index) scanlineChannel(dst) else ignoreMap(dst.chan, false);
+    const dst_chan = if (indexed and !solid) indexedDestinationChannel(dst) else dst.chan;
     // Only memoptdraw and chardraw use the single-pixel source value.
     const packed_tile = if (src.depth < 8 and (solid_masked or (full_mask and (op == .S or op == .SoverD))))
         tilePixel(src)
     else
         null;
-    const solid = solid_fill or solid_masked;
     const read_chan = if (solid) src.chan else scanlineChannel(src);
     const palette_source = !solid and wideMap(read_chan, src.depth);
     const mask_chan = if (stencil) |m| scanlineChannel(m) else 0;
@@ -880,7 +895,7 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
     // directly, bypassing readbyte's shared component pointers.
     const shared_byte = !dst.repl and !solid and !boolean_copy and
         byteChannels(dst.chan) and missingRgb(dst.chan) != 0;
-    const layout = if (shared_byte) dst.chan else if (src_layout == rgbaLayout(dst)) src_layout else 0;
+    const layout = if (packed_index) draw.GREY8 else if (shared_byte) dst.chan else if (src_layout == rgbaLayout(dst)) src_layout else 0;
     const use_alpha = if (stencil) |m| alphaChannel(m.chan) else false;
     // For an expanded grey+alpha mask, readbyte writes both bytes
     // despite alphaonly, then reports a one-byte step. Direct finite
@@ -942,8 +957,8 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
             // readbyte converts color to grey before multiplying by
             // coverage. Converting after the blend changes rounding.
             const input = if (convert_grey) (encode(draw.GREY8, s) * 0x01010100) | (s & 255) else s;
-            const color = compositeLayout(input, dst.rgba(p), coverage, op, layout);
-            dst.put(p, encode(dst.chan, color) & write_mask);
+            const color = compositeLayout(input, decode(dst_chan, dst.pixel(p)), coverage, op, layout);
+            dst.put(p, encode(write_chan, color));
         }
     }
 }
@@ -1230,6 +1245,64 @@ test "indexed alpha scanlines and solid tile draws match libmemdraw" {
         try std.testing.expectEqual(alpha, dst.pixel(draw.ZP));
         try memimagedraw(dst, r, src, draw.ZP, null, draw.ZP, .SoverD);
         try std.testing.expectEqual(alpha, dst.pixel(draw.Pt(1, 0)));
+    }
+}
+
+test "grey scanlines convert to indexed destinations according to destination depth" {
+    const a = std.testing.allocator;
+    const r = draw.Rect(0, 0, 16, 2);
+    var mask = try Image.init(a, r, draw.GREY8);
+    defer mask.deinit();
+    for (mask.data, 0..) |*byte, i| byte.* = @intCast((51 + i * 37) % 128);
+
+    // C unloadmemimage CRCs for clipped solid, tiled and finite sources.
+    const names = [_][]const u8{
+        "m1",     "m2",     "m4",   "m8",   "m8a8",   "a8m8",   "m4a4",   "a4m4",
+        "m4x4",   "x4m4",   "m4k4", "k4m4", "m8a4x4", "x4a4m8", "m8x4a4", "a4x4m8",
+        "x4m8a4", "a4m8x4",
+    };
+    const checksums = [_]u32{
+        0x8836a216,
+        0x956bca4a,
+        0xc325f1cf,
+        0x70a256ca,
+        0xab7cfe54,
+        0xef3e76db,
+        0xde2fd966,
+        0x4e83176d,
+        0x6a9aad7c,
+        0xc0721402,
+        0x1015c856,
+        0x406a0074,
+        0x540dff6b,
+        0x11b99795,
+        0xdd20c209,
+        0x06777558,
+        0x6f9da9f3,
+        0xdb8a000f,
+    };
+    for (names, checksums) |name, expected| {
+        var crc = std.hash.Crc32.init();
+        for ([_]u32{ draw.GREY1, draw.GREY2, draw.GREY4, draw.GREY8, draw.RGB16 }) |chan| {
+            var dst = try Image.init(a, r, draw.strtochan(name));
+            defer dst.deinit();
+            dst.clipr = draw.Rect(1, 0, 15, 2);
+            for ([_]R{ draw.Rect(0, 0, 1, 1), draw.Rect(0, 0, 5, 2), r }, 0..) |bounds, kind| {
+                var src = try Image.init(a, bounds, chan);
+                defer src.deinit();
+                for (src.data, 0..) |*byte, i| byte.* = @intCast((37 + i * 71) % 128);
+                src.repl = kind < 2;
+                src.clipr = r;
+                for ([_]?Image{ null, mask }) |stencil| {
+                    for (0..12) |op| {
+                        for (dst.data, 0..) |*byte, i| byte.* = @intCast((13 + i * 45) % 128);
+                        try memimagedraw(dst, r, src, draw.ZP, stencil, draw.ZP, @fromBackingInt(@intCast(op)));
+                        crc.update(dst.data);
+                    }
+                }
+            }
+        }
+        try std.testing.expectEqual(expected, crc.final());
     }
 }
 
