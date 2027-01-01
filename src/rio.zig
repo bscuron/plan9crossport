@@ -473,7 +473,11 @@ const Manager = struct {
                     if (button == 3) {
                         // menu.c translates from inside the parent frame.
                         // CWBorderWidth adds one pixel outside that origin.
-                        const inset: i32 = @intFromBool(m.clients.items[i].frame_border);
+                        const c = &m.clients.items[i];
+                        var inset: i32 = @intFromBool(c.frame_border);
+                        // A borderless parent starts at the client origin
+                        // until Move positions it at the outline origin.
+                        if (c.outer == null and c.client_offset >= 0) inset += m.frame.thickness;
                         return m.popup(3, .{ .x = p.x - inset, .y = p.y - inset });
                     }
                     return m.activate(i);
@@ -1160,7 +1164,9 @@ const Manager = struct {
                             try m.menu.motion(p.x, p.y);
                         } else if (m.drag) |*drag| {
                             if (m.chord_end == null) try drag.motion(m.w, p);
-                        } else if (m.pending == null) {
+                        } else if (m.pending == null and !(msg[0] & 127 == 7 and msg[30] == 2)) {
+                            // NotifyUngrab after a canceled menu is not
+                            // pointer motion. Wait for the next movement.
                             if (m.find(m.frame.owner(m.w, target))) |i| {
                                 if (m.clients.items[i].outer) |r| try m.frame.motion(m.w, target, r, p);
                             }
