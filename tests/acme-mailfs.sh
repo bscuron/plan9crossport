@@ -4,9 +4,10 @@ set -eu
 bin=$(cd "$(dirname "${NINE:-zig-out/bin/9}")" && pwd)
 NAMESPACE=$(mktemp -d)
 export NAMESPACE
+export HOME="$NAMESPACE" home="$NAMESPACE" PLAN9="$NAMESPACE"
 cd "$NAMESPACE"
 printf 'From a Mon Jan 02 01:02:03 UTC 2006\nMessage-ID: <one@example.invalid>\nSubject: first\n\none\n' >one
-printf 'From b Tue Jan 03 01:02:03 UTC 2006\nSubject: second\n\ntwo\n' >two
+printf 'From b Tue Jan 03 01:02:03 UTC 2006\nMessage-ID: <%0300d>\nSubject: second\n\ntwo\n' 0 >two
 cat one two >inbox
 mkdir log
 printf 'prior\n' >log/fs
@@ -26,6 +27,14 @@ printf 'To: test@example.invalid\nSubject: Re: first\n\nreply\n' |
 grep -q '^In-Reply-To: <one@example.invalid>$' draft
 grep -q '^Content-Type: message/rfc822$' draft
 grep -q '^Subject: first$' draft
+# printinreplyto reads at most 255 bytes and ignores unavailable reply IDs.
+"$bin/upas/marshal" -n -o long -R Mail/mbox/2 test@example.invalid
+grep '^In-Reply-To:' long >actual-id
+printf 'In-Reply-To: <%0254d\n' 0 | cmp - actual-id
+"$bin/upas/marshal" -n -o missing -R Mail/mbox/99 test@example.invalid
+if grep -q '^In-Reply-To:' missing; then exit 1; fi
+if "$bin/upas/marshal" -n -o bad -a Mail/mbox/99/raw test@example.invalid 2>/dev/null; then exit 1; fi
+test ! -e bad
 control 'save stored 2/'
 cmp stored two
 control 'save stored 1/'

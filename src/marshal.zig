@@ -134,7 +134,7 @@ const Mail = struct {
         return Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch "";
     }
 
-    fn read(mail: Mail, io: Io, a: Alloc, path: Str) !Str {
+    fn read(mail: Mail, io: Io, a: Alloc, path: Str, buffer: ?[]u8) !Str {
         if (!std.mem.startsWith(u8, path, "Mail/")) return error.InvalidMailboxPath;
         var parts = std.mem.splitScalar(u8, path[5..], '/');
         while (parts.next()) |part| if (!@import("post9p.zig").validName(part)) return error.InvalidMailboxPath;
@@ -145,6 +145,10 @@ const Mail = struct {
         defer s.close(io);
         try s.client.walk(path[5..]);
         try s.client.open(0);
+        if (buffer) |buf| {
+            var file = s.client.file();
+            return buf[0..try file.readn(buf)];
+        }
         var result = Io.Writer.Allocating.init(a);
         while (true) {
             const bytes = try s.client.read(result.written().len);
@@ -161,7 +165,7 @@ fn attachment(io: Io, a: Alloc, item: Attachment, mail: ?Mail, types: *MimeTypes
         if (err != error.FileNotFound or mail == null or !std.mem.startsWith(u8, item.path, "Mail/")) return err;
         const leaf = std.fs.path.basename(item.path);
         message = eq(leaf, "raw") or eq(leaf, "rawunix");
-        break :blk try mail.?.read(io, a, item.path);
+        break :blk try mail.?.read(io, a, item.path, null);
     };
     const known = item.kind orelse if (message) @as(?Str, "message/rfc822") else builtinType(item.path);
     const external = if (known == null and mail != null) try types.lookup(io, a, mail.?.env, item.path) else null;
@@ -422,6 +426,16 @@ const Draft = struct {
     mail: ?Mail = null,
     header_addresses: bool = false,
     no_input: bool = false,
+    fn replyId(d: *Draft, io: Io, a: Alloc, path: Str, buf: *[255]u8) !Str {
+        if (d.mail != null and std.mem.startsWith(u8, path, "Mail/")) {
+            const id_file = try std.fmt.allocPrint(a, "{s}/messageid", .{std.mem.trimEnd(u8, path, "/")});
+            return d.mail.?.read(io, a, id_file, buf);
+        }
+        // Offline drafts can also reply to an ordinary message file.
+        const original = try Message.parse(a, try Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited), 0);
+        return original.field("message-id");
+    }
+
     fn write(d: *Draft, io: Io, a: Alloc, recipients: Args, input: Str, w: *Io.Writer) !void {
         const aliases: Aliases = if (d.mail) |mail| try Aliases.load(mail, io, a) else .{};
         var h: Headers = .{};
@@ -439,12 +453,12 @@ const Draft = struct {
         if (!h.cc and !d.header_addresses) try addresses(a, w, "CC", d.cc.items, &aliases);
         if (!h.subject) if (d.subject) |title| try w.print("Subject: {s}\n", .{title});
         if (d.reply) |file| {
-            const id = if (d.mail != null and std.mem.startsWith(u8, file, "Mail/")) blk: {
-                const id_file = try std.fmt.allocPrint(a, "{s}/messageid", .{std.mem.trimEnd(u8, file, "/")});
-                break :blk try d.mail.?.read(io, a, id_file);
-            } else blk: {
-                const original = try Message.parse(a, try Io.Dir.cwd().readFileAlloc(io, file, a, .unlimited), 0);
-                break :blk original.field("message-id");
+            // printinreplyto is best effort. A vanished message should
+            // not prevent composing the rest of a reply.
+            var buf: [255]u8 = undefined;
+            const id = d.replyId(io, a, file, &buf) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => return err,
+                else => "",
             };
             try validate(id);
             if (id.len != 0) try w.print("In-Reply-To: {s}\n", .{id});
@@ -746,4 +760,21 @@ test "marshal -8 expands each mailbox in place, preserving comments and duplicat
     for ([_]Str{ "To: team,\n", "Cc: a b\n", "Bcc: (only comment)\n", "To: <a b>\n", "To: <invalid\n", "To: team (unclosed\n", "Bcc: x\\\n" }) |bad| {
         try t.expectError(error.InvalidAddress, readHeaders(&w.writer, bad, .recipients, &h, &aliases));
     }
+}
+
+test "marshal keeps local reply support and omits unavailable reply IDs" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = Io.Writer.Allocating.init(a);
+    var d = Draft{ .from = "author", .reply = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "original" }) };
+    try d.write(t.io, a, &.{"reader"}, "Date: fixed\n", &w.writer);
+    try t.expectEqualStrings("Date: fixed\nFrom: author\nTo: reader\nMIME-Version: 1.0\n", w.written());
+    w.clearRetainingCapacity();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "original", .data = "Message-ID: <one@example.invalid>\n\ntext\n" });
+    try d.write(t.io, a, &.{"reader"}, "Date: fixed\n", &w.writer);
+    try t.expectEqualStrings("Date: fixed\nFrom: author\nTo: reader\nIn-Reply-To: <one@example.invalid>\nMIME-Version: 1.0\n", w.written());
 }
