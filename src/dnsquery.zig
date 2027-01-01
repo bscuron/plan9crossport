@@ -13,11 +13,15 @@ fn usage() u8 {
 
 fn request(buf: *[bio.buffer_size + 20]u8, line: Str) !Str {
     var out = Io.Writer.fixed(buf);
-    try out.writeAll(line);
-    if (std.mem.indexOfScalar(u8, line, ' ') == null) {
-        const numeric = std.mem.eql(u8, @import("ndb.zig").ipattr(line), "ip");
+    // strncpy pads the line after its first NUL. strcat uses the
+    // visible name, while fswrite still counts the entire input line.
+    const visible = std.mem.sliceTo(line, 0);
+    try out.writeAll(visible);
+    if (std.mem.indexOfScalar(u8, visible, ' ') == null) {
+        const numeric = std.mem.eql(u8, @import("ndb.zig").ipattr(visible), "ip");
         try out.writeAll(if (numeric) " ptr" else " ip");
     }
+    try out.splatByteAll(0, line.len - visible.len);
     const q = out.buffered();
     if (q.len <= 4 or !std.mem.endsWith(u8, q, "ptr") or
         std.mem.indexOf(u8, q, "IN-ADDR") != null or
@@ -60,6 +64,8 @@ fn interact(io: Io, c: *client.Client, out: *Io.Writer) !void {
             if (n == 0) break;
             try utf.writeFmtString(out, buf[0..n]);
             try out.writeByte('\n');
+            // The next read may block while the service resolves more names.
+            try out.flush();
         }
     }
 }
