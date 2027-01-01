@@ -613,16 +613,26 @@ pub const Session = struct {
     pub fn close(s: *Session, io: Io) void {
         s.stream.close(io);
     }
+
+    /// Exchange the current walked fid for an SCM_RIGHTS descriptor.
+    /// A successful Ropenfd consumes the fid even if descriptor receipt fails.
+    pub fn openFd(s: *Session, io: Io, mode: u8) !Io.File {
+        const fdpass = @import("openfd.zig");
+        if (!fdpass.supported) return error.Unsupported;
+        // Read exactly the Ropenfd frame. Buffered read-ahead would swallow
+        // the following control byte and discard its SCM_RIGHTS descriptor.
+        s.input = s.stream.reader(io, &.{});
+        defer s.input = s.stream.reader(io, &s.rb);
+        const c = &s.client;
+        _ = c.call(.{ .kind = .Topenfd, .fid = c.fid, .mode = mode & ~@as(u8, 32) }) catch |err| {
+            if (err == error.Remote) c.file().close();
+            return err;
+        };
+        return fdpass.receive(io, s.stream);
+    }
 };
 fn transferDescriptor(io: Io, session: *Session, read: bool, out: *Io.Writer) !void {
-    const fdpass = @import("openfd.zig");
-    if (!fdpass.supported) return error.Unsupported;
-    // Read exactly the Ropenfd frame. Buffered read-ahead would swallow
-    // the following control byte and discard its SCM_RIGHTS descriptor.
-    session.input = session.stream.reader(io, &.{});
-    const c = &session.client;
-    _ = try c.call(.{ .kind = .Topenfd, .fid = c.fid, .mode = if (read) 0 else 17 });
-    const file = try fdpass.receive(io, session.stream);
+    const file = try session.openFd(io, if (read) 0 else 17);
     defer file.close(io);
     const source = if (read) file else Io.File.stdin();
     var buf: [4096]u8 = undefined;
