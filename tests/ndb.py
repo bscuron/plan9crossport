@@ -35,6 +35,18 @@ def mkhash(db, key):
     return index
 
 
+for data in (b"nj/R1 nj/astro/R1 nj/astro/R1/path nj/astro/R1/C1 nj/astro/\n",
+             b"x y\0 ignored\nz\n",
+             b"a " * 63 + b"last tail\n",
+             b"prefix\n" + b" " * 8191 + b"\nafter\n",
+             b"prefix\n" + b" " * 8192 + b"\nafter\n",
+             b"host.example alpha\n" + b"host.example 192.0.2.1\n" * 500 +
+             b"host.example beta\nother.example gamma\npartial"):
+    expected = subprocess.run([ref / "ndbmkdb"], input=data, capture_output=True, check=True)
+    actual = subprocess.run([nine, "ndbmkdb"], input=data, capture_output=True, check=True)
+    assert actual.stdout == expected.stdout, (data[:64], expected.stdout, actual.stdout)
+
+
 with tempfile.TemporaryDirectory() as d:
     # ndbopen(nil) expands #9 literally. A trailing slash in PLAN9 must
     # survive the exact comparison used to reorder the main database.
