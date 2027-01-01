@@ -33,8 +33,13 @@ def exercise(case):
                 x.XSetTransientForHint(d, w, owner)
             if group is not None:
                 set_group(w, group)
-            if name == "T":
-                klass = b"probe\0HeldTerm\0"
+            if name in ("T", "U"):
+                instance = b"t" * 401 if case == "two-terminals" and name == "T" else b"probe"
+                klass = instance + b"\0HeldTerm\0"
+                if case == "instance-only" and name == "T":
+                    klass = instance
+                if case == "empty-class" and name == "T":
+                    klass = b""
                 x.XChangeProperty(d, w, 67, 31, 8, 0, klass, len(klass))
             if mapped:
                 x.XMapWindow(d, w)
@@ -338,6 +343,37 @@ def exercise(case):
                 return
             # A queued terminal-class map can start a second grab after
             # New. The next application must wait for that sweep too.
+            if case in ("instance-only", "empty-class"):
+                # New accepts a present WM_CLASS even if the second
+                # string is missing or the property is empty.
+                s.click(3, 1000, 300)
+                create("T")
+                check("class missing", "T", "ABT")
+                create("U")
+                check("no second sweep", "U", "ABTU")
+                assert rio.poll() is None
+                print(case, "passed", flush=True)
+                return
+            if case == "two-terminals":
+                # New belongs to T even though its class name follows
+                # a long instance. U requests a map while T waits.
+                s.click(3, 1000, 300)
+                t = create("T")
+                check("waiting")
+                u = create("U", owner=t)
+                check("queued")
+                s.move(130, 400)
+                s.button(3, True)
+                s.move(530, 660)
+                check("sweeping")
+                s.button(3, False)
+                check("released", "U", "ABTU")
+                assert origin(t) == (134, 404), origin(t)
+                x.XWithdrawWindow(d, u, 0)
+                check("revert", "T", "ABT")
+                assert rio.poll() is None
+                print(case, "passed", flush=True)
+                return
             if case == "terminal":
                 s.button(3, True)
                 create("T")
@@ -405,7 +441,8 @@ def exercise(case):
                 rio.wait(timeout=5)
 
 
-for case in sys.argv[2:] or ("before", "after", "owner-destroy", "dual", "sweep", "terminal", "desktop", "hide",
+for case in sys.argv[2:] or ("before", "after", "owner-destroy", "dual", "sweep", "terminal",
+                              "two-terminals", "instance-only", "empty-class", "desktop", "hide",
                               "startup-iconic", "startup-late", "startup-forget", "startup-raise", "startup-lower", "late-map",
                               "startup-0", "startup-1", "startup-2", "startup-3", "startup-dual",
                               "change-hidden", "change-withdrawn",

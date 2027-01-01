@@ -461,6 +461,14 @@ hidden-window restoration passed on both managers.
   on the positioned terminal. Both now reject it and accept 100×50.
   Like upstream, rio associates New with the next window carrying
   WM_CLASS. An unrelated mapping can race a slow launch.
+  The `two-terminals` case in `rio-grab-focus.py` puts a 401-byte
+  instance before the terminal class. Zig read only 400 bytes and
+  activated the first terminal immediately. XGetClassHint on the
+  reference system read through byte 4096. Both managers now keep
+  the previous client focused until placement, activate the queued
+  transient terminal and revert to its owner on withdrawal. The
+  `instance-only` and `empty-class` cases check that a present
+  XA_STRING consumes New even when there is no class name.
 * RIO-23 to 25 and 29. Click the inactive left border of overlapping
   Xlib clients. The reference raised it, drew the red outline while
   held still and left the size unchanged. Pulling it from x=298 to
