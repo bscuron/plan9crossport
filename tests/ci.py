@@ -1,4 +1,5 @@
 """Report failed Zig commands as annotations on the native CI check."""
+import re
 import subprocess
 import sys
 
@@ -26,5 +27,16 @@ if __name__ == "__main__":
     text = result.stdout.decode("utf-8", errors="replace")
     if result.returncode:
         print(f"::error title={annotation(' '.join(command))}::{annotation(diagnostic(command, text))}", flush=True)
+        if "test" in command:
+            # Keep the first stack for each failure, including later suites.
+            seen = set()
+            for block in re.split(r"(?m)(?=^error: ')", text)[1:]:
+                name = block.splitlines()[0]
+                if name in seen:
+                    continue
+                seen.add(name)
+                print(f"::error title=Zig test {len(seen)}::{annotation(block[:3000])}", flush=True)
+                if len(seen) == 9:
+                    break
     sys.stdout.buffer.write(result.stdout)
     sys.exit(result.returncode)

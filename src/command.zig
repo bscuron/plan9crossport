@@ -295,6 +295,8 @@ pub const Command = enum {
     crop,
     img,
     clock,
+    stats,
+    gview,
     cmapcube,
     colors,
     tcolors,
