@@ -555,9 +555,6 @@ const Editor = struct {
     }
     fn recordChange(e: *Editor, d: Range, s: Str, replacing: bool) !void {
         if (d.start == d.end and s.len == 0) return;
-        if (e.nested) |plan| {
-            if (plan.op != 0) return plan.append(e.a, 'c', d, s);
-        }
         if (e.changes.items.len != 0) {
             const prev = &e.changes.items[e.changes.items.len - 1];
             if (prev.range.end > d.start) {
@@ -593,6 +590,12 @@ const Editor = struct {
         e.merged_text = .empty;
         e.merged_runes = if (e.acme_edit and replacing) runeCount(s) else 0;
         try e.changes.append(e.a, .{ .range = d, .text = s, .replace = replacing });
+    }
+    // Keep each run of literal edits together until the next I/O
+    // operation or end of command, so elogreplace can merge the run.
+    fn flushChanges(e: *Editor, plan: *AcmeNested) !void {
+        for (e.changes.items) |edit| try plan.append(e.a, 'c', edit.range, edit.text);
+        e.changes.clearRetainingCapacity();
     }
     // elogapply adjusts the existing selection for each deletion and
     // insertion. Only an empty dot at the requested point selects new text.
@@ -822,8 +825,7 @@ const Editor = struct {
                 const where = if (cmd == 'e' or (cmd == 'w' and addr == null)) span(0, e.text.len) else d;
                 // Move earlier literal changes into the deferred stream
                 // only when this group actually needs file or shell I/O.
-                for (e.changes.items) |edit| try plan.append(e.a, 'c', edit.range, edit.text);
-                e.changes.clearRetainingCapacity();
+                try e.flushChanges(plan);
                 try plan.append(e.a, cmd, where, p.s);
                 // Deferred reads can fail after a later p, = or f has
                 // already staged output. Retain only earlier reports.
@@ -1749,7 +1751,8 @@ pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script:
         };
         for (files) |file| if (file.nested.op != 0) {
             var renamed = false;
-            for (files, editors) |f, *e| {
+            for (files, editors) |*f, *e| {
+                if (f.nested.op != 0) try e.flushChanges(&f.nested);
                 if (e.acme_renamed) {
                     if (f.nested.op != 'r') return error.MixedCommands;
                     renamed = true;

@@ -9307,6 +9307,38 @@ test "Acme Edit cross-file move accepts numerically overlapping rune addresses" 
     try t.expectEqualStrings("Ω!\n", two.doc.body.items);
 }
 
+test "Acme Edit replacements following a read coalesce by rune gap and expanded size" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "prefix", .data = "p" });
+    const path = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "doc" });
+    defer t.allocator.free(path);
+    const copies: [512][2]u8 = @splat("\\1".*);
+    const repeated: [8192][2]u8 = @splat("λ".*);
+    const text = std.mem.asBytes(&repeated);
+    const large = "#1,#17s/(λ+)/" ++ std.mem.asBytes(&copies) ++ "/\n#17,#18c/";
+    for ([_]struct { body: Str, edits: Str, expected: Str, start: usize }{
+        .{ .body = "qx" ++ text[0..30] ++ "y", .edits = "#1,#2c/α/\n#17,#18c/β/", .expected = "pqα" ++ text[0..30] ++ "β", .start = 2 },
+        .{ .body = "qx" ++ text[0..32] ++ "y", .edits = "#1,#2c/α/\n#18,#19c/β/", .expected = "pqα" ++ text[0..32] ++ "β", .start = 2 + 17 * "λ".len },
+        .{ .body = "q" ++ text[0..32] ++ "y", .edits = large ++ "βββββ/", .expected = "pq" ++ text ++ "βββββ", .start = 2 },
+        .{ .body = "q" ++ text[0..32] ++ "y", .edits = large ++ "ββββββ/", .expected = "pq" ++ text ++ "ββββββ", .start = 2 + 8192 * "λ".len },
+    }) |case| {
+        var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+        defer h.deinit();
+        var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+        const w = try h.create(path);
+        try w.doc.body.appendSlice(h.a, case.body);
+        const cmd = try std.mem.concat(h.a, u8, &.{ ",{#0r prefix\n", case.edits, "\n}" });
+        defer h.a.free(cmd);
+        try v.editCommand(w, cmd);
+        try t.expectEqualStrings(case.expected, w.doc.body.items);
+        try t.expectEqual(Range{ .start = case.start, .end = case.expected.len }, w.dot);
+        try w.history(&h, false);
+        try t.expectEqualStrings(case.body, w.doc.body.items);
+    }
+}
+
 test "Acme Edit merges nearby replacements before overlapping edits and rolls back failed groups" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
