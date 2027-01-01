@@ -492,15 +492,17 @@ def chords(screen, cwd):
     check([x for x in range(17, 220) if im.color(x, 1) == "cccccc"] == list(range(80, 152)),
           "Drag did not start inside the word")
     # Cut "one" out of the transcript, then paste it twice in the input.
-    screen.move(17, 7)
-    screen.button(1, True)
+    # wselect keeps the chord even when the drag reaches the scrollbar.
     screen.move(44, 7)
+    screen.button(1, True)
+    screen.move(7, 7)
     screen.button(2, True)
     screen.button(2, False)
     screen.button(1, False)
     screen.move(17, 22)
     screen.button(1, True)
     for i in range(2):
+        screen.move(7 if i == 0 else 17, 22)
         screen.button(3, True)
         screen.button(3, False)
         im = screen.snapshot(f"paste-{i}")
