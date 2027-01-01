@@ -498,11 +498,61 @@ pub const Machine = struct {
         try m.push(.{ .text = &.{ @intCast(n), 0 } });
     }
 
+    // dscale puts the original divisor or dividend back when it is
+    // zero, preserving both the scale and any explicit zero digit.
+    fn divide(m: *Machine, a: Allocator, op: u8) !void {
+        if (m.stack.items.len < 2) return error.Empty;
+        const rhs = try (try m.top()).num(a);
+        if (rhs.mantissa.eqlZero()) {
+            var dividend = m.stack.orderedRemove(m.stack.items.len - 2);
+            m.release(&dividend);
+            return error.DivZero;
+        }
+        var divisor = m.stack.pop().?;
+        defer m.release(&divisor);
+        const lhs = try (try m.top()).num(a);
+        if (lhs.mantissa.eqlZero()) return;
+        // Keep both operands' limbs alive until the calculation completes.
+        const result = try lhs.binary(a, op, rhs, m.scale);
+        var dividend = m.stack.pop().?;
+        m.release(&dividend);
+        try m.push(.{ .number = result });
+    }
+
+    fn raise(m: *Machine, a: Allocator) !void {
+        const exponent = try m.pop(a);
+        // dc removes the scale before looking for the base. On underflow
+        // it restores only the remaining bytes of the exponent.
+        const fractional = switch (exponent) {
+            .number => |n| n.scale != 0,
+            .text => |s| s.len == 0 or s[s.len - 1] != 0,
+            .array => return error.ExpectedNumber,
+        };
+        if (fractional) return error.FractionalExponent;
+        if (m.stack.items.len == 0) {
+            const block = try valueBlock(a, exponent);
+            try m.push(.{ .text = block[0 .. block.len - 1] });
+            return error.Empty;
+        }
+        var exp = try exponent.num(a);
+        const negative = !exp.mantissa.isPositive();
+        exp.mantissa.abs();
+        const base = try (try m.pop(a)).num(a);
+        const power = try base.binary(a, '^', exp, m.scale);
+        // For negative powers dc goes through the ordinary division path,
+        // leaving the truncated power on the stack if it became zero.
+        if (negative) try m.integer(a, 1);
+        try m.push(.{ .number = power });
+        if (negative) try m.divide(a, '/');
+    }
+
     fn command(m: *Machine, a: Allocator, in: *const Input, cmd: u8) anyerror!void {
         switch (cmd) {
             ' ', '\n' => {},
             '0'...'9', 'A'...'F', '.', '_' => try m.number(a, in, cmd),
-            '+', '-', '*', '/', '%', '^' => {
+            '/', '%' => try m.divide(a, cmd),
+            '^' => try m.raise(a),
+            '+', '-', '*' => {
                 // subt negates the top operand before testing for a second.
                 if (cmd == '-' and m.stack.items.len == 1) {
                     var n = try (try m.pop(a)).num(a);
@@ -511,11 +561,7 @@ pub const Machine = struct {
                     return error.Empty;
                 }
                 const pair_ = try m.pair(a);
-                const result = pair_[0].binary(a, cmd, pair_[1], m.scale) catch |err| {
-                    if (err == error.FractionalExponent) try m.push(.{ .number = pair_[0] });
-                    if (err == error.DivZero) try m.push(.{ .number = pair_[1] });
-                    return err;
-                };
+                const result = try pair_[0].binary(a, cmd, pair_[1], m.scale);
                 try m.push(.{ .number = result });
             },
             'v' => {
@@ -524,7 +570,10 @@ pub const Machine = struct {
             },
             'z', 'X', 'Z' => try m.measure(a, cmd),
             'k', 'o', 'i' => {
-                const n = try m.popInt(a);
+                const n = m.popInt(a) catch |err| {
+                    if (cmd == 'k' and err == error.TargetTooSmall) return m.out.writeAll("scale too big\n");
+                    return err;
+                };
                 if (cmd == 'k') {
                     if (n < 0 or n > 99) return m.out.writeAll("scale too big\n");
                     m.scale = @intCast(n);
@@ -792,4 +841,17 @@ test "dc digit counts retain signed block widths and square roots preserve zero 
     defer m.deinit();
     try m.execute(&in, null);
     try std.testing.expectEqualStrings("1\n1\n1\n0\n2\n4\n4\n4\n1\n1\n1\n-1\n0\n", out.written());
+}
+
+test "dc strips exponent scales before underflow and keeps zero division blocks" {
+    const gpa = std.testing.allocator;
+    var in = Io.Reader.fixed("3^fc 1234^fc 0^fc 3.0^fc 3 1.5^fc 4k0.00 3/Xpc 0 3%Xpc 0Z 3/Zpc .01 _3^Xpc 0.0 _2^Xpc 9999999999999999999999999k Kp\n");
+    var out = Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var m = Machine{ .io = std.testing.io, .env = &std.process.Environ.Map.init(gpa), .gpa = gpa, .stdin = &in, .out = &out.writer };
+    defer m.deinit();
+    try m.execute(&in, null);
+    try std.testing.expectEqualStrings("stack empty\n0\nstack empty\n.000000000034\nstack empty\n0\n" ++
+        "exp not an integer\nempty stack\nexp not an integer\n3\n2\n0\n1\n" ++
+        "divide by 0\n4\ndivide by 0\n2\nscale too big\n4\n", out.written());
 }

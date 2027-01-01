@@ -118,3 +118,20 @@ script += b"".join(f"{scale}k 0vXpc 0.0vXpc 0.000vXpc 1.2 1.2-vXpc\n".encode()
                    for scale in (0, 1, 3, 10, 99))
 assert result(reference, script) == result(candidate, script)
 print("dc matched repeated digit counts and zero root scales")
+
+# ^ checks the scale before requesting its second operand. Division
+# preserves an existing zero block, including a failed reciprocal.
+script = b"".join(v + b"^fc\n" for v in
+                  (b"", b"0", b"1", b"1234", b"_1", b"_111", b"1.0",
+                   b"2 1.2", b"[abc]", b"[abc] 2.3", b"7 12 10000"))
+for scale in (0, 1, 3, 5, 10):
+    script += f"{scale}k\n".encode()
+    for zero in (b"0", b"0.0", b"0.000", b"0Z", b"0X"):
+        for op in (b"/", b"%"):
+            script += zero + b" 3.0" + op + b"dXp c\n"
+            script += b"1 " + zero + op + b"dZp c\n"
+    for base in (b"0", b"0.00", b".01", b"2", b"_2"):
+        script += base + b" _3^dpXp c\n"
+script += b"9999999999999999999999999k Kp\n"
+assert result(reference, script) == result(candidate, script)
+print("dc matched exponent underflow, division by zero and scale recovery")
