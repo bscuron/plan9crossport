@@ -469,7 +469,7 @@ pub const Font = struct {
         last: ?*Shared = null,
         loaded: bool = false,
         retained: bool = false,
-        fit_ascent: ?*const fn (*SubfontCache, *Shared, i32) anyerror!void = null,
+        on_attach: ?*const fn (*SubfontCache, *Shared, i32) anyerror!void = null,
 
         // _string keeps the last _getsubfont reference. _stringnwidth
         // drops it after measuring. Only the current file can be reused.
@@ -622,7 +622,7 @@ pub const Font = struct {
                             r.shared = null;
                             shared.release();
                         }
-                        if (cache.?.fit_ascent) |fit| try fit(cache.?, shared, f.ascent);
+                        if (cache.?.on_attach) |attach| try attach(cache.?, shared, f.ascent);
                         s.* = r;
                         break :blk shared.sub;
                     }

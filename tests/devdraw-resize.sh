@@ -928,6 +928,27 @@ void descriptors(void) {
         if(buildfont(nil,bad[i],"probe.font"))
             sysfatal("buildfont accepted invalid descriptor %d",i);
 }
+void scaledmetrics(void) {
+    char descriptor[]="8 6\n65 67 wrap\n";
+    char *spec=smprint("2*%s",getenv("P9_TEST_FONT"));
+    Font *f=buildfont(display,descriptor,spec);
+    Image *dst=allocimage(display,Rect(0,0,16,6),GREY8,0,DWhite);
+    uchar row[16];
+    if(!f || !dst || string(dst,Pt(4,0),display->black,ZP,f,"ABC").x!=262 ||
+       unloadimage(dst,Rect(0,0,16,1),row,sizeof row)!=sizeof row)
+        sysfatal("scaled glyph positions: %r");
+    for(int i=0;i<16;i++)
+        if(row[i]!=((i==2 || i==3 || i==10 || i==11)?0:255))sysfatal("scaled glyph bearing %d",i);
+    char *key=subfontname("wrap",spec,8);
+    Subfont *sf=lookupsubfont(display,key);
+    if(!sf || sf->info[0].width!=4 || sf->info[1].width!=0 || sf->info[2].width!=254 ||
+       sf->info[0].left!=-2 || sf->info[2].left!=2)sysfatal("scaled glyph metrics");
+    freesubfont(sf);
+    free(key);
+    free(spec);
+    freeimage(dst);
+    freefont(f);
+}
 void sharedascent(void) {
     char descriptor[]="12 5\n65 66 65 4x6.0000\n";
     char *key="2*src/font/fixed/4x6.0000";
@@ -1183,6 +1204,7 @@ void defaultsubfonts(void) {
     }
 }
 void displayformats(void) {
+    scaledmetrics();
     sharedascent();
     editedsubfont();
     directchar();
@@ -1652,6 +1674,14 @@ cp src/font/lucm/latin1.9 "$tmp/low"
 # A narrower glyph in a deeper subfont forces a cache change without
 # increasing cell width. A patterned foreground exposes batch boundaries.
 printf '4 3\n65 65 mask1\n66 66 mask2\n67 67 mask4\n68 68 mask8\n69 69 mask8b\n70 70 mask8b\n71 71 mask8\n72 72 mask8b\n73 73 mask8\n74 74 mask8.3\n75 75 mask8.3\n' >"$P9_TEST_FONT.depth"
+# Scaling a Fontchar narrows both the unsigned advance and signed bearing.
+{
+    printf '%11s %11d %11d %11d %11d ' k1 0 0 3 3
+    printf '\340\340\340'
+    printf '%11d %11d %11d ' 3 4 3
+    printf '\000\000\000\003\177\202\001\000\000\003\000\200'
+    printf '\002\000\000\003\201\377\003\000\000\000\000\000'
+} >"$tmp/wrap"
 for depth in 1 2 4 8; do
     {
         printf '%11s %11d %11d %11d %11d ' "k$depth" 0 0 3 3
