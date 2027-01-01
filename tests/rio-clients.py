@@ -113,7 +113,7 @@ def exercise(manager, stop):
                 s.button(1, False)
                 check(state(wa)[2] == 298, "Returning to press position canceled a real pull")
                 return
-            if stop in ("focus", "history", "no-prior", "dual", "dual-switch"):
+            if stop in ("chord", "focus", "history", "no-prior", "dual", "dual-switch"):
                 def focus():
                     window, revert = C.c_ulong(), C.c_int()
                     s.x.XGetInputFocus(s.display, C.byref(window), C.byref(revert))
@@ -126,6 +126,42 @@ def exercise(manager, stop):
                             s.xt.XTestFakeKeyEvent(s.display, code, down, C.c_ulong(15))
                     s.x.XSync(s.display, 0)
                     time.sleep(.25)
+                if stop == "chord":
+                    s.click(1, 170, 310)
+                    s.click(1, 600, 310)
+                    s.move(920, 300)
+                    s.button(2, True)
+                    popup = s.pointer_state()[2]
+                    check(popup, "Missing desktop menu")
+                    s.move(920, 316)
+                    s.button(1, True)
+                    s.button(2, False)
+                    check(s.pointer_state()[2] == popup, "Menu disappeared during chord")
+                    s.button(3, True)
+                    check(s.pointer_state()[2] == popup, "Button 3 replaced the canceled menu")
+                    s.move(1040, 300)
+                    s.button(3, False)
+                    s.button(1, False)
+                    check(focus() == wb and state(wa)[-1], "Chord switched desktops")
+                    s.move(920, 300)
+                    s.button(2, True)
+                    child = s.pointer_state()[2]
+                    root = C.c_ulong()
+                    geom = [C.c_int() for _ in range(6)]
+                    assert child and s.x.XGetGeometry(s.display, C.c_ulong(child), C.byref(root),
+                                                       *(C.byref(v) for v in geom))
+                    check(geom[1].value == 276, "Canceled row was forgotten")
+                    alt_tab(False)
+                    check(focus() == wb, "Alt-Tab changed focus inside the menu")
+                    s.move(1040, 300)
+                    s.button(2, False)
+                    check(focus() == wa, "Alt-Tab lost after the menu closed")
+                    menu(4)  # Hide awaits a button 3 target.
+                    alt_tab(False)
+                    check(focus() == wa, "Alt-Tab changed focus during target selection")
+                    s.click(1, 900, 120)
+                    check(focus() == wb, "Alt-Tab lost after canceling the target")
+                    return
                 if stop.startswith("dual"):
                     def click(screen, x):
                         s.x.XRootWindow.restype = C.c_ulong
@@ -251,6 +287,6 @@ def exercise(manager, stop):
                     p.wait(timeout=5)
 
 
-for action in sys.argv[2:] or ["clicks", "focus", "history", "no-prior", "dual", "dual-switch", "delete", "restart", "term", "kill"]:
+for action in sys.argv[2:] or ["chord", "clicks", "focus", "history", "no-prior", "dual", "dual-switch", "delete", "restart", "term", "kill"]:
     exercise(str(Path(sys.argv[1]).resolve()), action)
     print(action, "passed", flush=True)

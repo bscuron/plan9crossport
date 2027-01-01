@@ -164,6 +164,14 @@ hidden-window restoration passed on both managers.
   holding 3 left the menu visible. After switching to desktop two
   with the wheel, button 2 preselected the current desktop. The old
   port missed all four checks. Both managers pass the new hints probe.
+* The `chord` probe in `tests/rio-clients.py` releases button 2 on the
+  second desktop row while holding button 1. C waited for the remaining
+  buttons and remembered that row without switching desktops. Zig hid
+  the menu immediately and reopened it at y=292 instead of y=276 for
+  a press at y=300. Both now keep the same menu visible through the
+  chord and remember the row. Both also process Alt-Tab after the menu
+  closes or a Hide target selection ends. Zig previously moved focus
+  with the desktop menu still open.
 * RIO-11 did not reproduce. Pressing button 2 during a button 1
   right-edge pull and releasing it first canceled the resize in both
   builds, leaving the original 360×230 client unchanged.

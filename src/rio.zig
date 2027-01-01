@@ -85,6 +85,7 @@ const Placement = struct {
     cascade: i32 = 0,
     awaiting_class: bool = false,
 };
+const Tab = struct { reverse: bool, timestamp: u32 };
 const Manager = struct {
     placement_state: *Placement,
     history: *History,
@@ -112,6 +113,7 @@ const Manager = struct {
     terminal_hints: Drag.Hints = .{},
     restarting: bool = false,
     tabcode: u8 = 0,
+    queued_tabs: std.ArrayList(Tab) = .empty,
     fn labelFor(m: *Manager, id: u32) !Str {
         var label = try m.q.property(id, 37);
         if (label.len == 0) label = try m.q.property(id, 39);
@@ -132,7 +134,6 @@ const Manager = struct {
     }
     fn popup(m: *Manager, button: u8, p: Point) !void {
         m.menu.start(button, m.count);
-        if (button == 2) m.menu.last[0] = m.desktop;
         if (button == 3) {
             for (m.history.items()) |id| {
                 m.menu.add(m.labelFor(id) catch continue, .restore, id);
@@ -219,10 +220,8 @@ const Manager = struct {
     fn release(m: *Manager, button: u8, p: Point, child: u32, state: u16, timestamp: u32) !void {
         const shift = state & 1 != 0;
         if (m.menu.n != 0) {
-            if (button != m.menu.button) return;
-            const item = try m.menu.release(button, p.x, p.y) orelse return;
             // ButtonRelease reports the state before removing this button.
-            if (@popCount(state & 0x1f00) > 1) return;
+            const item = try m.menu.release(button, p.x, p.y, @popCount(state & 0x1f00) > 1) orelse return;
             switch (item.action) {
                 .new => m.terminal() catch |err| std.debug.print("rio: {s}\n", .{@errorName(err)}),
                 .version => {},
@@ -498,6 +497,7 @@ const Manager = struct {
                 try peer.show(c, c.desktop == desktop);
             }
             peer.desktop = desktop;
+            peer.menu.last[0] = desktop;
             try peer.property(peer.atoms.current, 6, desktop);
         }
         try m.fallback(true);
@@ -727,8 +727,14 @@ const Manager = struct {
                 try m.cancel();
                 if (deferred_client != 0) try m.manage(deferred_client, false, null);
             },
-            2 => if (m.tabcode != 0 and msg[1] == m.tabcode and X.half(msg, 28) & 8 != 0)
-                try m.shuffle(X.half(msg, 28) & 1 != 0),
+            2 => if (m.tabcode != 0 and msg[1] == m.tabcode and X.half(msg, 28) & 8 != 0) {
+                const reverse = X.half(msg, 28) & 1 != 0;
+                // C's pointer grabs wait for mouse events, leaving key
+                // presses queued until the gesture finishes.
+                if (m.menu.n != 0 or m.pending != null) {
+                    try m.queued_tabs.append(m.a, .{ .reverse = reverse, .timestamp = m.keyboard.timestamp });
+                } else try m.shuffle(reverse);
+            },
             4, 5, 6, 7 => {
                 const p = Point{ .x = X.signed(msg, 20), .y = X.signed(msg, 22) };
                 // Original devdraw forwards unused terminal buttons to the
@@ -810,6 +816,13 @@ const Manager = struct {
             },
             else => {},
         }
+        if (m.menu.n == 0 and m.pending == null and m.queued_tabs.items.len > 0) {
+            defer m.queued_tabs.clearRetainingCapacity();
+            for (m.queued_tabs.items) |tab| {
+                m.keyboard.timestamp = tab.timestamp;
+                try m.shuffle(tab.reverse);
+            }
+        }
         return null;
     }
     fn start(m: *Manager) !void {
@@ -868,6 +881,7 @@ const Screen = struct {
     fn close(screen: *Screen) void {
         screen.manager.cleanup() catch {};
         screen.manager.clients.deinit(screen.manager.a);
+        screen.manager.queued_tabs.deinit(screen.manager.a);
         screen.events.close();
         screen.queries.close();
     }
