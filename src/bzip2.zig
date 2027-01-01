@@ -185,12 +185,30 @@ pub fn decode(alloc: Allocator, in: *Io.Reader, out: *Io.Writer) !void {
     if (try b.read(32) != crc) return error.BadCrc;
 }
 
-fn process(io: Io, alloc: Allocator, path: ?Str, stdout: bool, level: u8, verbose: bool, out: *Io.Writer) !bool {
+const CommandState = struct {
+    stdout_closed: bool = false,
+    // bunzipf reports %r after decode errors, even if the last system
+    // error came from a previous named file.
+    last_error: Str = switch (@import("builtin").os.tag) {
+        .openbsd, .netbsd, .freebsd, .macos => "Undefined error: 0",
+        else => "Success",
+    },
+
+    fn createError(state: *CommandState, unpack: bool, name: Str, err: anyerror) bool {
+        state.last_error = @import("metadata.zig").errorText(err);
+        const prefix = if (unpack) "bunzip2: can't create" else "bzip2: can't open";
+        std.debug.print("{s} {s}: {s}\n", .{ prefix, name, state.last_error });
+        return false;
+    }
+};
+
+fn process(state: *CommandState, io: Io, alloc: Allocator, path: ?Str, stdout: bool, level: u8, verbose: bool, out: *Io.Writer) !bool {
     const cwd = Io.Dir.cwd();
     const unpack = level == 0;
     const src = path orelse "<stdin>";
     const file = if (path != null) cwd.openFile(io, src, .{}) catch |err| {
-        std.debug.print("{s}: can't open {s}: {s}\n", .{ if (unpack) "gunzip" else "bzip2", src, @import("metadata.zig").errorText(err) });
+        state.last_error = @import("metadata.zig").errorText(err);
+        std.debug.print("{s}: can't open {s}: {s}\n", .{ if (unpack) "gunzip" else "bzip2", src, state.last_error });
         return false;
     } else Io.File.stdin();
     defer if (path != null) file.close(io);
@@ -224,19 +242,34 @@ fn process(io: Io, alloc: Allocator, path: ?Str, stdout: bool, level: u8, verbos
             std.debug.print("bunzip2: can't overwrite {s}\n", .{src});
             return false;
         }
-        dest = try cwd.createFileAtomic(io, target, .{ .replace = true });
+        if (cwd.statFile(io, target, .{})) |existing| {
+            if (existing.kind == .directory) return state.createError(unpack, target, error.IsDir);
+        } else |_| {}
+        dest = cwd.createFileAtomic(io, target, .{ .replace = true }) catch |err| return state.createError(unpack, target, err);
         writer = dest.?.file.writerStreaming(io, &outbuf);
     }
     const output = if (dest != null) &writer.interface else out;
     if (!unpack) {
         if (verbose and path != null) std.debug.print("compressing {s} to {s}\n", .{ display, if (dest) |d| d.dest_sub_path else "<stdout>" });
+        if (path != null and stdout) {
+            // bzipf closes fd 1 after each input. A later Bflush fails
+            // without changing the compressor's success status.
+            if (state.stdout_closed) {
+                var discard = Io.Writer.Discarding.init(&outbuf);
+                try @import("bzip_encode.zig").encode(alloc, &reader.interface, &discard.writer, level);
+                std.debug.print("bzip2: error writing <stdout>: Bad file descriptor\n", .{});
+                return true;
+            }
+            state.stdout_closed = true;
+        }
         try @import("bzip_encode.zig").encode(alloc, &reader.interface, output, level);
     } else decode(alloc, &reader.interface, output) catch {
         std.debug.print("bunzip2: decompress failed\n", .{});
+        if (path != null) std.debug.print("bunzip2: can't write {s}: {s}\n", .{ if (dest) |d| d.dest_sub_path else "<stdout>", state.last_error });
         return false;
     };
     try output.flush();
-    if (dest) |*d| try d.replace(io);
+    if (dest) |*d| d.replace(io) catch |err| return state.createError(unpack, d.dest_sub_path, err);
     return true;
 }
 
@@ -254,20 +287,22 @@ pub fn run(io: Io, alloc: Allocator, unpack: bool, argv: Args, out: *Io.Writer) 
             'v' => verbose = true,
             'D' => {},
             'd' => level = 0,
-            'f' => if (level == 0) return error.Usage,
-            '1'...'9' => {
-                if (level == 0) return error.Usage;
+            'f' => {},
+            '1'...'9' => if (level != 0) {
                 level = c - '0';
             },
             else => {
-                std.debug.print("{s}\n", .{if (level == 0) "usage: bunzip2 [-cvD] [file ...]" else "usage: bzip2 [-vcD] [-1-9] [file ...]"});
+                // bunzip2's ARGBEGIN has no default case.
+                if (level == 0) continue;
+                std.debug.print("usage: bzip2 [-vcD] [-1-9] [file ...]\n", .{});
                 return 1;
             },
         };
     }
+    var state: CommandState = .{};
     var status: u8 = 0;
     for (0..@max(1, args.len)) |i| {
-        if (!try process(io, alloc, if (args.len == 0) null else args[i], stdout, level, verbose, out)) status = 1;
+        if (!try process(&state, io, alloc, if (args.len == 0) null else args[i], stdout, level, verbose, out)) status = 1;
     }
     return status;
 }
