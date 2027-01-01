@@ -218,7 +218,37 @@ fn altTab(shift: bool) void {
     keybd_event(0x12, 0x38, 2, 0);
     Sleep(150);
 }
-fn gestures(host: HWND, client: HWND) !void {
+fn pullEdge(host: HWND, pid: u32, x: i32, y: i32, to: i32) !void {
+    var area: Rect = undefined;
+    if (GetWindowRect(host, &area) == 0) return error.LostClient;
+    var after: ?HWND = null;
+    while (FindWindowExW(null, after, wide("Plan9RioFrame"), null)) |edge| {
+        after = edge;
+        var owner: u32 = 0;
+        var r: Rect = undefined;
+        _ = GetWindowThreadProcessId(edge, &owner);
+        if (owner != pid or IsWindowVisible(edge) == 0 or GetWindowRect(edge, &r) == 0) continue;
+        if (x < r.left or x >= r.right or y < r.top or y >= r.bottom) continue;
+        const press = (@as(isize, y - r.top) << 16) | (x - r.left);
+        const end = (@as(isize, y - area.top) << 16) | (to - area.left);
+        if (PostMessageW(edge, 0x201, 1, press) == 0 or PostMessageW(host, 0x200, 1, end) == 0 or PostMessageW(host, 0x202, 0, end) == 0) return error.PostFailed;
+        return;
+    }
+    return error.MissingEdge;
+}
+
+fn hiddenLabelWidth(host: HWND, pid: u32, client: HWND, title: Wide) !i32 {
+    var rc: usize = 0;
+    if (SendMessageTimeoutW(client, 0xc, 0, @bitCast(@intFromPtr(title)), 2, 3000, &rc) == 0 or rc == 0) return error.RenameFailed;
+    try menuMouse(host, 0x204, 2, 220);
+    const popup = try waitForWindow(pid, wide("Plan9RioMenu"));
+    var rect: Rect = undefined;
+    if (GetWindowRect(popup, &rect) == 0) return error.MenuMissing;
+    try menuMouse(host, 0x205, 0, 10);
+    return rect.right - rect.left;
+}
+
+fn gestures(host: HWND, client: HWND, pid: u32) !void {
     var r: Rect = undefined;
     var area: Rect = undefined;
     if (GetWindowRect(client, &r) == 0 or GetWindowRect(host, &area) == 0) return error.LostClient;
@@ -235,6 +265,15 @@ fn gestures(host: HWND, client: HWND) !void {
     const shaped = Rect{ .left = r.left + 14, .top = r.top + 14, .right = r.left + 216, .bottom = r.top + 146 };
     try expectBox(client, shaped);
     try expectFocus(client, "Reshape");
+    // Pull the left strip through the right edge. The opposite outer
+    // edge stays fixed. Pull the new right strip back across to undo.
+    const mid = shaped.top + 60;
+    const crossed = Rect{ .left = shaped.right + 8, .right = shaped.right + 154, .top = shaped.top, .bottom = shaped.bottom };
+    try pullEdge(host, pid, shaped.left - 2, mid, crossed.right + 4);
+    try expectBox(client, crossed);
+    try pullEdge(host, pid, crossed.right + 2, mid, shaped.left - 4);
+    try expectBox(client, shaped);
+    std.debug.print("crossed border pulls passed\n", .{});
     // Move starts immediately on the target press, with no intervening
     // release. The pointer must keep its offset within the window.
     if (PostMessageW(host, 0x111, 10, -1) == 0) return error.PostFailed;
@@ -296,7 +335,7 @@ pub fn main(init: std.process.Init) !void {
     if (IsWindowVisible(first) == 0 or IsWindowVisible(second) == 0) return error.MenuSwitchedDesktop;
     var tiled: Rect = undefined;
     if (GetWindowRect(first, &tiled) == 0) return error.LostClient;
-    try gestures(w, first);
+    try gestures(w, first, GetProcessId(rio.id.?));
     var moved: Rect = undefined;
     if (GetWindowRect(first, &moved) == 0) return error.LostClient;
     try send(w, 8);
@@ -350,6 +389,12 @@ pub fn main(init: std.process.Init) !void {
     try visible(first, second, 0);
     try expectBox(second, on_second);
     try expectBox(first, tiled);
+    const manager_pid = GetProcessId(rio.id.?);
+    const short = try hiddenLabelWidth(w, manager_pid, second, wide("x:discard this part"));
+    const empty = try hiddenLabelWidth(w, manager_pid, second, wide(":discard this part"));
+    const renamed = try hiddenLabelWidth(w, manager_pid, second, title);
+    if (short != empty or renamed <= short) return error.HiddenLabel;
+    std.debug.print("hidden window renames passed\n", .{});
     // Restart again with a hidden client. A switch back must show
     // only the independent window until the explicit Restore.
     try send(w, 8);
@@ -478,6 +523,12 @@ pub fn main(init: std.process.Init) !void {
     const blit_pid = GetProcessId(blit.id.?);
     const host = try manager(blit_pid);
     const edge = try waitForWindow(blit_pid, wide("Plan9RioFrame"));
+    // attach creates the strips before restoring the maximized client.
+    // A visible strip means the manager has reached syncFrame.
+    for (0..100) |_| {
+        if (IsWindowVisible(edge) != 0) break;
+        Sleep(50);
+    } else return error.MissingEdge;
     var rect: Rect = undefined;
     if (GetWindowRect(edge, &rect) == 0 or (rect.right - rect.left != 3 and rect.bottom - rect.top != 3)) return error.WrongBlitBorder;
     if (IsZoomed(first) != 0 or GetWindowLongW(first, -16) & 0xc40000 != 0x40000) return error.CustomFrameLost;
