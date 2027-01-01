@@ -152,6 +152,13 @@ reference was plan9port at `5eb5c9fa`.
   257 in Zig. Both now use the logical client origin at x=380 even
   though xwininfo reports 381. Native window moves in Zig can still
   produce a separate server ConfigureNotify.
+* The `remap-hints` case changes WM_NORMAL_HINTS while a window is
+  withdrawn. On remap, C retained the original minimum and used the
+  new increments and maximum. Corner pulls produced 100×60, 220×132
+  and 315×198 at (220,170). Zig had used the new minimum of 150×90
+  and kept the remap offset of one pixel after resizing. Both managers
+  now agree. The `PlacedTerm` case also checks that remapping keeps
+  the terminal minimum and does not repeat the initial notification.
 * The `reshape` probe in `tests/rio-hints.py` picks a client by
   pressing on one child control, crossing another window and releasing
   on a second control of the original client. Both managers already

@@ -350,6 +350,18 @@ def exercise(manager, kind=None):
                     assert dimensions(w) == ([245, 150, 240, 150], True), dimensions(w)
                     s.drag(1, 487, 302, -138, -98)
                     assert dimensions(w) == ([245, 150, 100, 50], True), dimensions(w)
+                    # Remapping preserves the terminal minimum without
+                    # repeating the initial synthetic ConfigureNotify.
+                    s.x.XWithdrawWindow(s.display, int(w, 0), 0)
+                    s.x.XSync(s.display, 0)
+                    time.sleep(.3)
+                    s.x.XMapWindow(s.display, int(w, 0))
+                    s.x.XSync(s.display, 0)
+                    time.sleep(.3)
+                    assert dimensions(w) == ([244, 149, 100, 50], True), dimensions(w)
+                    s.drag(1, 346, 201, -30, -15)
+                    assert dimensions(w) == ([244, 149, 100, 50], True), dimensions(w)
+                    assert (cwd / "config").read_text().splitlines() == ["245 150 240 150 1 1"]
                 elif kind == "App":
                     assert dimensions(w) == ([245, 150, 240, 150], True)
                 else:
@@ -542,6 +554,29 @@ def exercise(manager, kind=None):
                 pick()
                 s.drag(3, 540, 600, -115, -341)
                 assert dimensions(a) == ([436, 356, 100, 240], True), dimensions(a)
+                return
+            if kind == "remap-hints":
+                a = probe("limited", 220, 170)
+                w = int(a, 0)
+                x, d = s.x, s.display
+                x.XWithdrawWindow(d, w, 0)
+                x.XSync(d, 0)
+                time.sleep(.3)
+                assert not dimensions(a)[1]
+                hints = (C.c_ulong * 18)(16 | 32 | 64, 0, 0, 0, 0, 150, 90, 315, 198, 30, 24)
+                x.XChangeProperty(d, w, 40, 41, 32, 0, hints, 18)
+                x.XMapWindow(d, w)
+                x.XSync(d, 0)
+                time.sleep(.4)
+                assert dimensions(a) == ([219, 169, 240, 150], True), dimensions(a)
+                # Keep the original 100x60 minimum and grid origin, but
+                # use the new 30x24 increments and 315x198 maximum.
+                for end_x, end_y, expected in ((275, 202, [100, 60]), (473, 322, [220, 132]),
+                                               (633, 425, [315, 198])):
+                    (left, top, width, height), _ = dimensions(a)
+                    sx, sy = left + width + 2, top + height + 2
+                    s.drag(1, sx, sy, end_x - sx, end_y - sy)
+                    assert dimensions(a) == ([220, 170, *expected], True), dimensions(a)
                 return
             if kind == "reshape":
                 a = probe("limited", 250, 180)
@@ -782,5 +817,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("move", "aspect", "ChordTerm", "AbortTerm", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("move", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)

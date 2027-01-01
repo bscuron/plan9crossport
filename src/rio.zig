@@ -40,6 +40,14 @@ const Client = struct {
     // unhidec diagnostics even if DestroyNotify has invalidated the ID.
     desktop_label: [401]u8 = @splat(0),
     class_label: [401]u8,
+    fn updatedHints(c: *const Client, normal: Str) Drag.Hints {
+        // event.c refreshes the increments and maximum, but manage.c
+        // sets the minimum and terminal mode once, even across remaps.
+        var next = Drag.Hints.parse(normal);
+        next.min = c.hints.min;
+        next.terminal = c.hints.terminal;
+        return next;
+    }
     fn returnToRoot(c: *const Client, w: *Window) !void {
         const xy = (@as(u32, @bitCast(c.origin.x)) & 0xffff) | (@as(u32, @bitCast(c.origin.y)) << 16);
         try w.request(7, 0, &.{ c.id, w.root, xy }, "");
@@ -340,11 +348,14 @@ const Manager = struct {
             };
             // A queued UnmapNotify can withdraw the client before the
             // server reports this configure. Keep the completed gesture.
-            m.clients.items[i].origin = .{ .x = r.x + drag.border, .y = r.y + drag.border };
-            // Translate the logical frame back to native window coordinates.
-            r.x += m.clients.items[i].client_offset;
-            r.y += m.clients.items[i].client_offset;
-            if (drag.original == null and m.clients.items[i].outer == null) {
+            const c = &m.clients.items[i];
+            c.origin = .{ .x = r.x + drag.border, .y = r.y + drag.border };
+            // A resize returns a remapped child from BORDER-1 to BORDER.
+            // A move alone leaves it in its original place in the frame.
+            if (!same_size) c.client_offset = @intFromBool(c.frame_border);
+            r.x += c.client_offset;
+            r.y += c.client_offset;
+            if (drag.original == null and c.outer == null) {
                 // Restore the native border in the same ConfigureWindow.
                 try m.w.request(12, 0, &.{ id, 31, @bitCast(r.x), @bitCast(r.y), @intCast(r.width), @intCast(r.height), @intCast(drag.border) }, "");
             } else if (!unchanged) try r.configure(m.w, id);
@@ -655,7 +666,7 @@ const Manager = struct {
         const class = if (prior == null) try m.stringProperty(id, 67) else "";
         // New starts the command first. Only the next terminal-class
         // window waits for a sweep. Other programs map normally.
-        var resize = if (placement != null) m.terminal_hints else Drag.Hints.parse(normal);
+        var resize = if (prior) |c| c.updatedHints(normal) else if (placement != null) m.terminal_hints else Drag.Hints.parse(normal);
         if (prior == null and !already and placement == null and m.placement_state.awaiting_class) {
             if (std.mem.cutScalar(u8, class, 0)) |pair| {
                 m.placement_state.awaiting_class = false;
@@ -739,7 +750,7 @@ const Manager = struct {
                 try m.w.request(12, 0, &.{ id, 64, 0 }, "");
             }
         }
-        if (resize.terminal) {
+        if (prior == null and resize.terminal) {
             const rect = placement orelse X.Rect{ .x = x - frame, .y = y - frame, .width = X.half(&g, 16), .height = X.half(&g, 18) };
             try m.sendConfig(id, rect, frame);
         }
@@ -1008,12 +1019,8 @@ const Manager = struct {
             28 => if (id == 40) {
                 const window = X.word(msg, 4);
                 if (m.find(window)) |i| {
-                    // event.c refreshes size flags but leaves the grid origin
-                    // (min_dx, min_dy) established by manage.c unchanged.
                     const c = &m.clients.items[i];
-                    var next = Drag.Hints.parse(try m.hint(window, 40, 41, 18));
-                    next.min = c.hints.min;
-                    next.terminal = c.hints.terminal;
+                    const next = c.updatedHints(try m.hint(window, 40, 41, 18));
                     if (grabbed) c.pending_hints = next else c.hints = next;
                 }
             } else if (id == 37 or id == 39) {
