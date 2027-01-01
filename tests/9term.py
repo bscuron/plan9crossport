@@ -497,6 +497,20 @@ def chords(screen, cwd):
         selected = [x for x in range(17, 220) if im.color(x, 1) == "cccccc"]
         check(selected == (list(range(53, 143)) if offset else []), "Double click ignored caret motion")
         time.sleep(.3)
+    # The first motion starts frselect at the press point. If released
+    # immediately, only a click on the word's first rune retries expansion.
+    for x, delay, expected in ((80, 40, []), (53, 40, list(range(53, 143))), (53, 650, [])):
+        screen.move(x, 7)
+        for down in (1, 0, 1):
+            screen.xt.XTestFakeButtonEvent(screen.display, 1, down, C.c_ulong(40))
+        screen.xt.XTestFakeMotionEvent(screen.display, 0, 125, 7, C.c_ulong(40))
+        screen.xt.XTestFakeButtonEvent(screen.display, 1, 0, C.c_ulong(delay))
+        screen.x.XSync(screen.display, 0)
+        time.sleep(.2)
+        im = screen.snapshot(f"drag-start-{x}-{delay}")
+        check([i for i in range(17, 220) if im.color(i, 1) == "cccccc"] == expected,
+              "Double-click drag began at the threshold motion")
+        time.sleep(.4)
     # Drag after double-clicking the middle of "watermelon".
     screen.move(80, 7)
     for down in (1, 0, 1):

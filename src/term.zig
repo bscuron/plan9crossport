@@ -605,23 +605,39 @@ const Selection = struct {
             // incoming output may have moved it since the first click.
             s.expanded = t.anchor == t.end and at == t.cursor and
                 s.released != null and time -% s.released.? < 500;
-            s.released = null;
-            if (s.expanded) t.doubleClick(at) else {
+            if (s.expanded) {
+                t.doubleClick(at);
+                // Only a drag starting at the expanded q0 can retry
+                // the double-click on release.
+                if (t.anchor != at) s.released = null;
+            } else {
+                s.released = null;
                 t.anchor = at;
                 t.end = at;
             }
         } else {
             const start = s.start orelse return;
             if (s.expanded and @abs(pos.x - start.x) < 3 and @abs(pos.y - start.y) < 3) return;
-            if (s.expanded) t.anchor = @min(s.clicked, t.len());
-            s.expanded = false;
-            t.end = at;
+            if (s.expanded) {
+                // wselect resets the threshold event to the original
+                // press before frselect starts reading drag positions.
+                s.expanded = false;
+                t.anchor = @min(s.clicked, t.len());
+                t.end = t.anchor;
+            } else t.end = at;
         }
         t.cursor = t.end;
     }
     fn release(s: *Selection, t: *Text, time: u32) void {
         if (s.start == null) return;
-        s.released = if (!s.expanded and t.anchor == t.end) time else null;
+        if (s.expanded or t.anchor != t.end) {
+            s.released = null;
+        } else if (s.released != null and time -% s.released.? < 500) {
+            s.released = null;
+            t.doubleClick(t.anchor);
+            t.cursor = t.end;
+        } else s.released = time;
+        s.expanded = false;
         s.start = null;
         s.outside = null;
     }
@@ -1365,6 +1381,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     continue;
                 }
                 if (buttons == 0) {
+                    if (selection.start != null and selection.released != null) dirty = true;
                     selection.release(&text, m.time);
                     chord = .none;
                     continue;
@@ -1385,8 +1402,9 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     if (pressed & 8 != 0) text.back_lines = step else text.top +|= step;
                 } else if (buttons & 1 != 0) {
                     if (dirty) try grid.layout(&text);
+                    const expanding = selection.expanded;
                     selection.update(&text, grid.hit(&text, pos), pos, m.time, pressed & 1 != 0);
-                    selection.track(&grid, pos);
+                    if (!expanding and !selection.expanded) selection.track(&grid, pos);
                 } else if (pressed & 2 != 0) {
                     menu = try Menu.open(screen, &font, pos, last, editor.cook, editor.scroll);
                     win.warp(menu.?.center());
