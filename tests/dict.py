@@ -414,3 +414,36 @@ with tempfile.TemporaryDirectory() as tmp:
         (root / "slang").write_bytes(first + b"me end\n")
         for cmd in ("#0p", "#0r", "#0h"):
             compare("slang", "-D", "-c", cmd)
+
+    # An unclosed pronunciation inhibits output until a closing tag or
+    # headword command clears it, even across records and raw commands.
+    second = b">H<two>X< hidden >bad< >]< after >bad<\n"
+    for first in (b">H<one>X< first >[<hidden\n", b">H<one>X< >{<hidden>bad<\n",
+                  b">H<one>X< >[<first >[<second>]< next\n"):
+        (root / "fe").write_bytes(first + second + b">H<end>X<\n")
+        (root / "feindex").write_text(f"one\t0\ntwo\t{len(first)}\n")
+        compare("fe", "-D", "-c", "/.*/P")
+        compare("fe", "-D", stdin=b"#0p\n.+r\n.p\n#0p\n.+h\n.r\n")
+        compare("fe", "-D", stdin=b"#0p\n.+h\n#0p\n#0++h\n")
+
+    # Reading again after a failed seek can crash the C reader. Check
+    # that an empty headword resets inhibition and the port can recover.
+    first = b">H<one>X< >[<hidden\n"
+    (root / "fe").write_bytes(first + second + b">H<end>X<\n")
+    for command in ([nine, "dict"], [nine.with_name("dict")]):
+        result = run(command, "-d", "fe", stdin=b"#0p\n#0++h\n#0r\n")
+        assert result == (0, b"*one.   **" + first + b"\n*", b"dict: couldn't seek to entry\n"), result
+
+    # The tagged Collins reader consumes the final byte without adding
+    # it to an unfinished tag. Diagnostic text uses a 1000-byte buffer.
+    for tail in (b">ac", b">bad", b">[", b">" + b"z" * 1003 + b"<rest"):
+        (root / "fe").write_bytes(b">H<one>X< a" + tail + b"\n>H<end>X<\n")
+        compare("fe", "-D", "-c", "#0p")
+
+    # German unknown numeric symbols use lib9 string formatting before
+    # the escape is emitted one byte at a time.
+    unknown = (b"\xff", b"\x80x", b"\xa0\xe1", b"\x80", "é".encode(), b"\0")
+    (root / "ge").write_bytes(b"\x05h\x06test" + b" ".join(
+        b"\xba" + name + b"\xba" for name in unknown) + b" end\r")
+    for cmd in ("#0h", "#0p", "#0r"):
+        compare("ge", "-c", cmd)

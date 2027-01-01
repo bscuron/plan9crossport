@@ -99,9 +99,9 @@ const OedTag = struct {
     }
 };
 
-// Both getspec functions test for the end of the record before storing
+// Collins gettag and both getspec functions check for EOF before storing
 // each byte. Webster's tag reader also reads an initial byte separately.
-fn takeName(text: *Str, end: u8) Str {
+pub fn takeName(text: *Str, end: u8) Str {
     const first: usize = @intFromBool(end == '>' and text.len != 0);
     const limit = first + 999;
     const prefix = text.*[0..@min(text.len, limit)];
@@ -109,6 +109,15 @@ fn takeName(text: *Str, end: u8) Str {
     const truncated = n == text.len and n > first;
     text.* = text.*[n + @as(usize, @intFromBool(n != prefix.len)) ..];
     return std.mem.sliceTo(prefix[0 .. n - @intFromBool(truncated)], 0);
+}
+
+pub fn report(program: Str, offset: ?usize, size: usize, kind: Str, value: Str) void {
+    const off = offset orelse return;
+    // utils.c formats into a 1000-byte buffer including the final NUL.
+    var buf: [999]u8 = undefined;
+    var message = std.Io.Writer.fixed(&buf);
+    message.print("{s} {d} {d} {f}", .{ kind, off, size, utf.fmtString(value) }) catch {};
+    std.debug.print("{s}: {f}\n", .{ program, utf.fmtString(message.buffered()) });
 }
 
 const State = struct {
@@ -123,12 +132,7 @@ const State = struct {
     size: usize,
 
     fn diagnostic(s: *State, kind: Str, value: Str) void {
-        const off = s.offset orelse return;
-        // utils.c formats into a 1000-byte buffer including the final NUL.
-        var buf: [999]u8 = undefined;
-        var message = std.Io.Writer.fixed(&buf);
-        message.print("{s} {d} {d} {f}", .{ kind, off, s.size, utf.fmtString(value) }) catch {};
-        std.debug.print("{s}: {f}\n", .{ s.program, utf.fmtString(message.buffered()) });
+        report(s.program, s.offset, s.size, kind, value);
     }
 
     fn flush(s: *State, p: anytype) !void {
@@ -273,7 +277,6 @@ pub fn print(p: anytype, entry: Str, cmd: u8, webster: bool) !void {
         for (entry) |b| try p.byte(b);
         return;
     }
-    var local: OedValues = @splat("");
     const head = cmd == 'h';
     var s = State{ .program = p.program, .webster = webster, .hidden = head, .offset = p.debug_offset, .size = entry.len };
     var text = entry;
@@ -291,7 +294,7 @@ pub fn print(p: anytype, entry: Str, cmd: u8, webster: bool) !void {
                 s.pending = r;
             } else if (webster) {
                 try s.websterTag(p, takeName(&text, '>'), head);
-            } else try s.tag(p, &text, p.oed_values orelse &local, head);
+            } else try s.tag(p, &text, &p.state.oed_values, head);
         }
     }
     // The C printer relies on the closing tag to flush the last character.
