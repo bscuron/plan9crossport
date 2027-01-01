@@ -76,7 +76,7 @@ def exercise(case):
             create("C")
             return first, create("D", mapped=False)
 
-        if case in ("startup-late", "startup-forget"):
+        if case in ("startup-late", "startup-forget", "startup-raise", "startup-lower"):
             first, last = delayed()
         elif startup:
             create("A")
@@ -85,6 +85,28 @@ def exercise(case):
         rio = sp.Popen([str(Path(sys.argv[1]).resolve()), "-virtuals", "2", "-term", "true"], cwd=cwd, env=env)
         try:
             time.sleep(.8)
+            if case in ("startup-raise", "startup-lower"):
+                # A leaves the root before its first map, then returns
+                # with a fresh position. D never maps at all.
+                check("startup", "-", "BC")
+                x.XReparentWindow(d, first, last, 0, 0)
+                check("inside D", "-", "BC")
+                x.XReparentWindow(d, first, x.XRootWindow(d, 0), 100, 100)
+                x.XDestroyWindow(d, last)
+                del names[last]
+                check("returned", "-", "BC")
+                create("E")
+                change = x.XRaiseWindow if case == "startup-raise" else x.XLowerWindow
+                change(d, first)
+                check("configure before map", "E", "BCE")
+                x.XMapWindow(d, first)
+                check("mapped", "A", "ABCE")
+                for expected in ("CEAC" if case == "startup-raise" else "CAEC"):
+                    tab()
+                    check("forward", expected, "ABCE")
+                assert rio.poll() is None
+                print(case, "passed", flush=True)
+                return
             if case in ("startup-late", "startup-forget", "late-map"):
                 if not startup:
                     first, last = delayed()
@@ -276,7 +298,7 @@ def exercise(case):
 
 
 for case in sys.argv[2:] or ("before", "after", "owner-destroy", "dual", "sweep", "terminal", "desktop", "hide",
-                              "startup-late", "startup-forget", "late-map",
+                              "startup-late", "startup-forget", "startup-raise", "startup-lower", "late-map",
                               "startup-0", "startup-1", "startup-2", "startup-3", "startup-dual",
                               "owner-remap-0", "owner-remap-1", "owner-remap-2", "owner-remap-3",
                               "menu-unmap", "menu-withdraw", "sweep-unmap", "sweep-withdraw"):

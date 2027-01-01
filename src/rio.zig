@@ -935,6 +935,9 @@ const Manager = struct {
         } else {
             try m.register(id);
             m.registered.getPtr(id).?.border = frame;
+            // configurereq calls top() for Above before checking for
+            // a frame. An unmapped client changes order without focus.
+            if (raise) m.keyboard.top(id);
         }
         mask = (mask & 15) | 16;
         if (raise and m.find(id) != null) mask |= 64;
