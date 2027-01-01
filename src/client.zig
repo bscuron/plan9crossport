@@ -129,17 +129,83 @@ pub const Client = struct {
         var rest = bytes;
         while (true) {
             const data = rest[0..@min(rest.len, c.unit)];
-            const r = try c.call(.{ .kind = .Twrite, .fid = c.fid, .offset = offset.*, .data = data });
-            if (r.count > data.len) return error.InvalidLength;
-            offset.* += r.count;
-            if (r.count != data.len) return error.ShortWrite;
-            rest = rest[data.len..];
+            const n = try c.writeChunk(c.fid, offset.*, data);
+            offset.* +%= n;
+            rest = rest[n..];
             if (rest.len == 0) break;
         }
     }
-    fn stat(c: *Client) !p.Stat {
-        const r = try c.call(.{ .kind = .Tstat, .fid = c.fid });
+    fn writeChunk(c: *Client, fid: u32, offset: u64, data: Str) !usize {
+        const r = try c.call(.{ .kind = .Twrite, .fid = fid, .offset = offset, .data = data });
+        if (r.count > data.len) return error.InvalidLength;
+        if (r.count == 0 and data.len != 0) return error.ShortWrite;
+        return r.count;
+    }
+    pub fn file(c: *Client) File {
+        return .{ .client = c, .fid = c.fid };
+    }
+    pub fn stat(c: *Client) !p.Stat {
+        return c.file().stat();
+    }
+};
+
+/// A cursor for an already-open fid. The caller owns the fid and serializes
+/// access to the client. Positioned operations leave the cursor unchanged.
+pub const File = struct {
+    client: *Client,
+    fid: u32,
+    offset: i64 = 0,
+
+    pub fn stat(f: File) !p.Stat {
+        const r = try f.client.call(.{ .kind = .Tstat, .fid = f.fid });
         return p.Stat.decode(r.stat);
+    }
+    pub fn seek(f: *File, delta: i64, base: @import("bio.zig").Whence) !i64 {
+        const origin: i128 = switch (base) {
+            .start => 0,
+            .current => f.offset,
+            .end => (try f.stat()).length,
+        };
+        const pos = origin + delta;
+        // fsseek only checks negative positions for relative seeks.
+        if (pos > std.math.maxInt(i64) or (base != .start and pos < 0)) return error.InvalidOffset;
+        f.offset = @intCast(pos);
+        return f.offset;
+    }
+    pub fn pread(f: File, buf: []u8, offset: u64) !usize {
+        const count: u32 = @intCast(@min(buf.len, f.client.limit - 24));
+        const r = try f.client.call(.{ .kind = .Tread, .fid = f.fid, .offset = offset, .count = count });
+        const n = @min(count, r.data.len);
+        @memcpy(buf[0..n], r.data[0..n]);
+        return n;
+    }
+    pub fn read(f: *File, buf: []u8) !usize {
+        const n = try f.pread(buf, @bitCast(f.offset));
+        f.offset +%= @intCast(n);
+        return n;
+    }
+    pub fn readn(f: *File, buf: []u8) !usize {
+        var total: usize = 0;
+        while (total < buf.len) {
+            const n = f.read(buf[total..]) catch |err| return if (total == 0) err else total;
+            if (n == 0) break;
+            total += n;
+        }
+        return total;
+    }
+    pub fn pwrite(f: File, data: Str, offset: u64) !usize {
+        var total: usize = 0;
+        while (true) {
+            const chunk = data[total..][0..@min(data.len - total, f.client.limit - 24)];
+            const n = f.client.writeChunk(f.fid, offset +% total, chunk) catch |err| return if (total == 0) err else total;
+            total += n;
+            if (total == data.len) return total;
+        }
+    }
+    pub fn write(f: *File, data: Str) !usize {
+        const n = try f.pwrite(data, @bitCast(f.offset));
+        f.offset +%= @intCast(n);
+        return n;
     }
 };
 
@@ -567,6 +633,11 @@ test "9P client and ramfs interoperate over a loopback stream" {
     try std.testing.expectEqual(5000, (try c.stat()).length);
     try std.testing.expectEqualStrings(payload[0..4096], try c.read(0));
     try std.testing.expectEqualStrings(payload[4096..], try c.read(4096));
+    var cursor = c.file();
+    try std.testing.expectEqual(4998, try cursor.seek(-2, .end));
+    var tail: [3]u8 = undefined;
+    try std.testing.expectEqual(2, try cursor.readn(&tail));
+    try std.testing.expectEqualStrings("xx", tail[0..2]);
     _ = try c.call(.{ .kind = .Tclunk, .fid = 2 });
 }
 
@@ -706,4 +777,52 @@ test "9p write -l and rdwr consume complete records past embedded NULs" {
     try t.expectEqualStrings("", (try nextLine(&input, &result, false)).?);
     try t.expectEqualStrings("end", (try nextLine(&input, &result, true)).?);
     try t.expect((try nextLine(&input, &result, true)) == null);
+}
+
+test "lib9pclient file cursor retries short transfers and preserves positional offsets" {
+    const t = std.testing;
+    var replies: [512]u8 = undefined;
+    var len: usize = 0;
+    for ([_]Msg{
+        .{ .kind = .Rread, .data = "ab" },
+        .{ .kind = .Rread, .data = "a" },
+        .{ .kind = .Rread },
+        .{ .kind = .Rread, .data = "abc" },
+        .{ .kind = .Rwrite, .count = 2 },
+        .{ .kind = .Rwrite, .count = 1 },
+        .{ .kind = .Rwrite },
+        .{ .kind = .Rwrite, .count = 4 },
+        .{ .kind = .Rerror, .ename = "full" },
+        .{ .kind = .Rread, .data = "a" },
+        .{ .kind = .Rerror, .ename = "bad" },
+        .{ .kind = .Rerror, .ename = "bad" },
+    }) |msg| len += (try msg.encode(replies[len..])).len;
+    var input = Io.Reader.fixed(replies[0..len]);
+    var requests = Io.Writer.Allocating.init(t.allocator);
+    defer requests.deinit();
+    var c = Client{ .reader = &input, .writer = &requests.writer, .limit = 28, .quiet = true };
+    var f = c.file();
+    c.fid = 3;
+    var buf: [6]u8 = undefined;
+    try t.expectEqual(3, try f.readn(&buf));
+    try t.expectEqualStrings("aba", buf[0..3]);
+    try t.expectEqual(2, try f.pread(buf[0..2], 9));
+    try t.expectEqual(3, try f.write("abc"));
+    try t.expectEqual(0, try f.write(""));
+    try t.expectError(error.InvalidOffset, f.seek(-10, .current));
+    try t.expectEqual(4, try f.pwrite("abcde", 20));
+    try t.expectEqual(6, f.offset);
+    try t.expectEqual(1, try f.readn(&buf));
+    try t.expectError(error.Remote, f.readn(&buf));
+    try t.expectEqual(7, f.offset);
+    var wire = Io.Reader.fixed(requests.written());
+    var frame: [28]u8 = undefined;
+    for ([_]u64{ 0, 2, 3, 9, 3, 5, 6, 20, 24, 6, 7, 7 }, [_]usize{ 4, 4, 3, 2, 3, 1, 0, 4, 1, 4, 4, 4 }) |off, n| {
+        const msg = try receive(&wire, &frame);
+        try t.expectEqual(2, msg.fid);
+        try t.expectEqual(off, msg.offset);
+        try t.expectEqual(n, if (msg.kind == .Tread) msg.count else msg.data.len);
+        if (off == 5) try t.expectEqualStrings("c", msg.data);
+    }
+    try t.expectEqual(0, wire.bufferedLen());
 }
