@@ -641,15 +641,29 @@ pub fn hbodypush(in: *Hio, len: u64, transfer: []const HFields) !Hio {
     return in.bodyPush(count, if (transfer.len == 0) null else transfer[0].s);
 }
 
+// Keep the diagnostic alongside the wire reply. Several distinct reasons
+// share an HTTP status, so the status alone cannot supply a log message.
+const ParserReply = struct {
+    out: *Io.Writer,
+    stamp: u32,
+    reason: ?HReason = null,
+
+    fn fail(r: *ParserReply, reason: HReason, detail: Str, connection: Str, head_only: bool) !void {
+        try failureReply(r.out, r.stamp, reason, detail, connection, head_only);
+        r.reason = reason;
+    }
+};
+
 /// Parse non-credential fields into the request arena. HTTP/0.9 has
 /// no header block. The caller supplies the domain for hostless clients.
 pub fn hparseheaders(req: *HttpReq, in: *Hio, out: *Io.Writer, stamp: u32, domain: ?Str) !HttpHead {
     var head = HttpHead{};
-    try parseHeadersInto(&head, req, in, out, stamp, domain);
+    var reply = ParserReply{ .out = out, .stamp = stamp };
+    try parseHeadersInto(&head, req, in, &reply, domain);
     return head;
 }
 
-fn parseHeadersInto(head: *HttpHead, req: *HttpReq, in: *Hio, out: *Io.Writer, stamp: u32, domain: ?Str) !void {
+fn parseHeadersInto(head: *HttpHead, req: *HttpReq, in: *Hio, reply: *ParserReply, domain: ?Str) !void {
     const a = req.arena.allocator();
     if (req.vermaj == 0) {
         head.host = if (domain) |d| try a.dupe(u8, d) else null;
@@ -661,14 +675,14 @@ fn parseHeadersInto(head: *HttpHead, req: *HttpReq, in: *Hio, out: *Io.Writer, s
     head.* = legacy_headers.parse(a, buf[req.line.len..][0..raw.len], req.isHttp11()) catch |err| switch (err) {
         error.HeaderSyntax => {
             head.closeit = true;
-            try failureReply(out, stamp, .HSyntax, "", "Connection: close\r\n", std.mem.eql(u8, req.meth, "HEAD"));
+            try reply.fail(.HSyntax, "", "Connection: close\r\n", std.mem.eql(u8, req.meth, "HEAD"));
             return error.InvalidRequest;
         },
         else => return err,
     };
     if (req.isHttp11()) {
         if (head.host == null) {
-            try failureReply(out, stamp, .HBadReq, "", if (head.closeit) "Connection: close\r\n" else "", std.mem.eql(u8, req.meth, "HEAD"));
+            try reply.fail(.HBadReq, "", if (head.closeit) "Connection: close\r\n" else "", std.mem.eql(u8, req.meth, "HEAD"));
             return error.InvalidRequest;
         }
         if (req.urihost) |host| head.host = host;
@@ -680,6 +694,10 @@ fn parseHeadersInto(head: *HttpHead, req: *HttpReq, in: *Hio, out: *Io.Writer, s
 /// Legacy libhttpd connection over borrowed streams. Request allocations
 /// and header fields live until cleanup. The streams outlive all requests.
 pub const HConnect = struct {
+    /// Client context and optional reply logger survive request cleanup.
+    /// The formatted message is borrowed only for the duration of the call.
+    private: ?*anyopaque = null,
+    replog: ?*const fn (*HConnect, Str) void = null,
     allocator: Alloc,
     hin: Hio,
     hout: Hio,
@@ -708,9 +726,21 @@ pub const HConnect = struct {
         try c.hout.xferenc(false);
     }
 
-    fn send(c: *HConnect, reply: Str) !void {
+    fn send(c: *HConnect, reply: Str, comptime format: Str, args: anytype) !void {
         _ = try c.hout.write(reply);
+        if (c.replog) |log| {
+            // As in libhttpd, log after writing and before the final flush.
+            // Logging allocation failure must not suppress an HTTP response.
+            const msg = std.fmt.allocPrint(c.allocator, format, args) catch return c.hout.flush();
+            defer c.allocator.free(msg);
+            log(c, msg);
+        }
         try c.hout.flush();
+    }
+
+    fn sendFailure(c: *HConnect, reply: Str, reason: HReason) !void {
+        const d = diagnostics[@backingInt(reason)];
+        try c.send(reply, "Reply: {s}\nReason: {s}\n", .{ d.status, d.title });
     }
 
     pub fn parseReq(c: *HConnect, stamp: u32) !void {
@@ -721,8 +751,9 @@ pub const HConnect = struct {
         c.reqtime = stamp;
         var reply = Io.Writer.Allocating.init(c.allocator);
         defer reply.deinit();
-        c.req = hparsereq(c.allocator, &c.hin, &reply.writer, stamp) catch |err| {
-            if (reply.written().len != 0) try c.send(reply.written());
+        var parsed = ParserReply{ .out = &reply.writer, .stamp = stamp };
+        c.req = parseRequest(c.allocator, &c.hin, &parsed) catch |err| {
+            if (parsed.reason) |reason| try c.sendFailure(reply.written(), reason);
             return err;
         };
     }
@@ -731,8 +762,9 @@ pub const HConnect = struct {
         const req = if (c.req) |*r| r else return error.NoRequest;
         var reply = Io.Writer.Allocating.init(c.allocator);
         defer reply.deinit();
-        parseHeadersInto(&c.head, req, &c.hin, &reply.writer, c.reqtime, c.domain) catch |err| {
-            if (reply.written().len != 0) try c.send(reply.written());
+        var parsed = ParserReply{ .out = &reply.writer, .stamp = c.reqtime };
+        parseHeadersInto(&c.head, req, &c.hin, &parsed, c.domain) catch |err| {
+            if (parsed.reason) |reason| try c.sendFailure(reply.written(), reason);
             return err;
         };
     }
@@ -761,7 +793,7 @@ pub const HConnect = struct {
         var reply = Io.Writer.Allocating.init(c.allocator);
         defer reply.deinit();
         try failureReply(&reply.writer, c.reqtime, reason, detail, c.connection(), std.mem.eql(u8, req.meth, "HEAD"));
-        try c.send(reply.written());
+        try c.sendFailure(reply.written(), reason);
     }
 
     pub fn redirected(c: *HConnect, how: Str, uri: Str) !void {
@@ -773,7 +805,7 @@ pub const HConnect = struct {
         var out = Io.Writer.Allocating.init(c.allocator);
         defer out.deinit();
         try redirectReply(&out.writer, c.reqtime, how, reply, c.connection(), std.mem.eql(u8, req.meth, "HEAD"));
-        try c.send(out.written());
+        try c.send(out.written(), "Reply: {s}\nRedirect: {s}\n", .{ how, reply.location });
     }
 
     pub fn moved(c: *HConnect, uri: Str) !void {
@@ -791,7 +823,7 @@ pub const HConnect = struct {
         try hdatefmt(&out.writer, c.reqtime);
         try out.writer.print("\r\nServer: Plan9\r\nContent-Type: text/html\r\nAllow: {s}\r\nContent-Length: {d}\r\n{s}\r\n", .{ allowed, html.len, c.connection() });
         if (!std.mem.eql(u8, req.meth, "HEAD")) try out.writer.writeAll(html);
-        try c.send(out.written());
+        try c.send(out.written(), "Reply: 405 Method Not Allowed\nReason: Method Not Allowed\n", .{});
     }
 
     pub fn requestAllocator(c: *HConnect) !Alloc {
@@ -904,11 +936,11 @@ pub const HttpReq = struct {
         return req.vermaj > 1 or (req.vermaj == 1 and req.vermin > 0);
     }
 
-    fn reject(req: *HttpReq, out: *Io.Writer, stamp: u32, reason: HReason, detail: Str) !HttpReq {
+    fn reject(req: *HttpReq, reply: *ParserReply, reason: HReason, detail: Str) !HttpReq {
         var escaped = Io.Writer.Allocating.init(req.arena.allocator());
         defer escaped.deinit();
         try escapeDiagnostic(&escaped.writer, detail);
-        try failureReply(out, stamp, reason, escaped.written(), if (req.isHttp11()) "" else keep_alive_header, std.mem.eql(u8, req.meth, "HEAD"));
+        try reply.fail(reason, escaped.written(), if (req.isHttp11()) "" else keep_alive_header, std.mem.eql(u8, req.meth, "HEAD"));
         return error.InvalidRequest;
     }
 };
@@ -953,6 +985,11 @@ fn versionNumber(rest: *Str) i32 {
 /// On a syntax failure the diagnostic is written to out before returning
 /// InvalidRequest. The Hio source controls blocking and timeouts.
 pub fn hparsereq(a: Alloc, in: *Hio, out: *Io.Writer, stamp: u32) !HttpReq {
+    var reply = ParserReply{ .out = out, .stamp = stamp };
+    return parseRequest(a, in, &reply);
+}
+
+fn parseRequest(a: Alloc, in: *Hio, reply: *ParserReply) !HttpReq {
     var buf: [Hio.size]u8 = undefined;
     const line = try hgethead(in, &buf, false);
     var req = HttpReq{ .arena = .init(a), .line = undefined };
@@ -960,26 +997,26 @@ pub fn hparsereq(a: Alloc, in: *Hio, out: *Io.Writer, stamp: u32) !HttpReq {
     const arena = req.arena.allocator();
     req.line = try arena.dupe(u8, line);
     var words = std.mem.tokenizeAny(u8, req.line, " \t\r\n");
-    req.meth = std.mem.sliceTo(words.next() orelse return req.reject(out, stamp, .HSyntax, ""), 0);
-    const raw = std.mem.sliceTo(words.next() orelse return req.reject(out, stamp, .HSyntax, ""), 0);
-    if (raw.len == 0) return req.reject(out, stamp, .HSyntax, "");
+    req.meth = std.mem.sliceTo(words.next() orelse return req.reject(reply, .HSyntax, ""), 0);
+    const raw = std.mem.sliceTo(words.next() orelse return req.reject(reply, .HSyntax, ""), 0);
+    if (raw.len == 0) return req.reject(reply, .HSyntax, "");
     if (words.next()) |word| {
         var version = std.mem.sliceTo(word, 0);
-        if (!std.mem.startsWith(u8, version, "HTTP/")) return req.reject(out, stamp, .HUnkVers, version);
+        if (!std.mem.startsWith(u8, version, "HTTP/")) return req.reject(reply, .HUnkVers, version);
         version = version[5..];
         req.vermaj = versionNumber(&version);
-        if (req.vermaj != 1 or !std.mem.startsWith(u8, version, ".")) return req.reject(out, stamp, .HUnkVers, version);
+        if (req.vermaj != 1 or !std.mem.startsWith(u8, version, ".")) return req.reject(reply, .HUnkVers, version);
         version = version[1..];
         req.vermin = versionNumber(&version);
-        if (version.len != 0) return req.reject(out, stamp, .HUnkVers, version);
-        if (words.next() != null) return req.reject(out, stamp, .HSyntax, "");
+        if (version.len != 0) return req.reject(reply, .HUnkVers, version);
+        if (words.next() != null) return req.reject(reply, .HSyntax, "");
     } else {
-        if (!std.mem.eql(u8, req.meth, "GET")) return req.reject(out, stamp, .HUnimp, req.meth);
+        if (!std.mem.eql(u8, req.meth, "GET")) return req.reject(reply, .HUnimp, req.meth);
         req.vermin = 9;
     }
     const target = splitUri(raw, req.isHttp11());
     if (req.isHttp11() and (!std.mem.startsWith(u8, target.path, "/") or std.mem.startsWith(u8, target.path, "//")))
-        return req.reject(out, stamp, .HBadReq, "");
+        return req.reject(reply, .HBadReq, "");
     if (target.host) |host| req.urihost = try std.ascii.allocLowerString(arena, host);
     if (std.mem.cutScalar(u8, target.path, '?')) |pair| {
         req.search = pair[1];
@@ -1947,4 +1984,53 @@ test "libhttpd HConnect method reply preserves arbitrary verbs and suppresses HE
     try c.parseHeaders();
     try c.unallowed("GET, HEAD");
     try t.expectEqualStrings(prefix ++ "138\r\n\r\n", out.buffered());
+}
+
+test "libhttpd replog observes the formatted reply before flush and survives cleanup" {
+    const t = std.testing;
+    const Capture = struct {
+        output: *Io.Writer,
+        buffered: bool = true,
+        calls: usize = 0,
+
+        fn log(conn: *HConnect, msg: Str) void {
+            const self: *@This() = @ptrCast(@alignCast(conn.private.?));
+            self.buffered = self.buffered and conn.hout.pos > 0;
+            self.calls += 1;
+            self.output.writeAll(msg) catch unreachable;
+        }
+    };
+    var reader = Io.Reader.fixed("HEAD /a/b HTTP/1.1\r\nHost: LOCAL\r\n\r\nGET / HTTP/1.1\r\n\r\nGET / HTTP/4.0\r\nGET /\n");
+    var buf: [4096]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var c = HConnect.init(t.allocator, &reader, &out);
+    defer c.deinit();
+    var logbuf: [1024]u8 = undefined;
+    var logs = Io.Writer.fixed(&logbuf);
+    var capture = Capture{ .output = &logs };
+    c.private = &capture;
+    c.replog = Capture.log;
+    try c.parseReq(0);
+    try c.parseHeaders();
+    try c.moved("n e%");
+    try c.redirected("302 Found", "https://other/a");
+    try c.unallowed("GET, HEAD");
+    try c.fail(.HTempFail, "private");
+    try c.cleanup();
+    try c.parseReq(0);
+    try t.expectError(error.InvalidRequest, c.parseHeaders());
+    try c.cleanup();
+    try t.expectError(error.InvalidRequest, c.parseReq(0));
+    try c.parseReq(0);
+    try c.okHeaders();
+    try c.cleanup();
+    try t.expectError(error.EndOfStream, c.parseReq(0));
+    try t.expect(capture.buffered);
+    try t.expectEqual(6, capture.calls);
+    try t.expectEqualStrings("Reply: 301 Moved Permanently\nRedirect: http://local/a/n%20e%25\n" ++
+        "Reply: 302 Found\nRedirect: https://other/a\n" ++
+        "Reply: 405 Method Not Allowed\nReason: Method Not Allowed\n" ++
+        "Reply: 500 Internal Error\nReason: Temporary Failure\n" ++
+        "Reply: 400 Bad Request\nReason: Strange Request\n" ++
+        "Reply: 501 Not Implemented\nReason: Unknown http version\n", logs.buffered());
 }
