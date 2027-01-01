@@ -4312,12 +4312,7 @@ const View = struct {
             try h.warn("{s}: {s}\n", .{ name, Host.reason(@errorName(err), &buf) });
         };
     }
-    fn sendSelection(v: *View, w: *Window) !void {
-        // Acme Send pastes into the same window at EOF.
-        const a = v.host.a;
-        const body = w.doc.body.items;
-        if (w.dot.start != w.dot.end) try v.clip.write(a, body[w.dot.start..w.dot.end]);
-        const text = try v.clip.read(a);
+    fn commandMark(v: *View) bool {
         // execute increments seq only for a selected Body. Setting dot
         // through ctl does not set seltext. Until the first sequence,
         // fileinsert still publishes edits but records no Undo deltas.
@@ -4325,7 +4320,47 @@ const View = struct {
         if (selected) |id| {
             if (v.host.get(id) != null) v.host.sequence_started = true;
         }
-        const marked = v.host.sequence_started;
+        return v.host.sequence_started;
+    }
+    const ClipboardAction = enum { snarf, cut, paste };
+    fn bodyClipboard(v: *View, w: *Window, op: ClipboardAction, command: bool) !void {
+        const where = w.dot;
+        const marked = !command or op == .snarf or v.commandMark();
+        if (op == .paste) {
+            const data = v.clip.read(v.host.a) catch |err| {
+                std.debug.print("acme: Paste: {s}\n", .{@errorName(err)});
+                return;
+            };
+            if (data.len == 0) return;
+            try v.paste(w, where, data, marked);
+            w.dot.start = where.start;
+            // exec.c paste selects the inserted text without changing
+            // seltext. A later command still uses the last B1 selection.
+            if (!command) {
+                v.lookup_owner = null;
+                v.selection_owner = w.id;
+                v.selection_tag = false;
+                v.selection_header = null;
+            }
+        } else {
+            if (where.start == where.end) return;
+            v.clip.write(v.host.a, w.doc.body.items[where.start..where.end]) catch |err| {
+                std.debug.print("acme: Snarf: {s}\n", .{@errorName(err)});
+                return;
+            };
+            if (op == .cut) {
+                if (marked) try w.replace(v.host, where, "") else try w.editFrom(v.host, where, "", v.host.event_origin);
+            }
+        }
+        try v.reveal(w);
+    }
+    fn sendSelection(v: *View, w: *Window) !void {
+        // Acme Send pastes into the same window at EOF.
+        const a = v.host.a;
+        const body = w.doc.body.items;
+        if (w.dot.start != w.dot.end) try v.clip.write(a, body[w.dot.start..w.dot.end]);
+        const text = try v.clip.read(a);
+        const marked = v.commandMark();
         try v.paste(w, .{ .start = body.len, .end = body.len }, text, marked);
         // sendx inserts the newline separately under paste's file mark.
         // Event clients distinguish it from a newline in the snarf buffer.
@@ -4394,9 +4429,12 @@ const View = struct {
             try v.addBuffer();
             return;
         }
-        if (eq(cmd, "Cut")) return v.key(24);
-        if (eq(cmd, "Snarf")) return v.key(3);
-        if (eq(cmd, "Paste")) return v.key(22);
+        if (eq(cmd, "Cut") or eq(cmd, "Snarf")) {
+            const cut = eq(cmd, "Cut");
+            if (v.tagging) return v.key(if (cut) 24 else 3);
+            return v.bodyClipboard(w, if (cut) .cut else .snarf, true);
+        }
+        if (eq(cmd, "Paste")) return v.bodyClipboard(w, .paste, true);
         if (eq(cmd, "Undo")) return v.key(26);
         if (eq(cmd, "Redo")) return v.key(25);
         if (eq(cmd, "Put")) {
@@ -6648,28 +6686,9 @@ const View = struct {
                 v.selection_tag = false;
                 v.selection_header = null;
             },
-            3, 24, 0xf100 + 'c', 0xf100 + 'x' => {
-                if (where.start == where.end) return;
-                v.clip.write(v.host.a, text[where.start..where.end]) catch |err| {
-                    std.debug.print("acme: Snarf: {s}\n", .{@errorName(err)});
-                    return;
-                };
-                if (k == 24 or k == 0xf100 + 'x') try w.replace(v.host, where, "");
-            },
-            22, 0xf100 + 'v' => {
-                const data = v.clip.read(v.host.a) catch |err| {
-                    std.debug.print("acme: Paste: {s}\n", .{@errorName(err)});
-                    return;
-                };
-                if (data.len != 0) {
-                    try v.paste(w, where, data, true);
-                    w.dot.start = where.start;
-                    v.lookup_owner = null;
-                    v.selection_owner = w.id;
-                    v.selection_tag = false;
-                    v.selection_header = null;
-                }
-            },
+            3, 0xf100 + 'c' => return v.bodyClipboard(w, .snarf, false),
+            24, 0xf100 + 'x' => return v.bodyClipboard(w, .cut, false),
+            22, 0xf100 + 'v' => return v.bodyClipboard(w, .paste, false),
             25, 26, 0xf100 + 'z', 0xf100 + 'Z' => try w.history(v.host, k == 25 or k == 0xf100 + 'Z'),
             18 => return v.requestEntry(.run, ""),
             7 => return v.requestEntry(.edit, ""),
@@ -11237,6 +11256,44 @@ test "Acme restores a Zerox as a second view of a single unsaved document" {
     try t.expectEqualStrings(peer.tag.items, second.tag.items);
     try second.replace(&restored, second.dot, "new");
     try t.expectEqualStrings("αnew", first.doc.body.items);
+}
+
+test "Acme 9P Cut and Paste start recording Undo only after a body selection or edit mark" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, 800, 400), draw.XRGB32) };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    const prefix = "Snarf Paste Undo Redo Cut\n";
+    try w.doc.body.appendSlice(a, prefix ++ "λx abc\n");
+    try w.write(&h, .addr, "#26,#28");
+    try w.control(&h, "dot=addr");
+    try w.write(&h, .event, "MX0 5\n");
+    try v.replay();
+    try w.write(&h, .addr, "#29,#32");
+    try w.control(&h, "dot=addr");
+    try w.write(&h, .event, "MX6 11\nMX12 16\n");
+    try v.replay();
+    try t.expectEqualStrings(prefix ++ "λx λx\n", w.doc.body.items);
+    try t.expectEqualStrings("λx", w.doc.body.items[w.dot.start..w.dot.end]);
+    try w.write(&h, .event, "MX22 25\nMX12 16\n");
+    try v.replay();
+    try t.expectEqualStrings(prefix ++ "λx \n", w.doc.body.items);
+    try t.expectEqual(0, w.doc.revision);
+    v.selection_owner = w.id;
+    try w.write(&h, .event, "MX6 11\nMX12 16\n");
+    try v.replay();
+    try t.expectEqualStrings(prefix ++ "λx \n", w.doc.body.items);
+    try t.expect(!w.dirty);
+    try w.write(&h, .event, "MX17 21\n");
+    try v.replay();
+    try t.expectEqualStrings(prefix ++ "λx λx\n", w.doc.body.items);
 }
 
 test "Acme Send before any body selection publishes changes without creating Undo marks" {
