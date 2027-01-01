@@ -5084,50 +5084,20 @@ const View = struct {
                 w.origin = backLines(w.doc.body.items, w.dot.start, 1);
                 return true;
             },
-            'b' => if (line.len > 1 and !std.ascii.isWhitespace(line[1])) return error.Command,
-            'f' => {},
+            'b' => {
+                if (line.len > 1 and !std.ascii.isWhitespace(line[1])) return error.Command;
+                w.doc.current = w;
+                const other = v.namedWindow(arg, true) orelse {
+                    try h.warn("Edit: no such file\"{s}\"\n", .{arg});
+                    v.edit_reported = true;
+                    return error.FileNotFound;
+                };
+                try v.editStatus(other, w);
+                v.activate(other.id);
+                return true;
+            },
             else => return false,
         }
-        if (line[0] == 'b') {
-            w.doc.current = w;
-            const other = v.namedWindow(arg, true) orelse {
-                try h.warn("Edit: no such file\"{s}\"\n", .{arg});
-                v.edit_reported = true;
-                return error.FileNotFound;
-            };
-            try v.editStatus(other, w);
-            v.activate(other.id);
-            return true;
-        }
-        // collecttoken(wordx) preserves leading blanks. A bare f prints
-        // the name, while f followed only by blanks clears it.
-        const raw = std.mem.trimStart(u8, script, " \t")[1..];
-        const token = if (std.mem.endsWith(u8, raw, "\n")) raw[0 .. raw.len - 1] else raw;
-        if (std.mem.findScalar(u8, token, '\n') != null) return false;
-        if (token.len != 0) {
-            var words = std.mem.tokenizeAny(u8, token, " \t");
-            const file = words.next() orelse "";
-            if (words.next()) |extra| {
-                try h.warn("Edit: newline expected (saw {s})\n", .{extra[0..advance(extra, 0, 1)]});
-                return true;
-            }
-            const path = if (file.len == 0 or std.fs.path.isAbsolute(file))
-                try h.a.dupe(u8, file)
-            else
-                try v.relativeLookup(w, file) orelse try v.editPath(w, h.a, file);
-            defer h.a.free(path);
-            if (path.len != 0) for (0..h.windows.items.len) |i| {
-                const other = h.windows.items[i];
-                if (other.deleted or other.doc == w.doc or !eq(path, other.tag.items[0..other.name_len])) continue;
-                try h.warn("warning: duplicate file name \"{s}\"\n", .{path});
-            };
-            if (!eq(w.tag.items[0..w.name_len], path)) {
-                try w.changeName(h, path);
-                w.doc.setDirty(true);
-            }
-        }
-        try v.editStatus(w, w);
-        return true;
     }
     fn editCommand(v: *View, w: *Window, script: Str) !void {
         if (try v.editFileCommand(w, script)) return;
@@ -5148,7 +5118,7 @@ const View = struct {
         const a = arena.allocator();
         var windows: std.ArrayList(*Window) = .empty;
         try windows.append(a, w);
-        if (std.mem.findAny(u8, script, "XY\"") != null) {
+        if (std.mem.findAny(u8, script, "XYf\"") != null) {
             outer: for (h.windows.items) |other| {
                 if (other.deleted or other.isdir or other.scratch()) continue;
                 for (windows.items) |seen| if (seen.doc == other.doc) continue :outer;
@@ -5156,7 +5126,12 @@ const View = struct {
             }
         }
         const buffers = try a.alloc(sam.AcmeFile, windows.items.len);
-        for (windows.items, buffers) |win, *f| f.* = .{ .name = win.tag.items[0..win.name_len], .text = win.doc.body.items, .dot = win.dot, .dirty = win.doc.dirty };
+        for (windows.items, buffers) |win, *f| {
+            f.* = .{ .name = win.tag.items[0..win.name_len], .text = win.doc.body.items, .dot = win.dot, .dirty = win.modified(), .views = 0 };
+            for (win.doc.views.items) |view| if (!view.deleted) {
+                f.views += 1;
+            };
+        }
         var pattern: Str = h.edit_pattern.items;
         var output = Io.Writer.Allocating.init(a);
         const evaluated = sam.editAcme(h.io, a, h.a, buffers, script, &pattern, local, &output);
@@ -5237,9 +5212,17 @@ const View = struct {
         }
         h.edit_serial += 1;
         for (windows.items, buffers) |win, f| {
-            const changed = !eq(win.doc.body.items, f.text);
-            if (changed or !std.meta.eql(win.dot, f.dot)) try applyEdit(h, win, f);
-            if (changed and windows.items.len > 1) win.doc.changes.items[win.doc.revision - 1].edit_group = h.edit_serial;
+            const before = win.doc.revision;
+            if (!eq(win.tag.items[0..win.name_len], f.name)) {
+                try win.changeName(h, f.name);
+                win.doc.setDirty(true);
+            }
+            if (!eq(win.doc.body.items, f.text) or !std.meta.eql(win.dot, f.dot)) try applyEdit(h, win, f);
+            // One Edit may change a document's name and body together.
+            for (win.doc.changes.items[before..win.doc.revision], 0..) |*change, i| {
+                change.continued = i != 0;
+                if (windows.items.len > 1) change.edit_group = h.edit_serial;
+            }
         }
         try h.output(0, result);
     }
@@ -10747,6 +10730,49 @@ test "Acme Edit e adjusts each selection and only selects inserted text at the o
     try t.expectEqual(zero, w.dot);
     try w.history(&h, false);
     try t.expectEqualStrings("λ", peer.doc.body.items);
+}
+
+test "Acme Edit grouped f stages relative names with text and undoes both across views" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("sub/old");
+    const peer = try h.zerox(w);
+    try w.doc.body.appendSlice(h.a, "abc\n");
+    try v.editCommand(w, ",{f nested/tmp\nf new\n1=#\ns/a/λ/\n}");
+    try t.expectEqualStrings("sub/nested/new", try peer.path());
+    try t.expectEqualStrings("λbc\n", w.doc.body.items);
+    const log = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("'+. sub/nested/tmp\n'+. sub/nested/new\nsub/nested/new:#0,#4\n", log.doc.body.items);
+    try peer.history(&h, false);
+    try t.expectEqualStrings("sub/old", try w.path());
+    try t.expectEqualStrings("abc\n", w.doc.body.items);
+    try t.expect(!w.doc.dirty);
+    try w.history(&h, true);
+    try t.expectEqualStrings("sub/nested/new", try w.path());
+    try t.expectEqualStrings("λbc\n", w.doc.body.items);
+    try v.editCommand(w, "{f ignored\nf invalid name\n}");
+    try t.expectEqualStrings("sub/nested/new", try w.path());
+    try t.expectError(error.MixedCommands, v.editCommand(w, "{f ignored\nw\n}"));
+    try t.expectEqualStrings("sub/nested/new", try w.path());
+}
+
+test "Acme Edit filename loop resolves each tag and groups undo across files" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const a = try h.create("one/file");
+    const b = try h.create("two/file");
+    try v.editCommand(a, "X/file/ f changed");
+    try t.expectEqualStrings("one/changed", try a.path());
+    try t.expectEqualStrings("two/changed", try b.path());
+    try t.expectEqualStrings("'+. one/changed\n'+  two/changed\n", h.get(h.error_window.?).?.doc.body.items);
+    try b.history(&h, false);
+    try t.expectEqualStrings("one/file", try a.path());
+    try t.expectEqualStrings("two/file", try b.path());
+    try t.expectError(error.MixedCommands, v.editCommand(a, "{f temp\nw\nf file\n}"));
 }
 
 test "Acme Edit f preserves relative names and separates blank names from bare status" {
