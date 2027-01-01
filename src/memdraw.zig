@@ -1014,6 +1014,9 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
     var src = source;
     var stencil = mask;
     const source_alias = source.sharesStorage(dst);
+    // When views have different strides, even a finite source row
+    // can overlap a destination row written earlier in the draw.
+    const observe_rows = source_alias and (src.repl or src.stride != dst.stride);
     const mask_alias = mask != null and mask.?.sharesStorage(dst);
     const alias = source_alias or mask_alias;
     // Preserve a single snapshot of the shared storage, including any
@@ -1034,10 +1037,10 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
             @memcpy(copy, im.data);
             im.data = copy;
         };
-        // A wrapped input or aliased mask can observe completed rows.
+        // Overlapping inputs can observe completed rows.
         // C chooses traversal order by comparing the first byte addresses
         // after clipping and wrapping the source origin.
-        if ((source_alias and (src.repl or mask_alias)) or (mask_alias and mask.?.repl)) {
+        if (observe_rows or (mask_alias and (source_alias or mask.?.repl))) {
             const offset = wrappedSub(sp, rect.min);
             if (!clipInput(&r, src, offset)) return;
             if (mask) |m| if (!clipInput(&r, m, wrappedSub(mp, rect.min))) return;
@@ -1178,14 +1181,14 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
             } else 255;
             // C buffers the current row before composing. Keep the
             // snapshot for same-row reads and observe earlier writes
-            // when a replicated source wraps onto another row.
-            const row = if (source_alias and src.repl and rowWasWritten(source, dst, r, y, source_point, reverse)) source else src;
+            // across replicated rows or different scanline strides.
+            const row = if (observe_rows and rowWasWritten(source, dst, r, y, source_point, reverse)) source else src;
             // Advance the palette cursor even under a zero mask sample.
             const palette_color = if (palette_source and !raw_copy) palette.next(row, source_point, boolean_copy, src_map) else null;
             if (zero_tile or ((boolean_copy or solid_masked) and coverage == 0)) continue;
             if (raw_copy) {
                 const live = live_copy and storageRow(dst, source, source_point) == y;
-                dst.put(p, if (live) source.pixel(source_point) else src.pixel(source_point));
+                dst.put(p, if (live) source.pixel(source_point) else row.pixel(source_point));
                 continue;
             }
             const s = palette_color orelse blk: {
@@ -3604,5 +3607,48 @@ test "packed round strokes retain the finite one-bit brush for solid sources" {
             crc.update(dst.data);
         }
         try std.testing.expectEqual(case[1], crc.final());
+    }
+}
+
+test "brushed ellipses compose overlapping rows at different strides" {
+    const area = draw.Rect(0, 0, 32, 24);
+    const center = draw.Pt(8, 3);
+    const offsets = [_]draw.Point{ draw.Pt(8, 3), draw.Pt(8, 4), draw.Pt(9, 3), draw.Pt(8, 6) };
+    // C unloadmemimage CRCs with a half-stride source in the same
+    // Memdata, then a repeated tile and a view shifted by one source row.
+    const cases = [_]struct { u32, [3]u32 }{
+        .{ draw.GREY2, .{ 0x667ed85d, 0x91979665, 0xfa85d99b } },
+        .{ draw.GREY4, .{ 0x29cc1879, 0xdc16e4e0, 0xaa49b00f } },
+        .{ draw.GREY8, .{ 0xdf372f9d, 0x3b7fe3fd, 0xc37fc99f } },
+        .{ draw.RGB16, .{ 0x0666c503, 0x6ac8b482, 0xd2e5c482 } },
+        .{ draw.XRGB32, .{ 0x19c4e285, 0xf48d2dce, 0x41b63a52 } },
+        .{ draw.RGBA32, .{ 0x92d8427b, 0x0e708ad9, 0x2f2e8a1d } },
+    };
+    for (cases) |case| {
+        var dst = try Image.init(std.testing.allocator, area, case[0]);
+        defer dst.deinit();
+        dst.clipr = draw.Rect(0, 0, 30, 22);
+        for (case[1], 0..) |expected, mode| {
+            var src = dst;
+            src.r.max.x = 16;
+            src.stride /= 2;
+            if (mode == 1) {
+                src.r.max = draw.Pt(8, 7);
+                src.repl = true;
+            }
+            if (mode == 2) {
+                src.data = dst.data[src.stride..];
+                src.r.max.y -= 1;
+            }
+            var crc = std.hash.Crc32.init();
+            for (offsets, 0..) |sp, q| {
+                for (0..12) |op| {
+                    for (dst.data, 0..) |*b, i| b.* = @intCast((73 + i * 45 + i / 13) % 128);
+                    try memellipse(dst, center, if (q % 2 != 0) 2 else 10, if (q % 2 != 0) 9 else 2, 3, src, sp, @fromBackingInt(@intCast(op)));
+                    crc.update(dst.data);
+                }
+            }
+            try std.testing.expectEqual(expected, crc.final());
+        }
     }
 }
