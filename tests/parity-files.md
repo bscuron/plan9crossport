@@ -994,3 +994,13 @@ Compare qid.path, QSIZE and QANTIALIAS, including 009, 257, 513 and -1.
 From Qsizedir at size 12, compare subfont names with a sign, whitespace,
 a 0x prefix and extra leading zeroes. The private 9P test also compares
 Fixed/+015/x0x0040.bit with the canonical Fixed/15/x000040.bit.
+
+### lib9pclient formatted writes
+
+Link the pinned src/lib9pclient/print.c against lib9 with a stub fswrite
+that records each buffer and returns its length. An empty format returns
+zero without calling fswrite. With format `%s%s %d`, 255 copies of x, λ
+and 42, fsprint returns 260 and sends two buffers of 255 and 5 bytes.
+Returning one less than the requested length for abc makes fsprint
+return -1. The Zig fixture simulates the short flush with a two-byte
+Rwrite followed by Rerror and verifies that the cursor advances by two.

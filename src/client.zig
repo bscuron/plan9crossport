@@ -1,5 +1,6 @@
 const std = @import("std");
 const p = @import("ninep.zig");
+const fmt = @import("format.zig");
 const Io = std.Io;
 const Str = []const u8;
 const Msg = p.Message;
@@ -421,6 +422,41 @@ pub const File = struct {
         f.offset +%= @intCast(n);
         return n;
     }
+
+    /// fsprint and fsvprint use a 256-byte Fmt buffer. Flush whole
+    /// runes through fswrite and retain cursor progress on a short write.
+    pub fn print(f: *File, format: Str, args: []const fmt.Arg) !usize {
+        const FidFormat = struct {
+            file: *File,
+            out: Io.Writer,
+            committed: usize = 0,
+
+            fn flush(out: *Io.Writer) Io.Writer.Error!void {
+                if (out.end == 0) return;
+                const state: *@This() = @fieldParentPtr("out", out);
+                const n = state.file.write(out.buffered()) catch return error.WriteFailed;
+                if (n != out.end) return error.WriteFailed;
+                state.committed += n;
+                out.end = 0;
+            }
+
+            fn drain(out: *Io.Writer, data: []const Str, splat: usize) Io.Writer.Error!usize {
+                const n = fmt.fillRunes(out, data, splat);
+                if (out.end == 0) return error.WriteFailed;
+                try flush(out);
+                return n;
+            }
+        };
+        var buf: [256]u8 = undefined;
+        var state = FidFormat{ .file = f, .out = .{
+            .buffer = &buf,
+            .vtable = &.{ .drain = FidFormat.drain, .flush = FidFormat.flush },
+        } };
+        try fmt.fmtprint(&state.out, format, args);
+        try state.out.flush();
+        return state.committed;
+    }
+    pub const vprint = print;
 
     /// fsdirread expects one read containing only complete stat records.
     pub fn dirRead(f: *File, a: std.mem.Allocator) !Directory {
@@ -1473,6 +1509,39 @@ test "lib9pclient returns managed fids after failed walks opens creates and remo
             try t.expectEqualStrings("new", msg.name);
             try t.expectEqual(0o644, msg.perm);
         }
+    }
+    try t.expectEqual(0, wire.bufferedLen());
+}
+
+test "lib9pclient fsprint buffers whole runes and rejects incomplete flushes" {
+    const t = std.testing;
+    var replies: [128]u8 = undefined;
+    var len: usize = 0;
+    for ([_]Msg{
+        .{ .kind = .Rwrite, .count = 255 },
+        .{ .kind = .Rwrite, .count = 5 },
+        .{ .kind = .Rwrite, .count = 2 },
+        .{ .kind = .Rerror, .ename = "full" },
+    }) |msg| len += (try msg.encode(replies[len..])).len;
+    var input = Io.Reader.fixed(replies[0..len]);
+    var requests = Io.Writer.Allocating.init(t.allocator);
+    defer requests.deinit();
+    var c = Client{ .reader = &input, .writer = &requests.writer, .quiet = true };
+    var f = c.file();
+    try t.expectEqual(0, try f.print("", &.{}));
+    try t.expectEqual(0, requests.written().len);
+    const prefix: [255]u8 = @splat('x');
+    try t.expectEqual(260, try f.vprint("%s%s %d", &.{ .{ .str = &prefix }, .{ .str = "λ" }, .{ .int = 42 } }));
+    try t.expectError(error.WriteFailed, f.print("abc", &.{}));
+    try t.expectEqual(262, f.offset);
+    var wire = Io.Reader.fixed(requests.written());
+    var frame: [512]u8 = undefined;
+    for ([_]u64{ 0, 255, 260, 262 }, [_]Str{ &prefix, "λ 42", "abc", "c" }) |off, bytes| {
+        const msg = try receive(&wire, &frame);
+        try t.expectEqual(p.Kind.Twrite, msg.kind);
+        try t.expectEqual(f.fid, msg.fid);
+        try t.expectEqual(off, msg.offset);
+        try t.expectEqualStrings(bytes, msg.data);
     }
     try t.expectEqual(0, wire.bufferedLen());
 }
