@@ -7811,6 +7811,55 @@ test "Acme pages preserve selection and Home and End scroll long UTF-8 lines in 
     try t.expectEqual(Range{ .start = 3, .end = 4 }, w.dot);
 }
 
+test "Acme Edit groups accept inline members and discard queued writes on a syntax error" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "source" });
+    defer t.allocator.free(path);
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create(path);
+    try w.doc.body.appendSlice(h.a, "one\ntwo\n");
+    try v.editCommand(w, ",{1c/α/\n2{c/β/\n}\n}");
+    try t.expectEqualStrings("αβ", w.doc.body.items);
+    try w.history(&h, false);
+    try t.expectEqualStrings("one\ntwo\n", w.doc.body.items);
+    const dot = w.dot;
+    try v.editCommand(w, ",{1d\n2w never\nz\n}");
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "never", .{}));
+    try t.expectEqualStrings("one\ntwo\n", w.doc.body.items);
+    try t.expectEqual(dot, w.dot);
+    const log = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("Edit: unknown command z\n", log.doc.body.items);
+    for ([_]Str{ "n", "q", "!ignored", "}", "1pfoo", "1cXbadX" }) |cmd| try v.editCommand(w, cmd);
+    try t.expectEqualStrings("Edit: unknown command z\nEdit: unknown command n\nEdit: unknown command q\nEdit: unknown command !\nEdit: right brace with no left brace\nEdit: newline expected (saw f)\nEdit: bad delimiter X\n\n", log.doc.body.items);
+    try t.expectEqual(0, w.doc.revision);
+}
+
+test "Acme Edit conditional and loop commands use implicit print and file status" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("one");
+    try w.doc.body.appendSlice(h.a, "abc\ndef\n");
+    try v.editCommand(w, "1g/a/\n2v/a/\n,x/[ae]/\n1y/b/");
+    const log = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("abc\ndef\naeac\n", log.doc.body.items);
+    try v.editCommand(w, ",x/[ad]/{p\np\n}");
+    try t.expect(std.mem.endsWith(u8, log.doc.body.items, "aadd"));
+    const other = try h.create("two");
+    try other.write(&h, .body, "changed");
+    _ = try h.create("");
+    const at = log.doc.body.items.len;
+    try v.editCommand(w, "X");
+    try t.expectEqualStrings(" +. one\n'+  two\n", log.doc.body.items[at..]);
+    try v.editCommand(w, "X/^['][+]/");
+    try t.expect(std.mem.endsWith(u8, log.doc.body.items, "'+  two\n'+  two\n"));
+}
+
 test "Acme Edit = reports line and rune positions across newline boundaries" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
