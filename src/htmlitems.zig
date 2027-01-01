@@ -2,6 +2,7 @@
 const std = @import("std");
 const draw = @import("draw.zig");
 const html = @import("html.zig");
+const Warnings = ?*std.Io.Writer;
 const Token = html.Item;
 const Str = []const u8;
 const white = " \t\r\n\x0c\x0b";
@@ -16,6 +17,10 @@ pub const Dimen = struct {
     }
 
     pub fn parse(input: Str) Dimen {
+        return parseWithWarnings(null, input) catch unreachable;
+    }
+
+    fn parseWithWarnings(warnings: Warnings, input: Str) std.Io.Writer.Error!Dimen {
         if (std.mem.eql(u8, input, "*")) return make(.relative, 1);
         var rest = input;
         while (rest.len > 0 and std.ascii.isDigit(rest[0])) rest = rest[1..];
@@ -47,13 +52,17 @@ pub const Dimen = struct {
                     value = @divTrunc(value *% num, den);
                     break;
                 }
-            }
+            } else if (warnings) |out| try out.print("warning: unknown units {s}s\n", .{units});
+        }
+        const spec = @divTrunc(value, 1000);
+        if (spec < 0) {
+            if (warnings) |out| try out.print("warning: dimension spec too big: {d}\n", .{spec});
         }
         return make(switch (if (rest.len > 0) rest[0] else 0) {
             '%' => .percent,
             '*' => .relative,
             else => .pixels,
-        }, @intCast(@max(0, @divTrunc(value, 1000))));
+        }, @intCast(@max(0, spec)));
     }
 };
 
@@ -72,28 +81,39 @@ fn digits(rest: *Str) ?u32 {
     return n;
 }
 
-fn number(tok: Token, attr: Str, default: u32) u32 {
+fn checkedDecimal(warnings: Warnings, input: Str) !i32 {
+    const out = warnings orelse return signedDecimal(input);
+    var suffix: Str = undefined;
+    const value = integer(input, 10, &suffix) orelse 0;
+    if (std.mem.trimStart(u8, suffix, " \t\n\r").len != 0)
+        try out.print("warning: expected integer, got {s}\n", .{input});
+    return value;
+}
+
+fn number(warnings: Warnings, tok: Token, attr: Str, default: u32) !u32 {
     const value = tok.value(attr) orelse return default;
-    return @intCast(@max(0, signedDecimal(value)));
+    return @intCast(@max(0, try checkedDecimal(warnings, value)));
 }
 
 // Keep the grid allocation guard effective even when a large positive
 // column count would wrap to a small or negative C int.
-fn columnSpan(tok: Token) u32 {
-    var value = std.mem.trimStart(u8, tok.value("colspan") orelse return 1, white);
+fn columnSpan(warnings: Warnings, tok: Token) !u32 {
+    const input = tok.value("colspan") orelse return 1;
+    if (warnings != null) _ = try checkedDecimal(warnings, input);
+    var value = std.mem.trimStart(u8, input, white);
     if (std.mem.startsWith(u8, value, "+")) value = value[1..];
     return digits(&value) orelse 0;
 }
 
 // A bare flag is 1. With an explicit value libhtml uses decimal conversion.
-fn flag(tok: Token, key: Str) i64 {
+fn flag(warnings: Warnings, tok: Token, key: Str) !i64 {
     const entry = tok.attributeEntry(key) orelse return 0;
-    return signedDecimal(entry.string() orelse return 1);
+    return try checkedDecimal(warnings, entry.string() orelse return 1);
 }
 
 // utils.c _Strtol accumulates a signed long and checks each step for
 // overflow. build.c then narrows to int before testing sign or range.
-fn integer(input: Str, comptime base: u8) ?i32 {
+fn integer(input: Str, comptime base: u8, suffix: ?*Str) ?i32 {
     var value = std.mem.trimStart(u8, input, white);
     const neg = std.mem.startsWith(u8, value, "-");
     if (neg or std.mem.startsWith(u8, value, "+")) value = value[1..];
@@ -108,6 +128,7 @@ fn integer(input: Str, comptime base: u8) ?i32 {
         n = next;
         count += 1;
     }
+    if (suffix) |tail| tail.* = if (count == 0) input else value[count..];
     // Only color() checks that the full suffix was consumed.
     if (base == 16 and count != value.len) return null;
     if (count == 0 and input.len != 0) return null;
@@ -116,7 +137,7 @@ fn integer(input: Str, comptime base: u8) ?i32 {
 }
 
 fn signedDecimal(input: Str) i32 {
-    return integer(input, 10) orelse 0;
+    return integer(input, 10, null) orelse 0;
 }
 
 fn inputType(tok: Token) ?FieldType {
@@ -566,20 +587,21 @@ const ListType = enum {
     roman,
     upper_roman,
 
-    fn fromToken(tok: Token, default: ListType) ListType {
+    fn fromToken(warnings: Warnings, tok: Token, default: ListType) !ListType {
         const value = tok.attribute("type") orelse return default;
-        if (value.len == 1) return switch (value[0]) {
-            '1' => .decimal,
-            'a' => .lower,
-            'A' => .upper,
-            'i' => .roman,
-            'I' => .upper_roman,
-            else => default,
+        if (value.len == 1) switch (value[0]) {
+            '1' => return .decimal,
+            'a' => return .lower,
+            'A' => return .upper,
+            'I' => return .upper_roman,
+            else => {},
         };
         if (std.ascii.eqlIgnoreCase(value, "disc")) return .disc;
         if (std.ascii.eqlIgnoreCase(value, "square")) return .square;
         if (std.ascii.eqlIgnoreCase(value, "circle")) return .circle;
-        return default;
+        // listtyval warns even for lowercase Roman numerals by fallthrough.
+        if (warnings) |out| try out.print("warning: unknown list element type {s}\n", .{if (value.len == 0) "<nil>" else value});
+        return if (std.mem.eql(u8, value, "i")) .roman else default;
     }
 
     fn marker(kind: ListType, a: std.mem.Allocator, value: i64) !Str {
@@ -605,10 +627,6 @@ const ListType = enum {
     }
 };
 
-fn signedNumber(tok: Token, key: Str, default: i32) i32 {
-    return signedDecimal(tok.value(key) orelse return default);
-}
-
 // The formatter and structured parser both follow build.c's unusual
 // rule that each LI pushes its successor count and closing a list pops one counter.
 pub const ListState = struct {
@@ -616,8 +634,12 @@ pub const ListState = struct {
     counts: BuildStack(i32) = .{},
 
     pub fn enter(l: *ListState, tok: Token) void {
-        l.types.push(ListType.fromToken(tok, if (tok.is("ol")) .decimal else .disc));
-        l.counts.push(signedNumber(tok, "start", 1));
+        l.enterWithWarnings(null, tok) catch unreachable;
+    }
+
+    fn enterWithWarnings(l: *ListState, warnings: Warnings, tok: Token) !void {
+        l.types.push(try ListType.fromToken(warnings, tok, if (tok.is("ol")) .decimal else .disc));
+        l.counts.push(if (tok.value("start")) |v| try checkedDecimal(warnings, v) else 1);
     }
 
     pub fn leave(l: *ListState) bool {
@@ -630,10 +652,17 @@ pub const ListState = struct {
     const Marker = struct { text: Str, hang: i32 };
 
     pub fn next(l: *ListState, a: std.mem.Allocator, tok: Token) !?Marker {
+        return l.nextWithWarnings(null, a, tok);
+    }
+
+    fn nextWithWarnings(l: *ListState, warnings: Warnings, a: std.mem.Allocator, tok: Token) !?Marker {
         const previous = l.types.top() orelse return null;
-        const kind = ListType.fromToken(tok, previous);
+        const kind = try ListType.fromToken(warnings, tok, previous);
         if (kind != previous) l.types.push(kind);
-        const n = signedNumber(tok, "value", l.counts.top() orelse 1);
+        const n = if (tok.value("value")) |v| try checkedDecimal(warnings, v) else l.counts.top() orelse 1;
+        if ((kind == .roman or kind == .upper_roman) and n > 15) {
+            if (warnings) |out| try out.writeAll("warning: unimplemented roman number > 15\n");
+        }
         l.counts.push(n +% 1);
         return .{
             .text = try kind.marker(a, n),
@@ -784,11 +813,11 @@ const Builder = struct {
         b.state = (b.state & ~@as(u32, IFhangmask)) | next;
     }
 
-    fn list(b: *Builder, tok: Token) void {
+    fn list(b: *Builder, tok: Token) !void {
         b.block(true);
         if (tok.kind == .start) {
             b.indent(1);
-            b.lists.enter(tok);
+            try b.lists.enterWithWarnings(b.shared.warnings, tok);
         } else if (b.lists.leave()) {
             b.indent(-1);
         }
@@ -797,7 +826,7 @@ const Builder = struct {
     fn listItem(b: *Builder, tok: Token) !void {
         b.block(false);
         if (tok.kind == .end) return;
-        const marker = try b.lists.next(b.a, tok) orelse return b.warn("<LI> not in list", .{});
+        const marker = try b.lists.nextWithWarnings(b.shared.warnings, b.a, tok) orelse return b.warn("<LI> not in list", .{});
         b.hang(marker.hang);
         try b.textItem(marker.text);
         b.hang(-marker.hang);
@@ -1066,7 +1095,7 @@ const Builder = struct {
         var count: usize = 0;
         var coords = std.mem.tokenizeAny(u8, value, ", ");
         while (count < dims.len) : (count += 1) {
-            dims[count] = Dimen.parse(coords.next() orelse break);
+            dims[count] = try Dimen.parseWithWarnings(b.shared.warnings, coords.next() orelse break);
         }
         if (count == 0) return default;
         return b.a.dupe(Dimen, dims[0..count]);
@@ -1102,13 +1131,13 @@ const Builder = struct {
             b.shared.unnamed_frames += 1;
             kid.name = try std.fmt.allocPrint(b.a, "_fr{d}", .{b.shared.unnamed_frames});
         }
-        kid.marginw = number(tok, "marginwidth", 0);
-        kid.marginh = number(tok, "marginheight", 0);
-        kid.framebd = number(tok, "frameborder", 1);
+        kid.marginw = try number(b.shared.warnings, tok, "marginwidth", 0);
+        kid.marginh = try number(b.shared.warnings, tok, "marginheight", 0);
+        kid.framebd = try number(b.shared.warnings, tok, "frameborder", 1);
         const scrolling = tok.attribute("scrolling") orelse "";
         if (std.ascii.eqlIgnoreCase(scrolling, "yes")) kid.flags = FRhscroll | FRvscroll;
         if (std.ascii.eqlIgnoreCase(scrolling, "no")) kid.flags = FRnoscroll;
-        if (flag(tok, "noresize") != 0) kid.flags |= FRnoresize;
+        if (try flag(b.shared.warnings, tok, "noresize") != 0) kid.flags |= FRnoresize;
     }
 
     fn meta(b: *Builder, tok: Token) !void {
@@ -1225,9 +1254,9 @@ const Builder = struct {
         };
         const field = try f.newField(b.a, kind, tok.value("name"));
         field.value = tok.value("value");
-        field.size = number(tok, "size", 0);
-        field.maxlength = number(tok, "maxlength", 1000);
-        if (flag(tok, "checked") != 0) field.flags = FFchecked;
+        field.size = try number(b.shared.warnings, tok, "size", 0);
+        field.maxlength = try number(b.shared.warnings, tok, "maxlength", 1000);
+        if (try flag(b.shared.warnings, tok, "checked") != 0) field.flags = FFchecked;
 
         // Invalid fields still consume a field ID but have no layout item.
         switch (field.ftype) {
@@ -1250,8 +1279,8 @@ const Builder = struct {
                     .imsrc = src,
                     .altrep = if (tok.attribute("alt") != null) tok.value("alt") else "Submit",
                     .alignment = alignment(tok, .bottom),
-                    .imwidth = number(tok, "width", 0),
-                    .imheight = number(tok, "height", 0),
+                    .imwidth = try number(b.shared.warnings, tok, "width", 0),
+                    .imheight = try number(b.shared.warnings, tok, "height", 0),
                     .hspace = 0,
                     .vspace = 0,
                     .border = 0,
@@ -1292,7 +1321,7 @@ const Builder = struct {
             const display = try b.pcdata(scan);
             option.* = .{
                 .next = field.options,
-                .selected = flag(tok, "selected"),
+                .selected = try flag(b.shared.warnings, tok, "selected"),
                 .display = display,
                 .value = tok.value("value") orelse display,
             };
@@ -1303,12 +1332,12 @@ const Builder = struct {
         const f = b.shared.current_form orelse return b.warn("<{s}> not inside <FORM>", .{if (select) "SELECT" else "TEXTAREA"});
         const field = try f.newField(b.a, if (select) .select else .textarea, tok.value("name"));
         if (select) {
-            field.size = number(tok, "size", 0);
-            if (flag(tok, "multiple") != 0) field.flags = FFmultiple;
+            field.size = try number(b.shared.warnings, tok, "size", 0);
+            if (try flag(b.shared.warnings, tok, "multiple") != 0) field.flags = FFmultiple;
             _ = try b.pcdata(scan);
         } else {
-            field.rows = number(tok, "rows", 3);
-            field.cols = number(tok, "cols", 50);
+            field.rows = try number(b.shared.warnings, tok, "rows", 3);
+            field.cols = try number(b.shared.warnings, tok, "cols", 50);
             field.value = try b.pcdata(scan);
         }
         _ = try b.tagged(tok, .{ .formfield = field });
@@ -1332,14 +1361,14 @@ const Builder = struct {
             .imsrc = src,
             .altrep = tok.value("alt"),
             .alignment = side,
-            .imwidth = number(tok, "width", 0),
-            .imheight = number(tok, "height", 0),
-            .hspace = @truncate(number(tok, "hspace", if (floating) 2 else 0)),
-            .vspace = @truncate(number(tok, "vspace", 0)),
-            .border = @truncate(number(tok, "border", if (b.anchor != 0) 2 else 0)),
+            .imwidth = try number(b.shared.warnings, tok, "width", 0),
+            .imheight = try number(b.shared.warnings, tok, "height", 0),
+            .hspace = @truncate(try number(b.shared.warnings, tok, "hspace", if (floating) 2 else 0)),
+            .vspace = @truncate(try number(b.shared.warnings, tok, "vspace", 0)),
+            .border = @truncate(try number(b.shared.warnings, tok, "border", if (b.anchor != 0) 2 else 0)),
             .usemap = if (map) |m| m.name else null,
             .map = map,
-            .ismap = flag(tok, "ismap") != 0,
+            .ismap = try flag(b.shared.warnings, tok, "ismap") != 0,
             .nextimage = b.doc.images,
         };
         if (!b.skipping) b.doc.images = img;
@@ -1388,7 +1417,7 @@ fn color(tok: Token, key: Str, default: u32) u32 {
     if (std.mem.startsWith(u8, value, "#")) value = value[1..];
     // color() accepts _Strtol(..., 16) only when it consumes the whole
     // suffix. A bare '#' leaves an empty suffix and therefore gives zero.
-    return @bitCast(integer(value, 16) orelse return default);
+    return @bitCast(integer(value, 16, null) orelse return default);
 }
 
 fn font(tok: Token) ?u8 {
@@ -1414,10 +1443,10 @@ const TableContext = struct {
         table.* = .{
             .tableid = b.shared.table_count,
             .alignment = .{ .halign = alignment(tok, .none), .valign = alignAttr(tok, "valign", .none) },
-            .width = Dimen.parse(tok.attribute("width") orelse ""),
-            .border = flag(tok, "border"),
-            .cellspacing = number(tok, "cellspacing", 5),
-            .cellpadding = number(tok, "cellpadding", 1),
+            .width = try Dimen.parseWithWarnings(b.shared.warnings, tok.attribute("width") orelse ""),
+            .border = try flag(b.shared.warnings, tok, "border"),
+            .cellspacing = try number(b.shared.warnings, tok, "cellspacing", 5),
+            .cellpadding = try number(b.shared.warnings, tok, "cellpadding", 1),
             .background = .{ .color = color(tok, "bgcolor", b.background.color) },
         };
         const ctx = try b.a.create(TableContext);
@@ -1481,7 +1510,7 @@ const TableContext = struct {
             try ctx.rows.append(b.a, .{ .background = ctx.table.background });
         const row = &ctx.rows.items[ctx.rows.items.len - 1];
         const header = tok.is("th");
-        const nowrap = flag(tok, "nowrap") != 0;
+        const nowrap = try flag(b.shared.warnings, tok, "nowrap") != 0;
         const cell = try b.a.create(Tablecell);
         const halign: Align = if (row.alignment.halign != .none) row.alignment.halign else if (header) .center else .left;
         const valign: Align = if (row.alignment.valign != .none) row.alignment.valign else .middle;
@@ -1489,12 +1518,12 @@ const TableContext = struct {
             .next = ctx.table.cells,
             .nextinrow = row.cells,
             .cellid = if (ctx.table.cells) |prev| prev.cellid + 1 else 1,
-            .rowspan = number(tok, "rowspan", 1),
-            .colspan = columnSpan(tok),
+            .rowspan = try number(b.shared.warnings, tok, "rowspan", 1),
+            .colspan = try columnSpan(b.shared.warnings, tok),
             .alignment = .{ .halign = alignment(tok, halign), .valign = alignAttr(tok, "valign", valign) },
             .flags = TFparsing,
-            .wspec = Dimen.parse(tok.attribute("width") orelse ""),
-            .hspec = number(tok, "height", 0),
+            .wspec = try Dimen.parseWithWarnings(b.shared.warnings, tok.attribute("width") orelse ""),
+            .hspec = try number(b.shared.warnings, tok, "height", 0),
             .background = .{ .color = color(tok, "bgcolor", row.background.color) },
         };
         if (header) cell.flags |= TFisth;
@@ -1712,7 +1741,7 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             b.block(true);
             b.indent(if (open) 1 else -1);
         } else if (tok.is("ol") or tok.is("ul") or tok.is("dir") or tok.is("menu")) {
-            b.list(tok);
+            try b.list(tok);
         } else if (tok.is("li")) {
             try b.listItem(tok);
         } else if (tok.is("dl") or tok.is("dt") or tok.is("dd")) {
@@ -1762,11 +1791,12 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         } else if (tok.is("hr")) {
             b.block(false);
             if (!open) continue;
-            const width = Dimen.parse(tok.attribute("width") orelse "");
+            const size = try number(b.shared.warnings, tok, "size", 2);
+            const width = try Dimen.parseWithWarnings(b.shared.warnings, tok.attribute("width") orelse "");
             _ = try b.tagged(tok, .{ .rule = .{
                 .alignment = alignment(tok, .center),
-                .size = number(tok, "size", 2),
-                .noshade = flag(tok, "noshade") != 0,
+                .size = size,
+                .noshade = try flag(b.shared.warnings, tok, "noshade") != 0,
                 .wspec = if (dimenkind(width) == .none) Dimen.make(.percent, 100) else width,
             } });
             b.lineBreak(false);
@@ -1803,7 +1833,7 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
                 b.colors.len = 0;
             }
         } else if (open and tok.is("basefont")) {
-            b.size_adjust = signedNumber(tok, "size", 3) -% 3;
+            b.size_adjust = if (tok.value("size")) |v| try checkedDecimal(b.shared.warnings, v) -% 3 else 0;
         } else if (tok.is("font")) {
             if (!open and b.colors.len == 0) {
                 try b.warn("warning: unexpected </FONT>", .{});

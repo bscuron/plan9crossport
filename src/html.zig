@@ -135,6 +135,26 @@ fn nameChar(c: u8) bool {
 
 /// Run the diagnostic pass before building items. _gettoks reports all
 /// tokens, even those beyond a closing frameset or consumed by getpcdata.
+// Normalization runs before tokenization. Delay encoding warnings until
+// the corresponding token is scanned, as in lex.c's getchar.
+const EncodingWarnings = struct {
+    const Event = struct { pos: usize, byte: u8 };
+    events: std.ArrayList(Event) = .empty,
+    emitted: usize = 0,
+
+    fn flush(w: *EncodingWarnings, warnings: ?*std.Io.Writer, encoding: Encoding, end: usize) !void {
+        const out = warnings orelse return;
+        while (w.emitted < w.events.items.len) : (w.emitted += 1) {
+            const event = w.events.items[w.emitted];
+            if (event.pos >= end) break;
+            if (encoding == .ascii)
+                try out.print("non-ascii char ({x}) when US-ASCII specified\n", .{event.byte})
+            else
+                try out.writeAll("warning: invalid utf-8 sequence (starts with 80)\n");
+        }
+    }
+};
+
 pub const LexTrace = struct {
     out: ?*std.Io.Writer,
     warnings: ?*std.Io.Writer = null,
@@ -216,7 +236,9 @@ pub const LexTrace = struct {
     }
 
     pub fn run(l: *LexTrace, a: std.mem.Allocator, data: Str, encoding: Encoding, markup: bool) !Str {
-        l.normalized = try source(a, data, encoding, markup, if (l.out != null) &l.offsets else null);
+        var pending = EncodingWarnings{};
+        defer pending.events.deinit(a);
+        l.normalized = try source(a, data, encoding, markup, if (l.out != null) &l.offsets else null, if (l.warnings != null) &pending else null);
         if (l.out) |out| try out.print("_gettoks starts, ts.i=0, ts.edata={d}\n", .{data.len});
         var count: usize = 0;
         if (markup) {
@@ -224,6 +246,7 @@ pub const LexTrace = struct {
             var buffer: [2064]u8 = undefined;
             defer l.previous = "";
             while (scan.next()) |raw| {
+                try pending.flush(l.warnings, encoding, l.normalized.len - scan.rest.len);
                 count += 1;
                 if (raw.kind == .text and !raw.raw and l.out != null) l.ampersands(raw.text, scan.rest.len != 0);
                 // getscriptdata runs before the per-token print in _gettoks.
@@ -238,11 +261,16 @@ pub const LexTrace = struct {
                 }
             }
         } else {
-            count = std.mem.countScalar(u8, l.normalized, '\n');
-            if (l.normalized.len != 0 and l.normalized[l.normalized.len - 1] != '\n') count += 1;
-            // The plain-text loop prints the next (zeroed) slot.
-            if (l.verbose and l.out != null) for (0..count) |_| try l.out.?.writeAll("lex: got token [0]<?>\n");
+            var start: usize = 0;
+            while (start < l.normalized.len) {
+                start = if (std.mem.findScalarPos(u8, l.normalized, start, '\n')) |i| i + 1 else l.normalized.len;
+                try pending.flush(l.warnings, encoding, start);
+                count += 1;
+                // The plain-text loop prints the next (zeroed) slot.
+                if (l.verbose and l.out != null) try l.out.?.writeAll("lex: got token [0]<?>\n");
+            }
         }
+        try pending.flush(l.warnings, encoding, l.normalized.len);
         if (l.failed) return error.WriteFailed;
         if (l.out) |out| try out.print("lex: returning {d} tokens\n", .{count});
         return l.normalized;
@@ -544,20 +572,26 @@ fn nextRune(input: *Str, encoding: Encoding) ?u21 {
 
 /// Decode a document before tokenization, preserving literal ampersands.
 pub fn sourceText(a: std.mem.Allocator, s: Str, encoding: Encoding) !Str {
-    return source(a, s, encoding, false, null);
+    return source(a, s, encoding, false, null, null);
 }
 
 pub fn sourceMarkup(a: std.mem.Allocator, s: Str, encoding: Encoding) !Str {
-    return source(a, s, encoding, true, null);
+    return source(a, s, encoding, true, null, null);
 }
 
-fn source(a: std.mem.Allocator, s: Str, encoding: Encoding, markup: bool, offsets: ?*std.ArrayList(usize)) !Str {
+fn source(a: std.mem.Allocator, s: Str, encoding: Encoding, markup: bool, offsets: ?*std.ArrayList(usize), pending: ?*EncodingWarnings) !Str {
     var result = std.Io.Writer.Allocating.init(a);
     errdefer result.deinit();
     var input = s;
     var cr = false;
     var start: usize = 0;
-    while (nextRune(&input, encoding)) |r| {
+    while (input.len > 0) {
+        const byte = input[0];
+        const r = nextRune(&input, encoding) orelse break;
+        if (pending) |w| {
+            if ((encoding == .ascii and byte > 127) or (encoding == .utf8 and byte == 0x80))
+                try w.events.append(a, .{ .pos = result.writer.end, .byte = byte });
+        }
         const end = s.len - input.len;
         const skip = cr and r == '\n';
         cr = !markup and r == '\r';
@@ -1366,4 +1400,36 @@ test "libhtml skipped text still updates whitespace and nonbreaking state" {
     try t.expectEqual(items.IFwrap | items.IFnobrk, second.state);
     try t.expectEqualStrings("b", second.data.text.s);
     try t.expectEqualStrings("y ", second.next.?.data.text.s);
+}
+
+test "libhtml warning order follows numeric parsing and list marker generation" {
+    const t = std.testing;
+    var output = std.Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    var doc = try parseDocument(t.allocator, "<hr size=8pt width=2px noshade=yes><hr width=300cm>" ++
+        "<ol type=i start=16><li value=17f>hello</ol><basefont size=2px><font size=3px>x</font>", "", .utf8, .{ .warnings = &output.writer });
+    defer doc.deinit();
+    try t.expectEqualStrings("warning: expected integer, got 8pt\nwarning: unknown units pxs\n" ++
+        "warning: expected integer, got yes\nwarning: dimension spec too big: -5098\n" ++
+        "warning: unknown list element type i\nwarning: expected integer, got 17f\n" ++
+        "warning: unimplemented roman number > 15\nwarning: expected integer, got 2px\n", output.writer.buffered());
+    try t.expectEqual(8, doc.items.?.data.rule.size);
+}
+
+test "libhtml emits encoding warnings at the corresponding lexer token" {
+    const t = std.testing;
+    var output = std.Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    const options = ParseOptions{ .warnings = &output.writer, .debug_lex = &output.writer, .trace_tokens = true };
+    var ascii = try parseDocument(t.allocator, "a\x80<b>\xff", "", .ascii, options);
+    defer ascii.deinit();
+    try t.expectEqualStrings("_gettoks starts, ts.i=0, ts.edata=6\n" ++
+        "non-ascii char (80) when US-ASCII specified\nlex: got token [0]'a\u{80}'\nlex: got token [2]<b>\n" ++
+        "non-ascii char (ff) when US-ASCII specified\nlex: got token [5]'ÿ'\nlex: returning 3 tokens\n", output.writer.buffered());
+    output.writer.end = 0;
+    var utf8 = try parseDocument(t.allocator, "a\x80\xff\xc2\x90<b>\x80", "", .utf8, options);
+    defer utf8.deinit();
+    try t.expectEqualStrings("_gettoks starts, ts.i=0, ts.edata=9\n" ++
+        "warning: invalid utf-8 sequence (starts with 80)\nlex: got token [0]'a��\u{90}'\n" ++
+        "lex: got token [5]<b>\nlex: returning 2 tokens\n", output.writer.buffered());
 }
