@@ -151,6 +151,16 @@ for i, (fmt, data) in enumerate(images.items()):
         else:
             assert a[1] == b[1], (fmt, sum(x != y for x, y in zip(a[1], b[1])))
 
+# A partial first image determines the native GIF window, and is drawn
+# at the top left even with an explicit window size.
+partial = bytearray(images["gif"])
+desc = partial.index(b",\0\0\0\0\20\0\20\0")
+partial[6:10] = struct.pack("<HH", 48, 32)
+partial[desc+1:desc+5] = struct.pack("<HH", 10, 9)
+for geometry in (None, "320x240@20,30"):
+    a, b = (check(directory / "gif", partial, geometry) for directory in (source, ported))
+    assert a == b, geometry
+
 # Formats converted without a display must not parse -W.
 for flag in ("-9", "-c", "-d"):
     a, b = (sp.run([directory / "ppm", flag, "-Wbad"], input=ppm, capture_output=True, timeout=5)

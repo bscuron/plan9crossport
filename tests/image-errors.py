@@ -73,6 +73,16 @@ with tempfile.TemporaryDirectory() as cwd:
             a, b = (result(directory, "gif", args, gif + body) for directory in (source, ported))
             assert a == b, (body, args, a, b)
 
+    # Output image descriptors retain their position within the logical
+    # GIF screen, including when converting a transparent first image.
+    positioned = gif[:6] + b"\20\0\21\0" + gif[10:]
+    tile = b",\3\0\4\0" + frame[5:]
+    for control in (b"", b"!\xf9\4\1\0\0\0\0"):
+        for flag in ("-9", "-9k", "-39", "-c", "-t"):
+            a, b = (result(directory, "gif", [flag], positioned + control + tile + b";")
+                    for directory in (source, ported))
+            assert a == b and a[0] == 0, (flag, control, a, b)
+
     # Marker offsets are one-based across entire pairs. APP1 contains an
     # embedded EOI byte sequence which must not terminate the JPEG.
     counts = b"\1" + bytes(15)

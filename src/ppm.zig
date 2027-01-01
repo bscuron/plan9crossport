@@ -544,27 +544,38 @@ fn show(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, n
             if (quit) return 0;
             continue;
         }
-        const data = try input.contents(file, &reader.interface);
-        defer a.free(data);
         if (format == .gif and display) {
             const gif = @import("gif.zig");
             var frames = Io.Writer.Allocating.init(a);
             defer frames.deinit();
-            var anim = gif.Animation{ .out = &frames.writer };
+            var anim = gif.Animation{ .out = &frames.writer, .first_frame_bounds = true };
             defer anim.delays.deinit(a);
-            gif.animate(a, data, opt, &anim) catch |err| {
-                try input.gifFailure(data, err);
-                continue;
-            };
-            if (try viewer.play(io, a, env, "gif", frames.written(), size, anim.delays.items, anim.loops)) return 0;
+            {
+                const data = try input.contents(file, &reader.interface);
+                defer a.free(data);
+                gif.animate(a, data, opt, &anim) catch |err| {
+                    try input.gifFailure(data, err);
+                    continue;
+                };
+            }
+            const playback = try frames.toOwnedSlice();
+            defer a.free(playback);
+            anim.delays.shrinkAndFree(a, anim.delays.items.len);
+            if (try viewer.play(io, a, env, "gif", playback, size, anim.delays.items, anim.loops)) return 0;
             continue;
         }
+        const data = try input.contents(file, &reader.interface);
+        defer a.free(data);
         while (true) {
             var im = try input.decode(data, &sequence) orelse break;
             defer im.deinit();
             if (raw and !decode_only) {
                 var desc: [8]u8 = undefined;
-                try out.print("{s:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ d.chantostr(&desc, if (format == .gif or format == .jpg) im.chan else opt.chan).?, @as(u32, 0), @as(u32, 0), @as(u32, @intCast(im.r.max.x)), @as(u32, @intCast(im.r.max.y)) });
+                const channel = if (format == .gif or format == .jpg) im.chan else opt.chan;
+                try out.print("{s:>11} ", .{d.chantostr(&desc, channel).?});
+                for ([_]i32{ im.r.min.x, im.r.min.y, im.r.max.x, im.r.max.y }) |coord| {
+                    try out.print("{d:>11} ", .{@as(u32, @intCast(coord))});
+                }
                 try out.writeAll(im.data);
             } else if (compressed and !decode_only) try mem.writememimage(im, out);
             if (!movie) break;
