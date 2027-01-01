@@ -1,7 +1,10 @@
 // In-memory file trees from lib9p/file.c and uid.c.
 const std = @import("std");
 const Io = std.Io;
-const Stat = @import("ninep.zig").Stat;
+const p = @import("ninep.zig");
+const lib = @import("lib9p.zig");
+const Stat = p.Stat;
+const Msg = p.Message;
 const Str = []const u8;
 const directory = 0x80000000;
 const Destroy = *const fn (*File) void;
@@ -24,6 +27,20 @@ pub const Tree = struct {
         root.parent = root;
         tree.root = root;
         return tree;
+    }
+
+    /// Serve one connection with lib9p's default tree operations and no
+    /// application-specific file callbacks. The caller retains the tree.
+    pub fn serve(tree: *Tree, comptime name: Str, in: *Io.Reader, out: *Io.Writer) !void {
+        const Session = TreeSession(name);
+        var session = Session{
+            .tree = tree,
+            .fids = .{ .io = tree.io, .allocator = tree.allocator, .destroy = State.destroy },
+        };
+        defer session.fids.deinit();
+        var server = Server.init(tree.io, tree.allocator, out);
+        defer server.deinit();
+        try server.serve(in, &session, .{ .dispatch = Session.dispatch });
     }
 
     fn alloc(tree: *Tree, name: Str, uid: Str, gid: Str, muid: Str, mode: u32) !*File {
@@ -194,3 +211,140 @@ pub const Readdir = struct {
         return pos;
     }
 };
+
+const Pool = lib.FidPool(State);
+const Server = lib.Responder(Pool.Fid);
+const State = struct {
+    file: ?*File = null,
+    user: Str = "",
+    mode: ?u8 = null,
+    cursor: ?Readdir = null,
+    offset: u64 = 0,
+
+    fn destroy(ref: *Pool.Fid) void {
+        if (ref.value.cursor) |*cursor| cursor.closedirfile();
+        if (ref.value.file) |file| file.closefile();
+        ref.allocator.free(ref.value.user);
+    }
+
+    fn canRemove(f: *State) bool {
+        const file = f.file.?;
+        const tree = file.tree;
+        tree.mutex.lockUncancelable(tree.io);
+        defer tree.mutex.unlock(tree.io);
+        return (file.parent orelse return false).hasperm(f.user, 2);
+    }
+};
+
+fn failure(reason: Str) Msg {
+    return .{ .kind = .Rerror, .ename = reason };
+}
+
+fn TreeSession(comptime name: Str) type {
+    return struct {
+        const Self = @This();
+        const denied = "permission denied";
+        const botch = "9P protocol botch";
+
+        tree: *Tree,
+        fids: Pool,
+        buf: [lib.max_frame]u8 = undefined,
+
+        fn walk(s: *Self, req: *Server.Request, t: *const Msg) !Msg {
+            const source = req.value.fid.?;
+            const f = &source.value;
+            if (f.mode != null) return failure("cannot clone open fid");
+            if (t.nwalk != 0 and f.file.?.dir.qid.kind & 0x80 == 0) return failure("walk in non-directory");
+            const same = t.fid == t.newfid;
+            const dest = if (same) source.retain() else try s.fids.alloc(t.newfid) orelse return failure("duplicate fid");
+            req.value.newfid = dest;
+            var complete = false;
+            defer if (!complete and !same) s.fids.remove(t.newfid).?.close();
+            if (!same) dest.value.user = try s.tree.allocator.dupe(u8, f.user);
+            var result = Msg{ .kind = .Rwalk };
+            var file = f.file.?.retain();
+            for (t.names[0..t.nwalk]) |elem| {
+                file = file.walkfile(elem) orelse return if (result.nwalk == 0) failure("file not found") else result;
+                result.qids[result.nwalk] = file.dir.qid;
+                result.nwalk += 1;
+            }
+            if (same) f.file.?.closefile();
+            dest.value.file = file;
+            complete = true;
+            return result;
+        }
+
+        fn dispatch(s: *Self, server: *Server, req: *Server.Request, t: *const Msg) !?Msg {
+            switch (t.kind) {
+                .Tauth => return try lib.rejectAuth(&s.fids, req, t, name),
+                .Tattach => {
+                    const reply = try lib.attachRoot(&s.fids, req, t, s.tree.root.dir.qid, null);
+                    if (reply.kind == .Rattach) {
+                        const state = &req.value.fid.?.value;
+                        state.user = try s.tree.allocator.dupe(u8, t.uname);
+                        state.file = s.tree.root.retain();
+                    }
+                    return reply;
+                },
+                .Tclunk, .Tremove => req.value.fid = s.fids.remove(t.fid),
+                else => req.value.fid = s.fids.lookup(t.fid),
+            }
+            const f = &(req.value.fid orelse return failure("unknown fid")).value;
+            const file = f.file.?;
+            const is_dir = file.dir.qid.kind & 0x80 != 0;
+            switch (t.kind) {
+                .Twalk => return try s.walk(req, t),
+                .Tstat => return .{ .kind = .Rstat, .stat = file.dir.encode(&s.buf) catch return failure("stat too large") },
+                .Tclunk => return .{ .kind = .Rclunk },
+                .Topen => {
+                    if (f.mode != null) return failure(botch);
+                    if (is_dir and t.mode & ~@as(u8, 64) != 0) return failure("is a directory");
+                    var perm = ([_]u32{ 4, 2, 6, 1 })[t.mode & 3];
+                    if (t.mode & 16 != 0) perm |= 2;
+                    if (!file.hasperm(f.user, perm) or (t.mode & 64 != 0 and !f.canRemove())) return failure(denied);
+                    if (is_dir) f.cursor = file.opendirfile() orelse return failure("opendirfile failed");
+                    f.mode = t.mode;
+                    return .{ .kind = .Ropen, .qid = file.dir.qid };
+                },
+                .Tread => {
+                    if (t.count > std.math.maxInt(i32)) return failure(botch);
+                    if (t.offset > std.math.maxInt(i64) or (is_dir and t.offset != 0 and t.offset != f.offset)) return failure("bad offset");
+                    if ((f.mode orelse 3) & 3 == 1) return failure(botch);
+                    if (!is_dir) return failure("no srv->read");
+                    const cursor = if (f.cursor) |*c| c else return failure(botch);
+                    const count = lib.ReadOnlyFid.readCount(t.count, server.limit);
+                    const n = try cursor.readdirfile(s.buf[0..count]);
+                    f.offset = t.offset + n;
+                    return .{ .kind = .Rread, .data = s.buf[0..n] };
+                },
+                .Twrite => {
+                    if (t.offset > std.math.maxInt(i64)) return failure(botch);
+                    const mode: u32 = f.mode orelse std.math.maxInt(u32);
+                    if (mode & 3 != 1 and mode & 3 != 2)
+                        return failure(try std.fmt.bufPrint(&s.buf, "write on fid with open mode 0x{x}", .{mode}));
+                    return failure("no srv->write");
+                },
+                .Tcreate => {
+                    if (f.mode != null) return failure(botch);
+                    if (!is_dir) return failure("create in non-directory");
+                    return failure(if (file.hasperm(f.user, 2)) "create prohibited" else denied);
+                },
+                .Tremove => {
+                    if (!f.canRemove()) return failure(denied);
+                    file.retain().removefile() catch |err| {
+                        const reason: Str = switch (err) {
+                            error.HasChildren => "has children",
+                            error.NoParent => "no parent",
+                            error.CannotRemoveRoot => "cannot remove root",
+                        };
+                        const n = try @import("format.zig").snprint(s.buf[0..128], "remove %s: %s", &.{ .{ .str = file.dir.name }, .{ .str = reason } });
+                        return failure(s.buf[0..n]);
+                    };
+                    return .{ .kind = .Rremove };
+                },
+                .Twstat => return failure("wstat prohibited"),
+                else => return failure(botch),
+            }
+        }
+    };
+}
