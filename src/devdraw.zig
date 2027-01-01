@@ -456,10 +456,9 @@ pub const Device = struct {
             if (!move_dst and !move_src and !split) return true;
             const r = draw.rectaddpt(area.*, delta);
             const clipped = mem.drawclip(dst, r, src, draw.addpt(sp.*, offset), mask, mp.*) orelse return false;
-            if (mask) |m| mp.* = draw.drawrepl(m.r, draw.addpt(mp.*, draw.subpt(clipped.dst.min, r.min)));
+            mp.* = clipped.mask.min;
             area.* = draw.rectsubpt(clipped.dst, delta);
-            const origin = if (src.repl) draw.drawrepl(src.r, clipped.src.min) else clipped.src.min;
-            sp.* = draw.subpt(origin, offset);
+            sp.* = draw.subpt(clipped.src.min, offset);
             if (split) return true;
             if (move_dst) {
                 const stack = d.screens.getPtr(dv.?.screen).?;

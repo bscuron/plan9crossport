@@ -768,27 +768,39 @@ fn alphaChannel(chan: u32) bool {
 fn hasPadding(chan: u32) bool {
     return hasChannel(chan, 6);
 }
-fn clipInput(r: *R, im: Image, offset: P) bool {
+// libmemdraw substitutes memopaque for a nil mask. Its single
+// replicated pixel still has a finite clip rectangle.
+const opaque_clip = draw.Rect(-0x3ffffff, -0x3ffffff, 0x3ffffff, 0x3ffffff);
+
+fn clipInput(r: *R, im: ?Image, offset: P) bool {
     if (r.min.x >= r.max.x or r.min.y >= r.max.y) return false;
     // Clip in input coordinates. The difference between two valid
     // origins can exceed i32 even for a small transfer.
     const p = wrappedAdd(r.min, offset);
     var mapped = draw.Rpt(p, draw.Pt(p.x +| draw.Dx(r.*), p.y +| draw.Dy(r.*)));
-    if (!im.repl and !draw.rectclip(&mapped, im.r)) return false;
-    if (!draw.rectclip(&mapped, im.clipr) or mapped.min.x >= mapped.max.x or mapped.min.y >= mapped.max.y) return false;
+    if (im) |input| {
+        if (!input.repl and !draw.rectclip(&mapped, input.r)) return false;
+        if (!draw.rectclip(&mapped, input.clipr)) return false;
+    } else if (!draw.rectclip(&mapped, opaque_clip)) return false;
+    if (mapped.min.x >= mapped.max.x or mapped.min.y >= mapped.max.y) return false;
     r.* = draw.Rpt(wrappedSub(mapped.min, offset), wrappedSub(mapped.max, offset));
     return true;
 }
 
-/// Source and destination regions touched after all three draw clips.
-/// Layered sources need these bounds before updating the saved image.
-pub fn drawclip(dst: Image, rect: R, src: Image, sp: P, mask: ?Image, mp: P) ?struct { dst: R, src: R } {
+/// Clip all three rectangles before wrapping the two input origins.
+/// Each returned rectangle keeps the clipped destination size.
+pub fn drawclip(dst: Image, rect: R, src: Image, sp: P, mask: ?Image, mp: P) ?struct { dst: R, src: R, mask: R } {
     var r = rect;
     if (!draw.rectclip(&r, dst.clipr) or !draw.rectclip(&r, dst.r)) return null;
     const offset = wrappedSub(sp, rect.min);
     if (!clipInput(&r, src, offset)) return null;
-    if (mask) |m| if (!clipInput(&r, m, wrappedSub(mp, rect.min))) return null;
-    return .{ .dst = r, .src = draw.Rpt(wrappedAdd(r.min, offset), wrappedAdd(r.max, offset)) };
+    const mask_offset = wrappedSub(mp, rect.min);
+    if (!clipInput(&r, mask, mask_offset)) return null;
+    const size = draw.subpt(r.max, r.min);
+    const at = wrappedAdd(r.min, offset);
+    const s = if (src.repl) draw.drawrepl(src.r, at) else at;
+    const m = if (mask) |im| draw.drawrepl(im.r, wrappedAdd(r.min, mask_offset)) else draw.ZP;
+    return .{ .dst = r, .src = draw.Rpt(s, wrappedAdd(s, size)), .mask = draw.Rpt(m, wrappedAdd(m, size)) };
 }
 
 fn byteChannels(chan: u32) bool {
@@ -971,18 +983,14 @@ pub fn memimagedraw(destination: Image, area: R, source: Image, origin: P, mask:
         const overlap = self and draw.rectXrect(read, clipped.dst);
         if (overlap) draw.combinerect(&read, clipped.dst);
         layer.save(layer.context, layer.id, read);
-        if (mask) |m| {
-            // libmemlayer passes the wrapped mask point from drawclip
-            // to the second draw against the saved image.
-            var at = draw.drawrepl(m.r, wrappedAdd(mp, wrappedSub(clipped.dst.min, rect.min)));
-            if (overlap) {
-                // The vertical adjustment in libmemlayer/draw.c also
-                // uses the already extended horizontal minimum.
-                at.x +%= clipped.dst.min.x -% read.min.x;
-                if (clipped.src.min.y < clipped.dst.min.y) at.y +%= read.min.x -% clipped.src.min.x;
-            }
-            try drawPixels(dst, clipped.dst, source, clipped.src.min, mask, at, requested);
-        } else try drawPixels(dst, rect, source, sp, mask, mp, requested);
+        var at = clipped.mask.min;
+        if (overlap) {
+            // The vertical adjustment in libmemlayer/draw.c also
+            // uses the already extended horizontal minimum.
+            at.x +%= clipped.dst.min.x -% read.min.x;
+            if (clipped.src.min.y < clipped.dst.min.y) at.y +%= read.min.x -% clipped.src.min.x;
+        }
+        try drawPixels(dst, clipped.dst, source, clipped.src.min, mask, at, requested);
         if (self) layer.save(layer.context, layer.id, clipped.dst);
         return;
     }
@@ -1002,6 +1010,7 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
     const grey_chan = if (grey_dst) scanlineChannel(dst) else dst.chan;
     var r = rect;
     if ((op == .D and !hasPadding(dst.chan) and !indexed and grey_chan == dst.chan) or !draw.rectclip(&r, dst.clipr) or !draw.rectclip(&r, dst.r)) return;
+    if (mask == null and !clipInput(&r, null, wrappedSub(mp, rect.min))) return;
     var src = source;
     var stencil = mask;
     const source_alias = source.sharesStorage(dst);
@@ -2156,9 +2165,8 @@ fn fillScaled(dst: Image, points: []const P, wind: i32, source: Image, offset: P
     defer dst.a.free(crossings);
     // fillline and fillpoint pass the same origin for src and memopaque.
     // Its finite clip rectangle applies before the source tile repeats.
-    const limit = 0x3ffffff;
     var src = source;
-    if (!draw.rectclip(&src.clipr, draw.Rect(-limit, -limit, limit, limit))) return;
+    if (!draw.rectclip(&src.clipr, opaque_clip)) return;
     var clip = dst.r;
     if (!draw.rectclip(&clip, dst.clipr)) return;
     if (mode == .vertical) {
@@ -3296,5 +3304,52 @@ test "repeated indexed alpha reads wrap after the final byte pair" {
             crc.update(dst.data);
         }
         try std.testing.expectEqual(case[1], crc.final());
+    }
+}
+
+test "drawclip wraps both inputs after clipping including the implicit opaque mask" {
+    const a = std.testing.allocator;
+    var dst = try Image.init(a, draw.Rect(0, 0, 8, 4), draw.GREY8);
+    defer dst.deinit();
+    dst.clipr = draw.Rect(1, 0, 7, 4);
+    var src = try Image.init(a, draw.Rect(-4, -2, 0, 0), draw.GREY8);
+    defer src.deinit();
+    src.repl = true;
+    src.clipr = draw.Rect(-6, -7, 9, 7);
+    @memcpy(src.data, "abcdefgh");
+    var mask = try Image.init(a, draw.Rect(4, 2, 8, 4), draw.GREY8);
+    defer mask.deinit();
+    mask.repl = true;
+    mask.clipr = draw.Rect(-5, -6, 14, 6);
+    mask.fill(0xffffffff);
+
+    const area = draw.Rect(-1, -1, 8, 4);
+    const sp = draw.Pt(-9, -8);
+    const h = 0x3ffffff;
+    // C drawclip rectangles and unloadmemimage bytes for shared and
+    // distinct origins, then draws near each boundary of memopaque.
+    const cases = [_]struct { P, R, R, R, []const u8 }{
+        .{ sp, draw.Rect(3, 1, 7, 4), draw.Rect(-1, -2, 3, 1), draw.Rect(7, 2, 11, 5), "...........dabc....hefg....dabc." },
+        .{ draw.Pt(6, -3), draw.Rect(2, 0, 7, 4), draw.Rect(-2, -1, 3, 3), draw.Rect(5, 2, 10, 6), "..ghefg...cdabc...ghefg...cdabc." },
+        .{ draw.Pt(-h - 3, 0), draw.Rect(2, 0, 7, 4), draw.Rect(-2, -1, 3, 3), draw.Rect(0, 0, 5, 4), "..ghefg...cdabc...ghefg...cdabc." },
+        .{ draw.Pt(h - 5, 0), draw.Rect(2, 0, 4, 4), draw.Rect(-2, -1, 0, 3), draw.Rect(0, 0, 2, 4), "..gh......cd......gh......cd...." },
+        .{ draw.Pt(0, -h - 2), draw.Rect(2, 1, 7, 4), draw.Rect(-2, -2, 3, 1), draw.Rect(0, 0, 5, 3), "..........cdabc...ghefg...cdabc." },
+        .{ draw.Pt(0, h - 3), draw.Rect(2, 0, 7, 2), draw.Rect(-2, -1, 3, 1), draw.Rect(0, 0, 5, 2), "..ghefg...cdabc................." },
+    };
+    for (cases, 0..) |case, i| {
+        const m: ?Image = if (i < 2) mask else null;
+        const clipped = drawclip(dst, area, src, sp, m, case[0]).?;
+        try std.testing.expectEqual(case[1], clipped.dst);
+        try std.testing.expectEqual(case[2], clipped.src);
+        try std.testing.expectEqual(case[3], clipped.mask);
+        @memset(dst.data, '.');
+        try memimagedraw(dst, area, src, sp, m, case[0], .SoverD);
+        try std.testing.expectEqualStrings(case[4], dst.data);
+    }
+    for ([_]P{ draw.Pt(h, 0), draw.Pt(-h - 10, 0) }) |mp| {
+        try std.testing.expect(drawclip(dst, area, src, sp, null, mp) == null);
+        @memset(dst.data, '.');
+        try memimagedraw(dst, area, src, sp, null, mp, .SoverD);
+        try std.testing.expectEqualStrings("................................", dst.data);
     }
 }
