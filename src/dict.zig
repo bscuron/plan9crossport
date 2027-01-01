@@ -71,6 +71,7 @@ fn nextEntry(format: data.Format, book: Str, start: usize) usize {
 
 const Printer = struct {
     program: Str = "dict",
+    oed_values: ?*markup.OedValues = null,
     out: *Io.Writer,
     robert_files: ?*robert.Files = null,
     col: usize = 0,
@@ -193,6 +194,7 @@ const Session = struct {
     offsets: std.ArrayList(usize) = .empty,
     current: usize = 0,
     last: u8 = 0,
+    oed_values: markup.OedValues = @splat(""),
     fn reset(s: *Session, pos: usize) !void {
         s.offsets.clearRetainingCapacity();
         s.current = 0;
@@ -297,7 +299,13 @@ const Session = struct {
             s.current += 1;
             if (all) try s.out.print("{d}\t", .{s.current});
             if (cmd == 'a') try s.out.print("#{d}\n", .{pos}) else {
-                var p = Printer{ .out = s.out, .offset = pos, .robert_files = s.robert_files, .col = if (all) 4 + @as(usize, @intFromBool(s.current > 10)) else 0 };
+                var p = Printer{
+                    .out = s.out,
+                    .oed_values = &s.oed_values,
+                    .offset = pos,
+                    .robert_files = s.robert_files,
+                    .col = if (all) 4 + @as(usize, @intFromBool(s.current > 10)) else 0,
+                };
                 if (s.debug) p.debug_offset = pos;
                 if (s.entryBytes(pos)) |entry| {
                     try p.print(s.format, entry, cmd);
@@ -412,11 +420,20 @@ fn runImpl(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
         return 1;
     };
     if (mkindex) {
+        var oed_values: markup.OedValues = @splat("");
         var pos: usize = 0;
         while (pos < book.len) {
             const end = nextEntry(info.format, book, pos);
             try out.print("{d}\t", .{pos});
-            var p = Printer{ .out = out, .program = "mkindex", .offset = pos, .robert_files = &files, .col = 4, .limit = 2000 };
+            var p = Printer{
+                .out = out,
+                .program = "mkindex",
+                .oed_values = &oed_values,
+                .offset = pos,
+                .robert_files = &files,
+                .col = 4,
+                .limit = 2000,
+            };
             if (debug != 0) p.debug_offset = pos;
             try p.print(info.format, book[pos..end], 'h');
             if (info.format != .roget) try p.nl(0);

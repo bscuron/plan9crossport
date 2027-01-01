@@ -371,3 +371,22 @@ with tempfile.TemporaryDirectory() as tmp:
     book.write_bytes(world(b"ok", b"", b"") + struct.pack(">HHH", 3, 0, 17) + b"two")
     compare("ce", stdin=b"#0+a\n.p\n.a\n#0++a\n.-a\n")
     check_index("ce", b"0\tok\n8\ttwo\n")
+
+    # OED gettag keeps auxiliary values in positional slots across entries.
+    # The fifth key is discarded but its value still writes to slot four.
+    first = b"<e><hw>one</hw><s1 num=4 st=obs>test<s1 num st>more</e>"
+    second = b"<e><hw>two</hw><s1 num st>again<s1 num=3=7 st=ali>last</e>"
+    (root / "oed2index").write_text(f"one\t0\ntwo\t{len(first)}\n")
+    (root / "oed2").write_bytes(first + second)
+    compare("oed", "-D", "-c", "/.*/P")
+    compare("oed", "-D", stdin=b"#0p\n.+p\n.-p\n")
+    for text in (b"<s1 num=4 cols=1 cols=2 st=obs cols=ali>test</e>",
+                 b"<s1 num=red\0blue st=obs>abc<sn num=1==A>def</e>",
+                 b"<s3 num=010>eight<s7n num=" + "字".encode() * 23 + b">wrap</e>",
+                 b"<s1 num=" + b"x" * 1001 + b">end</e>",
+                 b"<s1 a=" + b"x" * 1001 + b">end</e>",
+                 b"<gk>" * 21 + b"ab" + b"</gk>" * 22 + b"</e>",
+                 b"<hw>tea&parX", b"<hw>tea&badX", b"<hw>tea<unknown"):
+        (root / "oed2").write_bytes(b"<e>" + text)
+        compare("oed", "-D", "-c", "#0p")
+        compare("oed", "-D", "-c", "#0h")
