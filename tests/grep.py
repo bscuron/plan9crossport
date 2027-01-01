@@ -139,3 +139,16 @@ with tempfile.TemporaryDirectory() as tmp:
     (Path(tmp) / "head").write_bytes(b"a\n")
     (Path(tmp) / "tail").write_bytes(b"b\na\nb")
     check("-n", "a^b", "head", "tail")
+
+    # Full supplementary pages compare the first two UTF-8 bytes
+    # independently. Partial pages on either end still match normally.
+    points = [0x10000, 0x10001, 0x10fff, 0x11000, 0x20000, 0x30000,
+              0x3ffff, 0x40000, 0x40fff, 0x4fefe, 0x50000, 0x50fff,
+              0x60000, 0x80000, 0x90000, 0x100000, 0x10ffff]
+    data = b"x\n\xff\n" + "".join(chr(c) + "\n" for c in points).encode()
+    for low, high in ((0x10000, 0x50fff), (0x30000, 0x40fff), (0x10001, 0x4fefe),
+                      (0x10000, 0x10ffff), (0x30000, 0x40000), (0x30000, 0x50000),
+                      (0x40000, 0x10ffff), (0x10000, 0x90fff)):
+        pair = chr(low) + "-" + chr(high)
+        check("-n", "[" + pair + "]", data=data)
+        check("-v", "^[x" + pair + "]+$", data=data)
