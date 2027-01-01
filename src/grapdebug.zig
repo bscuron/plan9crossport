@@ -160,6 +160,24 @@ pub fn begin(d: *Debug, data: Str, events: []Expansion) void {
     d.base = @intFromPtr(data.ptr);
     d.events = events;
 }
+// Deferred bodies are expanded in chunks. Map their synthetic newline
+// and last character to the buffer the scanner actually visits. Definition
+// and macro events still point into the original, unexpanded input.
+pub fn mapBodyEnd(d: *Debug, input: Str, consumed: usize) void {
+    const end = if (d.body_end) |*e| e else return;
+    const pos = @intFromPtr(input.ptr);
+    if (end.last -% pos < consumed) {
+        for (d.events) |event| {
+            if (event.kind != .definition and event.kind != .call) continue;
+            if (end.last -% @intFromPtr(event.text.ptr) >= event.text.len) continue;
+            // A final bare name consumes the original synthetic newline
+            // as lookahead before pushing its replacement.
+            if (event.kind == .call and event.args.len == 0 and @intFromPtr(event.following.ptr) == end.newline) return;
+            break;
+        } else end.last = d.base + (d.rest.len -| (pos + consumed - end.last));
+    }
+    if (end.newline -% pos < consumed and d.rest.len != 0) end.newline = d.base + d.rest.len - 1;
+}
 fn call(d: *Debug, event: Expansion) !void {
     const raw = event.text;
     const body = event.body;
