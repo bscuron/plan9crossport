@@ -4,7 +4,7 @@ set -eu
 prefix=${1:-zig-out}
 ext=${2:-}
 cmp proto/allproto "$prefix/proto/allproto"
-for name in wc ndbmkhosts disk/mkfs upas/marshal 9term sam; do
+for name in wc ndbmkhosts disk/mkfs upas/marshal upas/list upas/token upas/deliver jpegdump 9term sam; do
     test "$prefix/bin/$name$ext" -ef "$prefix/bin/9$ext"
 done
 if [ -z "$ext" ]; then

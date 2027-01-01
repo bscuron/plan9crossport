@@ -130,6 +130,9 @@ are separate processes and require an installation of their own.
 | `yacc [-advSl] [-o file] [-s stem] [-D level] grammar` | Build LALR parsing tables and C parser source with typed actions, precedence, error recovery, headers and state reports. |
 | `upas/unesc` | Decode hexadecimal escapes inside encoded mail header words. |
 | `wmail [address]` | Open a mailto URL or invoke the configured MAILER in 9term. |
+| `upas/list check\|add patternfile addr [addr ...]` | Check address files against ordered patterns or append rules for unmatched addresses. |
+| `upas/token key [file]` | Print a daily token or check a file for a token from the last 14 days. |
+| `upas/deliver recipient fromaddr-file mbox` | Append stdin to a local mailbox under an advisory lock and log delivery. |
 | `upas/fs [-bdlnp] [-f mbox] [-m mount] [-s \| -S name]` | Serve local mboxes and numbered MIME parts over 9P. Support refresh, archiving, checked deletion and local notifications. |
 | `upas/msgcat message` | Display a local message or mailfs rawunix file with decoded headers and MIME text. |
 | `upas/nedmail [-rn] [-f mbox | -s message | -S service]` | Browse local and 9P messages, inspect MIME parts and save selected text or raw messages. |
