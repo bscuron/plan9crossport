@@ -26,6 +26,8 @@ extern "user32" fn GetForegroundWindow() callconv(.winapi) ?HWND;
 extern "user32" fn PostMessageW(HWND, u32, usize, isize) callconv(.winapi) i32;
 const client_class = wide("Plan9ZigFramebuffer");
 
+const cursor_property = wide("RioTestCursor");
+extern "user32" fn GetCursor() callconv(.winapi) ?win.HANDLE;
 fn child(init: std.process.Init, title: []const u8) !void {
     var window: @import("win32window.zig") = undefined;
     try window.openResizable(init.io, init.gpa, init.environ_map, title, 180, 125);
@@ -33,6 +35,9 @@ fn child(init: std.process.Init, title: []const u8) !void {
     // Bound the lifetime even if a controller or manager stops responding.
     const start = std.Io.Clock.awake.now(init.io);
     while (start.durationTo(std.Io.Clock.awake.now(init.io)).toSeconds() < 45) {
+        if (std.mem.startsWith(u8, title, "rio-new-")) {
+            if (GetCursor()) |cursor| _ = SetPropW(window.hwnd, cursor_property, cursor);
+        }
         if (try window.waitEvent(100)) if (try window.event() == .close) return;
     }
 }
@@ -572,6 +577,20 @@ fn moveTo(window: HWND, x: i32, y: i32) !void {
     return error.UnexpectedInputTarget;
 }
 
+fn changedCursor(h: HWND, last: ?win.HANDLE) !win.HANDLE {
+    for (0..40) |_| {
+        if (GetPropW(h, cursor_property)) |cursor| if (cursor != last) return cursor;
+        Sleep(25);
+    }
+    return error.CursorUnchanged;
+}
+fn expectCursor(h: HWND, want: win.HANDLE) !void {
+    for (0..40) |_| {
+        if (GetPropW(h, cursor_property) == want) return;
+        Sleep(25);
+    }
+    return error.WrongCursor;
+}
 fn chooseAction(manager_pid: u32, host: HWND, index: i32, count: i32) !void {
     try moveTo(host, 610, 90);
     {
@@ -667,6 +686,31 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8) !void {
     try expectFrames(manager_pid, 12);
     try expectBox(terminal, .{ .left = 224, .top = 184, .right = 916, .bottom = 346 });
     if (GetPropW(top[1], leaked_button) != null) return error.NewSweepReachedControl;
+    // Observe the framebuffer's own cursor while holding the pointer
+    // still. Reshape changes target to aim on release, then box on press.
+    try moveTo(terminal, 600, 255);
+    const arrow = try changedCursor(terminal, null);
+    try chooseAction(manager_pid, host, 1, 5);
+    try moveTo(terminal, 600, 255);
+    mouse_event(8, 0, 0, 0, 0);
+    mouse_event(16, 0, 0, 0, 0);
+    const aim = try changedCursor(terminal, arrow);
+    const box_cursor = blk: {
+        mouse_event(8, 0, 0, 0, 0);
+        defer mouse_event(16, 0, 0, 0, 0);
+        break :blk try changedCursor(terminal, aim);
+    };
+    if (box_cursor == arrow) return error.NoBox;
+    try expectCursor(terminal, arrow);
+    // Move goes directly to the same box cursor on the first press.
+    try chooseAction(manager_pid, host, 2, 5);
+    try moveTo(terminal, 600, 255);
+    {
+        mouse_event(8, 0, 0, 0, 0);
+        defer mouse_event(16, 0, 0, 0, 0);
+        try expectCursor(terminal, box_cursor);
+    }
+    try expectCursor(terminal, arrow);
     cleanup(title);
     try expectFrames(manager_pid, 8);
     std.debug.print("New cancellation and sweep over foreign controls passed\n", .{});
