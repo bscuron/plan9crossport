@@ -259,6 +259,13 @@ compare bunzip2 -c "$tmp/created"
 "$ref/bunzip2" -c "$tmp/created" > "$tmp/got"
 cmp src/main.zig "$tmp/got"
 rm "$tmp/created"
+compare zip -v "$tmp/lines" "$tmp/absent"
+compare zip -f "$tmp/created" "$tmp/lines" "$tmp/absent"
+test ! -e "$tmp/created"
+compare zip "$tmp/input/absent"
+compare unzip -scf "$tmp/input"
+printf 'PK\003\004' > "$tmp/created"
+compare unzip -stf "$tmp/created"
 "$nine" zip -f "$tmp/created" README.md src/main.zig
 "$nine" zip -Df "$tmp/got" README.md src/main.zig 2>"$tmp/err"
 cmp "$tmp/created" "$tmp/got"
@@ -274,6 +281,13 @@ compare unzip -stf "$tmp/created"
 cmp src/main.zig "$tmp/got"
 "$nine" zip README.md | "$ref/unzip" -sc > "$tmp/got"
 cmp README.md "$tmp/got"
+# Damaged local metadata ends a stream but permits seeking to the next member.
+for offset in 14 18 22 8 0; do
+    printf '\201\202\203\004' | dd of="$tmp/created" bs=1 seek="$offset" conv=notrunc 2>/dev/null
+    compare unzip -cf "$tmp/created"
+    compare unzip -stf "$tmp/created"
+    "$nine" zip -f "$tmp/created" README.md src/main.zig
+done
 rm "$tmp/created"
 "$ref/zip" README.md | "$nine" unzip -sc > "$tmp/got"
 cmp README.md "$tmp/got"
@@ -307,7 +321,7 @@ cmp "$tmp/ref.data" "$tmp/got.data"
 # Read a slice of the reference image over 9P and reject write access.
 {
     printf '\023\000\000\000d\377\377\000\040\000\000\006\0009P2000'
-    printf '\024\000\000\000h\001\000\001\000\000\000\377\377\377\377\001\000u\000\000'
+    printf '\024\000\000\000h\001\000\001\000\000\000\201\202\203\004\001\000u\000\000'
     printf '\034\000\000\000n\002\000\001\000\000\000\002\000\000\000\001\000\011\000hello.txt'
     printf '\014\000\000\000p\003\000\002\000\000\000\002'
     printf '\014\000\000\000p\004\000\002\000\000\000\000'
@@ -513,7 +527,7 @@ compare mtime "$tmp/input" "$tmp/created"
 {
     # version, attach fid 1, walk to "file" on fid 2, open read/write
     printf '\023\000\000\000d\377\377\000\040\000\000\006\0009P2000'
-    printf '\024\000\000\000h\001\000\001\000\000\000\377\377\377\377\001\000u\000\000'
+    printf '\024\000\000\000h\001\000\001\000\000\000\201\202\203\004\001\000u\000\000'
     printf '\027\000\000\000n\002\000\001\000\000\000\002\000\000\000\001\000\004\000file'
     printf '\014\000\000\000p\003\000\002\000\000\000\002'
     # write "abc" at offset 2, read back with the zero-filled gap, clunk

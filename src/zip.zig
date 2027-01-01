@@ -6,7 +6,13 @@ const Args = []const [:0]const u8;
 const flate = @import("flate.zig");
 const DosTime = @import("calendar.zig").DosTime;
 
-const Identity = @import("metadata.zig").Identity;
+const meta = @import("metadata.zig");
+const Identity = meta.Identity;
+
+fn openError(io: Io, path: Str, err: anyerror) error{Reported} {
+    std.debug.print("zip: can't open {s}: {s}\n", .{ path, meta.errorText(meta.pathError(io, path, err)) });
+    return error.Reported;
+}
 
 const Count = struct {
     total: u64 = 0,
@@ -177,7 +183,7 @@ const Archive = struct {
     fn add(a: *Archive, path: Str, depth: usize) !void {
         const windows = @import("builtin").os.tag == .windows;
         const cwd = Io.Dir.cwd();
-        const stat = try cwd.statFile(a.io, path, .{});
+        const stat = cwd.statFile(a.io, path, .{}) catch |err| return openError(a.io, path, err);
         if (a.archive_id) |archive| if (archive.inode == stat.inode and stat.kind == .file) {
             const probe = cwd.openFile(a.io, path, .{}) catch return;
             defer probe.close(a.io);
@@ -187,6 +193,10 @@ const Archive = struct {
         const relative = if (windows) try @import("archive.zig").windowsName(a.alloc, path) else path;
         const root = dir and std.mem.eql(u8, relative, ".");
         const name = if (root) "" else if (dir) try std.fmt.allocPrint(a.alloc, "{s}/", .{relative}) else relative;
+        const file = if (dir) null else cwd.openFile(a.io, path, .{}) catch |err| return openError(a.io, path, err);
+        defer if (file) |f| f.close(a.io);
+        const folder = if (!dir) null else cwd.openDir(a.io, path, .{ .iterate = true }) catch |err| return openError(a.io, path, err);
+        defer if (folder) |d| d.close(a.io);
         if (!root) {
             var member: Member = .{
                 .name = name,
@@ -201,18 +211,12 @@ const Archive = struct {
             if (a.options.verbose != 0) std.debug.print("adding {s}\n", .{name});
             try member.header(a.out, false, a.file == null);
             a.offset += 30 + name.len + member.extraLen(false);
-            if (!dir) {
-                const file = try cwd.openFile(a.io, path, .{});
-                defer file.close(a.io);
-                try a.compress(file, &member);
-            }
+            if (file) |f| try a.compress(f, &member);
             try a.members.append(a.alloc, member);
         }
-        if (dir) {
-            const folder = try cwd.openDir(a.io, path, .{ .iterate = true });
-            defer folder.close(a.io);
-            try Identity.init(folder.handle, stat.inode).enter(&a.ancestors, depth);
-            var it = folder.iterate();
+        if (folder) |d| {
+            try Identity.init(d.handle, stat.inode).enter(&a.ancestors, depth);
+            var it = d.iterate();
             while (try it.next(a.io)) |entry| {
                 const child = if (windows and !std.mem.eql(u8, path, "."))
                     try std.fs.path.join(a.alloc, &.{ path, entry.name })
@@ -279,20 +283,43 @@ pub fn run(io: Io, alloc: Allocator, zone: ?Str, argv: Args, out: *Io.Writer) !u
     // Self-exclusion queries FileAllInformation on the newly created handle.
     // On native Windows GENERIC_WRITE alone lacks FILE_READ_ATTRIBUTES.
     const windows = @import("builtin").os.tag == .windows;
-    const file = if (opts.archive) |path| try cwd.createFile(io, path, .{
+    const file = if (opts.archive) |path| cwd.createFile(io, path, .{
         .read = windows,
         .permissions = if (windows) .default_file else .fromMode(0o664),
-    }) else null;
-    defer if (file) |f| f.close(io);
+    }) catch |err| {
+        std.debug.print("zip: can't create {s}: {s}\n\n", .{ path, meta.errorText(meta.pathError(io, path, err)) });
+        return 1;
+    } else null;
+    var complete = false;
+    var output_inode: ?Io.File.INode = null;
+    defer if (file) |f| {
+        f.close(io);
+        if (!complete) {
+            const path = opts.archive.?;
+            // Never unlink devices or symlinks used as archive targets.
+            const info = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch null;
+            if (info != null and info.?.kind == .file and info.?.inode == output_inode) {
+                std.debug.print("zip: removing output file {s}\n", .{path});
+                cwd.deleteFile(io, path) catch {};
+            }
+        }
+    };
     var buf: [8192]u8 = undefined;
     var fw: Io.File.Writer = undefined;
     // A Windows positional header patch also moves the synchronous file
     // cursor. Keep the next record offset in the writer for named archives.
     if (file) |f| fw = f.writer(io, &buf);
     var a: Archive = .{ .io = io, .alloc = arena.allocator(), .options = opts, .out = if (file != null) &fw.interface else out, .file = file };
-    if (file) |f| a.archive_id = Identity.init(f.handle, (try f.stat(io)).inode);
-    for (opts.files) |path| try a.add(path, 0);
+    if (file) |f| {
+        output_inode = (try f.stat(io)).inode;
+        a.archive_id = Identity.init(f.handle, output_inode.?);
+    }
+    for (opts.files) |path| a.add(path, 0) catch |err| {
+        if (err == error.Reported) return 1;
+        return err;
+    };
     try a.finish();
+    complete = true;
     return 0;
 }
 
@@ -376,10 +403,25 @@ const Central = struct {
     directory: bool,
 };
 
-fn readMember(io: Io, alloc: Allocator, in: *Io.Reader, out: *Io.Writer, opts: Options, central: ?Central) !bool {
+fn unzipError(comptime fmt: Str, args: anytype) error{Reported} {
+    std.debug.print("unzip: " ++ fmt ++ "\n", args);
+    return error.Reported;
+}
+
+fn readMember(io: Io, alloc: Allocator, source: *Io.File.Reader, out: *Io.Writer, opts: Options, central: ?Central) !bool {
+    return readLocal(io, alloc, source, out, opts, central) catch |err| switch (err) {
+        error.EndOfStream => unzipError("unexpected eof reading file information", .{}),
+        else => err,
+    };
+}
+
+fn readLocal(io: Io, alloc: Allocator, source: *Io.File.Reader, out: *Io.Writer, opts: Options, central: ?Central) !bool {
+    const in = &source.interface;
+    const offset = source.logicalPos();
     const signature = try in.peek(4);
-    if (std.mem.eql(u8, signature, &std.zip.central_file_header_sig) or std.mem.eql(u8, signature, &std.zip.end_record_sig)) return false;
-    if (!std.mem.eql(u8, signature, &std.zip.local_file_header_sig)) return error.BadHeader;
+    if (std.mem.eql(u8, signature, &std.zip.central_file_header_sig)) return false;
+    if (!std.mem.eql(u8, signature, &std.zip.local_file_header_sig))
+        return unzipError("bad magic number {x} at {d}", .{ std.mem.readInt(u32, signature[0..4], .little), offset });
     const h = try in.takeStruct(std.zip.LocalFileHeader, .little);
     if (h.flags.encrypted) return error.UnsupportedZip;
     const name = try alloc.alloc(u8, h.filename_len);
@@ -410,14 +452,29 @@ fn readMember(io: Io, alloc: Allocator, in: *Io.Reader, out: *Io.Writer, opts: O
             }
         }
     }
-    const size = if (central) |c| c.entry.uncompressed_size else local.size;
-    const stats = switch (h.compression_method) {
-        .store => try stored(in, target, size),
-        .deflate => try flate.inflate(alloc, in, target),
-        else => return error.UnsupportedCompression,
+    errdefer if (dest != null and dest.?.file != null) {
+        // Destination.close discards the pending atomic file.
+        std.debug.print("unzip: removing output file {s}\n", .{name});
     };
-    var crc = if (central) |c| c.entry.crc32 else h.crc32;
-    var expected = size;
+    const start = source.logicalPos();
+    const stats = switch (h.compression_method) {
+        .store => try stored(in, target, if (central) |c| c.entry.compressed_size else local.compressed),
+        .deflate => flate.inflate(alloc, in, target) catch |err| {
+            const reason = flate.flateerr(switch (err) {
+                error.EndOfStream, error.ReadFailed => flate.FlateInputFail,
+                error.WriteFailed => flate.FlateOutputFail,
+                error.OutOfMemory => flate.FlateNoMem,
+                error.FlateInternal => flate.FlateInternal,
+                else => flate.FlateCorrupted,
+            });
+            if (opts.table) return unzipError("inflate {s} failed: {s}", .{ name, reason });
+            return unzipError("inflate failed: {s}", .{reason});
+        },
+        else => return unzipError("can't handle compression method {d} for {s}", .{ @backingInt(h.compression_method), name }),
+    };
+    const consumed = source.logicalPos() - start;
+    var crc = h.crc32;
+    var expected = local.size;
     var compressed = local.compressed;
     const descriptor = @as(u16, @bitCast(h.flags)) & 8 != 0;
     if (descriptor) {
@@ -431,12 +488,6 @@ fn readMember(io: Io, alloc: Allocator, in: *Io.Reader, out: *Io.Writer, opts: O
             expected = try in.takeInt(u32, .little);
         }
     }
-    if (stats.size != expected or stats.crc != crc) return error.BadChecksum;
-    if (central) |c| if (stats.size != c.entry.uncompressed_size or stats.crc != c.entry.crc32) return error.BadChecksum;
-    if (dest) |*d| {
-        if (target) |w| try w.flush();
-        try d.finish(io, if (opts.times) time.seconds(io, opts.zone) else null, false);
-    }
     if (wanted and opts.table) {
         try list(io, opts, out, name, expected, time);
         if (opts.verbose > 1) {
@@ -447,6 +498,15 @@ fn readMember(io: Io, alloc: Allocator, in: *Io.Reader, out: *Io.Writer, opts: O
             }
         }
     }
+    if (stats.crc != crc or (central != null and stats.crc != central.?.entry.crc32))
+        return unzipError("crc mismatch for {s}", .{name});
+    if (stats.size != expected or (central != null and stats.size != central.?.entry.uncompressed_size))
+        return unzipError("output size mismatch for {s}", .{name});
+    if (consumed != compressed) return unzipError("input size mismatch for {s}", .{name});
+    if (dest) |*d| {
+        if (target) |w| try w.flush();
+        try d.finish(io, if (opts.times) time.seconds(io, opts.zone) else null, false);
+    }
     return true;
 }
 
@@ -456,12 +516,19 @@ pub fn unzip(io: Io, alloc: Allocator, zone: ?Str, argv: Args, out: *Io.Writer) 
         return 1;
     };
     opts.zone = zone;
-    const file = if (opts.archive) |path| try Io.Dir.cwd().openFile(io, path, .{}) else Io.File.stdin();
+    const file = if (opts.archive) |path| Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
+        std.debug.print("unzip: can't open {s}: {s}\n", .{ path, meta.errorText(meta.pathError(io, path, err)) });
+        return 1;
+    } else Io.File.stdin();
     defer if (opts.archive != null) file.close(io);
     var buf: [8192]u8 = undefined;
+    var status: u8 = 0;
     if (opts.stream) {
         var source = file.readerStreaming(io, &buf);
-        while (try readMember(io, alloc, &source.interface, out, opts, null)) {}
+        while (readMember(io, alloc, &source, out, opts, null) catch |err| {
+            if (err != error.Reported) return err;
+            return 1;
+        }) {}
     } else {
         var source = file.reader(io, &buf);
         var entries = std.zip.Iterator.init(&source) catch {
@@ -490,11 +557,18 @@ pub fn unzip(io: Io, alloc: Allocator, zone: ?Str, argv: Args, out: *Io.Writer) 
             } else {
                 try source.seekTo(entry.file_offset);
                 const directory = h.version_needed_to_extract >> 8 == 0 and h.external_file_attributes & 0x10 != 0;
-                if (!try readMember(io, alloc, &source.interface, out, opts, .{ .entry = entry, .directory = directory })) return error.BadHeader;
+                const ok = readMember(io, alloc, &source, out, opts, .{ .entry = entry, .directory = directory }) catch |err| blk: {
+                    if (err != error.Reported) return err;
+                    break :blk false;
+                };
+                if (!ok) {
+                    std.debug.print("unzip: skipping {s}\n", .{name});
+                    status = 1;
+                }
             }
         }
     }
-    return 0;
+    return status;
 }
 
 test "zip member selection requires a full path component" {
@@ -579,9 +653,9 @@ test "ZIP64 descriptors and seekable size patches round-trip through stream extr
         try r.seekTo(0);
         var bytes: [128]u8 = undefined;
         var out = Io.Writer.fixed(&bytes);
-        try t.expect(try readMember(t.io, t.allocator, &r.interface, &out, .{ .stdout = true }, null));
+        try t.expect(try readMember(t.io, t.allocator, &r, &out, .{ .stdout = true }, null));
         try t.expectEqualStrings(payload, out.buffered());
-        try t.expect(!try readMember(t.io, t.allocator, &r.interface, &out, .{ .stdout = true }, null));
+        try t.expect(!try readMember(t.io, t.allocator, &r, &out, .{ .stdout = true }, null));
     }
 }
 
