@@ -1107,6 +1107,7 @@ const Context = struct {
     defs: @import("pic/expand.zig").Definitions = .{ .grap = true },
     raw: Str = "",
     part_offset: usize = 0,
+    input_depth: usize = 0,
     fn picture(c: *Context, source: Str, complete: bool) !void {
         const a = c.alloc;
         var body = Writer.Allocating.init(a);
@@ -1131,7 +1132,11 @@ const Context = struct {
     }
     const Picture = struct { template: *const Graph, body: *Writer.Allocating };
     fn runParts(c: *Context, graph: *Graph, source: Str, depth: usize, picture_state: ?Picture) anyerror!void {
-        if (depth > 40) return error.RecursionLimit;
+        // A copied file can start a new graph, resetting the parser nesting
+        // level. Bound the active input stack independently of that level.
+        if (c.input_depth >= 40) return error.RecursionLimit;
+        c.input_depth += 1;
+        defer c.input_depth -= 1;
         const a = c.alloc;
         const saved_trace = c.trace;
         const saved_events = c.defs.events;
@@ -1145,7 +1150,8 @@ const Context = struct {
             c.defs.trace = parent_trace;
             c.raw = saved_raw;
             c.defs.source = saved_source;
-            if (depth != 0) {
+            const in_file = if (saved_source) |src| src.resume_at != null else false;
+            if (depth != 0 and !(failed and in_file)) {
                 c.trace = saved_trace;
                 const nested = c.fault;
                 c.fault = saved_fault;
@@ -1167,6 +1173,9 @@ const Context = struct {
             const data = try c.defs.expand(c.io, a, remaining, 0);
             const pause = c.defs.pause;
             c.raw = if (pause) |p| data[p.offset..] else "";
+            if (c.defs.source) |*src| {
+                if (pause) |p| src.line += std.mem.countScalar(u8, remaining[0 .. remaining.len - p.tail.len], '\n');
+            }
             if (c.debug) |d| {
                 d.begin(data, events.items);
                 d.statement_end = null;
@@ -1175,7 +1184,7 @@ const Context = struct {
             var input = Lexer{ .rest = data };
             while (input.peek().len != 0) {
                 if (input.accept(";")) continue;
-                if (depth == 0) if (graphLine(input)) |line| {
+                if (picture_state != null) if (graphLine(input)) |line| {
                     const body = picture_state.?.body;
                     input.rest = line.rest;
                     try c.trace.emit(c.out, data.len - input.rest.len);
@@ -1209,7 +1218,7 @@ const Context = struct {
                     if (c.debug) |d| try d.out.print("graphname = <{s}>, graphpos = <{s}>\n", .{ graph.name, graph.placement });
                     continue;
                 };
-                try graph.parse(&input, depth);
+                try graph.parse(&input, if (picture_state != null) 0 else depth);
             }
             try c.trace.emit(c.out, data.len);
             if (c.trace.failure) |failure| {
@@ -1219,12 +1228,19 @@ const Context = struct {
             }
             if (c.debug) |d| try d.through(0);
             const p = pause orelse break;
+            if (p.file) |file| {
+                const parent = c.defs.source.?;
+                defer c.defs.source = parent;
+                const child = file.origin;
+                c.defs.source = .{ .out = c.out, .file = child.file, .line = child.first, .resume_at = child.resume_at };
+                try c.runParts(graph, child.input, depth + 1, picture_state);
+                try c.out.print(".lf {d} {s}\n", .{ file.line, parent.file });
+            }
             for (p.calls.items) |call| {
                 if (call.rest.len != 0) try c.runParts(graph, call.rest, depth + 1, null);
                 if (c.debug) |d| try d.endCall(call.args, call.following);
             }
             if (p.tail.len == 0) break;
-            if (c.defs.source) |*src| src.line += std.mem.countScalar(u8, remaining[0 .. remaining.len - p.tail.len], '\n');
             remaining = p.tail;
         }
     }
@@ -1658,4 +1674,50 @@ test "grap resumes nested macros after the selected arm has updated definitions"
         try t.expectEqual(3, std.mem.count(u8, text, "\"after\" at xy_gg(2,2)"));
         try t.expectEqual(0, debug.macro_depth);
     }
+}
+
+test "grap nested copy executes selected branches and resumes each source file" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const middle = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "middle" });
+    const leaf = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "leaf" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "middle", .data = try std.fmt.allocPrint(a,
+        \\if 0 then {{copy "missing-grap-nested"}}
+        \\mark
+        \\if 1 then {{copy "{s}"}}
+        \\mark
+        \\
+    , .{leaf}) });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf", .data =
+        \\if 1 then {define mark @"after" at 2,2@} else {define mark @"wrong" at 3,3@}
+        \\mark
+        \\
+    });
+    var out = Writer.Allocating.init(a);
+    var c = Context{ .io = t.io, .alloc = a, .out = &out.writer, .lib = null };
+    try c.process(try std.fmt.allocPrint(a,
+        \\.G1
+        \\define mark @"before" at 1,1@
+        \\copy "{s}"
+        \\mark
+        \\.G2
+        \\
+    , .{middle}), "-");
+    const text = out.written();
+    const lines = try std.fmt.allocPrint(a, ".lf 1 {s}\n.lf 1 {s}\n.lf 3 {s}\n.lf 3 -\n", .{ middle, leaf, middle });
+    try t.expect(std.mem.find(u8, text, lines) != null);
+    try t.expectEqual(1, std.mem.count(u8, text, "\"before\" at xy_gg(1,1)"));
+    try t.expectEqual(3, std.mem.count(u8, text, "\"after\" at xy_gg(2,2)"));
+
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf", .data = "if 1 then {copy \"missing-grap-nested\"}\n" });
+    const caller = try std.fmt.allocPrint(a, "copy \"{s}\"\n", .{middle});
+    try t.expectError(error.CopyFailed, c.picture(caller, true));
+    var position = c.fault.offset;
+    const change = c.trace.locate(&position) orelse return error.TestUnexpectedResult;
+    try t.expectEqualStrings(leaf, change.origin.file);
+    try t.expectEqual(caller.len, change.origin.resume_at.?);
 }
