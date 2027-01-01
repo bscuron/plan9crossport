@@ -14,8 +14,10 @@ const SavedFill = struct {
 };
 
 const Stack = struct {
-    // A detached screen owns its old framebuffer until the last window closes.
+    // The client may free and reuse the image ID while this screen still
+    // owns the detached framebuffer or holds a window on its parent screen.
     base: ?u32,
+    parent: ?View = null,
     state: layer.Screen,
     fill: union(enum) { id: u32, saved: *SavedFill },
     released: bool = false,
@@ -28,7 +30,7 @@ const Stack = struct {
                 s.state.a.destroy(saved);
             }
         }
-        if (s.base == null) s.state.image.deinit();
+        if (s.base == null and s.parent == null) s.state.image.deinit();
         s.state.deinit();
     }
 };
@@ -244,22 +246,23 @@ pub const Device = struct {
     }
     // Read a composed base from the innermost windows outward. After a
     // direct draw, propagate updated visible pixels in the reverse order.
-    fn syncScreen(d: *Device, id: u32, comptime direction: enum { expose, capture }) void {
-        var it = d.screens.valueIterator();
-        while (it.next()) |s| {
-            if (s.base != id) continue;
-            if (direction == .capture) s.state.capture();
-            var views = d.views.iterator();
-            while (views.next()) |v| if (d.screens.get(v.value_ptr.screen).?.base == id) {
-                d.syncScreen(v.key_ptr.*, direction);
-            };
-            if (direction == .expose) s.state.expose(s.state.image.r);
-        }
+    const Direction = enum { expose, capture };
+    fn syncScreen(d: *Device, id: u32, comptime direction: Direction) void {
+        if (d.screenForBase(id)) |stack| d.syncStack(stack, direction);
     }
-    fn isBase(d: *Device, id: u32) bool {
+    fn syncStack(d: *Device, stack: *Stack, comptime direction: Direction) void {
+        if (direction == .capture) stack.state.capture();
         var it = d.screens.valueIterator();
-        while (it.next()) |s| if (s.base == id) return true;
-        return false;
+        while (it.next()) |child| {
+            const parent = child.parent orelse continue;
+            if (d.screens.getPtr(parent.screen) == stack) d.syncStack(child, direction);
+        }
+        if (direction == .expose) stack.state.expose(stack.state.image.r);
+    }
+    fn screenForBase(d: *Device, id: u32) ?*Stack {
+        var it = d.screens.valueIterator();
+        while (it.next()) |s| if (s.base == id) return s;
+        return null;
     }
     // A screen keeps its fill alive even after the client frees the id.
     // Until then, look it up on each exposure so edits to the tile are visible.
@@ -296,14 +299,28 @@ pub const Device = struct {
         }
         try mem.memimagedraw(stack.state.background, area, tile, source, null, draw.ZP, .S);
     }
+    fn deleteWindow(d: *Device, v: View) !void {
+        const stack = d.screens.getPtr(v.screen).?;
+        try d.fillBackground(stack, v.window.screenr, v.window.image.r.min);
+        stack.state.delete(v.window);
+    }
     fn releaseScreen(d: *Device, id: u32) !void {
-        const stack = d.screens.getPtr(id) orelse return error.UnknownScreen;
-        if (stack.state.layers.items.len != 0) {
-            stack.released = true;
-            return;
+        var current = id;
+        while (true) {
+            const stack = d.screens.getPtr(current) orelse return error.UnknownScreen;
+            if (stack.state.layers.items.len != 0) {
+                stack.released = true;
+                return;
+            }
+            const parent = if (stack.base == null) stack.parent else null;
+            stack.deinit();
+            _ = d.screens.remove(current);
+            // This screen held the last reference to its parent's window.
+            const v = parent orelse return;
+            try d.deleteWindow(v);
+            if (!d.screens.getPtr(v.screen).?.released) return;
+            current = v.screen;
         }
-        stack.deinit();
-        _ = d.screens.remove(id);
     }
     fn restack(d: *Device, r: *Io.Reader) !void {
         const front = try r.takeByte() != 0;
@@ -371,7 +388,7 @@ pub const Device = struct {
                     const logical = try point(&r);
                     const physical = try point(&r);
                     if (d.views.get(id)) |v| {
-                        if (d.isBase(id)) return error.ImageInUse;
+                        if (d.screenForBase(id) != null) return error.ImageInUse;
                         const stack = d.screens.getPtr(v.screen).?;
                         // memlorigin deletes a shadow at the old physical origin.
                         const old = v.window.screenr;
@@ -395,10 +412,10 @@ pub const Device = struct {
                     const fill = try number(&r);
                     _ = try d.image(fill);
                     _ = try r.takeByte();
-                    if (screen == 0 or d.screens.contains(screen) or d.isBase(base)) return error.ScreenExists;
+                    if (screen == 0 or d.screens.contains(screen) or d.screenForBase(base) != null) return error.ScreenExists;
                     var stack = try layer.Screen.init(d.a, output.*);
                     errdefer stack.deinit();
-                    try d.screens.put(d.a, screen, .{ .base = base, .state = stack, .fill = .{ .id = fill } });
+                    try d.screens.put(d.a, screen, .{ .base = base, .parent = d.views.get(base), .state = stack, .fill = .{ .id = fill } });
                 },
                 'F' => try d.releaseScreen(try number(&r)),
                 'b' => {
@@ -437,14 +454,21 @@ pub const Device = struct {
                 'f' => {
                     const id = try number(&r);
                     if (id != 0) {
-                        if (d.isBase(id)) return error.ImageInUse;
                         try d.retainFill(id);
+                        if (d.screenForBase(id)) |stack| {
+                            stack.base = null;
+                            if (stack.parent != null) {
+                                _ = d.views.remove(id);
+                            } else {
+                                _ = d.images.remove(id);
+                            }
+                            d.removeFont(id);
+                            continue;
+                        }
                         if (d.views.get(id)) |v| {
-                            const stack = d.screens.getPtr(v.screen).?;
-                            try d.fillBackground(stack, v.window.screenr, v.window.image.r.min);
+                            try d.deleteWindow(v);
                             _ = d.views.remove(id);
-                            stack.state.delete(v.window);
-                            if (stack.released) try d.releaseScreen(v.screen);
+                            if (d.screens.getPtr(v.screen).?.released) try d.releaseScreen(v.screen);
                             d.removeFont(id);
                             continue;
                         }
@@ -799,7 +823,7 @@ test "screen attached before resize stays live through replacement and release" 
     alloc[1] = 2;
     try d.write(&alloc);
     try d.write("F\x01\x00\x00\x00");
-    try std.testing.expect(d.isBase(0));
+    try std.testing.expect(d.screenForBase(0) != null);
 }
 
 test "screens share the last fill after freeing and reusing its image ID" {
@@ -830,4 +854,36 @@ test "screens share the last fill after freeing and reusing its image ID" {
     try d.fillBackground(stack, area, area.min);
     try std.testing.expectEqual(93, stack.state.background.pixel(area.min));
     try std.testing.expectEqual(0, stack.state.background.pixel(draw.ZP));
+}
+
+test "freeing a screen base permits image ID reuse and cascades through detached windows" {
+    const a = std.testing.allocator;
+    var d = Device{ .a = a };
+    defer d.deinit();
+    try d.initScreen("2x2");
+    const rect = draw.Rect(0, 0, 2, 2);
+    try d.images.put(a, 1, try Image.init(a, rect, draw.XRGB32));
+    var packet: [14]u8 = @splat(0);
+    packet[0] = 'A';
+    packet[1] = 1;
+    packet[5] = 1;
+    try d.write(&packet);
+    const outer = try d.screens.getPtr(1).?.state.create(rect, 0xffffffff);
+    try d.views.put(a, 2, .{ .screen = 1, .window = outer });
+    packet[1] = 2;
+    packet[5] = 2;
+    try d.write(&packet);
+    const inner = try d.screens.getPtr(2).?.state.create(rect, 0x000000ff);
+    try d.views.put(a, 3, .{ .screen = 2, .window = inner });
+    try d.write("f\x01\x00\x00\x00f\x02\x00\x00\x00");
+    try std.testing.expectError(error.UnknownImage, d.image(1));
+    try std.testing.expectError(error.UnknownImage, d.image(2));
+    try d.images.put(a, 1, try Image.init(a, rect, draw.GREY8));
+    try d.images.put(a, 2, try Image.init(a, rect, draw.GREY8));
+    try d.write("F\x01\x00\x00\x00F\x02\x00\x00\x00");
+    try std.testing.expectEqual(2, d.screens.count());
+    try d.write("f\x03\x00\x00\x00");
+    try std.testing.expectEqual(0, d.screens.count());
+    try std.testing.expectEqual(draw.GREY8, (try d.image(1)).chan);
+    try std.testing.expectEqual(draw.GREY8, (try d.image(2)).chan);
 }
