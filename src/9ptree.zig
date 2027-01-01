@@ -4,6 +4,7 @@ const Io = std.Io;
 const getuser = @import("environment.zig").getuser;
 const p = @import("ninep.zig");
 const lib = @import("lib9p.zig");
+const post9p = @import("post9p.zig");
 const Stat = p.Stat;
 const Msg = p.Message;
 const Str = []const u8;
@@ -131,6 +132,26 @@ pub const Tree = struct {
     /// serialized across connections, with transport I/O outside the lock.
     pub fn serve(tree: *Tree, comptime name: Str, in: *Io.Reader, out: *Io.Writer) !void {
         return tree.serveWithLong(name, in, out, c_ulong);
+    }
+
+    /// Named service branch of threadpostmountsrv. Publish synchronously
+    /// so clients can dial immediately. Await or cancel the worker before
+    /// freeing the shared tree. Each client gets its own fid and tag pools.
+    pub fn post(tree: *Tree, comptime name: Str, user: Str, env: *const std.process.Environ.Map) !Io.Future(anyerror!void) {
+        const Worker = struct {
+            fn session(shared: *Tree, in: *Io.Reader, out: *Io.Writer) !void {
+                try shared.serve(name, in, out);
+            }
+
+            fn run(shared: *Tree, posted: post9p.Service) anyerror!void {
+                var service = posted;
+                defer service.deinit(shared.io);
+                try service.run(shared.io, shared, session);
+            }
+        };
+        var service = try post9p.listen(tree.io, tree.allocator, user, env, name);
+        errdefer service.deinit(tree.io);
+        return tree.io.concurrent(Worker.run, .{ tree, service });
     }
 
     fn serveWithLong(tree: *Tree, comptime name: Str, in: *Io.Reader, out: *Io.Writer, comptime ULong: type) !void {
@@ -1028,4 +1049,50 @@ test "lib9p file helpers use C names for creation, permissions and walk" {
     const walked = tree.root.retain().walkfile("report\x00/other") orelse return error.FileNotFound;
     defer walked.closefile();
     try t.expectEqual(file, walked);
+}
+
+test "lib9p posted tree publishes before return and isolates clients until cancellation" {
+    if (!Io.net.has_unix_sockets) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const ns = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path });
+    defer t.allocator.free(ns);
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("NAMESPACE", ns);
+    const path = try std.fs.path.join(t.allocator, &.{ ns, "tree" });
+    defer t.allocator.free(path);
+    const addr = try Io.net.UnixAddress.init(path);
+    const tree = try Tree.init(t.io, t.allocator, "ann", null, 0o755, null);
+    defer tree.deinit();
+    const file = try tree.root.createfile("file", null, 0o644, null);
+    defer file.closefile();
+    {
+        var worker = try tree.post("tree", "ann", &env);
+        defer worker.cancel(t.io) catch {};
+        try t.expectError(error.AddressInUse, tree.post("tree", "ann", &env));
+        const first = try addr.connect(t.io);
+        defer first.close(t.io);
+        const second = try addr.connect(t.io);
+        defer second.close(t.io);
+        for ([_]Io.net.Stream{ first, second }) |stream| {
+            var rb: [512]u8 = undefined;
+            var wb: [512]u8 = undefined;
+            var frame: [512]u8 = undefined;
+            var in = stream.reader(t.io, &rb);
+            var out = stream.writer(t.io, &wb);
+            const attach = Msg{ .kind = .Tattach, .fid = 1, .uname = "ann" };
+            try lib.send(&out.interface, try attach.encode(&frame));
+            try t.expectEqual(p.Kind.Rattach, (try lib.receive(&in.interface, &frame)).?.kind);
+            var walk = Msg{ .kind = .Twalk, .fid = 1, .newfid = 2, .nwalk = 1 };
+            walk.names[0] = "file";
+            try lib.send(&out.interface, try walk.encode(&frame));
+            const reply = (try lib.receive(&in.interface, &frame)).?;
+            try t.expectEqual(p.Kind.Rwalk, reply.kind);
+            try t.expectEqual(1, reply.nwalk);
+            try t.expectEqual(file.dir.qid, reply.qids[0]);
+        }
+    }
+    try t.expectError(error.FileNotFound, post9p.socketInode(t.io, path));
 }
