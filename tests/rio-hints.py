@@ -557,11 +557,43 @@ def exercise(manager, kind=None):
             rio = run(manager, "-virtuals", "2")
             time.sleep(.6)
             assert rio.poll() is None
-            if kind == "renames":
+            if kind in ("renames", "menu-rename"):
                 w = int(probe("hidden-window", 250, 300), 0)
                 s.drag(3, 640, 380, 0, 64)
                 s.click(3, 350, 350)
                 assert not dimensions(hex(w))[1]
+                if kind == "menu-rename":
+                    s.move(640, 380)
+                    s.button(3, True)
+                    s.move(640, 396)
+                    popup = s.pointer_state()[2]
+                    before = s.snapshot("before")
+                    title = b"new name during grab"
+                    s.x.XChangeProperty(s.display, w, 39, 31, 8, 0, title, len(title))
+                    s.x.XClearArea(s.display, popup, 0, 0, 0, 0, 1)
+                    s.x.XSync(s.display, 0)
+                    time.sleep(.3)
+                    during = s.snapshot("during")
+                    # Expose must repaint the old title and highlight. The
+                    # rename is still queued while menuhit owns the grab.
+                    assert before.color(583, 396) == "448844"
+                    assert before.data == during.data
+                    s.button(1, True)
+                    s.button(3, False)
+                    s.button(1, False)
+                    time.sleep(.3)
+                    assert not dimensions(hex(w))[1]
+                    s.button(3, True)
+                    popup = s.pointer_state()[2]
+                    root = C.c_ulong()
+                    geom = [C.c_int() for _ in range(6)]
+                    assert popup and s.x.XGetGeometry(s.display, C.c_ulong(popup), C.byref(root),
+                                                       *(C.byref(v) for v in geom))
+                    assert (geom[2].value, geom[1].value) == (184, 308)
+                    s.button(3, False)
+                    time.sleep(.3)
+                    assert dimensions(hex(w)) == ([250, 300, 240, 150], True)
+                    return
                 def label(prop, data, width, atom=31):
                     if data is None:
                         s.x.XDeleteProperty(s.display, w, prop)
@@ -1040,5 +1072,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)

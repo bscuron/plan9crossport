@@ -1041,6 +1041,7 @@ const Manager = struct {
             },
             8 => try m.frame.leave(m.w, X.word(msg, 12)),
             9 => if (msg[1] == 4) try m.focusOwner(X.word(msg, 4)), // FocusIn
+            12 => if (X.word(msg, 4) == m.w.id and X.half(msg, 16) == 0) try m.menu.expose(),
             16 => if (msg[22] == 0 and X.word(msg, 4) == m.w.root) try m.register(id),
             17 => try m.forget(id, false),
             18 => {

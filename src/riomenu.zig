@@ -85,7 +85,7 @@ pub const Menu = struct {
         const fallback = font.advance(X.half(r.data, 12)) orelse 0;
         var menu = Menu{ .w = w, .ascent = @intCast(ascent), .row = @intCast(row), .widths = undefined };
         for (&menu.widths, 0..) |*advance, i| advance.* = font.advance(i) orelse fallback;
-        try w.request(2, 0, &.{ w.id, 522, 0xe9ffe9, 0x88cc88, 1 }, "");
+        try w.request(2, 0, &.{ w.id, 522 | (1 << 11), 0xe9ffe9, 0x88cc88, 1, 1 << 15 }, "");
         try w.request(12, 0, &.{ w.id, 16, 2 }, "");
         try w.request(55, 0, &.{ w.id + 1, w.id, 0x400c, 0, 0xe9ffe9, w.id + 2 }, "");
         try q.sync();
@@ -136,10 +136,14 @@ pub const Menu = struct {
             try w.request(41, 0, &.{ 0, w.root, 0, 0, point }, "");
         }
         try w.request(12, 0, &.{ w.id, 79, @bitCast(menu.x), @bitCast(menu.y), menu.width, @intCast(height), 0 }, "");
+        menu.selected = index;
         try w.request(8, 0, &.{w.id}, "");
-        try w.request(61, 0, &.{ w.id, 0, 0 }, "");
-        for (0..menu.n) |i| try menu.paint(i, false);
-        try menu.motion(menu.x + half, menu.y + offset);
+    }
+    pub fn expose(menu: *Menu) !void {
+        if (menu.n == 0 or menu.draining) return;
+        // menuhit draws on Expose, including the first one after mapping.
+        // Keep the captured labels until the current grab ends.
+        for (0..menu.n) |i| try menu.paint(i, menu.selected == i);
     }
     fn paint(menu: *Menu, i: usize, highlight: bool) !void {
         const w = menu.w;

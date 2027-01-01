@@ -409,6 +409,10 @@ hidden-window restoration passed on both managers.
   3604 pixels wide in C and 2299 in Zig. Both now read 400 bytes,
   and the probe checks visible glyphs after 255 leading spaces.
   The Zig renderer uses PolyText8 runs like XDrawString.
+  The `menu-rename` case renames a hidden client while its row is
+  highlighted and forces an Expose. Zig left the cleared menu blank.
+  Both managers now repaint the original label and highlight, show
+  the new 184-pixel menu on reopening and restore the correct client.
 
 * Run `python3 tests/rio-fonts.py /path/to/rio` to compare menu bounds
   and pixels with `$PLAN9/bin/rio` before and after highlighting an icon
