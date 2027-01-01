@@ -173,13 +173,39 @@ const MacroInput = struct {
     }
 };
 
+fn changesInput(text: Str) bool {
+    var scan = Lexer{ .rest = text };
+    while (true) {
+        const token = scan.take();
+        if (token.len == 0) return false;
+        for ([_]Str{ "define", "undef", "copy", "include" }) |keyword| {
+            if (std.mem.eql(u8, token, keyword)) return true;
+        }
+    }
+}
+
+// Look ahead without consuming the source. Leave malformed delimiters
+// to the normal parser, which may still be waiting on a macro expansion.
+fn deferredTail(input: Lexer, word: Str) ?Str {
+    const conditional = std.mem.eql(u8, word, "then");
+    if (!conditional and !std.mem.eql(u8, word, "do")) return null;
+    var end = input;
+    const first = body(&end) catch return null;
+    const second = if (conditional and end.accept("else")) body(&end) catch return null else "";
+    return if (changesInput(first) or changesInput(second)) end.rest else null;
+}
+
 pub const Definitions = struct {
     trace: ?*mapping.Trace = null,
     events: ?*Events = null,
     grap: bool = false,
+    // Stop at a control body that can change the input stream. Grap resumes
+    // expansion after it has run the selected arm or all loop iterations.
+    pause: ?struct { offset: usize, tail: Str } = null,
     map: std.StringHashMapUnmanaged(Str) = .empty,
     source: ?struct { out: *std.Io.Writer, file: Str, line: usize } = null,
     pub fn expand(self: *Definitions, io: std.Io, a: Alloc, input: Str, depth: usize) anyerror!Str {
+        self.pause = null;
         const origin: ?mapping.Origin = if (self.source) |src| .{ .file = src.file, .first = src.line, .input = input } else null;
         return self.expandAt(io, a, input, depth, 0, origin, &.{}, null);
     }
@@ -222,6 +248,14 @@ pub const Definitions = struct {
                 try result.appendSlice(a, raw);
                 l.rest = l.rest[raw.len..];
                 continue;
+            }
+            if (self.grap and depth == 0) {
+                if (deferredTail(l, word)) |tail| {
+                    try result.appendSlice(a, word);
+                    self.pause = .{ .offset = result.items.len, .tail = tail };
+                    try result.appendSlice(a, l.rest[0 .. l.rest.len - tail.len]);
+                    break;
+                }
             }
             if (std.mem.eql(u8, word, "define")) {
                 const name = l.take();
