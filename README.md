@@ -117,7 +117,7 @@ are separate processes and require an installation of their own.
 | `tcs [-clsv] [-f from] [-t to] [files ...]` | Convert character sets with Plan 9 mapping tables |
 | `htmlfmt [-a] [-u url] [-c charset] [-l width] [files ...]` | Render HTML as wrapped text with optional URLs |
 | `spell [-abcvx] [-f dictionary] [files ...]` and `sprog [-abcCvx] [-f dictionary]` | Check roff text or one word per line with embedded American and British spelling tables. |
-| `dict [-Dk] [-d dict] [-c command] [word]` and `mkindex -d dict` | Search indexed dictionaries or generate headword offsets under `$dictpath` or `$PLAN9/dict`. Supports simple Russian, Webster, Roget, slang and movie records with partial formatting. |
+| `dict [-Dk] [-d dict] [-c command] [word]` and `mkindex [-D] [-d dict]` | Search user-supplied dictionaries under `$dictpath` or `$PLAN9/dict`. An unknown `-d` name prints the dictionary catalog and exits with status 1. `mkindex` generates headword offsets without an index and defaults to OED. It checks `$dictpath` if set, otherwise the current directory followed by `$PLAN9/dict`. Formatting remains partial. |
 | `doclean`, `deroman`, `range.prep`, `rotate`, `range.sort`, `range.collapse`, `reroman`, `num.collapse`, `gen.key`, `see.prep`, `final.sort`, `hierarchy`, `format` | Run individual book index stages on files or standard input using the bundled awk and sort |
 | `make.index [files ...]` | Format troff IX records and merge cross-references from `see.terms`. Like the original, writes or replaces `foo1` through `foo9`, `foo.see`, `foo.regular`, `foo.hier` and `foo.all` in the working directory. |
 | `tbl [files ...]` | Translate troff tables with column widths, numeric alignment, fonts, centering, rules, boxes and custom separators. |

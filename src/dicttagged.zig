@@ -156,7 +156,7 @@ pub fn slang(p: anytype, entry: Str, cmd: u8) !void {
                 }
                 current = tag;
                 start = pos + 3;
-            } else if (p.debug_offset != null) std.debug.print("dict: tag {s}\n\n", .{line[0..2]});
+            } else if (p.debug_offset != null) std.debug.print("{s}: tag {s}\n\n", .{ p.program, line[0..2] });
         }
         pos = end + 1;
     }

@@ -43,6 +43,47 @@ def world(head, pronunciation, definition):
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
+
+    # Option errors list the catalog on stdout, with availability based
+    # on both files. Key printing precedes operand-count validation.
+    def compare_options(*args):
+        status, output, error = run([reference], *args)
+        expected = status, output.replace(os.fsencode(reference), b"dict", 1), error
+        for command in ([nine, "dict"], [nine.with_name("dict")]):
+            actual = run(command, *args)
+            assert actual == expected, (command, args, expected, actual)
+
+    compare_options("two", "words")
+    compare_options("-d", "missing", "-d", "re")
+    (root / "re").write_bytes(b"cat\tanimal\ndog\tcanine\n")
+    compare_options("-d")
+    (root / "reindex").write_bytes(b"cat\t0\ndog\t11\n")
+    for options in (("-c",), ("-D?",), ("-d", "re", "one", "two"),
+                    ("-c", "#0p", "dog"), ("-k", "one", "two"),
+                    ("-k", "-c", "#0a", "word"), ("--", "dog"), ("dog/a",)):
+        compare_options(*options)
+    compare("re", stdin=b"/.*/A\n4294967297a\n999999999999999999999999999a\n#18446744073709551616a\n")
+    compare("re", "-c", "#0é")
+
+    # Unlike dict, mkindex defaults to OED, requires no index file and
+    # ignores unknown flags and operands. Values checked with mkindex.c.
+    (root / "oed2").write_bytes(b"<e><hw>alpha</hw></e>")
+    (root / "pgw").write_bytes(b"<p><hw>beta</hw></p>")
+    for command in ([nine, "mkindex"], [nine.with_name("mkindex")]):
+        for args in ((), ("-k", "-Z"), ("-c", "noop")):
+            assert run(command, *args) == (0, b"0\talpha \n", b"")
+        assert run(command, "-kdpgw", "extra") == (0, b"0\tbeta \n", b"")
+        for args, name in ((("-d",), b"<nil>"), (("-d", "missing", "-d", "pgw"), b"missing")):
+            assert run(command, *args) == (1, b"", b"mkindex: unknown dictionary: " + name + b"\n")
+        env = os.environ.copy()
+        env.pop("dictpath", None)
+        p = subprocess.run(command, cwd=root, capture_output=True, env=env, timeout=10)
+        assert (p.returncode, p.stdout, p.stderr) == (0, b"0\talpha \n", b"")
+
+    (root / "pgw").write_bytes(b"<p><hw>beta&unknown;</hw></p>")
+    for command in ([nine, "mkindex"], [nine.with_name("mkindex")]):
+        assert run(command, "-Ddpgw") == (0, "0\tbeta� \n".encode(), b"mkindex: spec 0 29 unknown\n")
+
     first = b"*Lcaf#e1 *S1 +warm< #a1#a2#a3#a4#a5 #c5 #o2 #e4\nmore words\n"
     second = b"*Ltea*S2 #q2 #a6 " + b"word " * 18 + b"\n"
     (root / "thesaurus").write_bytes(first + second + b"*Lend *B\n")

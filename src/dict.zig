@@ -51,6 +51,7 @@ fn nextEntry(format: data.Format, book: Str, start: usize) usize {
 }
 
 const Printer = struct {
+    program: Str = "dict",
     out: *Io.Writer,
     robert_files: ?*robert.Files = null,
     col: usize = 0,
@@ -242,10 +243,13 @@ const Session = struct {
                 if (c == '#') text = text[1..];
                 var n: usize = 0;
                 while (n < text.len and std.ascii.isDigit(text[n])) n += 1;
-                const pos = std.fmt.parseInt(usize, text[0..n], 10) catch return;
+                if (n == 0) return;
+                // strtoul saturates on overflow. The range diagnostic
+                // formats the resulting unsigned long with %d.
+                const pos = std.fmt.parseInt(usize, text[0..n], 10) catch std.math.maxInt(usize);
                 if (c == '#') try s.reset(pos) else if (pos > 0 and pos <= s.offsets.items.len) {
                     s.current = pos - 1;
-                } else std.debug.print("dict: .{d} not in range [1,{d}], ignored\n", .{ pos, s.offsets.items.len });
+                } else std.debug.print("dict: .{d} not in range [1,{d}], ignored\n", .{ @as(i32, @bitCast(@as(u32, @truncate(pos)))), s.offsets.items.len });
                 text = text[n..];
             } else if (c == '.') text = text[1..] else addressed = false;
         }
@@ -269,7 +273,7 @@ const Session = struct {
         };
         const cmd = std.ascii.toLower(command_char);
         if (std.mem.findScalar(u8, "ahpr", cmd) == null) {
-            std.debug.print("dict: unknown command {c}\n", .{cmd});
+            std.debug.print("dict: unknown command {f}\n", .{utf.fmtString(&.{cmd})});
             return;
         }
         if (text.len > 1) std.debug.print("dict: extra stuff after command {c} ignored\n", .{cmd});
@@ -301,6 +305,20 @@ fn exists(io: Io, path: Str) bool {
     Io.Dir.cwd().access(io, path, .{}) catch return false;
     return true;
 }
+fn present(io: Io, a: Allocator, root: Str, book: data.Book) !bool {
+    return exists(io, try std.fs.path.join(a, &.{ root, book.path })) and
+        exists(io, try std.fs.path.join(a, &.{ root, book.index }));
+}
+
+fn usage(io: Io, a: Allocator, root: Str, out: *Io.Writer) !u8 {
+    try out.writeAll("Usage: dict [-d dict] [-k] [-c cmd] [word]\ndictionaries (brackets mark dictionaries not present on this system):\n");
+    for (data.books) |book| {
+        const found = try present(io, a, root, book);
+        try out.print("   {s}{s}\t{s}{s}\n", .{ if (found) @as(Str, "") else "[", book.name, book.desc, if (found) @as(Str, "") else "]" });
+    }
+    return 1;
+}
+
 pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: []const [:0]const u8, out: *Io.Writer, mkindex: bool) !u8 {
     return runImpl(io, alloc, env, argv, out, mkindex) catch |err| if (err == error.MissingRobertFile or err == error.InvalidPattern) 1 else err;
 }
@@ -314,7 +332,7 @@ fn runImpl(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
     defer files.deinit();
     var key = false;
     var debug: u2 = 0;
-    var name: ?Str = null;
+    var selected: ?data.Book = if (mkindex) data.books[0] else null;
     var line: ?Str = null;
     var args = argv;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
@@ -322,40 +340,37 @@ fn runImpl(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
         args = args[1..];
         if (eq(arg, "--")) break;
         for (arg[1..], 2..) |flag, n| switch (flag) {
-            'k' => key = true,
             'D' => debug +|= 1,
+            'k' => key = !mkindex,
             'c', 'd' => {
-                const value: Str = if (n < arg.len) arg[n..] else if (args.len > 0) blk: {
+                // mkindex only implements -d and -D. ARGBEGIN ignores
+                // other flags and leaves the next argument untouched.
+                if (mkindex and flag == 'c') continue;
+                const value: ?Str = if (n < arg.len) arg[n..] else if (args.len > 0) blk: {
                     const v = args[0];
                     args = args[1..];
                     break :blk v;
-                } else return error.Usage;
-                if (flag == 'c') line = value else name = value;
+                } else null;
+                if (flag == 'c') {
+                    line = value orelse return usage(io, a, root, out);
+                } else {
+                    selected = for (data.books) |book| {
+                        if (value != null and eq(value.?, book.name)) break book;
+                    } else {
+                        if (!mkindex) return usage(io, a, root, out);
+                        std.debug.print("mkindex: unknown dictionary: {f}\n", .{utf.fmtString(value orelse "<nil>")});
+                        return 1;
+                    };
+                }
                 break;
             },
-            else => return error.Usage,
+            else => if (!mkindex) return usage(io, a, root, out),
         };
     }
-    if (args.len > 1 or (args.len == 1 and line != null)) return error.Usage;
-    if (args.len == 1) line = try std.fmt.allocPrint(a, "/{s}/P", .{args[0]});
-    var selected: ?data.Book = null;
-    for (data.books) |book| {
-        if (name) |id| {
-            if (!eq(id, book.name)) continue;
-        } else if (!exists(io, try std.fs.path.join(a, &.{ root, book.path })) or !exists(io, try std.fs.path.join(a, &.{ root, book.index }))) continue;
-        selected = book;
-        break;
-    }
-    const info = selected orelse {
-        if (name == null) {
-            std.debug.print("dict: no dictionaries present on this system\n", .{});
-            return 1;
-        }
-        try out.writeAll("Usage: dict [-d dict] [-k] [-c cmd] [word]\ndictionaries (brackets mark dictionaries not present on this system):\n");
-        for (data.books) |book| {
-            const present = exists(io, try std.fs.path.join(a, &.{ root, book.path })) and exists(io, try std.fs.path.join(a, &.{ root, book.index }));
-            try out.print("   {s}{s}\t{s}{s}\n", .{ if (present) @as(Str, "") else "[", book.name, book.desc, if (present) @as(Str, "") else "]" });
-        }
+    const info = selected orelse for (data.books) |book| {
+        if (try present(io, a, root, book)) break book;
+    } else {
+        std.debug.print("dict: no dictionaries present on this system\n", .{});
         return 1;
     };
     if (key) {
@@ -373,9 +388,16 @@ fn runImpl(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
         });
         return 0;
     }
-    const path = try std.fs.path.join(a, &.{ root, info.path });
+    if (!mkindex) {
+        if (args.len > 1 or (args.len == 1 and line != null)) return usage(io, a, root, out);
+        if (args.len == 1) line = try std.fmt.allocPrint(a, "/{s}/P\n", .{args[0]});
+    }
+    // The original indexer opens paths relative to its working directory.
+    // Keep the port's explicit dictpath override and PLAN9/dict fallback.
+    if (mkindex and env.get("dictpath") == null and exists(io, info.path)) files.root = ".";
+    const path = try std.fs.path.join(a, &.{ files.root, info.path });
     const book = Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch {
-        std.debug.print("dict: can't open dictionary {s}\n", .{path});
+        std.debug.print("{s}: can't open dictionary {s}\n", .{ if (mkindex) @as(Str, "mkindex") else "dict", path });
         return 1;
     };
     if (mkindex) {
@@ -383,7 +405,7 @@ fn runImpl(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
         while (pos < book.len) {
             const end = nextEntry(info.format, book, pos);
             try out.print("{d}\t", .{pos});
-            var p = Printer{ .out = out, .offset = pos, .robert_files = &files, .col = 4, .limit = 2000 };
+            var p = Printer{ .out = out, .program = "mkindex", .offset = pos, .robert_files = &files, .col = 4, .limit = 2000 };
             if (debug != 0) p.debug_offset = pos;
             try p.print(info.format, book[pos..end], 'h');
             if (info.format != .roget) try p.nl(0);
