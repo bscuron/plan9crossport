@@ -372,7 +372,7 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     text = "α🚀\n".encode()
     area = struct.pack("<5I", 0, 0, 0, 2, 1)
     pixels = bytes.fromhex("0000ff00ff000000")
-    commands = b"y" + area + pixels + b"vr" + area
+    commands = b"Jy" + area + pixels + b"vr" + area
     request = (packet(1, 14, counted(b"80x64") + counted(b"test"))
                + packet(2, 18, counted(text)) + packet(3, 16, b"")
                + packet(4, 22, counted(commands)) + packet(5, 20, struct.pack(">I", 8)))
