@@ -60,6 +60,12 @@ def exercise(case):
             actual = (names.get(focus.value, "-"), managed)
             assert actual == (active, expected), (case, label, actual, active, expected)
 
+        def origin(w):
+            px, py, child = C.c_int(), C.c_int(), C.c_ulong()
+            assert x.XTranslateCoordinates(d, w, x.XRootWindow(d, 0), 0, 0,
+                                           C.byref(px), C.byref(py), C.byref(child))
+            return px.value, py.value
+
         rio = sp.Popen([str(Path(sys.argv[1]).resolve()), "-virtuals", "2", "-term", "true"], cwd=cwd, env=env)
         try:
             time.sleep(.8)
@@ -67,6 +73,39 @@ def exercise(case):
             b = create("B")
             check("start")
             s.move(1000, 300)
+            if case in ("menu-unmap", "menu-withdraw", "sweep-unmap", "sweep-withdraw"):
+                sweeping = case.startswith("sweep")
+                if sweeping:
+                    s.button(3, True)
+                    s.move(1000, 316)
+                    s.button(3, False)
+                    s.click(3, 420, 160)
+                    s.move(110, 375)
+                    s.button(3, True)
+                    s.move(410, 640)
+                else:
+                    s.button(2, True)
+                if case.endswith("withdraw"):
+                    x.XWithdrawWindow(d, b, 0)
+                else:
+                    x.XUnmapWindow(d, b)
+                # The server releases focus immediately. rio processes the
+                # unmap only after the gesture completes.
+                check("unmapped", "-", "AB")
+                if sweeping:
+                    s.button(3, False)
+                else:
+                    s.move(1140, 300)
+                    s.button(2, False)
+                check("released", "A", "A")
+                px, py = (114, 379) if sweeping else (390, 100)
+                assert origin(b) == (px, py), (case, origin(b))
+                x.XMapWindow(d, b)
+                check("remapped", "A", "AB")
+                assert origin(b) == (px - 1, py - 1), (case, origin(b))
+                assert rio.poll() is None
+                print(case, "passed", flush=True)
+                return
             # A queued terminal-class map can start a second grab after
             # New. The next application must wait for that sweep too.
             if case == "terminal":
@@ -136,5 +175,6 @@ def exercise(case):
                 rio.wait(timeout=5)
 
 
-for case in sys.argv[2:] or ("before", "after", "dual", "sweep", "terminal", "desktop", "hide"):
+for case in sys.argv[2:] or ("before", "after", "dual", "sweep", "terminal", "desktop", "hide",
+                              "menu-unmap", "menu-withdraw", "sweep-unmap", "sweep-withdraw"):
     exercise(case)
