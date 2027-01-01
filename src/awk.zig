@@ -658,7 +658,7 @@ const Engine = struct {
         }
         if (eq(op, "in")) {
             _ = try e.array(n.y.?.text);
-            const k = try e.string(n.x.?);
+            const k = if (n.args.len != 0) try e.key(n.args) else try e.string(n.x.?);
             return Value.boolean((try e.array(n.y.?.text)).getPtr(k) != null);
         }
         if (eq(op, "~") or eq(op, "!~")) return Value.boolean((try e.match(try e.string(n.x.?), try e.pattern(n.y.?))) != eq(op, "!~"));
@@ -1102,23 +1102,27 @@ const Engine = struct {
                 }
             },
             .each => {
-                // Snapshot one chain before running the body so deleting
-                // the current key is safe. Reacquire the array for each
-                // bucket because the body can create or resize arrays.
+                const name = n.y.?.text;
+                if (e.scope(name).arrayLength(name) == null) return .normal;
+                const target = try e.operand(n.x.?);
                 var i: usize = 0;
-                var keys: std.ArrayList(Str) = .empty;
                 while (true) : (i += 1) {
-                    const table = try e.array(n.y.?.text);
+                    const table = try e.array(name);
                     if (i >= table.buckets.len) break;
-                    keys.clearRetainingCapacity();
                     var item = table.buckets[i];
-                    while (item) |cell| : (item = cell.next)
-                        try keys.append(e.scratch, try e.scratch.dupe(u8, cell.key));
-                    for (keys.items) |k| {
-                        try e.assign(n.x.?, Value.string(k));
+                    while (item) |cell| {
+                        try e.store(target, Value.string(cell.key));
+                        // instat saves only the immediate successor. Keep
+                        // its key rather than a pointer that deletion can
+                        // invalidate, then follow the live chain again.
+                        const next = if (cell.next) |link| try e.scratch.dupe(u8, link.key) else null;
                         const flow = try e.exec(n.body.?);
                         if (flow == .leave) return .normal;
                         if (flow != .normal and flow != .again) return flow;
+                        const k = next orelse break;
+                        const current = try e.array(name);
+                        if (current.count == 0) break;
+                        item = current.link(k).*;
                     }
                 }
             },
@@ -1152,6 +1156,9 @@ const Engine = struct {
                 if (eq(s, "delete")) {
                     if (n.args.len != 1) return error.Syntax;
                     const target = n.args[0];
+                    // A scalar formal parameter need not be an array yet.
+                    // awkdelete skips the subscript expression in that case.
+                    if (e.scope(target.text).arrayLength(target.text) == null) return .normal;
                     if (target.kind == .array) {
                         const k = try e.key(target.args);
                         const table = try e.array(target.text);
