@@ -604,3 +604,16 @@ Compare the reference and port on a fresh line for each sequence.
 - Type `xy`, write `clean` to `1/ctl`, then type `z`. Escape selects
   only `z`. Repeating with Undo instead of Escape removes all three
   letters. Reading `1/body` immediately after `clean` keeps `xy` on Undo.
+
+### Appending to the tag and body through 9P
+
+Open one file at 800×600 with a single column on private Xvfb. Use
+`start\n`, 150 copies of `row\n` and a final `abcλ` without a newline.
+
+- Click (600, 40) at the tag end. Type `xy`, append `Ωtail` to `1/tag`,
+  then type `z`, Escape and `q`. The reference tag ends in `qΩtail`.
+  The previous port left `xyqΩtail`.
+- Write `#606,#610` to `1/addr` and `dot=addr` to `1/ctl` without
+  requesting `show`. Read `1/rdsel` before and after appending `tail`
+  to `1/body`. Both reads return `abcλ` in the reference. The previous
+  port extended the second selection to `abcλtail`.
