@@ -1,4 +1,6 @@
 const std = @import("std");
+const atoi = @import("strtol.zig").atoi;
+extern "c" fn strerror(code: c_int) [*:0]const u8;
 const utf = @import("utf.zig");
 const Io = std.Io;
 const Str = []const u8;
@@ -363,6 +365,7 @@ const Renderer = struct {
         if (special and eq(s, "\"")) return r.w.writeByte('"');
         if (special) return escape(r.w, s);
         const c = utf.decode(s).?.value;
+        if (c == '\n') return r.newline();
         if (c == ')') r.desired &= ~@backingInt(Attribute.anchor);
         var translated: u21 = if (r.face == .mono) (if (c == '-') @as(u21, 0x2212) else c) else switch (c) {
             0x60 => 0x2018,
@@ -383,29 +386,32 @@ const Renderer = struct {
     }
     fn device(r: *Renderer, line: Str) !void {
         if (r.debug != 0) std.debug.print("x command '{s}'\n", .{line});
-        var words = std.mem.tokenizeAny(u8, line, " \t");
-        const cmd = words.next() orelse return;
-        if (cmd[0] == 'f') {
-            const raw = words.next() orelse return;
-            const family = words.next() orelse return;
-            if (words.next() != null) return;
-            const parsed = std.fmt.parseInt(i32, raw, 10) catch 0;
+        // x commands use lib9 tokenize, including rc-style quoting. The
+        // renderer retains font, link and heading fields across commands.
+        var fields: [16]Str = undefined;
+        const n = @import("fields.zig").tokenize(try r.a.dupe(u8, line), &fields);
+        if (n == 0) return;
+        const cmd = fields[0];
+        const kind = if (cmd.len == 0) 0 else cmd[0];
+        if (kind == 'f' and n == 3) {
+            const family = fields[2];
+            const parsed = atoi(fields[1]);
             if (parsed < 0 or parsed >= r.fonts.len) return r.fail("font {d} out of range at {s}:#{d}", .{ parsed, r.filename, r.position });
             const id: usize = @intCast(parsed);
             if (r.debug != 0) std.debug.print("mount font {s} on {d}\n", .{ family, id });
             r.font_names[id] = family;
             r.fonts[id] = if (eq(family, "I") or eq(family, "LuxiSans-Oblique")) .italic else if (eq(family, "CW") or eq(family, "LuxiMono")) .mono else .normal;
-        } else if (cmd[0] == 'r') {
-            const resolution = words.next() orelse "<unspecified>";
-            if (!eq(resolution, "720")) return r.fail("typesetter has unexpected resolution {s}", .{resolution});
-        } else if (cmd[0] == 'T') {
-            const device_name = words.next() orelse "<unspecified>";
-            if (!eq(device_name, "utf") or words.next() != null) return r.fail("output for unknown typesetter type {s}", .{device_name});
-        } else if (cmd[0] == 'X' and eq(words.next() orelse "", "html")) {
-            const op = words.next() orelse return;
-            if (eq(op, "manhead")) {
-                r.page = words.next() orelse "";
-                r.section = words.next() orelse "";
+        } else if (kind == 'r') {
+            const resolution = if (n >= 2) fields[1] else "<unspecified>";
+            if (atoi(resolution) != 720) return r.fail("typesetter has unexpected resolution {s}", .{resolution});
+        } else if (kind == 'T') {
+            const device_name = if (n >= 2) fields[1] else "<unspecified>";
+            if (!eq(device_name, "utf") or n != 2) return r.fail("output for unknown typesetter type {s}", .{device_name});
+        } else if (kind == 'X' and n >= 3 and eq(fields[1], "html")) {
+            const op = fields[2];
+            if (eq(op, "manhead") and n >= 5) {
+                r.page = fields[3];
+                r.section = fields[4];
                 return;
             }
             const heading = @backingInt(Attribute.heading);
@@ -428,125 +434,134 @@ const Renderer = struct {
                 r.desired |= heading;
             } else if (eq(op, "</H4>")) {
                 r.desired &= ~heading;
-            } else if (eq(op, "href")) {
-                r.target = words.next() orelse return;
+            } else if (eq(op, "href") and n >= 4) {
+                r.target = fields[3];
                 r.desired |= anchor;
             } else if (eq(op, "/href")) {
                 r.desired &= ~anchor;
-            } else if (eq(op, "manref")) {
-                const kind = words.next() orelse return;
-                const page = words.next() orelse return;
-                const section = words.next() orelse return;
+            } else if (eq(op, "manref") and n >= 4) {
+                if (n != 6) return;
+                const action = fields[3];
+                const page = fields[4];
+                const section = fields[5];
                 if (section.len < 3 or section[0] != '(' or !std.ascii.isDigit(section[1])) return;
                 if (section[2] != ')' and !(section.len >= 4 and std.ascii.isAlphabetic(section[2]) and section[3] == ')')) return;
-                if (eq(kind, "start")) {
+                if (eq(action, "start")) {
                     r.target = try std.fmt.allocPrint(r.a, "../man{c}/{s}.html", .{ section[1], try std.ascii.allocLowerString(r.a, page) });
                     r.desired |= anchor;
-                } else if (eq(kind, "end")) r.desired &= ~anchor;
+                } else if (eq(action, "end")) r.desired &= ~anchor;
             } else if (r.debug != 0) std.debug.print("unknown in-line html {s}... at {s}:{d}\n", .{ op, r.filename, r.position });
-        } else if (r.debug != 0 and std.mem.findScalar(u8, "ist", cmd[0]) == null) std.debug.print("unknown or badly formatted x command {s}\n", .{cmd});
+        } else if (r.debug != 0 and std.mem.findScalar(u8, "ist", kind) == null) std.debug.print("unknown or badly formatted x command {s}\n", .{cmd});
     }
     fn process(r: *Renderer, input: Str) !void {
         r.position = 0;
-        var lines = std.mem.splitScalar(u8, input, '\n');
-        while (lines.next()) |line| {
-            var text = line;
-            var consumed_newline = false;
-            while (text.len > 0) {
-                r.position += 1;
-                const op = text[0];
-                text = text[1..];
-                switch (op) {
-                    'x' => {
-                        r.position += std.unicode.utf8CountCodepoints(text) catch text.len;
+        // The device stream is rune-oriented. Only x and D consume a
+        // whole line. In particular, more commands may follow n's numbers.
+        var text = input;
+        while (text.len != 0) {
+            r.position += 1;
+            const op = text[0];
+            text = text[1..];
+            switch (op) {
+                'x', 'D' => {
+                    const end = std.mem.findScalar(u8, text, '\n') orelse {
+                        if (op == 'D') break;
+                        const message = if (@import("builtin").link_libc) std.mem.span(strerror(0)) else "No error";
+                        return r.fail("xcmd error: {s}", .{message});
+                    };
+                    const line = text[0..end];
+                    r.position += (std.unicode.utf8CountCodepoints(line) catch line.len) + 1;
+                    text = text[end + 1 ..];
+                    if (op == 'x') try r.device(line);
+                },
+                '\n' => {},
+                'w' => {
+                    try r.spaces(r.style());
+                    r.pending_space = r.style();
+                },
+                'n' => {
+                    _ = try r.number(&text, "n1", -10000, 10000);
+                    if (utf.decode(text)) |separator| {
+                        text = text[separator.width..];
                         r.position += 1;
-                        consumed_newline = true;
-                        try r.device(text);
-                        break;
-                    },
-                    'D', '#' => {
-                        r.position += text.len;
-                        break;
-                    },
-                    ' ' => {},
-                    'w' => {
-                        try r.spaces(r.style());
-                        r.pending_space = r.style();
-                    },
-                    'n' => {
-                        _ = try r.number(&text, "n1", -10000, 10000);
-                        if (text.len != 0) {
-                            text = text[1..];
-                            r.position += 1;
-                        }
-                        _ = try r.number(&text, "n2", -10000, 10000);
-                        try r.spaces(255);
-                        try r.apply(r.style());
-                        r.start = true;
-                        try r.flushQuote();
-                        if (!r.paragraph and r.x < 19 * 720) try r.w.writeAll("<br>");
-                        try r.newline();
-                        break;
-                    },
-                    'C' => {
-                        const len = std.mem.findAny(u8, text, " \t") orelse text.len;
-                        try r.glyph(text[0..len], true);
-                        r.position += len;
-                        text = text[len..];
-                    },
-                    'c', '0'...'9' => {
-                        if (op != 'c') {
-                            r.position += 1;
-                            if (text.len == 0 or !std.ascii.isDigit(text[0])) return r.fail("illegal character motion at {s}:#{d}", .{ r.filename, r.position });
-                            r.x += (op - '0') * 10 + (text[0] - '0');
-                            text = text[1..];
-                        }
+                    }
+                    _ = try r.number(&text, "n2", -10000, 10000);
+                    try r.spaces(255);
+                    try r.apply(r.style());
+                    r.start = true;
+                    try r.flushQuote();
+                    if (!r.paragraph and r.x < 19 * 720) try r.w.writeAll("<br>");
+                    try r.newline();
+                },
+                'C' => {
+                    const len = std.mem.findAny(u8, text, " \t\n") orelse text.len;
+                    try r.glyph(text[0..len], true);
+                    r.position += len;
+                    text = text[len..];
+                },
+                'c', '0'...'9' => {
+                    if (op != 'c') {
                         r.position += 1;
-                        const c = utf.decode(text) orelse return r.fail("truncated character at {s}:#{d}", .{ r.filename, r.position });
-                        try r.glyph(text[0..c.width], false);
-                        text = text[c.width..];
-                    },
-                    'H', 'V', 'h', 'v', 's', 'p', 'f' => {
-                        const v = try switch (op) {
-                            'H' => r.number(&text, "hpos", 0, 20000),
-                            'h' => r.number(&text, "hpos", -20000, 20000),
-                            'V' => r.number(&text, "vpos", 0, 10000),
-                            'v' => r.number(&text, "vpos", -10000, 10000),
-                            'f' => r.number(&text, "font", 0, r.fonts.len),
-                            's' => r.number(&text, "ps", 1, 1000),
-                            else => r.number(&text, "ps", -10000, 10000),
-                        };
-                        switch (op) {
-                            'H' => r.x = v,
-                            'h' => {
-                                if (!r.start and v > 144) {
-                                    try r.spaces(255);
-                                    try r.apply(r.style());
-                                    try r.flushQuote();
-                                    for (0..@as(usize, @intCast(@divTrunc(v + 71, 72)))) |_| try r.w.writeAll("&nbsp;");
-                                }
-                                r.x += v;
-                            },
-                            'f' => {
-                                const next: usize = @intCast(v);
-                                if (r.debug != 0) std.debug.print("font change from {d} ({s}) to {d} ({s})\n", .{ r.font_id, r.font_names[r.font_id], next, r.font_names[next] });
+                        if (text.len == 0 or !std.ascii.isDigit(text[0])) return r.fail("illegal character motion at {s}:#{d}", .{ r.filename, r.position });
+                        r.x += (op - '0') * 10 + (text[0] - '0');
+                        text = text[1..];
+                    }
+                    r.position += 1;
+                    const c = utf.decode(text) orelse return r.fail("truncated character at {s}:#{d}", .{ r.filename, r.position });
+                    try r.glyph(text[0..c.width], false);
+                    text = text[c.width..];
+                },
+                'H', 'V', 'h', 'v', 's', 'p', 'f' => {
+                    const v = try switch (op) {
+                        'H' => r.number(&text, "hpos", 0, 20000),
+                        'h' => r.number(&text, "hpos", -20000, 20000),
+                        'V' => r.number(&text, "vpos", 0, 10000),
+                        'v' => r.number(&text, "vpos", -10000, 10000),
+                        'f' => r.number(&text, "font", 0, r.fonts.len),
+                        's' => r.number(&text, "ps", 1, 1000),
+                        else => r.number(&text, "ps", -10000, 10000),
+                    };
+                    switch (op) {
+                        'H' => r.x = v,
+                        'h' => {
+                            if (!r.start and v > 144) {
+                                try r.spaces(255);
+                                try r.apply(r.style());
+                                try r.flushQuote();
+                                for (0..@as(usize, @intCast(@divTrunc(v + 71, 72)))) |_| try r.w.writeAll("&nbsp;");
+                            }
+                            r.x += v;
+                        },
+                        'f' => {
+                            const next: usize = @intCast(v);
+                            if (r.debug != 0) std.debug.print("font change from {d} ({s}) to {d} ({s})\n", .{ r.font_id, r.font_names[r.font_id], next, r.font_names[next] });
+                            if (next != r.font_id) {
                                 r.font_id = next;
                                 r.face = r.fonts[next];
-                            },
-                            else => {},
-                        }
-                    },
-                    else => {
-                        if (r.program != null) std.debug.print("dhtml: unknown directive {c}(0x{x:0>2}) at {s}:#{d}\n", .{ op, op, r.filename, r.position });
-                        return;
-                    },
-                }
+                            }
+                        },
+                        else => {},
+                    }
+                },
+                else => {
+                    if (r.program != null) {
+                        // lib9 %c prints the low byte when it is ASCII.
+                        const rune = utf.decode(input[input.len - text.len - 1 ..]).?.value;
+                        const low = [1]u8{@truncate(rune)};
+                        std.debug.print("dhtml: unknown directive {s}(0x{x:0>2}) at {s}:#{d}\n", .{
+                            if (low[0] < 128) &low else "", rune, r.filename, r.position,
+                        });
+                    }
+                    try r.spaces(255);
+                    try r.flushQuote();
+                    return;
+                },
             }
-            if (!consumed_newline) r.position += 1;
         }
         try r.spaces(255);
         try r.apply(0);
         r.desired = 0;
+        r.face = .normal;
         try r.newline();
     }
     fn header(r: *Renderer, w: *Io.Writer, title: Str) !void {
@@ -637,7 +652,9 @@ fn finish(r: *Renderer, out: *Io.Writer, title: Str, body: Str) !void {
 test "compact motions, mounted fonts and HTML entities" {
     var buf: [512]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
-    var r = Renderer{ .a = std.testing.allocator, .w = &w };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var r = Renderer{ .a = arena.allocator(), .w = &w };
     try r.process("x font 2 I\nH720\ncA\n40<wf2\n60bc&n120 0\n");
     try std.testing.expectEqualStrings("A&lt; <i>b&amp;<br>\n</i>\n", w.buffered());
 }
@@ -645,7 +662,9 @@ test "compact motions, mounted fonts and HTML entities" {
 test "closing an outer font restores an inner link before further text" {
     var buf: [512]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
-    var r = Renderer{ .a = std.testing.allocator, .w = &w };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var r = Renderer{ .a = arena.allocator(), .w = &w };
     try r.process("x font 1 R\nx font 2 I\nH720\nf2\ncA\nx X html href page\ncB\nf1\ncC\nx X html /href\ncD\n");
     try std.testing.expectEqualStrings("<i>A<a href=\"page\">B</a></i><a href=\"page\">C</a>D\n", w.buffered());
 }

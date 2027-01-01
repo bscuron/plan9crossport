@@ -381,6 +381,30 @@ n120 0
 """)
     compare("troff2html", data=b'x font 1 R\nx font 5 CW\nH1044\nf5\ncA54 54 54 f1\ncB\nC"\nC<-\nn120 0\n')
     compare("troff2html", "-ddd", data=b"x font 1 R\nx font 2 I\nf2\ncA\nf1\nn110 0\n")
+    # Device commands share lib9 quoting and numeric-prefix parsing.
+    compare("troff2html", "-d", data=b"""x T 'utf'
+x res 0x2d0 1 1
+x font 1 R
+x font 02suffix 'I'
+x X html manhead 'TEST PAGE' 1
+x X html manhead ignored
+x X html href 'reader''s guide'
+f2
+cA
+x X html /href
+f1
+x X html manref start INVALID (1) extra
+cB
+n120 0
+""")
+    compare("troff2html", "-d", data=b"x font 1\nx X html href\nx X html\ncA\n")
+    compare("troff2html", data=b"cA\nn120 0cB\nc\ncC\nn120 0\n")
+    compare("troff2html", data=b"x T utf", normalize_program=True)
+    (root / "first.tr").write_bytes(b"x font 1 R\nx font 2 I\nf2\ncA\n")
+    (root / "second.tr").write_bytes(b"f2\ncB\nf1\ncC\n")
+    compare("troff2html", "-d", "first.tr", "second.tr")
+    for invalid in ["cA cB", "cA\n# comment", "D Ω\nZ", "n120 0cBZ", "cAwΩ", "c'Ż"]:
+        compare("troff2html", data=(invalid + "\n").encode())
     compare("troff2html", "-Q")
     compare("troff2html", "-t")
     compare("troff2html", "missing-device-input", normalize_program=True)
