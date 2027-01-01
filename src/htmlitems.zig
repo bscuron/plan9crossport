@@ -99,12 +99,26 @@ fn inputType(tok: Token) FieldType {
 pub const Align = enum(u8) { none, left, center, right, justify, char, top, middle, bottom, baseline };
 
 fn alignment(tok: Token, default: Align) Align {
-    const value = tok.attribute("align") orelse return default;
+    return alignAttr(tok, "align", default);
+}
+
+fn alignAttr(tok: Token, key: Str, default: Align) Align {
+    const value = tok.attribute(key) orelse return default;
     inline for (@typeInfo(Align).@"enum".field_names[1..]) |name| {
         if (std.ascii.eqlIgnoreCase(value, name)) return @field(Align, name);
     }
     return default;
 }
+
+const table_types = @import("htmltable.zig");
+pub const Table = table_types.Table;
+pub const Tablerow = table_types.Tablerow;
+pub const Tablecol = table_types.Tablecol;
+pub const Tablecell = table_types.Tablecell;
+pub const Background = table_types.Background;
+pub const TFparsing = table_types.TFparsing;
+pub const TFnowrap = table_types.TFnowrap;
+pub const TFisth = table_types.TFisth;
 
 pub const IFbrk = 0x80000000;
 pub const IFbrksp = 0x40000000;
@@ -267,6 +281,8 @@ pub const Item = struct {
         rule: Irule,
         image: *Iimage,
         formfield: *Formfield,
+        table: *Table,
+        float_table: *Table,
         float: *Iimage,
         spacer: Spacer,
     };
@@ -290,6 +306,8 @@ pub const Docinfo = struct {
     images: ?*Iimage = null,
     maps: ?*Map = null,
     forms: ?*Form = null,
+    tables: ?*Table = null,
+    background: Background = .{},
 
     pub fn deinit(doc: *Docinfo) void {
         doc.arena.deinit();
@@ -372,14 +390,26 @@ fn listNumber(tok: Token, key: Str, default: i64) i64 {
     return if (value.len == 0) default else signedDecimal(value);
 }
 
+const Shared = struct {
+    current_map: ?*Map = null,
+    current_form: ?*Form = null,
+    serial: usize = 0,
+    targets: std.ArrayList(Str) = .empty,
+    table_count: usize = 0,
+    table: ?*TableContext = null,
+};
+
 const Builder = struct {
+    shared: *Shared,
+    first: ?*Item = null,
+    background: Background = .{},
+    header_bold: bool = false,
     doc: *Docinfo,
     a: std.mem.Allocator,
     last: ?*Item = null,
-    current_map: ?*Map = null,
-    current_form: ?*Form = null,
+
     anchor: usize = 0,
-    serial: usize = 0,
+
     state: u32 = IFwrap,
     list_types: ListStack(ListType) = .{},
     list_counts: ListStack(i64) = .{},
@@ -394,12 +424,11 @@ const Builder = struct {
     in_paragraph: bool = false,
     literal: bool = false,
     lines: std.ArrayList(u8) = .empty,
-    targets: std.ArrayList(Str) = .empty,
 
     fn add(b: *Builder, data: Item.Data) !*Item {
         const item = try b.a.create(Item);
         item.* = .{ .anchorid = b.anchor, .state = b.state, .data = data };
-        if (b.last) |prev| prev.next = item else b.doc.items = item;
+        if (b.last) |prev| prev.next = item else b.first = item;
         b.last = item;
         b.state &= IFwrap | IFcjust | IFrjust | IFindentmask | IFhangmask;
         return item;
@@ -521,7 +550,7 @@ const Builder = struct {
     }
 
     fn hardBreak(b: *Builder) !void {
-        if (b.last == null or b.last.?.data == .spacer or b.last.?.data == .float) {
+        if (b.last == null or b.last.?.data == .spacer or b.last.?.data == .float or b.last.?.data == .float_table) {
             const old = b.state & (IFbrk | IFbrksp);
             const again = b.last != null and b.last.?.data == .spacer and b.last.?.data.spacer == .vline;
             b.state = (b.state & ~@as(u32, IFbrk | IFbrksp)) | @as(u32, if (again) IFbrk else IFnobrk);
@@ -553,6 +582,7 @@ const Builder = struct {
         const open = tok.kind == .start;
         b.block(tok.is("p") or level != null);
         if (level) |h| {
+            b.header_bold = false;
             b.state |= IFcleft | IFcright;
             if (open) {
                 try b.sizes.append(b.a, 5 -| h);
@@ -583,7 +613,7 @@ const Builder = struct {
     fn textData(b: *Builder, s: Str) Item.Data {
         return .{ .text = .{
             .s = s,
-            .fnt = (b.fonts.getLastOrNull() orelse 0) * 5 + @as(u8, @intCast(std.math.clamp(b.sizes.getLastOrNull() orelse 2, 0, 4))),
+            .fnt = (if (b.header_bold) @as(u8, 2) else b.fonts.getLastOrNull() orelse 0) * 5 + @as(u8, @intCast(std.math.clamp(b.sizes.getLastOrNull() orelse 2, 0, 4))),
             .fg = b.colors.getLastOrNull() orelse b.doc.text,
             .voff = b.offsets.getLastOrNull() orelse 128,
             .ul = b.lines.getLastOrNull() orelse 0,
@@ -702,17 +732,17 @@ const Builder = struct {
     fn target(b: *Builder, tok: Token) !usize {
         const value = try b.attr(tok, "target") orelse return b.doc.target;
         for ([_]Str{ "_top", "_self", "_parent", "_blank" }, 0..) |name, i| if (std.mem.eql(u8, value, name)) return i;
-        for (b.targets.items, 4..) |name, i| if (std.mem.eql(u8, value, name)) return i;
-        try b.targets.append(b.a, value);
-        return b.targets.items.len + 3;
+        for (b.shared.targets.items, 4..) |name, i| if (std.mem.eql(u8, value, name)) return i;
+        try b.shared.targets.append(b.a, value);
+        return b.shared.targets.items.len + 3;
     }
 
     fn link(b: *Builder, name: ?Str, href: ?Str, frame: usize) !void {
         const a = try b.a.create(Anchor);
-        b.serial += 1;
-        a.* = .{ .next = b.doc.anchors, .index = b.serial, .name = name, .href = href, .target = frame };
+        b.shared.serial += 1;
+        a.* = .{ .next = b.doc.anchors, .index = b.shared.serial, .name = name, .href = href, .target = frame };
         b.doc.anchors = a;
-        b.anchor = b.serial;
+        b.anchor = b.shared.serial;
     }
 
     fn getMap(b: *Builder, name: Str) !*Map {
@@ -780,7 +810,7 @@ const Builder = struct {
     }
 
     fn inputField(b: *Builder, tok: Token) !void {
-        const f = b.current_form orelse return;
+        const f = b.shared.current_form orelse return;
         const field = try f.newField(b.a, inputType(tok), try b.attr(tok, "name"));
         field.value = try b.attr(tok, "value");
         field.size = number(tok, "size", 0);
@@ -834,7 +864,7 @@ const Builder = struct {
     }
 
     fn control(b: *Builder, tok: Token, scan: *html.Scanner) !void {
-        const f = b.current_form orelse return;
+        const f = b.shared.current_form orelse return;
         if (tok.is("option") or tok.kind == .end) {
             const field = f.fields orelse return;
             if (field.ftype != .select) return;
@@ -931,13 +961,158 @@ fn font(tok: Token) ?u8 {
     return null;
 }
 
+// Keep document-wide maps, anchor IDs and forms shared while a caption
+// or a cell collects its own item list and formatting state.
+const TableContext = struct {
+    parent: ?*TableContext,
+    table: *Table,
+    rows: std.ArrayList(Tablerow) = .empty,
+    saved: ?Builder = null,
+    active: ?*Tablecell = null,
+
+    fn start(b: *Builder, tok: Token) !void {
+        b.skip_white = false;
+        const table = try b.a.create(Table);
+        b.shared.table_count += 1;
+        table.* = .{
+            .tableid = b.shared.table_count,
+            .alignment = .{ .halign = alignment(tok, .none), .valign = alignAttr(tok, "valign", .none) },
+            .width = Dimen.parse(tok.attribute("width") orelse ""),
+            .border = flag(tok, "border"),
+            .cellspacing = number(tok, "cellspacing", 5),
+            .cellpadding = number(tok, "cellpadding", 1),
+            .background = .{ .color = color(tok, "bgcolor", b.background.color) },
+        };
+        const ctx = try b.a.create(TableContext);
+        ctx.* = .{ .parent = b.shared.table, .table = table };
+        b.shared.table = ctx;
+    }
+
+    fn finishContent(ctx: *TableContext, b: *Builder) void {
+        if (ctx.saved) |*outer| {
+            if (ctx.active) |cell| {
+                if (b.last) |last| {
+                    if (last.data == .text and last.state & IFnobrk == 0) {
+                        const trimmed = std.mem.trimEnd(u8, last.data.text.s, white);
+                        if (trimmed.len != 0) last.data.text.s = trimmed;
+                    }
+                }
+                cell.content = b.first;
+                cell.flags &= ~@as(u8, TFparsing);
+            } else ctx.table.caption = b.first;
+            b.* = outer.*;
+            ctx.active = null;
+            ctx.saved = null;
+        }
+    }
+
+    fn handle(ctx: *TableContext, b: *Builder, tok: Token) !void {
+        const open = tok.kind == .start;
+        if (tok.is("caption")) {
+            if (open) {
+                if (ctx.saved != null or ctx.table.caption != null) return;
+                ctx.table.caption_place = alignment(tok, .top);
+                ctx.saved = b.*;
+                b.* = .{ .doc = b.doc, .a = b.a, .shared = b.shared };
+                try b.colors.append(b.a, 0);
+            } else if (ctx.active == null) ctx.finishContent(b);
+            return;
+        }
+        ctx.finishContent(b);
+        if (tok.is("tr")) {
+            if (open) {
+                try ctx.rows.append(b.a, .{
+                    .alignment = .{ .halign = alignment(tok, .none), .valign = alignAttr(tok, "valign", .none) },
+                    .background = .{ .color = color(tok, "bgcolor", ctx.table.background.color) },
+                });
+            } else if (ctx.rows.items.len != 0) {
+                const row = &ctx.rows.items[ctx.rows.items.len - 1];
+                if (row.cells == null) _ = ctx.rows.pop() else row.flags = 0;
+            }
+            return;
+        }
+        if (!open) return;
+        if (ctx.rows.items.len == 0 or ctx.rows.items[ctx.rows.items.len - 1].flags == 0)
+            try ctx.rows.append(b.a, .{ .background = ctx.table.background });
+        const row = &ctx.rows.items[ctx.rows.items.len - 1];
+        const header = tok.is("th");
+        const nowrap = flag(tok, "nowrap") != 0;
+        const cell = try b.a.create(Tablecell);
+        const halign: Align = if (row.alignment.halign != .none) row.alignment.halign else if (header) .center else .left;
+        const valign: Align = if (row.alignment.valign != .none) row.alignment.valign else .middle;
+        cell.* = .{
+            .next = ctx.table.cells,
+            .nextinrow = row.cells,
+            .cellid = if (ctx.table.cells) |prev| prev.cellid + 1 else 1,
+            .rowspan = number(tok, "rowspan", 1),
+            .colspan = number(tok, "colspan", 1),
+            .alignment = .{ .halign = alignment(tok, halign), .valign = alignAttr(tok, "valign", valign) },
+            .flags = TFparsing,
+            .wspec = Dimen.parse(tok.attribute("width") orelse ""),
+            .hspec = number(tok, "height", 0),
+            .background = .{ .color = color(tok, "bgcolor", row.background.color) },
+        };
+        if (header) cell.flags |= TFisth;
+        if (nowrap) cell.flags |= TFnowrap;
+        ctx.table.cells = cell;
+        row.cells = cell;
+        ctx.active = cell;
+        ctx.saved = b.*;
+        const outer = &ctx.saved.?;
+        b.* = .{
+            .doc = outer.doc,
+            .shared = outer.shared,
+            .a = outer.a,
+            .anchor = outer.anchor,
+            .background = cell.background,
+            .skip_white = true,
+            .state = if (nowrap) 0 else IFwrap,
+            .fonts = try outer.fonts.clone(outer.a),
+            .sizes = try outer.sizes.clone(outer.a),
+            .colors = try outer.colors.clone(outer.a),
+            .size_adjust = outer.size_adjust,
+            .header_bold = header or outer.header_bold,
+        };
+    }
+
+    fn close(ctx: *TableContext, b: *Builder, eof: bool) !void {
+        ctx.finishContent(b);
+        const table = ctx.table;
+        b.shared.table = ctx.parent;
+        table.next = b.doc.tables;
+        b.doc.tables = table;
+        if (table.cells == null) return;
+        try table.finish(b.a, ctx.rows.items);
+        const side = table.alignment.halign;
+        if (eof) {
+            _ = try b.add(.{ .table = table });
+        } else if (side == .left or side == .right) {
+            const item = try b.add(.{ .float_table = table });
+            item.state |= IFwrap;
+        } else {
+            b.block(false);
+            if (side == .center) {
+                try b.justify.append(b.a, .center);
+                b.updateJustification();
+            }
+            _ = try b.add(.{ .table = table });
+            if (side == .center) {
+                _ = b.justify.pop();
+                b.updateJustification();
+            }
+        }
+        b.lineBreak(false);
+    }
+};
+
 pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: html.Encoding) !Docinfo {
     var doc = Docinfo{ .arena = .init(allocator), .src = undefined, .base = undefined, .chset = encoding };
     errdefer doc.deinit();
     const a = doc.arena.allocator();
     doc.src = try a.dupe(u8, src);
     doc.base = doc.src;
-    var b = Builder{ .doc = &doc, .a = a };
+    var shared: Shared = .{};
+    var b = Builder{ .doc = &doc, .a = a, .shared = &shared };
     var scan = html.Scanner{ .rest = data };
     var skip: ?Str = null;
     while (scan.next()) |tok| {
@@ -972,10 +1147,16 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             }
             if (name) |dest| {
                 const d = try a.create(DestAnchor);
-                b.serial += 1;
-                d.* = .{ .next = doc.dests, .index = b.serial, .name = dest, .item = try b.tagged(tok, .{ .spacer = .none }) };
+                b.shared.serial += 1;
+                d.* = .{ .next = doc.dests, .index = b.shared.serial, .name = dest, .item = try b.tagged(tok, .{ .spacer = .none }) };
                 doc.dests = d;
             }
+        } else if (tok.is("table")) {
+            if (open) {
+                try TableContext.start(&b, tok);
+            } else if (shared.table) |ctx| try ctx.close(&b, false);
+        } else if (tok.is("caption") or tok.is("tr") or tok.is("th") or tok.is("td")) {
+            if (shared.table) |ctx| try ctx.handle(&b, tok);
         } else if (tok.is("blockquote")) {
             b.block(true);
             b.indent(if (open) 1 else -1);
@@ -988,10 +1169,10 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         } else if (tok.is("form")) {
             b.block(true);
             if (open) {
-                if (b.current_form == null) b.current_form = try b.newForm(tok);
-            } else if (b.current_form) |f| {
+                if (b.shared.current_form == null) b.shared.current_form = try b.newForm(tok);
+            } else if (b.shared.current_form) |f| {
                 reverseList(&f.fields);
-                b.current_form = null;
+                b.shared.current_form = null;
             }
         } else if (open and tok.is("isindex")) {
             b.block(true);
@@ -1011,8 +1192,8 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             try b.control(tok, &scan);
         } else if (tok.is("map")) {
             if (open) {
-                if (try b.attr(tok, "name")) |name| b.current_map = try b.getMap(name);
-            } else if (b.current_map) |map| reverseList(&map.areas);
+                if (try b.attr(tok, "name")) |name| b.shared.current_map = try b.getMap(name);
+            } else if (b.shared.current_map) |map| reverseList(&map.areas);
         } else if (open and tok.is("area")) {
             try b.area(tok);
         } else if (open and tok.is("img")) {
@@ -1030,6 +1211,7 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         } else if (tok.is("p") or tok.is("div") or tok.is("center") or heading(tok) != null) {
             try b.formattedBlock(tok, heading(tok));
         } else if (tok.is("pre")) {
+            b.header_bold = false;
             b.block(true);
             if (open) {
                 b.skip_white = false;
@@ -1046,6 +1228,9 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             if (std.ascii.eqlIgnoreCase(clear, "all") or std.ascii.eqlIgnoreCase(clear, "left")) b.state |= IFcleft;
             if (std.ascii.eqlIgnoreCase(clear, "all") or std.ascii.eqlIgnoreCase(clear, "right")) b.state |= IFcright;
         } else if (open and tok.is("body")) {
+            doc.background.color = color(tok, "bgcolor", doc.background.color);
+            doc.background.image = try b.url(tok, "background");
+            b.background = doc.background;
             doc.text = color(tok, "text", doc.text);
             doc.link = color(tok, "link", doc.link);
             doc.vlink = color(tok, "vlink", doc.vlink);
@@ -1054,6 +1239,7 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         } else if (open and tok.is("basefont")) {
             b.size_adjust = @as(i64, number(tok, "size", 3)) - 3;
         } else if (tok.is("font")) {
+            b.header_bold = false;
             if (open) {
                 var sz = b.sizes.getLastOrNull() orelse 2;
                 if (tok.attribute("size")) |input| {
@@ -1066,20 +1252,25 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
                 try b.colors.append(a, color(tok, "color", b.colors.getLastOrNull() orelse doc.text));
             } else if (b.colors.pop() != null) _ = b.sizes.pop();
         } else if (tok.is("big") or tok.is("small")) {
+            b.header_bold = false;
             if (open) try b.sizes.append(a, b.size_adjust + @as(i64, if (tok.is("big")) 3 else 1)) else _ = b.sizes.pop();
         } else if (tok.is("sup") or tok.is("sub")) {
+            b.header_bold = false;
             if (open) {
                 const offset = b.offsets.getLastOrNull() orelse 128;
                 try b.offsets.append(a, if (tok.is("sup")) offset -% 6 else offset +% 4);
                 try b.sizes.append(a, (b.sizes.getLastOrNull() orelse 2) - 1);
             } else if (b.offsets.pop() != null) _ = b.sizes.pop();
         } else if (font(tok)) |style| {
+            b.header_bold = false;
             if (tok.is("address")) b.block(true);
             if (open) try b.fonts.append(a, style) else _ = b.fonts.pop();
         } else if (tok.is("u") or tok.is("strike") or tok.is("s")) {
             if (open) try b.lines.append(a, if (tok.is("u")) 1 else 2) else _ = b.lines.pop();
         }
     }
+    while (shared.table) |ctx| try ctx.close(&b, true);
+    doc.items = b.first;
     return doc;
 }
 

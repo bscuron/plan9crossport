@@ -1,0 +1,271 @@
+// Structured table records and pre-layout grid assignment from libhtml.
+const std = @import("std");
+const h = @import("htmlitems.zig");
+
+pub const TFparsing = 1 << 7;
+pub const TFnowrap = 1 << 6;
+pub const TFisth = 1 << 5;
+
+pub const Alignment = struct {
+    halign: h.Align = .none,
+    valign: h.Align = .none,
+};
+
+pub const Background = struct {
+    color: u32 = 0xffffff,
+    image: ?[]const u8 = null,
+};
+
+pub const Tablecol = struct {
+    width: usize = 0,
+    alignment: Alignment = .{},
+};
+
+pub const Tablerow = struct {
+    cells: ?*Tablecell = null,
+    alignment: Alignment = .{},
+    background: Background,
+    flags: u8 = TFparsing,
+    height: usize = 0,
+    ascent: usize = 0,
+};
+
+pub const Tablecell = struct {
+    next: ?*Tablecell,
+    nextinrow: ?*Tablecell,
+    cellid: usize,
+    content: ?*h.Item = null,
+    rowspan: usize,
+    colspan: usize,
+    alignment: Alignment,
+    flags: u8,
+    wspec: h.Dimen,
+    hspec: u32,
+    background: Background,
+    row: usize = 0,
+    col: usize = 0,
+};
+
+pub const Table = struct {
+    next: ?*Table = null,
+    tableid: usize,
+    rows: []Tablerow = &.{},
+    cols: []Tablecol = &.{},
+    nrow: usize = 0,
+    ncol: usize = 0,
+    cells: ?*Tablecell = null,
+    // The C parser assigns cell IDs but leaves this layout field at zero.
+    ncell: usize = 0,
+    grid: [][]?*Tablecell = &.{},
+    alignment: Alignment,
+    width: h.Dimen,
+    border: i64,
+    cellspacing: u32,
+    cellpadding: u32,
+    background: Background,
+    caption: ?*h.Item = null,
+    caption_place: h.Align = .bottom,
+    flags: u8 = 0,
+
+    pub fn finish(table: *Table, a: std.mem.Allocator, rows: []Tablerow) !void {
+        table.rows = rows;
+        table.nrow = rows.len;
+        // Rows and global cell lists were built by prepending. Restore both
+        // orders before exposing the document. Only the last cell of the
+        // final row gets build.c's explicit rowspan adjustment.
+        var cur = table.cells;
+        table.cells = null;
+        while (cur) |cell| {
+            cur = cell.next;
+            cell.next = table.cells;
+            table.cells = cell;
+        }
+
+        // Compute placements before allocating the rectangular grid. A row
+        // may need extra columns where a previous rowspan is still active.
+        var occupied: std.ArrayList(usize) = .empty;
+        for (rows, 0..) |*row, r| {
+            row.flags = 0;
+            cur = row.cells;
+            if (r + 1 == rows.len) {
+                if (cur) |last| {
+                    if (last.rowspan > 1) last.rowspan = 1;
+                }
+            }
+            row.cells = null;
+            while (cur) |cell| {
+                cur = cell.nextinrow;
+                cell.nextinrow = row.cells;
+                row.cells = cell;
+            }
+            var col: usize = 0;
+            cur = row.cells;
+            while (cur) |cell| : (cur = cell.nextinrow) {
+                while (col < occupied.items.len and occupied.items[col] > r) col += 1;
+                cell.row = r;
+                cell.col = col;
+                const end = std.math.add(usize, col, cell.colspan) catch return error.TableTooLarge;
+                // Do not let a single extreme span expand tiny markup into
+                // an unbounded dense pointer grid.
+                if (end > (16 * 1024 * 1024) / rows.len) return error.TableTooLarge;
+                if (end > occupied.items.len) try occupied.appendNTimes(a, 0, end - occupied.items.len);
+                if (cell.rowspan > 1) @memset(occupied.items[col..end], r +| cell.rowspan);
+                col = end;
+            }
+        }
+        table.ncol = occupied.items.len;
+        table.cols = try a.alloc(Tablecol, table.ncol);
+        @memset(table.cols, .{});
+        table.grid = try a.alloc([]?*Tablecell, rows.len);
+        const slots = try a.alloc(?*Tablecell, table.ncol * rows.len);
+        @memset(slots, null);
+        for (table.grid, 0..) |*row, r| row.* = slots[r * table.ncol ..][0..table.ncol];
+        cur = table.cells;
+        while (cur) |cell| : (cur = cell.next) {
+            const end = @min(rows.len, cell.row +| @max(1, cell.rowspan));
+            for (table.grid[cell.row..end]) |row| @memset(row[cell.col..][0..cell.colspan], cell);
+        }
+    }
+};
+
+// Synthetic parsehtml(TextHtml, UTF_8) fixtures compared with libhtml.a.
+const t = std.testing;
+
+test "libhtml table caption, spacing, alignment and cell inheritance" {
+    var doc = try h.parsehtml(t.allocator, "before<table width=80% align=center border cellpadding=2 cellspacing=4 bgcolor=red>" ++
+        "<caption>Title <i>here</i></caption><tr align=right valign=top bgcolor=blue>" ++
+        "<th rowspan=2 width=3em height=24 nowrap>Head<th colspan=2 align=left>B</tr>" ++
+        "<tr><td bgcolor=#123456>one<td>two </tr></table>after", "", .utf8);
+    defer doc.deinit();
+    const item = doc.items.?.next.?;
+    const table = doc.tables.?;
+    try t.expect(table == item.data.table);
+    try t.expectEqual(0x84800000, item.state);
+    try t.expectEqualStrings("after", item.next.?.data.text.s);
+    try t.expectEqual(0x84000000, item.next.?.state);
+    try t.expectEqual(2, table.nrow);
+    try t.expectEqual(3, table.ncol);
+    try t.expectEqual(0, table.ncell);
+    try t.expectEqual(.center, table.alignment.halign);
+    try t.expectEqual(0x40000050, table.width.kindspec);
+    try t.expectEqual(1, table.border);
+    try t.expectEqual(4, table.cellspacing);
+    try t.expectEqual(2, table.cellpadding);
+    try t.expectEqual(0xff0000, table.background.color);
+    try t.expectEqual(.top, table.caption_place);
+    try t.expectEqualStrings("Title ", table.caption.?.data.text.s);
+    try t.expectEqualStrings("here", table.caption.?.next.?.data.text.s);
+    try t.expectEqual(7, table.caption.?.next.?.data.text.fnt);
+    const header = table.cells.?;
+    try t.expect(header == table.rows[0].cells.?);
+    try t.expectEqual(.right, header.alignment.halign);
+    try t.expectEqual(.top, header.alignment.valign);
+    try t.expectEqual(TFisth | TFnowrap, header.flags);
+    try t.expectEqual(0xcc, header.background.color);
+    try t.expectEqual(0x2000002d, header.wspec.kindspec);
+    try t.expectEqual(24, header.hspec);
+    try t.expectEqual(0, header.content.?.state);
+    try t.expectEqual(12, header.content.?.data.text.fnt);
+    try t.expect(header == table.grid[1][0].?);
+    const second = header.next.?;
+    try t.expect(second == header.nextinrow.?);
+    try t.expect(second == table.grid[0][2].?);
+    try t.expectEqual(.left, second.alignment.halign);
+    try t.expectEqual(.top, second.alignment.valign);
+    try t.expect(second.nextinrow == null);
+    const third = second.next.?;
+    try t.expect(third == table.rows[1].cells.?);
+    try t.expectEqual(0x123456, third.background.color);
+    try t.expectEqual(.middle, third.alignment.valign);
+    try t.expectEqual(1, third.row);
+    try t.expectEqual(1, third.col);
+    const fourth = third.next.?;
+    try t.expectEqual(0xff0000, fourth.background.color);
+    try t.expectEqualStrings("two", fourth.content.?.data.text.s);
+}
+
+test "libhtml grid shares spanning cells and retains holes" {
+    var doc = try h.parsehtml(t.allocator, "<table><tr><td rowspan=3 colspan=2>A<td>B<td>C<tr><td>D<tr><td>E</table>", "", .utf8);
+    defer doc.deinit();
+    const table = doc.tables.?;
+    const expected = [_][4]usize{ .{ 1, 1, 2, 3 }, .{ 1, 1, 4, 0 }, .{ 1, 1, 5, 0 } };
+    for (table.grid, expected) |row, ids| {
+        for (row, ids) |cell, id| try t.expectEqual(id, if (cell) |c| c.cellid else 0);
+    }
+    try t.expect(table.grid[0][0] == table.grid[2][1]);
+    try t.expectEqual(2, table.rows[2].cells.?.col);
+}
+
+test "libhtml nested tables keep parent and child content separate" {
+    var doc = try h.parsehtml(t.allocator, "a<table><tr><td>b<table><tr><td>c</td></tr></table>d</td><td>e</td></tr></table>f", "", .utf8);
+    defer doc.deinit();
+    const outer = doc.tables.?;
+    const inner = outer.next.?;
+    try t.expectEqual(1, outer.tableid);
+    try t.expectEqual(2, inner.tableid);
+    try t.expectEqual(5, outer.cellspacing);
+    try t.expectEqual(1, outer.cellpadding);
+    try t.expectEqual(.bottom, outer.caption_place);
+    try t.expectEqualStrings("a", doc.items.?.data.text.s);
+    try t.expectEqualStrings("f", doc.items.?.next.?.next.?.data.text.s);
+    const cell = outer.cells.?;
+    try t.expectEqualStrings("b", cell.content.?.data.text.s);
+    try t.expect(cell.content.?.next.?.data.table == inner);
+    try t.expectEqualStrings("c", inner.cells.?.content.?.data.text.s);
+    try t.expectEqualStrings("d", cell.content.?.next.?.next.?.data.text.s);
+    try t.expectEqualStrings("e", cell.next.?.content.?.data.text.s);
+}
+
+test "libhtml table cell styles are local but anchors and forms are shared" {
+    var doc = try h.parsehtml(t.allocator, "<body bgcolor=green><a href=x><form><table><tr><th>A<i>B</i>C<td><input name=field></tr>" ++
+        "<tr><td colspan=2>text <a href=y>inner</a> tail</tr></table></form>outer</a>", "", .utf8);
+    defer doc.deinit();
+    const table = doc.tables.?;
+    try t.expectEqual(0x8000, table.background.color);
+    const first = table.cells.?;
+    try t.expectEqual(.center, first.alignment.halign);
+    var item = first.content;
+    for ([_]u8{ 12, 7, 2 }) |fnt| {
+        try t.expectEqual(fnt, item.?.data.text.fnt);
+        try t.expectEqual(1, item.?.anchorid);
+        item = item.?.next;
+    }
+    try t.expect(first.next.?.content.?.data.formfield == doc.forms.?.fields.?);
+    try t.expectEqual(2, table.grid[1][0].?.content.?.next.?.anchorid);
+    try t.expectEqual(1, doc.items.?.next.?.anchorid);
+}
+
+test "libhtml floating and incomplete tables and implied rows" {
+    var doc = try h.parsehtml(t.allocator, "<table align=left><td>abc<td rowspan=2>def</table>done", "", .utf8);
+    defer doc.deinit();
+    const table = doc.items.?.data.float_table;
+    try t.expectEqual(.left, table.alignment.halign);
+    try t.expectEqual(1, table.nrow);
+    try t.expectEqual(1, table.cells.?.next.?.rowspan);
+    try t.expectEqual(h.IFwrap, doc.items.?.state);
+    try t.expectEqualStrings("done", doc.items.?.next.?.data.text.s);
+
+    var incomplete = try h.parsehtml(t.allocator, "x<table><tr></tr></table>y<table align=right><th>unclosed", "", .utf8);
+    defer incomplete.deinit();
+    try t.expectEqual(0, incomplete.tables.?.next.?.nrow);
+    const last = incomplete.items.?.next.?.next.?;
+    try t.expectEqual(h.IFwrap, last.state);
+    try t.expectEqualStrings("unclosed", last.data.table.cells.?.content.?.data.text.s);
+}
+
+test "libhtml rejects extreme spans before allocating the grid" {
+    try t.expectError(error.TableTooLarge, h.parsehtml(t.allocator, "<table><td colspan=4294967295>value</table>", "", .utf8));
+}
+
+test "libhtml widening for row spans keeps earlier rows intact" {
+    // The original realloc path clears the beginning of each row and
+    // leaves uninitialized slots at the newly allocated end.
+    var doc = try h.parsehtml(t.allocator, "<table><tr><td rowspan=2>A<td>B<tr><td>C<td>D</table>", "", .utf8);
+    defer doc.deinit();
+    const table = doc.tables.?;
+    try t.expectEqual(3, table.ncol);
+    try t.expect(table.grid[0][0] == table.cells);
+    try t.expect(table.grid[0][0] == table.grid[1][0]);
+    try t.expect(table.grid[0][2] == null);
+    try t.expectEqual(4, table.grid[1][2].?.cellid);
+}
