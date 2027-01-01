@@ -78,3 +78,20 @@ for pattern in ("[z-a]", "[9-0]", "[a-zA-Z_]", "[A-z]", "[z-A]", "[^Z-A]", "[a-b
     compare("%%\n" + pattern + ' { printf("<%s>",yytext); }\n. ECHO;' + trailer, "-t",
             scan=b"abc xyz ABC XYZ 012389 _-]\\^\x07\n")
 compare("%%\n[A-z] {\n ECHO;\n}\n[0-A] ;\n%%\n")
+
+# The original keeps the first duplicate and charges every declaration
+# against the fixed table and string pool, including both NULs.
+rules = "%%\na ;\n%%\n"
+for count in (39, 40, 41):
+    compare("X a\n" * count + rules)
+for prefix in ("%s A\n", "    int n;\n", "%{\n%}\n"):
+    compare(prefix + "X a\n" * 40 + rules)
+for n in (6, 7):
+    compare(("X " + "a" * 27 + "\n") * 33 + "X " + "b" * n + "\n" + rules)
+for n in (90, 91):
+    compare("%s " + "A" * n + "\n" + rules)
+compare('X a\nX b\n%%\n{X} { printf("<%s>",yytext); }\n. ECHO;' + trailer,
+        "-t", scan=b"abab\n")
+compare('%s ONE, TWO\n%%\n<INITIAL>a { printf("%d",ONE); BEGIN ONE; }\n'
+        '<ONE>b { printf("%d",TWO); BEGIN TWO; }\n<TWO>c { BEGIN INITIAL; }\n. ECHO;' + trailer,
+        "-t", scan=b"abcabc\n")

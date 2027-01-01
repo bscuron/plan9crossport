@@ -114,6 +114,15 @@ const Generator = struct {
     nodes: usize = 0,
     line: usize = 0,
     warnings: ?*Io.Writer = null,
+    output_started: bool = false,
+
+    // lgate opens lex.yy.c only when a directive or the rules need it.
+    fn beginOutput(g: *Generator, w: *Io.Writer, nine: bool) !void {
+        if (g.output_started) return;
+        g.output_started = true;
+        if (nine) try w.writeAll("#include <u.h>\n#include <libc.h>\n");
+        try w.writeAll(preamble);
+    }
 
     fn diagnostic(g: *Generator, comptime fmt: Str, args: anytype) !void {
         if (g.warnings) |out| try out.print(fmt ++ "\n", args) else std.debug.print(fmt ++ "\n", args);
@@ -366,8 +375,10 @@ const Generator = struct {
     }
     fn generate(g: *Generator, input: Str, w: *Io.Writer, nine: bool) !void {
         var lines = std.mem.splitScalar(u8, input, '\n');
-        if (nine) try w.writeAll("#include <u.h>\n#include <libc.h>\n");
-        try w.writeAll(preamble);
+        var definition_count: usize = 0;
+        var definition_bytes: usize = 0;
+        var state_count: usize = 1;
+        var state_bytes: usize = "INITIAL".len + 1;
         try g.states.put(g.a, "INITIAL", 0);
         var embedded = false;
         var section: u8 = 0;
@@ -381,6 +392,7 @@ const Generator = struct {
                 continue;
             }
             if (starts(line, "%{")) {
+                try g.beginOutput(w, nine);
                 embedded = true;
                 continue;
             }
@@ -393,31 +405,43 @@ const Generator = struct {
                 continue;
             }
             if (starts(line, "%%")) {
+                try g.beginOutput(w, nine);
                 section += 1;
                 continue;
             }
             if (line.len == 0) continue;
             if (has(" \t", line[0])) {
+                try g.beginOutput(w, nine);
                 const target = if (section == 0) w else &local.writer;
                 try target.print("{s}\n", .{line});
                 continue;
             }
             if (section == 0) {
                 if (starts(line, "%s") or starts(line, "%S")) {
+                    try g.beginOutput(w, nine);
                     var states = std.mem.tokenizeAny(u8, line, " \t,");
                     _ = states.next();
                     while (states.next()) |key| {
-                        if (g.states.count() >= 64) return error.TooManyStates;
-                        const id: u6 = @intCast(g.states.count());
-                        try g.states.put(g.a, key, id);
-                        try w.print("#define {s} {d}\n", .{ key, id });
+                        state_bytes += key.len + 1;
+                        if (state_bytes >= 100) return error.StartConditionsTooLong;
+                        // Each condition reserves two scanner states (normal
+                        // and beginning-of-line), but only one mask bit.
+                        _ = try g.states.getOrPutValue(g.a, key, @intCast(state_count));
+                        try w.print("#define {s} {d}\n", .{ key, state_count * 2 });
+                        state_count += 1;
                     }
                 } else if (line[0] != '%') {
                     const n = std.mem.findAny(u8, line, " \t") orelse continue;
-                    const value = std.mem.trim(u8, line[n..], " \t");
+                    const value = std.mem.trimStart(u8, line[n..], " \t");
                     if (std.ascii.isDigit(line[0])) try g.diagnostic("{d}: (Warning) Substitution strings may not begin with digits", .{g.line + 1});
                     if (value.len == 0) try g.diagnostic("{d}: (Warning) No translation given - null string assumed", .{g.line + 1});
-                    try g.defs.put(g.a, line[0..n], value);
+                    // Every entry consumes the two terminated strings,
+                    // even when lookup keeps an earlier definition.
+                    definition_count += 1;
+                    definition_bytes += n + value.len + 2;
+                    if (definition_count >= 40) return error.TooManyDefinitions;
+                    if (definition_bytes >= 1000) return error.DefinitionsTooLong;
+                    _ = try g.defs.getOrPutValue(g.a, line[0..n], value);
                 } else if (line.len < 2 or !has("pPnNeEoOaAkK", line[1])) {
                     try g.diagnostic("{d}: (Warning) Invalid request {s}", .{ g.line + 1, line });
                 }
@@ -491,7 +515,7 @@ const preamble =
     \\#define YYLMAX 8192
     \\#endif
     \\#define INITIAL 0
-    \\static int yysvec[65], *yybgin=yysvec+1;
+    \\static int yysvec[129], *yybgin=yysvec+1;
     \\#define BEGIN yybgin = yysvec + 1 +
     \\#define YYSTATE ((int)(yybgin-yysvec-1))
     \\#define ECHO fwrite(yytext,1,yyleng,yyout)
@@ -569,7 +593,7 @@ const scanner_loop =
     \\    for(;;) {
     \\        yy_base=yy_more ? yyleng : 0;
     \\        yy_limit=YYLMAX+1; yy_skipped=0;
-    \\        yy_prev=yyprevious; yy_mode=YYSTATE;
+    \\        yy_prev=yyprevious; yy_mode=YYSTATE/2;
     \\yy_retry:
     \\        yyleng=yy_base; yy_more=0; yy_n=0;
     \\        for(yy_i=0;yy_i<YY_RULES;yy_i++) {
@@ -677,11 +701,15 @@ pub fn run(io: Io, alloc: Allocator, args: []const [:0]const u8, out: *Io.Writer
             error.IncompleteComment => try g.diagnostic("(Error) EOF inside comment", .{}),
             error.IncompleteQuote => try g.diagnostic("(Error) EOF in string or character constant", .{}),
             error.UnterminatedQuote => try g.diagnostic("{d}: (Error) Non-terminated string or character constant", .{g.line}),
+            error.StartConditionsTooLong => try g.diagnostic("{d}: (Error) Start conditions too long", .{g.line + 1}),
+            error.TooManyDefinitions => try g.diagnostic("{d}: (Error) Too many definitions", .{g.line + 1}),
+            error.DefinitionsTooLong => try g.diagnostic("{d}: (Error) Definitions too long", .{g.line + 1}),
             error.PrematureEof => try g.diagnostic("(Error) Premature eof", .{}),
             else => return err,
         }
         status = 1;
     };
+    if (!g.output_started) return status;
     if (terminal) try out.writeAll(source.written()) else Io.Dir.cwd().writeFile(io, .{ .sub_path = "lex.yy.c", .data = source.written() }) catch {
         try g.diagnostic("{d}: (Error) Can't open lex.yy.c", .{g.line});
         return 1;
