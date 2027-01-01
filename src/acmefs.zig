@@ -3468,8 +3468,13 @@ const View = struct {
         fn version(w: *Window, in_tag: bool) u64 {
             return if (in_tag) std.hash.Wyhash.hash(0, w.tag.items) else w.doc.generation;
         }
+        // mousethread tests B2 before B3 when both are down on entry.
+        // textselect2 then cancels only if B3 survives the first change.
+        fn isLookup(buttons: u32) bool {
+            return buttons & 6 == 4;
+        }
         fn start(w: *Window, in_tag: bool, pos: usize, buttons: u32, shift: bool) Sweep {
-            return .{ .id = w.id, .in_tag = in_tag, .lookup = buttons & 4 != 0, .reverse = shift, .anchor = pos, .point = pos, .stamp = version(w, in_tag) };
+            return .{ .id = w.id, .in_tag = in_tag, .lookup = isLookup(buttons), .reverse = shift, .anchor = pos, .point = pos, .stamp = version(w, in_tag) };
         }
         fn range(s: Sweep) Range {
             return .{ .start = @min(s.anchor, s.point), .end = @max(s.anchor, s.point) };
@@ -3992,7 +3997,7 @@ const View = struct {
                 if (v.header_sweep) |*sweep| {
                     sweep.point = at;
                 } else {
-                    v.header_sweep = .{ .index = index, .id = if (w) |owner| owner.id else 0, .anchor = at, .point = at, .lookup = v.buttons & 4 != 0, .stamp = std.hash.Wyhash.hash(0, text) };
+                    v.header_sweep = .{ .index = index, .id = if (w) |owner| owner.id else 0, .anchor = at, .point = at, .lookup = Sweep.isLookup(v.buttons), .stamp = std.hash.Wyhash.hash(0, text) };
                 }
                 return;
             }
@@ -12493,6 +12498,46 @@ test "middle button sweeps command text and cancels on a right chord or a concur
         try v.mouse(.{ .buttons = 0, .x = 725, .y = y - v.top, .time = 9 });
         try t.expect(std.mem.startsWith(u8, w.events.items, event));
         try t.expect(std.mem.endsWith(u8, w.events.items, " 0 4 word\n"));
+    }
+}
+
+test "Acme gives Execute priority when B2 and B3 enter text together from a border" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", "*default*");
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 500), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    try w.doc.body.appendSlice(a, "Tab\n");
+    try w.rename(a, "Tab");
+    w.readers = 1;
+    v.addColumn();
+    const border = v.pane(0).max.x;
+    const x = v.text_gutter + 1;
+    for ([_]i32{ 54, 38, 22, 5 }, 0..) |y, i| {
+        for ([_]u32{ 4, 2 }) |remaining| {
+            const before = h.windows.items.len;
+            for ([_]u32{ 2, 6 }) |buttons| try v.mouse(.{ .x = border, .y = 54, .buttons = buttons, .time = 1 });
+            try t.expect(v.empty_press);
+            try v.mouse(.{ .x = x, .y = y, .buttons = 6, .time = 10 });
+            if (i < 2) try t.expect(!v.sweep.?.lookup) else try t.expect(!v.header_sweep.?.lookup);
+            try v.mouse(.{ .x = x + 27, .y = y, .buttons = 6, .time = 20 });
+            try v.mouse(.{ .x = x + 27, .y = y, .buttons = remaining, .time = 30 });
+            try t.expectEqual(0, w.events.items.len);
+            try t.expectEqual(before, h.windows.items.len);
+            try v.mouse(.{ .x = x + 27, .y = y, .buttons = 0, .time = 40 });
+            if (remaining == 4 or i >= 2) {
+                try t.expectEqual(0, w.events.items.len);
+            } else {
+                try t.expectEqualStrings(if (i == 0) "MX0 3 1 3 Tab\n" else "Mx0 3 1 3 Tab\n", w.events.items);
+                w.events.clearRetainingCapacity();
+            }
+            const created = i >= 2 and remaining == 2;
+            try t.expectEqual(before + @as(usize, @intFromBool(created)), h.windows.items.len);
+        }
     }
 }
 
