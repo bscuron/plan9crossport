@@ -53,16 +53,55 @@ fn special(name: Str, table: []const struct { Str, data.Special }) ?data.Special
     return null;
 }
 
-fn take(text: *Str, end: u8, limit: usize) Str {
-    const prefix = text.*[0..@min(text.len, limit)];
-    const n = std.mem.findScalar(u8, prefix, end) orelse prefix.len;
-    text.* = text.*[n + @as(usize, @intFromBool(n != prefix.len)) ..];
-    return std.mem.sliceTo(prefix[0..n], 0);
-}
+// gettag reuses four value buffers. A bare attribute reads the previous
+// value in its slot, even across entries. Keep slices of the session's book.
+pub const OedValues = [4]Str;
 
-// pgw.c reads the initial tag byte separately and tests for the end
-// of the record before storing each subsequent byte into its buffer.
-fn websterName(text: *Str, end: u8) Str {
+const OedTag = struct {
+    open: bool = true,
+    name: Str = "",
+    keys: [5]Str = @splat(""),
+    count: usize = 0,
+
+    fn parse(text: *Str, values: *OedValues) OedTag {
+        const input = text.*;
+        if (input.len == 0) return .{};
+        var tag = OedTag{ .open = input[0] != '/' };
+        var dest = &tag.name;
+        var start: usize = @intFromBool(!tag.open);
+        var pos: usize = 1;
+        // The first byte is separate. Each space or '=' resets the
+        // 999-byte field limit. A delimiter at EOF is still consumed.
+        var limit: usize = 1000;
+        while (pos < input.len and pos < limit) {
+            const c = input[pos];
+            if (c == '>' or pos + 1 == input.len) {
+                dest.* = std.mem.sliceTo(input[start..pos], 0);
+                text.* = input[pos + 1 ..];
+                return tag;
+            }
+            if (c == ' ' or (c == '=' and tag.count != 0)) {
+                dest.* = std.mem.sliceTo(input[start..pos], 0);
+                if (c == ' ') {
+                    // Extra names go into the scratch slot, while their
+                    // values still overwrite the fourth attribute.
+                    dest = &tag.keys[tag.count];
+                    if (tag.count < values.len) tag.count += 1;
+                } else dest = &values[tag.count - 1];
+                start = pos + 1;
+                limit = start + 999;
+            }
+            pos += 1;
+        }
+        dest.* = std.mem.sliceTo(input[start..pos], 0);
+        text.* = input[pos..];
+        return tag;
+    }
+};
+
+// Both getspec functions test for the end of the record before storing
+// each byte. Webster's tag reader also reads an initial byte separately.
+fn takeName(text: *Str, end: u8) Str {
     const first: usize = @intFromBool(end == '>' and text.len != 0);
     const limit = first + 999;
     const prefix = text.*[0..@min(text.len, limit)];
@@ -169,21 +208,17 @@ const State = struct {
         }
     }
 
-    fn tag(s: *State, p: anytype, text: Str, head: bool) !void {
-        const open = text.len == 0 or text[0] != '/';
-        var parts = std.mem.splitScalar(u8, if (open) text else text[1..], ' ');
-        const name = parts.first();
-        const t = std.meta.stringToEnum(data.Tag, name) orelse {
-            s.diagnostic("tag", name);
+    fn tag(s: *State, p: anytype, text: *Str, values: *OedValues, head: bool) !void {
+        const parsed = OedTag.parse(text, values);
+        const open = parsed.open;
+        const t = std.meta.stringToEnum(data.Tag, parsed.name) orelse {
+            s.diagnostic("tag", parsed.name);
             return;
         };
         var number: ?Str = null;
         var st: ?Str = null;
-        for (0..4) |_| {
-            const attr = parts.next() orelse break;
-            const key = std.mem.sliceTo(attr, '=');
-            const val = attr[@min(key.len + 1, attr.len)..];
-            if (std.mem.eql(u8, key, "num")) number = val else if (std.mem.eql(u8, key, "st")) st = val else if (!std.mem.eql(u8, key, "cols")) s.diagnostic("aux", key);
+        for (parsed.keys[0..parsed.count], 0..) |key, i| {
+            if (std.mem.eql(u8, key, "num")) number = values[i] else if (std.mem.eql(u8, key, "st")) st = values[i] else if (!std.mem.eql(u8, key, "cols")) s.diagnostic("aux", key);
         }
         switch (t) {
             .e, .ve => {
@@ -213,13 +248,13 @@ const State = struct {
                     },
                     .s7a, .s7n, .sn => {
                         try p.byte('(');
-                        try p.put(n);
+                        for (n) |b| try p.byte(b);
                         try p.put(") ");
                     },
                     else => {
                         if (t == .sgk) {
                             if (n.len != 0 and std.ascii.isPrint(n[0])) try p.rune(data.gr[n[0] - 32]);
-                        } else try p.put(n);
+                        } else for (n) |b| try p.byte(b);
                         try p.put(".  ");
                     },
                 }
@@ -238,6 +273,7 @@ pub fn print(p: anytype, entry: Str, cmd: u8, webster: bool) !void {
         for (entry) |b| try p.byte(b);
         return;
     }
+    var local: OedValues = @splat("");
     const head = cmd == 'h';
     var s = State{ .program = p.program, .webster = webster, .hidden = head, .offset = p.debug_offset, .size = entry.len };
     var text = entry;
@@ -248,16 +284,39 @@ pub fn print(p: anytype, entry: Str, cmd: u8, webster: bool) !void {
         if (!std.ascii.isPrint(b) or b == '>') continue;
         const r: u21 = if (s.table) |tab| tab[b - 32] else b;
         if (r == '&') {
-            try s.entity(p, if (webster) websterName(&text, ';') else take(&text, '.', 999));
+            try s.entity(p, takeName(&text, if (webster) ';' else '.'));
         } else {
             try s.flush(p);
             if (r != '<') {
                 s.pending = r;
             } else if (webster) {
-                try s.websterTag(p, websterName(&text, '>'), head);
-            } else try s.tag(p, take(&text, '>', 9000), head);
+                try s.websterTag(p, takeName(&text, '>'), head);
+            } else try s.tag(p, &text, p.oed_values orelse &local, head);
         }
     }
     // The C printer relies on the closing tag to flush the last character.
     if (head) try p.nl(0);
+}
+
+test "OED attribute slots retain values and stop at field limits" {
+    var values: OedValues = @splat("");
+    var text: Str = "s1 num=3=4 st=obs cols=2 num=X ignored=Z>tail";
+    const tag = OedTag.parse(&text, &values);
+    try std.testing.expectEqualStrings("s1", tag.name);
+    try std.testing.expectEqual(4, tag.count);
+    try std.testing.expectEqualStrings("num", tag.keys[3]);
+    try std.testing.expectEqualStrings("4", values[0]);
+    try std.testing.expectEqualStrings("Z", values[3]);
+    try std.testing.expectEqualStrings("tail", text);
+
+    text = "sn num st>next";
+    _ = OedTag.parse(&text, &values);
+    try std.testing.expectEqualStrings("4", values[0]);
+    try std.testing.expectEqualStrings("obs", values[1]);
+
+    const padding: [999]u8 = @splat('a');
+    text = "sn num=" ++ padding ++ "b>tail";
+    _ = OedTag.parse(&text, &values);
+    try std.testing.expectEqualStrings(&padding, values[0]);
+    try std.testing.expectEqualStrings("b>tail", text);
 }
