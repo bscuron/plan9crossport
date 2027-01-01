@@ -595,3 +595,39 @@ test "lib9 rune destinations preserve numeric rune values directly" {
         try t.expectEqualSlices(u32, &a, &b);
     }
 }
+
+extern fn fmtlocaleinit(*anyopaque, ?Cstr, ?Cstr, ?Cstr) void;
+
+test "lib9 locale grouping, numeric padding and decimal widths" {
+    const Case = struct { dot: ?[:0]const u8, sep: ?[:0]const u8, groups: ?[:0]const u8 };
+    var cf: [512]u8 align(16) = undefined;
+    try t.expectEqual(0, fmtstrinit(&cf));
+    defer std.c.free(fmtstrflush(&cf));
+    var reg = p9.format.Registry{};
+    for ([_]Case{
+        .{ .dot = null, .sep = null, .groups = null },
+        .{ .dot = "", .sep = "", .groups = "" },
+        .{ .dot = ",", .sep = ".", .groups = "\x03\x02" },
+        .{ .dot = "·", .sep = " ", .groups = "\x03\x7f" },
+        .{ .dot = "::", .sep = "λ:", .groups = "\x02\x03\xff" },
+    }) |c| {
+        fmtlocaleinit(&cf, if (c.dot) |d| d.ptr else null, if (c.sep) |d| d.ptr else null, if (c.groups) |d| d.ptr else null);
+        reg.fmtlocaleinit(c.dot, c.sep, c.groups);
+        for ([_]c_int{ 0, 12, -1234, 123456789 }) |i| {
+            for ([_][:0]const u8{ "%'d", "%'015d", "%'15.10d", "%'-15d", "%'o", "%'x", "%'b", "%,d" }) |pattern| {
+                var buf: [256]u8 = undefined;
+                var w = std.Io.Writer.fixed(&buf);
+                try t.expectEqual(0, fmtprint(&cf, pattern.ptr, i));
+                try reg.print(&w, pattern, &.{.{ .int = i }});
+                try t.expectEqualStrings(std.mem.span(fmtstrflush(&cf)), w.buffered());
+            }
+        }
+        for ([_][:0]const u8{ "%012.2f", "%-14.3e", "%12g", "%#.0f" }) |pattern| {
+            var buf: [256]u8 = undefined;
+            var w = std.Io.Writer.fixed(&buf);
+            try t.expectEqual(0, fmtprint(&cf, pattern.ptr, @as(f64, -12.5)));
+            try reg.print(&w, pattern, &.{.{ .float = -12.5 }});
+            try t.expectEqualStrings(std.mem.span(fmtstrflush(&cf)), w.buffered());
+        }
+    }
+}

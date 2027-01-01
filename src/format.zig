@@ -31,6 +31,35 @@ pub fn next(args: *[]const Arg) !Arg {
     return args.*[0];
 }
 
+pub const Locale = struct {
+    decimal: Str = ".",
+    thousands: Str = ",",
+    grouping: Str = "\x03",
+};
+
+const Grouping = struct {
+    sizes: Str,
+    separator: Str,
+    digits: usize = 0,
+    excess: usize = 0,
+
+    // Group sizes run from right to left. The last size repeats unless
+    // a zero or CHAR_MAX disables further grouping.
+    fn insert(g: *Grouping, buf: []u8, pos: *usize) !void {
+        if (g.sizes.len == 0) return;
+        const size = g.sizes[0];
+        if (size == 0 or size == 127 or size == 255) return;
+        g.digits += 1;
+        if (g.digits <= size) return;
+        if (g.sizes.len > 1) g.sizes = g.sizes[1..];
+        g.digits = 1;
+        if (g.separator.len >= pos.*) return error.SeparatorTooLong;
+        pos.* -= g.separator.len;
+        @memcpy(buf[pos.*..][0..g.separator.len], g.separator);
+        g.excess += g.separator.len - utf.utflen(g.separator);
+    }
+};
+
 pub const Spec = struct {
     field: utf.StringFormat = .{},
     verb: u8 = 0,
@@ -107,7 +136,7 @@ pub const Spec = struct {
         return error.InvalidFormat;
     }
 
-    fn integer(s: Spec, w: *Writer, a: Arg) !void {
+    fn integer(s: Spec, w: *Writer, a: Arg, locale: Locale) !void {
         const raw = try a.bits();
         const size: u7 = if (s.verb == 'p') @bitSizeOf(usize) else if (s.long >= 2) 64 else if (s.long == 1) @bitSizeOf(c_long) else if (s.short >= 2) 8 else if (s.short == 1) 16 else 32;
         const shift: u6 = @intCast(64 - size);
@@ -126,41 +155,35 @@ pub const Spec = struct {
         const oct = s.sharp and base == 8;
         var buf: [140]u8 = undefined;
         var pos: usize = buf.len;
-        var ndig: usize = 0;
-        const group: usize = if (base == 10) 3 else 4;
-        const sep: u8 = if (base == 16 or base == 2) ':' else ',';
+        var group = Grouping{
+            .sizes = if (!s.apost) "" else if (base == 10) locale.grouping else "\x04",
+            .separator = if (base == 16 or base == 2) ":" else locale.thousands,
+        };
         if (v == 0 and (s.field.precision != 0 or oct)) {
             pos -= 1;
             buf[pos] = '0';
-            ndig = 1;
+            group.digits = 1;
         }
         while (v != 0) : (v /= base) {
-            if (s.comma and (buf.len - pos) % 4 == 3) {
+            if (pos < 2) return error.SeparatorTooLong;
+            if (s.comma and (buf.len - pos - group.excess) % 4 == 3) {
                 pos -= 1;
                 buf[pos] = ',';
             }
-            if (s.apost and ndig > 0 and ndig % group == 0) {
-                pos -= 1;
-                buf[pos] = sep;
-            }
+            try group.insert(&buf, &pos);
             pos -= 1;
             buf[pos] = digits[v % base];
-            ndig += 1;
         }
         const zero = s.zero and !s.field.left and s.field.precision == null;
-        const prefix: Str = if (hex) (if (s.verb == 'X') "0X" else "0x") else if (oct and buf[pos] != '0' and (s.field.precision orelse 0) <= buf.len - pos) "0" else "";
+        const prefix: Str = if (hex) (if (s.verb == 'X') "0X" else "0x") else if (oct and buf[pos] != '0' and (s.field.precision orelse 0) <= buf.len - pos - group.excess) "0" else "";
         const extra = prefix.len + @as(usize, @intFromBool(sign != null));
         const want = if (zero) s.field.width -| extra else s.field.precision orelse 0;
-        while (buf.len - pos < want and pos > 4) {
-            if (s.apost and ndig > 0 and ndig % group == 0) {
-                pos -= 1;
-                buf[pos] = sep;
-            }
+        while (buf.len - pos - group.excess < want and pos > 4) {
+            try group.insert(&buf, &pos);
             pos -= 1;
             buf[pos] = '0';
-            ndig += 1;
         }
-        const pad = if (zero) 0 else s.field.width -| (extra + buf.len - pos);
+        const pad = if (zero) 0 else s.field.width -| (extra + buf.len - pos - group.excess);
         if (!s.field.left) try w.splatByteAll(' ', pad);
         if (sign) |c| try w.writeByte(c);
         try w.writeAll(prefix);
@@ -179,6 +202,16 @@ pub const Registry = struct {
     len: usize = 0,
     errstr: ?Str = null,
     doquote: ?quote.Predicate = null,
+    locale: Locale = .{},
+
+    pub fn fmtlocaleinit(reg: *Registry, decimal: ?Str, thousands: ?Str, grouping: ?Str) void {
+        const dot = std.mem.sliceTo(decimal orelse ".", 0);
+        reg.locale = .{
+            .decimal = if (dot.len == 0) "." else dot,
+            .thousands = std.mem.sliceTo(thousands orelse ",", 0),
+            .grouping = std.mem.sliceTo(grouping orelse "\x03", 0),
+        };
+    }
 
     pub fn fmtinstall(reg: *Registry, rune: u21, convert: ?Conversion) !void {
         if (rune == 0 or rune >= 65536) return error.InvalidVerb;
@@ -217,6 +250,7 @@ pub fn fmtprint(out: *Writer, format: Str, values: []const Arg) !void {
 
 fn render(out: *Writer, format: Str, values: []const Arg, reg: ?*const Registry) !void {
     const runes = RuneWriter.fromWriter(out);
+    const locale: Locale = if (reg) |r| r.locale else .{};
     var args = values;
     var fmt = std.mem.sliceTo(format, 0);
     while (std.mem.cutScalar(u8, fmt, '%')) |parts| {
@@ -243,7 +277,7 @@ fn render(out: *Writer, format: Str, values: []const Arg, reg: ?*const Registry)
             .capacity = if (runes) |rw| rw.remaining() else if (out.vtable.drain == boundedDrain) out.buffer.len - out.end else std.math.maxInt(usize),
         };
         switch (s.verb) {
-            'd', 'x', 'X', 'b', 'o', 'p' => try s.integer(out, try next(&args)),
+            'd', 'x', 'X', 'b', 'o', 'p' => try s.integer(out, try next(&args), locale),
             'M' => {
                 const mode: u32 = @truncate(try (try next(&args)).bits());
                 try s.field.fmtstrcpy(out, &ninep.dirmodefmt(mode));
@@ -293,11 +327,17 @@ fn render(out: *Writer, format: Str, values: []const Arg, reg: ?*const Registry)
                 const text = try f.render(&buf, a.float);
                 const sign: ?u8 = if (text[0] == '-') '-' else if (std.math.isFinite(a.float)) f.sign else null;
                 const body = if (text[0] == '-') text[1..] else text;
-                const pad = f.width -| (body.len + @as(usize, @intFromBool(sign != null)));
+                const decimal_parts = std.mem.cutScalar(u8, body, '.');
+                const width = if (decimal_parts != null) body.len - 1 + utf.utflen(locale.decimal) else body.len;
+                const pad = f.width -| (width + @as(usize, @intFromBool(sign != null)));
                 if (!f.left and !f.zero) try out.splatByteAll(' ', pad);
                 if (sign) |ch| try out.writeByte(ch);
                 if (!f.left and f.zero) try out.splatByteAll('0', pad);
-                try out.writeAll(body);
+                if (decimal_parts) |split| {
+                    try out.writeAll(split[0]);
+                    try out.writeAll(locale.decimal);
+                    try out.writeAll(split[1]);
+                } else try out.writeAll(body);
                 if (f.left) try out.splatByteAll(' ', pad);
             },
             else => try badVerb(out, s.rune),
@@ -594,4 +634,13 @@ test "fmtfdflush counts bytes across flushes and rejects oversized runes" {
     try t.expectEqual(5, try fmtfdflush(&f));
     try t.expectError(error.WriteFailed, fmtprint(&f.out, "🐈", &.{}));
     try t.expectEqual(5, (try file.stat(t.io)).size);
+}
+
+test "locale separators cannot overrun the integer scratch buffer" {
+    var reg = Registry{};
+    const sep: [140]u8 = @splat('x');
+    reg.fmtlocaleinit(null, &sep, "\x01");
+    var buf: [256]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    try std.testing.expectError(error.SeparatorTooLong, reg.print(&out, "%'d", &.{.{ .int = 12 }}));
 }
