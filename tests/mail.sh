@@ -197,6 +197,16 @@ printf '# hash table\nbuy\t1\nunknown\t1\n' >"$tmp/tokens"
 "$nine" upas/bayes -k "$tmp/good" "$tmp/bad" '~' "$tmp/tokens" >"$tmp/got"
 printf '%s 0.615385 buy 0.888889 unknown 0.100000\n' "$tmp/bad" >"$tmp/expected"
 cmp "$tmp/expected" "$tmp/got"
+# ARGBEGIN takes the rest of a flag group as the maximum word count.
+"$nine" upas/bayes -Dkm0x1 -- "$tmp/good" "$tmp/bad" '~' "$tmp/tokens" >"$tmp/got"
+printf '%s 0.888889 buy 0.888889\nbuy 0.888889\n' "$tmp/bad" | cmp - "$tmp/got"
+"$nine" upas/bayes -km -1 "$tmp/good" "$tmp/bad" '~' "$tmp/tokens" >"$tmp/got"
+printf '%s 0.500000\n' "$tmp/good" | cmp - "$tmp/got"
+if "$nine" upas/bayes -m33 2>"$tmp/trace"; then exit 1; fi
+printf 'bayes: cannot keep more than 32 words\n' | cmp - "$tmp/trace"
+printf '# hash table\nbuy\t 1\n' >"$tmp/broken"
+if "$nine" upas/bayes "$tmp/good" '~' "$tmp/broken" 2>"$tmp/trace"; then exit 1; fi
+printf 'bayes: bad hash table format\n' | cmp - "$tmp/trace"
 "$nine" upas/addhash -o "$tmp/good" "$tmp/good" 1 "$tmp/bad" -1
 printf '# hash table\nwork\t8 2000000000\n' >"$tmp/expected"
 cmp "$tmp/expected" "$tmp/good"
