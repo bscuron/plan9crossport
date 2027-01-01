@@ -230,7 +230,13 @@ pub const Font = struct {
     pub fn buildFont(io: Io, gpa: Alloc, descriptor: Str, path: Str) !Font {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
-        return parseDescriptor(io, &arena, try arena.allocator().dupe(u8, descriptor), path);
+        // buildfont keeps the supplied header metrics. subfontname still
+        // strips a scale prefix when locating and scaling the glyphs.
+        const parsed = parseFontScale(path);
+        if (parsed.scale > std.math.maxInt(i16)) return error.BadFont;
+        var font = try parseDescriptor(io, &arena, try arena.allocator().dupe(u8, descriptor), parsed.base);
+        font.scale = parsed.scale;
+        return font;
     }
 
     const separators = " \t\n";

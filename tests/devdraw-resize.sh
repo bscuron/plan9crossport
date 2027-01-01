@@ -1031,6 +1031,16 @@ void fontdpi(void) {
     if(f->height!=30 || stringwidth(f,"AA")!=36)sysfatal("high dpi: %r");
     Image *high=f->cacheimage;
     display->dpi=199;
+    char descriptor[]="30 26\n65 65 65 latin1.9\n66 66 66 *default*\n";
+    char builtname[]="2*src/font/lucm/memory.font";
+    Font *tail=display->lastfont;
+    Font *built=buildfont(display,descriptor,builtname);
+    memset(descriptor,'!',sizeof descriptor);
+    memset(builtname,'!',sizeof builtname);
+    if(!built || built->height!=30 || built->ascent!=26 || built->ondisplaylist ||
+       display->lastfont!=tail || stringwidth(built,"AB")!=36)
+        sysfatal("in-memory font: %r");
+    Image *builtcache=built->cacheimage;
     Font *unit=openfont(display,"1*" FACE);
     Font *explicit=openfont(display,"2**default*,3**default*");
     if(!unit || unit->height!=15 || !explicit || explicit->height!=45)
@@ -1045,6 +1055,9 @@ void fontdpi(void) {
     freefont(missing);
     if(getwindow(display,Refbackup)<0 || pair->height!=15 || doubled->height!=15 ||
        f->cacheimage!=low || stringwidth(f,"AA")!=18)sysfatal("dpi reattach: %r");
+    if(built->cacheimage!=builtcache || stringwidth(built,"AB")!=36)
+        sysfatal("in-memory font reattach: %r");
+    freefont(built);
     loadhidpi(f);
     if(f->cacheimage!=high || stringwidth(f,"AA")!=36)sysfatal("dpi cache: %r");
     freefont(doubled);
