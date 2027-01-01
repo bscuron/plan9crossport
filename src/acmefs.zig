@@ -5128,13 +5128,19 @@ const View = struct {
         const buffers = try a.alloc(sam.AcmeFile, windows.items.len);
         for (windows.items, buffers) |win, *f| f.* = .{ .name = win.tag.items[0..win.name_len], .text = win.doc.body.items, .dot = win.dot, .dirty = win.doc.dirty };
         var pattern: Str = h.edit_pattern.items;
-        const evaluated = sam.editAcme(h.io, a, h.a, buffers, script, &pattern, local);
+        var output = Io.Writer.Allocating.init(a);
+        const evaluated = sam.editAcme(h.io, a, h.a, buffers, script, &pattern, local, &output);
         try rememberEditPattern(h, pattern);
-        const result = evaluated catch |err| switch (err) {
-            error.AcmeMarkAddress => return h.output(0, "Edit: can't handle '\n"),
-            error.AcmeMarkCommand => return h.output(0, "Edit: unknown command k\n"),
-            error.AcmePosition => return h.output(0, "Edit: newline expected\n"),
-            else => return err,
+        const result = output.written();
+        evaluated catch |err| {
+            // Print and position reports are independent of the edit log.
+            try h.output(0, result);
+            switch (err) {
+                error.AcmeMarkAddress => return h.output(0, "Edit: can't handle '\n"),
+                error.AcmeMarkCommand => return h.output(0, "Edit: unknown command k\n"),
+                error.AcmePosition => return h.output(0, "Edit: newline expected\n"),
+                else => return err,
+            }
         };
         // Collect the operands per file. Addresses in each file refer to
         // its original contents, even when an earlier read changes length.
@@ -8594,6 +8600,27 @@ test "Acme Edit conditional and loop commands use implicit print and file status
     try t.expectEqualStrings(" +. one\n'+  two\n", log.doc.body.items[at..]);
     try v.editCommand(w, "X/^['][+]/");
     try t.expect(std.mem.endsWith(u8, log.doc.body.items, "'+  two\n'+  two\n"));
+}
+
+test "Acme Edit preserves print and equals output when a later command fails" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("file");
+    const body = "αλ\nsecond\n";
+    try w.doc.body.appendSlice(h.a, body);
+    try v.editCommand(w, "1p\n1=#\n1d\n2{p\nz\n}");
+    const log = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("αλ\nfile:#0,#3\nEdit: unknown command z\n", log.doc.body.items);
+    try v.editCommand(w, "2=+\n1p\n=bad");
+    try t.expect(std.mem.endsWith(u8, log.doc.body.items, "file:2+#0,3+#0\nαλ\nEdit: newline expected\n"));
+    try t.expectError(error.Substitution, v.editCommand(w, "1d\n2{p\ns/missing/text/\n}"));
+    try t.expect(std.mem.endsWith(u8, log.doc.body.items, "Edit: newline expected\nsecond\n"));
+    try v.editCommand(w, "1=#\n2pλ");
+    try t.expect(std.mem.endsWith(u8, log.doc.body.items, "second\nfile:#0,#3\nEdit: newline expected (saw λ)\n"));
+    try t.expectEqualStrings(body, w.doc.body.items);
+    try t.expectEqual(0, w.doc.revision);
 }
 
 test "Acme Edit = reports line and rune positions across newline boundaries" {

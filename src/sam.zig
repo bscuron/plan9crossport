@@ -687,12 +687,16 @@ const Editor = struct {
         menu.acme_error = std.fmt.allocPrint(e.a, "Edit: " ++ format ++ "\n", args) catch return error.OutOfMemory;
         return error.AcmeDiagnostic;
     }
+    fn acmeSyntax(e: *Editor, comptime format: Str, args: anytype) anyerror {
+        const err = e.acmeError(format, args);
+        return if (err == error.AcmeDiagnostic) error.AcmeSyntax else err;
+    }
     fn acmeTransfer(e: *Editor, target: *Editor, p: *Parser, quoted: bool, source: Range, moving: bool) !void {
         // Acme parses a simple destination address. Copy uses its end,
         // but move checks the whole destination for overlap in this file.
-        const dest = (try target.simple(p, target.dot)) orelse if (quoted) target.dot else return e.acmeError("bad address", .{});
-        if (p.peek() == '.' or p.peek() == '$' or p.peek() == '\'' or p.peek() == '"') return e.acmeError("bad address syntax", .{});
-        if (p.s.len != 0) return e.acmeError("newline expected (saw {s})", .{p.s[0..next(p.s, 0)]});
+        const dest = (try target.simple(p, target.dot)) orelse if (quoted) target.dot else return e.acmeSyntax("bad address", .{});
+        if (p.peek() == '.' or p.peek() == '$' or p.peek() == '\'' or p.peek() == '"') return e.acmeSyntax("bad address syntax", .{});
+        if (p.s.len != 0) return e.acmeSyntax("newline expected (saw {s})", .{p.s[0..next(p.s, 0)]});
         const text = e.text[source.start..source.end];
         const insertion = span(dest.end, dest.end);
         if (!moving) return target.change(insertion, text);
@@ -713,8 +717,8 @@ const Editor = struct {
         const cmd = p.take();
         if (e.acme_edit) switch (cmd) {
             '=' => return e.acmePosition(addr orelse initial, p.s),
-            '!', 'k', 'n', 'q' => return e.acmeError("unknown command {c}", .{cmd}),
-            '}' => return e.acmeError("right brace with no left brace", .{}),
+            '!', 'k', 'n', 'q' => return e.acmeSyntax("unknown command {c}", .{cmd}),
+            '}' => return e.acmeSyntax("right brace with no left brace", .{}),
             else => {},
         };
         const blank = std.ascii.isWhitespace(p.peek());
@@ -724,7 +728,7 @@ const Editor = struct {
         if (addr != null and Parser.noAddress(cmd, p)) return error.NoAddress;
         if (std.mem.findScalar(u8, "efrw", cmd) != null and p.s.len > 0 and !blank) return error.Blank;
         if (std.mem.findScalar(u8, "dpkqn", cmd) != null) {
-            if (e.acme_edit and p.s.len != 0) return e.acmeError("newline expected (saw {c})", .{p.peek()});
+            if (e.acme_edit and p.s.len != 0) return e.acmeSyntax("newline expected (saw {s})", .{p.s[0..next(p.s, 0)]});
             try p.finish();
         }
         const conditional = e.acme_edit and std.mem.findScalar(u8, "gvxy{", cmd) != null;
@@ -755,7 +759,7 @@ const Editor = struct {
                     // Only X followed by whitespace can omit its filter.
                     if (cmd == 'Y' or has_pattern) {
                         const delim = p.peek();
-                        if (delim == 0) return e.acmeError("no address", .{});
+                        if (delim == 0) return e.acmeSyntax("no address", .{});
                         if (std.ascii.isAlphanumeric(delim) or delim == '\\') return e.badDelimiter(delim);
                     }
                     if (group.file_loop) return e.acmeError("can't nest {c} command", .{cmd});
@@ -896,7 +900,7 @@ const Editor = struct {
                     if (global) _ = p.take();
                     if (e.acme_edit) {
                         p.skip();
-                        if (p.s.len != 0) return e.acmeError("newline expected (saw {s})", .{p.s[0..next(p.s, 0)]});
+                        if (p.s.len != 0) return e.acmeSyntax("newline expected (saw {s})", .{p.s[0..next(p.s, 0)]});
                     }
                     try p.finish();
                 }
@@ -928,7 +932,7 @@ const Editor = struct {
             },
             '}' => return error.UnmatchedBrace,
             else => {
-                if (e.acme_edit) return e.acmeError("unknown command {s}", .{rest.s[0..next(rest.s, 0)]});
+                if (e.acme_edit) return e.acmeSyntax("unknown command {s}", .{rest.s[0..next(rest.s, 0)]});
                 if (e.owner == null) return error.Command;
                 e.message("?unknown command `{c}'\n", .{cmd});
                 return error.Reported;
@@ -936,7 +940,7 @@ const Editor = struct {
         }
     }
     fn badDelimiter(e: *Editor, delim: u8) !void {
-        if (e.acme_edit) return e.acmeError("bad delimiter {c}\n", .{delim});
+        if (e.acme_edit) return e.acmeSyntax("bad delimiter {c}\n", .{delim});
         if (e.owner == null) return error.Delimiter;
         e.message("?bad delimiter `{c}'\n", .{delim});
         return error.Reported;
@@ -1536,8 +1540,7 @@ pub const AcmeFile = struct {
 
 /// Stage changes against existing Acme documents only. The editor owns
 /// file operations and processes. No Editor here has an IO or shell handle.
-pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script: Str, pattern: *Str, local: bool) !Str {
-    var output = Io.Writer.Allocating.init(arena);
+pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script: Str, pattern: *Str, local: bool, output: *Io.Writer.Allocating) !void {
     const env = std.process.Environ.Map.init(arena);
     var menu = Menu{ .a = arena, .scratch = scratch, .io = io, .out = &output.writer, .shell = .{ .env = &env, .graphical = true }, .last_pattern = pattern.* };
     // Acme getregexp records lastpat before trying the match.
@@ -1560,11 +1563,18 @@ pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script:
     var reader = Io.Reader.fixed(script);
     while (try readCommandFrom(arena, &reader, 0, true, null)) |cmd| {
         const current = menu.current.?;
+        const before = output.written().len;
         group.run(current, cmd) catch |err| {
-            if (err != error.AcmeDiagnostic) return err;
+            // Acme parses a whole group before running it. A syntax error
+            // cancels its output, while earlier commands remain visible.
+            switch (err) {
+                error.AcmeSyntax, error.BadAddress, error.NoAddress, error.NoPattern, error.PatternExpected => output.shrinkRetainingCapacity(before),
+                else => {},
+            }
+            if (err != error.AcmeSyntax and err != error.AcmeDiagnostic) return err;
             // The host executes deferred file operations only on success.
             for (files) |*file| file.nested = .{};
-            return menu.acme_error.?;
+            return output.writer.writeAll(menu.acme_error.?);
         };
         for (files) |file| if (file.nested.op != 0) {
             for (files, editors) |f, *e| if (e.changes.items.len != 0 or e.revision != 0 or !std.mem.eql(u8, f.text, e.text)) return error.MixedCommands;
@@ -1579,7 +1589,6 @@ pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script:
         f.text = e.text;
         f.dot = e.dot;
     }
-    return output.written();
 }
 
 /// Execute a single sam command on the caller's text. The result borrows
