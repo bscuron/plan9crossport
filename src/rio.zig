@@ -529,17 +529,29 @@ const Manager = struct {
             }
         }
     }
-    fn fallback(m: *Manager, switching: bool) !void {
+    // A desktop switch supplies its saved current (0 if none).
+    // Other focus losses follow the current revert chain.
+    fn fallback(m: *Manager, saved: ?u32) !void {
+        const switching = saved != null;
         // Like client.c nofocus, skip clients that never held the focus.
         var previous: u32 = 0;
         var latest: u64 = 0;
         var owner = m;
         for (m.screens) |*screen| {
-            for (screen.manager.clients.items) |c| {
-                if (c.activation <= latest or c.state != .mapped) continue;
+            for (screen.manager.clients.items) |*c| {
+                if (c.state != .mapped) continue;
+                const activation = c.activation;
+                if (saved) |id| {
+                    // switch_to_c can revert to an already visible
+                    // window before switch_to resets current. A saved
+                    // desktop client takes precedence when present.
+                    if (c.id != id) c.activation = 0;
+                    if (id != 0 and id != c.id) continue;
+                }
+                if (activation <= latest) continue;
                 owner = &screen.manager;
                 previous = c.id;
-                latest = c.activation;
+                latest = activation;
             }
         }
         // switch_to only changes X input focus when a window leaves
@@ -564,6 +576,10 @@ const Manager = struct {
         // deactivates it again when there is a client to revert to.
         if (!switching and previous != 0 and m.focused != 0) try m.focusProtocol(m.focused, false);
         try owner.focus(previous, false);
+        if (saved == 0 and previous != 0) {
+            // The X focus survives, but this is not a saved current.
+            owner.clients.items[owner.find(previous).?].activation = 0;
+        }
     }
     fn setState(m: *Manager, id: u32, value: u32) !void {
         const state = m.atoms.state;
@@ -594,19 +610,18 @@ const Manager = struct {
     }
     fn changeDesktop(m: *Manager, desktop: u8) !void {
         if (desktop >= m.count or desktop == m.desktop) return;
+        var saved: u32 = 0;
         // Update every root before choosing the one client to reactivate.
         for (m.screens) |*screen| {
             const peer = &screen.manager;
             for (peer.clients.items) |*c| {
                 switch (c.state) {
                     .hidden, .withdrawn => continue,
-                    .mapped => if (c.desktop == desktop) {
-                        // First mapped on a different desktop. It stays
-                        // visible but was never current on this one.
-                        c.activation = 0;
-                        continue;
+                    .mapped => if (c.desktop == desktop) continue,
+                    .off_desktop => {
+                        if (c.desktop != desktop) continue;
+                        if (c.activation != 0) saved = c.id;
                     },
-                    .off_desktop => if (c.desktop != desktop) continue,
                 }
                 // switch_to saves one current client on the old desktop.
                 // Other entries leave the revert chain when unmapped.
@@ -617,7 +632,7 @@ const Manager = struct {
             peer.menu.last[0] = desktop;
             try peer.property(peer.atoms.current, 6, desktop);
         }
-        try m.fallback(true);
+        try m.fallback(saved);
     }
     fn hide(m: *Manager, i: usize) !void {
         const c = &m.clients.items[i];
@@ -629,7 +644,7 @@ const Manager = struct {
             // hide sets IconicState before nofocus, so active skips
             // this client. Withdrawal changes state after nofocus.
             c.activation = 0;
-            try m.fallback(false);
+            try m.fallback(null);
         }
     }
     fn activate(m: *Manager, i: usize) !void {
@@ -823,7 +838,7 @@ const Manager = struct {
             try m.w.request(12, 0, &.{ id, 19 | 64, @bitCast(c.origin.x), @bitCast(c.origin.y), 0, 0 }, "");
             try m.setState(id, 0);
         } else _ = m.clients.orderedRemove(i);
-        if (m.focused == id) try m.fallback(false);
+        if (m.focused == id) try m.fallback(null);
     }
     fn configure(m: *Manager, msg: Str) !void {
         const id = X.word(msg, 8);

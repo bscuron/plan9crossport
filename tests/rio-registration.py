@@ -68,6 +68,20 @@ with fixture["private_display"](Path(os.environ["PLAN9"])) as (s, env, cwd):
             s.click(button, 30, 30)
             check(a, active, state, (100, 100))
             check(b, active, state, (400, 100))
+        # Repeat with a current client that leaves the screen. When
+        # C goes iconic, nofocus can still revert to E. switch_to
+        # clears the current pointer afterwards, so E isn't saved.
+        e = create("E", 700)
+        s.click(5, 30, 30)
+        x.XMapWindow(d, e)
+        check(e, "E", 1, (700, 100))
+        c = create("C", 950)
+        x.XMapWindow(d, c)
+        check(c, "C", 1, (950, 100))
+        for button, active, state in [(4, "E", 1), (5, "C", 3), (4, "-", 1)]:
+            s.click(button, 30, 30)
+            check(e, active, state, (700, 100))
+            check(c, active, 3 if state == 1 else 1, (950, 100))
         # rio still observes changes to hold mode while B is withdrawn.
         x.XWithdrawWindow(d, b, 0)
         check(b, "-", 0, (400, 100))
