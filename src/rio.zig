@@ -40,14 +40,6 @@ const Client = struct {
     // unhidec diagnostics even if DestroyNotify has invalidated the ID.
     desktop_label: [401]u8 = @splat(0),
     class_label: [401]u8,
-    fn updatedHints(c: *const Client, normal: Str) Drag.Hints {
-        // event.c refreshes the increments and maximum, but manage.c
-        // sets the minimum and terminal mode once, even across remaps.
-        var next = Drag.Hints.parse(normal);
-        next.min = c.hints.min;
-        next.terminal = c.hints.terminal;
-        return next;
-    }
     fn returnToRoot(c: *const Client, w: *Window) !void {
         const xy = (@as(u32, @bitCast(c.origin.x)) & 0xffff) | (@as(u32, @bitCast(c.origin.y)) << 16);
         try w.request(7, 0, &.{ c.id, w.root, xy }, "");
@@ -722,11 +714,18 @@ const Manager = struct {
         const fixed = flags & (2 | 8) != 0 or (flags & (16 | 32) == (16 | 32) and X.word(normal, 20) == X.word(normal, 28) and X.word(normal, 24) == X.word(normal, 32));
         // manage.c only places unpositioned clients. A fixed-size
         // transient receives focus if its owner was already current.
-        const place = prior == null and !already and !(fixed and (flags & 1 != 0 or (iconic and flags & 4 != 0) or parent != 0));
+        // A completed New sweep already committed to placement before
+        // any queued changes to WM_NORMAL_HINTS or WM_TRANSIENT_FOR.
+        const place = placement != null or (prior == null and !already and !(fixed and (flags & 1 != 0 or (iconic and flags & 4 != 0) or parent != 0)));
         const class = if (prior == null) try m.stringProperty(id, 67) else "";
         // New starts the command first. Only the next terminal-class
         // window waits for a sweep. Other programs map normally.
-        var resize = if (prior) |c| c.updatedHints(normal) else if (placement != null) m.terminal_hints else Drag.Hints.parse(normal);
+        var resize = if (prior) |c|
+            c.hints.updated(normal)
+        else if (placement != null)
+            m.terminal_hints.updated(normal)
+        else
+            Drag.Hints.parse(normal);
         if (prior == null and !already and placement == null and m.placement_state.awaiting_class) {
             if (std.mem.cutScalar(u8, class, 0)) |pair| {
                 m.placement_state.awaiting_class = false;
@@ -1080,7 +1079,7 @@ const Manager = struct {
                 const window = X.word(msg, 4);
                 if (m.find(window)) |i| {
                     const c = &m.clients.items[i];
-                    const next = c.updatedHints(try m.hint(window, 40, 41, 18));
+                    const next = c.hints.updated(try m.hint(window, 40, 41, 18));
                     if (grabbed) c.pending_hints = next else c.hints = next;
                 }
             } else if (id == 37 or id == 39) {

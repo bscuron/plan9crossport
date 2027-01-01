@@ -30,6 +30,13 @@ int main(int argc, char **argv) {
         XSetWMHints(d, w, &wm);
     }
     if (argc > 4) XSetTransientForHint(d, w, strtoul(argv[4], NULL, 0));
+    if (!strcmp(argv[1], "DialogTerm")) {
+        Window owner = XCreateSimpleWindow(d, DefaultRootWindow(d), 700, 100, 200, 160, 1, 0, 0);
+        XSetTransientForHint(d, w, owner);
+        sz.flags = PMinSize;
+        sz.min_width = 100;
+        sz.min_height = 50;
+    }
     if (!strcmp(argv[1],"undersized")) {
         sz.flags |= PMinSize;
         sz.min_width=260; sz.min_height=170;
@@ -312,7 +319,7 @@ def exercise(manager, kind=None):
                 e = launch(1, "Term", redirect=True)
                 sweep(0, e)
                 return
-            if kind in ("App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "LineTerm", "TinyTerm", "GridTerm", "ChordTerm", "AbortTerm"):
+            if kind in ("App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm", "GridTerm", "ChordTerm", "AbortTerm"):
                 rio = run(manager, "-term", f"exec ./probe {kind} 245 150 >started")
                 time.sleep(.8)
                 s.click(3, 600, 250)
@@ -323,6 +330,13 @@ def exercise(manager, kind=None):
                     time.sleep(.1)
                 w = started.read_text().strip()
                 time.sleep(.3)
+                if kind == "DialogTerm":
+                    # The transient starts resizable. Add PSize and change
+                    # the resize grid after rio begins waiting for New.
+                    assert not dimensions(w)[1]
+                    hints = (C.c_ulong * 18)(8 | 16 | 32 | 64, 0, 0, 0, 0, 155, 96, 350, 190, 25, 10)
+                    s.x.XChangeProperty(s.display, int(w, 0), 40, 41, 32, 0, hints, 18)
+                    s.x.XSync(s.display, 0)
                 if kind in ("Term", "HiddenTerm"):
                     # manage reads initial_state once, before waiting for
                     # the New sweep. Changes cannot reverse that decision.
@@ -408,6 +422,13 @@ def exercise(manager, kind=None):
                         (x, y, width, height), _ = dimensions(w)
                         s.drag(1, x+width+2, y+height+2, -360, -218)
                         assert dimensions(w) == ([104, 204, 398, 251], True), dimensions(w)
+                    elif kind == "DialogTerm":
+                        assert dimensions(w) == ([104, 204, 407, 267], True), dimensions(w)
+                        assert focus() == w, (focus(), w)
+                        s.drag(1, 513, 473, -188, -140)
+                        assert dimensions(w) == ([104, 204, 200, 120], True), dimensions(w)
+                        s.drag(1, 306, 326, 250, 160)
+                        assert dimensions(w) == ([104, 204, 350, 190], True), dimensions(w)
                     elif kind == "HiddenTerm":
                         assert dimensions(w) == ([104, 204, 407, 267], False), dimensions(w)
                     elif kind == "Term":
@@ -921,5 +942,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "LineTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)
