@@ -4079,6 +4079,7 @@ const View = struct {
     fn selectedWithArgument(v: *View, owner: ?*Window, selected: Str, argument: ?Argument.Value) !void {
         const chord: ?Str = if (argument) |src| src.text else null;
         const text = std.mem.trim(u8, selected, " \t\r\n");
+        if (text.len == 0) return;
         const end = std.mem.findAny(u8, text, " \t\r\n") orelse text.len;
         const cmd = text[0..end];
         const inline_arg = std.mem.trimStart(u8, text[end..], " \t\r\n");
@@ -4841,6 +4842,9 @@ const View = struct {
     }
     fn commandArgument(v: *View, w: ?*Window, needle: Str, src: Argument.Value, context: Command.Context) !void {
         const cmd = commandWord(needle);
+        // runproc checks for a command before appending the chorded
+        // argument. A blank sweep must never execute the argument alone.
+        if (cmd.len == 0) return;
         const argtext = if (eq(cmd, "Look") or eq(cmd, "Kill")) src.text else src.path orelse src.text;
         if (std.mem.findScalar(u8, needle, 0) != null or std.mem.findScalar(u8, argtext, 0) != null) return error.InvalidCommand;
         for ([_]Str{ "Tab", "Indent", "Look", "Edit", "Font", "New", "Kill", "Incl", "Dump", "Load", "Put", "Get" }) |name| {
@@ -13702,6 +13706,48 @@ test "Acme delegates B2 once per completed 9P event, accepting either click or e
     try w.replace(&h, w.dot, "echo stale!");
     try v.replay();
     try t.expectEqual(0, v.entry.items.len);
+}
+
+test "Acme B2 preserves whitespace events but skips blank commands with a chorded argument" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var session = Session{ .h = &h };
+    defer session.reset();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    defer v.entry.deinit(a);
+    const w = try h.create("one");
+    try w.doc.body.appendSlice(a, "   \t\narg\n");
+    w.readers = 1;
+    const point = Range{ .start = 1, .end = 1 };
+    w.dot = point;
+    try v.action(w, 'X', point, false);
+    try t.expectEqual(0, w.events.items.len);
+
+    var fid = Fid{ .node = .{ .kind = .event, .id = w.id } };
+    const blank = Range{ .start = 0, .end = 5 };
+    w.dot = blank;
+    try v.action(w, 'X', point, false);
+    try t.expectEqualStrings("MX1 1 2 0 \nMX0 5 0 5    \t\n\n", w.events.items);
+    _ = try session.read(&fid, &.{ .kind = .Tread, .count = 1024 });
+    try w.write(&h, .event, "MX1 1\n");
+    try v.replay();
+    try t.expectEqualStrings("", v.warning);
+
+    w.dot = .{ .start = 6, .end = 6 };
+    v.selection_owner = w.id;
+    const argument = View.Argument.capture(&v);
+    try v.actionWithArg(w, 'X', blank, false, argument);
+    try t.expectEqualStrings("MX0 5 8 5    \t\n\nMX0 0 0 3 arg\nMX0 0 0 9 one:#5,#8\n", w.events.items);
+    _ = try session.read(&fid, &.{ .kind = .Tread, .count = 1024 });
+    try w.write(&h, .event, "MX0 5\n");
+    try v.replay();
+    w.readers = 0;
+    try v.actionWithArg(w, 'X', blank, false, argument);
+    try t.expectEqualStrings("", v.warning);
+    try t.expectEqualStrings("", v.entry.items);
+    try t.expectEqual(0, h.active_commands);
 }
 
 test "Acme delegated Send and argument chords reuse the completed local gesture" {
