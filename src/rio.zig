@@ -99,6 +99,7 @@ const Placement = struct {
     awaiting_class: bool = false,
 };
 const Tab = struct { reverse: bool, timestamp: u32 };
+const Registration = struct { desktop: u8, border: ?u16 = null };
 const Manager = struct {
     placement_state: *Placement,
     history: *History,
@@ -109,9 +110,9 @@ const Manager = struct {
     q: X.Query,
     atoms: Atoms,
     clients: std.ArrayList(Client) = .empty,
-    // A ConfigureRequest can precede the first MapRequest. The server
-    // then reports a zero border, but rio remembers the computed width.
-    pending_borders: std.AutoHashMapUnmanaged(u32, u16) = .empty,
+    // getclient records the desktop at creation, before the first map.
+    // A ConfigureRequest in between may also change the saved border.
+    registered: std.AutoHashMapUnmanaged(u32, Registration) = .empty,
     focused: u32 = 0,
     desktop: u8 = 0,
     count: u8,
@@ -482,6 +483,15 @@ const Manager = struct {
                 latest = c.activation;
             }
         }
+        // switch_to only changes X input focus when a window leaves
+        // the screen or the incoming desktop restores its saved client.
+        if (switching and previous == 0) {
+            if (m.keyboard.owner) |current| {
+                if (current.find(current.focused)) |i| {
+                    if (current.clients.items[i].state == .mapped) return;
+                }
+            }
+        }
         // nofocus deactivates current before calling active, which
         // deactivates it again when there is a client to revert to.
         if (!switching and previous != 0 and m.focused != 0) try m.focusProtocol(m.focused, false);
@@ -522,7 +532,12 @@ const Manager = struct {
             for (peer.clients.items) |*c| {
                 switch (c.state) {
                     .hidden, .withdrawn => continue,
-                    .mapped => if (c.desktop == desktop) continue,
+                    .mapped => if (c.desktop == desktop) {
+                        // First mapped on a different desktop. It stays
+                        // visible but was never current on this one.
+                        c.activation = 0;
+                        continue;
+                    },
                     .off_desktop => if (c.desktop != desktop) continue,
                 }
                 // switch_to saves one current client on the old desktop.
@@ -553,6 +568,11 @@ const Manager = struct {
         }
         try m.focus(c.id, true);
     }
+    fn register(m: *Manager, id: u32) !void {
+        if (m.findAny(id) != null) return;
+        const entry = try m.registered.getOrPut(m.a, id);
+        if (!entry.found_existing) entry.value_ptr.* = .{ .desktop = m.desktop };
+    }
     fn manage(m: *Manager, id: u32, already: bool, placement: ?X.Rect) !void {
         if (m.find(id)) |i| {
             // MapRequest on an iconic client uses unhidec. Only explicit
@@ -567,12 +587,14 @@ const Manager = struct {
         const net = m.atoms.net_state;
         const legacy = try m.q.ask(20, &.{ id, net, net, 0, 2 }, "");
         const state = if (legacy.msg[1] == 32 and legacy.data.len >= 4) legacy.data else try m.q.property(id, m.atoms.state);
+        // scanwins defers unread initial hints until MapRequest. A
+        // hidden client retained across rio restart already has state.
+        if (already and attr[26] != 2 and (state.len < 4 or X.word(state, 0) != 3)) return m.register(id);
         const iconic = if (prior != null) false else if (state.len >= 4) X.word(state, 0) == 3 else blk: {
             // XGetWMHints accepts the eight-word pre-ICCCM layout too.
             const hints = try m.hint(id, 35, 35, 9); // WM_HINTS
             break :blk hints.len >= 8 * 4 and X.word(hints, 8) == 3;
         };
-        if (already and attr[26] != 2 and !iconic) return;
         const protocols = if (prior) |c| c.protocols else try m.getProtocols(id);
         const transient_hint = try m.hint(id, 68, 33, 1); // WM_TRANSIENT_FOR, WINDOW
         const parent = if (transient_hint.len >= 4) X.word(transient_hint, 0) else 0;
@@ -633,10 +655,11 @@ const Manager = struct {
         // Enter and pointer motion reveal a crossing onto the native border.
         try m.w.request(2, 0, &.{ id, 1 << 11, (1 << 22) | (1 << 21) | 0x50 }, "");
         for (1..6) |button| try m.w.request(28, 0, &.{ id, 0x0100200c, 0, 0, 0x80000000 | @as(u32, @intCast(button)) }, "");
+        const initial = if (m.registered.fetchRemove(id)) |saved| saved.value else Registration{ .desktop = m.desktop };
         try m.clients.append(m.a, .{
             .id = id,
-            .desktop = if (prior) |c| c.desktop else m.desktop,
-            .border = if (prior) |c| c.border else if (m.pending_borders.fetchRemove(id)) |saved| saved.value else border,
+            .desktop = if (prior) |c| c.desktop else initial.desktop,
+            .border = if (prior) |c| c.border else initial.border orelse border,
             .hints = if (placement != null) m.terminal_hints else Drag.Hints.parse(normal),
             .outer = if (thickness != 0) outer else null,
             // Only a terminal started via New inherits hold at startup.
@@ -665,7 +688,7 @@ const Manager = struct {
         }
     }
     fn forget(m: *Manager, id: u32, unmap: bool) !void {
-        if (!unmap) _ = m.pending_borders.remove(id);
+        if (!unmap) _ = m.registered.remove(id);
         if (m.target == id and m.pending == .new) return m.cancel();
         const i = m.findAny(id) orelse return;
         if (unmap and m.clients.items[i].state == .withdrawn) return;
@@ -688,7 +711,8 @@ const Manager = struct {
             const c = &m.clients.items[i];
             c.state = .withdrawn;
             try m.w.request(6, 1, &.{id}, "");
-            try m.w.request(2, 0, &.{ id, 1 << 11, 0 }, "");
+            // The reference continues to observe properties while withdrawn.
+            try m.w.request(2, 0, &.{ id, 1 << 11, 1 << 22 }, "");
             try m.w.request(29, 0, &.{ id, 0x8000 }, "");
             // Reparenting to the root leaves a borderless client at
             // the logical origin. The old frame retains that position.
@@ -736,7 +760,10 @@ const Manager = struct {
                 y += c.client_offset - border;
             }
             mask |= 3;
-        } else try m.pending_borders.put(m.a, id, frame);
+        } else {
+            try m.register(id);
+            m.registered.getPtr(id).?.border = frame;
+        }
         mask = (mask & 15) | 16;
         if (raise and m.find(id) != null) mask |= 64;
         const values = [_]u32{ @bitCast(x), @bitCast(y), X.half(msg, 20), X.half(msg, 22), border, X.word(msg, 12), msg[1] };
@@ -753,8 +780,10 @@ const Manager = struct {
     }
     fn cleanup(m: *Manager) !void {
         try m.cancel();
-        var pending = m.pending_borders.iterator();
-        while (pending.next()) |entry| try m.w.request(12, 0, &.{ entry.key_ptr.*, 16, entry.value_ptr.* }, "");
+        var pending = m.registered.iterator();
+        while (pending.next()) |entry| {
+            if (entry.value_ptr.border) |border| try m.w.request(12, 0, &.{ entry.key_ptr.*, 16, border }, "");
+        }
         // cleanup in main.c reparents iconic clients first, then normal
         // clients. Both groups end up above withdrawn windows.
         for ([_]bool{ false, true }) |mapped| {
@@ -842,8 +871,15 @@ const Manager = struct {
                     if (m.clients.items[i].state == .mapped) try m.focus(window, true);
                 };
             },
+            16 => if (msg[22] == 0 and X.word(msg, 4) == m.w.root) try m.register(id),
             17, 18 => try m.forget(id, msg[0] & 127 == 18),
             20 => try m.manage(id, false, null),
+            21 => if (msg[20] == 0 and X.word(msg, 4) == m.w.root) {
+                // ReparentNotify moves registrations into and out of the root.
+                if (X.word(msg, 12) == m.w.root) {
+                    try m.register(id);
+                } else if (m.find(id) == null) try m.forget(id, false);
+            },
             22 => if (m.find(id)) |i| {
                 const b: i32 = X.half(msg, 24);
                 if (m.frame.client == id) try m.frame.hide(m.w);
@@ -866,7 +902,7 @@ const Manager = struct {
                 }
             } else if (id == m.atoms.hold) {
                 const window = X.word(msg, 4);
-                if (m.find(window)) |i| {
+                if (m.findAny(window)) |i| {
                     m.clients.items[i].hold = try m.holdMode(window);
                     // An inactive frame keeps its color until focus changes.
                     if (window == m.focused) try m.select(window, true);
@@ -878,7 +914,7 @@ const Manager = struct {
                 if (id == m.atoms.exit) return .exit;
                 if (id == m.atoms.restart) return .restart;
                 if (id == m.atoms.current and value < m.count) try m.changeDesktop(@intCast(value));
-                if (id == m.atoms.change and (msg[1] != 32 or value != 3 or m.findAny(window) == null)) {
+                if (id == m.atoms.change and (msg[1] != 32 or value != 3 or (m.findAny(window) == null and !m.registered.contains(window)))) {
                     std.debug.print("rio: WM_CHANGE_STATE: format {d} data {d} w 0x{x}\n", .{ msg[1], @as(i32, @bitCast(value)), window });
                     return null;
                 }
@@ -901,7 +937,7 @@ const Manager = struct {
     fn start(m: *Manager) !void {
         const w = m.w;
         errdefer m.clients.deinit(m.a);
-        errdefer m.pending_borders.deinit(m.a);
+        errdefer m.registered.deinit(m.a);
         // Only one client can select SubstructureRedirect on a root.
         try w.request(2, 0, &.{ w.root, 1 << 11, 0x18200c }, "");
         (X.Query{ .w = w, .a = m.a }).sync() catch return error.ManagerAlreadyRunning;
@@ -955,7 +991,7 @@ const Screen = struct {
     fn close(screen: *Screen) void {
         screen.manager.cleanup() catch {};
         screen.manager.clients.deinit(screen.manager.a);
-        screen.manager.pending_borders.deinit(screen.manager.a);
+        screen.manager.registered.deinit(screen.manager.a);
         screen.manager.queued_tabs.deinit(screen.manager.a);
         screen.events.close();
         screen.queries.close();
