@@ -389,6 +389,7 @@ const Client = struct {
     requested: ?Box = null,
     // After a DPI change DWM can publish new margins one refresh later.
     placement: ?struct { frame: Rect, native: Rect } = null,
+    borderless: bool = false,
     fn destroyFrames(c: *Client) void {
         for (&c.frames) |*f| if (f.*) |handle| {
             f.* = null;
@@ -419,6 +420,7 @@ const Client = struct {
             c.placement = .{ .frame = frame, .native = native };
     }
     fn fitFrame(c: *Client, h: HWND, frame: Rect) void {
+        c.borderless = false;
         var raw: Rect = undefined;
         if (GetWindowRect(h, &raw) != 0) c.position(h, frame, FrameInsets.read(h, raw));
     }
@@ -467,14 +469,19 @@ const Client = struct {
         const moved = !std.meta.eql(b, c.box);
         c.box = b;
         // configurereq suppresses the frame for a client's screen-sized
-        // request, even when offset. A manager sweep or maximized layout
-        // includes the frame and must keep its resize handles.
+        // request, even when offset. After Move the outline starts at
+        // the client origin, so repeated moves preserve the same offset.
         if (c.placement == null) {
-            if (@import("winmonitors.zig").screenForWindow(h)) |screen| {
-                if (r.right - r.left >= screen.right - screen.left and
-                    r.bottom - r.top >= screen.bottom - screen.top) return c.hideFrames();
-            }
+            c.borderless = if (@import("winmonitors.zig").screenForWindow(h)) |screen|
+                r.right - r.left >= screen.right - screen.left and
+                    r.bottom - r.top >= screen.bottom - screen.top
+            else
+                false;
+        } else if (c.borderless) {
+            c.box.x = r.left;
+            c.box.y = r.top;
         }
+        if (c.borderless) return c.hideFrames();
         var above = h;
         for (c.frames, strips) |maybe, edge| {
             const f = maybe orelse return;
@@ -495,7 +502,16 @@ const Client = struct {
     fn place(c: *Client, b: Box) void {
         const h = c.window() orelse return;
         if (IsZoomed(h) != 0 or IsIconic(h) != 0) _ = ShowWindow(h, 9);
-        c.fitFrame(h, b.rect());
+        // menu.c moves the parent alone when the size is unchanged.
+        // Its borderless child stays at the outline origin in that case.
+        const keep = c.borderless and b.w == c.box.w and b.h == c.box.h;
+        var frame = b;
+        if (keep) {
+            frame.x -= border;
+            frame.y -= border;
+        }
+        c.fitFrame(h, frame.rect());
+        c.borderless = keep;
         c.syncFrame();
     }
     fn attach(c: *Client, m: *Manager, host: HWND, order: usize, launched: bool, custom: bool) bool {
