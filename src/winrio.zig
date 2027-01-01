@@ -588,6 +588,7 @@ const Manager = struct {
     live_resize: bool,
     select: ?usize = null,
     picked: ?HWND = null,
+    reshape_focus: ?HWND = null,
     pick_hook: ?Handle = null,
     pick_buttons: usize = 0,
     native_button: usize = 0,
@@ -1022,11 +1023,23 @@ const Manager = struct {
     fn selectTarget(m: *Manager, host: HWND, id: usize) void {
         m.releasePick();
         m.select = id;
+        if (id == 11) m.reshape_focus = m.current;
         m.picked = null;
         captureForeground(host);
         _ = SetCapture(host);
         m.grabPick(host);
         ui.grabPointer(host, .target);
+    }
+    fn finishReshape(m: *Manager) void {
+        const h = m.reshape_focus orelse return;
+        if (m.picking() or ui.menuOpen()) return;
+        m.reshape_focus = null;
+        // C's pointer grab never changes keyboard focus on cancellation.
+        // Give it back only if our capture window still has it. A successful
+        // sweep focuses the target, and another app may have taken focus.
+        if (m.current != h or GetForegroundWindow() != input_window) return;
+        const c = m.client(h) orelse return;
+        if (c.state == .mapped and c.window() == h and IsWindowVisible(h) != 0) m.focus(h);
     }
     fn command(m: *Manager, host: HWND, id: usize, l: isize) void {
         if (m.busy) return;
@@ -1587,6 +1600,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
             _ = TranslateMessage(&msg);
             _ = DispatchMessageW(&msg);
         }
+        manager.finishReshape();
         // C's mouse grabs leave key presses queued. Check after dispatch
         // because releasing a menu can synchronously start a selection
         // and releasing that selection can start a sweep.
