@@ -1194,7 +1194,10 @@ const Manager = struct {
                 return true;
             }
             const c = m.atPoint(p) orelse {
-                m.cancel();
+                // selectwin calls ungrab on a missed press. The button
+                // is still down, so consume the release and any chord.
+                m.select = null;
+                ui.cancelButtons(host, 2);
                 return true;
             };
             if (id == 10) {
