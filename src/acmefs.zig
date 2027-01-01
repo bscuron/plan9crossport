@@ -8788,6 +8788,31 @@ test "Acme Edit regexp survives failed matches and addressed filters" {
     try t.expectEqualStrings("αλβX", w.doc.body.items);
 }
 
+test "Acme Edit remembers parsed substitutions after skipped commands and execution errors" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("");
+    try w.doc.body.appendSlice(h.a, "αβγ\n");
+    try v.editCommand(w, ",g/absent/s/α/X/");
+    try t.expectEqualStrings("α", h.edit_pattern.items);
+    try v.editCommand(w, ",s//A/");
+    try t.expectError(error.Search, v.editCommand(w, "/missing/s/β/X/"));
+    try t.expectEqualStrings("β", h.edit_pattern.items);
+    try v.editCommand(w, ",s//B/");
+    try t.expectError(error.Substitution, v.editCommand(w, ",{s/no/X/\ns/γ/Y/\n}\n,s/unparsed/X/"));
+    try t.expectEqualStrings("γ", h.edit_pattern.items);
+    try v.editCommand(w, ",sXwrongXbadX");
+    try v.editCommand(w, ",s//C/");
+    try t.expectEqualStrings("ABC\n", w.doc.body.items);
+    try t.expectEqualStrings("γ", h.edit_pattern.items);
+    try v.editCommand(w, ",{s/C/failed/gZ\ns/unparsed/X/\n}");
+    try t.expectEqualStrings("C", h.edit_pattern.items);
+    try v.editCommand(w, ",s//✓/");
+    try t.expectEqualStrings("AB✓\n", w.doc.body.items);
+}
+
 test "Acme Edit regexp expansion limits each capture in runes" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
