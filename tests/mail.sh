@@ -436,6 +436,11 @@ test -s "$tmp/faces.png"
         cat "$tmp/pad"
         printf ' From café marker\n\n'
     } | cmp - "$tmp/large"
+    # Invalid patterns terminate evaluation before opening a mailbox.
+    if "$nine" upas/filter user "$tmp/default" '[' "$tmp/bad-rule" <"$tmp/msg/rawunix" 2>"$tmp/trace"; then exit 1; fi
+    printf "regerror: malformed '[]'\n" | cmp - "$tmp/trace"
+    test ! -f "$tmp/default"
+    test ! -f "$tmp/bad-rule"
     # Redirecting a message still locks the default mailbox directory.
     mkdir -p "$tmp/normal" "$tmp/route/folder"
     printf 'From sender@example.invalid Wed\nSubject: hello\n\nbody\n' >"$tmp/input"
