@@ -104,24 +104,50 @@ pub const Font = struct {
         return .{ .scale = scale, .base = parts[1] };
     }
 
-    /// Select the alternate name after a comma for high DPI displays. Without
-    /// one, double the requested fontsrv size or expand the bitmap pixels.
+    /// Standalone users keep the low-DPI face if its alternate cannot open.
     pub fn openDpiAt(io: Io, gpa: Alloc, root: Str, spec: Str, high: bool) !Font {
-        const pair = std.mem.cutScalar(u8, spec, ',');
-        const parsed = parseFontScale(if (pair) |names| (if (high) names[1] else names[0]) else spec);
-        var path = parsed.base;
-        var factor = parsed.scale;
-        if (factor > std.math.maxInt(i16)) return error.BadFont;
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        if (high and pair == null) {
-            if (std.mem.startsWith(u8, path, "/mnt/font/")) {
-                const rest = std.mem.cutScalar(u8, path[10..], '/') orelse return error.BadFont;
-                var n: usize = 0;
-                while (n < rest[1].len and std.ascii.isDigit(rest[1][n])) n += 1;
-                const size = try std.fmt.parseInt(u8, rest[1][0..n], 10);
-                if (size <= 127) path = try std.fmt.bufPrint(&buf, "/mnt/font/{s}/{d}{s}", .{ rest[0], size * 2, rest[1][n..] }) else factor *= 2;
-            } else factor *= 2;
+        if (high) {
+            if (openHiDpiAt(io, gpa, root, spec)) |font| return font else |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => {},
+            }
         }
+        const low = if (std.mem.cutScalar(u8, spec, ',')) |names| names[0] else spec;
+        const parsed = parseFontScale(low);
+        return openScaled(io, gpa, root, parsed.base, parsed.scale);
+    }
+
+    /// A Display already owns the low-DPI face and keeps its cache on failure.
+    pub fn openHiDpiAt(io: Io, gpa: Alloc, root: Str, spec: Str) !Font {
+        if (std.mem.cutScalar(u8, spec, ',')) |names| {
+            const high = parseFontScale(names[1]);
+            return openScaled(io, gpa, root, high.base, high.scale);
+        }
+        const parsed = parseFontScale(spec);
+        if (parsed.scale > std.math.maxInt(i16)) return error.BadFont;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.mem.startsWith(u8, spec, "/mnt/font/")) {
+            const rest = std.mem.cutScalar(u8, spec[10..], '/') orelse return error.BadFont;
+            var n: usize = 0;
+            while (n < rest[1].len and std.ascii.isDigit(rest[1][n])) n += 1;
+            const size = try std.fmt.parseInt(u8, rest[1][0..n], 10);
+            if (size <= 127) {
+                const path = try std.fmt.bufPrint(&buf, "/mnt/font/{s}/{d}{s}", .{ rest[0], size * 2, rest[1][n..] });
+                return openBase(io, gpa, root, path);
+            }
+        }
+        // hidpiname prepends a scale to the stored name. Only the new
+        // prefix is stripped, so an existing prefix is literal filename text.
+        // openfont1 rewrites /lib/font/bit paths and drops a unit scale.
+        var path = spec;
+        if (parsed.base.len != spec.len and std.mem.startsWith(u8, parsed.base, "/lib/font/bit/")) {
+            path = if (parsed.scale == 1) parsed.base else try std.fmt.bufPrint(&buf, "{d}*{s}/font/{s}", .{ parsed.scale, root, parsed.base[14..] });
+        }
+        return openScaled(io, gpa, root, path, parsed.scale * 2);
+    }
+
+    fn openScaled(io: Io, gpa: Alloc, root: Str, path: Str, factor: i32) !Font {
+        if (factor > std.math.maxInt(i16)) return error.BadFont;
         var f = try openBase(io, gpa, root, path);
         errdefer f.deinit();
         // Font metrics are signed shorts in libdraw. Reject unrepresentable
@@ -537,6 +563,25 @@ test "parsefontscale takes decimal prefixes and preserves literal filenames" {
     try t.expectEqual(13 * 256, large.ascent);
     try t.expectError(error.BadFont, Font.openAt(t.io, t.allocator, "src", "2185**default*"));
     try t.expectError(error.BadFont, Font.openDpiAt(t.io, t.allocator, "src", "2147483647**default*", true));
+}
+
+test "high DPI keeps explicit scales when the literal alternate is missing" {
+    const t = std.testing;
+    const face = "src/font/lucm/latin1.9.font";
+    const cases = .{
+        .{ "1*" ++ face, 15 },
+        .{ "2*" ++ face, 30 },
+        .{ "1*/lib/font/bit/lucm/latin1.9.font", 30 },
+        .{ "2*/lib/font/bit/lucm/latin1.9.font", 30 },
+        .{ "2**default*", 30 },
+        .{ "2**default*,3**default*", 45 },
+        .{ "2*/mnt/font/Fixed/15/font", 30 },
+    };
+    inline for (cases) |case| {
+        var font = try Font.openDpiAt(t.io, t.allocator, "src", case[0], true);
+        defer font.deinit();
+        try t.expectEqual(case[1], font.height);
+    }
 }
 
 test "DPI pairing and integer scaling duplicate the source pixels" {

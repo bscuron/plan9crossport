@@ -1004,7 +1004,7 @@ const FontPair = struct {
         const d = pair.active.display;
         if (pair.other == null) {
             const other = d.a.create(TextFont) catch return;
-            pair.high = TextFont.LocalFont.openDpiAt(d.io, d.a, pair.root, pair.spec, true) catch {
+            pair.high = TextFont.LocalFont.openHiDpiAt(d.io, d.a, pair.root, pair.spec) catch {
                 // Keep the low DPI face and retry on the next attachment.
                 d.a.destroy(other);
                 return;

@@ -963,6 +963,14 @@ void fontdpi(void) {
         sysfatal("large scale: %r");
     freefont(large);
     display->dpi=198;
+    Font *scaled=openfont(display,"2*" FACE);
+    if(!scaled || scaled->height!=30 || stringwidth(scaled,"AA")!=36)
+        sysfatal("scaled low dpi: %r");
+    Image *scaledcache=scaled->cacheimage;
+    loadhidpi(scaled);
+    if(scaled->height!=30 || scaled->cacheimage!=scaledcache)
+        sysfatal("scaled cache fallback: %r");
+    freefont(scaled);
     Font *f=openfont(display,FACE);
     if(!f || f->height!=15 || stringwidth(f,"AA")!=18)sysfatal("low dpi: %r");
     Image *low=f->cacheimage;
@@ -970,6 +978,12 @@ void fontdpi(void) {
     if(f->height!=30 || stringwidth(f,"AA")!=36)sysfatal("high dpi: %r");
     Image *high=f->cacheimage;
     display->dpi=199;
+    Font *unit=openfont(display,"1*" FACE);
+    Font *explicit=openfont(display,"2**default*,3**default*");
+    if(!unit || unit->height!=15 || !explicit || explicit->height!=45)
+        sysfatal("explicit dpi scale: %r");
+    freefont(unit);
+    freefont(explicit);
     Font *pair=openfont(display,FACE ",src/font/lucm/unicode.9.font");
     Font *missing=openfont(display,FACE ",src/font/no-such-font");
     Font *doubled=openfont(display,FACE);

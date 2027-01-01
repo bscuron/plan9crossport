@@ -265,6 +265,14 @@ fn checkFontDpi(d: *Display) !void {
     defer f.deinit();
     const text = Display.TextFont.Text{ .utf8 = "AA" };
     try t.expectEqual(draw.Pt(18, 15), try f.measure(text, 2));
+    const scaled = try d.openFontAt("src", "2*" ++ spec);
+    defer scaled.deinit();
+    try t.expectEqual(draw.Pt(36, 30), try scaled.measure(text, 2));
+    const scaled_id = scaled.cache.?.image.id;
+    scaled.loadHiDpi();
+    try t.expectEqual(30, scaled.font.height);
+    try t.expectEqual(scaled_id, scaled.cache.?.image.id);
+
     const low_id = f.cache.?.image.id;
     f.loadHiDpi();
     try t.expectEqual(draw.Pt(36, 30), try f.measure(text, 2));
@@ -272,6 +280,12 @@ fn checkFontDpi(d: *Display) !void {
     try t.expect(high_id != low_id);
 
     d.dpi = 199;
+    const unit = try d.openFontAt("src", "1*" ++ spec);
+    defer unit.deinit();
+    try t.expectEqual(15, unit.font.height);
+    const explicit = try d.openFontAt("src", "2**default*,3**default*");
+    defer explicit.deinit();
+    try t.expectEqual(45, explicit.font.height);
     const named = try d.openFontAt("src", spec ++ ",src/font/lucm/unicode.9.font");
     defer named.deinit();
     try t.expectEqual(17, named.font.height);
