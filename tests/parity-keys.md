@@ -561,3 +561,26 @@ height unchanged. Move the pointer over it and press Down, then Page
 Down. Clicking at (17, 40) and typing `X` now inserts inside the run
 of `W` characters in both editors. The exact wrap depends on the
 width of the temporary filename. Previously this changed the filename.
+
+### Resizing and changing the body font
+
+Use the private Xvfb display with one 800×600 column and a temporary
+file containing `Undo`, `Redo`, `start` and a long wrapped line.
+
+- Insert `xy` before `start`, resize to 520×320, type `z`, then
+  middle-click Undo. Repeat when resizing back to 800×600. In each
+  case the reference keeps `xy` and removes `z`. The old port removed
+  all three letters. Use enough width to keep the tag and Undo on
+  separate, predictable rows.
+- Write `font fix` to `1/ctl` instead of resizing. Repeat with the
+  same command and then `font var`. Each successful command starts a
+  new Undo group even when the font name stays the same. Escape after
+  `ij`, a font change and `k` selects `ijk`.
+- Append ` first\nsecond\nthird` to the file tag through 9P, then
+  write `font fix` to `1/ctl`. Click (430, 56) and type `X`. The
+  tag now contains `secondX`. Previously the port edited the body.
+- With 4000 copies of `W` followed by a newline, click at (80, 355),
+  move the pointer to (30, 80), shrink to 400×170 and type `z`.
+  The wrapped insertion point already agreed at offset 1204. Typing
+  `ab`, expanding the window and typing `c` also kept `abc` selectable
+  with Escape in both editors.
