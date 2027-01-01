@@ -513,7 +513,8 @@ const Editor = struct {
             const quoted_right = p.peek() == '"';
             if (quoted_right) {
                 _ = p.take();
-                const other = try (e.owner orelse return error.Command).fileAddress(p);
+                const menu = e.owner orelse return if (e.acme_edit) error.AcmeFileAddress else error.Command;
+                const other = try menu.fileAddress(p);
                 if (other != e) return if (e.acme_edit) error.DifferentFiles else error.Order;
             } else if (base_file != e) return if (e.acme_edit) error.DifferentFiles else error.Order;
             const right = try e.simple(p, if (quoted_right and e.acme_edit) e.dot else base);
@@ -1507,7 +1508,13 @@ pub fn editorIO(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: Str
     errdefer pattern.* = e.last;
     var p = Parser{ .s = script };
     p.skip();
-    const address = try e.address(&p, dot);
+    // A quoted right endpoint needs the full document menu, even if
+    // it ultimately names this window. Reparse in editAcme without
+    // committing this preliminary pass's dot or pattern.
+    const address = e.address(&p, dot) catch |err| switch (err) {
+        error.AcmeFileAddress => return null,
+        else => return err,
+    };
     p.skip();
     const where = switch (p.peek()) {
         '<', '>', '|', 'r' => address orelse dot,
