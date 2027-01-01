@@ -1031,6 +1031,14 @@ const Window = struct {
         } else if (font.len == 0) try out.writeAll("''") else try out.writeAll(font);
         try out.print(" {d:>11} {d:>11} {d:>11} ", .{ @as(u32, @intCast(w.tabWidth(h))), @intFromBool(w.doc.pending_mark != .none or w.doc.revision != 0), @intFromBool(w.doc.revision < w.doc.changes.items.len) });
     }
+    // xfidctlwrite's settag calls winsettag for every view of the file.
+    fn syncControlMenus(w: *Window, h: *Host) !void {
+        for (w.doc.views.items) |view| {
+            if (view.deleted) continue;
+            view.menu_origin = 'F';
+            try view.syncMenu(h);
+        }
+    }
     fn control(w: *Window, h: *Host, bytes: Str) !void {
         const prior = h.event_origin;
         h.event_origin = 'F';
@@ -1056,11 +1064,7 @@ const Window = struct {
                         if (!t.tag and t.id == w.id) t.anchor = t.caret;
                     };
                 }
-                for (w.doc.views.items) |view| {
-                    if (view.deleted) continue;
-                    view.menu_origin = 'F';
-                    try view.syncMenu(h);
-                }
+                try w.syncControlMenus(h);
             } else if (eq(line, "cleartag")) {
                 const end = w.bar();
                 try w.tagEvents(h, end, w.tag.items.len, "", 'F');
@@ -1097,6 +1101,7 @@ const Window = struct {
                 const anchor = if (h.editor) |v| v.commitForWrite(w) else null;
                 w.dot = w.address();
                 if (anchor) |q| h.editor.?.restoreAnchor(w, q);
+                try w.syncControlMenus(h);
             } else if (eq(line, "limit=addr")) {
                 if (h.editor) |v| v.commitTyping(w, 'F');
                 w.search_limit = w.address();
@@ -1123,11 +1128,7 @@ const Window = struct {
             } else if (eq(line, "mark")) {
                 w.discardRedo(h.a);
                 w.doc.pending_mark = .unsaved;
-                for (w.doc.views.items) |view| {
-                    if (view.deleted) continue;
-                    view.menu_origin = 'F';
-                    try view.syncMenu(h);
-                }
+                try w.syncControlMenus(h);
             } else if (std.mem.startsWith(u8, line, "name ")) {
                 // xfidctlwrite marks before winsetname compares names.
                 // An unchanged name clears Redo but skips winsettag.
@@ -14425,6 +14426,21 @@ test "Acme ctl repeating the current name discards Redo without refreshing the t
     try t.expectEqualStrings("fileλ Del Snarf Put | Look ", try s.read(&tag, &read));
     try w.history(&h, false);
     try t.expectEqualStrings("fileλ Del Snarf | Look ", try s.read(&tag, &read));
+}
+
+test "Acme ctl dot=addr publishes deferred Put across Zerox views" {
+    const t = std.testing;
+    var h = Host{ .io = t.io, .a = t.allocator, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("one");
+    const peer = try h.zerox(w);
+    try peer.write(&h, .tag, "Local");
+    try peer.control(&h, "name one\naddr=dot\nlimit=addr\n");
+    try t.expectEqualStrings("one Del Snarf | Look ", w.tag.items);
+    try t.expectEqualStrings("one Del Snarf | Look Local", peer.tag.items);
+    try peer.control(&h, "dot=addr");
+    try t.expectEqualStrings("one Del Snarf Put | Look ", w.tag.items);
+    try t.expectEqualStrings("one Del Snarf Put | Look Local", peer.tag.items);
 }
 
 test "Acme ctl name and tag edits preserve directory status across Zerox and Redo" {
