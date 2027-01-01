@@ -595,6 +595,33 @@ def exercise(manager, kind=None):
                 s.drag(3, 440, 370, -3, -5)
                 assert dimensions(a) == ([336, 306, 100, 60], True), dimensions(a)
                 return
+            if kind == "large":
+                x, d = s.x, s.display
+                root = x.XDefaultRootWindow(d)
+                # First map always frames the client, even if it already
+                # spans the screen. Only windows at (0,0) advance the cascade.
+                cases = ((0, 0, 1280, 800, 4, 4), (210, 110, 1340, 840, 210, 110),
+                         (0, 0, 1280, 800, 24, 24))
+                for i, (px, py, width, height, left, top) in enumerate(cases):
+                    w = x.XCreateSimpleWindow(d, root, px, py, width, height, 2, 0, 0xeeeeee)
+                    if i == 2:
+                        x.XMoveResizeWindow(d, w, px, py, width, height)
+                    x.XMapWindow(d, w)
+                    x.XSync(d, 0)
+                    time.sleep(.4)
+                    assert dimensions(hex(w)) == ([left, top, width, height], True), dimensions(hex(w))
+                    shot = s.snapshot(f"large-{i}")
+                    assert all(shot.color(left - j, 340) == "55aaaa" for j in range(1, 5))
+                    # The same size requested after map removes the frame.
+                    x.XMoveResizeWindow(d, w, 210, 110, width, height)
+                    x.XSync(d, 0)
+                    time.sleep(.4)
+                    assert dimensions(hex(w)) == ([210, 110, width, height], True), dimensions(hex(w))
+                    assert s.snapshot(f"configured-{i}").color(209, 340) == "4d4d4d"
+                    x.XDestroyWindow(d, w)
+                    x.XSync(d, 0)
+                    time.sleep(.2)
+                return
             if kind == "edges":
                 # Offset a screen-sized window to leave room for the menu.
                 a = probe("a", 200, 120)
@@ -755,5 +782,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("move", "aspect", "ChordTerm", "AbortTerm", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("move", "aspect", "ChordTerm", "AbortTerm", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)
