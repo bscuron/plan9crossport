@@ -671,8 +671,11 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
         mask != null and mask.?.chan == draw.GREY1 and !mask.?.repl and
         (rect.min.x & 7) == (sp.x & 7) and (rect.min.x & 7) == (mp.x & 7);
     const op: Op = if (aligned) .SoverD else requested;
+    const map_alpha = comptime draw.strtochan("m8a8");
+    const alpha_map = comptime draw.strtochan("a8m8");
+    const indexed_alpha = dst.chan == map_alpha or dst.chan == alpha_map;
     var r = rect;
-    if ((op == .D and !hasPadding(dst.chan)) or !draw.rectclip(&r, dst.clipr) or !draw.rectclip(&r, dst.r)) return;
+    if ((op == .D and !hasPadding(dst.chan) and !indexed_alpha) or !draw.rectclip(&r, dst.clipr) or !draw.rectclip(&r, dst.r)) return;
     var src = source;
     var stencil = mask;
     const source_alias = source.data.ptr == dst.data.ptr;
@@ -705,15 +708,22 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
     // C chardraw leaves every bit outside a finite one-bit mask
     // untouched for opaque, single-pixel tiles, even with an alpha
     // channel. Repacking those pixels would clear the X in XRGB32.
+    const tile_alpha = if (src.repl and draw.Dx(src.r) == 1 and draw.Dy(src.r) == 1) src.rgba(src.r.min) & 255 else null;
+    const opaque_tile = tile_alpha == 255;
     const solid_masked = op == .SoverD and !source_alias and dst.depth >= 8 and
-        stencil != null and !stencil.?.repl and stencil.?.depth == 1 and
-        src.repl and draw.Dx(src.r) == 1 and draw.Dy(src.r) == 1 and src.rgba(src.r.min) & 255 == 255;
+        stencil != null and !stencil.?.repl and stencil.?.depth == 1 and opaque_tile;
     // _memimagedrawsetup preserves the complete destination pixel
-    // with a zero-valued mask tile and an operator containing DoutS.
+    // for operators containing DoutS when the source tile is transparent
+    // or the mask tile is zero.
     // A zero sample inside a larger mask still goes through repacking.
     const mask_pixel = if (stencil) |m| tilePixel(m) else null;
-    const zero_tile = @backingInt(op) & @backingInt(Op.DoutS) != 0 and mask_pixel == 0;
+    const zero_tile = @backingInt(op) & @backingInt(Op.DoutS) != 0 and (mask_pixel == 0 or tile_alpha == 0);
     const full_mask = stencil == null or mask_pixel == @as(u32, 0xffffffff) >> @as(u5, @intCast(32 - stencil.?.depth));
+    // Only plain CMAP8 uses writecmap. For indexed images with alpha,
+    // writebyte packs the alpha alone. memoptdraw and chardraw instead
+    // use _rgbatoimg, which also fills the palette byte.
+    const solid_fill = opaque_tile and full_mask and (op == .S or op == .SoverD);
+    const alpha_only = indexed_alpha and !solid_masked and !solid_fill;
     // Only memoptdraw and chardraw use the single-pixel source value.
     const packed_tile = if (src.depth < 8 and (solid_masked or (full_mask and (op == .S or op == .SoverD))))
         tilePixel(src)
@@ -761,7 +771,8 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
             // coverage. Converting after the blend changes rounding.
             const input = if (convert_grey) (encode(draw.GREY8, s) * 0x01010100) | (s & 255) else s;
             const color = composite(input, dst.rgba(p), coverage, op);
-            dst.put(p, encode(dst.chan, color));
+            const pixel = encode(dst.chan, color);
+            dst.put(p, if (alpha_only) pixel & @as(u32, if (dst.chan == map_alpha) 0xff else 0xff00) else pixel);
         }
     }
 }
@@ -770,6 +781,45 @@ test "all twelve compositing operations match libmemdraw at partial coverage" {
     const expected = [_]u32{ 0x00000000, 0x0a283a58, 0x19100825, 0x2438427c, 0x040f1620, 0x0e375078, 0x1d1e1d45, 0x2747589d, 0x170e0721, 0x21364178, 0x301d0e45, 0x3a45499d };
     for (expected, 0..) |color, i| try std.testing.expectEqual(color, composite(0x5a371b82, 0x0e375078, 136, @fromBackingInt(@intCast(i))));
 }
+test "indexed alpha scanlines and solid tile draws match libmemdraw" {
+    const a = std.testing.allocator;
+    const r = draw.Rect(0, 0, 2, 1);
+    var src = try Image.init(a, r, draw.CMAP8);
+    defer src.deinit();
+    src.data[0] = 53;
+    src.data[1] = 54;
+    var tile = try Image.init(a, draw.Rect(0, 0, 1, 1), draw.CMAP8);
+    defer tile.deinit();
+    tile.data[0] = 53;
+    tile.repl = true;
+    tile.clipr = r;
+    var clear = try Image.init(a, tile.r, draw.RGBA32);
+    defer clear.deinit();
+    clear.fill(0);
+    clear.repl = true;
+    clear.clipr = r;
+
+    const cases = [_]struct { u32, u32, u32 }{
+        .{ draw.strtochan("m8a8"), 0x00ff, 0x35ff },
+        .{ draw.strtochan("a8m8"), 0xff00, 0xff35 },
+    };
+    for (cases) |case| {
+        const chan, const alpha, const solid = case;
+        var dst = try Image.init(a, r, chan);
+        defer dst.deinit();
+        try memimagedraw(dst, r, tile, draw.ZP, null, draw.ZP, .S);
+        try std.testing.expectEqual(solid, dst.pixel(draw.ZP));
+        try memimagedraw(dst, r, clear, draw.ZP, null, draw.ZP, .SoverD);
+        try std.testing.expectEqual(solid, dst.pixel(draw.ZP));
+        try memimagedraw(src, r, dst, draw.ZP, null, draw.ZP, .S);
+        try std.testing.expectEqual(@as(u32, 53), src.pixel(draw.Pt(1, 0)));
+        try memimagedraw(dst, r, src, draw.ZP, null, draw.ZP, .D);
+        try std.testing.expectEqual(alpha, dst.pixel(draw.ZP));
+        try memimagedraw(dst, r, src, draw.ZP, null, draw.ZP, .SoverD);
+        try std.testing.expectEqual(alpha, dst.pixel(draw.Pt(1, 0)));
+    }
+}
+
 test "negative packed tile origins in clipped grayscale draws match libmemdraw" {
     const a = std.testing.allocator;
     // C memimagedraw CRCs include the unchanged bits on either side
