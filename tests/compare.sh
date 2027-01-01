@@ -263,7 +263,11 @@ rm "$tmp/created"
 "$nine" zip -Df "$tmp/got" README.md src/main.zig 2>"$tmp/err"
 cmp "$tmp/created" "$tmp/got"
 grep -q 'matches=.*eof=1' "$tmp/err"
+compare zip -v "$tmp/input" "$tmp/lines"
 compare unzip -tvf "$tmp/created"
+compare unzip -tvvf "$tmp/created" src
+compare unzip -stvvf "$tmp/created" README.md
+compare unzip -cvvf "$tmp/created" README.md
 compare unzip -cf "$tmp/created" src
 compare unzip -stf "$tmp/created"
 "$ref/unzip" -cf "$tmp/created" src/main.zig > "$tmp/got"
