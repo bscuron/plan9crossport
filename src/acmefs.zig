@@ -8362,6 +8362,29 @@ test "Acme Edit multiline commands share original addresses and a single log" {
     try t.expectEqualStrings("Ωbc\nZογ\n", w.doc.body.items[w.dot.start..w.dot.end]);
 }
 
+test "Acme Edit g and v require the newline inside the addressed range for dollar" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("source");
+    const text = "αβ\nsecond\n";
+    try w.doc.body.appendSlice(h.a, text);
+    try v.editCommand(w, "2\n#1,#2g/β$/d\n1v/β$/d");
+    try t.expectEqualStrings(text, w.doc.body.items);
+    try t.expectEqualStrings("second\n", text[w.dot.start..w.dot.end]);
+    try v.editCommand(w, "#1,#2v/β$/p");
+    try t.expectEqualStrings("β", text[w.dot.start..w.dot.end]);
+    try v.editCommand(w, "1g/β$/p");
+    try t.expectEqualStrings("αβ\n", text[w.dot.start..w.dot.end]);
+    try v.editCommand(w, "#1,#2g/^β/d\n#2g/$/i/X/");
+    try t.expectEqualStrings(text, w.doc.body.items);
+    try t.expectEqualStrings("βαβ\n", h.get(h.error_window.?).?.doc.body.items);
+    try t.expectError(error.Substitution, v.editCommand(w, "#1,#2s/β$/X/"));
+    try v.editCommand(w, "1s/β$/X/");
+    try t.expectEqualStrings("αX\nsecond\n", w.doc.body.items);
+}
+
 test "Acme Edit skipped conditions preserve dot and groups reset dot per member" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };

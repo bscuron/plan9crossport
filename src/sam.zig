@@ -868,8 +868,11 @@ const Editor = struct {
                 var r = re.EditorMatcher{ .re = try e.regex(&p, delim) };
                 defer r.deinit();
                 if (e.acme_edit and cmd != 's' and std.mem.trim(u8, p.s, " \t").len == 0) p.s = "p";
+                // Acme rxexecute supplies NUL at the range limit. Keep
+                // the prefix for ^, but hide any following newline from $.
+                const input = if (e.acme_edit) e.text[0..d.end] else e.text;
                 if (cmd == 'g' or cmd == 'v') {
-                    if ((try r.findSam(e.text, d) != null) == (cmd == 'g')) try e.execute(group, p.s, d, depth + 1);
+                    if ((try r.findSam(input, d) != null) == (cmd == 'g')) try e.execute(group, p.s, d, depth + 1);
                     return;
                 }
                 const replacement = if (cmd == 's') try p.field(e.a, delim, .replace) else "";
@@ -886,7 +889,7 @@ const Editor = struct {
                 var prev = d.start;
                 var n: usize = 0;
                 while (pos <= d.end) {
-                    const m = try r.findSam(e.text, span(pos, d.end)) orelse break;
+                    const m = try r.findSam(input, span(pos, d.end)) orelse break;
                     const hit = m.groups[0].?;
                     pos = if (hit.start == hit.end) next(e.text, hit.end) else hit.end;
                     if (hit.start == hit.end and prev == hit.end and n > 0) continue;
