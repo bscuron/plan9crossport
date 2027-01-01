@@ -7952,8 +7952,53 @@ test "Acme Edit regexp expansion limits each capture in runes" {
     try v.editCommand(w, ",s/.+/&X/");
     try t.expectEqualStrings(&body, w.doc.body.items);
     try t.expectEqualStrings("Edit: replacement string too long\nEdit: right hand side too long in substitution\n", h.get(h.error_window.?).?.doc.body.items);
-    try v.editCommand(w, ",s/(λ+)a/\\1\\&\\0\\");
-    try t.expectEqualStrings(body[0 .. body.len - 1].* ++ "&0\\", w.doc.body.items);
+    try v.editCommand(w, ",s/(λ+)a/\\1X/");
+    try t.expect(std.mem.endsWith(u8, h.get(h.error_window.?).?.doc.body.items, "Edit: internal error: replacement string too large(8199)\n"));
+    try t.expectEqualStrings(&body, w.doc.body.items);
+    try v.editCommand(w, ",s/(λ+)a/\\1/");
+    try t.expectEqualStrings(body[0 .. body.len - 1], w.doc.body.items);
+    try v.editCommand(w, ",s/.+/\\&\\0\\");
+    try t.expectEqualStrings("&0\\", w.doc.body.items);
+}
+
+test "Acme Edit multiline commands share original addresses and a single log" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("");
+    const original = "abc\nλογ\nthree\n";
+    try w.doc.body.appendSlice(h.a, original);
+    try v.editCommand(w, "1s/b/a\n1p\n2s/λ/L\\nX/\n3p");
+    try t.expectEqualStrings("aac\nL\nXογ\nthree\n", w.doc.body.items);
+    try t.expectEqualStrings("abc\nthree\n", h.get(h.error_window.?).?.doc.body.items);
+    try t.expectEqualStrings("three\n", w.doc.body.items[w.dot.start..w.dot.end]);
+    try w.history(&h, false);
+    try t.expectEqualStrings(original, w.doc.body.items);
+    try t.expectError(error.Substitution, v.editCommand(w, "1s/a/x/\n1s/x/y/"));
+    try t.expectEqualStrings(original, w.doc.body.items);
+    try v.editCommand(w, "1d\n2{p\ns/λ/Λ/\n}\n3p");
+    try t.expectEqualStrings("Λογ\nthree\n", w.doc.body.items);
+    try t.expectEqualStrings("three\n", w.doc.body.items[w.dot.start..w.dot.end]);
+    try w.history(&h, false);
+    // elogreplace combines adjacent short replacements before mapping dot.
+    try v.editCommand(w, ",{1s/a/Ω/\n2s/λ/Z/\n}");
+    try t.expectEqualStrings("Ωbc\nZογ\n", w.doc.body.items[w.dot.start..w.dot.end]);
+}
+
+test "Acme Edit skipped conditions preserve dot and groups reset dot per member" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("");
+    try w.doc.body.appendSlice(h.a, "first\nsecond\nthird\n");
+    try v.editCommand(w, "2\n1g/z/d\n1v/first/d\n1x/z/d\n.p");
+    const log = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("second\n", log.doc.body.items);
+    try v.editCommand(w, "3{1p\n.p\n}\n1a/X/\n.p");
+    try t.expectEqualStrings("second\nfirst\nthird\n", log.doc.body.items);
+    try t.expectEqualStrings("X", w.doc.body.items[w.dot.start..w.dot.end]);
 }
 
 test "Acme Edit groups accept inline members and discard queued writes on a syntax error" {
