@@ -1,4 +1,4 @@
-"""Check htmlroff symbol translation against the installed devutf font."""
+"""Compare htmlroff escapes, styles and font maps with plan9port."""
 from pathlib import Path
 import os
 import subprocess
@@ -61,6 +61,26 @@ check("\\N'65\nunterminated")
 check("\\h'3m\n'")
 check("x\n\\h'3m\n'\ny")
 check("x\n\\&\ny")
+
+# Vertical motion accumulates in .dv. Paragraph breaks reset the offset.
+check(r"x\u2\dy H\d2\uO")
+check(r"x\ry\dz\da\u\ub\dc\dd")
+check(r"x\uy\v'1m'z\v'-0.5m'a")
+check(r"x\v'50'y\uz")
+check(r"x\v'0.9'y\v'5x'z\ua")
+check(r"x\v'2c'y\v'-566u'z")
+check("x\\v'-50\n'y\\dz")
+check(r"\u\dx\u\dy")
+check("x\\uy\nz\\da")
+check("x\\uy\n.br\nz\\da")
+check(".nf\nx\\uy\nz\\da")
+check("x\\uy\n\nz\\da")
+check(r"\fB\ux\dy")
+check(r"\u\fBx\dy")
+check(r"x\uy\fBz\da\fPb")
+check(r"x\fBy\uz\fPa\db")
+check(r"x\fBy\uz\s12a\db")
+check(r"x\uy\(plz\da")
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)

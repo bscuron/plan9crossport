@@ -54,6 +54,8 @@ const GlyphMap = struct {
 };
 
 pub const Renderer = struct {
+    const Tag = enum { span, b, i, tt, sup, sub };
+
     out: *Io.Writer,
     unicode: bool = false,
     program: Str = "htmlroff",
@@ -62,8 +64,10 @@ pub const Renderer = struct {
 
     paragraph: bool = false,
     line_started: bool = false,
-    span: bool = false,
-    styled: bool = false,
+    // At most a size span, bold, italic and one vertical motion.
+    tags: [4]Tag = undefined,
+    tag_count: usize = 0,
+    offset: i64 = 0,
     face: usize = 1,
     size: i64 = 10,
     fn lookup(r: *Renderer, f: anytype, name: Str) !u21 {
@@ -86,45 +90,71 @@ pub const Renderer = struct {
         return rune;
     }
 
-    fn closeSpan(r: *Renderer) !void {
-        if (!r.span) return;
-        switch (r.face) {
-            2 => try r.out.writeAll("</i>"),
-            3 => try r.out.writeAll("</b>"),
-            4 => try r.out.writeAll("</i></b>"),
-            5 => try r.out.writeAll("</tt>"),
-            else => {},
+    fn show(r: *Renderer, from: usize) !void {
+        if (!r.paragraph) return;
+        for (r.tags[from..r.tag_count]) |tag| {
+            if (tag == .span) {
+                try r.out.print("<span style=\"font-size: {d}pt\">", .{r.size});
+            } else try r.out.print("<{s}>", .{@tagName(tag)});
         }
-        try r.out.writeAll("</span>");
-        r.span = false;
+    }
+    fn hide(r: *Renderer, from: usize) !void {
+        if (!r.paragraph) return;
+        var i = r.tag_count;
+        while (i > from) {
+            i -= 1;
+            try r.out.print("</{s}>", .{@tagName(r.tags[i])});
+        }
+    }
+    fn pushTag(r: *Renderer, tag: Tag) !void {
+        r.tags[r.tag_count] = tag;
+        r.tag_count += 1;
+        try r.show(r.tag_count - 1);
+    }
+    // html.c's ihtml closes and reopens any inner tags when an
+    // enclosing tag changes, preserving the order of the active styles.
+    fn removeTag(r: *Renderer, index: usize) !void {
+        try r.hide(index);
+        r.tag_count -= 1;
+        std.mem.copyForwards(Tag, r.tags[index..r.tag_count], r.tags[index + 1 .. r.tag_count + 1]);
+        try r.show(index);
+    }
+    fn setOffset(r: *Renderer, offset: i64) !void {
+        const old = r.offset;
+        r.offset = offset;
+        if (std.math.sign(old) == std.math.sign(r.offset)) return;
+        if (old != 0) {
+            const tag: Tag = if (old < 0) .sup else .sub;
+            try r.removeTag(std.mem.findScalar(Tag, r.tags[0..r.tag_count], tag).?);
+        }
+        if (r.offset != 0) try r.pushTag(if (r.offset < 0) .sup else .sub);
     }
     fn style(r: *Renderer, f: anytype) !void {
+        if (r.face != f.style.face or r.size != f.style.size) try r.changeFont(f.style.face, f.style.size);
         try r.open(f);
-        if (r.face == f.style.face and r.size == f.style.size) return;
-        try r.changeFont(f.style.face, f.style.size);
     }
     fn changeFont(r: *Renderer, face: usize, size: i64) !void {
-        try r.closeSpan();
+        var i = r.tag_count;
+        while (i != 0) {
+            i -= 1;
+            switch (r.tags[i]) {
+                .sup, .sub => {},
+                else => try r.removeTag(i),
+            }
+        }
         r.face = face;
         r.size = size;
-        r.span = true;
-        r.styled = true;
-        try r.out.print("<span style=\"font-size: {d}pt\">", .{r.size});
-        switch (r.face) {
-            2 => try r.out.writeAll("<i>"),
-            3 => try r.out.writeAll("<b>"),
-            4 => try r.out.writeAll("<b><i>"),
-            5 => try r.out.writeAll("<tt>"),
-            else => {},
-        }
+        try r.pushTag(.span);
+        if (face == 3 or face == 4) try r.pushTag(.b);
+        if (face == 2 or face == 4) try r.pushTag(.i);
+        if (face == 5) try r.pushTag(.tt);
     }
     pub fn close(r: *Renderer) !void {
         if (!r.paragraph) return;
-        try r.closeSpan();
+        try r.setOffset(0);
+        try r.hide(0);
         try r.out.writeAll("</p>");
         r.paragraph = false;
-        if (r.styled) r.face = 0;
-        r.size = 10;
     }
     pub fn space(r: *Renderer, n: i64) !void {
         try r.close();
@@ -141,6 +171,7 @@ pub const Renderer = struct {
             .right => "right",
         };
         try r.out.print("<p style=\"line-height: {d:.1}em; margin-left: {d:.2}in; text-indent: {d:.2}in; margin-right: {d:.2}in; margin-top: 0; margin-bottom: 0; text-align: {s};\">\n", .{ @as(f64, @floatFromInt(f.spacing)) / 100.0, inches(f.d.offset + f.indent), inches(f.temp orelse 0), inches(@max(0, 5760 - f.length - f.d.offset)), alignment });
+        try r.show(0);
         f.temp = null;
     }
     fn put(r: *Renderer, c: u21) !void {
@@ -230,6 +261,7 @@ pub const Renderer = struct {
                         if (s.len == 0) break;
                         const n: usize = if (s[0] == '(') @min(s.len, 3) else 1;
                         f.font(s[@intFromBool(s[0] == '(')..n]);
+                        try r.changeFont(f.style.face, f.style.size);
                         s = s[n..];
                         continue;
                     },
@@ -237,6 +269,7 @@ pub const Renderer = struct {
                         var n: usize = if (s.len > 0 and (s[0] == '+' or s[0] == '-')) 1 else 0;
                         while (n < s.len and n < 2 and std.ascii.isDigit(s[n])) n += 1;
                         f.size(s[0..n]);
+                        try r.changeFont(f.style.face, f.style.size);
                         s = s[n..];
                         continue;
                     },
@@ -247,10 +280,18 @@ pub const Renderer = struct {
                         try r.literal(' ', f.fill);
                     },
                     'c' => return,
-                    'N', 'w', 'h' => {
+                    'u', 'd', 'r' => {
+                        const delta = f.value(switch (c) {
+                            'u' => "-0.5m",
+                            'd' => "0.5m",
+                            else => "-1m",
+                        }, 'u');
+                        try r.setOffset(r.offset +| delta);
+                    },
+                    'N', 'w', 'h', 'v' => {
                         var bytes: [1023 * 4]u8 = undefined;
                         const arg = try r.quoted(f, &s, lines, physical, &bytes);
-                        if (arg.malformed and c != 'h') {
+                        if (arg.malformed and (c == 'N' or c == 'w')) {
                             const msg = if (c == 'N') "malformed \\N'...'" else "no arg for \\w";
                             if (arg.eof) {
                                 std.debug.print("htmlroff: <no input>: {s}\n", .{msg});
@@ -263,6 +304,7 @@ pub const Renderer = struct {
                             try r.out.print("{d}", .{arg.count});
                         }
                         if (arg.eof or arg.joined) return;
+                        if (c == 'v' and !arg.malformed) try r.setOffset(r.offset +| f.value(arg.bytes, 'u'));
                         if (c != 'N' or arg.malformed) continue;
                         const value = f.value(arg.bytes, 'u');
                         if (value <= 0) continue;

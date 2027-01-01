@@ -370,7 +370,8 @@ const Formatter = struct {
         };
         return switch (c) {
             'i' => 720,
-            'c' => 720.0 / 2.54,
+            'c' => if (f.html != null) 283 else 720.0 / 2.54,
+            'x' => if (f.html != null) 10 else 1,
             'P' => 120,
             'p' => 10,
             'm' => @floatFromInt(f.style.size * 10),
@@ -400,11 +401,15 @@ const Formatter = struct {
             if (!std.math.isFinite(amt)) break;
             s = s[n..];
             var units = default;
-            if (s.len != 0 and std.mem.findScalar(u8, "icPpmnvu", s[0]) != null) {
+            const suffixes: Str = if (f.html != null) "icPpmnvux" else "icPpmnvu";
+            if (s.len != 0 and std.mem.findScalar(u8, suffixes, s[0]) != null) {
                 units = s[0];
                 s = s[1..];
             }
-            const val: i64 = @intFromFloat(@round(std.math.clamp(amt * f.unit(units, default == 'v'), -1e8, 1e8)));
+            // htmlroff/t1.c converts each scaled operand to int before
+            // applying the operator. troff rounds each operand instead.
+            const scaled = std.math.clamp(amt * f.unit(units, default == 'v'), -1e8, 1e8);
+            const val: i64 = @intFromFloat(if (f.html != null) scaled else @round(scaled));
             total = std.math.clamp(switch (op) {
                 '-' => total - val,
                 '*' => total * val,
@@ -485,7 +490,7 @@ const Formatter = struct {
             s = s[2..];
             // htmlroff's getqarg consumes raw runes, before register or
             // string expansion. Leave these arguments for the renderer.
-            if (html_text and (c == 'w' or c == 'N' or c == 'h')) {
+            if (html_text and (c == 'w' or c == 'N' or c == 'h' or c == 'v')) {
                 try w.writeAll(&.{ '\\', c });
                 if (s.len != 0 and s[0] == 39) {
                     const n = if (std.mem.findScalar(u8, s[1..], 39)) |end| end + 2 else s.len;
