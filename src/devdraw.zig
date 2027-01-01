@@ -764,7 +764,9 @@ pub const Device = struct {
             16 => try putString(out, try d.snarf.read(d.a)),
             18 => try d.snarf.write(d.a, try string(&r)),
             20 => {
-                const n = try r.takeInt(u32, .big);
+                // srv.c reads into one 64 KiB buffer. draw_dataread only
+                // consumes a reply if it fits in full, even on a retry.
+                const n = @min(try r.takeInt(u32, .big), 65536);
                 const bytes = d.pending orelse return error.NoDrawData;
                 if (n < bytes.len) return error.ShortRead;
                 try putString(out, bytes);
@@ -974,7 +976,11 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
             }
             code = 1;
             reply.writer.end = 0;
-            try putString(&reply.writer, @errorName(err));
+            try putString(&reply.writer, switch (err) {
+                error.NoDrawData => "no draw data",
+                error.ShortRead => "short read",
+                else => @errorName(err),
+            });
         };
         if (code != 1) {
             if (kind == 14 and display != null) {
