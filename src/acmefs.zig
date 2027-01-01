@@ -3282,6 +3282,9 @@ const View = struct {
     sweep: ?Sweep = null,
     sweep_press: ?XWindow.Mouse = null,
     header_sweep: ?struct { index: usize, id: u32, anchor: usize, point: usize, lookup: bool, stamp: u64, argument: ?Argument = null } = null,
+    // openfile sets seltext to the destination body without changing
+    // argtext, the previous selection used by B2-B1 chords.
+    lookup_owner: ?u32 = null,
     selection_owner: ?u32 = null,
     selection_tag: bool = false,
     selection_header: ?usize = null,
@@ -3894,6 +3897,7 @@ const View = struct {
                 v.cursor = at;
                 v.tagging = true;
                 v.header = index;
+                v.lookup_owner = null;
                 v.selection_header = index;
                 v.selectTag(0, index, text, at, &tagstate.dot);
                 return;
@@ -4037,6 +4041,7 @@ const View = struct {
                 }
                 v.tagging = true;
                 v.clampTag(commands);
+                v.lookup_owner = null;
                 v.selection_owner = w.id;
                 v.selection_tag = true;
                 v.selection_header = null;
@@ -5171,7 +5176,7 @@ const View = struct {
             // Keep an already visible match at its current screen location.
             w.origin = old_origin;
         }
-        try v.placeLook(jump);
+        try v.showLook(jump);
     }
     fn openUrl(v: *View, source: ?*Window, url: Str, jump: bool) !void {
         // Without an event reader or accepting plumber, openfile creates
@@ -5201,6 +5206,10 @@ const View = struct {
         try v.placeLook(jump);
     }
     fn placeLook(v: *View, jump: bool) !void {
+        v.lookup_owner = (try v.current()).id;
+        try v.showLook(jump);
+    }
+    fn showLook(v: *View, jump: bool) !void {
         const target = try v.current();
         try v.reveal(target);
         if (!jump) return;
@@ -5470,6 +5479,7 @@ const View = struct {
             if (op == 'B') {
                 _ = try v.openPathFrom(path, w, w.column, true);
                 const opened = v.activeWindow() orelse return error.NoFile;
+                v.lookup_owner = null;
                 v.selection_owner = opened.id;
                 v.selection_tag = false;
                 v.selection_header = null;
@@ -6292,6 +6302,7 @@ const View = struct {
                 };
                 if (k == 27) {
                     dot.* = .{ .start = @min(t.anchor, caret), .end = @max(t.anchor, caret) };
+                    v.lookup_owner = null;
                     v.selection_owner = id;
                     v.selection_tag = v.tagging;
                     v.selection_header = v.header;
@@ -6450,6 +6461,7 @@ const View = struct {
         switch (k) {
             2 => {
                 w.dot = .{ .start = 0, .end = text.len };
+                v.lookup_owner = null;
                 v.selection_owner = w.id;
                 v.selection_tag = false;
                 v.selection_header = null;
@@ -6470,6 +6482,7 @@ const View = struct {
                 if (data.len != 0) {
                     try v.paste(w, where, data);
                     w.dot.start = where.start;
+                    v.lookup_owner = null;
                     v.selection_owner = w.id;
                     v.selection_tag = false;
                     v.selection_header = null;
@@ -7086,7 +7099,8 @@ const View = struct {
     fn headerCommand(v: *View, index: usize, needle: Str, argument: ?Argument) !void {
         if (index != 0) v.selected = index - 1;
         const command = commandWord(needle);
-        const selected = if (v.selection_owner) |id| v.host.get(id) else null;
+        const header = if (v.lookup_owner == null) v.selection_header else null;
+        const selected = if (v.lookup_owner orelse v.selection_owner) |id| v.host.get(id) else null;
         if (eq(command, "Delcol")) {
             if (index != 0) try v.deleteColumn(index - 1);
             return;
@@ -7096,12 +7110,12 @@ const View = struct {
             return;
         }
         if (eq(command, "Cut") or eq(command, "Snarf") or eq(command, "Paste")) {
-            if (v.selection_header) |i| {
+            if (header) |i| {
                 if (i > v.ncol) return;
                 v.focusHeader(i);
             } else if (selected) |w| {
                 v.activate(w.id);
-                if (v.selection_tag) {
+                if (v.lookup_owner == null and v.selection_tag) {
                     v.tagging = true;
                     v.cursor = w.tag_dot.end;
                     v.tag_anchor = w.tag_dot.start;
@@ -7111,7 +7125,7 @@ const View = struct {
             return v.key(keycode);
         }
         if (eq(command, "Zerox")) {
-            if (v.selection_header == null) if (selected) |w| try v.execute(w, command);
+            if (header == null) if (selected) |w| try v.execute(w, command);
             return;
         }
         // These commands require an executing window in exec.c.
@@ -7281,6 +7295,7 @@ const View = struct {
         v.chord_change = .{ .id = owner.id, .generation = owner.doc.generation, .mark_only = before == owner.doc.generation };
         if (button == 4) {
             owner.dot.start = start;
+            v.lookup_owner = null;
             v.selection_owner = owner.id;
             v.selection_tag = false;
             v.selection_header = null;
@@ -7506,6 +7521,7 @@ const View = struct {
                 return;
             }
             if (pressed & 1 != 0) {
+                v.lookup_owner = null;
                 v.selection_owner = w.id;
                 v.selection_tag = false;
                 v.selection_header = null;
@@ -9507,6 +9523,36 @@ test "Acme Look wraps and Edit applies sam substitutions as one undoable change"
     try t.expectEqualStrings("αλΩ\nλΩ\n", w.doc.body.items);
     try v.editCommand(w, "2p");
     try t.expectEqualStrings("λΩ\n", h.windows.items[1].doc.body.items);
+}
+
+test "Acme column Cut follows B3 file navigation while the tag remains the chord argument" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const dest = try h.create("two");
+    try dest.replace(&h, zero, "target\nnext\n");
+    const source = try v.newWindow();
+    try source.replace(&h, zero, "two:1\n");
+    try source.write(&h, .tag, "\nlabel");
+    const start = source.tag.items.len - "label".len;
+    source.tag_dot = .{ .start = start, .end = source.tag.items.len };
+    v.selection_owner = source.id;
+    v.selection_tag = true;
+    try v.look(source, 1);
+    try t.expectEqual(dest.id, v.focus);
+    try v.headerCommand(1, "Cut", null);
+    try t.expectEqualStrings("next\n", dest.doc.body.items);
+    try t.expectEqualStrings("target\n", try v.clip.read(a));
+    const arg = View.Argument.capture(&v).?;
+    try t.expectEqual(source.id, arg.id);
+    try t.expect(arg.tag);
+    try t.expectEqualStrings("label", source.tag.items[arg.dot.start..arg.dot.end]);
 }
 
 test "Acme source references distinguish Windows volumes and select sam addresses in unsaved buffers" {
