@@ -39,6 +39,34 @@ with tempfile.TemporaryDirectory() as temp:
         y.write_bytes(b)
         for mode in ("-b", "-w", "-a", "-c", "-e", "-f", "-n", "-r", "-m"):
             check(mode, x, y)
+
+    # readhash adds bytes sixteen positions apart at the same shift.
+    # check verifies the chosen alignment, except on the last old line.
+    dog = b"dog 123456789012cat\n"
+    cat = b"cat 123456789012dog\n"
+    for a, b in (
+        (dog, cat),
+        (dog + b"end\n", cat + b"end\n"),
+        (dog + cat + b"end\n", cat + b"end\n"),
+        (b"start\n" + dog, b"start\n" + cat + dog),
+        (dog.replace(b" ", b"\t  "), cat),
+        (dog.replace(b" ", b"\t  "), cat.replace(b" ", b"")),
+        (b"start\n\xff\nleft\n", b"start\n\xff\nright\n"),
+    ):
+        x.write_bytes(a)
+        y.write_bytes(b)
+        for mode in ([], ["-c"], ["-e"], ["-b"], ["-w"], ["-n"]):
+            check(*mode, x, y)
+
+    # fetch seeks using the clipped line lengths once per range,
+    # then consumes whole physical lines within that range.
+    for length in (4095, 4096, 4097, 4100, 8192):
+        prefix = b"x" * length + b"\n"
+        x.write_bytes(prefix + b"old\nold2\nend\n")
+        y.write_bytes(prefix + b"new\nnew2\nend\n")
+        for mode in ([], ["-c"], ["-a"], ["-e"], ["-f"], ["-n"]):
+            check(*mode, x, y)
+
     for _ in range(16):
         for path in (x, y):
             path.write_bytes(b"".join(rng.choices([b"a\n", b"b\n", b"b\n", b"c\n", b"z\n", b"\n"], k=30)))

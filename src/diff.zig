@@ -6,17 +6,43 @@ const Allocator = std.mem.Allocator;
 const Line = struct {
     text: Str,
     key: Str,
+    value: i32,
+    fetch: Str,
+
+    fn matches(x: Line, y: Line) bool {
+        // check() compares the returned lengths and then uses strcmp.
+        return x.key.len == y.key.len and std.mem.eql(u8, std.mem.sliceTo(x.key, 0), std.mem.sliceTo(y.key, 0));
+    }
 };
+
+fn readLine(rest: *Str) Str {
+    const n = std.mem.findScalar(u8, rest.*, '\n') orelse rest.len;
+    const raw = rest.*[0..@min(4095, n)];
+    rest.* = rest.*[@min(rest.len, n + 1)..];
+    return raw;
+}
+
+// diffio.c uses this folded sum to group lines before matching them.
+// Under -b each coalesced space advances the shift without adding a byte.
+fn lineValue(key: Str, whitespace: u8) i32 {
+    var sum: i64 = 1;
+    var shift: u4 = 0;
+    for (key) |c| {
+        if (whitespace != 'b' or c != ' ') sum += @as(i64, @as(i8, @bitCast(c))) << shift;
+        shift +%= 7;
+    }
+    sum = (sum & 0xffff) + (sum >> 16);
+    const low: i16 = @truncate(sum);
+    const high: i16 = @truncate(sum >> 16);
+    return @as(i32, low) + high;
+}
 
 fn lines(a: Allocator, text: Str, whitespace: u8) ![]Line {
     var result: std.ArrayList(Line) = .empty;
     var rest = text;
+    var fetch_at: usize = 0;
     while (rest.len != 0) {
-        const n = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
-        // Matching sees all the bytes that readline returned, including
-        // NUL and following bytes outside the binary probe.
-        const raw = rest[0..@min(4095, n)];
-        rest = rest[@min(rest.len, n + 1)..];
+        const raw = readLine(&rest);
         var key = raw;
         if (whitespace != 0) {
             const buf = try a.alloc(u8, raw.len);
@@ -37,7 +63,15 @@ fn lines(a: Allocator, text: Str, whitespace: u8) ![]Line {
             }
             key = buf[0..used];
         }
-        try result.append(a, .{ .text = raw, .key = key });
+        const value = lineValue(key, whitespace);
+        if (value == 0) break; // prepare() also treats a zero line value as EOF.
+        // squishspace() verifies C strings, unlike readhash() which
+        // also processes bytes following an embedded NUL.
+        if (whitespace != 0) key = std.mem.trimEnd(u8, std.mem.sliceTo(key, 0), " ");
+        // check() adds the clipped length plus a newline to its seek
+        // table, even when readLine consumed many more bytes.
+        try result.append(a, .{ .text = raw, .key = key, .value = value, .fetch = text[fetch_at..] });
+        fetch_at += raw.len + 1;
     }
     return result.items;
 }
@@ -53,9 +87,12 @@ const Range = struct {
     }
 
     fn print(r: Range, w: *Io.Writer, source: []const Line, prefix: Str) !void {
-        for (source[r.start..r.end]) |line| {
+        if (r.start == r.end) return;
+        // fetch() seeks once per range, then reads physical lines.
+        var rest = source[r.start].fetch;
+        for (r.start..r.end) |_| {
             try w.writeAll(prefix);
-            try @import("utf.zig").writeFmtString(w, line.text);
+            try @import("utf.zig").writeFmtString(w, readLine(&rest));
             try w.writeByte('\n');
         }
     }
@@ -69,21 +106,21 @@ fn changes(a: Allocator, x: []const Line, y: []const Line) ![]Change {
     var prefix: usize = 0;
     var xe = x.len;
     var ye = y.len;
-    while (prefix < @min(xe, ye) and std.mem.eql(u8, x[prefix].key, y[prefix].key)) prefix += 1;
-    while (prefix < @min(xe, ye) and std.mem.eql(u8, x[xe - 1].key, y[ye - 1].key)) {
+    while (prefix < @min(xe, ye) and x[prefix].value == y[prefix].value) prefix += 1;
+    while (prefix < @min(xe, ye) and x[xe - 1].value == y[ye - 1].value) {
         xe -= 1;
         ye -= 1;
     }
-    var index: std.StringHashMapUnmanaged(std.ArrayList(usize)) = .empty;
+    var index: std.AutoHashMapUnmanaged(i32, std.ArrayList(usize)) = .empty;
     for (y[prefix..ye], prefix..) |line, j| {
-        const slot = try index.getOrPut(a, line.key);
+        const slot = try index.getOrPut(a, line.value);
         if (!slot.found_existing) slot.value_ptr.* = .empty;
         try slot.value_ptr.append(a, j);
     }
     var chain: std.ArrayList(Candidate) = .empty;
     var ends: std.ArrayList(usize) = .empty;
     for (x[prefix..xe], prefix..) |line, i| {
-        const found = index.get(line.key) orelse continue;
+        const found = index.get(line.value) orelse continue;
         var displaced: ?usize = null;
         var level: usize = 0;
         for (found.items) |j| {
@@ -108,21 +145,35 @@ fn changes(a: Allocator, x: []const Line, y: []const Line) ![]Change {
             ends.items[lo] = pos;
         }
     }
-    var list: std.ArrayList(Change) = .empty;
+    // As in unravel() and check(), verify the chosen sequence only
+    // after matching. A rejected pair does not trigger another search.
+    // The original verification loop stops before the last old line.
+    const matches = try a.alloc(usize, x.len);
+    @memset(matches, y.len);
+    for (0..prefix) |i| matches[i] = i;
+    for (xe..x.len, ye..) |i, j| matches[i] = j;
     var last = ends.pop();
-    while (true) {
-        const xs = if (last) |k| chain.items[k].x + 1 else prefix;
-        const ys = if (last) |k| chain.items[k].y + 1 else prefix;
-        if (xs != xe or ys != ye) try list.append(a, .{
-            .old = .{ .start = xs, .end = xe },
-            .new = .{ .start = ys, .end = ye },
-        });
-        const k = last orelse break;
-        xe = xs - 1;
-        ye = ys - 1;
-        last = chain.items[k].previous;
+    while (last) |k| {
+        const candidate = chain.items[k];
+        matches[candidate.x] = candidate.y;
+        last = candidate.previous;
     }
-    std.mem.reverse(Change, list.items);
+    var list: std.ArrayList(Change) = .empty;
+    var xs: usize = 0;
+    var ys: usize = 0;
+    for (matches, 0..) |j, i| {
+        if (j == y.len or (i + 1 < x.len and !x[i].matches(y[j]))) continue;
+        if (xs != i or ys != j) try list.append(a, .{
+            .old = .{ .start = xs, .end = i },
+            .new = .{ .start = ys, .end = j },
+        });
+        xs = i + 1;
+        ys = j + 1;
+    }
+    if (xs != x.len or ys != y.len) try list.append(a, .{
+        .old = .{ .start = xs, .end = x.len },
+        .new = .{ .start = ys, .end = y.len },
+    });
     return list.items;
 }
 
@@ -394,9 +445,9 @@ test "repeated lines keep the first extending candidate" {
     var memory: [128 * 1024]u8 = undefined;
     var storage = std.heap.FixedBufferAllocator.init(&memory);
     const a = storage.allocator();
-    const repeated = Line{ .text = "same", .key = "same" };
-    const old = Line{ .text = "x", .key = "x" };
-    const new = Line{ .text = "y", .key = "y" };
+    const repeated = Line{ .text = "same", .key = "same", .value = lineValue("same", 0), .fetch = "" };
+    const old = Line{ .text = "x", .key = "x", .value = lineValue("x", 0), .fetch = "" };
+    const new = Line{ .text = "y", .key = "y", .value = lineValue("y", 0), .fetch = "" };
     const middle: [400]Line = @splat(repeated);
     const edits = try changes(a, &([_]Line{old} ++ middle ++ [_]Line{old}), &([_]Line{new} ++ middle ++ [_]Line{new}));
     try std.testing.expectEqual(2, edits.len);
