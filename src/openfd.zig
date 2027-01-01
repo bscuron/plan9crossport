@@ -45,6 +45,7 @@ pub fn receive(io: Io, stream: net.Stream) !Io.File {
     var byte: [1]u8 = undefined;
     var buffers = [_][]u8{&byte};
     const read = try stream.readWithControl(io, &buffers, &control);
+    if (read.data_len == 0 and read.control_len == 0) return error.UnexpectedEof;
     var messages = net.cmsg.Iterator{ .control = control[0..read.control_len] };
     var file: ?Io.File = null;
     errdefer if (file) |f| f.close(io);

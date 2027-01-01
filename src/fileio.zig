@@ -180,6 +180,98 @@ fn openWindows(io: Io, dir: Io.Dir, name: []const u8, mode: u32, create: bool) !
     return file;
 }
 
+const fdpass = @import("openfd.zig");
+const Whence = @import("bio.zig").Whence;
+
+/// Pass null (or -1 on Unix) to allocate a new descriptor. A successful
+/// targeted duplication replaces the destination, including its file flags.
+pub fn p9dup(file: Io.File, target: ?Io.File.Handle) !Io.File {
+    if (windows) {
+        if (target) |dest| {
+            if (dest == file.handle) return file;
+            return error.Unsupported;
+        }
+        const w = std.os.windows;
+        const api = struct {
+            extern "kernel32" fn DuplicateHandle(w.HANDLE, w.HANDLE, w.HANDLE, *w.HANDLE, u32, i32, u32) callconv(.winapi) i32;
+        };
+        var handle: w.HANDLE = undefined;
+        const same_access = 2;
+        if (api.DuplicateHandle(w.current_process, file.handle, w.current_process, &handle, 0, 0, same_access) == 0)
+            return error.DuplicateFailed;
+        return .{ .handle = handle, .flags = file.flags };
+    }
+    const dest = target orelse -1;
+    if (dest == file.handle) {
+        if (posix.errno(posix.system.fcntl(file.handle, posix.F.GETFD, @as(usize, 0))) != .SUCCESS)
+            return error.BadDescriptor;
+        return file;
+    }
+    const result = if (dest == -1) posix.system.dup(file.handle) else posix.system.dup2(file.handle, dest);
+    switch (posix.errno(result)) {
+        .SUCCESS => return .{ .handle = @intCast(result), .flags = file.flags },
+        .BADF => return error.BadDescriptor,
+        .MFILE => return error.ProcessFdQuotaExceeded,
+        else => return error.DuplicateFailed,
+    }
+}
+
+/// Reposition the shared open file description. DirectoryReader.seek
+/// handles the opaque positions of directory streams.
+pub fn p9seek(file: Io.File, offset: i64, whence: Whence) !i64 {
+    const origin: u32 = switch (whence) {
+        .start => 0,
+        .current => 1,
+        .end => 2,
+    };
+    if (windows) {
+        const api = struct {
+            extern "kernel32" fn SetFilePointerEx(std.os.windows.HANDLE, i64, *i64, u32) callconv(.winapi) i32;
+        };
+        var position: i64 = undefined;
+        if (api.SetFilePointerEx(file.handle, offset, &position, origin) == 0) return error.Unseekable;
+        return position;
+    }
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .linux and !builtin.link_libc and @sizeOf(posix.system.syscall_arg_t) == 4) {
+        var position: i64 = undefined;
+        if (posix.errno(posix.system.llseek(file.handle, offset, &position, origin)) != .SUCCESS)
+            return error.Unseekable;
+        return position;
+    }
+    const lseek = if (posix.lfs64_abi) posix.system.lseek64 else posix.system.lseek;
+    const position = lseek(file.handle, offset, @intCast(origin));
+    if (posix.errno(position) != .SUCCESS) return error.Unseekable;
+    return @intCast(position);
+}
+
+/// lib9/pipe.c uses a stream socket pair. Both ends can read and write.
+pub fn p9pipe() ![2]Io.File {
+    if (!fdpass.supported) return error.Unsupported;
+    var fds: [2]posix.fd_t = undefined;
+    if (posix.errno(posix.system.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds)) != .SUCCESS)
+        return error.SocketPairFailed;
+    var ends: [2]Io.File = undefined;
+    for (&ends, fds) |*end, fd| end.* = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    return ends;
+}
+
+fn stream(file: Io.File) Io.net.Stream {
+    return .{ .socket = .{ .handle = file.handle, .address = undefined } };
+}
+
+pub fn sendfd(io: Io, socket: Io.File, file: Io.File) !void {
+    if (!fdpass.supported) return error.Unsupported;
+    var byte: [1]u8 = undefined;
+    var writer = stream(socket).writer(io, &byte);
+    try fdpass.send(&writer, stream(file));
+}
+
+pub fn recvfd(io: Io, socket: Io.File) !Io.File {
+    if (!fdpass.supported) return error.Unsupported;
+    return fdpass.receive(io, stream(socket));
+}
+
 /// Read through short transfers. EOF before any data returns zero.
 pub fn readn(io: Io, file: Io.File, buf: []u8) !usize {
     var total: usize = 0;
@@ -898,4 +990,62 @@ test "Windows dirwstat changes read-only without dropping existing attributes" {
         try t.expectEqual(before.FileAttributes.HIDDEN, info.FileAttributes.HIDDEN);
         try t.expectEqual(before.FileAttributes.ARCHIVE, info.FileAttributes.ARCHIVE);
     }
+}
+
+test "p9dup shares the open file position for all p9seek origins" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try p9create(t.io, tmp.dir, "data", ORDWR, 0o600);
+    defer file.close(t.io);
+    try file.writeStreamingAll(t.io, "abcde");
+    const copy = try p9dup(file, null);
+    defer copy.close(t.io);
+    try t.expect(file.handle != copy.handle);
+    try t.expectEqual(copy.handle, (try p9dup(copy, copy.handle)).handle);
+    try t.expectEqual(2, try p9seek(copy, -3, .end));
+    try t.expectEqual(2, try p9seek(file, 0, .current));
+    try t.expectEqual(0, try p9seek(file, 0, .start));
+    try t.expectError(error.Unseekable, p9seek(file, -1, .current));
+    try t.expectEqual(2, try p9seek(copy, 2, .current));
+    var buf: [3]u8 = undefined;
+    try t.expectEqual(3, try readn(t.io, file, &buf));
+    try t.expectEqualStrings("cde", &buf);
+    try t.expectEqual(5, try p9seek(copy, 0, .current));
+    try t.expectEqual(0x100000001, try p9seek(file, 0x100000001, .start));
+    try t.expectEqual(0x100000001, try p9seek(copy, 0, .current));
+}
+
+test "two-way p9pipe passes a descriptor and targeted p9dup replaces the sender" {
+    if (!fdpass.supported) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try p9create(t.io, tmp.dir, "data", ORDWR, 0o600);
+    defer file.close(t.io);
+    try file.writeStreamingAll(t.io, "abcde");
+    const ends = try p9pipe();
+    defer for (ends) |end| end.close(t.io);
+    try ends[0].writeStreamingAll(t.io, "ab");
+    try ends[0].writeStreamingAll(t.io, "cd");
+    var buf: [4]u8 = undefined;
+    try t.expectEqual(4, try readn(t.io, ends[1], &buf));
+    try t.expectEqualStrings("abcd", &buf);
+    try ends[1].writeStreamingAll(t.io, "z");
+    try t.expectEqual(1, try readn(t.io, ends[0], buf[0..1]));
+    try t.expectEqual('z', buf[0]);
+    try t.expectError(error.Unseekable, p9seek(ends[1], 0, .current));
+    const copy = try p9dup(file, -1);
+    defer copy.close(t.io);
+    _ = try p9seek(file, 2, .start);
+    try sendfd(t.io, ends[0], file);
+    const received = try recvfd(t.io, ends[1]);
+    defer received.close(t.io);
+    try t.expectEqual(3, try readn(t.io, received, buf[0..3]));
+    try t.expectEqualStrings("cde", buf[0..3]);
+    try t.expectEqual(5, try p9seek(copy, 0, .current));
+    const replacement = try p9dup(file, ends[0].handle);
+    try t.expectEqual(ends[0].handle, replacement.handle);
+    try t.expectEqual(5, try p9seek(replacement, 0, .current));
+    try t.expectError(error.UnexpectedEof, recvfd(t.io, ends[1]));
 }
