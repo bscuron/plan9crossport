@@ -603,6 +603,8 @@ const Builder = struct {
     doc: *Docinfo,
     a: std.mem.Allocator,
     last: ?*Item = null,
+    before_last: ?*Item = null,
+    can_unlink_last: bool = false,
 
     anchor: usize = 0,
 
@@ -639,6 +641,8 @@ const Builder = struct {
         }
         if (b.skipping) return item;
         if (b.last) |prev| prev.next = item else b.first = item;
+        b.before_last = b.last;
+        b.can_unlink_last = true;
         b.last = item;
         b.state &= IFwrap | IFcjust | IFrjust | IFindentmask | IFhangmask;
         return item;
@@ -744,7 +748,17 @@ const Builder = struct {
         b.state |= IFbrk;
         if (b.last) |item| {
             if (space) b.state |= IFbrksp;
-            if (!b.literal and item.data == .text) item.data.text.s = std.mem.trimEnd(u8, item.data.text.s, " ");
+            if (!b.literal and item.data == .text) {
+                const trimmed = std.mem.trimEnd(u8, item.data.text.s, " \t\n\r");
+                if (trimmed.len == 0 and b.can_unlink_last) {
+                    // addbrk only remembers one predecessor. A second
+                    // break can trim it, but cannot unlink another node.
+                    if (b.before_last) |prev| prev.next = null else b.first = null;
+                    b.last = b.before_last;
+                    b.before_last = null;
+                    b.can_unlink_last = false;
+                } else item.data.text.s = trimmed;
+            }
         }
     }
 
@@ -779,8 +793,11 @@ const Builder = struct {
 
     fn formattedBlock(b: *Builder, tok: Token, level: ?u8) void {
         const open = tok.kind == .start;
-        b.block(tok.is("p") or level != null);
+        b.block(tok.is("p"));
         if (level) |h| {
+            // build.c first applies the ordinary block break, then
+            // adds the heading's spacing and float clearance.
+            b.lineBreak(true);
             b.header_bold = false;
             b.state |= IFcleft | IFcright;
             if (open) {
@@ -795,17 +812,13 @@ const Builder = struct {
             const inherited = b.justify.top() orelse .left;
             b.justify.push(if (tok.is("center")) .center else alignment(tok, inherited));
             b.in_paragraph = tok.is("p");
+            if (b.in_paragraph or level != null) b.skip_white = true;
         } else if (!tok.is("p")) b.justify.pop();
         b.updateJustification();
     }
 
     fn textItem(b: *Builder, s: Str) !void {
         if (s.len == 0) return;
-        if (!b.literal and std.mem.eql(u8, s, " ")) {
-            if (b.last) |item| {
-                if (item.data == .text and std.mem.endsWith(u8, item.data.text.s, " ")) return;
-            }
-        }
         _ = try b.add(b.textData(s));
     }
 
@@ -880,9 +893,9 @@ const Builder = struct {
     fn text(b: *Builder, input: Str) !void {
         var s = input;
         if (b.skip_white) {
-            const trimmed = std.mem.trimStart(u8, s, white);
+            const trimmed = std.mem.trimStart(u8, s, " \t\n\r");
             if (trimmed.len == 0) return;
-            if (trimmed.len != s.len) s = std.mem.trimEnd(u8, trimmed, white);
+            if (trimmed.len != s.len) s = std.mem.trimEnd(u8, trimmed, " \t\n\r");
             b.skip_white = false;
         }
         if (b.literal) return b.literalText(s);
@@ -2121,4 +2134,48 @@ test "libhtml only strike and u change line decoration" {
         it = it.?.next;
     }
     try t.expect(it == null);
+}
+
+test "libhtml block breaks trim or unlink one trailing blank text item" {
+    const t = std.testing;
+    const paragraph = IFwrap | IFbrk | IFbrksp;
+    const title = paragraph | IFcleft | IFcright;
+    for ([_]struct { Str, []const Str, u32 }{
+        .{ "x <b> </b>z", &.{ "x ", " ", "z" }, IFwrap },
+        .{ "x <b> </b><p>y", &.{ "x ", "y" }, paragraph },
+        .{ "x <b> </b><h1>y", &.{ "x", "y" }, title },
+        .{ "x<b> </b><br>y", &.{ "x", "y" }, IFwrap | IFbrk },
+        .{ "x<b> </b><b> </b><p>y", &.{ "x", " ", "y" }, paragraph },
+        .{ "x <b> </b><b> </b><h1>y", &.{ "x ", "", "y" }, title },
+        .{ "<pre>   </pre><p>foo", &.{"foo"}, paragraph },
+    }) |case| {
+        var doc = try parsehtml(t.allocator, case[0], "", .utf8);
+        defer doc.deinit();
+        var it = doc.items;
+        for (case[1]) |expected| {
+            try t.expectEqualStrings(expected, it.?.data.text.s);
+            if (it.?.next == null) try t.expectEqual(case[2], it.?.state);
+            it = it.?.next;
+        }
+        try t.expect(it == null);
+    }
+}
+
+test "libhtml paragraphs and headings skip whitespace until the first inline content" {
+    const t = std.testing;
+    for ([_][2]Str{
+        .{ "x<p>  y  <b>z", "y" },
+        .{ "x<h2>  y  <b>z", "y" },
+        .{ "x<p><b> </b>  y  <i>z", "y" },
+        .{ "x<p>y   <b>z", "y " },
+        .{ "x<p><img src=a> y <b>z", " y " },
+        .{ "x<p><img align=left src=a> y <b>z", "y" },
+    }) |case| {
+        var doc = try parsehtml(t.allocator, case[0], "", .utf8);
+        defer doc.deinit();
+        var item = doc.items.?.next.?;
+        if (item.data != .text) item = item.next.?;
+        try t.expectEqualStrings(case[1], item.data.text.s);
+        try t.expectEqualStrings("z", item.next.?.data.text.s);
+    }
 }
