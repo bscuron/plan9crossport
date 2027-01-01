@@ -14,6 +14,7 @@ const Context = struct {
     tex: bool = false,
     pen: i32 = 9,
     variables: layout.Variables = .{},
+    previous: layout.Previous = .{},
     macros: @import("pic/expand.zig").Definitions = .{},
     fn diagnose(c: *Context, file: Str, line: usize, rest: ?Str, err: ?anyerror, comptime fmt: Str, args: anytype) !void {
         try c.out.flush();
@@ -81,8 +82,9 @@ const Context = struct {
             const expanded = try c.macros.expand(c.io, c.a, body[0..count], 0);
             var l = layout.Lexer{ .rest = expanded };
             const directives = !c.svg and !c.tex;
-            var drawing = layout.Layout{ .a = c.a, .vars = &c.variables, .io = c.io, .out = c.out, .source_trace = if (directives) &trace else null, .expanded = expanded };
+            var drawing = layout.Layout{ .previous = c.previous, .a = c.a, .vars = &c.variables, .io = c.io, .out = c.out, .source_trace = if (directives) &trace else null, .expanded = expanded };
             try drawing.parse(&l, 0);
+            c.previous = drawing.previous;
             if (directives) try trace.emit(c.out, expanded.len);
             if (trace.failure) |failure| {
                 var offset = expanded.len;
