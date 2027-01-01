@@ -251,6 +251,101 @@ fn addresses(a: Alloc, w: *Io.Writer, label: Str, items: anytype, aliases: *cons
     for (items) |item| try recipients.add(a, w, item, 0);
     try w.writeByte('\n');
 }
+// Unlike command-line lists, expandline keeps duplicate targets. Only
+// the first takes the place of the original address in its display name.
+const HeaderExpansion = struct {
+    aliases: *const Aliases,
+    writer: *Io.Writer,
+    suffix: ?Str,
+    // Bound the output of branching cycles, which double on every round.
+    remaining: usize = 1 << 20,
+
+    fn append(e: *HeaderExpansion, name: Str, depth: u8) !void {
+        if (depth < 32) {
+            if (e.aliases.map.get(name)) |targets| {
+                for (targets) |target| try e.append(target, depth + 1);
+                return;
+            }
+        }
+        if (e.remaining == 0) return error.TooManyRecipients;
+        e.remaining -= 1;
+        if (depth != 0) try validate(name);
+        if (e.suffix) |suffix| {
+            try e.writer.writeAll(name);
+            try e.writer.writeAll(suffix);
+            e.suffix = null;
+        } else try e.writer.print(", {s}", .{name});
+    }
+};
+
+// Track the last word of each mailbox as in get822token. Keep surrounding
+// whitespace, comments, quoting and folds byte-for-byte. Bcc is parsed
+// with a null writer so its addresses never enter the draft.
+fn recipientHeader(w: ?*Io.Writer, aliases: *const Aliases, line: Str, prefix_len: usize) !void {
+    var start: usize = 0;
+    var i = prefix_len;
+    while (true) {
+        var words: usize = 0;
+        var left = i;
+        var right = i;
+        var angle = false;
+        var closed = false;
+        while (i < line.len and line[i] != ',') {
+            switch (line[i]) {
+                ' ', '\t', '\r', '\n' => i += 1,
+                '(' => {
+                    i += 1;
+                    while (i < line.len and line[i] != ')') : (i += 1) {
+                        if (line[i] == '\\') i += 1;
+                    }
+                    if (i >= line.len) return error.InvalidAddress;
+                    i += 1;
+                },
+                '<' => {
+                    if (closed) return error.InvalidAddress;
+                    angle = true;
+                    words = 1;
+                    i += 1;
+                    left = i;
+                    right = i;
+                },
+                '>' => {
+                    if (!angle) return error.InvalidAddress;
+                    angle = false;
+                    closed = true;
+                    i += 1;
+                },
+                else => {
+                    if (closed or (angle and right != left)) return error.InvalidAddress;
+                    if (!angle) words += 1;
+                    left = i;
+                    var quoted = false;
+                    while (i < line.len) : (i += 1) {
+                        const c = line[i];
+                        if (!quoted and std.mem.findScalar(u8, " \t\r\n<>,", c) != null) break;
+                        if (c == '"') quoted = !quoted;
+                        if (c == '\\') {
+                            i += 1;
+                            if (i == line.len) return error.InvalidAddress;
+                        }
+                    }
+                    right = i;
+                },
+            }
+        }
+        if (angle or words != 1) return error.InvalidAddress;
+        if (w) |writer| {
+            try writer.writeAll(line[start..left]);
+            var expansion = HeaderExpansion{ .aliases = aliases, .writer = writer, .suffix = line[right..i] };
+            try expansion.append(line[left..right], 0);
+        }
+        if (i == line.len) break;
+        start = i;
+        i += 1;
+    }
+    if (w) |writer| try writer.writeByte('\n');
+}
+
 // mksubject uses a 1024-byte C string, reserving the last byte for NUL.
 // Only subjects read from the draft use this encoding. -s is literal.
 fn subjectHeader(w: *Io.Writer, line: Str) !void {
@@ -282,7 +377,7 @@ const Headers = struct {
 
 // Drafts can begin with prose containing a colon. The user's standard
 // headers instead accept any field name and copy Subject verbatim.
-fn readHeaders(w: *Io.Writer, input: Str, mode: enum { draft, recipients, standard }, h: *Headers) !Str {
+fn readHeaders(w: *Io.Writer, input: Str, mode: enum { draft, recipients, standard }, h: *Headers, aliases: *const Aliases) !Str {
     var body = input;
     const limit = @import("bio.zig").buffer_size;
     while (std.mem.findScalar(u8, body, '\n')) |end| {
@@ -300,14 +395,15 @@ fn readHeaders(w: *Io.Writer, input: Str, mode: enum { draft, recipients, standa
         }
         const line = body[0 .. n - 1];
         body = body[n..];
-        if (eq(prefix, "to:") or eq(prefix, "cc:") or eq(prefix, "bcc:")) {
-            if (std.mem.trim(u8, line[prefix.len..], " \t\r\n").len != 0) h.recipient = true;
-            if (mode == .recipients and eq(prefix, "bcc:")) continue;
-        }
         if (eq(prefix, "from:")) h.from = true;
         if (eq(prefix, "date:")) h.date = true;
         if (eq(prefix, "to:")) h.to = true;
         if (eq(prefix, "cc:")) h.cc = true;
+        if (mode == .recipients and (eq(prefix, "to:") or eq(prefix, "cc:") or eq(prefix, "bcc:"))) {
+            try recipientHeader(if (eq(prefix, "bcc:")) null else w, aliases, line, prefix.len);
+            h.recipient = true;
+            continue;
+        }
         if (eq(prefix, "subject:")) {
             h.subject = true;
             if (mode == .standard) try w.writeAll(line) else try subjectHeader(w, line);
@@ -327,18 +423,18 @@ const Draft = struct {
     header_addresses: bool = false,
     no_input: bool = false,
     fn write(d: *Draft, io: Io, a: Alloc, recipients: Args, input: Str, w: *Io.Writer) !void {
+        const aliases: Aliases = if (d.mail) |mail| try Aliases.load(mail, io, a) else .{};
         var h: Headers = .{};
-        const body = try readHeaders(w, input, if (d.header_addresses) .recipients else .draft, &h);
+        const body = try readHeaders(w, input, if (d.header_addresses) .recipients else .draft, &h, &aliases);
         if (d.header_addresses and !h.recipient) return error.NoRecipients;
         if (!d.no_input) {
-            if (d.mail) |mail| _ = try readHeaders(w, try mail.headers(io, a, d.from), .standard, &h);
+            if (d.mail) |mail| _ = try readHeaders(w, try mail.headers(io, a, d.from), .standard, &h, &aliases);
         }
         if (!h.date) {
             try w.writeAll("Date: ");
             try @import("calendar.zig").mailDate(io, Io.Timestamp.now(io, .real).toSeconds(), w);
         }
         if (!h.from) try w.print("From: {s}\n", .{d.from});
-        const aliases: Aliases = if (d.mail != null and !d.header_addresses) try Aliases.load(d.mail.?, io, a) else .{};
         if (!h.to) try addresses(a, w, "To", recipients, &aliases);
         if (!h.cc and !d.header_addresses) try addresses(a, w, "CC", d.cc.items, &aliases);
         if (!h.subject) if (d.subject) |title| try w.print("Subject: {s}\n", .{title});
@@ -627,4 +723,27 @@ test "marshal expands the login's personal names recursively before To and CC fo
     try d.cc.append(a, "team");
     try d.write(t.io, a, &.{ "team", "Person", "person", "pair", "one", "branch" }, "Date: fixed\n", &w.writer);
     try t.expectEqualStrings("Date: fixed\nFrom: author\nTo: First, Second, Person, A B, C D, three, branch\nCC: First, Second\nMIME-Version: 1.0\n", w.written());
+    w.clearRetainingCapacity();
+    d.header_addresses = true;
+    try d.write(t.io, a, &.{}, "To: Name <team>\nBcc: pair\nDate: fixed\n", &w.writer);
+    try t.expectEqualStrings("To: Name <First>, First, Second\nDate: fixed\nFrom: author\nMIME-Version: 1.0\n", w.written());
+}
+
+test "marshal -8 expands each mailbox in place, preserving comments and duplicate targets" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var aliases: Aliases = .{};
+    try aliases.map.put(a, "team", &.{ "person", "Second" });
+    try aliases.map.put(a, "person", &.{ "First", "First" });
+    var w = Io.Writer.Allocating.init(a);
+    var h: Headers = .{};
+    const body = try readHeaders(&w.writer, "To: \"Family, first\" <team> (x),\n\tperson (comment)\nCC: < team >, team(x)\nBcc: person\n\nbody", .recipients, &h, &aliases);
+    try t.expectEqualStrings("To: \"Family, first\" <First> (x), First, Second,\n\tFirst (comment), First\nCC: < First >, First, Second, team(x)\n", w.written());
+    try t.expectEqualStrings("\nbody", body);
+    try t.expect(h.to and h.cc and h.recipient);
+    for ([_]Str{ "To: team,\n", "Cc: a b\n", "Bcc: (only comment)\n", "To: <a b>\n", "To: <invalid\n", "To: team (unclosed\n", "Bcc: x\\\n" }) |bad| {
+        try t.expectError(error.InvalidAddress, readHeaders(&w.writer, bad, .recipients, &h, &aliases));
+    }
 }
