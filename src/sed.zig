@@ -259,21 +259,42 @@ const Program = struct {
         cmd.file = writer;
     }
 
+    fn parseFile(p: *Program, path: Str) !void {
+        const file = Io.Dir.cwd().openFile(p.io, path, .{}) catch |err| {
+            // Bopen accepts a directory and Bgetrune then returns EOF.
+            if (err == error.IsDir) return;
+            std.debug.print("sed: Cannot open pattern-file: {f}\n\n", .{utf.fmtString(path)});
+            return error.CannotOpenScript;
+        };
+        defer file.close(p.io);
+        var buf: [8192]u8 = undefined;
+        var reader = file.readerStreaming(p.io, &buf);
+        try p.parse(&reader.interface, true);
+    }
+
+    fn parseArg(p: *Program, source: Str) !void {
+        var reader = Io.Reader.fixed(source);
+        try p.parse(&reader, false);
+    }
+
+    fn scriptRune(reader: *Io.Reader, file: bool) ?utf.Rune {
+        // Bgetrune waits for a full rune. argv uses chartorune.
+        if (file) return utf.read(reader) catch null;
+        const r = utf.decode(reader.buffered()) orelse return null;
+        reader.toss(r.width);
+        return r;
+    }
+
     // rline ends at an unescaped newline. Only command-line scripts
     // receive a synthetic final newline, which may itself be escaped.
-    fn parse(p: *Program, source: Str, file: bool) !void {
-        var rest = source;
-        while (rest.len != 0) {
+    fn parse(p: *Program, reader: *Io.Reader, file: bool) !void {
+        while (true) {
             // rline stores through lbend inclusively. Keep consuming
             // escaped newlines even past the buffer or the first NUL.
             var left: usize = line_size + 1;
             var escaped = false;
             var line: Bytes = .empty;
-            while (rest.len != 0) {
-                // Bgetrune waits for a full rune. argv uses chartorune.
-                if (file and rest.len < utf.required(rest[0])) return;
-                const r = utf.decode(rest).?;
-                rest = rest[r.width..];
+            while (scriptRune(reader, file)) |r| {
                 if (!escaped and r.value == '\n') break;
                 escaped = !escaped and r.value == '\\';
                 if (r.value == 0) left = 0;
@@ -282,7 +303,10 @@ const Program = struct {
                 var bytes: [4]u8 = undefined;
                 const width = utf.runetochar(&bytes, r.value);
                 try line.appendSlice(p.a, bytes[0..width]);
-            } else if (file or escaped) return;
+            } else {
+                if (!file and !escaped) try p.parseLine(line.items);
+                return;
+            }
             try p.parseLine(line.items);
         }
     }
@@ -343,7 +367,7 @@ const Program = struct {
 
     fn diagnose(p: *Program, err: anyerror) !u8 {
         const msg: Str = switch (err) {
-            error.CannotCreate => return 1,
+            error.CannotCreate, error.CannotOpenScript => return 1,
             error.MissingPattern => "missing pattern",
             error.MissingPatternFile => "no pattern-file",
             error.NoAddressExpression => "First RE may not be null",
@@ -749,31 +773,37 @@ pub fn run(io: Io, gpa: Allocator, argv: Args, out: *Io.Writer) !u8 {
         const arg = args[0];
         args = args[1..];
         if (std.mem.eql(u8, arg, "--")) break;
-        for (arg[1..], 2..) |flag, next| switch (flag) {
-            'g' => p.global = true,
-            'n' => p.quiet = true,
-            'l' => p.flush = true,
-            'e', 'f' => {
-                if (args.len == 0) return p.diagnose(if (flag == 'f') error.MissingPatternFile else error.MissingPattern);
-                const value = if (next < arg.len) arg[next..] else blk: {
-                    const v = args[0];
-                    args = args[1..];
-                    break :blk v;
-                };
-                const src = if (flag == 'f') Io.Dir.cwd().readFileAlloc(io, value, a, .unlimited) catch {
-                    std.debug.print("sed: Cannot open pattern-file: {s}\n\n", .{value});
-                    return 1;
-                } else value;
-                p.parse(src, flag == 'f') catch |err| return p.diagnose(err);
-                script = true;
-                break;
-            },
-            else => std.debug.print("sed: Unknown flag: {c}\n", .{flag}),
-        };
+        var flags: Str = arg[1..];
+        while (utf.decode(flags)) |r| {
+            flags = flags[r.width..];
+            const flag = r.value;
+            switch (flag) {
+                'g' => p.global = true,
+                'n' => p.quiet = true,
+                'l' => p.flush = true,
+                'e', 'f' => {
+                    if (args.len == 0) return p.diagnose(if (flag == 'f') error.MissingPatternFile else error.MissingPattern);
+                    const value = if (flags.len != 0) flags else blk: {
+                        const v = args[0];
+                        args = args[1..];
+                        break :blk v;
+                    };
+                    const result = if (flag == 'f') p.parseFile(value) else p.parseArg(value);
+                    result catch |err| return p.diagnose(err);
+                    script = true;
+                    break;
+                },
+                else => {
+                    // lib9 %c takes the low byte, omitting an incomplete UTF lead.
+                    const c: u8 = @truncate(flag);
+                    if (c < 128) std.debug.print("sed: Unknown flag: {c}\n", .{c}) else std.debug.print("sed: Unknown flag: \n", .{});
+                },
+            }
+        }
     }
     if (!script) {
         if (args.len == 0) return p.diagnose(error.MissingPattern);
-        p.parse(args[0], false) catch |err| return p.diagnose(err);
+        p.parseArg(args[0]) catch |err| return p.diagnose(err);
         args = args[1..];
     }
     p.resolve() catch |err| return p.diagnose(err);
@@ -794,7 +824,7 @@ test "sed ranges, branches, backreferences and transliteration" {
     defer arena.deinit();
     var p = Program{ .io = std.testing.io, .a = arena.allocator(), .gpa = a };
     defer p.deinit();
-    try p.parse("1,3{ s/(a+)(b)/\\2-\\1/g; t done\nd\n}\n:done\ny/b/B/", false);
+    try p.parseArg("1,3{ s/(a+)(b)/\\2-\\1/g; t done\nd\n}\n:done\ny/b/B/");
     try p.resolve();
     try std.testing.expectEqual(4, p.code.items[2].target);
     var buf: [128]u8 = undefined;

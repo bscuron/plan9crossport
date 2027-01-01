@@ -206,3 +206,34 @@ with tempfile.TemporaryDirectory() as tmp:
                 if child.poll() is None:
                     child.kill()
                     child.wait()
+
+    # ARGBEGIN consumes one rune per option, even in a group. lib9 %c
+    # displays only a complete single-byte character for unknown flags.
+    for flag in ("-λn", "-日", "-😀", "-š", "-🐈", "-λnp"):
+        check(flag, "p")
+    check("-λnep", "extra")
+    # The script reader may need another buffer in the middle of a rune
+    # or between the backslash and newline of a continued command.
+    for head, tail in ((b"s/a/", "🐈/p\n"), (b"a", "\\\ncontinued\n"), (b"i", "\\\nλ\n")):
+        prefix = b"#" + b"." * (8191 - len(head) - 2) + b"\n"
+        pattern.write_bytes(prefix + head + tail.encode())
+        check("-n", "-f", "script")
+    check("-f", ".")
+    check("-f", ".", "-e", "p")
+    if os.name == "posix":
+        check("-f", b"missing\xff")
+        check("-f", b"bad\xffname")
+        # A syntax error on the first logical line must be diagnosed
+        # without waiting for the writer of a pattern file to close it.
+        fifo = Path(tmp) / "stream"
+        os.mkfifo(fifo)
+        for cmd in ((reference,), (nine, "sed"), (nine.with_name("sed"),)):
+            fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+            try:
+                os.write(fd, b"p\n?\n")
+                result = subprocess.run([*cmd, "-f", "stream"], cwd=tmp, input=b"",
+                                        capture_output=True, timeout=5)
+                assert (result.returncode, result.stdout, result.stderr) == (
+                    1, b"", b"sed: Unrecognized command: ?\n"), cmd
+            finally:
+                os.close(fd)
