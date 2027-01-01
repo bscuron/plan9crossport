@@ -107,31 +107,33 @@ const RowLayout = struct {
         return .{ .start = start, .stride = stride, .count = try std.math.mul(usize, stride, @intCast(draw.Dy(r))), .left = @as(u8, 255) >> left, .right = @as(u8, 255) << right };
     }
 
+    fn scanline(rows: RowLayout, im: Image, y: usize) struct { []u8, ?*u8 } {
+        const offset = rows.start + y * im.stride;
+        const width = @min(rows.stride, im.stride - rows.start % im.stride);
+        const pad = if (width < rows.stride) &im.padding[offset / im.stride] else null;
+        return .{ im.data[offset..][0..width], pad };
+    }
+
     fn transfer(rows: RowLayout, im: Image, data: anytype, comptime mode: enum { read, load, replace }) !usize {
         if (data.len < rows.count) return error.EndOfStream;
-        const first = rows.start / im.stride;
-        const width = @min(rows.stride, im.stride - rows.start % im.stride);
-        const padded = width < rows.stride;
-        var pos: usize = 0;
-        var offset = rows.start;
-        while (pos < rows.count) : (pos += rows.stride) {
-            const row = im.data[offset..][0..width];
-            const bytes = data[pos..][0..rows.stride];
-            const tail = if (padded) &im.padding[first + pos / rows.stride] else &row[width - 1];
+        for (0..rows.count / rows.stride) |y| {
+            const row, const pad = rows.scanline(im, y);
+            const width = row.len;
+            const bytes = data[y * rows.stride ..][0..rows.stride];
+            const tail = pad orelse &row[width - 1];
             if (mode == .read) {
                 @memmove(bytes[0..width], row);
-                if (padded) bytes[width] = tail.*;
+                if (pad) |ptr| bytes[width] = ptr.*;
             } else {
                 const before = row[0];
                 const after = tail.*;
                 @memmove(row, bytes[0..width]);
-                if (padded) tail.* = bytes[width];
+                if (pad) |ptr| ptr.* = bytes[width];
                 if (mode == .load) {
                     row[0] ^= (row[0] ^ before) & ~rows.left;
                     tail.* ^= (tail.* ^ after) & ~rows.right;
                 }
             }
-            offset += im.stride;
         }
         return rows.count;
     }
@@ -146,13 +148,7 @@ pub fn loadmemimage(im: Image, r: R, data: []const u8) !usize {
 }
 
 pub fn cloadmemimage(im: Image, r: R, data: []const u8) !usize {
-    const rows = try RowLayout.init(im, r);
-    const decoded = try im.a.alloc(u8, rows.count);
-    defer im.a.free(decoded);
-    const consumed = try unpack(decoded, rows.stride, data, false);
-    // cload.c writes whole bytes, including neighboring edge bits.
-    _ = try rows.transfer(im, decoded, .replace);
-    return consumed;
+    return decodeBlock(im, r, data, false);
 }
 
 fn spread(v: u32, bits: u8) u32 {
@@ -278,7 +274,7 @@ pub fn readWithDiagnostic(a: Alloc, in: *Io.Reader, d: *ReadDiagnostic) !Image {
     };
     errdefer im.deinit();
     const stride = draw.bytesperline(r, im.depth);
-    if (stride == im.stride) {
+    if (compressed or stride == im.stride) {
         try readPixels(a, in, d, im, compressed, legacy);
     } else {
         var wire = try paddedRows(im, stride);
@@ -328,6 +324,7 @@ fn readPixels(a: Alloc, in: *Io.Reader, d: *ReadDiagnostic, im: Image, compresse
         }
         return;
     }
+    const limit = @max(6000, draw.bytesperline(r, im.depth) * 2);
     var y = r.min.y;
     while (y < r.max.y) {
         var block: [24]u8 = undefined;
@@ -341,7 +338,7 @@ fn readPixels(a: Alloc, in: *Io.Reader, d: *ReadDiagnostic, im: Image, compresse
             d.set("readimage: bad maxy {d}", .{end});
             return error.InvalidBlock;
         }
-        if (count <= 0 or count > @max(6000, im.stride * 2)) {
+        if (count <= 0 or count > limit) {
             d.set("readimage: bad count {d}", .{count});
             return error.InvalidBlock;
         }
@@ -351,40 +348,70 @@ fn readPixels(a: Alloc, in: *Io.Reader, d: *ReadDiagnostic, im: Image, compresse
             d.set("readmemimage: short read", .{});
             return err;
         };
-        const offset = @as(usize, @intCast(y - r.min.y)) * im.stride;
-        const len = @as(usize, @intCast(end - y)) * im.stride;
-        _ = try unpack(im.data[offset..][0..len], im.stride, data, legacy);
+        // cread.c checks the file read but ignores cloadmemimage's
+        // return value. Keep the decoded prefix and resume at the next
+        // declared block after an incomplete or overlong command.
+        _ = decodeBlock(im, draw.Rect(r.min.x, y, r.max.x, end), data, legacy) catch |err| switch (err) {
+            error.ShortBlock, error.ScanlineOverrun => 0,
+            else => return err,
+        };
         y = end;
     }
 }
 
-pub fn unpack(dest: []u8, stride: usize, src: []const u8, legacy: bool) !usize {
-    var pos: usize = 0;
-    var i: usize = 0;
-    while (pos < dest.len) {
-        if (i == src.len) return error.ShortBlock;
-        const code = src[i];
-        i += 1;
-        const count: usize = if (code >= 128) code - 127 else (code >> 2) + 3;
-        if (count > stride - pos % stride) return error.ScanlineOverrun;
-        if (code >= 128) {
-            if (count > src.len - i) return error.ShortBlock;
-            for (src[i..][0..count]) |b| {
-                dest[pos] = if (legacy) ~b else b;
-                pos += 1;
-            }
-            i += count;
-        } else {
-            if (i == src.len) return error.ShortBlock;
-            const back = 1 + @as(usize, src[i]) + (@as(usize, code & 3) << 8);
-            i += 1;
+const BlockReader = struct {
+    data: []const u8,
+    legacy: bool,
+    consumed: usize = 0,
+    history: [1024]u8 = @splat(0),
+    next: u10 = 0,
+
+    fn take(b: *BlockReader) !u8 {
+        if (b.consumed == b.data.len) return error.ShortBlock;
+        defer b.consumed += 1;
+        return b.data[b.consumed];
+    }
+
+    // Each block owns a zeroed 1 KiB dictionary. Matches can overlap
+    // and refer to previous rows, but a command cannot span two rows.
+    fn row(b: *BlockReader, dest: []u8, padding: ?*u8) !void {
+        const width = dest.len + @as(usize, @intFromBool(padding != null));
+        var pos: usize = 0;
+        while (pos < width) {
+            const code = try b.take();
+            const count: usize = if (code >= 128) code - 127 else (code >> 2) + 3;
+            const back: u10 = if (code >= 128) 0 else (@as(u10, code & 3) << 8) | try b.take();
             for (0..count) |_| {
-                dest[pos] = if (pos < back) 0 else dest[pos - back];
+                if (pos == width) return error.ScanlineOverrun;
+                const byte = if (code < 128)
+                    b.history[b.next -% back -% 1]
+                else
+                    (try b.take()) ^ @as(u8, if (b.legacy) 0xff else 0);
+                b.history[b.next] = byte;
+                b.next +%= 1;
+                if (pos < dest.len) dest[pos] = byte else padding.?.* = byte;
                 pos += 1;
             }
         }
     }
-    return i;
+};
+
+fn decodeBlock(im: Image, r: R, data: []const u8, legacy: bool) !usize {
+    const rows = try RowLayout.init(im, r);
+    var b = BlockReader{ .data = data, .legacy = legacy };
+    for (0..rows.count / rows.stride) |y| {
+        const bytes, const pad = rows.scanline(im, y);
+        try b.row(bytes, pad);
+    }
+    return b.consumed;
+}
+
+pub fn unpack(dest: []u8, stride: usize, src: []const u8, legacy: bool) !usize {
+    if (dest.len == 0) return 0;
+    if (stride == 0 or dest.len % stride != 0) return error.InvalidStride;
+    var b = BlockReader{ .data = src, .legacy = legacy };
+    for (0..dest.len / stride) |y| try b.row(dest[y * stride ..][0..stride], null);
+    return b.consumed;
 }
 
 test "sub-byte rows use absolute x alignment and preserve neighbors" {
@@ -1514,5 +1541,99 @@ test "mempoly repeats translucent joints and preserves outer caps like libmemdra
             try mempoly(dst, path, first, last, radius, src, draw.Pt(2, 2), op);
             try std.testing.expectEqual(expected, std.hash.Crc32.hash(dst.data));
         }
+    }
+}
+
+test "compressed images retain a malformed command prefix and resume at the next block" {
+    const header = "compressed\n         k8          -5          -9          -1          -6 ";
+    const next = "         -6           8 \x84Hello\x08\x04";
+    // C creadmemimage ignores cloadmemimage's phase error, even when
+    // the overlong command filled only the first row of its block.
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ header ++ "         -8           7 \x85ABCDEF" ++ next, "ABCDEHelloHello" },
+        .{ header ++ "         -8           4 \x80x\x0c\x00" ++ next, "xxxxxHelloHello" },
+        // Initial contents of untouched bytes are unspecified in C.
+        .{ header ++ "         -8           3 \x84ab" ++ next, "ab\x00\x00\x00HelloHello" },
+    };
+    for (cases) |case| {
+        var in = Io.Reader.fixed(case[0]);
+        var im = try readmemimage(std.testing.allocator, &in);
+        defer im.deinit();
+        var bytes: [15]u8 = undefined;
+        _ = try unloadmemimage(im, im.r, &bytes);
+        try std.testing.expectEqualStrings(case[1], &bytes);
+    }
+    var short = Io.Reader.fixed(header ++ "         -8           6 \x84ab");
+    try std.testing.expectError(error.EndOfStream, readmemimage(std.testing.allocator, &short));
+}
+
+test "cloadmemimage keeps previous data beyond failed commands and resets history per block" {
+    var im = try Image.init(std.testing.allocator, draw.Rect(1, 2, 6, 4), draw.GREY8);
+    defer im.deinit();
+    @memset(im.data, '!');
+    try std.testing.expectError(error.ScanlineOverrun, cloadmemimage(im, im.r, "\x85ABCDEF"));
+    try std.testing.expectEqualStrings("ABCDE!!!!!", im.data);
+    try std.testing.expectError(error.ShortBlock, cloadmemimage(im, im.r, "\x84ab"));
+    try std.testing.expectEqualStrings("abCDE!!!!!", im.data);
+    try std.testing.expectEqual(4, try cloadmemimage(im, im.r, "\x08\x04\x08\x04X"));
+    try std.testing.expectEqualSlices(u8, &@as([10]u8, @splat(0)), im.data);
+}
+
+test "compressed mixed rows at negative coordinates match C writememimage blocks" {
+    // Encoded sizes and CRCs from the pinned libmemdraw writer. Include
+    // the trailing wire byte, 128-byte dumps, 1 KiB matches and blocks
+    // both below and above the 6000-byte minimum buffer size.
+    const cases = [_]struct { usize, i32, usize, u32 }{
+        .{ 129, 145, 10278, 0x73f5cf53 },
+        .{ 1024, 26, 10698, 0xc5e2ba1f },
+        .{ 1027, 31, 12772, 0x686f7a95 },
+        .{ 3899, 15, 19875, 0x0a4c184c },
+    };
+    const a = std.testing.allocator;
+    for (cases) |case| {
+        const width, const height, const size, const crc = case;
+        var im = try Image.init(a, draw.Rect(-@as(i32, @intCast(width)) - 7, -31, -8, height - 31), draw.GREY8);
+        defer im.deinit();
+        const bytes = try a.alloc(u8, width * @as(usize, @intCast(height)));
+        defer a.free(bytes);
+        var seed: u32 = 1;
+        for (bytes, 0..) |*byte, index| {
+            seed = seed *% 1664525 +% 1013904223;
+            const x = index % width;
+            const v: u8 = @truncate(seed >> 24);
+            byte.* = switch (index / width % 4) {
+                0 => v,
+                1 => @intCast(x % 7 + 1),
+                2 => if (x < 128) v else @intCast(x % 251),
+                else => 0,
+            };
+        }
+        _ = try loadmemimage(im, im.r, bytes);
+        var output = Io.Writer.Allocating.init(a);
+        defer output.deinit();
+        try writememimage(im, &output.writer);
+        try std.testing.expectEqual(size, output.written().len);
+        try std.testing.expectEqual(crc, std.hash.Crc32.hash(output.written()));
+        var input = Io.Reader.fixed(output.written());
+        var decoded = try readmemimage(a, &input);
+        defer decoded.deinit();
+        try std.testing.expectEqualSlices(u8, im.data, decoded.data);
+        try std.testing.expectEqualSlices(u8, im.padding, decoded.padding);
+    }
+}
+
+test "legacy compressed blocks invert only literals and start with empty history" {
+    // These old ldepth files have four encoded bytes in each row.
+    const channels = [_]u32{ draw.GREY1, draw.GREY2, draw.GREY4, draw.CMAP8 };
+    for (channels, 0..) |chan, ldepth| {
+        var buf: [160]u8 = undefined;
+        const raw = try std.fmt.bufPrint(&buf, "compressed\n{d:>11}           0         -10 {d:>11}          -7 " ++
+            "         -8           6 \x80A\x00\x00\x04\x03" ++
+            "         -7           2 \x04\x03", .{ ldepth, @as(usize, 32) >> @intCast(ldepth) });
+        var in = Io.Reader.fixed(raw);
+        var im = try readmemimage(std.testing.allocator, &in);
+        defer im.deinit();
+        try std.testing.expectEqual(chan, im.chan);
+        try std.testing.expectEqualStrings("\xbe\xbe\xbe\xbe\xbe\xbe\xbe\xbe\x00\x00\x00\x00", im.data);
     }
 }
