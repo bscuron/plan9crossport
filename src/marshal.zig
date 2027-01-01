@@ -13,17 +13,49 @@ fn eq(a: Str, b: Str) bool {
 fn validate(s: Str) !void {
     if (std.mem.findAny(u8, s, "\n\r\x00") != null) return error.InvalidHeader;
 }
-fn text(w: *Io.Writer, data: Str, stamp: bool) !void {
+fn text(w: *Io.Writer, data: Str, stamp: bool) !bool {
+    // body() handles the separator before scanning the rest for high bytes.
+    const tail = data[@min(1, data.len)..];
     if (stamp) {
-        const ascii = for (data) |c| {
+        const ascii = for (tail) |c| {
             if (!std.ascii.isAscii(c)) break false;
         } else true;
         try w.print("Content-Type: text/plain; charset=\"{s}\"\nContent-Transfer-Encoding: {s}\n", .{ if (ascii) "US-ASCII" else "UTF-8", if (ascii) "7bit" else "8bit" });
     }
     try w.writeByte('\n');
-    try w.writeAll(data);
-    if (data.len != 0 and !std.mem.endsWith(u8, data, "\n")) try w.writeByte('\n');
+    const bytes = if (data.len > 0 and (data[0] == '\n' or data[0] == 0)) tail else data;
+    try w.writeAll(bytes);
+    return bytes.len == 0 or bytes[bytes.len - 1] == '\n';
 }
+
+const display_types = [_]struct { ext: Str, kind: Str }{
+    .{ .ext = "txt", .kind = "text/plain" },
+    .{ .ext = "html", .kind = "text/html" },
+    .{ .ext = "htm", .kind = "text/html" },
+    .{ .ext = "tsv", .kind = "text/tab-separated-values" },
+    .{ .ext = "rtx", .kind = "text/richtext" },
+    .{ .ext = "txt", .kind = "message/rfc822" },
+};
+
+fn builtinType(path: Str) ?Str {
+    const dot = std.mem.findScalar(u8, path, '.') orelse return null;
+    for (display_types) |entry| if (eq(path[dot + 1 ..], entry.ext)) return entry.kind;
+    return null;
+}
+
+fn filename(w: *Io.Writer, name: Str) !void {
+    const quote = for (name) |c| {
+        if (c <= ' ' or c >= 128 or c == '"' or c == '\\') break true;
+    } else name.len == 0;
+    if (!quote) return w.writeAll(name);
+    try w.writeByte('"');
+    for (name) |c| {
+        if (c == '"' or c == '\\') try w.writeByte('\\');
+        try w.writeByte(c);
+    }
+    try w.writeByte('"');
+}
+
 // Acme Mail names refer to the local mail namespace. Continue to prefer
 // regular files for explicit attachments, as marshal's mopen does.
 const Mail = struct {
@@ -50,7 +82,7 @@ const Mail = struct {
     }
 };
 
-fn attachment(io: Io, a: Alloc, item: Attachment, mail: ?Mail, w: *Io.Writer) !void {
+fn attachment(io: Io, a: Alloc, item: Attachment, mail: ?Mail, w: *Io.Writer, last_lf: *bool) !void {
     var buf: [6100]u8 = undefined;
     var message = false;
     const data = Io.Dir.cwd().readFileAlloc(io, item.path, a, .unlimited) catch |err| blk: {
@@ -59,22 +91,21 @@ fn attachment(io: Io, a: Alloc, item: Attachment, mail: ?Mail, w: *Io.Writer) !v
         message = eq(leaf, "raw") or eq(leaf, "rawunix");
         break :blk try mail.?.read(io, a, item.path);
     };
-    const kind = item.kind orelse if (message) @as(Str, "message/rfc822") else try @import("file.zig").mimeType(io, item.path, data, &buf);
+    const kind = item.kind orelse if (message) @as(Str, "message/rfc822") else builtinType(item.path) orelse try @import("file.zig").mimeType(io, item.path, data, &buf);
     if (eq(kind, "mime")) return w.writeAll(data);
     if (!eq(kind, "text/plain")) try w.print("Content-Type: {s}\n", .{kind});
     if (item.show) try w.writeAll("Content-Disposition: inline\n") else {
-        try w.writeAll("Content-Disposition: attachment; filename=\"");
-        for (std.fs.path.basename(item.path)) |c| {
-            if (c == '"' or c == '\\') try w.writeByte('\\');
-            try w.writeByte(c);
-        }
-        try w.writeAll("\"\n");
+        try w.writeAll("Content-Disposition: attachment; filename=");
+        try filename(w, std.fs.path.basename(item.path));
+        try w.writeByte('\n');
     }
-    if (std.mem.startsWith(u8, kind, "text/")) return text(w, data, eq(kind, "text/plain"));
-    if (eq(kind, "message/rfc822")) {
-        const bytes = if (std.mem.startsWith(u8, data, "From ")) data[(std.mem.findScalar(u8, data, '\n') orelse return error.InvalidMessage) + 1 ..] else data;
-        return text(w, bytes, false);
+    for (display_types) |entry| {
+        if (!std.mem.startsWith(u8, kind, entry.kind)) continue;
+        const bytes = if (eq(kind, "message/rfc822") and std.mem.startsWith(u8, data, "From ")) data[(std.mem.findScalar(u8, data, '\n') orelse return error.InvalidMessage) + 1 ..] else data;
+        last_lf.* = try text(w, bytes, eq(kind, "text/plain"));
+        return;
     }
+    last_lf.* = true;
     try w.writeAll("Content-Transfer-Encoding: base64\n\n");
     var chunks = std.mem.window(u8, data, 54, 54);
     while (chunks.next()) |part| {
@@ -199,17 +230,21 @@ const Draft = struct {
         io.random(&random);
         const boundary = try std.fmt.allocPrint(a, "upas-{x}", .{random});
         if (d.attachments.items.len > 0) try w.print("Content-Type: multipart/mixed;\n\tboundary=\"{s}\"\n\nThis is a multi-part message in MIME format.\n--{s}\nContent-Disposition: inline\n", .{ boundary, boundary });
+        var last_lf = false;
         if (d.no_input) {
             try w.writeByte('\n');
         } else if (h.body.len != 0) {
-            const body = if (h.body[0] == '\n') h.body[1..] else h.body;
-            try text(w, body, true);
+            last_lf = try text(w, h.body, true);
         }
         for (d.attachments.items) |item| {
+            if (!last_lf) try w.writeByte('\n');
             try w.print("--{s}\n", .{boundary});
-            try attachment(io, a, item, d.mail, w);
+            try attachment(io, a, item, d.mail, w, &last_lf);
         }
-        if (d.attachments.items.len > 0) try w.print("--{s}--\n", .{boundary});
+        if (d.attachments.items.len > 0) {
+            if (!last_lf) try w.writeByte('\n');
+            try w.print("--{s}--\n", .{boundary});
+        }
     }
 };
 pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, argv: Args, out: *Io.Writer) !u8 {
@@ -312,4 +347,48 @@ test "marshal preserves literal ASCII and command line subjects and bounds encod
     const long: [1200]u8 = @splat('x');
     try subjectHeader(&w.writer, "Subject: é" ++ long);
     try t.expectEqual(1023, w.written().len);
+}
+
+test "marshal chooses built-in extensions and quotes attachment names like %Z" {
+    const t = std.testing;
+    try t.expectEqualStrings("text/plain", builtinType("notes.txt").?);
+    try t.expectEqualStrings("text/html", builtinType("sub/page.htm").?);
+    try t.expectEqualStrings("text/tab-separated-values", builtinType("data.tsv").?);
+    try t.expect(builtinType("a.b.tsv") == null);
+    var w = Io.Writer.Allocating.init(t.allocator);
+    defer w.deinit();
+    try filename(&w.writer, "basic.txt");
+    try t.expectEqualStrings("basic.txt", w.written());
+    w.clearRetainingCapacity();
+    try filename(&w.writer, "a\"b\\c");
+    try t.expectEqualStrings("\"a\\\"b\\\\c\"", w.written());
+    w.clearRetainingCapacity();
+    try filename(&w.writer, "Café");
+    try t.expectEqualStrings("\"Café\"", w.written());
+}
+
+test "marshal uses body separators and base64 for non-display text attachments" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = Io.Writer.Allocating.init(a);
+    var d = Draft{ .from = "author" };
+    try d.write(t.io, a, &.{"reader"}, "Date: fixed\n\nbody", &w.writer);
+    try t.expect(std.mem.endsWith(u8, w.written(), "\n\nbody"));
+    w.clearRetainingCapacity();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "event", .data = "\nabc" });
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "event" });
+    try d.attachments.append(a, .{ .path = path, .kind = "text/plain", .show = true });
+    try d.attachments.append(a, .{ .path = path, .kind = "text/calendar", .show = false });
+    d.no_input = true;
+    try d.write(t.io, a, &.{"reader"}, "Date: fixed\n", &w.writer);
+    var parts = std.mem.splitSequence(u8, w.written(), "--upas-");
+    _ = parts.next();
+    try t.expect(std.mem.endsWith(u8, parts.next().?, "\nContent-Disposition: inline\n\n\n"));
+    try t.expect(std.mem.endsWith(u8, parts.next().?, "\nContent-Disposition: inline\nContent-Type: text/plain; charset=\"US-ASCII\"\nContent-Transfer-Encoding: 7bit\n\nabc\n"));
+    try t.expect(std.mem.endsWith(u8, parts.next().?, "\nContent-Type: text/calendar\nContent-Disposition: attachment; filename=event\nContent-Transfer-Encoding: base64\n\nCmFiYw==\n"));
+    try t.expect(std.mem.endsWith(u8, parts.next().?, "--\n"));
 }
