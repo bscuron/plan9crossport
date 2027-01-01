@@ -1,6 +1,7 @@
 // Plan 9 libbio operations over caller-owned readers and files.
 const std = @import("std");
 pub const buffer_size = 8192;
+pub const unget_size = 4;
 
 const Io = std.Io;
 const fmt = @import("format.zig");
@@ -21,19 +22,36 @@ fn target(file: Io.File, io: Io, pos: u64, delta: i64, base: Whence) !u64 {
 /// same address from initialization until term.
 pub const Input = struct {
     file_reader: Io.File.Reader,
-    buffer: [buffer_size]u8,
+    buffer: [unget_size + buffer_size]u8,
     bio: Biobuf,
     owned: bool,
 
     pub fn init(self: *Input, io: Io, file: Io.File) void {
-        self.file_reader = file.readerStreaming(io, &self.buffer);
-        self.bio = .{ .reader = &self.file_reader.interface };
+        self.inits(io, file, &self.buffer) catch unreachable;
+    }
+
+    /// Binits reserves the first Bungetsize bytes, including when the
+    /// supplied area is larger than the default Bsize.
+    pub fn inits(self: *Input, io: Io, file: Io.File, storage: []u8) !void {
+        if (storage.len <= unget_size) return error.BufferTooSmall;
+        const data = storage[unget_size..];
+        self.file_reader = file.readerStreaming(io, data);
+        self.bio = .{ .reader = &self.file_reader.interface, .storage = storage };
         self.owned = false;
     }
 
     pub fn open(self: *Input, io: Io, dir: Io.Dir, path: []const u8) !void {
-        self.init(io, try dir.openFile(io, path, .{}));
+        self.fdopen(io, try dir.openFile(io, path, .{}));
+    }
+
+    /// Like Bfdopen, take ownership of an already open file.
+    pub fn fdopen(self: *Input, io: Io, file: Io.File) void {
+        self.init(io, file);
         self.owned = true;
+    }
+
+    pub fn fildes(self: *const Input) Io.File.Handle {
+        return self.file_reader.file.handle;
     }
 
     pub fn offset(self: *const Input) u64 {
@@ -44,11 +62,14 @@ pub const Input = struct {
         const r = &self.file_reader;
         const pos = try target(r.file, r.io, self.offset(), delta, base);
         const start = r.pos - r.interface.end;
-        // Bseek can reposition in the current buffer even on a pipe.
-        if (base != .end and pos >= start and pos <= r.pos) {
+        // Bseek can reposition in the current block even on a pipe.
+        // Bytes retained before it for Bungetc are outside that block.
+        const history = r.interface.buffer.len - self.bio.capacity();
+        if (base != .end and pos >= start + history and pos <= r.pos) {
             r.interface.seek = @intCast(pos - start);
         } else {
             try r.io.vtable.fileSeekTo(r.io.userdata, r.file, pos);
+            r.interface.buffer = self.bio.storage.?[unget_size..];
             r.interface.seek = 0;
             r.interface.end = 0;
             r.pos = pos;
@@ -65,11 +86,47 @@ pub const Input = struct {
 
 pub const Biobuf = struct {
     reader: *std.Io.Reader,
+    storage: ?[]u8 = null,
     line_len: usize = 0,
     rune_size: usize = 0,
 
+    fn capacity(b: *const Biobuf) usize {
+        if (b.storage) |area| return area.len - unget_size;
+        return @min(buffer_size, b.reader.buffer.len);
+    }
+
+    // Bread and Brdline read into the ordinary data area. Keep any
+    // pushed-back bytes until they fit there, then drop the prefix.
+    fn prepareBlock(b: *Biobuf) void {
+        const area = b.storage orelse return;
+        const r = b.reader;
+        const data = area[unget_size..];
+        if (r.bufferedLen() > data.len) return;
+        const n = r.bufferedLen();
+        @memmove(data[0..n], r.buffered());
+        r.buffer = data;
+        r.seek = 0;
+        r.end = n;
+    }
+
     pub fn read(b: *Biobuf, dest: []u8) !usize {
-        return b.reader.readSliceShort(dest);
+        const r = b.reader;
+        if (r.buffer.len == 0) return r.readSliceShort(dest);
+        // Bread always refills a whole block before copying to the
+        // destination. A direct read would change Bbuffered and Bseek.
+        var copied: usize = 0;
+        while (copied < dest.len) {
+            if (r.bufferedLen() == 0) b.prepareBlock();
+            const bytes = r.peekGreedy(1) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+            const n = @min(dest.len - copied, bytes.len);
+            @memmove(dest[copied..][0..n], bytes[0..n]);
+            r.toss(n);
+            copied += n;
+        }
+        return copied;
     }
 
     pub fn buffered(b: *const Biobuf) usize {
@@ -78,11 +135,36 @@ pub const Biobuf = struct {
 
     pub fn flush(b: *Biobuf) void {
         b.reader.tossBuffered();
+        b.prepareBlock();
         b.rune_size = 0;
     }
 
     pub fn getc(b: *Biobuf) !?u8 {
-        return b.reader.takeByte() catch |err| switch (err) {
+        const r = b.reader;
+        if (b.storage) |area| {
+            if (r.bufferedLen() == 0) {
+                // Bgetc retains up to four already-read bytes before
+                // the next full block, even on a short final read.
+                const keep = @min(unget_size, r.seek);
+                const block = area[unget_size - keep ..];
+                @memmove(block[0..keep], r.buffer[r.seek - keep .. r.seek]);
+                // A File.Reader fills its entire slice when empty.
+                // Expose the history only after that read completes.
+                r.buffer = area[unget_size..];
+                r.seek = 0;
+                r.end = 0;
+                defer {
+                    r.buffer = block;
+                    r.seek += keep;
+                    r.end += keep;
+                }
+                r.fill(1) catch |err| switch (err) {
+                    error.EndOfStream => return null,
+                    else => return err,
+                };
+            }
+        }
+        return r.takeByte() catch |err| switch (err) {
             error.EndOfStream => null,
             else => return err,
         };
@@ -100,6 +182,18 @@ pub const Biobuf = struct {
         const utf = @import("utf.zig");
         const r = b.reader;
         b.rune_size = 0;
+        if (b.storage != null) {
+            // Bgetrune reads through Bgetc and pushes unused lookahead
+            // back. This also works with a one-byte Binits data area.
+            var bytes: [utf.UTFmax]u8 = undefined;
+            bytes[0] = try b.getc() orelse return null;
+            const n = utf.required(bytes[0]);
+            for (bytes[1..n]) |*byte| byte.* = try b.getc() orelse return null;
+            const rune = utf.decode(bytes[0..n]).?;
+            r.seek -= n - rune.width;
+            b.rune_size = rune.width;
+            return rune.value;
+        }
         const lead = r.peekByte() catch |err| if (err == error.EndOfStream) return null else return err;
         const n = utf.required(lead);
         while (r.bufferedLen() < n) {
@@ -140,7 +234,8 @@ pub const Biobuf = struct {
     /// the reader for Bread, with its available length in line_len.
     pub fn rdline(b: *Biobuf, delim: u8) !?[]const u8 {
         const r = b.reader;
-        const limit = @min(buffer_size, r.buffer.len);
+        // Brdline first scans all unread bytes, including pushback.
+        const limit = if (b.storage != null) @max(b.capacity(), r.bufferedLen()) else b.capacity();
         b.line_len = 0;
         while (true) {
             const data = r.buffered()[0..@min(limit, r.bufferedLen())];
@@ -152,6 +247,7 @@ pub const Biobuf = struct {
             b.line_len = data.len;
             // Stop immediately at capacity even if the pipe remains open.
             if (data.len == limit) return null;
+            b.prepareBlock();
             r.fillMore() catch |err| switch (err) {
                 error.EndOfStream => return null,
                 else => return err,
@@ -175,7 +271,7 @@ pub const Biobuf = struct {
             }
             try result.appendSlice(a, b.reader.buffered()[0..b.line_len]);
             b.reader.toss(b.line_len);
-            if (b.line_len < @min(buffer_size, b.reader.buffer.len)) break;
+            if (b.line_len < b.capacity()) break;
         }
         b.line_len = result.items.len;
         return try result.toOwnedSliceSentinel(a, 0);
@@ -224,6 +320,7 @@ pub const Writer = struct {
     io: std.Io,
     file: std.Io.File,
     buffer: [buffer_size]u8 = undefined,
+    external: ?[]u8 = null,
     used: usize = 0,
     committed: u64 = 0,
     active: bool = true,
@@ -231,7 +328,25 @@ pub const Writer = struct {
     formats: ?*const fmt.Registry = null,
 
     pub fn open(io: Io, dir: Io.Dir, path: []const u8) !Writer {
-        return .{ .io = io, .file = try dir.createFile(io, path, .{}), .owned = true };
+        return fdopen(io, try dir.createFile(io, path, .{}));
+    }
+
+    pub fn fdopen(io: Io, file: Io.File) Writer {
+        return .{ .io = io, .file = file, .owned = true };
+    }
+
+    pub fn fildes(w: *const Writer) Io.File.Handle {
+        return w.file.handle;
+    }
+
+    /// Borrow both the file and the caller's Binits storage.
+    pub fn inits(io: Io, file: Io.File, storage: []u8) !Writer {
+        if (storage.len <= unget_size) return error.BufferTooSmall;
+        return .{ .io = io, .file = file, .external = storage[unget_size..] };
+    }
+
+    fn bytes(w: *Writer) []u8 {
+        return w.external orelse &w.buffer;
     }
 
     pub fn term(w: *Writer) !void {
@@ -262,7 +377,7 @@ pub const Writer = struct {
         if (!w.active) return error.Inactive;
         if (w.used == 0) return;
         errdefer w.active = false;
-        const n = try w.file.writeStreaming(w.io, &.{}, &.{w.buffer[0..w.used]}, 1);
+        const n = try w.file.writeStreaming(w.io, &.{}, &.{w.bytes()[0..w.used]}, 1);
         if (n != w.used) return error.ShortWrite;
         w.committed += n;
         w.used = 0;
@@ -270,11 +385,12 @@ pub const Writer = struct {
 
     pub fn write(w: *Writer, data: []const u8) !void {
         if (!w.active) return error.Inactive;
+        const buf = w.bytes();
         var remaining = data;
         while (remaining.len > 0) {
-            if (w.used == w.buffer.len) try w.flush();
-            const n = @min(w.buffer.len - w.used, remaining.len);
-            @memmove(w.buffer[w.used..][0..n], remaining[0..n]);
+            if (w.used == buf.len) try w.flush();
+            const n = @min(buf.len - w.used, remaining.len);
+            @memmove(buf[w.used..][0..n], remaining[0..n]);
             w.used += n;
             remaining = remaining[n..];
         }
@@ -284,7 +400,7 @@ pub const Writer = struct {
     pub fn print(w: *Writer, format: []const u8, args: []const fmt.Arg) !usize {
         if (!w.active) return error.Inactive;
         const start = w.offset().?;
-        var adapter = FormatWriter{ .bio = w, .out = .{ .vtable = &.{ .drain = FormatWriter.drain }, .buffer = &w.buffer, .end = w.used } };
+        var adapter = FormatWriter{ .bio = w, .out = .{ .vtable = &.{ .drain = FormatWriter.drain }, .buffer = w.bytes(), .end = w.used } };
         defer w.used = adapter.out.end;
         if (w.formats) |reg| try reg.print(&adapter.out, format, args) else try fmt.fmtprint(&adapter.out, format, args);
         return @intCast(w.committed + adapter.out.end - start);
@@ -299,6 +415,7 @@ pub const Writer = struct {
             const adapter: *FormatWriter = @fieldParentPtr("out", out);
             const w = adapter.bio;
             const written = fmt.fillRunes(out, data, splat);
+            if (out.end == 0) return error.WriteFailed; // A single rune cannot fit.
             w.used = out.end;
             w.flush() catch return error.WriteFailed;
             out.end = 0;
@@ -429,4 +546,91 @@ test "Bprint returns formatted bytes and flushes before an incomplete rune" {
     var check: [7]u8 = undefined;
     try t.expectEqual(7, try file.readPositionalAll(t.io, &check, fill.len));
     try t.expectEqualStrings("λ:0042", &check);
+}
+
+test "Binits reserves four bytes and Bread refills whole blocks" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "bytes", .{ .read = true });
+    defer file.close(t.io);
+    var area: [12]u8 = @splat(0);
+    try t.expectError(error.BufferTooSmall, Writer.inits(t.io, file, area[0..4]));
+    var w = try Writer.inits(t.io, file, &area);
+    try t.expectEqual(file.handle, w.fildes());
+    try w.write("1234567");
+    try t.expectEqual(7, try w.print("%s:%04d", &.{ .{ .str = "λ" }, .{ .int = 42 } }));
+    try t.expectEqualStrings("λ:0042", area[unget_size..][0..7]);
+    try t.expectEqual(7, w.buffered());
+    try t.expectEqual(14, w.offset().?);
+    try w.write("abcdef\nEND");
+    try w.term();
+    try t.io.vtable.fileSeekTo(t.io.userdata, file, 0);
+    var input: Input = undefined;
+    try t.expectError(error.BufferTooSmall, input.inits(t.io, file, area[0..4]));
+    try input.inits(t.io, file, &area);
+    defer input.term();
+    try t.expectEqual(file.handle, input.fildes());
+    var block: [10]u8 = undefined;
+    try t.expectEqual(10, try input.bio.read(&block));
+    try t.expectEqualStrings("1234567λ:", &block);
+    try t.expectEqual(6, input.bio.buffered());
+    try t.expectEqual(10, input.offset());
+    try t.expect(try input.bio.rdline('\n') == null);
+    try t.expectEqual(8, input.bio.line_len);
+    try t.expectEqual(8, input.bio.buffered());
+    try t.expectEqual(10, input.offset());
+    const line = (try input.bio.rdstr(t.allocator, '\n', true)).?;
+    defer t.allocator.free(line);
+    try t.expectEqualStrings("0042abcdef", line);
+    try t.expectEqual(3, try input.bio.read(&block));
+    try t.expectEqualStrings("END", block[0..3]);
+}
+
+test "Bfdopen transfers ownership and Binits can extend Brdline beyond Bsize" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var w = Writer.fdopen(t.io, try tmp.dir.createFile(t.io, "long", .{}));
+    const full: [buffer_size]u8 = @splat('a');
+    try w.write(&full);
+    try w.putc('\n');
+    try w.term();
+    var input: Input = undefined;
+    input.fdopen(t.io, try tmp.dir.openFile(t.io, "long", .{}));
+    try t.expect(try input.bio.rdline('\n') == null);
+    input.term();
+    const file = try tmp.dir.openFile(t.io, "long", .{});
+    defer file.close(t.io);
+    var area: [unget_size + buffer_size + 1]u8 = undefined;
+    try input.inits(t.io, file, &area);
+    defer input.term();
+    try t.expectEqualStrings(&full ++ "\n", (try input.bio.rdline('\n')).?);
+}
+
+test "Bgetc preserves four bytes for Bungetrune across short refills" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "runes", .data = "abc🐈!z" });
+    for ([_]usize{ 0, 1, 2, 1, 2 }, 1..) |left, size| {
+        const file = try tmp.dir.openFile(t.io, "runes", .{});
+        defer file.close(t.io);
+        var area: [unget_size + 5]u8 = undefined;
+        var input: Input = undefined;
+        try input.inits(t.io, file, area[0 .. unget_size + size]);
+        defer input.term();
+        const b = &input.bio;
+        for ("abc") |byte| try t.expectEqual(byte, (try b.getc()).?);
+        try t.expectEqual('🐈', (try b.getrune()).?);
+        try t.expectEqual(7, input.offset());
+        try t.expectEqual(left, b.buffered());
+        try b.ungetrune();
+        try t.expectEqual(3, input.offset());
+        try t.expectEqual(left + 4, b.buffered());
+        try t.expectEqual('🐈', (try b.getrune()).?);
+        var tail: [3]u8 = undefined;
+        try t.expectEqual(2, try b.read(&tail));
+        try t.expectEqualStrings("!z", tail[0..2]);
+    }
 }
