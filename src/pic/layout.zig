@@ -285,6 +285,7 @@ pub const Layout = struct {
     previous: Previous = .{},
     format_args: [5]f64 = @splat(0),
     warning: ?Str = null,
+    recovering: bool = false,
     warning_input: ?Lexer = null,
     warning_lookahead: enum { token, character, none } = .token,
     out: ?*std.Io.Writer = null,
@@ -400,7 +401,7 @@ pub const Layout = struct {
     // still reach print or assignment with the replacement value.
     fn expressionWarning(self: *Layout, l: *Lexer, message: Str) !void {
         // A substituted zero may itself be a divisor. Keep the initial warning.
-        if (self.warning_input != null) return;
+        if (self.warning_input != null or self.recovering) return;
         self.warning = message;
         self.warning_input = l.*;
         var look = l.*;
@@ -489,6 +490,10 @@ pub const Layout = struct {
                 const y = if (l.accept(",")) try self.value(l, 1) else 0;
                 try l.expect(")");
                 v = if (eq(w, "sin")) @sin(x) else if (eq(w, "cos")) @cos(x) else if (eq(w, "sqrt")) @sqrt(x) else if (eq(w, "atan2")) std.math.atan2(x, y) else if (eq(w, "log")) @log10(x) else if (eq(w, "exp")) std.math.pow(f64, 10, x) else if (eq(w, "int")) @trunc(x) else if (eq(w, "max")) @max(x, y) else if (eq(w, "min")) @min(x, y) else return error.UnknownFunction;
+            } else if (self.recovering and (eq(w, "print") or std.meta.stringToEnum(Kind, w) != null or direction(w) != null)) {
+                // Statement keywords cannot be substituted as an undefined
+                // scalar when a skipped sentinel leaves thru mode active.
+                return error.Syntax;
             } else if (self.vars.lookup(w)) |n| {
                 v = n;
             } else {
@@ -966,7 +971,7 @@ pub const Layout = struct {
                 .ellipse => self.previous.ellipse = o.size,
                 else => {},
             }
-            if ((kind == .circle or kind == .ellipse) and (o.size.x <= 0 or o.size.y <= 0)) {
+            if (!self.recovering and (kind == .circle or kind == .ellipse) and (o.size.x <= 0 or o.size.y <= 0)) {
                 const r = @min(o.size.x, o.size.y) / 2;
                 if (self.warning_input != null) return error.PictureWarning;
                 self.warning = try std.fmt.allocPrint(self.a, "{s} has invalid radius {s}\n", .{ @tagName(kind), try self.formatted("%g", r) });

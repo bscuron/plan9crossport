@@ -295,6 +295,27 @@ pub const Definitions = struct {
         self.input_events = &.{};
         return self.expandAt(io, a, input, depth, 0, origin, events, null);
     }
+    // If eprint swallowed the until marker, the scanner stays in thru
+    // mode until the marker appears again or the copied file ends.
+    pub fn swallowedStop(self: *Definitions, io: std.Io, a: Alloc, thru: *const mapping.Thru, skipped: Str, rest: *Str) !?Str {
+        const stop = thru.until orelse return null;
+        var args: [32]Str = undefined;
+        if (try thruFields(a, std.mem.trimEnd(u8, skipped, "\n"), &args) == 0 or !std.mem.eql(u8, args[0], stop)) return null;
+        var rows: std.ArrayList(u8) = .empty;
+        while (rest.len != 0) {
+            const line = std.mem.sliceTo(rest.*, '\n');
+            rest.* = rest.*[@min(line.len + 1, rest.len)..];
+            const n = try thruFields(a, line, &args);
+            if (n == 0) continue;
+            if (std.mem.eql(u8, args[0], stop)) break;
+            try rows.appendSlice(a, try substitute(a, thru.text, args[0..n], null));
+            if (rows.items.len > 64 * 1024 * 1024) return error.ExpansionLimit;
+        }
+        const saved = self.trace;
+        defer self.trace = saved;
+        self.trace = null;
+        return try self.expand(io, a, rows.items, 0);
+    }
     fn expandAt(self: *Definitions, io: std.Io, a: Alloc, input: Str, depth: usize, base: usize, origin: ?mapping.Origin, inputs: []Expansion, caller: ?*const MacroInput) anyerror!Str {
         var pending = Pending{ .rest = inputs };
         if (depth >= 40) return error.RecursionLimit;
@@ -420,6 +441,11 @@ pub const Definitions = struct {
                 var rows: std.ArrayList(ThruRow) = .empty;
                 var row_line: usize = if (file != null) 1 else if (parent) |loc| loc.line + std.mem.countScalar(u8, input[0..resume_at], '\n') else 1;
                 if (template) |text| {
+                    const thru = if (!self.grap and self.trace != null and child != null and child.?.resume_at != null) blk: {
+                        const saved = try a.create(mapping.Thru);
+                        saved.* = .{ .text = text, .until = until, .history = if (history) |h| h.* else .{}, .first = child.?.input.len -| data.len };
+                        break :blk saved;
+                    } else null;
                     var total: usize = 0;
                     while (data.len != 0) : (row_line += 1) {
                         const end = std.mem.findScalar(u8, data, '\n') orelse data.len;
@@ -458,6 +484,7 @@ pub const Definitions = struct {
                         if (row) |event| {
                             // A thru row's final newline is the statement
                             // terminator, outside the diagnostic text.
+                            self.trace.?.changes.items[event].thru = thru;
                             const terminator = self.grap and std.mem.endsWith(u8, result.items, "\n");
                             self.trace.?.changes.items[event].replacement_end = base + result.items.len - @as(usize, @intFromBool(terminator));
                         }
