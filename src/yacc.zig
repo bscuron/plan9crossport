@@ -25,9 +25,84 @@ fn comment(s: Str) !usize {
     if (starts(s, "//")) return std.mem.findScalar(u8, s, '\n') orelse s.len;
     return 0;
 }
+fn identifierChar(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or has("_.$-", ch) or ch >= 128;
+}
+fn identifier(s: Str) bool {
+    return s.len != 0 and (std.ascii.isAlphabetic(s[0]) or has("_.$'\"", s[0]) or s[0] >= 128);
+}
+fn grammarNumber(tok: Str) !u32 {
+    return std.fmt.parseInt(u32, tok, if (tok.len > 1 and tok[0] == '0' and std.ascii.isDigit(tok[1])) 8 else 0);
+}
 const Lexer = struct {
     rest: Str,
     line: usize = 1,
+    location: ?*usize = null,
+    fn where(l: Lexer) void {
+        if (l.location) |line| line.* = l.line;
+    }
+    // Historical yacc accepts either escape character, short forms
+    // and case-insensitive directive names.
+    fn directive(l: *Lexer) !Str {
+        const s = l.rest;
+        if (s.len < 2) return l.take(1);
+        const short: ?Str = switch (s[1]) {
+            '0' => "%token",
+            '<' => "%left",
+            '2' => "%binary",
+            '>' => "%right",
+            '%', '\\' => "%%",
+            '=' => "%prec",
+            else => null,
+        };
+        if (short) |name| {
+            _ = l.take(2);
+            return name;
+        }
+        if (s[1] == '{') {
+            var i: usize = 2;
+            while (i + 1 < s.len) : (i += 1) {
+                if (has("%\\", s[i]) and s[i + 1] == '}') return l.take(i + 2);
+            }
+            _ = l.take(s.len);
+            l.where();
+            return error.UnclosedPrologue;
+        }
+        var n: usize = 1;
+        while (n < s.len and identifierChar(s[n])) n += 1;
+        const tok = l.take(n);
+        for ([_]Str{ "%binary", "%left", "%nonassoc", "%prec", "%right", "%start", "%term", "%token", "%type", "%union" }) |name| {
+            if (std.ascii.eqlIgnoreCase(tok[1..], name[1..])) return name;
+        }
+        return tok;
+    }
+    // '=' actions end on the first top-level semicolon or closing
+    // brace, excluding comments and quoted C strings.
+    fn action(l: *Lexer) !Str {
+        const s = l.rest;
+        var level: usize = 0;
+        var i: usize = 0;
+        while (i < s.len) {
+            const skip = if (has("'\"", s[i])) try quoted(s[i..]) else try comment(s[i..]);
+            if (skip > 0) {
+                i += skip;
+                continue;
+            }
+            switch (s[i]) {
+                '{' => level += 1,
+                '}' => {
+                    if (level > 0) level -= 1;
+                    if (level == 0) return l.take(i + 1);
+                },
+                ';' => if (level == 0) return l.take(i + 1),
+                else => {},
+            }
+            i += 1;
+        }
+        _ = l.take(s.len);
+        l.where();
+        return error.IncompleteAction;
+    }
     fn take(l: *Lexer, n: usize) Str {
         const s = l.rest[0..n];
         l.line += std.mem.count(u8, s, "\n");
@@ -36,6 +111,7 @@ const Lexer = struct {
     }
     fn next(l: *Lexer) !Str {
         while (l.rest.len > 0) {
+            l.where();
             const s = l.rest;
             if (std.ascii.isWhitespace(s[0]) or s[0] == ',') {
                 _ = l.take(1);
@@ -46,34 +122,35 @@ const Lexer = struct {
                 _ = l.take(c);
                 continue;
             }
-            if (starts(s, "%{")) return l.take((std.mem.find(u8, s, "%}") orelse return error.UnclosedPrologue) + 2);
-            if (starts(s, "%%")) return l.take(2);
             switch (s[0]) {
+                '%', '\\' => return l.directive(),
                 ':', ';', '|' => return l.take(1),
-                '<' => return l.take((std.mem.findScalar(u8, s, '>') orelse return error.UnclosedTag) + 1),
-                '{' => {
-                    var braces = @import("lex.zig").Braces{};
-                    var pos: usize = 0;
-                    var lines = std.mem.splitScalar(u8, s, '\n');
-                    while (lines.next()) |line| {
-                        if (braces.scan(line)) |end| return l.take(pos + end + 1);
-                        pos += line.len + 1;
-                    }
-                    return error.IncompleteAction;
+                '<' => {
+                    const end = std.mem.findAny(u8, s, ">\n") orelse return error.UnclosedTag;
+                    if (s[end] != '>') return error.UnclosedTag;
+                    return l.take(end + 1);
                 },
-                '"', '\'' => return l.take(try quoted(s)),
+                '{', '=' => return l.action(),
+                '"', '\'' => {
+                    const token = l.take(try quoted(s));
+                    if (has(token, '\n')) return error.UnclosedLiteral;
+                    return token;
+                },
                 else => {
                     var n: usize = 1;
-                    while (n < s.len and (std.ascii.isAlphanumeric(s[n]) or has("_.$", s[n]) or s[n] >= 128)) n += 1;
+                    while (n < s.len and identifierChar(s[n])) n += 1;
                     return l.take(n);
                 },
             }
         }
+        l.where();
         return "";
     }
     fn peek(l: Lexer) !Str {
         var copy = l;
-        return copy.next();
+        const result = try copy.next();
+        l.where();
+        return result;
     }
 };
 const Assoc = enum { none, left, right, nonassoc };
@@ -89,6 +166,14 @@ const Grammar = struct {
     prologue: Str = "",
     trailer: Str = "",
     union_decl: Str = "",
+    line: usize = 1,
+    message: Str = "syntax error",
+    problems: std.ArrayList(Str) = .empty,
+    typed: bool = false,
+    fn fail(g: *Grammar, comptime format: Str, args: anytype) error{ InvalidGrammar, OutOfMemory } {
+        g.message = std.fmt.allocPrint(g.a, format, args) catch return error.OutOfMemory;
+        return error.InvalidGrammar;
+    }
     fn needsDefaultType(g: *const Grammar) bool {
         if (g.union_decl.len != 0) return false;
         // With typed symbols the grammar may supply a YYSTYPE typedef via
@@ -138,7 +223,7 @@ const Grammar = struct {
             const t = try l.next();
             if (eq(t, "%%")) break;
             if (eq(t, ";")) continue;
-            if (starts(t, "%{")) {
+            if (starts(t, "%{") or starts(t, "\\{")) {
                 g.prologue = try std.mem.concat(g.a, u8, &.{ g.prologue, t[2 .. t.len - 2], "\n" });
                 continue;
             }
@@ -148,30 +233,52 @@ const Grammar = struct {
                 continue;
             }
             if (eq(t, "%start")) {
-                g.start = try g.intern(try l.next());
+                const name = try l.next();
+                if (!identifier(name)) return g.fail("bad %start construction", .{});
+                g.start = try g.intern(name);
                 continue;
             }
+            if (t.len == 0) return g.fail("unexpected EOF before %", .{});
             const assoc: Assoc = if (eq(t, "%left")) .left else if (eq(t, "%right")) .right else if (eq(t, "%nonassoc") or eq(t, "%binary")) .nonassoc else .none;
             const typed = eq(t, "%type");
-            if (assoc != .none) prec += 1 else if (!typed and !eq(t, "%token") and !eq(t, "%term")) return error.UnknownDeclaration;
+            if (assoc != .none) prec += 1 else if (!typed and !eq(t, "%token") and !eq(t, "%term")) {
+                if (t.len > 1 and has("%\\", t[0])) return g.fail("invalid escape, or illegal reserved word: {s}", .{try std.ascii.allocLowerString(g.a, t[1..])});
+                return error.UnknownDeclaration;
+            }
+            if (typed and !starts(try l.peek(), "<")) return g.fail("bad syntax in %type", .{});
             var tag: Str = "";
             var previous: ?usize = null;
             while (true) {
                 const tok = try l.peek();
-                if (tok.len == 0 or has("%;", tok[0])) break;
+                if (tok.len == 0 and previous != null and has(l.rest, '\n')) {
+                    // gettok's identifier lookahead consumes the newline before EOF.
+                    _ = try l.next();
+                    g.line += 1;
+                    return g.fail("unexpected EOF before %", .{});
+                }
+                if (tok.len == 0 or has("%;\\", tok[0])) break;
                 _ = try l.next();
                 if (tok[0] == '<') {
+                    g.typed = true;
                     tag = tok[1 .. tok.len - 1];
                     continue;
                 }
                 if (std.ascii.isDigit(tok[0])) {
                     const id = previous orelse return error.MissingSymbol;
-                    g.symbols.items[id].code = try std.fmt.parseInt(u32, tok, 0);
+                    g.symbols.items[id].code = try grammarNumber(tok);
                     continue;
                 }
+                if (!identifier(tok)) return error.UnknownDeclaration;
+                const known = g.map.contains(tok);
                 const id = try g.intern(tok);
                 previous = id;
                 const sym = &g.symbols.items[id];
+                if (!typed and known and sym.code == null) return g.fail("{s} defined earlier as nonterminal", .{tok});
+                if (assoc != .none and sym.assoc != .none) return g.fail("redeclaration of precedence of {s}", .{tok});
+                if (tag.len != 0 and sym.tag.len != 0) {
+                    if (!typed) return g.fail("redeclaration of type of {s}", .{tok});
+                    if (!eq(tag, sym.tag)) return g.fail("type redeclaration of {s} {s}", .{ if (sym.code == null) @as(Str, "nonterminal") else "token", tok });
+                }
                 if (tag.len != 0) sym.tag = tag;
                 if (!typed and sym.code == null) {
                     sym.code = g.next_code;
@@ -187,6 +294,7 @@ const Grammar = struct {
     fn rewrite(g: *Grammar, lhs: usize, rhs: []const usize, action: Str) !Str {
         var w = Io.Writer.Allocating.init(g.a);
         var s = action;
+        const first = g.line;
         while (s.len > 0) {
             const skip = if (has("'\"", s[0])) try quoted(s) else try comment(s);
             if (skip > 0) {
@@ -199,37 +307,73 @@ const Grammar = struct {
                 s = s[1..];
                 continue;
             }
+            g.line = first + std.mem.countScalar(u8, action[0 .. action.len - s.len], '\n');
             s = s[1..];
             var tag: Str = "";
             if (starts(s, "<")) {
                 const end = std.mem.findScalar(u8, s, '>') orelse return error.UnclosedTag;
+                g.typed = true;
                 tag = s[1..end];
                 s = s[end + 1 ..];
             }
             if (starts(s, "$")) {
-                if (tag.len == 0) tag = g.symbols.items[lhs].tag;
+                if (tag.len == 0) tag = try g.actionType(lhs);
                 try w.writer.writeAll("yyval");
                 s = s[1..];
             } else {
-                var n: usize = @intFromBool(starts(s, "-"));
-                while (n < s.len and std.ascii.isDigit(s[n])) n += 1;
-                if (n == 0) {
-                    try w.writer.writeByte('$');
-                    continue;
-                }
-                const index = try std.fmt.parseInt(i32, s[0..n], 10);
+                const index: i64 = if (s.len > 0 and (std.ascii.isAlphabetic(s[0]) or has("_.", s[0]))) blk: {
+                    var n: usize = 1;
+                    while (n < s.len and identifierChar(s[n])) n += 1;
+                    const name = s[0..n];
+                    const id = g.map.get(name) orelse return g.fail("{s} should have been defined earlier", .{name});
+                    s = std.mem.trimStart(u8, s[n..], " \t\n");
+                    var occurrence: u32 = 1;
+                    if (starts(s, "#")) {
+                        s = std.mem.trimStart(u8, s[1..], " \t\n");
+                        n = 0;
+                        while (n < s.len and std.ascii.isDigit(s[n])) n += 1;
+                        if (n == 0) return g.fail("# must be followed by number", .{});
+                        occurrence = try grammarNumber(s[0..n]);
+                        s = s[n..];
+                    }
+                    for (rhs, 1..) |sym, i| {
+                        if (sym != id) continue;
+                        if (occurrence <= 1) break :blk @intCast(i);
+                        occurrence -= 1;
+                    }
+                    return g.fail("$name or $name#number not found", .{});
+                } else blk: {
+                    const sign: usize = @intFromBool(starts(s, "-"));
+                    var n = sign;
+                    while (n < s.len and std.ascii.isDigit(s[n])) n += 1;
+                    if (n == sign) {
+                        try w.writer.writeByte('$');
+                        continue;
+                    }
+                    const value = try std.fmt.parseInt(i32, s[0..n], 10);
+                    s = s[n..];
+                    break :blk value;
+                };
                 const len: i64 = @intCast(rhs.len);
-                if (index > len) return error.InvalidActionIndex;
-                if (index > 0 and tag.len == 0) tag = g.symbols.items[rhs[@intCast(index - 1)]].tag;
+                if (index > len) return g.fail("Illegal use of ${d}", .{index});
+                if (tag.len == 0 and g.typed and index <= 0) return g.fail("must specify type of ${d}", .{index});
+                if (index > 0 and tag.len == 0) tag = try g.actionType(rhs[@intCast(index - 1)]);
                 try w.writer.print("yyvalues[yytop-{d}]", .{len - index});
-                s = s[n..];
             }
             if (tag.len > 0) try w.writer.print(".{s}", .{tag});
         }
         return w.written();
     }
+    fn actionType(g: *Grammar, id: usize) !Str {
+        const sym = g.symbols.items[id];
+        if (g.typed and sym.tag.len == 0) {
+            if (has("'\"", sym.name[0])) return g.fail("must specify type for  {s}", .{sym.name[1 .. sym.name.len - 1]});
+            return g.fail("must specify type for {s}", .{sym.name});
+        }
+        return sym.tag;
+    }
     fn parse(g: *Grammar, input: Str) !void {
-        var l = Lexer{ .rest = input };
+        var l = Lexer{ .rest = input, .location = &g.line };
         try g.declarations(&l);
         var lhs: ?usize = null;
         while (true) {
@@ -239,7 +383,7 @@ const Grammar = struct {
                 break;
             }
             if (eq(t, ";")) continue;
-            if (starts(t, "%{")) {
+            if (starts(t, "%{") or starts(t, "\\{")) {
                 g.prologue = try std.mem.concat(g.a, u8, &.{ g.prologue, t[2 .. t.len - 2], "\n" });
                 continue;
             }
@@ -253,10 +397,12 @@ const Grammar = struct {
             var rhs: std.ArrayList(usize) = .empty;
             while (true) {
                 var look = l;
-                var tok = try look.next();
-                if (eq(tok, "=") and starts(try look.peek(), "{")) tok = try look.next();
+                const tok = try look.next();
                 if (eq(tok, "%prec")) {
-                    const id = try g.intern(try look.next());
+                    const name = try look.next();
+                    if (!identifier(name)) return g.fail("illegal %prec syntax", .{});
+                    const id = g.map.get(name) orelse return g.fail("{s} should have been defined earlier", .{name});
+                    if (g.symbols.items[id].code == null) return g.fail("nonterminal {s} illegal after %prec", .{name});
                     rule.prec = g.symbols.items[id].prec;
                     l = look;
                     continue;
@@ -268,9 +414,10 @@ const Grammar = struct {
                     try rhs.append(g.a, aux);
                     rule.action = "";
                 }
-                if (tok[0] == '{') {
-                    rule.action = try g.rewrite(rule.lhs, rhs.items, tok);
-                    rule.line = l.line;
+                if (has("{=", tok[0])) {
+                    rule.line = look.line - std.mem.countScalar(u8, tok, '\n');
+                    g.line = rule.line;
+                    rule.action = try g.rewrite(rule.lhs, rhs.items, if (tok[0] == '=') tok[1..] else tok);
                 } else {
                     const id = try g.intern(tok);
                     try rhs.append(g.a, id);
@@ -279,17 +426,48 @@ const Grammar = struct {
                 }
                 l = look;
             }
+            const tag = g.symbols.items[rule.lhs].tag;
+            if (rule.action.len == 0 and tag.len > 0 and (rhs.items.len == 0 or !eq(tag, g.symbols.items[rhs.items[0]].tag))) {
+                // The original checks the default action after scanning past semicolons.
+                var next = l;
+                while (eq(try next.next(), ";")) {}
+                if (rhs.items.len == 0) return g.fail("must return a value, since LHS has a type", .{});
+                return g.fail("default action causes potential type clash", .{});
+            }
             rule.rhs = rhs.items;
             try g.rules.append(g.a, rule);
         }
+        if (g.rules.items.len == 1) return error.NoRules;
         const start = g.start orelse return error.NoRules;
         g.rules.items[0].rhs = try g.a.dupe(usize, &.{start});
-        for (g.symbols.items, 0..) |sym, id| {
-            if (sym.code != null) continue;
-            for (g.rules.items) |r| {
-                if (r.lhs == id) break;
-            } else return error.MissingProduction;
+        const defined = try g.a.alloc(bool, g.symbols.items.len);
+        @memset(defined, false);
+        for (g.rules.items) |rule| defined[rule.lhs] = true;
+        try g.checkSymbols(defined, "not defined!");
+        // Repeatedly close over productions whose RHS derives a
+        // terminal string. Empty productions are productive immediately.
+        for (g.symbols.items, 0..) |sym, i| defined[i] = sym.code != null;
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (g.rules.items) |rule| {
+                if (defined[rule.lhs]) continue;
+                for (rule.rhs) |id| {
+                    if (!defined[id]) break;
+                } else {
+                    defined[rule.lhs] = true;
+                    changed = true;
+                }
+            }
         }
+        try g.checkSymbols(defined, "never derives any token string");
+    }
+    fn checkSymbols(g: *Grammar, defined: []const bool, message: Str) !void {
+        for (g.symbols.items[3..], 3..) |sym, i| {
+            if (sym.code != null or defined[i]) continue;
+            try g.problems.append(g.a, try std.fmt.allocPrint(g.a, "nonterminal {s} {s}", .{ sym.name, message }));
+        }
+        if (g.problems.items.len != 0) return error.InvalidGrammar;
     }
 };
 const Item = struct {
@@ -500,6 +678,25 @@ test "precedence and typed action translation" {
     try std.testing.expectEqualStrings("{ yyval.n=yyvalues[yytop-2].n+yyvalues[yytop-0].n; }", g.rules.items[2].action);
 }
 
+test "yacc legacy actions select typed occurrences by name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var g = Grammar{ .a = arena.allocator() };
+    try g.parse("\\ToKen <n> N 0101\n%type <n> pair\n\\\\\npair: N N = $$=$N+$N#2;\n");
+    try std.testing.expectEqual(65, g.symbols.items[g.map.get("N").?].code.?);
+    try std.testing.expectEqualStrings(" yyval.n=yyvalues[yytop-1].n+yyvalues[yytop-0].n;", g.rules.items[1].action);
+}
+
+test "yacc rejects nonproductive cycles but accepts nullable recursion" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var g = Grammar{ .a = arena.allocator() };
+    try std.testing.expectError(error.InvalidGrammar, g.parse("%%\ns: a;\na: s;\n"));
+    try std.testing.expectEqual(2, g.problems.items.len);
+    var valid = Grammar{ .a = arena.allocator() };
+    try valid.parse("%%\ns: a;\na: s 'x' | ;\n");
+}
+
 const Options = struct {
     stem: Str = "y",
     path: ?Str = null,
@@ -666,6 +863,10 @@ const parser_end =
     \\}
     \\
 ;
+fn fatal(file: Str, line: usize, message: Str) u8 {
+    std.debug.print("\n fatal error:{s}, {s}:{d}\n", .{ message, file, line });
+    return 1;
+}
 pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -691,18 +892,40 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
                 if (flag == 'o') opts.path = param else if (flag == 's') opts.stem = param else opts.debug = try std.fmt.parseInt(u8, param, 10);
                 break;
             },
-            else => return error.Usage,
+            else => return fatal("<nil>", 1, try std.fmt.allocPrint(a, "illegal option: {c}", .{flag})),
         };
     }
-    if (args.len != 1) return error.Usage;
+    if (args.len == 0) return fatal("<nil>", 1, "no input file");
     const cwd = Io.Dir.cwd();
-    const input = try cwd.readFileAlloc(io, args[0], a, .unlimited);
+    const base = try cwd.realPathFileAlloc(io, ".", a);
+    const path_name = try std.fs.path.resolve(a, &.{ base, args[0] });
+    const input = cwd.readFileAlloc(io, args[0], a, .unlimited) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => return err,
+        else => return fatal(path_name, 1, try std.fmt.allocPrint(a, "cannot open '{s}'", .{args[0]})),
+    };
     var g = Grammar{ .a = a };
-    try g.parse(input);
+    g.parse(input) catch |err| {
+        if (g.problems.items.len > 0 and err == error.InvalidGrammar) {
+            for (g.problems.items) |problem| _ = fatal(path_name, g.line, problem);
+            return 1;
+        }
+        const message: Str = switch (err) {
+            error.OutOfMemory => return err,
+            error.NoRules, error.MissingColon, error.InvalidProduction => if (g.rules.items.len == 1) "bad syntax on first rule" else "illegal rule: missing semicolon or | ?",
+            error.TerminalOnLeft => "token illegal on LHS of grammar rule",
+            error.IncompleteAction => "action does not terminate",
+            error.UnclosedTag => "unterminated < ... > clause",
+            error.UnclosedLiteral => "illegal or missing ' or \"",
+            error.UnclosedPrologue => "eof before %}",
+            error.UnclosedComment => "EOF inside comment",
+            else => g.message,
+        };
+        return fatal(path_name, g.line, message);
+    };
     var m = Machine{ .g = &g };
     try m.construct();
     var w = Io.Writer.Allocating.init(a);
-    const fn1 = try std.mem.replaceOwned(u8, a, args[0], "\\", "\\\\");
+    const fn1 = try std.mem.replaceOwned(u8, a, path_name, "\\", "\\\\");
     const filename = try std.mem.replaceOwned(u8, a, fn1, "\"", "\\\"");
     try generate(&m, opts, filename, &w.writer);
     const path = opts.path orelse try std.mem.concat(a, u8, &.{ opts.stem, ".tab.c" });
