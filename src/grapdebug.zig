@@ -11,6 +11,7 @@ alloc: std.mem.Allocator,
 depth: usize = 0,
 rest: Str = "",
 terminator: Str = "",
+thru_terminator: bool = false,
 pending_newline: bool = false,
 buffer_body: bool = false,
 events: []const Expansion = &.{},
@@ -407,7 +408,88 @@ pub fn finish(d: *Debug) !void {
     try d.through(0);
     if (d.terminator.len != 0) {
         try d.chars(d.terminator);
+        if (d.thru_terminator) {
+            try d.pop("string");
+            d.thru_terminator = false;
+        }
         try d.look("\n");
         d.pending_newline = true;
+    }
+}
+
+// In thru mode the scanner looks up the template name without installing
+// a variable. An anonymous body pushes its delimiter back for delimstr.
+pub fn copyHeader(d: *Debug, header: Str, template: ?Str) !void {
+    const text = template orelse return d.scan(header);
+    var l = Lexer{ .rest = header };
+    while (l.rest.len != 0) {
+        const word = l.take();
+        if (word.len == 0) break;
+        if (!std.mem.eql(u8, word, "thru") and !std.mem.eql(u8, word, "through")) continue;
+        const raw = std.mem.trimStart(u8, l.rest, " \t\r");
+        if (raw.len == 0) break;
+        try d.scan(header[0 .. header.len - raw.len]);
+        try d.look(raw[0..1]);
+        try d.popChar(raw[0]);
+        if (std.ascii.isAlphabetic(raw[0]) or raw[0] == '_') {
+            const name = l.take();
+            try d.chars(name);
+            if (l.rest.len != 0) try d.look(l.rest[0..1]);
+            try d.lookup(name, false, true);
+            if (l.rest.len != 0) try d.popChar(l.rest[0]);
+        } else {
+            const delim = raw[0..1];
+            const body = try @import("pic/expand.zig").body(&l);
+            try d.chars(delim);
+            try d.lookup(delim, false, false);
+            try d.push("string", delim);
+            try d.pop("string");
+            try d.chars(raw[0 .. raw.len - l.rest.len]);
+            try d.out.print("delimstr thru body {s} <{s}> {s}\n", .{ delim, body, delim });
+            var found = false;
+            for (d.symbols.items) |symbol_entry| {
+                if (std.mem.eql(u8, symbol_entry.name, "nameless")) found = true;
+            }
+            try d.lookup("nameless", true, found);
+            if (!found) try d.symbols.append(d.alloc, .{ .name = "nameless", .kind = .definition });
+            try d.out.print("installing nameless as \x60{s}'\n", .{text});
+        }
+        return d.scan(l.rest);
+    }
+    return d.scan(header);
+}
+pub fn thruArgs(d: *Debug, args: []const Str) !void {
+    for (args, 1..) |arg, i| try d.out.print("arg {d}.{d} = <{s}>\n", .{ d.macro_depth + 1, i, arg });
+}
+pub fn thruRow(d: *Debug, text: Str, args: []const Str) !void {
+    try d.thruArgs(args);
+    d.depth += 1;
+    try d.out.print("\n{d:>3} push thru\n", .{d.depth});
+    if (args.len == 0) return;
+    try d.out.print("do_thru pushing back <{s}>\n", .{text});
+    try d.push("macro", text);
+    d.macro_depth += 1;
+}
+pub fn thruReturn(d: *Debug, blank: bool) !void {
+    if (!blank) {
+        try d.pop("macro");
+        d.macro_depth -= 1;
+    }
+    try d.pop("thru");
+    try d.chars("\n");
+}
+pub fn copyEnd(d: *Debug, file: bool, thru: bool, stop: []const Str, tail: Str) !void {
+    if (file) {
+        try d.pop("file");
+        if (thru and stop.len == 0) {
+            const ch = if (tail.len != 0) tail[0] else '.';
+            try d.push("char", &.{ch});
+            try d.popChar(ch);
+        }
+    } else if (thru and stop.len == 0 and d.terminator.len != 0) {
+        try d.thruArgs(&.{d.terminator});
+        try d.push("string", "\n.G2\n");
+        try d.chars("\n");
+        d.thru_terminator = true;
     }
 }
