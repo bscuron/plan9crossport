@@ -5,6 +5,9 @@ const Allocator = std.mem.Allocator;
 const Str = []const u8;
 
 pub const Options = struct {
+    // Use libregexp's C-string syntax and class limits without imposing
+    // those limits on the editor and grep dialects.
+    libregexp: bool = false,
     literal: bool = false,
     dot_newline: bool = false,
     // grep(1) accepts a literal leading dash and limits complements to
@@ -24,55 +27,73 @@ fn decode(bytes: Str, grep: bool) ?utf.Rune {
 pub const Span = struct { start: usize, end: usize };
 pub const Match = Capture(128);
 
-const FixedRunes = struct {
-    buffer: []u21,
-    used: usize = 0,
-    fn writeAll(out: *FixedRunes, text: []const u21) error{}!void {
-        const n = @min(text.len, out.buffer.len - out.used);
-        @memcpy(out.buffer[out.used..][0..n], text[0..n]);
-        out.used += n;
-    }
-};
+fn FixedBuffer(comptime T: type) type {
+    return struct {
+        buffer: []T,
+        used: usize = 0,
+        fn writeAll(out: *@This(), text: []const T) error{}!void {
+            const n = @min(text.len, out.buffer.len - out.used);
+            @memcpy(out.buffer[out.used..][0..n], text[0..n]);
+            out.used += n;
+        }
+    };
+}
 
 fn Capture(comptime count: usize) type {
     return struct {
         groups: [count]?Span = @splat(null),
 
         pub fn substitute(m: *const @This(), input: Str, replacement: Str, out: *std.Io.Writer) !void {
-            try m.expand(u8, input, replacement, out);
+            try expand(u8, input, replacement, &m.groups, out);
         }
 
         /// Expand captures from findRunes into a bounded destination.
         /// Reserve one rune for the trailing zero, as in rregsub.
         pub fn substituteRunes(m: *const @This(), input: []const u21, replacement: []const u21, dest: []u21) []u21 {
-            if (dest.len == 0) return dest;
-            var out = FixedRunes{ .buffer = dest[0 .. dest.len - 1] };
-            m.expand(u21, input, std.mem.sliceTo(replacement, 0), &out) catch unreachable;
-            dest[out.used] = 0;
-            return dest[0..out.used];
-        }
-
-        fn expand(m: *const @This(), comptime T: type, input: []const T, replacement: []const T, out: anytype) !void {
-            var i: usize = 0;
-            while (i < replacement.len) : (i += 1) {
-                const group: usize = switch (replacement[i]) {
-                    '&' => 0,
-                    '\\' => blk: {
-                        i += 1;
-                        if (i == replacement.len) return;
-                        if (replacement[i] >= '0' and replacement[i] <= '9') break :blk replacement[i] - '0';
-                        try out.writeAll(replacement[i..][0..1]);
-                        continue;
-                    },
-                    else => {
-                        try out.writeAll(replacement[i..][0..1]);
-                        continue;
-                    },
-                };
-                if (m.groups[group]) |s| try out.writeAll(input[s.start..s.end]);
-            }
+            return rregsub(input, replacement, dest, &m.groups);
         }
     };
+}
+
+fn expand(comptime T: type, input: []const T, replacement: []const T, captures: []const ?Span, out: anytype) !void {
+    var i: usize = 0;
+    while (i < replacement.len) : (i += 1) {
+        const group: usize = switch (replacement[i]) {
+            '&' => 0,
+            '\\' => blk: {
+                i += 1;
+                if (i == replacement.len) return;
+                if (replacement[i] >= '0' and replacement[i] <= '9') break :blk replacement[i] - '0';
+                try out.writeAll(replacement[i..][0..1]);
+                continue;
+            },
+            else => {
+                try out.writeAll(replacement[i..][0..1]);
+                continue;
+            },
+        };
+        if (group < captures.len) {
+            if (captures[group]) |span| try out.writeAll(input[span.start..span.end]);
+        }
+    }
+}
+
+fn boundedSub(comptime T: type, input: []const T, replacement: []const T, dest: []T, captures: []const ?Span) []T {
+    if (dest.len == 0) return dest;
+    var out = FixedBuffer(T){ .buffer = dest[0 .. dest.len - 1] };
+    expand(T, input, std.mem.sliceTo(replacement, 0), captures, &out) catch unreachable;
+    dest[out.used] = 0;
+    return dest[0..out.used];
+}
+
+/// As in regsub, byte truncation may split a UTF-8 sequence.
+pub fn regsub(input: Str, replacement: Str, dest: []u8, captures: []const ?Span) []u8 {
+    return boundedSub(u8, input, replacement, dest, captures);
+}
+
+/// The destination slice counts runes, including the final zero.
+pub fn rregsub(input: []const u21, replacement: []const u21, dest: []u21, captures: []const ?Span) []u21 {
+    return boundedSub(u21, input, replacement, dest, captures);
 }
 
 const Range = struct { lo: u21, hi: u21 };
@@ -97,6 +118,7 @@ const Parser = struct {
     re: Regex,
     rest: Str,
     groups: usize = 0,
+    classes: usize = 0,
     message: Str = "bad regular expression",
 
     fn invalid(p: *Parser, message: Str) error{InvalidPattern} {
@@ -127,7 +149,33 @@ const Parser = struct {
         return c.value;
     }
 
+    fn libClass(p: *Parser) !Op {
+        if (p.classes == 128) return p.invalid("too many character classes; increase Reprog.class size");
+        p.classes += 1;
+        const negated = p.take('^');
+        const ranges = &p.re.ranges;
+        const start = ranges.items.len;
+        // A negated class starts with an implicit newline span. Each
+        // unquoted dash replaces the previous span's upper endpoint.
+        if (negated) try ranges.append(p.re.alloc, .{ .lo = '\n', .hi = '\n' });
+        while (!p.take(']')) {
+            const dash = p.take('-');
+            if (dash and (ranges.items.len == start or std.mem.startsWith(u8, p.rest, "]")))
+                return p.invalid("malformed '[]'");
+            const c = p.rune() catch return p.invalid("malformed '[]'");
+            if (dash) {
+                ranges.items[ranges.items.len - 1].hi = c;
+            } else {
+                if (ranges.items.len - start == 31)
+                    return p.invalid("char class too large; increase Reclass.spans size");
+                try ranges.append(p.re.alloc, .{ .lo = c, .hi = c });
+            }
+        }
+        return .{ .class = .{ .start = start, .end = ranges.items.len, .negated = negated } };
+    }
+
     fn class(p: *Parser) !Op {
+        if (p.re.options.libregexp) return p.libClass();
         errdefer {
             p.message = "malformed '[]'";
         }
@@ -242,8 +290,9 @@ pub fn compileDiagnostic(alloc: Allocator, pattern: Str, options: Options, messa
 
 fn compileAt(alloc: Allocator, pattern: Str, options: Options, message: *Str, offset: ?*usize) ParseError!Regex {
     // nextc reads a dangling escape as the expression terminator.
-    const escapes = pattern.len - std.mem.trimEnd(u8, pattern, "\\").len;
-    const source = pattern[0 .. pattern.len - escapes % 2];
+    const text = if (options.libregexp) std.mem.sliceTo(pattern, 0) else pattern;
+    const escapes = text.len - std.mem.trimEnd(u8, text, "\\").len;
+    const source = text[0 .. text.len - escapes % 2];
     var p = Parser{ .re = .{ .alloc = alloc, .options = options }, .rest = source };
     errdefer {
         message.* = p.message;
@@ -261,6 +310,47 @@ fn compileAt(alloc: Allocator, pattern: Str, options: Options, message: *Str, of
     return p.re;
 }
 
+pub const Reprog = Regex;
+pub const Resub = ?Span;
+
+pub fn regcomp(a: Allocator, pattern: Str) !Reprog {
+    return compile(a, pattern, .{ .libregexp = true });
+}
+pub fn regcomplit(a: Allocator, pattern: Str) !Reprog {
+    return compile(a, pattern, .{ .libregexp = true, .literal = true });
+}
+pub fn regcompnl(a: Allocator, pattern: Str) !Reprog {
+    return compile(a, pattern, .{ .libregexp = true, .dot_newline = true });
+}
+pub fn regerror(out: *std.Io.Writer, message: Str) !void {
+    try out.print("regerror: {s}\n", .{std.mem.sliceTo(message, 0)});
+}
+
+/// A non-null first capture limits the search on entry. Its end acts as
+/// end of line but its start does not introduce a new beginning of line.
+/// All offsets refer to the original string, in bytes or runes respectively.
+fn execute(comptime T: type, re: *const Reprog, input: []const T, captures: []Resub) !bool {
+    const region = if (captures.len != 0) captures[0] else null;
+    @memset(captures, null);
+    const start = if (region) |r| r.start else 0;
+    const end = if (region) |r| @min(r.end, input.len) else input.len;
+    if (start > end) return false;
+    const text = input[0 .. start + std.mem.sliceTo(input[start..end], 0).len];
+    var work: Workspace(128) = .{};
+    defer work.deinit(re.alloc);
+    const match = try work.search(re, T, text, start) orelse return false;
+    const n = @min(captures.len, match.groups.len);
+    @memcpy(captures[0..n], match.groups[0..n]);
+    return true;
+}
+
+pub fn regexec(re: *const Reprog, input: Str, captures: []Resub) !bool {
+    return execute(u8, re, input, captures);
+}
+pub fn rregexec(re: *const Reprog, input: []const u21, captures: []Resub) !bool {
+    return execute(u21, re, input, captures);
+}
+
 pub const Regex = struct {
     alloc: Allocator,
     options: Options,
@@ -274,7 +364,7 @@ pub const Regex = struct {
     }
 
     fn contains(re: *const Regex, class: Class, c: u21) bool {
-        if (class.negated and (c == '\n' or (re.options.grep and c > 0xffff))) return false;
+        if (!re.options.libregexp and class.negated and (c == '\n' or (re.options.grep and c > 0xffff))) return false;
         for (re.ranges.items[class.start..class.end]) |r| {
             if (r.lo <= c and c <= r.hi) return !class.negated;
         }
@@ -352,10 +442,11 @@ const Bounds = enum { normal, sam_text, sam_address };
 fn Workspace(comptime groups: usize) type {
     return struct {
         const State = Capture(groups);
+        const Visit = struct { pos: usize, start: usize };
         const Thread = struct { pc: usize, match: State, skip: u3 = 0 };
         current: std.ArrayList(Thread) = .empty,
         next: std.ArrayList(Thread) = .empty,
-        visited: []usize = &.{},
+        visited: []Visit = &.{},
 
         fn deinit(work: *@This(), alloc: Allocator) void {
             work.current.deinit(alloc);
@@ -372,9 +463,9 @@ fn Workspace(comptime groups: usize) type {
             const next = &work.next;
             current.clearRetainingCapacity();
             next.clearRetainingCapacity();
-            if (work.visited.len == 0) work.visited = try alloc.alloc(usize, re.code.items.len);
+            if (work.visited.len == 0) work.visited = try alloc.alloc(Visit, re.code.items.len);
             const visited = work.visited;
-            @memset(visited, std.math.maxInt(usize));
+            @memset(visited, .{ .pos = std.math.maxInt(usize), .start = 0 });
             var best: ?State = null;
             var pos = start;
             while (pos <= end) {
@@ -393,18 +484,25 @@ fn Workspace(comptime groups: usize) type {
                     initial.groups[0] = .{ .start = pos, .end = pos };
                     try current.append(alloc, .{ .pc = re.start, .match = initial });
                 }
-                // Earlier starting positions run first. A second visit to the
-                // same instruction cannot improve its future match.
-                std.mem.reverse(Thread, current.items);
-                while (current.pop()) |thread| {
-                    var t = thread;
+                // libregexp schedules split alternatives at the back of
+                // the current list. This breaks ties between captures
+                // when two paths produce the same whole match.
+                const fifo = re.options.libregexp;
+                if (!fifo) std.mem.reverse(Thread, current.items);
+                var head: usize = 0;
+                while (head < current.items.len) {
+                    var t = if (fifo) current.items[head] else current.pop().?;
+                    if (fifo) head += 1;
                     if (t.skip != 0) {
                         t.skip -= 1;
                         try next.append(alloc, t);
                         continue;
                     }
-                    while (visited[t.pc] != pos) {
-                        visited[t.pc] = pos;
+                    // A delayed branch can reach the same instruction
+                    // with an earlier start. Only that can improve it.
+                    const origin = t.match.groups[0].?.start;
+                    while (visited[t.pc].pos != pos or origin < visited[t.pc].start) {
+                        visited[t.pc] = .{ .pos = pos, .start = origin };
                         const inst = re.code.items[t.pc];
                         t.pc = inst.next;
                         switch (inst.op) {
@@ -439,6 +537,7 @@ fn Workspace(comptime groups: usize) type {
                     }
                 }
                 if (rune == null or (!reverse and best != null and next.items.len == 0)) break;
+                current.clearRetainingCapacity();
                 std.mem.swap(std.ArrayList(Thread), current, next);
                 pos += if (re.options.grep) 1 else rune.?.width;
             }
@@ -656,4 +755,56 @@ test "grep repeats literal bytes and whole classes" {
         const hit = try m.re.find(case.input, 0);
         try t.expectEqual(case.span, if (hit) |match| match.groups[0] else null);
     }
+}
+
+test "libregexp searches respect region end, NUL termination and output capacity" {
+    const t = std.testing;
+    var re = try regcomp(t.allocator, "(λ+)$\x00ignored");
+    defer re.deinit();
+    var captures: [3]Resub = .{ .{ .start = 1, .end = 5 }, null, null };
+    try t.expect(try regexec(&re, "xλλz", &captures));
+    try t.expectEqual(Span{ .start = 1, .end = 5 }, captures[1].?);
+    try t.expect(captures[2] == null);
+    var dst: [4]u8 = undefined;
+    try t.expectEqualStrings("λ\xce", regsub("xλλz", "\\1", &dst, &captures));
+    try t.expectEqual(0, dst[3]);
+    try t.expectEqualStrings("", regsub("", "&\\9", &dst, &.{}));
+    try t.expectEqualStrings("x", regsub("", "x\x00y", &dst, &.{}));
+    captures[0] = null;
+    try t.expect(!try regexec(&re, "x\x00λ", &captures));
+    for (captures) |capture| try t.expect(capture == null);
+    try t.expect(try rregexec(&re, &.{ 'λ', 0, 'z' }, &captures));
+    try t.expectEqual(Span{ .start = 0, .end = 1 }, captures[1].?);
+}
+
+test "libregexp variants and equal-length capture precedence" {
+    const t = std.testing;
+    var literal = try regcomplit(t.allocator, "a.b");
+    defer literal.deinit();
+    try t.expect(try regexec(&literal, "a.b", &.{}));
+    try t.expect(!try regexec(&literal, "axb", &.{}));
+    var nl = try regcompnl(t.allocator, "a.b");
+    defer nl.deinit();
+    try t.expect(try regexec(&nl, "a\nb", &.{}));
+    var re = try regcomp(t.allocator, "(a*)(a*)");
+    defer re.deinit();
+    var captures: [3]Resub = @splat(null);
+    try t.expect(try regexec(&re, "a", &captures));
+    try t.expectEqual(Span{ .start = 0, .end = 1 }, captures[1].?);
+    try t.expectEqual(Span{ .start = 1, .end = 1 }, captures[2].?);
+}
+
+test "libregexp dash replaces prior range end, including the implicit newline" {
+    const t = std.testing;
+    var re = try regcomp(t.allocator, "[a-b-d]+");
+    defer re.deinit();
+    var captures: [1]Resub = .{null};
+    try t.expect(try regexec(&re, "abcde", &captures));
+    try t.expectEqual(Span{ .start = 0, .end = 4 }, captures[0].?);
+    var neg = try regcomp(t.allocator, "[^-a]");
+    defer neg.deinit();
+    try t.expect(!try regexec(&neg, "!A", &.{}));
+    try t.expect(try regexec(&neg, "b", &.{}));
+    const letters: [32]u8 = @splat('a');
+    try t.expectError(error.InvalidPattern, regcomp(t.allocator, "[" ++ &letters ++ "]"));
 }
