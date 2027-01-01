@@ -5084,7 +5084,8 @@ const View = struct {
                 w.origin = backLines(w.doc.body.items, w.dot.start, 1);
                 return true;
             },
-            'b', 'f' => if (line.len > 1 and !std.ascii.isWhitespace(line[1])) return error.Command,
+            'b' => if (line.len > 1 and !std.ascii.isWhitespace(line[1])) return error.Command,
+            'f' => {},
             else => return false,
         }
         if (line[0] == 'b') {
@@ -5098,16 +5099,28 @@ const View = struct {
             v.activate(other.id);
             return true;
         }
-        if (arg.len != 0) {
-            const path = try v.editPath(w, h.a, arg);
-            defer h.a.free(path);
-            for (h.windows.items) |other| {
-                if (other.deleted or other.doc == w.doc or !eq(path, other.tag.items[0..other.name_len])) continue;
-                const msg = try std.fmt.allocPrint(h.a, "warning: duplicate file name \"{s}\"\n", .{path});
-                defer h.a.free(msg);
-                try h.output(0, msg);
-                break;
+        // collecttoken(wordx) preserves leading blanks. A bare f prints
+        // the name, while f followed only by blanks clears it.
+        const raw = std.mem.trimStart(u8, script, " \t")[1..];
+        const token = if (std.mem.endsWith(u8, raw, "\n")) raw[0 .. raw.len - 1] else raw;
+        if (std.mem.findScalar(u8, token, '\n') != null) return false;
+        if (token.len != 0) {
+            var words = std.mem.tokenizeAny(u8, token, " \t");
+            const file = words.next() orelse "";
+            if (words.next()) |extra| {
+                try h.warn("Edit: newline expected (saw {s})\n", .{extra[0..advance(extra, 0, 1)]});
+                return true;
             }
+            const path = if (file.len == 0 or std.fs.path.isAbsolute(file))
+                try h.a.dupe(u8, file)
+            else
+                try v.relativeLookup(w, file) orelse try v.editPath(w, h.a, file);
+            defer h.a.free(path);
+            if (path.len != 0) for (0..h.windows.items.len) |i| {
+                const other = h.windows.items[i];
+                if (other.deleted or other.doc == w.doc or !eq(path, other.tag.items[0..other.name_len])) continue;
+                try h.warn("warning: duplicate file name \"{s}\"\n", .{path});
+            };
             if (!eq(w.tag.items[0..w.name_len], path)) {
                 try w.changeName(h, path);
                 w.doc.setDirty(true);
@@ -10734,6 +10747,36 @@ test "Acme Edit e adjusts each selection and only selects inserted text at the o
     try t.expectEqual(zero, w.dot);
     try w.history(&h, false);
     try t.expectEqualStrings("λ", peer.doc.body.items);
+}
+
+test "Acme Edit f preserves relative names and separates blank names from bare status" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("sub/original");
+    try v.editCommand(w, "f\n");
+    const log = h.get(h.error_window.?).?;
+    try t.expectEqualStrings(" +. sub/original\n", log.doc.body.items);
+    try v.editCommand(w, "f new\\ λ");
+    try v.editCommand(w, "f 'two words'");
+    try t.expect(std.mem.endsWith(u8, log.doc.body.items, "Edit: newline expected (saw λ)\nEdit: newline expected (saw w)\n"));
+    try t.expectEqualStrings("sub/original", try w.path());
+    try t.expectEqual(0, w.doc.revision);
+    const duplicate = try h.create("sub/renamed");
+    _ = try h.zerox(duplicate);
+    const offset = log.doc.body.items.len;
+    try v.editCommand(w, "f./renamed\t \n");
+    try t.expectEqualStrings("sub/renamed", try w.path());
+    try t.expectEqualStrings("warning: duplicate file name \"sub/renamed\"\nwarning: duplicate file name \"sub/renamed\"\n'+. sub/renamed\n", log.doc.body.items[offset..]);
+    try v.editCommand(w, "f\t ");
+    try t.expectError(error.NoFile, w.path());
+    try t.expect(std.mem.endsWith(u8, log.doc.body.items, "'+. \n"));
+    try w.history(&h, false);
+    try t.expectEqualStrings("sub/renamed", try w.path());
+    try w.history(&h, false);
+    try t.expectEqualStrings("sub/original", try w.path());
+    try t.expect(!w.doc.dirty);
 }
 
 test "Edit b f and counted u use Acme files, status marks and persistent history" {
