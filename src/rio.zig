@@ -89,7 +89,7 @@ const Manager = struct {
     drag: ?Drag = null,
     frame: Frame = .{},
     awaiting_class: bool = false,
-    terminal_min: Point = .{ .x = 100, .y = 50 },
+    terminal_hints: Drag.Hints = .{},
     restarting: bool = false,
     tabcode: u8 = 0,
     fn popup(m: *Manager, button: u8, p: Point) !void {
@@ -200,9 +200,10 @@ const Manager = struct {
         const border: i32 = if (action == .new) m.frame.thickness else X.half(&try m.q.dimensions(id), 20);
         r.width -= 2 * border;
         r.height -= 2 * border;
-        const invalid = r.width < 4 or r.height < 4 or r.width > 65535 or r.height > 65535;
+        const invalid = r.width < 4 or r.height < 4 or r.width > 65535 or r.height > 65535 or
+            r.width < drag.hints.min.x or r.height < drag.hints.min.y;
         if (action == .new) {
-            if (invalid or r.width < m.terminal_min.x or r.height < m.terminal_min.y) return m.closeClient(id, true);
+            if (invalid) return m.closeClient(id, true);
             try m.manage(id, false, r);
         } else if (!invalid and m.find(id) != null) {
             try r.configure(m.w, id);
@@ -219,7 +220,9 @@ const Manager = struct {
             if (action == .new or (action == .reshape and m.target != 0)) {
                 try m.w.request(30, 0, &.{ m.w.id + 14, 0, 0x200c }, "");
                 m.drag = .{ .from = p, .button = button, .border = m.frame.thickness };
-                if (action == .reshape) {
+                if (action == .new) {
+                    m.drag.?.hints = m.terminal_hints;
+                } else {
                     const i = m.find(m.target) orelse return m.cancel();
                     m.drag.?.hints = m.clients.items[i].hints;
                     m.drag.?.border = if (m.clients.items[i].outer == null) 0 else m.frame.thickness;
@@ -430,7 +433,9 @@ const Manager = struct {
                 const name = std.mem.sliceTo(pair[1], 0);
                 const term = std.mem.find(u8, name, "term") != null or std.mem.find(u8, name, "Term") != null or (eq(name, "Plan9") and eq(pair[0], "9term"));
                 if (term and place and m.pending == null) {
-                    m.terminal_min = if (flags & (16 | 256) != 0) Drag.Hints.parse(normal).min else .{ .x = 100, .y = 50 };
+                    m.terminal_hints = Drag.Hints.parse(normal);
+                    m.terminal_hints.terminal = true;
+                    if (flags & (16 | 256) == 0) m.terminal_hints.min = .{ .x = 100, .y = 50 };
                     m.pending = .new;
                     m.target = id;
                     try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, 0, m.w.id + 13, 0 }, "");
@@ -462,7 +467,7 @@ const Manager = struct {
         // Enter and pointer motion reveal a crossing onto the native border.
         try m.w.request(2, 0, &.{ id, 1 << 11, (1 << 22) | (1 << 21) | 0x50 }, "");
         for (1..6) |button| try m.w.request(28, 0, &.{ id, 0x0100200c, 0, 0, 0x80000000 | @as(u32, @intCast(button)) }, "");
-        try m.clients.append(m.a, .{ .id = id, .desktop = m.desktop, .border = border, .hints = Drag.Hints.parse(normal), .outer = if (thickness != 0) outer else null, .hold = try m.holdMode(id) });
+        try m.clients.append(m.a, .{ .id = id, .desktop = m.desktop, .border = border, .hints = if (placement != null) m.terminal_hints else Drag.Hints.parse(normal), .outer = if (thickness != 0) outer else null, .hold = try m.holdMode(id) });
         if (iconic and m.history.push(id)) {
             const hidden = &m.clients.items[m.clients.items.len - 1];
             hidden.hidden = true;
@@ -609,7 +614,13 @@ const Manager = struct {
             23 => try m.configure(msg),
             28 => if (id == 40) {
                 const window = X.word(msg, 4);
-                if (m.find(window)) |i| m.clients.items[i].hints = Drag.Hints.parse(try m.q.property(window, 40));
+                if (m.find(window)) |i| {
+                    // event.c refreshes size flags but leaves the grid origin
+                    // (min_dx, min_dy) established by manage.c unchanged.
+                    const next = Drag.Hints.parse(try m.q.property(window, 40));
+                    m.clients.items[i].hints.step = next.step;
+                    m.clients.items[i].hints.max = next.max;
+                }
             } else if (id == m.atoms.hold) {
                 const window = X.word(msg, 4);
                 if (m.find(window)) |i| {
