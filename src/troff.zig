@@ -104,6 +104,8 @@ const Device = struct {
     printed_y: ?i64 = null,
     offset: i64 = 720,
     y: i64 = 0,
+    y_extra: i64 = 0,
+    pre_page: bool = false,
     active: bool = false,
     current: Style = .{},
     ascii_space: bool = false,
@@ -147,6 +149,11 @@ const Device = struct {
         const base = if (eq(code, " ")) f.space else f.widths.get(code) orelse (try d.metrics(.{})).widths.get(code) orelse 50;
         return @divTrunc(base * style.size + 5, 10);
     }
+    fn atBottom(d: *const Device) bool {
+        const scale: i64 = if (d.mode == .terminal) 40 else 1;
+        return (d.page_len - d.y) * scale <= d.y_extra;
+    }
+
     fn startPage(d: *Device, style: Style) !void {
         if (d.active) return;
         d.active = true;
@@ -157,8 +164,9 @@ const Device = struct {
             try d.out.writeAll("\n\n");
             d.y = 6;
         }
+        defer d.pre_page = false;
         if (d.mode != .device) return;
-        if (d.page == 1) try d.out.writeAll("V0\n");
+        if (d.page == 1 and !d.pre_page) try d.out.writeAll("V0\n");
         try d.out.print("p{d}\n", .{d.page});
         for (d.mounts, 1..) |face, i| try d.out.print("x font {d} {s}\n", .{ i, face });
         d.current = style;
@@ -167,9 +175,10 @@ const Device = struct {
     fn pageEnd(d: *Device, final: bool) !void {
         if (d.mode == .device) {
             if (final) try d.out.writeAll("x trailer\n");
-            try d.out.print("V{d}\n", .{if (d.active) d.page_len else @as(i64, 0)});
+            const bottom = if (d.pre_page) @max(d.page_len + 1, d.y) else d.page_len;
+            try d.out.print("V{d}\n", .{if (d.active) bottom else @as(i64, 0)});
             if (final) try d.out.writeAll("x stop\n");
-        } else if (d.active and d.mode == .terminal) try repeat(d.out, '\n', d.page_len - d.y) else if (d.active and d.mode == .ascii) try d.out.writeByte('\n');
+        } else if (d.active and d.mode == .terminal) try repeat(d.out, '\n', @divFloor((d.page_len - d.y) * 40 - d.y_extra, 40)) else if (d.active and d.mode == .ascii) try d.out.writeByte('\n');
         if (d.active) if (d.running) |layout| {
             try d.out.writeAll("\n\n");
             try Running.line(layout.footer, d.a, d.page, d.out);
@@ -177,8 +186,9 @@ const Device = struct {
         };
         d.raster = null; // troff2png takes the first page only.
         d.active = false;
-        d.page += 1;
+        if (!d.pre_page) d.page += 1;
         d.y = 0;
+        d.y_extra = 0;
         d.ascii_space = false;
     }
     fn space(d: *Device, n: i64, size: i64) !void {
@@ -207,7 +217,7 @@ const Device = struct {
     }
     fn outputLine(d: *Device, glyphs: []const Glyph, indent: i64, spacing: i64) !void {
         if (glyphs.len == 0) return;
-        if (d.y >= d.page_len) try d.pageEnd(false);
+        if (d.atBottom()) try d.pageEnd(false);
         try d.startPage(glyphs[0].style);
         const w = d.out;
         const typeset = d.mode == .device;
@@ -262,6 +272,7 @@ const Device = struct {
 };
 const Adjust = enum { both, left, right, center };
 const SavedLine = struct {
+    extra: i64 = 0,
     glyphs: []const Glyph,
     indent: i64,
     spacing: i64,
@@ -275,6 +286,7 @@ const Diversion = struct {
     key: Str,
     lines: std.ArrayList(SavedLine) = .empty,
     height: i64 = 0,
+    extra: i64 = 0,
     width: i64 = 0,
 
     fn distance(div: *const Diversion) ?i64 {
@@ -342,6 +354,7 @@ const Formatter = struct {
     underline: i64 = 0,
     underline_face: usize = 2,
     no_space: bool = false,
+    saved_space: i64 = 0,
     temp: ?i64 = null,
     center: i64 = 0,
     input_left: i64 = 0,
@@ -459,7 +472,7 @@ const Formatter = struct {
             // operands before applying the operator.
             const scaled = std.math.clamp(amt * f.unit(units, default == 'v'), -1e8, 1e8);
             var val: i64 = @intFromFloat(if (f.html != null or (f.terminal() and default == 'v')) scaled else @round(scaled));
-            if (absolute) val = std.math.clamp(val - f.verticalUnits(f.verticalPosition()), -100000000, 100000000);
+            if (absolute) val = std.math.clamp(val - f.positionUnits(), -100000000, 100000000);
             total = std.math.clamp(switch (op) {
                 '-' => total - val,
                 '*' => total * val,
@@ -479,6 +492,10 @@ const Formatter = struct {
     }
     fn verticalPosition(f: *Formatter) i64 {
         return if (f.diversion) |div| div.height else f.d.y;
+    }
+    fn positionUnits(f: *Formatter) i64 {
+        const extra = if (f.diversion) |div| div.extra else f.d.y_extra;
+        return f.verticalUnits(f.verticalPosition()) + extra;
     }
     fn verticalUnits(f: *Formatter, distance: i64) i64 {
         return if (f.terminal()) distance * 40 else distance;
@@ -512,14 +529,14 @@ const Formatter = struct {
             if (html.fontRegister(f, key)) |val| return val;
         }
         if (eq(key, ".L")) return f.line_spacing;
-        if (eq(key, ".d")) return f.verticalUnits(f.verticalPosition());
+        if (eq(key, ".d")) return f.positionUnits();
         if (eq(key, ".t") and f.html == null) {
-            if (f.diversion) |div| return if (div.distance()) |n| f.verticalUnits(n) else std.math.maxInt(i32);
+            if (f.diversion) |div| return if (div.distance()) |n| f.verticalUnits(n) - div.extra else std.math.maxInt(i32);
             const limit = if (f.nextTrap()) |trap| trap.absolute(f.d.page_len) else f.d.page_len;
-            return f.verticalUnits(limit - f.d.y);
+            return f.verticalUnits(limit - f.d.y) - f.d.y_extra;
         }
         const keys = [_]Str{ ".s", ".f", ".v", ".l", ".i", ".o", ".p", ".u", ".j", ".T", "%", "nl", ".$" };
-        const vals = [_]i64{ f.style.size, @intCast(f.style.face), f.verticalUnits(f.spacing), f.length, f.indent, f.d.offset, f.verticalUnits(f.d.page_len), @intFromBool(f.fill), @intFromBool(f.adjust != .left), 1, f.d.page, f.verticalUnits(f.d.y), @intCast(f.params.len) };
+        const vals = [_]i64{ f.style.size, @intCast(f.style.face), f.verticalUnits(f.spacing), f.length, f.indent, f.d.offset, f.verticalUnits(f.d.page_len), @intFromBool(f.fill), @intFromBool(f.adjust != .left), 1, f.d.page - @as(i64, @intFromBool(f.d.active and f.d.pre_page)), f.verticalUnits(f.d.y) + f.d.y_extra, @intCast(f.params.len) };
         for (keys, vals) |k, v| if (eq(k, key)) return v;
         return null;
     }
@@ -725,7 +742,7 @@ const Formatter = struct {
             try f.saved.put(f.d.a, div.key, div.lines.items);
             _ = f.macros.remove(div.key);
             // tab.utf uses 240 basic units per inch (6 lines or 10 columns).
-            (try f.number("dn")).value = if (f.terminal()) 40 * div.height else div.height;
+            (try f.number("dn")).value = f.verticalUnits(div.height) + div.extra;
             (try f.number("dl")).value = if (f.terminal()) 24 * div.width else div.width;
             return;
         }
@@ -791,7 +808,9 @@ const Formatter = struct {
             // A trap encountered between input lines can continue filling
             // the current paragraph until the macro itself requests a break.
             if (mode != .output) {
+                const page = f.d.page;
                 try f.fire(t.key);
+                if (f.d.page != page) return;
                 continue;
             }
             // Traps can interrupt a line while its last word is still being
@@ -823,11 +842,48 @@ const Formatter = struct {
     fn pageStart(f: *Formatter, mode: TrapMode) !void {
         if (f.diversion != null or f.html != null) return;
         f.before_first_page = false;
-        if (f.d.y >= f.d.page_len) {
+        if (f.d.atBottom()) {
             try f.d.pageEnd(false);
             f.trap_floor = -1;
         }
         if (f.trap_floor < 0) try f.pageTraps(mode);
+    }
+
+    fn savedSpace(f: *Formatter, amount: i64) !void {
+        if (amount < 0) return;
+        // sv accumulates in basic units across pages and diversions.
+        // Its default is one unit, not a full line of vertical spacing.
+        if (f.diversion == null and f.d.atBottom()) try f.pageStart(.input);
+        f.saved_space +|= amount;
+        const initial = f.before_first_page and f.diversion == null;
+        const room = (f.builtin(".t") orelse return) + @as(i64, @intFromBool(initial));
+        if (f.saved_space > room) return;
+        const units = f.saved_space;
+        f.saved_space = 0;
+        if (f.diversion) |div| {
+            const n = @divTrunc(units, f.verticalUnits(1));
+            const extra = units - f.verticalUnits(n);
+            div.extra += extra;
+            try f.emit(&.{}, 0, n);
+            div.lines.items[div.lines.items.len - 1].extra = extra;
+            return f.diversionTrap();
+        }
+        if (units == 0) return;
+        if (initial) {
+            // casesv calls newline directly while nl still starts at -1.
+            // The first device page remains unnumbered until ejection.
+            f.before_first_page = false;
+            f.d.pre_page = true;
+            f.d.active = true;
+            f.d.current = .{ .face = 0, .size = 0 };
+            f.d.y_extra = -1;
+            f.trap_floor = 0;
+        } else try f.pageStart(.input);
+        const n = @divTrunc(units, f.verticalUnits(1));
+        f.d.y_extra += units - f.verticalUnits(n);
+        try f.d.space(n, f.style.size);
+        try f.pageTraps(.input);
+        if (f.d.atBottom()) try f.pageStart(.input);
     }
 
     fn needSpace(f: *Formatter, need: i64) !void {
@@ -918,6 +974,8 @@ const Formatter = struct {
         for (lines) |line| {
             if (f.fuel == 0) return error.ExpansionTooLarge;
             f.fuel -= 1;
+            // FLSS followed by zero terminates the saved input stream.
+            if (line.spacing == 0 and line.extra == 0) return;
             if (f.fill and line.glyphs.len == 0) {
                 // getch ignores the saved FLSS in fill mode. Only the
                 // newline survives, even for reverse or multi-line motion.
@@ -930,6 +988,9 @@ const Formatter = struct {
                 if (line.spacing < 0) {
                     try f.moveUp(@max(0, f.verticalPosition() + line.spacing));
                     continue;
+                }
+                if (line.extra != 0) {
+                    if (f.diversion) |div| div.extra += line.extra else f.d.y_extra += line.extra;
                 }
                 try f.output(line.glyphs, if (line.glyphs.len == 0) 0 else line.indent + f.indent, line.spacing);
                 continue;
@@ -1200,7 +1261,7 @@ const Formatter = struct {
                 defer f.word = saved_word;
                 defer f.interrupted = previous;
                 try f.flush(true);
-                if (f.d.y >= f.d.page_len) try f.pageStart(.input);
+                if (f.d.atBottom()) try f.pageStart(.input);
             }
             if (w.start == word.len) {
                 f.pending = 0;
@@ -1600,7 +1661,7 @@ const Formatter = struct {
         if (f.html == null and eq(cmd, "mk")) {
             const y = f.verticalPosition();
             if (arg.len != 0) {
-                (try f.number(arg)).value = f.verticalUnits(y);
+                (try f.number(arg)).value = f.positionUnits();
             } else if (f.diversion) |div| div.mark = y else f.mark = y;
             return;
         }
@@ -1772,6 +1833,8 @@ const Formatter = struct {
             }
             return;
         }
+        if (f.html == null and eq(cmd, "sv")) return f.savedSpace(if (arg.len == 0) 1 else f.verticalUnits(f.value(arg, 'v')));
+        if (f.html == null and eq(cmd, "os")) return f.savedSpace(0);
         if (eq(cmd, "ne")) return f.needSpace(if (arg.len == 0) f.spacing else f.value(arg, 'v'));
         const breaking = [_]Str{ "br", "sp", "bp", "in", "ti", "ce", "fi", "nf" };
         for (breaking) |key| {
@@ -1788,16 +1851,21 @@ const Formatter = struct {
             if (f.d.running != null and f.d.page > 1 and !f.d.active) return;
             if (!f.no_space and amount > 0) {
                 const distance = if (f.diversion) |div| div.distance() orelse amount else amount;
-                try f.output(&.{}, 0, @min(distance, amount));
+                try f.emit(&.{}, 0, @min(distance, amount));
+                if (f.diversion != null) try f.diversionTrap() else try f.pageTraps(.input);
             }
             if (amount < 0) try f.moveUp(@max(0, f.verticalPosition() + amount));
             return;
         }
         if (eq(cmd, "bp")) {
             try f.d.startPage(f.style);
+            const page = f.d.page;
             try f.pageTraps(.finish);
-            try f.d.pageEnd(false);
-            f.trap_floor = -1;
+            // A trap may have released enough saved space to eject.
+            if (page == f.d.page) {
+                try f.d.pageEnd(false);
+                f.trap_floor = -1;
+            }
             if (arg.len != 0) f.d.page = f.value(arg, 'u');
             return;
         }
@@ -1964,7 +2032,7 @@ const Formatter = struct {
     fn finish(f: *Formatter) !void {
         // An explicit break at the bottom has already advanced to the
         // next page. A line filled by the final flush does not advance.
-        if (!f.before_first_page and (!f.d.active or f.d.y >= f.d.page_len)) {
+        if (!f.before_first_page and (!f.d.active or f.d.atBottom())) {
             try f.pageStart(.input);
             try f.d.startPage(f.style);
         }
