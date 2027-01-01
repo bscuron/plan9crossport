@@ -335,3 +335,24 @@ three
 four
 ROFF
 compare nroff
+# A new line length takes effect after the active line has broken.
+cat >"$tmp/in" <<'ROFF'
+.na
+.ll 6n
+one
+.ll +6n
+two three four five
+.br
+.ll
+plain
+longer
+.ll 12n
+new line
+.br
+.ll 12n
+one
+.ll 5n
+two three four five six
+ROFF
+compare nroff
+compare troff
