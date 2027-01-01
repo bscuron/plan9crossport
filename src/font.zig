@@ -246,24 +246,55 @@ pub const Font = struct {
         }
         return error.FileNotFound;
     }
+    /// libdraw's named subfont cache remembers one file per display.
+    /// Each font owns its glyphs, so only the name is borrowed here.
+    pub const SubfontCache = struct {
+        owner: ?*const Font = null,
+        path: Str = "",
+        loaded: bool = false,
+
+        pub fn forget(cache: *SubfontCache, f: *const Font) void {
+            if (cache.owner == f) cache.* = .{};
+        }
+    };
+
+    pub fn cachedGlyph(f: *Font, rune: u21, cache: *SubfontCache) !?Glyph {
+        cache.loaded = false;
+        return f.lookup(rune, true, cache);
+    }
+
     pub fn glyph(f: *Font, rune: u21) !?Glyph {
-        return f.lookup(rune, true);
+        return f.lookup(rune, true, null);
     }
     pub fn glyphExact(f: *Font, rune: u21) !?Glyph {
-        return f.lookup(rune, false);
+        return f.lookup(rune, false, null);
     }
-    fn lookup(f: *Font, rune: u21, comptime fallback: bool) !?Glyph {
+    fn lookup(f: *Font, rune: u21, comptime fallback: bool, cache: ?*SubfontCache) !?Glyph {
         // loadchar stops at the first matching descriptor, even when
         // its subfont is unavailable or the glyph has no advance.
         for (f.ranges) |*r| {
             if (rune < r.low or rune > r.high) continue;
-            if (r.sub == null and f.outline != null) r.sub = try f.outline.?.block(f.arena.allocator(), r.low, @divTrunc(f.height, f.scale), true);
-            if (r.sub == null and f.generated != null) r.sub = try f.generated.?.block(f.arena.allocator(), r.low);
-            if (r.sub == null and f.pcf != null) r.sub = try f.pcf.?.block(f.arena.allocator(), r.low);
-            if (r.sub == null) r.sub = f.read(r.path) catch |err| switch (err) {
-                error.FileNotFound => break,
-                else => return err,
-            };
+            if (r.sub == null) {
+                const a = f.arena.allocator();
+                r.sub = if (f.outline) |outline|
+                    try outline.block(a, r.low, @divTrunc(f.height, f.scale), true)
+                else if (f.generated) |generated|
+                    try generated.block(a, r.low)
+                else if (f.pcf) |pcf|
+                    try pcf.block(a, r.low)
+                else
+                    f.read(r.path) catch |err| switch (err) {
+                        error.FileNotFound => break,
+                        else => return err,
+                    };
+                if (cache) |c| {
+                    const named = r.path.len != 0 and f.pcf == null;
+                    if (!named or c.owner == null or c.owner.?.scale != f.scale or !std.mem.eql(u8, c.path, r.path))
+                        c.loaded = true;
+                    c.owner = f;
+                    c.path = if (named) r.path else "";
+                }
+            }
             const sf = &r.sub.?;
             const index = @as(usize, rune - r.low) + r.offset;
             if (index + 1 >= sf.table.len / 6 or sf.table[6 * index + 5] == 0) {
@@ -277,7 +308,7 @@ pub const Font = struct {
             if (!draw.rectinrect(rect, sf.bits.r)) return error.BadSubfont;
             return .{ .image = sf.bits, .rect = rect, .bearing = @as(i32, @as(i8, @bitCast(ch[4]))) * f.scale, .advance = @as(i32, ch[5]) * f.scale, .baseline = f.ascent - sf.ascent * f.scale, .scale = f.scale };
         }
-        if (fallback and rune != 0) return f.lookup(0, false);
+        if (fallback and rune != 0) return f.lookup(0, false, cache);
         return null;
     }
     pub fn runeWidth(f: *Font, rune: u21) !i32 {

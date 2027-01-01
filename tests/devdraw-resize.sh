@@ -1043,13 +1043,22 @@ void curves(void) {
     free(bottom);
     char *name=smprint("%s.depth",getenv("P9_TEST_FONT"));
     Font *mixed=openfont(display,name);
-    char *runs[]={"AAA","ABA","ACA","ADA","DBA"};
-    int depths[]={1,2,4,8,8};
+    // E starts another file of the same depth. Its second use and F
+    // hit the cache. G reopens the file used by D.
+    char *runs[]={"AAA","ABA","ACA","ADA","DBA","AEA","AEA","AFA","AGA"};
+    int depths[]={1,2,4,8,8,8,8,8,8};
     for(int i=0;i<nelem(runs);i++){
         if(!mixed || string(dst,Pt(98,1+4*i),ink,ZP,mixed,runs[i]).x!=107 ||
            mixed->cacheimage->depth!=depths[i] || mixed->width!=3)
             sysfatal("mixed cache depth %d: %r",depths[i]);
     }
+    // A read by another font replaces the display-wide cached name.
+    Font *peer=openfont(display,name);
+    if(!peer || stringwidth(peer,"E")!=3)
+        sysfatal("peer subfont: %r");
+    string(dst,Pt(98,37),ink,ZP,mixed,"AHA");
+    string(dst,Pt(98,41),ink,ZP,mixed,"AIA");
+    freefont(peer);
     freefont(mixed);
     free(name);
     if(unloadimage(dst,dst->r,pixels,sizeof pixels)!=sizeof pixels)
@@ -1224,7 +1233,7 @@ cp src/font/lucm/latin1.9 "$tmp/high"
 cp src/font/lucm/latin1.9 "$tmp/low"
 # A narrower glyph in a deeper subfont forces a cache change without
 # increasing cell width. A patterned foreground exposes batch boundaries.
-printf '4 3\n65 65 mask1\n66 66 mask2\n67 67 mask4\n68 68 mask8\n' >"$P9_TEST_FONT.depth"
+printf '4 3\n65 65 mask1\n66 66 mask2\n67 67 mask4\n68 68 mask8\n69 69 mask8b\n70 70 mask8b\n71 71 mask8\n72 72 mask8b\n73 73 mask8\n' >"$P9_TEST_FONT.depth"
 for depth in 1 2 4 8; do
     {
         printf '%11s %11d %11d %11d %11d ' "k$depth" 0 0 3 3
@@ -1240,6 +1249,7 @@ for depth in 1 2 4 8; do
         printf '\000\000\000\000\000'
     } >"$tmp/mask$depth"
 done
+cp "$tmp/mask8" "$tmp/mask8b"
 cp src/font/fixed/4x6.0000 "$tmp/choices"
 cp src/font/fixed/5x7.0000 "$tmp/choices.0"
 cp src/font/fixed/6x10.0000 "$tmp/choices.1"
