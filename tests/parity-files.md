@@ -650,3 +650,17 @@ RPC stub fail. The Twstat carries 53 bytes with name `next` and mode
 also check that a second error during close preserves the open error,
 that a failed second walk clunks the first batch's fid and that a
 loopback ramfs truncation is visible in a later stat.
+
+### lib9pclient multiplexed reads
+
+Use `fsinit` on one end of a private full-duplex pipe. Have the peer
+return version 9P2000 and msize 8192. The version request has tag 65535.
+Launch two libthread readers calling `fsread` for one byte on fids 2
+and 3. Wait for both reads on the peer before answering. With fid 2
+first, the requests have tags 0 and 1. Reply to tag 1 with b and then
+tag 0 with a. Fid 2 receives a and fid 3 receives b.
+
+The Zig loopback test uses a `Multiplexer` after version negotiation
+and checks both reply buffers after both readers finish. A second
+fixture checks tag reuse, unrelated replies, per-client error text and
+a reply type mismatch.
