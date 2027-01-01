@@ -362,6 +362,7 @@ const Engine = struct {
             .name => |name| {
                 // Changing NF alone neither discards the existing fields nor
                 // invalidates $0. A later field edit uses the current NF.
+                if (e.scope(name).arrayLength(name) != null) return e.runtimeErrorAt(e.last_line, "can't assign to {s}; it's an array name.", .{name});
                 if (eq(name, "NF") and natural(v.number) > 10000000) return error.FieldTooLarge;
                 try e.set(name, v);
             },
@@ -458,6 +459,7 @@ const Engine = struct {
     fn textOf(e: *Engine, ref: Operand) !Str {
         switch (ref) {
             .name => |name| {
+                if (e.scope(name).arrayLength(name) != null) return e.runtimeErrorAt(e.last_line, "can't read value of {s}; it's an array name.", .{name});
                 const cell = e.scope(name).variables.getPtr(name) orelse return "";
                 return e.cellString(cell);
             },
@@ -478,7 +480,7 @@ const Engine = struct {
     fn valueOf(e: *Engine, ref: Operand) !Value {
         return switch (ref) {
             .literal => |text| if (e.literals.get(text)) |v| e.copy(v) else Value.num(try std.fmt.parseFloat(f64, text)),
-            .name => |name| e.copy(e.get(name)),
+            .name => |name| if (e.scope(name).arrayLength(name) != null) e.runtimeErrorAt(e.last_line, "can't read value of {s}; it's an array name.", .{name}) else e.copy(e.get(name)),
             .array => |entry| e.copy((try e.arrayCell(entry.name, entry.key)).*),
             .field => |index| e.field(index),
             .temporary => |v| v,
@@ -555,7 +557,7 @@ const Engine = struct {
                 if (n.x) |target| try e.assign(target, Value.input(text)) else try e.splitRecord(text);
                 return Value.num(1);
             },
-            .call => return e.call(op, n.args),
+            .call => return e.call(n),
             .unary => {
                 const v = try e.eval(n.x.?);
                 if (eq(op, "!")) return Value.boolean(!v.truth());
@@ -615,7 +617,8 @@ const Engine = struct {
         // supply the current record. fflush and srand also test for $0.
         const record_arg = args.len == 0 or (args[0].kind == .field and args[0].x.?.kind == .number and eq(args[0].x.?.text, "0"));
         const text_arg = oneOf(name, &.{ "length", "tolower", "toupper", "fflush" });
-        const x = if (args.len == 0) try e.field(0) else if (text_arg) Value.string(try e.string(args[0])) else try e.eval(args[0]);
+        const array_len = if (eq(name, "length") and args.len != 0 and args[0].kind == .name) e.scope(args[0].text).arrayLength(args[0].text) else null;
+        const x = if (array_len) |count| Value.count(count) else if (args.len == 0) try e.field(0) else if (text_arg) Value.string(try e.string(args[0])) else try e.eval(args[0]);
         if (eq(name, "tolower")) return Value.string(try std.ascii.allocLowerString(e.scratch, try e.convert(x)));
         if (eq(name, "toupper")) return Value.string(try std.ascii.allocUpperString(e.scratch, try e.convert(x)));
         if (eq(name, "utf")) {
@@ -625,7 +628,7 @@ const Engine = struct {
             const n = utf.runetochar(&buf, @intCast(code));
             return Value.string(try e.scratch.dupe(u8, buf[0..n]));
         }
-        const result = try e.numericBuiltin(name, args, x, record_arg);
+        const result = if (array_len != null) x else try e.numericBuiltin(name, args, x, record_arg);
         const used: usize = if (eq(name, "atan2")) 2 else 1;
         if (args.len > used) {
             try e.out.flush();
@@ -636,13 +639,7 @@ const Engine = struct {
     }
 
     fn numericBuiltin(e: *Engine, name: Str, args: []const *Node, x: Value, record_arg: bool) anyerror!Value {
-        if (eq(name, "length")) {
-            if (args.len != 0 and args[0].kind == .name) {
-                const array_name = args[0].text;
-                if (e.scope(array_name).arrayLength(array_name)) |count| return Value.count(count);
-            }
-            return Value.count((try e.convert(x)).len);
-        }
+        if (eq(name, "length")) return Value.count((try e.convert(x)).len);
         if (eq(name, "int")) return Value.num(@trunc(x.number));
         if (eq(name, "sqrt")) return Value.num(@sqrt(x.number));
         if (eq(name, "cos")) return Value.num(@cos(x.number));
@@ -678,29 +675,63 @@ const Engine = struct {
         unreachable;
     }
 
-    fn call(e: *Engine, name: Str, args: []const *Node) anyerror!Value {
-        const a = e.scratch;
-        if (e.program.functions.get(name)) |f| {
-            if (e.depth >= 64) return error.Recursion;
-            e.depth += 1;
-            defer e.depth -= 1;
-            var local = Variables{};
-            defer local.deinit(e.gpa);
-            for (f.parameters, 0..) |param, i| {
-                const value = if (i < args.len) try e.eval(args[i]) else Value{ .text = "" };
-                try Variables.set(e.gpa, &local.variables, param.text, value);
-                if (i < args.len and args[i].kind == .name) {
-                    const argname = args[i].text;
-                    const owner = e.scope(argname);
-                    try local.aliases.put(e.gpa, param.text, owner.aliases.get(argname) orelse .{ .owner = owner, .name = argname });
-                }
+    fn userCall(e: *Engine, node: *Node, f: syntax.Function) anyerror!Value {
+        const name = node.text;
+        const args = node.args;
+        if (args.len > f.parameters.len) {
+            try e.out.flush();
+            e.diagnostic(node.line, "function {s} called with {d} args, uses only {d}", .{ name, args.len, f.parameters.len });
+        }
+        // run.c counts both actual and formal arguments against NARGS.
+        const total = args.len + f.parameters.len;
+        if (total > 50) return e.runtimeError(node, "function {s} has {d} arguments, limit 50", .{ name, total });
+        if (e.depth >= 64) return error.Recursion;
+        e.depth += 1;
+        defer e.depth -= 1;
+        var local = Variables{};
+        defer local.deinit(e.gpa);
+        for (0..@max(args.len, f.parameters.len)) |i| {
+            const param = if (i < f.parameters.len) f.parameters[i].text else null;
+            var value = Value{ .text = "" };
+            if (i < args.len) {
+                const arg = args[i];
+                if (arg.kind == .name and e.program.functions.contains(arg.text))
+                    return e.runtimeError(arg, "can't use function {s} as argument in {s}", .{ arg.text, name });
+                if (arg.kind == .name and e.scope(arg.text).arrayLength(arg.text) != null) {
+                    const owner = e.scope(arg.text);
+                    if (param) |formal| try local.aliases.put(e.gpa, formal, owner.aliases.get(arg.text) orelse .{ .owner = owner, .name = arg.text });
+                } else value = try e.eval(arg);
             }
+            if (param) |formal| try Variables.set(e.gpa, &local.variables, formal, value);
+        }
+        const flow = body: {
             const old = e.locals;
             e.locals = &local;
             defer e.locals = old;
-            const flow = try e.exec(f.body);
-            return if (flow == .returned) e.returned else .{ .text = "" };
+            break :body try e.exec(f.body);
+        };
+        if (flow == .stop) return error.FunctionExit;
+        // Only pre-existing arrays are shared. A scalar converted to an
+        // array replaces the caller's cell on normal return, in argument
+        // order. Moving the table preserves its hash chains.
+        const supplied = @min(args.len, f.parameters.len);
+        for (args[0..supplied], f.parameters[0..supplied]) |arg, param| {
+            if (arg.kind != .name) continue;
+            const source = local.arrays.getPtr(param.text) orelse continue;
+            const dest = try e.array(arg.text);
+            dest.clear(e.gpa);
+            dest.* = source.*;
+            source.* = .{};
         }
+        return if (flow == .returned) e.returned else .{ .text = "" };
+    }
+
+    fn call(e: *Engine, node: *Node) anyerror!Value {
+        const name = node.text;
+        const args = node.args;
+        const a = e.scratch;
+        if (e.program.functions.get(name)) |f| return e.userCall(node, f);
+        if (!syntax.builtin(name)) return e.runtimeError(node, "calling undefined function {s}", .{name});
         if (syntax.recordBuiltin(name)) return e.recordBuiltin(name, args);
         if (eq(name, "sprintf")) return Value.string(std.mem.sliceTo(try e.format(args), 0));
         if (args.len == 0) return error.MissingArgument;
@@ -1047,6 +1078,11 @@ const Engine = struct {
     }
 
     fn phase(e: *Engine, which: @FieldType(syntax.Rule, "phase")) !Flow {
+        // exit in a called function unwinds the entire expression.
+        return e.runRules(which) catch |err| if (err == error.FunctionExit) .stop else err;
+    }
+
+    fn runRules(e: *Engine, which: @FieldType(syntax.Rule, "phase")) !Flow {
         for (e.program.rules.items) |*rule| {
             if (rule.phase != which) continue;
             if (rule.pattern) |pat| {
@@ -1337,6 +1373,8 @@ pub fn runProgram(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, a
         std.debug.print("awk: {s} is unsafe at line {d}\n context is\n\t{s} >>> {s} <<< \n", .{ violation.operation, line, context[0..mark], context[mark..] });
         return 2;
     };
+    var array_names = e.program.arrays.keyIterator();
+    while (array_names.next()) |name| _ = try e.array(name.*);
     if (!e.safe) {
         const environ = try e.array("ENVIRON");
         for (env.keys(), env.values()) |key, val| try environ.set(gpa, key, Value.input(val));
@@ -1373,6 +1411,20 @@ test "awk arrays, function calls, printf and control flow" {
     const script = "function square(x) {return x*x} BEGIN { for (i=1;i<=3;i++) a[i]=square(i); printf \"%d: %.2f\\n\", i, a[3]/2; print substr(\"日本語\",4,3) }";
     try std.testing.expectEqual(0, try run(std.testing.io, std.testing.allocator, &.{ .array_hash_map = .empty, .allocator = std.testing.allocator }, &.{script}, &out));
     try std.testing.expectEqualStrings("4: 4.50\n本\n", out.buffered());
+}
+
+test "awk moves promoted arrays on return and unwinds function exits" {
+    var buf: [64]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    const script =
+        \\function add(x){x[1]=1;print length(c)}
+        \\function wrap(y){add(y)}
+        \\function stop(x){x[2]=2;exit 7}
+        \\BEGIN{wrap(c);print length(c);stop(c);print "after"}
+        \\END{print length(c)}
+    ;
+    try std.testing.expectEqual(7, try run(std.testing.io, std.testing.allocator, &.{ .array_hash_map = .empty, .allocator = std.testing.allocator }, &.{script}, &out));
+    try std.testing.expectEqualStrings("0\n1\n2\n", out.buffered());
 }
 
 test "awk keeps a numeric cell's first string until reassignment" {
