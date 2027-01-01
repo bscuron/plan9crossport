@@ -1662,6 +1662,32 @@ test "nedmail p formats HTML at 40 columns while P preserves the MIME source" {
     try t.expectEqualStrings(raw, out.written());
 }
 
+test "nedmail H and h use the last recognized header and explicit empty fields" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    const inputs = [_]Str{
+        "From: Old <old>\nFrom: New <new>\nSubject: first\nsUbJEct: last\nContent-Type: text/plain; name=one\nContent-Type: text/markdown; name=two\n\nbody\n",
+        "From: Old <old>\nFrom:\nSubject: first\nSubject:\nContent-Type: text/plain\nContent-Type:\n\nbody\n",
+        "From: alice\nSubject:\n  folded\nContent-Type: text/html\nContent-Disposition: attachment; filename=one\nContent-Disposition: attachment; filename=two\n\nbody\n",
+    };
+    for (inputs) |input| {
+        const messages = try mailbox.mbox(a, input);
+        var reader = Reader{ .io = t.io, .messages = messages, .cur = .{ .items = messages }, .out = &out.writer, .a = a };
+        try t.expect(try reader.command("1H"));
+        try t.expect(try reader.command("1h"));
+        try t.expectEqualStrings(input, messages[0].raw);
+    }
+    try t.expectEqualStrings("1    text/markdown               140    (file,one)(from,new)(subj,last)\n" ++
+        "1          140              new          last\n" ++
+        "1                                91     \n" ++
+        "1           91  \n" ++
+        "1    text/html                   152    (file,two)(from,alice)(subj,folded)\n" ++
+        "1          152              alice        folded\n", out.written());
+}
+
 test "nedmail H bounds fields and widens the seventh level relative to its selection" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);

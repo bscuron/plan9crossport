@@ -94,7 +94,7 @@ pub fn addresses(a: Alloc, raw: Str, separator: Str) !Str {
 fn trim(s: Str) Str {
     return std.mem.trim(u8, s, " \t\r\n");
 }
-fn parameter(s: Str, name: Str) Str {
+fn parameter(s: Str, name: Str) ?Str {
     var rest = s;
     while (std.mem.cutScalar(u8, rest, ';')) |segment| {
         rest = segment[1];
@@ -108,8 +108,20 @@ fn parameter(s: Str, name: Str) Str {
             rest = rest[end..];
         } else if (eq(key, name)) return trim(std.mem.sliceTo(rest, ';'));
     }
-    return "";
+    return null;
 }
+
+// upas/fs runs the matching handler for every header in wire order.
+// Other fields have no handler and keep the port's first-value lookup.
+fn replaceField(key: Str, value: Str) bool {
+    if (eq(key, "content-transfer-encoding")) return eq(value, "base64") or eq(value, "quoted-printable");
+    if (eq(key, "content-disposition")) return eq(trim(std.mem.sliceTo(value, ';')), "inline") or eq(trim(std.mem.sliceTo(value, ';')), "attachment");
+    for ([_]Str{ "date", "from", "to", "sender", "reply-to", "subject", "cc", "bcc", "in-reply-to", "mime-version", "message-id", "content-type" }) |name| {
+        if (eq(key, name)) return true;
+    }
+    return false;
+}
+
 fn decode(a: Alloc, bytes: Str, encoding: Str, header: bool) !Str {
     if (eq(encoding, "base64") or (header and eq(encoding, "B"))) {
         const d = std.base64.standard.decoderWithIgnore(" \r\t\n");
@@ -200,6 +212,9 @@ pub const Message = struct {
             rest = rest[n + 1 ..];
         }
         const start = rest;
+        var filename: ?Str = null;
+        var boundary: Str = "";
+        var charset_name: Str = "";
         while (rest.len > 0) {
             const n = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
             const line = std.mem.trimEnd(u8, rest[0..n], "\r");
@@ -217,32 +232,40 @@ pub const Message = struct {
                 val = try std.mem.concat(a, u8, &.{ val, " ", trim(rest[0..e]) });
                 rest = rest[@min(e + 1, rest.len)..];
             }
-            if ((!mime_part or std.mem.startsWith(u8, key, "content-") or eq(key, "mime-version")) and !m.fields.contains(key)) {
+            if (!mime_part or std.mem.startsWith(u8, key, "content-") or eq(key, "mime-version")) {
+                val = trim(val);
+                const value = try words(a, val);
                 if (eq(key, "subject")) m.raw_subject = val;
-                try m.fields.put(a, key, try words(a, val));
+                if (eq(key, "content-type")) {
+                    // A later type replaces even a nonempty earlier type.
+                    // Parameters survive until individually superseded.
+                    m.mime = try std.ascii.allocLowerString(a, trim(std.mem.sliceTo(value, ';')));
+                    if (filename == null) filename = parameter(value, "name");
+                    if (parameter(value, "boundary")) |v| boundary = v;
+                    if (parameter(value, "charset")) |v| charset_name = v;
+                } else if (eq(key, "content-disposition")) {
+                    if (parameter(value, "filename")) |v| filename = v;
+                }
+                if (!m.fields.contains(key) or replaceField(key, value)) try m.fields.put(a, key, value);
             }
             m.header = start[0 .. start.len - rest.len];
         }
-        const content = m.field("content-type");
-        if (content.len > 0) m.mime = try std.ascii.allocLowerString(a, trim(std.mem.sliceTo(content, ';')));
-        m.filename = parameter(m.field("content-disposition"), "filename");
-        if (m.filename.len == 0) m.filename = parameter(content, "name");
+        m.filename = filename orelse "";
         m.rawbody = rest;
         m.body = try decode(a, rest, m.field("content-transfer-encoding"), false);
-        if (std.mem.startsWith(u8, m.mime, "text/")) m.body = try charset(a, m.body, parameter(content, "charset"));
+        if (std.mem.startsWith(u8, m.mime, "text/")) m.body = try charset(a, m.body, charset_name);
         if (eq(m.mime, "message/rfc822") and m.body.len != 0) {
             const inner = try parsePart(a, m.body, depth + 1, false);
             try m.parts.append(a, inner);
             // An attached letter has complete RFC headers of its own.
             // Match upas/fs by exposing its metadata on a bare wrapper.
-            if (!m.fields.contains("reply-to") and !m.fields.contains("from") and !m.fields.contains("sender")) {
+            if (m.field("reply-to").len == 0 and m.field("from").len == 0 and m.field("sender").len == 0) {
                 for ([_]Str{ "from", "to", "date", "sender", "reply-to", "subject" }) |key| {
                     if (inner.fields.get(key)) |value| try m.fields.put(a, key, value);
                 }
                 if (inner.fields.contains("subject")) m.raw_subject = inner.raw_subject;
             }
         }
-        const boundary = parameter(content, "boundary");
         if (std.mem.startsWith(u8, m.mime, "multipart/") and boundary.len != 0) {
             const marker = try std.mem.concat(a, u8, &.{ "--", boundary });
             var first: ?usize = null;
@@ -334,4 +357,24 @@ test "mailbox addresses keep quoted local parts and strip display names and comm
     , ", ");
     defer t.allocator.free(list);
     try t.expectEqualStrings("first@example.invalid, \"x,y\"@example.invalid, third@example.invalid", list);
+}
+
+test "repeated MIME headers preserve parameters and apply recognized transfer encodings" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const m = try Message.parse(arena.allocator(), "Subject: old\nSubject: =?utf-8?Q?Caf=C3=A9?=\n" ++
+        "Content-Type: multipart/related; boundary=b\nContent-Type: multipart/mixed\n\n" ++
+        "--b\nContent-Type: text/html; charset=windows-1252; name=first\nContent-Type: text/plain\n" ++
+        "Content-Disposition: inline; filename=chosen\nContent-Disposition: attachment\n" ++
+        "Content-Transfer-Encoding: base64\nContent-Transfer-Encoding: quoted-printable\nContent-Transfer-Encoding:\n\n=80\n--b--\n", 0);
+    try t.expectEqualStrings("Café", m.field("subject"));
+    try t.expectEqualStrings("=?utf-8?Q?Caf=C3=A9?=", m.raw_subject);
+    try t.expectEqualStrings("multipart/mixed", m.mime);
+    try t.expectEqual(1, m.parts.items.len);
+    const part = m.parts.items[0];
+    try t.expectEqualStrings("text/plain", part.mime);
+    try t.expectEqualStrings("chosen", part.filename);
+    try t.expectEqualStrings("attachment", part.field("content-disposition"));
+    try t.expectEqualStrings("€", part.body);
 }
