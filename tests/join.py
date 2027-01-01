@@ -129,3 +129,26 @@ with tempfile.TemporaryDirectory() as tmp:
             data = prefix + b"A right\n" + b"B banana\n" * copies + b"C cow\n"
             for pair in ((left, "-"), ("-", left)):
                 check("-a1", "-a2", *pair, data=data, offset=len(prefix))
+
+    # For two '-' operands seek2 alternates reads on one FILE, including
+    # when rewinding to replay the inner key. Exercise starting positions
+    # and records beyond the first input block.
+    for prefix in (b"", b"ignore me\n" * 150):
+        for data in (b"", b"A one\n", b"A one\nB two\nC three\n",
+                     b"A one\nB two\nB three\nC four\n",
+                     b"A one\nB two\nB three\nB four\nC five\n",
+                     b"A " + b"x" * 900 + b"\nB two\nB " + b"y" * 900 + b"\nC last\n",
+                     b"01 first\n02 second\n03 third",
+                     b"".join(f"{n:05d} item\n".encode() for n in range(250))):
+            for flags in ([], ["-a1"], ["-a2"], ["-a1", "-a2", "-eNA", "-o0,1.2,2.2"]):
+                check(*flags, "-", "-", data=prefix + data, offset=len(prefix))
+
+    # When get2 and get1 would reset to exactly the same pair forever,
+    # the port stops after the first replay. Avoid running the C loop.
+    for cmd in ((nine, "join"), (nine.with_name("join"),)):
+        with tempfile.TemporaryFile() as source:
+            source.write(b"A x\nA y\nB z\n")
+            source.seek(0)
+            result = subprocess.run([*cmd, "-", "-"], stdin=source, capture_output=True,
+                                    cwd=tmp, timeout=5, check=True)
+            assert (result.stdout, result.stderr) == (b"A x y\nA y x\n", b"")

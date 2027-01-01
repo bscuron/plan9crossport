@@ -131,9 +131,13 @@ const Input = struct {
     }
 
     fn advance(in: *Input, o: *const Options) !void {
-        in.start = in.reader.logicalPos();
+        try in.readFrom(&in.reader, o);
+    }
+
+    fn readFrom(in: *Input, source: *Io.File.Reader, o: *const Options) !void {
+        in.start = source.logicalPos();
         in.count = 0;
-        const reader = &in.reader.interface;
+        const reader = &source.interface;
         const line = reader.takeDelimiterInclusive('\n') catch |err| switch (err) {
             // fgets treats a read error (including a directory) as EOF.
             error.EndOfStream, error.ReadFailed => if (reader.bufferedLen() == 0) return else reader.take(reader.bufferedLen()) catch unreachable,
@@ -142,7 +146,8 @@ const Input = struct {
         const text = std.mem.sliceTo(line, 0);
         if (!std.mem.endsWith(u8, text, "\n")) in.truncated = true;
         var rest: Str = std.mem.trimEnd(u8, text, "\n");
-        if (!std.unicode.utf8ValidateSlice(rest)) {
+        // Shared stdin can refill the same buffer for the other operand.
+        if (source != &in.reader or !std.unicode.utf8ValidateSlice(rest)) {
             var writer = Io.Writer.fixed(&in.decoded);
             try writeRunes(&writer, rest);
             rest = writer.buffered();
@@ -195,6 +200,58 @@ fn emit(out: *Io.Writer, o: *const Options, inputs: *const [2]Input, skip: ?usiz
     try out.writeByte('\n');
 }
 
+fn reposition(reader: *Io.File.Reader, position: u64) !void {
+    // Keep offsets relative to the inherited descriptor position and
+    // account for bytes read ahead before changing the shared cursor.
+    reader.interface.tossBuffered();
+    const current: i64 = @intCast(reader.logicalPos());
+    const target: i64 = @intCast(position);
+    try reader.seekBy(target - current);
+}
+
+// With two dash operands seek2 uses one FILE for both sides. In particular,
+// bot2 may point before the current right record after a left-side read.
+fn joinShared(inputs: *[2]Input, source: *Io.File.Reader, o: *const Options, out: *Io.Writer) !void {
+    const a = &inputs[0];
+    const b = &inputs[1];
+    var bottom = source.logicalPos();
+    try a.readFrom(source, o);
+    try b.readFrom(source, o);
+    while ((a.count != 0 and b.count != 0) or
+        ((o.extra[0] or o.extra[1]) and (a.count != 0 or b.count != 0)))
+    {
+        if (a.count == 0 or (b.count != 0 and std.mem.lessThan(u8, b.key(), a.key()))) {
+            if (o.extra[1]) try emit(out, o, inputs, 0);
+            bottom = source.logicalPos();
+            try b.readFrom(source, o);
+        } else if (b.count == 0 or std.mem.lessThan(u8, a.key(), b.key())) {
+            if (o.extra[0]) try emit(out, o, inputs, 1);
+            try a.readFrom(source, o);
+        } else {
+            var top: u64 = undefined;
+            while (true) {
+                try emit(out, o, inputs, null);
+                top = source.logicalPos();
+                try b.readFrom(source, o);
+                if (b.count == 0 or !std.mem.eql(u8, a.key(), b.key())) break;
+            }
+            try reposition(source, bottom);
+            try b.readFrom(source, o);
+            try a.readFrom(source, o);
+            while (a.count != 0 and b.count != 0 and std.mem.eql(u8, a.key(), b.key())) {
+                try emit(out, o, inputs, null);
+                try b.readFrom(source, o);
+            }
+            // A second reset to bottom would repeat the identical pair
+            // forever because both get2 and get1 share the cursor.
+            if (b.count == 0 or (a.count != 0 and std.mem.lessThan(u8, a.key(), b.key()))) return;
+            try reposition(source, top);
+            bottom = top;
+            try b.readFrom(source, o);
+        }
+    }
+}
+
 fn join(inputs: *[2]Input, inner: usize, o: *const Options, out: *Io.Writer) !void {
     const a = &inputs[1 - inner];
     const b = &inputs[inner];
@@ -226,11 +283,7 @@ fn join(inputs: *[2]Input, inner: usize, o: *const Options, out: *Io.Writer) !vo
             // after a record exactly fills the input buffer.
             while (a.count != 0 and std.mem.lessThan(u8, a.key(), key)) try a.advance(o);
             if (a.count == 0 or !std.mem.eql(u8, key, a.key())) break;
-            // The initial stdin position can be nonzero. Seek relative
-            // to the descriptor, including all bytes read ahead.
-            b.reader.interface.tossBuffered();
-            const distance: i64 = @intCast(b.reader.logicalPos() - start);
-            try b.reader.seekBy(-distance);
+            try reposition(&b.reader, start);
             try b.advance(o);
         }
     }
@@ -274,7 +327,10 @@ pub fn run(io: Io, argv: Args, out: *Io.Writer) !u8 {
         std.debug.print("join: neither file is randomly accessible\n", .{});
         return 1;
     }
-    try join(&inputs, inner.?, &options, out);
+    if (opened[0] == null and opened[1] == null) {
+        var source = inputs[0].reader;
+        try joinShared(&inputs, &source, &options, out);
+    } else try join(&inputs, inner.?, &options, out);
     if (inputs[0].truncated or inputs[1].truncated) {
         std.debug.print("join: some input line was truncated\n", .{});
         return 1;
