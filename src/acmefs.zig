@@ -261,10 +261,15 @@ const Window = struct {
         }
         if (extend and d.revision != 0 and d.revision == d.changes.items.len and d.saved_revision != d.revision) {
             const c = &d.changes.items[d.revision - 1];
-            if (!c.rename and c.at <= where.start and c.at + c.after.items.len == where.end) {
-                const retained = where.start - c.at;
+            if (!c.rename and c.after.items.len != 0 and c.at + c.after.items.len == where.end and
+                (c.at <= where.start or data.len == 0))
+            {
+                // texttype first erases the cached suffix, then records
+                // only the deletion that reached previously committed text.
+                const start = @max(c.at, where.start);
+                const retained = start - c.at;
                 try c.after.ensureTotalCapacity(h.a, retained + data.len);
-                try w.editFrom(h, where, data, 'K');
+                try w.editFrom(h, .{ .start = start, .end = where.end }, data, 'K');
                 c.after.shrinkRetainingCapacity(retained);
                 c.after.appendSliceAssumeCapacity(data);
                 if (c.after.items.len == 0 and c.before.len == 0) {
@@ -272,6 +277,7 @@ const Window = struct {
                     d.revision -= 1;
                     d.dirty = d.saved_revision != d.revision;
                 }
+                if (start > where.start) try w.replace(h, .{ .start = where.start, .end = start }, "");
                 return;
             }
         }
@@ -2893,7 +2899,7 @@ const View = struct {
     saved_pointer: ?struct { id: u32, point: draw.Point } = null,
     warp_del: ?u32 = null,
     compose: @import("compose.zig") = .{},
-    typed: ?struct { id: u32, generation: u64, tag: bool, header: ?usize, span: Range, len: usize, committed: bool = false } = null,
+    typed: ?struct { id: u32, generation: u64, tag: bool, header: ?usize, span: Range, len: usize, cache_start: usize } = null,
     focus: u32 = 1,
     scroll_hold: ?ScrollHold = null,
     selection_scroll: ?struct { id: u32, generation: u64, lines: i32, due: i64 } = null,
@@ -4080,10 +4086,18 @@ const View = struct {
         var found = false;
         while (at > 0 and text[at - 1] != '\n') {
             const prev = cursorLeft(text, at);
-            if (word(text[prev])) found = true else if (found) break;
+            // Acme's isalnum excludes the C1 controls and U+00A0.
+            const r = @import("utf.zig").decode(text[prev..]).?.value;
+            if (r > 0xa0 or (r < 0x7f and word(@intCast(r)))) found = true else if (found) break;
             at = prev;
         }
         return at;
+    }
+    // Kleft and Kright move one rune beyond the selection. At the
+    // buffer boundary texttype leaves the entire selection unchanged.
+    fn arrowPosition(text: Str, selection: Range, right: bool) ?usize {
+        if (right) return if (selection.end == text.len) null else advance(text, selection.end, 1);
+        return if (selection.start == 0) null else previous(text, selection.start);
     }
     fn requestEntry(v: *View, prompt: Prompt, name: Str) !void {
         v.entry.clearRetainingCapacity();
@@ -5051,7 +5065,7 @@ const View = struct {
                     8 => return v.changeEntry(w, previous(text, selection.start), selection.end, ""),
                     21, 23 => return v.changeEntry(w, eraseStart(text, selection.start, k), selection.end, ""),
                     0xf011, 0xf012 => {
-                        v.cursor = if (k == 0xf011) selection.start else selection.end;
+                        v.cursor = arrowPosition(text, selection, k == 0xf012) orelse return;
                         dot.* = zero;
                         return;
                     },
@@ -5406,6 +5420,7 @@ const View = struct {
         const dot = if (v.header) |i| &v.host.headers[i].dot else if (v.tagging) &w.tag_dot else &w.dot;
         const text = v.typingText(w);
         var start = if (v.tagging and dot.start == dot.end) v.cursor else dot.start;
+        var cache_start = start;
         if (last) |t| {
             if (w.id == t.id and w.doc.generation == t.generation and v.tagging == t.tag and v.header == t.header and
                 text.len == t.len and dot.start == dot.end and start == t.span.end and
@@ -5422,20 +5437,23 @@ const View = struct {
                     }
                     return;
                 }
+                // A 9P read commits ncache without resetting eq0.
+                // Escape can still select the run, but Undo starts anew.
                 start = t.span.start;
+                cache_start = t.cache_start;
             }
         }
         const generation = w.doc.generation;
         if (v.tagging) {
             try v.editEntry(w, k);
         } else {
-            try v.bodyKey(w, k, start < dot.start);
+            try v.bodyKey(w, k, cache_start < dot.start);
             if (w.doc.generation != generation) w.last_input = w.dot.end;
         }
         switch (if (v.literal_key) @as(u32, 32) else k) {
             8, 9, 21, 23, 32...126, 0xa0...0xefff, 0x10000...0x10ffff => {
                 if (dot.start == dot.end and start < dot.start and dot.start <= v.typingText(w).len)
-                    v.typed = .{ .id = w.id, .generation = w.doc.generation, .tag = v.tagging, .header = v.header, .span = .{ .start = start, .end = dot.start }, .len = v.typingText(w).len };
+                    v.typed = .{ .id = w.id, .generation = w.doc.generation, .tag = v.tagging, .header = v.header, .span = .{ .start = start, .end = dot.start }, .len = v.typingText(w).len, .cache_start = @min(cache_start, dot.start) };
             },
             else => {},
         }
@@ -5444,14 +5462,29 @@ const View = struct {
     // uncommitted keyboard run and its selection/history after a 9P read.
     fn hasTyping(v: *View, w: *Window) bool {
         const typed = v.typed orelse return false;
-        if (typed.tag or typed.committed or typed.generation != w.doc.generation) return false;
+        if (typed.tag or typed.cache_start == typed.span.end or typed.generation != w.doc.generation) return false;
         const owner = v.host.get(typed.id) orelse return false;
         return owner.doc == w.doc;
     }
     fn commitTyping(v: *View, w: *Window, origin: u8) void {
         if (!v.hasTyping(w)) return;
-        v.typed.?.committed = true;
+        v.typed.?.cache_start = v.typed.?.span.end;
         for (w.doc.views.items) |view| view.menu_origin = origin;
+    }
+    // mousethread commits on leaving a Text even when the pointer
+    // comes back before the next key and no button is pressed.
+    fn leaveTyping(v: *View, next: draw.Point) void {
+        const typed = v.typed orelse return;
+        const old = v.pointer orelse return;
+        const owner = v.host.get(typed.id) orelse return;
+        if (owner.column >= v.ncol) return;
+        var rect = v.slot(owner.column, owner);
+        const body = @min(rect.max.y, rect.min.y + v.fileHeight(owner));
+        if (typed.tag) rect.max.y = body else rect.min.y = body;
+        if (draw.ptinrect(old, rect) and !draw.ptinrect(next, rect)) {
+            v.commitTyping(owner, 'M');
+            v.typed = null;
+        }
     }
     fn typingText(v: *View, w: *Window) Str {
         return if (v.header) |i| v.host.headers[i].contents(i) else if (v.tagging) w.tag.items else w.doc.body.items;
@@ -5546,8 +5579,7 @@ const View = struct {
             0xf011, 0xf012, 1, 5 => {
                 const pos = switch (k) {
                     1, 5 => lineEdge(text, where.start, k == 5),
-                    0xf011 => previous(text, where.start),
-                    0xf012 => advance(text, where.end, 1),
+                    0xf011, 0xf012 => arrowPosition(text, where, k == 0xf012) orelse return,
                     else => unreachable,
                 };
                 w.dot = .{ .start = pos, .end = pos };
@@ -6285,6 +6317,7 @@ const View = struct {
                 };
             };
         }
+        v.leaveTyping(draw.Pt(event.x, event.y));
         v.pointer = draw.Pt(event.x, event.y);
         if (v.host.log_readers != 0 and v.buttons == 0) {
             const entered = blk: {
@@ -9517,6 +9550,71 @@ test "Acme Undo groups typed runs and Redo selects the restored UTF-8 text" {
     for (0..1025) |_| try w.replace(&h, zero, "x");
     for (0..1025) |_| try w.history(&h, false);
     try t.expectEqualStrings("", w.doc.body.items);
+}
+
+test "Acme typing separates committed history from the Escape selection" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    h.editor = &v;
+    const w = try v.newWindow();
+    var s = Session{ .h = &h };
+    defer s.reset();
+    var fid = Fid{ .node = .{ .kind = .body, .id = w.id } };
+    const body = XWindow.Mouse{ .buttons = 0, .x = 40, .y = v.bodyArea(0, w).min.y + 5, .time = 1 };
+    try v.mouse(body);
+    try v.typeKey('a');
+    try v.typeKey('β');
+    _ = try s.read(&fid, &.{ .kind = .Tread, .count = 256 });
+    try v.typeKey('x');
+    try v.typeKey(8);
+    try t.expect(!v.hasTyping(w));
+    try v.typeKey('z');
+    try v.typeKey(27);
+    try t.expectEqualStrings("aβz", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.typeKey(0xf011);
+    try t.expectEqualStrings("aβz", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.typeKey(0xf012);
+    try t.expectEqualStrings("aβz", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.key(26);
+    try t.expectEqualStrings("aβ", w.doc.body.items);
+
+    try v.typeKey('i');
+    try v.mouse(.{ .buttons = 0, .x = 55, .y = body.y, .time = 2 });
+    try v.typeKey('j');
+    try v.mouse(.{ .buttons = 0, .x = 40, .y = v.slot(0, w).min.y + 3, .time = 3 });
+    try v.mouse(body);
+    try v.typeKey('k');
+    try v.key(26);
+    try t.expectEqualStrings("aβij", w.doc.body.items);
+    try v.key(26);
+    try t.expectEqualStrings("aβ", w.doc.body.items);
+}
+
+test "Acme Ctrl-W stops at nonbreaking spaces and discards erased pending input" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    try w.replace(&h, zero, "abc\u{a0}def");
+    try v.typeKey('λ');
+    try v.typeKey(23);
+    try t.expectEqualStrings("abc\u{a0}", w.doc.body.items);
+    try v.key(26);
+    try t.expectEqualStrings("abc\u{a0}def", w.doc.body.items);
+    try t.expectEqualStrings("def", w.doc.body.items[w.dot.start..w.dot.end]);
+    try t.expectEqual("a\u{90}".len, View.eraseStart("a\u{90}x", "a\u{90}x".len, 23));
+    try t.expectEqual(1, View.arrowPosition("aλb", .{ .start = 3, .end = 4 }, false).?);
 }
 
 test "Put confirms only the last observed disk version, accepts touches and recreates a removed file" {
