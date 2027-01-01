@@ -330,7 +330,9 @@ const Client = struct {
     desktop: u8,
     activation: u64 = 0,
     stack_order: i64 = 0,
-    hidden: bool = false,
+    // Explicit Hide, a desktop switch and a client withdrawing its own
+    // window all clear WS_VISIBLE, but only Hide transfers on remap.
+    state: enum { mapped, hidden, off_desktop, withdrawn } = .mapped,
     hold: bool = false,
     hwnd: ?HWND = null,
     frames: [4]?HWND = @splat(null),
@@ -497,10 +499,11 @@ const Client = struct {
             c.fitFrame(h, b.rect());
             c.syncFrame();
         }
-        if (!c.visible(m.desktop)) c.show(false);
+        c.state = if (c.desktop == m.desktop) .mapped else .off_desktop;
+        if (c.state == .off_desktop) c.show(false);
         return true;
     }
-    fn detach(c: *Client, desktop: u8) void {
+    fn detach(c: *Client) void {
         if (c.frames[0] == null) return;
         c.destroyFrames();
         if (c.window()) |h| {
@@ -511,9 +514,10 @@ const Client = struct {
                 _ = SetWindowLongW(h, -20, GetWindowLongW(h, -20) | (c.saved.ex & 0x20301));
             }
             _ = SetWindowPos(h, null, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x34);
+            if (c.state == .withdrawn) return;
             if (c.saved.maximized) {
                 _ = ShowWindow(h, 3);
-            } else if (!c.visible(desktop)) _ = ShowWindow(h, 4);
+            } else if (c.state != .mapped) _ = ShowWindow(h, 4);
         }
     }
     fn live(c: Client) bool {
@@ -526,9 +530,6 @@ const Client = struct {
     fn window(c: Client) ?HWND {
         const h = c.hwnd orelse return null;
         return if (c.owns(h)) h else null;
-    }
-    fn visible(c: Client, desktop: u8) bool {
-        return !c.hidden and c.desktop == desktop;
     }
 };
 const Manager = struct {
@@ -674,7 +675,7 @@ const Manager = struct {
                 c.thread = thread;
                 if (!c.attach(m, host, i, true, custom)) {
                     c.hwnd = null;
-                } else if (c.visible(m.desktop)) m.focus(h);
+                } else if (c.state == .mapped) m.focus(h);
                 return 1;
             }
         }
@@ -708,7 +709,8 @@ const Manager = struct {
         const foreground = GetForegroundWindow();
         // Windows may already have activated a different window on close.
         // Restore rio's focus history before recording that transition.
-        const lost = if (m.current) |h| if (m.client(h)) |c| !c.live() or c.window() == null else true else false;
+        const lost = if (m.current) |h| if (m.client(h)) |c| c.window() == null or IsWindowVisible(h) == 0 else true else false;
+        var restored: ?HWND = null;
         while (i < m.clients.items.len) {
             const c = &m.clients.items[i];
             if (!c.live() or (c.hwnd != null and c.window() == null)) {
@@ -719,12 +721,33 @@ const Manager = struct {
                         saved.* = null;
                     };
                 }
-                c.detach(m.desktop);
+                c.detach();
                 _ = CloseHandle(c.process);
                 _ = m.clients.orderedRemove(i);
                 continue;
             }
-            if (c.visible(m.desktop) and c.frames[0] != null) {
+            if (c.frames[0] != null) {
+                const h = c.hwnd.?;
+                const shown = IsWindowVisible(h) != 0;
+                switch (c.state) {
+                    .mapped => if (!shown) {
+                        c.state = .withdrawn;
+                        c.activation = 0;
+                        c.hideFrames();
+                        if (m.current == h) m.update(null);
+                    },
+                    .withdrawn => if (shown) {
+                        // mapreq maps immediately but retains c->virt.
+                        c.state = .mapped;
+                    },
+                    .off_desktop => if (shown) c.show(false),
+                    .hidden => if (shown) {
+                        m.unhide(c, h);
+                        restored = h;
+                    },
+                }
+            }
+            if (c.state == .mapped and c.frames[0] != null) {
                 const hold = GetPropW(c.hwnd.?, wide("_9WM_HOLD_MODE")) != null;
                 if (c.hold != hold) {
                     c.hold = hold;
@@ -737,7 +760,7 @@ const Manager = struct {
             }
             i += 1;
         }
-        if (lost) m.fallback();
+        if (restored) |h| m.focus(h) else if (lost) m.fallback();
         _ = EnumWindows(discover, 0);
         if (m.debug and m.last_report != foreground) {
             m.last_report = foreground;
@@ -757,7 +780,7 @@ const Manager = struct {
     }
     fn deinit(m: *Manager) void {
         for (m.clients.items) |*c| {
-            c.detach(m.desktop);
+            c.detach();
             _ = CloseHandle(c.process);
         }
         m.areas.deinit(m.a);
@@ -784,7 +807,7 @@ const Manager = struct {
         var latest: u64 = 0;
         var previous: ?HWND = null;
         for (m.clients.items) |c| {
-            if (c.activation <= latest or !c.visible(m.desktop) or c.frames[0] == null) continue;
+            if (c.activation <= latest or c.state != .mapped or c.frames[0] == null) continue;
             previous = c.window() orelse continue;
             latest = c.activation;
         }
@@ -796,7 +819,7 @@ const Manager = struct {
         var top: ?*Client = null;
         var last: ?*Client = null;
         for (m.clients.items) |*c| {
-            if (!c.visible(m.desktop) or c.frames[0] == null) continue;
+            if (c.state != .mapped or c.frames[0] == null) continue;
             const h = c.window() orelse continue;
             if (IsWindowVisible(h) == 0 or IsIconic(h) != 0) continue;
             if (top == null or c.stack_order >= top.?.stack_order) top = c;
@@ -829,7 +852,7 @@ const Manager = struct {
         };
         for (0..list.len) |j| {
             const c = list[(at + j) % list.len];
-            if (c.frames[0] != null and c.visible(m.desktop)) if (c.window()) |h| return m.focus(h);
+            if (c.frames[0] != null and c.state == .mapped) if (c.window()) |h| return m.focus(h);
         }
         m.update(null);
     }
@@ -837,34 +860,40 @@ const Manager = struct {
         if (desktop >= m.count or desktop == m.desktop) return;
         m.last_focus[m.desktop] = m.current;
         for (m.clients.items) |*c| {
-            if (c.visible(m.desktop) == c.visible(desktop)) continue;
+            if (c.frames[0] == null) continue;
+            switch (c.state) {
+                .hidden, .withdrawn => continue,
+                .mapped => if (c.desktop == desktop) continue,
+                .off_desktop => if (c.desktop != desktop) continue,
+            }
             // switch_to saves only the current client. Once unmapped,
             // older clients leave the revert chain but keep their stack order.
-            if (c.visible(m.desktop) and c.hwnd != m.current) c.activation = 0;
-            c.show(c.visible(desktop));
+            if (c.state == .mapped and c.hwnd != m.current) c.activation = 0;
+            c.state = if (c.desktop == desktop) .mapped else .off_desktop;
+            c.show(c.state == .mapped);
         }
         m.desktop = desktop;
         ui.desktopChanged();
         m.update(null);
         if (m.last_focus[desktop]) |h| {
             if (m.client(h)) |c| {
-                if (c.visible(desktop) and c.window() == h) return m.focus(h);
+                if (c.state == .mapped and c.window() == h) return m.focus(h);
             }
         }
         m.noFocus();
     }
     fn tile(m: *Manager, host: HWND) void {
-        tileClients(host, m.clients.items, m.desktop, m.areas.items);
+        tileClients(host, m.clients.items, m.areas.items);
     }
-    fn tileClients(host: HWND, clients: []Client, desktop: u8, areas: []const Rect) void {
+    fn tileClients(host: HWND, clients: []Client, areas: []const Rect) void {
         for (areas, 0..) |area, index| {
             var n: i32 = 0;
             for (clients) |c| {
-                if (c.visible(desktop) and c.frames[0] != null and monitors.nearest(areas, c.box.rect()) == index) n += 1;
+                if (c.state == .mapped and c.frames[0] != null and monitors.nearest(areas, c.box.rect()) == index) n += 1;
             }
             var i: i32 = 0;
             for (clients) |*c| {
-                if (!c.visible(desktop) or c.frames[0] == null or monitors.nearest(areas, c.box.rect()) != index) continue;
+                if (c.state != .mapped or c.frames[0] == null or monitors.nearest(areas, c.box.rect()) != index) continue;
                 const r = area.tile(n, i) orelse break;
                 c.layout(host, .{ .x = r.left, .y = r.top, .w = r.right - r.left, .h = r.bottom - r.top });
                 i += 1;
@@ -882,12 +911,15 @@ const Manager = struct {
     fn restore(m: *Manager, wanted: ?HWND) void {
         const h = wanted orelse if (m.history.len > 0) m.history.ids[0] else return;
         const c = m.client(h) orelse return;
-        if (!c.hidden or c.window() != h) return;
-        m.history.remove(h);
-        c.desktop = m.desktop;
-        c.hidden = false;
+        if (c.state != .hidden or c.window() != h) return;
+        m.unhide(c, h);
         c.show(true);
         m.focus(h);
+    }
+    fn unhide(m: *Manager, c: *Client, h: HWND) void {
+        m.history.remove(h);
+        c.desktop = m.desktop;
+        c.state = .mapped;
     }
     fn command(m: *Manager, host: HWND, id: usize, l: isize) void {
         if (m.busy) return;
@@ -896,7 +928,7 @@ const Manager = struct {
             const f = m.picked orelse return;
             m.picked = null;
             const c = m.client(f) orelse return;
-            if (c.frames[0] != f or !c.visible(m.desktop)) return;
+            if (c.frames[0] != f or c.state != .mapped) return;
             const box = sweepBox(host, l) orelse return;
             c.place(box);
             m.focus(c.window() orelse return);
@@ -918,12 +950,12 @@ const Manager = struct {
             4, 5, 10, 11 => {
                 if (m.current == null) m.next();
                 const c = m.client(m.current orelse return) orelse return;
-                if (!c.visible(m.desktop)) return;
+                if (c.state != .mapped) return;
                 const h = c.window() orelse return;
                 if ((id == 4 or id == 5) and l != 0 and @as(usize, @bitCast(l)) != @intFromPtr(h)) return;
                 if (id == 4) _ = PostMessageW(h, 0x10, 0, 0) else if (id == 5) {
                     if (!m.history.push(h)) return;
-                    c.hidden = true;
+                    c.state = .hidden;
                     c.show(false);
                     m.fallback();
                 } else {
@@ -1019,7 +1051,7 @@ const Manager = struct {
         if (m.host) |host| lowerDesktop(host);
         const at = WindowFromPoint(p) orelse return null;
         const c = m.client(GetAncestor(at, 2) orelse at) orelse return null;
-        return if (c.visible(m.desktop) and c.frames[0] != null) c else null;
+        return if (c.state == .mapped and c.frames[0] != null) c else null;
     }
     fn track(m: *Manager, host: HWND, msg: u32, w: usize, l: isize) bool {
         if (m.select == null and m.drag == null) return false;
@@ -1065,7 +1097,7 @@ const Manager = struct {
                         _ = PostMessageW(h, 0x10, 0, 0);
                     } else {
                         if (!m.history.push(h)) return true;
-                        c.hidden = true;
+                        c.state = .hidden;
                         c.show(false);
                         if (m.current == h) m.fallback();
                     }
@@ -1244,6 +1276,9 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
         0x1a, 0x7e => placeDesktop(hwnd),
         0x111 => m.command(hwnd, w & 0xffff, l),
         0x20a => {
+            // Observe any client withdrawal before hiding the desktop,
+            // just as a switch via the desktop menu does.
+            m.refresh();
             const delta: i16 = @bitCast(@as(u16, @truncate(w >> 16)));
             if (delta > 0 and m.desktop > 0) m.switchTo(m.desktop - 1);
             if (delta < 0 and m.desktop + 1 < m.count) m.switchTo(m.desktop + 1);
@@ -1430,7 +1465,7 @@ test "rio tiles Win32 clients in separate work areas" {
         c.box = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
         c.show(true);
     }
-    Manager.tileClients(host, &clients, 0, &areas);
+    Manager.tileClients(host, &clients, &areas);
     const expected = [_]Rect{
         .{ .left = 5, .top = 5, .right = 315, .bottom = 355 },
         .{ .left = 325, .top = 45, .right = 515, .bottom = 315 },
