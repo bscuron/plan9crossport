@@ -820,11 +820,16 @@ const Window = struct {
 
     fn failedGet(w: *Window, h: *Host, name: Str, err: anyerror) !void {
         if (!w.isdir and err == error.FileNotFound) {
-            // Interactive Get resets the shared text even for a missing
-            // file. Retain the previous bytes as one recoverable change.
+            // Get resets the shared text even for a missing file.
+            // Retain the previous bytes as one recoverable change.
             const same = try w.sameFileName(h, name);
             try w.replace(h, .{ .start = 0, .end = w.doc.body.items.len }, "");
-            w.doc.resetViews();
+            // The deletion already reset dot and origin. Like a
+            // successful Get, leave each 9P address at its rune offset.
+            for (w.doc.views.items) |peer| {
+                if (peer.deleted) continue;
+                peer.tag_dot = .{ .start = peer.tag.items.len, .end = peer.tag.items.len };
+            }
             w.doc.setDirty(!same);
             if (same) {
                 w.doc.stamp = null;
@@ -2182,7 +2187,17 @@ const Session = struct {
                 if (eq(line, "put") or eq(line, "get")) {
                     const saving = eq(line, "put");
                     if (saving and w.isdir) continue;
-                    w.control(h, line) catch |err| try h.fileWarning(saving, w.tag.items[0..w.name_len], err);
+                    w.control(h, line) catch |err| {
+                        const name = w.tag.items[0..w.name_len];
+                        if (saving) {
+                            try h.fileWarning(true, name, err);
+                        } else {
+                            const prior = h.event_origin;
+                            h.event_origin = 'F';
+                            defer h.event_origin = prior;
+                            try w.failedGet(h, name, err);
+                        }
+                    };
                 } else if (std.mem.startsWith(u8, line, "font ")) {
                     try w.fontCommand(h, line[5..], null);
                 } else {
@@ -12485,6 +12500,43 @@ test "Acme Get refuses directories with multiple windows before resetting histor
     try t.expectEqualStrings("edited", peer.doc.body.items);
     try peer.history(&h, false);
     try t.expectEqualStrings("", w.doc.body.items);
+}
+
+test "Acme ctl get of a missing file keeps the 9P address and allows recovery" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "file" });
+    defer a.free(path);
+    const text = "αβγ\nrow\n";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = text });
+    const w = try h.create(path);
+    try w.getFile(&h);
+    const peer = try h.zerox(w);
+    var s = Session{ .h = &h };
+    defer s.reset();
+    var ctl = Fid{ .node = .{ .id = w.id, .kind = .ctl }, .mode = 1 };
+    try w.write(&h, .addr, "#1,#3");
+    try s.control(&ctl, w, "dot=addr\ndirty");
+    try tmp.dir.deleteFile(t.io, "file");
+    try s.control(&ctl, w, "get");
+    try t.expectEqualStrings(text, w.doc.body.items);
+    try t.expectEqualStrings("βγ", w.doc.body.items[w.dot.start..w.dot.end]);
+
+    w.readers = 1;
+    try s.control(&ctl, w, "get");
+    try t.expectEqualStrings("", peer.doc.body.items);
+    try t.expectEqual(zero, w.dot);
+    try t.expect(!w.dirty and !peer.dirty and !w.doc.dirty);
+    try t.expect(std.mem.startsWith(u8, w.events.items, "FD0 8 0 0 \n"));
+    try t.expectError(error.Address, w.dataAddress(false));
+    try t.expect(std.mem.find(u8, h.get(h.error_window.?).?.doc.body.items, "can't open") != null);
+    try w.history(&h, false);
+    try t.expectEqualStrings(text, peer.doc.body.items);
+    try t.expect(w.dirty);
 }
 
 test "Acme Get repositions each view and named Get and Put preserve the original file identity" {
