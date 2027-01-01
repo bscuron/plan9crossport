@@ -2,6 +2,8 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Str = []const u8;
+const fmtString = @import("utf.zig").fmtString;
+const bio_size = 8192;
 // Affix masks and ordered transformation tables from Plan 9 spell/code.h and sprog.c.
 const ED: u32 = (1 << 0);
 const ADJ: u32 = (1 << 1);
@@ -142,6 +144,11 @@ const Checker = struct {
         const n: usize = std.mem.readInt(u16, data[0..2], .big);
         var i: usize = 2 + 4 * n;
         if (i >= data.len) return error.BadDictionary;
+        // readdict expands prefix-compressed records into the same 300000
+        // bytes that hold the unread part of the dictionary.
+        const capacity = 300000;
+        if (data.len - i >= capacity) return error.DictionaryFull;
+        var expanded: usize = 0;
         var prev: Str = "";
         while (i < data.len) {
             if (data.len - i < 2 or data[i] < 128) return error.BadDictionary;
@@ -151,7 +158,12 @@ const Checker = struct {
             i += 2;
             const start = i;
             while (i < data.len and data[i] < 128) i += 1;
-            prev = try std.mem.concat(a, u8, &.{ prev[0..common], data[start..i] });
+            const word = try std.mem.concat(a, u8, &.{ prev[0..common], data[start..i] });
+            if (prev.len != 0 and common < 2 and !std.mem.lessThan(u8, prev[0..@min(2, prev.len)], word[0..@min(2, word.len)])) return error.UnsortedDictionary;
+            expanded += @max(2, word.len);
+            // readdict has consumed one byte of lookahead at this point.
+            if (expanded + (data.len - i -| 1) > capacity) return error.DictionaryFull;
+            prev = word;
             try self.dict.put(a, prev, std.mem.readInt(u32, data[2 + 4 * code ..][0..4], .big));
         }
     }
@@ -165,7 +177,7 @@ const Checker = struct {
     fn lookup(self: *Checker, w: Str) u32 {
         const h = self.dict.get(w) orelse 0;
         if (self.debug) {
-            std.debug.print("={s}", .{w});
+            std.debug.print("={f}", .{fmtString(w)});
             const tags = [_]Str{ "n", "pc", if (h & VERB == VERB) "v" else if (h & V_IRREG != 0) "vi" else "ed", "a", if (h & COMP == ACTOR) "er" else "comp", "d", "na", "adv", "ion", "va", "man", "nopref", "ms", "in", "y", "s" };
             var sep: Str = " ";
             for ([_]u32{ NOUN, PROP_COLLECT, VERB, ADJ, COMP, DONT_TOUCH, N_AFFIX, ADV, ION, V_AFFIX, MAN, NOPREF, MONO, IN, _Y, STOP }, tags) |bit, tag| if (h & bit != 0) {
@@ -337,7 +349,7 @@ const Checker = struct {
         }
         if (validate) {
             const c = buf[n - 1];
-            if ((c == 'a' or c == 'e') and (next == 'a' or next == 'e' or next == 'i') or (c == 'i' and next == 'i') or (c == 'o' and next == 'a') or (c == next and c == prior)) return 0;
+            if ((c == 'a' or c == 'e') and (next == 'a' or next == 'e' or next == 'i') or (c == 'i' and next == 'i') or (c == 'o' and next == 'a') or (!vowel(c) and c == next and c == prior)) return 0;
         }
         self.derivation[depth] = msg;
         return if (simple) self.prefix(buf[0..n], mask, depth + 1) else self.strip(buf[0..n], mask, depth, if (add_e) 0 else next);
@@ -387,6 +399,48 @@ const Checker = struct {
         }
     }
 };
+// sprog writes verbose derivations and codes directly, but buffers
+// misspellings through Bio. A flush can occur in the middle of a word.
+fn process(checker: *Checker, out: *Io.Writer, misses: *Io.Writer.Allocating, raw: Str) !bool {
+    if (raw.len >= bio_size) return false;
+    const line = std.mem.sliceTo(raw, 0);
+    var word = line;
+    if (checker.acme) {
+        const first = std.mem.findScalar(u8, word, ':') orelse return false;
+        const second = std.mem.findScalar(u8, word[first + 1 ..], ':') orelse return false;
+        word = word[first + second + 2 ..];
+    }
+    const stem = word[0..@min(word.len, 499)];
+    if (ordinal(stem)) return true;
+    const h = checker.check(stem);
+    if (h == 0 or h & STOP != 0) {
+        if (checker.codes) {
+            try out.writeByte('-');
+        } else {
+            try misses.writer.print("{f}\n", .{fmtString(line)});
+            while (misses.written().len > bio_size) {
+                const buf = misses.written();
+                var n: usize = bio_size;
+                while (buf[n] & 0xc0 == 0x80) n -= 1;
+                try out.writeAll(buf[0..n]);
+                @memmove(buf[0 .. buf.len - n], buf[n..]);
+                misses.writer.end -= n;
+            }
+        }
+    } else if (checker.codes) {
+        const count = @min(checker.pref, 4) * 2 + @as(usize, @intFromBool(checker.suff));
+        try out.writeByte(if (checker.verbose) '0' + @as(u8, @intCast(count)) else '+');
+    } else if (checker.verbose and checker.len > 0) {
+        try out.print("{s}\t{f}\n", .{ checker.affix[0..checker.len], fmtString(word) });
+    }
+    return true;
+}
+
+fn usage() u8 {
+    std.debug.print("usage: spell [-bcCvx] [-f file]\n", .{});
+    return 1;
+}
+
 fn less(_: void, x: Str, y: Str) bool {
     return std.mem.lessThan(u8, x, y);
 }
@@ -397,15 +451,28 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
     var checker = Checker{};
     var path: ?Str = null;
     var args = argv;
+    var dictionary_pending = false;
+    var extra_operand = false;
     var files: std.ArrayList([:0]const u8) = .empty;
     try files.append(a, "-w");
     while (args.len > 0) {
         const arg = args[0];
         args = args[1..];
-        if (arg.len < 2 or arg[0] != '-' or (wrapper and (arg.len != 2 or std.mem.findScalar(u8, "abcvxf", arg[1]) == null))) {
-            if (!wrapper) return error.Usage;
-            try files.append(a, arg);
-            continue;
+        if (wrapper) {
+            // The rc wrapper passes only separate spell flags. A pending
+            // -f consumes the next argument that isn't another spell flag.
+            if (eq(arg, "-f")) {
+                dictionary_pending = true;
+                continue;
+            }
+            if (arg.len != 2 or arg[0] != '-' or std.mem.findScalar(u8, "abcvx", arg[1]) == null) {
+                if (dictionary_pending) path = arg else try files.append(a, arg);
+                dictionary_pending = false;
+                continue;
+            }
+        } else if (arg.len == 0 or arg[0] != '-') {
+            extra_operand = true;
+            break;
         }
         for (arg[1..]) |flag| switch (flag) {
             'a' => checker.acme = true,
@@ -418,12 +485,15 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
             'v' => checker.verbose = true,
             'x' => checker.debug = true,
             'f' => {
-                if (args.len == 0) return error.Usage;
+                if (args.len == 0) {
+                    std.debug.print("spell: -f requires another argument\n", .{});
+                    return 1;
+                }
                 path = args[0];
                 args = args[1..];
                 break;
             },
-            else => return error.Usage,
+            else => return usage(),
         };
     }
     if (checker.acme) {
@@ -434,37 +504,42 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
         std.debug.print("cannot open {s}\n", .{p});
         return 1;
     } else if (checker.british) @embedFile("brspell") else @embedFile("amspell");
-    try checker.decode(a, data);
-    var words: std.ArrayList(Str) = .empty;
-    var doc = Io.Writer.Allocating.init(a);
+    checker.decode(a, data) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        if (err == error.DictionaryFull) {
+            std.debug.print("not enough space for dictionary\n", .{});
+        } else {
+            if (err == error.UnsortedDictionary) std.debug.print("the dict isnt sorted or \nmemmove didn't work\n", .{});
+            std.debug.print("trouble reading {s}\n", .{path orelse return err});
+        }
+        return 1;
+    };
+    if (extra_operand) return usage();
+    var misses = Io.Writer.Allocating.init(alloc);
+    defer misses.deinit();
     if (wrapper) {
+        var words: std.ArrayList(Str) = .empty;
+        var doc = Io.Writer.Allocating.init(a);
         const status = try @import("deroff.zig").run(io, a, files.items, &doc.writer);
         if (status != 0) return status;
-    } else {
-        var buf: [8192]u8 = undefined;
-        var r = Io.File.stdin().readerStreaming(io, &buf);
-        _ = try r.interface.streamRemaining(&doc.writer);
-    }
-    var lines = std.mem.splitScalar(u8, doc.written(), '\n');
-    while (lines.next()) |line| {
-        if (lines.index == null) break;
-        try words.append(a, line);
-    }
-    if (wrapper) std.mem.sort(Str, words.items, {}, less);
-    var misses = Io.Writer.Allocating.init(a);
-    for (words.items, 0..) |line, i| {
-        if (wrapper and i != 0 and eq(line, words.items[i - 1])) continue;
-        var word = line;
-        if (checker.acme) {
-            const first = std.mem.findScalar(u8, word, ':') orelse break;
-            const second = std.mem.findScalar(u8, word[first + 1 ..], ':') orelse break;
-            word = word[first + second + 2 ..];
+        var lines = std.mem.splitScalar(u8, doc.written(), '\n');
+        while (lines.next()) |line| {
+            if (lines.index == null) break;
+            try words.append(a, line);
         }
-        if (ordinal(word)) continue;
-        const h = checker.check(word);
-        if (h == 0 or h & STOP != 0) {
-            if (checker.codes) try out.writeByte('-') else try misses.writer.print("{s}\n", .{line});
-        } else if (checker.codes) try out.writeByte(if (checker.verbose) '0' + @as(u8, @intCast(@min(checker.pref, 4) * 2 + @as(usize, @intFromBool(checker.suff)))) else '+') else if (checker.verbose and checker.len > 0) try out.print("{s}\t{s}\n", .{ checker.affix[0..checker.len], word });
+        std.mem.sort(Str, words.items, {}, less);
+        for (words.items, 0..) |line, i| {
+            if (i != 0 and eq(line, words.items[i - 1])) continue;
+            if (!try process(&checker, out, &misses, line)) break;
+        }
+    } else {
+        var buf: [bio_size]u8 = undefined;
+        var r = Io.File.stdin().readerStreaming(io, &buf);
+        while (true) {
+            const line = r.interface.takeSentinel('\n') catch break;
+            if (!try process(&checker, out, &misses, line)) break;
+            if (out.buffered().len > 0) try out.flush();
+        }
     }
     try out.writeAll(misses.written());
     return 0;

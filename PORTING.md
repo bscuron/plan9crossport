@@ -89,7 +89,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `bin/sig` | 1 | Partial (section 3 synopsis parser plus host man on Unix. Complex roff formatting differs) |
 | `bin/slay` | 1 | Partial (prints Unix signal commands for matching processes) |
 | `bin/soelim` | 1 | Partial (nested .so and .nx, short request spacing, rune input, directory reads and missing file diagnostics compared. Includes use literal paths and a depth limit of 64. Oversized lines and errors in operands following .nx can differ) |
-| `bin/spell` | 1 | Partial (native deroff and unique sort pipeline) |
+| `bin/spell` | 1 | Partial (native deroff and unique sort pipeline. Compared deferred, repeated and trailing -f options. Shares deroff limitations) |
 | `bin/src` | 1 | Partial (scripts, PATH, -n and -s, embedded ELF, PE and Mach-O DWARF and B. PDB and external debug files pending) |
 | `bin/ssam` | 1 | Partial (stream editing, -n, -e, -f. Shares sam command limits) |
 | `bin/stack` | 1 | Partial (core files, PIDs, matching psu entries, db arguments and command input. Compared with the script using a stand-in debugger. Still needs an external db with process and core commands) |
@@ -245,7 +245,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/smugfs` | 16 | Partial (offline JSON paths, image settings, names, resolution URLs and 1000-entry metadata LRU with selective invalidation via plan9.smugfs. Original compact display checked on synthetic records. Stable indentation replaces undefined closing whitespace. Numeric formatting, malformed data behavior, download cache, 9P and service integration pending) |
 | `src/cmd/snarfer` | 5 | Partial (X11 clipboard retention, UTF8_STRING and STRING transfers, Windows delayed Unicode rendering and verbose logging. XQuartz to macOS pasteboard transfer. Windows and macOS execution, INCR and large transfers pending) |
 | `src/cmd/sort.c` | 1 | Partial (flag combinations, key offsets, field limits, option and path diagnostics compared with plan9port. Verbose argument lists, key bytes and character maps compared. Ten-way temporary merges and radix partition order tested. Character-only field ends, wrapping decimal offsets, multibyte separator boundaries and invalid option diagnostics compared with plan9port. First spill timing, -T byte limit, temporary creation errors and cleanup tested. Uses a single exclusive temporary file, falls back to a random name on collision and honors the host temporary directory. Mid-merge I/O failures pending) |
-| `src/cmd/spell` | 4 | Partial (sprog with compressed dictionaries and affix rules, edge cases pending) |
+| `src/cmd/spell` | 4 | Partial (sprog American and British codes and derivations plus lookup traces compared on 12,466 manual words. Expanding -ogram substitutions, rejected dictionary hits, custom dictionary errors, Acme input, Bio line limits and output buffering tested. Extreme affix chains and other native targets pending) |
 | `src/cmd/split.c` | 1 | Partial (line counts, folded patterns, captured filenames, empty expressions, parser and path diagnostics compared) |
 | `src/cmd/srv.c` | 1 | Partial (foreground service, -D and -n, local Unix openfd translation tested with ramfs. Preauthentication pending) |
 | `src/cmd/strings.c` | 1 | Partial (byte offsets, 69-rune spans, malformed UTF-8, buffered multi-file output, open errors and directory reads compared on OpenBSD) |
