@@ -467,10 +467,11 @@ const Draft = struct {
             if (id.len != 0) try w.print("In-Reply-To: {s}\n", .{id});
         }
         try w.writeAll("MIME-Version: 1.0\n");
-        var random: [16]u8 = undefined;
-        io.random(&random);
-        const boundary = try std.fmt.allocPrint(a, "upas-{x}", .{random});
-        if (d.attachments.items.len > 0) try w.print("Content-Type: multipart/mixed;\n\tboundary=\"{s}\"\n\nThis is a multi-part message in MIME format.\n--{s}\nContent-Disposition: inline\n", .{ boundary, boundary });
+        var boundary: [31]u8 = undefined;
+        if (d.attachments.items.len > 0) {
+            boundary = @import("mimeboundary.zig").make(io);
+            try w.print("Content-Type: multipart/mixed;\n\tboundary=\"{s}\"\n\nThis is a multi-part message in MIME format.\n--{s}\nContent-Disposition: inline\n", .{ boundary, boundary });
+        }
         var types: MimeTypes = .{};
         var last_lf = false;
         if (d.no_input) {
@@ -637,12 +638,19 @@ test "marshal uses body separators and base64 for non-display text attachments" 
     try d.attachments.append(a, .{ .path = path, .kind = "text/calendar", .show = false });
     d.no_input = true;
     try d.write(t.io, a, &.{"reader"}, "Date: fixed\n", &w.writer);
-    var parts = std.mem.splitSequence(u8, w.written(), "--upas-");
+    const field = std.mem.cut(u8, w.written(), "boundary=\"").?[1];
+    const boundary = std.mem.sliceTo(field, '"');
+    try t.expectEqual(31, boundary.len);
+    try t.expectEqualStrings("upas-", boundary[0..5]);
+    for (boundary[5..]) |c| try t.expect(std.ascii.isLower(c));
+    const delimiter = try std.mem.concat(a, u8, &.{ "--", boundary });
+    var parts = std.mem.splitSequence(u8, w.written(), delimiter);
     _ = parts.next();
     try t.expect(std.mem.endsWith(u8, parts.next().?, "\nContent-Disposition: inline\n\n\n"));
     try t.expect(std.mem.endsWith(u8, parts.next().?, "\nContent-Disposition: inline\nContent-Type: text/plain; charset=\"US-ASCII\"\nContent-Transfer-Encoding: 7bit\n\nabc\n"));
     try t.expect(std.mem.endsWith(u8, parts.next().?, "\nContent-Type: text/calendar\nContent-Disposition: attachment; filename=event\nContent-Transfer-Encoding: base64\n\nCmFiYw==\n"));
-    try t.expect(std.mem.endsWith(u8, parts.next().?, "--\n"));
+    try t.expectEqualStrings("--\n", parts.next().?);
+    try t.expect(parts.next() == null);
 }
 
 test "marshal loads the first complete matching lib/mimetype record once per draft" {

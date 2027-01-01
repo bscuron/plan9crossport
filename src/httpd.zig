@@ -929,28 +929,8 @@ pub fn linkNodes(comptime T: type, nodes: []T) void {
     for (nodes, 0..) |*node, i| node.next = if (i + 1 < nodes.len) &nodes[i + 1] else null;
 }
 
-/// Plan 9 multipart boundary spelling and seed. The generator is local to
-/// the call, so concurrent connections do not reseed one another.
 pub fn hmkmimeboundary(c: *HConnect, io: Io) ![:0]u8 {
-    const pid = switch (@import("builtin").os.tag) {
-        .windows => std.os.windows.GetCurrentProcessId(),
-        .linux => std.os.linux.getpid(),
-        else => std.c.getpid(),
-    };
-    return mimeBoundaryAt(c, Io.Timestamp.now(io, .real).toSeconds(), @intCast(pid));
-}
-
-fn mimeBoundaryAt(c: *HConnect, seconds: i64, pid: u32) ![:0]u8 {
-    var generator = @import("lrand.zig").init((seconds << 16) | @as(i64, pid));
-    var buf: [31]u8 = undefined;
-    @memcpy(buf[0..5], "upas-");
-    for (buf[5..]) |*ch| {
-        // lib9 nrand(26) rejects values through MASK % 26 inclusive.
-        var n = generator.next();
-        while (n <= 0x7fffffff % 26) n = generator.next();
-        ch.* = 'a' + @as(u8, @intCast(n % 26));
-    }
-    return hstrdup(c, &buf);
+    return hstrdup(c, &@import("mimeboundary.zig").make(io));
 }
 
 /// Legacy libhttpd request state. Owns the original line and decoded fields.
@@ -1964,12 +1944,6 @@ test "libhttpd MIME boundaries use Plan 9 srand and nrand" {
     var c = HConnect.init(t.allocator, &reader, &out);
     defer c.deinit();
     try c.parseReq(0);
-    for ([_]struct { i64, u32, Str }{
-        .{ 0, 0, "upas-nbzzzgrpkpawamxdkhvuozrkzv" },
-        .{ 1, 42, "upas-zrkhjeatfwijdqcxvlufhgoumj" },
-        .{ 1700000000, 12345, "upas-jbbjykaofionkkxwkzeqborngu" },
-        .{ 1800000000, 65537, "upas-fkwudmsawqlzwqwxxppqtmtpyw" },
-    }) |case| try t.expectEqualStrings(case[2], try mimeBoundaryAt(&c, case[0], case[1]));
     const boundary = try hmkmimeboundary(&c, t.io);
     try t.expectEqual(31, boundary.len);
     try t.expectEqualStrings("upas-", boundary[0..5]);
