@@ -564,8 +564,10 @@ const EllipseEdge = struct {
 };
 
 /// Source point sp maps to center. A negative thickness fills the ellipse.
-pub fn memellipse(dst: Image, center: P, a: i32, b: i32, t: i32, src: Image, sp: P, op: Op) !void {
-    if (a < 0 or b < 0 or @max(a, b, t) > 500000) return error.InvalidEllipse;
+pub fn memellipse(dst: Image, center: P, axis_x: i32, axis_y: i32, t: i32, src: Image, sp: P, op: Op) !void {
+    if (@max(@abs(axis_x), @abs(axis_y)) > 500000 or t > 500000) return error.InvalidEllipse;
+    const a: i32 = @intCast(@abs(axis_x));
+    const b: i32 = @intCast(@abs(axis_y));
     const pad = @max(t, 0);
     if (2 * @as(i64, pad) * @as(i64, @abs(a - b)) > @as(i64, @min(a, b)) * @min(a, b)) {
         const brush = Brush{ .dst = dst, .center = center, .src = src, .sp = sp, .op = op, .t = t };
@@ -583,13 +585,17 @@ pub fn memellipse(dst: Image, center: P, a: i32, b: i32, t: i32, src: Image, sp:
             if (y == b - pad) left = 0;
         }
         left = @min(left, right);
-        for ([_]i32{ y, -y }, 0..) |dy, i| {
-            if (i == 1 and y == 0) break;
-            const row = center.y + dy;
-            if (row < dst.r.min.y or row >= dst.r.max.y) continue;
-            const x = if (filled) -right else left;
-            try memimagedraw(dst, draw.Rect(center.x + x, row, center.x + right + 1, row + 1), src, draw.Pt(sp.x + x, sp.y + dy), null, draw.ZP, op);
-            if (!filled) try memimagedraw(dst, draw.Rect(center.x - right, row, center.x - left + 1, row + 1), src, draw.Pt(sp.x - right, sp.y + dy), null, draw.ZP, op);
+        // Draw both right spans before either left span. A source
+        // sharing the destination can observe the earlier writes.
+        for (0..if (filled) @as(usize, 1) else 2) |side| {
+            const x = if (filled or side == 1) -right else left;
+            const end = if (side == 1) -left else right;
+            for ([_]i32{ y, -y }, 0..) |dy, i| {
+                if (i == 1 and y == 0) break;
+                const row = center.y + dy;
+                if (row < dst.r.min.y or row >= dst.r.max.y) continue;
+                try memimagedraw(dst, draw.Rect(center.x + x, row, center.x + end + 1, row + 1), src, draw.Pt(sp.x + x, sp.y + dy), null, draw.ZP, op);
+            }
         }
         left = right + 1;
     }
@@ -609,13 +615,8 @@ const Brush = struct {
         try memimagedraw(p.dst, r, p.src, draw.Pt(p.sp.x + x0, p.sp.y + y0), null, draw.ZP, p.op);
     }
     fn cap(p: Brush, x: i32, y: i32) !void {
-        var edge = EllipseEdge.init(p.t, p.t);
-        var j = p.t;
-        while (j >= 0) : (j -= 1) {
-            const w = edge.step();
-            try p.box(x - w, y + j, x + w, y + j);
-            if (j != 0) try p.box(x - w, y - j, x + w, y - j);
-        }
+        const delta = draw.Pt(x, y);
+        try stamp(p.dst, draw.addpt(p.center, delta), p.t, p.src, draw.addpt(p.sp, delta), p.op, p.op);
     }
     fn run(p: Brush, x0: i32, y0: i32, x1: i32, y1: i32) !void {
         if (x1 > x0 + 1) try p.box(x0 + 1, y0 - p.t, x1 - 1, y1 + p.t) else if (y1 > y0 + 1) try p.box(x0 - p.t, y0 + 1, x1 + p.t, y1 - 1);
@@ -646,6 +647,51 @@ const Brush = struct {
         }
     }
 };
+
+// discend builds a white mask with S. A brushed ellipse instead
+// draws white on a black GREY1 mask with the caller's operator.
+// The whole square participates in composition: S clears its corners.
+fn stamp(dst: Image, center: P, radius: i32, src: Image, sp: P, op: Op, mask_op: Op) !void {
+    var bounds = draw.Rect(center.x - radius, center.y - radius, center.x + radius + 1, center.y + radius + 1);
+    if (!draw.rectclip(&bounds, dst.r) or !draw.rectclip(&bounds, dst.clipr)) return;
+    // For source-over the transparent corners leave dst unchanged.
+    // Keep the allocation-free path for ordinary paint strokes.
+    // For overlapping rows libmemdraw's boolean mask copy reads
+    // and writes left-to-right, unlike an unmasked memmove.
+    const copy_row = src.data.ptr == dst.data.ptr and sp.y == center.y and
+        !src.repl and src.depth >= 8 and !alphaChannel(src.chan) and src.chan == dst.chan;
+    const direct = op == .SoverD and (src.data.ptr != dst.data.ptr or copy_row);
+    var mask = if (direct) null else try Image.init(dst.a, bounds, draw.GREY1);
+    defer if (mask) |*m| m.deinit();
+    if (encode(draw.GREY1, composite(0xffffffff, 0xff, 255, mask_op)) != 0) {
+        var edge = EllipseEdge.init(radius, radius);
+        var y = radius;
+        while (y >= 0) : (y -= 1) {
+            const w = edge.step();
+            for ([_]i32{ y, -y }, 0..) |dy, i| {
+                if (i == 1 and y == 0) break;
+                const row = center.y + dy;
+                if (row < bounds.min.y or row >= bounds.max.y) continue;
+                const left = @max(bounds.min.x, center.x - w);
+                const right = @min(bounds.max.x, center.x + w + 1);
+                if (mask) |m| {
+                    var x = left;
+                    while (x < right) : (x += 1) m.put(draw.Pt(x, row), 1);
+                } else if (copy_row) {
+                    var x = left;
+                    while (x < right) : (x += 1) {
+                        const from = draw.Pt(sp.x + (x - center.x), row);
+                        if (draw.ptinrect(from, src.clipr) and draw.ptinrect(from, src.r))
+                            dst.put(draw.Pt(x, row), src.pixel(from));
+                    }
+                } else {
+                    try memimagedraw(dst, draw.Rect(left, row, right, row + 1), src, draw.Pt(sp.x + (left - center.x), sp.y + dy), null, draw.ZP, op);
+                }
+            }
+        }
+    }
+    if (mask) |m| try memimagedraw(dst, bounds, src, draw.addpt(sp, draw.subpt(bounds.min, center)), m, bounds.min, op);
+}
 
 const ScanMode = enum { normal, arrow, vertical };
 const Crossing = struct {
@@ -793,24 +839,45 @@ pub fn icossin2(x: i32, y: i32) P {
     return v;
 }
 
-fn lineEnd(dst: Image, p: P, v: P, style: u32, radius: i32, src: Image, d: P, op: Op) ![2]P {
+fn lineEnd(dst: Image, p: P, v: P, style: u32, radius: i32, src: Image, d: P, anchor: ?P, op: Op) ![2]P {
     const tip = draw.addpt(draw.addpt(draw.mulpt(p, 1024), draw.Pt(512, 512)), draw.divpt(v, 2));
     const normal = draw.Pt(v.y, -v.x);
     const half = draw.divpt(draw.mulpt(normal, 2 * radius + 1), 2);
-    if (style & 31 == 1) try memellipse(dst, p, radius, radius, -1, src, draw.addpt(p, d), op);
+    if (style & 31 == 1) try stamp(dst, p, radius, src, draw.addpt(p, d), op, .S);
     if (style & 31 != 2) return .{ draw.addpt(tip, half), draw.subpt(tip, half) };
     const shaft = draw.subpt(tip, draw.mulpt(v, if (style == 2) 8 else @intCast((style >> 5) & 511)));
     const back = draw.subpt(tip, draw.mulpt(v, if (style == 2) 10 else @intCast((style >> 14) & 511)));
     const wing = draw.addpt(half, draw.mulpt(normal, if (style == 2) 3 else @intCast(style >> 23)));
     const head = [_]P{ draw.addpt(shaft, half), draw.addpt(back, wing), tip, draw.subpt(back, wing), draw.subpt(shaft, half) };
-    try fillScaled(dst, &head, -1, src, d, op, 10, .arrow);
+    // Both arrow fills in line.c pass pts[0] as the source anchor.
+    // The far arrow subtracts its own first vertex before shifting.
+    const origin = anchor orelse head[0];
+    const dx = (@as(i64, origin.x) - head[0].x) >> 10;
+    const dy = (@as(i64, origin.y) - head[0].y) >> 10;
+    const offset = draw.addpt(d, draw.Pt(@intCast(dx), @intCast(dy)));
+    try fillScaled(dst, &head, -1, src, offset, op, 10, .arrow);
     var rotated = head;
     for (&rotated) |*point| std.mem.swap(i32, &point.x, &point.y);
-    try fillScaled(dst, &rotated, -1, src, d, op, 10, .vertical);
+    try fillScaled(dst, &rotated, -1, src, offset, op, 10, .vertical);
     return .{ head[0], head[4] };
 }
-pub fn memline(dst: Image, p0: P, p1: P, end0: u32, end1: u32, radius: i32, src: Image, sp: P, op: Op) !void {
+// A replicated image can have an effectively unbounded clip rectangle.
+fn clipLine(clip: *R, r: R, d: P) bool {
+    return draw.rectclip(clip, draw.Rect(r.min.x -| d.x, r.min.y -| d.y, r.max.x -| d.x, r.max.y -| d.y));
+}
+
+pub fn memline(destination: Image, p0: P, p1: P, end0: u32, end1: u32, radius: i32, source: Image, sp: P, op: Op) !void {
+    var src = source;
     if (radius < 0 or radius > 500000 or @max(@abs(p0.x), @abs(p0.y), @abs(p1.x), @abs(p1.y)) > 1000000) return error.InvalidLine;
+    // Clip in the original source coordinate system before sorting
+    // the endpoints, including for the axis-aligned rectangle path.
+    const d = draw.subpt(sp, p0);
+    var dst = destination;
+    if (!draw.rectclip(&dst.clipr, dst.r) or !clipLine(&dst.clipr, src.clipr, d)) return;
+    if (!src.repl and !clipLine(&dst.clipr, src.r, d)) return;
+    // In a self-draw the temporary destination clip also applies to
+    // source reads until the complete line has been drawn.
+    if (src.data.ptr == dst.data.ptr and std.meta.eql(source.clipr, destination.clipr)) src.clipr = dst.clipr;
     const delta = draw.subpt(p1, p0);
     const reverse = if (@abs(delta.x) > @abs(delta.y)) delta.x < 0 else delta.y < 0;
     const a = if (reverse) p1 else p0;
@@ -826,10 +893,9 @@ pub fn memline(dst: Image, p0: P, p1: P, end0: u32, end1: u32, radius: i32, src:
         }
         return memimagedraw(dst, r, src, sp, null, draw.ZP, op);
     }
-    const d = draw.subpt(sp, p0);
     const v = icossin2(b.x - a.x, b.y - a.y);
-    const start = try lineEnd(dst, a, draw.mulpt(v, -1), if (reverse) end1 else end0, radius, src, d, op);
-    const finish = try lineEnd(dst, b, v, if (reverse) end0 else end1, radius, src, d, op);
+    const start = try lineEnd(dst, a, draw.mulpt(v, -1), if (reverse) end1 else end0, radius, src, d, null, op);
+    const finish = try lineEnd(dst, b, v, if (reverse) end0 else end1, radius, src, d, start[0], op);
     try fillScaled(dst, &(start ++ finish), -1, src, d, op, 10, .normal);
 }
 pub fn mempoly(dst: Image, points: []const P, end0: u32, end1: u32, radius: i32, src: Image, sp: P, op: Op) !void {
@@ -879,4 +945,94 @@ test "negative file rows retain libdraw stride without padding the pixel buffer"
     var decoded = try readmemimage(t.allocator, &input);
     defer decoded.deinit();
     try t.expectEqualStrings(im.data, decoded.data);
+}
+
+// CRCs cover every GREY8 byte (including the untouched border) after
+// memimageline and memellipse in the pinned Plan 9 libmemdraw.
+test "patterned line anchors, source clipping and masked disc ends" {
+    var dst = try Image.init(std.testing.allocator, draw.Rect(-2, -3, 34, 27), draw.GREY8);
+    defer dst.deinit();
+    dst.clipr = draw.Rect(0, 0, 32, 25);
+    var src = try Image.init(std.testing.allocator, draw.Rect(-1, -1, 6, 4), draw.GREY8);
+    defer src.deinit();
+    for (src.data, 1..) |*pixel, i| pixel.* = @intCast(i);
+    const Mode = enum { tiled, clipped, finite };
+    const cases = [_]struct { P, P, u32, u32, Mode, Op, u32 }{
+        .{ draw.Pt(4, 3), draw.Pt(25, 20), 0, 2, .tiled, .SoverD, 0x62d2dadc },
+        .{ draw.Pt(20, 4), draw.Pt(6, 20), 2, 2, .tiled, .SoverD, 0x637c2320 },
+        .{ draw.Pt(30, 12), draw.Pt(18, 12), 0, 0, .clipped, .SoverD, 0x058f88ff },
+        .{ draw.Pt(12, 18), draw.Pt(12, 10), 0, 0, .clipped, .SoverD, 0x57ace344 },
+        .{ draw.Pt(3, 11), draw.Pt(28, 11), 0, 0, .finite, .SoverD, 0xb501524d },
+        .{ draw.Pt(4, 3), draw.Pt(25, 20), 1, 1, .tiled, .S, 0xc0a97eaa },
+        .{ draw.Pt(20, 4), draw.Pt(6, 20), 2, 1, .clipped, .SoverD, 0xdfe528c2 },
+    };
+    for (cases) |case| {
+        const from, const to, const end0, const end1, const mode, const op, const expected = case;
+        @memset(dst.data, 123);
+        src.repl = mode != .finite;
+        src.clipr = if (mode == .clipped) draw.Rect(-6, -4, 13, 10) else draw.Rect(-200, -200, 200, 200);
+        try memline(dst, from, to, end0, end1, 2, src, draw.Pt(1, 2), op);
+        try std.testing.expectEqual(expected, std.hash.Crc32.hash(dst.data));
+    }
+}
+
+test "brushed and filled ellipses sample a patterned source" {
+    var dst = try Image.init(std.testing.allocator, draw.Rect(-2, -3, 34, 27), draw.GREY8);
+    defer dst.deinit();
+    dst.clipr = draw.Rect(0, 0, 32, 25);
+    var src = try Image.init(std.testing.allocator, draw.Rect(-1, -1, 6, 4), draw.GREY8);
+    defer src.deinit();
+    for (src.data, 1..) |*pixel, i| pixel.* = @intCast(i);
+    const cases = [_]struct { i32, i32, i32, Op, u32 }{
+        .{ 11, 4, 2, .S, 0xb0238d12 },
+        .{ -11, 4, 2, .SoverD, 0xb75883c8 },
+        .{ 2, -8, 4, .SxorD, 0xb8f897a9 },
+        .{ 11, 8, -1, .SoverD, 0xb44d609f },
+    };
+    for (cases) |case| {
+        const a, const b, const thickness, const op, const expected = case;
+        @memset(dst.data, 123);
+        src.repl = thickness >= 0;
+        src.clipr = if (op == .SxorD) draw.Rect(-6, -4, 13, 10) else draw.Rect(-200, -200, 200, 200);
+        try memellipse(dst, draw.Pt(16, 12), a, b, thickness, src, draw.Pt(1, 2), op);
+        try std.testing.expectEqual(expected, std.hash.Crc32.hash(dst.data));
+    }
+}
+
+test "masked self-draws observe temporary clipping and row copy order" {
+    var dst = try Image.init(std.testing.allocator, draw.Rect(-2, -3, 34, 27), draw.GREY8);
+    defer dst.deinit();
+    dst.clipr = draw.Rect(0, 0, 32, 25);
+    for (dst.data, 0..) |*pixel, i| pixel.* = @intCast(i % 251);
+    try memline(dst, draw.Pt(6, 1), draw.Pt(21, 24), 2, 2, 4, dst, draw.Pt(16, 12), .SoverD);
+    try std.testing.expectEqual(0x35c923e6, std.hash.Crc32.hash(dst.data));
+    for (dst.data, 0..) |*pixel, i| pixel.* = @intCast(i % 251);
+    try memline(dst, draw.Pt(11, 10), draw.Pt(5, 3), 1, 1, 3, dst, draw.Pt(9, 10), .SoverD);
+    try std.testing.expectEqual(0x5cc403b1, std.hash.Crc32.hash(dst.data));
+    for (dst.data, 0..) |*pixel, i| pixel.* = @intCast(i % 251);
+    try memellipse(dst, draw.Pt(17, 10), 13, 3, 4, dst, draw.Pt(16, 10), .SoverD);
+    try std.testing.expectEqual(0x809a0504, std.hash.Crc32.hash(dst.data));
+}
+
+test "premultiplied RGBA tiles on arrow shafts and brushed ellipses" {
+    var dst = try Image.init(std.testing.allocator, draw.Rect(-2, -3, 34, 27), draw.RGBA32);
+    defer dst.deinit();
+    dst.clipr = draw.Rect(0, 0, 32, 25);
+    var src = try Image.init(std.testing.allocator, draw.Rect(-1, -1, 6, 4), draw.RGBA32);
+    defer src.deinit();
+    src.repl = true;
+    src.clipr = draw.Rect(-200, -200, 200, 200);
+    for (0..35) |i| {
+        const n: u8 = @intCast(i + 1);
+        @memcpy(src.data[i * 4 ..][0..4], &[4]u8{ n * 6, n * 2, n * 3, n });
+    }
+    @memset(dst.data, 123);
+    try memline(dst, draw.Pt(4, 3), draw.Pt(25, 20), 1, 2, 3, src, draw.Pt(1, 2), .SoverD);
+    try std.testing.expectEqual(0x2de91ca5, std.hash.Crc32.hash(dst.data));
+    @memset(dst.data, 123);
+    try memellipse(dst, draw.Pt(16, 12), 11, 4, 2, src, draw.Pt(1, 2), .SoverD);
+    try std.testing.expectEqual(0x8f2fec9f, std.hash.Crc32.hash(dst.data));
+    @memset(dst.data, 123);
+    try memellipse(dst, draw.Pt(16, 12), 11, 4, 2, src, draw.Pt(1, 2), .S);
+    try std.testing.expectEqual(0xc5f7d455, std.hash.Crc32.hash(dst.data));
 }
