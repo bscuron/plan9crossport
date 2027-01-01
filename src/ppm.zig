@@ -99,6 +99,7 @@ const Parser = struct {
     }
 };
 pub const Options = struct {
+    debug: bool = false,
     ycbcr: bool = false,
     indexed: bool = false,
     chan: u32 = d.CMAP8,
@@ -317,7 +318,10 @@ fn show(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, n
                 opt.chan = d.RGB24;
                 if (c == '3') opt.force_rgb = true;
             },
-            'D' => if (format != .png) return ppmUsage(format),
+            'D' => {
+                if (format != .png) return ppmUsage(format);
+                opt.debug = true;
+            },
             'r', 'y' => {
                 if (format == .jpg) direct = c == 'r' else if (format != .png or c != 'r') return ppmUsage(format);
             },
