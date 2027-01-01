@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import random
+import re
 import subprocess
 import sys
 
@@ -46,3 +47,29 @@ script = "".join(number + "pc\n" for number in decimals).encode()
 if result(reference, script) != result(candidate, script):
     raise AssertionError("dc decimal line wrapping differs")
 print(f"dc matched {len(decimals)} decimal line wraps")
+
+# Y reports allocator-specific block addresses and high-water marks.
+# Check the layout, byte count, signed contents and reset between dumps.
+dump = re.compile(
+    rb"stk [0-9a-f]+ rd [0-9a-f]+ wt ([0-9a-f]+) beg ([0-9a-f]+) last [0-9a-f]+\n"
+    rb"((?:-?\d+ )*)\nall \d+ rel \d+ headmor \d+\nnbytes \d+\n"
+    rb"longest \d+ active \d+ maxsize \d+\n"
+    rb"new all \d+ rel \d+ copy \d+ more \d+ lbytes \d+\n")
+
+
+def diagnostics(exe, values):
+    stdout, stderr = result(exe, b"".join(value + b"YYzpc\n" for value in values))
+    matches = list(dump.finditer(stdout))
+    assert len(matches) == 2 * len(values), stdout
+    for i, match in enumerate(matches):
+        wt, beg, data = match.groups()
+        assert int(wt, 16) - int(beg, 16) == len(data.split())
+        if i % 2:
+            assert match[0].endswith(b"new all 0 rel 0 copy 0 more 0 lbytes 0\n")
+    return dump.sub(rb"\3\n", stdout), stderr
+
+
+values = [b"0", b"0.00", b"123.45", b"_1", b"_100", b"_101", b"_101.00",
+          b"_1000001", b"_999999", b"12 34*", b"[hello]", "[é]".encode()]
+assert diagnostics(reference, values) == diagnostics(candidate, values)
+print(f"dc matched {2 * len(values)} diagnostic dumps")
