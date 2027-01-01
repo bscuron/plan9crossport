@@ -9,7 +9,7 @@ const eq = std.ascii.eqlIgnoreCase;
 
 pub const HRange = struct { suffix: bool, start: u64, stop: u64 };
 pub const HETag = struct { etag: Str, weak: bool, next: ?*HETag };
-pub const HFields = struct { s: Str, params: []const h.Query };
+pub const HFields = struct { s: Str, params: []const h.Query, next: ?*HFields = null };
 
 pub const HttpHead = struct {
     closeit: bool = false,
@@ -199,9 +199,11 @@ fn transfer(a: Alloc, l: *Lexer) ![]const HFields {
                 try params.append(a, .{ .key = try a.dupe(u8, key), .value = try a.dupe(u8, val) });
             }
         }
+        h.linkNodes(h.Query, params.items);
         try items.append(a, .{ .s = try a.dupe(u8, token), .params = params.items });
         if (!l.take(',')) break;
     }
+    h.linkNodes(HFields, items.items);
     return items.items;
 }
 

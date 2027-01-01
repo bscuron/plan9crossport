@@ -14,7 +14,8 @@ test {
 }
 pub const Request = Server.Request;
 pub const Header = std.http.Header;
-pub const Query = struct { key: Str, value: Str };
+pub const Query = struct { key: Str, value: Str, next: ?*Query = null };
+pub const HSPairs = Query;
 pub fn hurlunesc(a: Alloc, s: Str) !Str {
     const bytes = try a.alloc(u8, s.len);
     defer a.free(bytes);
@@ -192,7 +193,9 @@ pub fn hparsequery(a: Alloc, source: Str) ![]Query {
         rest = kv[1][amp + 1 ..];
     }
     std.mem.reverse(Query, pairs.items);
-    return pairs.toOwnedSlice(a);
+    const result = try pairs.toOwnedSlice(a);
+    linkNodes(Query, result);
+    return result;
 }
 pub const HContent = struct {
     next: ?*HContent = null,
@@ -632,7 +635,7 @@ pub const hbuflen = Hio.bufLen;
 /// accepts only one coding without parameters, or no field at all.
 pub fn hbodypush(in: *Hio, len: u64, transfer: []const HFields) !Hio {
     if (in.state != .read) return error.InvalidState;
-    if (transfer.len > 1 or (transfer.len == 1 and transfer[0].params.len != 0))
+    if (transfer.len > 1 or (transfer.len == 1 and (transfer[0].params.len != 0 or transfer[0].next != null)))
         return error.UnsupportedEncoding;
     const count = if (len == std.math.maxInt(u64)) std.math.maxInt(usize) else std.math.cast(usize, len) orelse return error.BodyTooLarge;
     return in.bodyPush(count, if (transfer.len == 0) null else transfer[0].s);
@@ -784,6 +787,70 @@ pub fn hlower(s: []u8) []u8 {
         ch.* = std.ascii.toLower(ch.*);
     }
     return s;
+}
+
+/// Construct linked query pairs in the active request arena. Strings are
+/// borrowed, as in hmkspairs. Use hstrdup for request-owned copies.
+pub fn hmkspairs(c: *HConnect, key: Str, value: Str, next: ?*HSPairs) !*HSPairs {
+    const node = try (try c.requestAllocator()).create(HSPairs);
+    node.* = .{ .key = key, .value = value, .next = next };
+    return node;
+}
+
+/// Keep the parameter slice used by the header parser. A linked parameter
+/// list may be passed as first[0..1] and traversed through its next links.
+pub fn hmkhfields(c: *HConnect, name: Str, params: []const HSPairs, next: ?*HFields) !*HFields {
+    const node = try (try c.requestAllocator()).create(HFields);
+    node.* = .{ .s = name, .params = params, .next = next };
+    return node;
+}
+
+fn reverseNodes(comptime T: type, first: ?*T) ?*T {
+    var result: ?*T = null;
+    var node = first;
+    while (node) |current| {
+        node = current.next;
+        current.next = result;
+        result = current;
+    }
+    return result;
+}
+
+pub fn hrevspairs(first: ?*HSPairs) ?*HSPairs {
+    return reverseNodes(HSPairs, first);
+}
+
+pub fn hrevhfields(first: ?*HFields) ?*HFields {
+    return reverseNodes(HFields, first);
+}
+
+// Finalize next pointers only after the slice has stopped growing.
+pub fn linkNodes(comptime T: type, nodes: []T) void {
+    for (nodes, 0..) |*node, i| node.next = if (i + 1 < nodes.len) &nodes[i + 1] else null;
+}
+
+/// Plan 9 multipart boundary spelling and seed. The generator is local to
+/// the call, so concurrent connections do not reseed one another.
+pub fn hmkmimeboundary(c: *HConnect, io: Io) ![:0]u8 {
+    const pid = switch (@import("builtin").os.tag) {
+        .windows => std.os.windows.GetCurrentProcessId(),
+        .linux => std.os.linux.getpid(),
+        else => std.c.getpid(),
+    };
+    return mimeBoundaryAt(c, Io.Timestamp.now(io, .real).toSeconds(), @intCast(pid));
+}
+
+fn mimeBoundaryAt(c: *HConnect, seconds: i64, pid: u32) ![:0]u8 {
+    var generator = @import("lrand.zig").init((seconds << 16) | @as(i64, pid));
+    var buf: [31]u8 = undefined;
+    @memcpy(buf[0..5], "upas-");
+    for (buf[5..]) |*ch| {
+        // lib9 nrand(26) rejects values through MASK % 26 inclusive.
+        var n = generator.next();
+        while (n <= 0x7fffffff % 26) n = generator.next();
+        ch.* = 'a' + @as(u8, @intCast(n % 26));
+    }
+    return hstrdup(c, &buf);
 }
 
 /// Legacy libhttpd request state. Owns the original line and decoded fields.
@@ -1742,4 +1809,59 @@ test "libhttpd HConnect releases request memory on a failed flush" {
     try c.okHeaders();
     try std.testing.expectError(error.WriteFailed, c.cleanup());
     try std.testing.expect(c.req == null and c.hout.isError());
+}
+
+test "libhttpd request pair and field lists reverse in place without copying parameters" {
+    const t = std.testing;
+    var reader = Io.Reader.fixed("GET /\n");
+    var out = Io.Writer.fixed(&.{});
+    var c = HConnect.init(t.allocator, &reader, &out);
+    defer c.deinit();
+    try c.parseReq(0);
+    const p = try hmkspairs(&c, "k", "a", null);
+    const q = try hmkspairs(&c, "k", "b", p);
+    try t.expect(hrevspairs(q) == p and p.next == q and q.next == null);
+    const f = try hmkhfields(&c, "gzip", p[0..1], null);
+    const g = try hmkhfields(&c, "identity", &.{}, f);
+    try t.expect(hrevhfields(g) == f and f.next == g and g.next == null);
+    try t.expect(&f.params[0] == p and f.params[0].next == q);
+    try t.expect(hrevspairs(null) == null and hrevhfields(null) == null);
+    try t.expect(hrevhfields(f) == g);
+    try t.expectError(error.UnsupportedEncoding, hbodypush(&c.hin, 0, g[0..1]));
+}
+
+test "libhttpd parsed query and transfer fields retain list order after allocation" {
+    const t = std.testing;
+    var reader = Io.Reader.fixed("GET /?a=1&b=2&c=3 HTTP/1.0\r\nTransfer-Encoding: one; k \"v\" a b, two\r\n\r\n");
+    var out = Io.Writer.fixed(&.{});
+    var c = HConnect.init(t.allocator, &reader, &out);
+    defer c.deinit();
+    try c.parseReq(0);
+    try c.parseHeaders();
+    const query = c.req.?.searchpairs;
+    try t.expectEqualStrings("c", query[0].key);
+    try t.expect(query[0].next == &query[1] and query[1].next == &query[2] and query[2].next == null);
+    const fields = c.head.transenc;
+    try t.expect(fields[0].next == &fields[1] and fields[1].next == null);
+    try t.expect(fields[0].params[0].next == &fields[0].params[1]);
+    try t.expectEqualStrings("b", fields[0].params[0].next.?.value);
+}
+
+test "libhttpd MIME boundaries use Plan 9 srand and nrand" {
+    const t = std.testing;
+    var reader = Io.Reader.fixed("GET /\n");
+    var out = Io.Writer.fixed(&.{});
+    var c = HConnect.init(t.allocator, &reader, &out);
+    defer c.deinit();
+    try c.parseReq(0);
+    for ([_]struct { i64, u32, Str }{
+        .{ 0, 0, "upas-nbzzzgrpkpawamxdkhvuozrkzv" },
+        .{ 1, 42, "upas-zrkhjeatfwijdqcxvlufhgoumj" },
+        .{ 1700000000, 12345, "upas-jbbjykaofionkkxwkzeqborngu" },
+        .{ 1800000000, 65537, "upas-fkwudmsawqlzwqwxxppqtmtpyw" },
+    }) |case| try t.expectEqualStrings(case[2], try mimeBoundaryAt(&c, case[0], case[1]));
+    const boundary = try hmkmimeboundary(&c, t.io);
+    try t.expectEqual(31, boundary.len);
+    try t.expectEqualStrings("upas-", boundary[0..5]);
+    for (boundary[5..]) |ch| try t.expect(std.ascii.isLower(ch));
 }
