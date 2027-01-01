@@ -503,6 +503,11 @@ hidden-window restoration passed on both managers.
   agree. In Wine the Windows manager also restored A after hiding
   C. The three-client test now checks B after both Hide and Delete
   and verifies that a missing menu font still permits startup.
+  In `tests/rio-grab-focus.py`, the `owner-destroy` case destroys C,
+  the current owner of dialog D, while the desktop menu is open.
+  Both managers restored focus to B on release. Subsequent Alt-Tab
+  presses visited A, B, D in the reference and A, D, B in Zig.
+  Restoring focus now preserves the existing client order.
 * Windows menu selection. With two tiled clients, choose Delete and
   press and release over different clients. Neither closes. Hiding
   the inactive client keeps the other focused. Restoring from the

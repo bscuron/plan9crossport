@@ -356,7 +356,7 @@ const Manager = struct {
                 // Restore the native border in the same ConfigureWindow.
                 try m.w.request(12, 0, &.{ id, 31, @bitCast(r.x), @bitCast(r.y), @intCast(r.width), @intCast(r.height), @intCast(drag.border) }, "");
             } else if (!unchanged) try r.configure(m.w, id);
-            try m.focus(id, true);
+            try m.focus(id, .raise);
             if (same_size) try m.sendConfig(id, r, drag.border);
         }
     }
@@ -480,7 +480,9 @@ const Manager = struct {
             (if (active) @as(u32, 0x55aaaa) else 0x9eeeee);
         try m.w.request(2, 0, &.{ id, 8, color }, "");
     }
-    fn focus(m: *Manager, id: u32, raise: bool) !void {
+    // client.c active() changes focus history. Only an explicit top()
+    // changes the order used by shuffle, even if the frame already rose.
+    fn focus(m: *Manager, id: u32, mode: enum { raise, raised, restore }) !void {
         if (m.keyboard.owner) |old| {
             if (old != m) {
                 try old.focusProtocol(old.focused, false);
@@ -502,13 +504,15 @@ const Manager = struct {
                 if (m.find(id)) |i| {
                     m.keyboard.sequence += 1;
                     m.clients.items[i].activation = m.keyboard.sequence;
-                    const client = m.clients.orderedRemove(i);
-                    m.clients.appendAssumeCapacity(client);
+                    if (mode != .restore) {
+                        const client = m.clients.orderedRemove(i);
+                        m.clients.appendAssumeCapacity(client);
+                    }
                 }
             }
             try m.property(m.atoms.active, 33, id);
         }
-        if (raise and id != 0) try m.w.request(12, 0, &.{ id, 64, 0 }, "");
+        if (mode == .raise and id != 0) try m.w.request(12, 0, &.{ id, 64, 0 }, "");
         try m.w.request(42, 1, &.{ if (id == 0) m.w.id + 32 else id, 0 }, "");
         if (changed and id != 0) try m.focusProtocol(id, true);
     }
@@ -527,7 +531,7 @@ const Manager = struct {
             }
         } else {
             for (list) |c| {
-                if (c.state == .mapped and c.id != m.focused) return m.focus(c.id, true);
+                if (c.state == .mapped and c.id != m.focused) return m.focus(c.id, .raise);
             }
         }
     }
@@ -585,7 +589,7 @@ const Manager = struct {
         // nofocus deactivates current before calling active, which
         // deactivates it again when there is a client to revert to.
         if (!switching and previous != 0 and m.focused != 0) try m.focusProtocol(m.focused, false);
-        try owner.focus(previous, false);
+        try owner.focus(previous, .restore);
         if (saved == 0 and previous != 0) {
             // The X focus survives, but this is not a saved current.
             owner.clients.items[owner.find(previous).?].activation = 0;
@@ -664,7 +668,7 @@ const Manager = struct {
             m.history.remove(c.id);
             try m.show(c, true);
         }
-        try m.focus(c.id, true);
+        try m.focus(c.id, .raise);
     }
     fn register(m: *Manager, id: u32) !void {
         if (m.findAny(id) != null) return;
@@ -695,7 +699,7 @@ const Manager = struct {
             const client = m.clients.orderedRemove(i);
             m.clients.appendAssumeCapacity(client);
             try m.w.request(12, 0, &.{ id, 64, 0 }, "");
-            if (m.ownerCurrent(client.transient_for)) try m.focus(id, false);
+            if (m.ownerCurrent(client.transient_for)) try m.focus(id, .raised);
             return;
         }
         const attr = try m.q.attributes(id);
@@ -814,7 +818,7 @@ const Manager = struct {
         } else {
             try m.show(&m.clients.items[m.clients.items.len - 1], true);
             if ((prior == null and (m.frame.thickness == 3 or place)) or m.ownerCurrent(parent)) {
-                try m.focus(id, true);
+                try m.focus(id, .raise);
             } else if (prior == null) {
                 try m.focusProtocol(id, false);
             } else {
@@ -916,7 +920,7 @@ const Manager = struct {
             n += 1;
         };
         try m.w.request(12, 0, req[0..n], "");
-        if (mask & 64 != 0) try m.focus(id, false);
+        if (mask & 64 != 0) try m.focus(id, .raised);
     }
     fn cleanup(m: *Manager) !void {
         try m.cancel();
@@ -982,7 +986,7 @@ const Manager = struct {
     fn focusOwner(m: *Manager, window: u32) !void {
         if (window == m.focused) return;
         const i = m.find(window) orelse return;
-        if (m.clients.items[i].state == .mapped) try m.focus(window, true);
+        if (m.clients.items[i].state == .mapped) try m.focus(window, .raise);
     }
     fn event(m: *Manager, msg: Str) !?Result {
         m.keyboard.timestamp = switch (msg[0] & 127) {
@@ -1151,7 +1155,7 @@ const Manager = struct {
         // while no window is active (PointerRoot would send it under the mouse).
         try w.request(1, 0, &.{ w.id + 32, w.root, 0xffffffff, 0x10001, 2 << 16, 0, 1 << 9, 1 }, "");
         try w.request(8, 0, &.{w.id + 32}, "");
-        if (m.screen == 0) try m.focus(0, false);
+        if (m.screen == 0) try m.focus(0, .restore);
         const first = w.min_keycode;
         const count: u32 = @as(u32, w.max_keycode) - first + 1;
         const map = try m.q.ask(101, &.{first | (count << 8)}, "");
