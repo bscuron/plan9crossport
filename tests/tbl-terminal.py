@@ -108,3 +108,22 @@ with tempfile.TemporaryDirectory() as tmp:
     check("allbox; l l l", "a\tT{\nX\nT}\tb\nc\t\\^\td", block=False)
     for modifier in ("", "t", "d"):
         check(f"l l, ^{modifier} l", "T{\nX\nT}\ta\n\tb\n\tc", block=False)
+
+    # Ordinary fields span physical lines, including diverted text above
+    # and below the row mark. Motion can occur between adjacent fields.
+    for spec in ("l l", "l|l", "box; l l", "allbox; l l"):
+        for block in ("a", "T{\nA\n.br\nB\nT}", "T{\nA\n.br\nB\n.br\nC\n.br\nD\nT}"):
+            for rows in (f"x\t{block}\n\\^\tb", f"{block}\tx\nb\t\\^",
+                         f"x\ta\n\\^\t{block}", f"a\tx\n{block}\t\\^",
+                         f"x\t{block}\n\\^\t{block}"):
+                check(spec, rows + "\ne\tf", block=False)
+        check(spec, "x\ty\n\\^\t\\^\n\\^\t\\^\na\tb", block=False)
+    for spec in ("l l, ^ l", "l l, ^t l", "l l, ^d l"):
+        check(spec, "x\tT{\nA\n.br\nB\nT}\n\tb\n\tc", block=False)
+    for rows in ("a\tx\ta\nb\t\\^\tb\nc\t\\^\tc", "x\ty\ta\n\\^\t\\^\tb\n\\^\t\\^\tc",
+                 "x\ta\ty\n\\^\tb\t\\^\n\\^\tc\t\\^"):
+        check("l l l", rows, block=False)
+    # Short rows can leave the visible baseline above the last field.
+    for rows in ("X\n\\^", "X\n\\^\n\\^", "X\tT{\nA\nT}\n\\^",
+                 "X\ta\n\\^\tT{\nA\n.br\nB\n.br\nC\n.br\nD\n.br\nE\n.br\nF\nT}\ny"):
+        check("l l", rows, block=False)
