@@ -4775,6 +4775,20 @@ const View = struct {
         const end = if (point) r.start + lookupSource(text[r.start..r.end]).len else r.end;
         return end < text.len and text[end] == '>';
     }
+    // expandfile validates selected names too. Spaces are permitted
+    // and a final colon before more text introduces an empty address.
+    fn selectedFilename(raw: Str, more: bool) ?Str {
+        const sep = addressSeparator(raw);
+        const empty_addr = sep == null and more and raw.len > 1 and raw[raw.len - 1] == ':';
+        const candidate = if (empty_addr) raw[0 .. raw.len - 1] else raw;
+        const name = candidate[0 .. sep orelse candidate.len];
+        var i: usize = 0;
+        while (i < name.len) : (i = advance(name, i, 1)) {
+            if (name[i] == ' ') continue;
+            if (!lookupRune(name[i..], true)) return null;
+        }
+        return candidate;
+    }
     fn canLookFile(v: *View, w: *Window, candidate: Str, include: bool) !bool {
         if (candidate.len == 0) return false;
         const file = candidate[0 .. addressSeparator(candidate) orelse candidate.len];
@@ -5097,10 +5111,16 @@ const View = struct {
         }
         if (hi == lo) return;
         if (lookup and !directory_entry) hi = trimUrl(text, .{ .start = lo, .end = hi }).end;
-        const needle = text[lo..hi];
+        const raw = text[lo..hi];
+        var needle: Str = raw;
         const bracketed = lookup and !directory_entry and isInclude(text, .{ .start = lo, .end = hi }, where.start == where.end and !selected_click);
-        if (lookup and !directory_entry and (selected_click or where.start != where.end) and addressSeparator(needle) != null)
-            literal_word = !try v.canLookFile(w, needle, bracketed);
+        if (lookup and !directory_entry and (selected_click or where.start != where.end) and !isUrl(raw)) {
+            if (selectedFilename(raw, hi < text.len)) |candidate| {
+                if (candidate.len != raw.len or addressSeparator(candidate) != null)
+                    literal_word = !try v.canLookFile(w, candidate, bracketed);
+                if (!literal_word) needle = candidate;
+            } else literal_word = true;
+        }
         const source = if (argument) |arg| try arg.resolve(v) else null;
         defer if (source) |src| src.deinit(v.host.a);
         const argtext = if (source) |src| src.path orelse src.text else "";
@@ -5126,7 +5146,7 @@ const View = struct {
             try w.record(v.host, 'M', op, start, start + runes(input), flags | if (expanded) @as(u8, 2) else 0, input);
             if (expanded) {
                 const q0 = runes(text[0..lo]);
-                const source_text = if (lookup and where.start == where.end and !selected_click and !directory_entry) lookupSource(needle) else needle;
+                const source_text = if (lookup and where.start == where.end and !selected_click and !directory_entry) lookupSource(needle) else raw;
                 try w.record(v.host, 'M', op, q0, q0 + runes(source_text), if (lookup) flags else 0, filename orelse source_text);
             }
             if (source) |src| {
@@ -7249,8 +7269,9 @@ const View = struct {
         if (v.sendLook(null, text, r)) return;
         const expanded = if (r.start == r.end) lookupRange(text, r.start, true) else r;
         const range = trimUrl(text, expanded);
-        const needle = text[range.start..range.end];
-        if (isUrl(needle)) return v.openUrl(null, needle, true);
+        const raw = text[range.start..range.end];
+        if (isUrl(raw)) return v.openUrl(null, raw, true);
+        const needle = if (r.start == r.end) raw else selectedFilename(raw, range.end < text.len) orelse return;
 
         // Row and column tags have no owning window. A bare address or
         // failed filename lookup cannot search or move the focused body.
@@ -15582,6 +15603,38 @@ test "Acme missing addressed relative labels search locally despite absolute uns
     try t.expectEqual(source.id, v.focus);
     try t.expectEqual(text.len - item.len - 1, source.dot.start);
     try t.expectEqualStrings(item, text[source.dot.start..source.dot.end]);
+}
+
+test "Acme lookup validates selected filenames and keeps event coordinates" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.process.currentPathAlloc(t.io, a);
+    defer a.free(path);
+    const name = try std.fs.path.join(a, &.{ path, t.TmpDir.parent_dir_path, &tmp.sub_path, "source" });
+    defer a.free(name);
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try h.create(name);
+    for ([_]Str{ "hello!", "foo", "foo x" }) |file|
+        try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "one\ntwo\n" });
+    try w.replace(&h, zero, "hello! hello!\nfoo:2 foo:2\nfoo x foo x\n");
+    v.activate(w.id);
+    w.readers = 1;
+    try v.action(w, 'L', .{ .start = 0, .end = 6 }, false);
+    try v.action(w, 'L', .{ .start = 14, .end = 19 }, false);
+    try v.action(w, 'L', .{ .start = 14, .end = 18 }, false);
+    try v.action(w, 'L', .{ .start = 26, .end = 31 }, false);
+    try t.expectEqualStrings("ML0 6 0 6 hello!\nML14 19 5 5 foo:2\nML14 18 5 4 foo:\nML26 31 5 5 foo x\n", w.events.items);
+    try w.write(&h, .event, "ML0 6\n");
+    try v.replay();
+    try t.expectEqual(Range{ .start = 7, .end = 13 }, w.dot);
+    try t.expectEqual(1, h.windows.items.len);
 }
 
 test "Acme lookup events carry absolute filenames, addresses and source rune coordinates" {
