@@ -10,10 +10,12 @@ import time
 private_display = runpy.run_path(str(Path(__file__).with_name("rio-reference.py")))["private_display"]
 
 
-def exercise(plan9, command):
+def exercise(plan9, command, dense=False):
     with private_display(plan9) as (screen, env, cwd):
         env["PLAN9_DISPLAY"] = "x11"
         (cwd / "input").write_text('0 0\n10 10\n"Thick Blue"\n0 10\n10 0\nRed\n4 7\nGreen\n')
+        if dense:
+            (cwd / "input").write_text('0 0\n.06 .06\n1 8\n3 3\n10 10\nRed\n10 0\nBlue\n')
         app = sp.Popen([command, "-m", "-W", "600x400", "-l", "log", "input"], cwd=cwd, env=env)
         try:
             for _ in range(80):
@@ -33,6 +35,16 @@ def exercise(plan9, command):
                 time.sleep(.15)
                 image = screen.snapshot(name)
                 frames[name] = b"".join(image.row(0, y, 600) for y in range(400))
+
+            if dense:
+                # The first click includes two knots. Later clicks project
+                # onto different clipped segments and a singleton.
+                capture("dense")
+                for i, xy in enumerate(((72, 365), (74, 362), (95, 240), (290, 215), (310, 200), (557, 365))):
+                    screen.click(1, *xy)
+                    capture(f"hit{i}")
+                frames["dense-log"] = (cwd / "log").read_bytes()
+                return frames
 
             last = {2: 0, 3: 0}
 
@@ -159,5 +171,8 @@ if __name__ == "__main__":
     assert expected["read"] != expected["missing"]
     assert expected["saved"] in expected["combined"]
     assert expected["combined"].endswith(b'1\t4\n9\t4\n"Thick Blueberry"\n0\t0\n"Red"\n')
+    expected.update(exercise(root, root / "bin/gview", dense=True))
+    actual.update(exercise(root, candidate, dense=True))
+    assert expected["dense-log"].startswith(b"0.06\t0.06\n0.06\t0.06\n")
     for name, original in expected.items():
         assert original == actual[name], (name, sum(a != b for a, b in zip(original, actual[name])))

@@ -392,7 +392,7 @@ fn clipAxis(start: f64, delta: f64, lo: f64, hi: f64, times: *Range) bool {
     return times.lo <= times.hi;
 }
 fn clipEntry(view: Bounds, p: Point, q: Point) ?f64 {
-    const range = view.clipY();
+    const range = view.y;
     const y = p.y - view.slope * p.x;
     const dy = (q.y - view.slope * q.x) - y;
     var times = Range{ .lo = 0, .hi = 1 };
@@ -400,6 +400,58 @@ fn clipEntry(view: Bounds, p: Point, q: Point) ?f64 {
         !clipAxis(y, dy, range.lo, range.hi, &times) or times.lo >= times.hi) return null;
     return times.lo;
 }
+// One contiguous portion of a path inside the viewport or the mouse's
+// pick rectangle. Its first point may be partway along an original edge.
+const Run = struct {
+    points: []const Point,
+    index: usize,
+    start: Point,
+    entry: f64,
+    length: f64,
+    fn knot(piece: Run, i: usize) Point {
+        return if (i == 0) piece.start else piece.points[i];
+    }
+    fn at(piece: Run, t: f64) Point {
+        const i: usize = @intFromFloat(t);
+        const p = piece.knot(i);
+        if (real(i) == t) return p;
+        return p.add(piece.points[i + 1].sub(p).mul(t - real(i)));
+    }
+};
+const Runs = struct {
+    view: Bounds,
+    points: []const Point,
+    index: usize = 0,
+    fn inside(r: Runs, p: Point) bool {
+        const y = p.y - r.view.slope * p.x;
+        return p.x >= r.view.x.lo and p.x <= r.view.x.hi and y >= r.view.y.lo and y <= r.view.y.hi;
+    }
+    fn next(r: *Runs) ?Run {
+        const base = r.index;
+        while (r.index + 1 < r.points.len) : (r.index += 1) {
+            const path = r.points[r.index..];
+            var p = path[0];
+            var entry: f64 = 0;
+            if (!r.inside(p)) {
+                const start = clipEntry(r.view, p, path[1]) orelse continue;
+                // Preserve out_length's rounding when the entry is after
+                // several complete segments, then shorten the first edge.
+                const before = real(r.index - base);
+                entry = (before + 1 + start) - 1 - before;
+                if (entry >= 1) continue;
+                p = p.add(path[1].sub(p).mul(entry));
+            }
+            var i: usize = 1;
+            while (i < path.len and r.inside(path[i])) : (i += 1) {}
+            // in_length works backwards from the first point outside.
+            const length = if (i == path.len) real(i - 1) else real(i) - (clipEntry(r.view, path[i], if (i == 1) p else path[i - 1]) orelse 1);
+            const piece = Run{ .points = path, .index = r.index, .start = p, .entry = entry, .length = length };
+            r.index += @max(1, @as(usize, @intFromFloat(@ceil(length))));
+            return piece;
+        }
+        return null;
+    }
+};
 fn stroke(s: Image, tr: Transform, ink: Image, path: Path, view: Bounds) !void {
     ink.fill(path.color);
     const radius: i32 = @intFromBool(path.thick);
@@ -408,18 +460,18 @@ fn stroke(s: Image, tr: Transform, ink: Image, path: Path, view: Bounds) !void {
         if (d.ptinrect(p, tr.frame)) try mem.memellipse(s, p, 1 + radius, 1 + radius, -1, ink, d.ZP, .SoverD);
         return;
     }
-    var i = path.points.len - 1;
-    while (i > 0) : (i -= 1) {
-        // out_length counts through the next knot, then backs up to
-        // the entry point. Clip the far end against that shortened
-        // segment before projecting either endpoint to integer pixels.
-        var p = path.points[i - 1];
-        var q = path.points[i];
-        const start = clipEntry(view, p, q) orelse continue;
-        if (start > 0) p = p.add(q.sub(p).mul((1 + start) - 1));
-        const finish = clipEntry(view, q, p) orelse continue;
-        if (finish > 0) q = p.add(q.sub(p).mul(1 - finish));
-        try mem.memline(s, tr.project(q).pixel(), tr.project(p).pixel(), 1, 1, radius, ink, d.ZP, .SoverD);
+    var runs = Runs{ .view = view, .points = path.points };
+    runs.view.y = view.clipY();
+    while (runs.next()) |piece| {
+        var end = tr.project(piece.at(piece.length)).pixel();
+        var i: usize = @intFromFloat(@ceil(piece.length));
+        if (i == 0) try mem.memellipse(s, end, 1 + radius, 1 + radius, -1, ink, d.ZP, .SoverD);
+        while (i > 0) {
+            i -= 1;
+            const p = tr.project(piece.knot(i)).pixel();
+            try mem.memline(s, end, p, 1, 1, radius, ink, d.ZP, .SoverD);
+            end = p;
+        }
     }
 }
 fn border(s: Image, ink: Image, r: d.Rectangle) !void {
@@ -464,46 +516,80 @@ const Selection = struct {
         return buf[0 .. prefix.len + suffix.len];
     }
 };
+// Work in graph coordinates with the same x/y weights as improve_pt.
+// This also preserves the precision of interpolated coordinates in -l.
+const Pick = struct {
+    view: Bounds,
+    center: Point,
+    weight: Point,
+    result: ?Selection = null,
+    fn init(tr: Transform, pt: d.Point) Pick {
+        const a = tr.inverse(d.addpt(pt, Pt(-6, 6)));
+        const b = tr.inverse(d.addpt(pt, Pt(6, -6)));
+        const x = Range{ .lo = a.x, .hi = b.x };
+        const y = Range{ .lo = a.y - tr.slope * a.x, .hi = b.y - tr.slope * b.x };
+        const wx = 2 / x.span();
+        const wy = 2 / y.span();
+        return .{
+            .view = .{ .x = x, .y = y, .slope = tr.slope },
+            .center = .{ .x = (x.lo + x.hi) * 0.5, .y = (y.lo + y.hi) * 0.5 },
+            .weight = .{ .x = wx * wx, .y = wy * wy },
+        };
+    }
+    fn flat(k: Pick, p: Point) Point {
+        return .{ .x = p.x, .y = p.y - k.view.slope * p.x };
+    }
+    fn dot(k: Pick, p: Point, q: Point) f64 {
+        return k.weight.x * p.x * q.x + k.weight.y * p.y * q.y;
+    }
+    fn distance(k: Pick, p: Point) f64 {
+        const dxy = k.flat(p).sub(k.center);
+        return k.dot(dxy, dxy);
+    }
+    fn improve(k: *Pick, path: *Path, piece: Run) void {
+        var best = if (k.result) |sel| k.distance(sel.p) else 1e30;
+        const end: usize = @intFromFloat(piece.length);
+        if (end > 0 or piece.length == 0) {
+            // With whole edges in the box, only their end knots compete.
+            // The entry point itself competes only for a lone point.
+            for (@as(usize, @intFromBool(end > 0))..end + 1) |i| {
+                const p = piece.knot(i);
+                const dist = k.distance(p);
+                if (dist < best) {
+                    best = dist;
+                    k.result = .{ .path = path, .p = p, .t = real(piece.index + i) };
+                }
+            }
+            return;
+        }
+        const a = k.flat(piece.start);
+        const delta = k.flat(piece.points[1]).sub(a);
+        const den = k.dot(delta, delta);
+        var t = if (den == 0) 0 else @min(piece.length, -k.dot(a.sub(k.center), delta) / den);
+        var p = piece.start.add(piece.points[1].sub(piece.start).mul(t));
+        if (k.distance(p) >= best) return;
+        if (piece.entry == 0 and t != @trunc(t)) {
+            t = 0;
+            p = piece.start;
+        } else if (t < 1) t += piece.entry * (1 - t);
+        k.result = .{ .path = path, .p = p, .t = real(piece.index) + t };
+    }
+};
 fn select(paths: []const *Path, tr: Transform, pt: d.Point) ?Selection {
-    const click = Point{ .x = real(pt.x) + 0.5, .y = real(pt.y) + 0.5 };
-    var best: f64 = std.math.inf(f64);
-    var result: ?Selection = null;
+    var pick = Pick.init(tr, pt);
     var n = paths.len;
     while (n > 0) {
         n -= 1;
         const path = paths[n];
-        for (path.points, 0..) |p, i| {
-            const a = tr.project(p).sub(click);
-            var v = a;
-            var q = p;
-            var t = real(i);
-            // A knot in the 12-pixel pick box takes precedence over
-            // the projection onto either adjacent segment.
-            if (@abs(a.x) > 6 or @abs(a.y) > 6) {
-                if (i + 1 == path.points.len) continue;
-                const next = path.points[i + 1];
-                const b = tr.project(next).sub(click);
-                if (@abs(b.x) <= 6 and @abs(b.y) <= 6) continue;
-                const delta = b.sub(a);
-                var times = Range{ .lo = 0, .hi = 1 };
-                if (!clipAxis(a.x, delta.x, -6, 6, &times) or !clipAxis(a.y, delta.y, -6, 6, &times)) continue;
-                const den = delta.x * delta.x + delta.y * delta.y;
-                if (den == 0) continue;
-                const f = std.math.clamp(-(a.x * delta.x + a.y * delta.y) / den, times.lo, times.hi);
-                v = a.add(delta.mul(f));
-                q = p.add(next.sub(p).mul(f));
-                t += f;
-            }
-            const dist = v.x * v.x + v.y * v.y;
-            if (dist < best) {
-                best = dist;
-                result = .{ .path = path, .p = q, .t = t };
-            }
+        var runs = Runs{ .view = pick.view, .points = path.points };
+        if (path.points.len == 1 and runs.inside(path.points[0])) {
+            pick.improve(path, .{ .points = path.points, .start = path.points[0], .entry = 0, .index = 0, .length = 0 });
         }
+        while (runs.next()) |piece| pick.improve(path, piece);
     }
-    return result;
+    if (pick.result) |sel| if (sel.t < 0 or !std.math.isFinite(sel.t)) return null;
+    return pick.result;
 }
-
 const Edit = struct {
     path: *Path,
     change: union(enum) {
@@ -1311,4 +1397,34 @@ test "gview prompt accepts UTF-8 names and backs up by a full character" {
     for (0..194) |_| try t.expect(!p.key('a'));
     try t.expect(p.key('地'));
     try t.expectEqual(197, p.len);
+}
+
+test "gview ranks complete knots inside the pick box before projections" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var graph = Graph{};
+    try t.expectEqual(0, try graph.read(arena.allocator(), "0 0\n.06 .06\n1 8\n3 3\n10 10\nRed\n10 0\nBlue\n"));
+    const tr = Transform.init(d.Rect(0, 0, 600, 400), graph.fit(), 9, 15).?;
+    const knot = select(graph.paths.items, tr, Pt(72, 365)).?;
+    try t.expectEqual(1, knot.t);
+    try t.expectEqual(Point{ .x = 0.06, .y = 0.06 }, knot.p);
+    const hit = select(graph.paths.items, tr, Pt(95, 240)).?;
+    var buf: [100]u8 = undefined;
+    try t.expectEqualStrings("0.49936815834264\t3.7712586991921\n", try hit.coords(&buf));
+}
+test "gview finds disjoint visible portions without changing the input vertices" {
+    const t = std.testing;
+    const r = Range{ .lo = 0, .hi = 4 };
+    const points = [_]Point{ .{ .x = -4, .y = 2 }, .{ .x = 2, .y = 2 }, .{ .x = 8, .y = 2 }, .{ .x = 8, .y = 3 }, .{ .x = -4, .y = 3 } };
+    var runs = Runs{ .view = .{ .x = r, .y = r }, .points = &points };
+    const a = runs.next().?;
+    try t.expectEqual(0, a.index);
+    try t.expectApproxEqAbs(0, a.start.x, 1e-12);
+    try t.expectApproxEqAbs(4, a.at(a.length).x, 1e-12);
+    const b = runs.next().?;
+    try t.expectEqual(3, b.index);
+    try t.expectApproxEqAbs(4, b.start.x, 1e-12);
+    try t.expectApproxEqAbs(0, b.at(b.length).x, 1e-12);
+    try t.expect(runs.next() == null);
 }
