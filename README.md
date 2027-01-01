@@ -171,6 +171,7 @@ are separate processes and require an installation of their own.
 | `resample [-x size] [-y size] [-a size] [file]` | Resize Plan 9 images using dimensions or percentages |
 | `nobs [file ...]` | Remove overstruck characters |
 | `file [-m] [file ...]` | Identify file formats, text and MIME types |
+| `pemencode section [file]`, `pemdecode section [file]` | Write or read a labeled PEM section. The reference encoder drops inputs of one or two bytes and encodes only the first three bytes of a four-byte input. The port preserves this behavior. |
 | `gzip [-vcD] [-1-9] [file ...]` | Compress inputs as gzip members, keeping originals |
 | `gunzip [-ctvTD] [file ...]` | Extract or list gzip members with CRC checks |
 | `tar {crtx}[PRTfgkmpuvz] [archive] [file ...]` | Create, append, list or extract tar archives with gzip, compress and bzip2 support. Reads Plan 9 and GNU binary member sizes |
@@ -295,7 +296,7 @@ are separate processes and require an installation of their own.
 | `pbd` | Print the current directory basename |
 | `wintext` | Read an Acme body, 9term stream or tmux pane |
 | `label`, `awd` | Set the terminal title to a label or the current directory and host |
-| `ramfs [-Dis] [-S service]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
+| `ramfs [-Dips] [-S service] [-m mountpoint]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
 | `venti/venti [-rsdw] [-a address] [-B blockbytes] [-C databytes] [-I indexbytes] [-c config]` | Read and append blocks in Venti arena partitions |
 | `venti/fmtarenas [-4Z] [-a arenasize] [-b blocksize] name file` | Format an existing regular file as a Venti partition |
 | `venti/printarena [-o offset] file [offset]` | Inspect and verify raw or Whack-compressed arena clumps |
@@ -911,7 +912,10 @@ to stdout. The initial root contains an empty file named `file`. A session
 lasts until EOF. Without `-i`, the server runs in the foreground, posting
 `ramfs` or the service name set with `-S`. Clients share files and have
 independent file handles. Use a trusted, private namespace because the
-service accepts unauthenticated attach. Mounting and `-p` remain pending.
+service accepts unauthenticated attach. The `-p` option attempts to disable swapping
+and request private process mode through the host process control file.
+On unsupported hosts it warns and continues without that protection.
+The Unix `-m` option accepts a mountpoint but does not mount the service.
 
 `plan9.font.Font.openAt(io, allocator, root, path)` resolves `#9/font/`,
 `/lib/font/bit/` and `/mnt/font/` names against the given Plan 9 installation.
@@ -933,6 +937,11 @@ the underlying stream. Run `sh tests/hio.sh` to check the C and Zig fixtures.
 `plan9.fileio.p9open` and `p9create` accept Plan 9 mode bits such as
 `OLOCK` and `ORCLOSE`. The latter removes the directory entry immediately.
 The returned file belongs to the caller.
+
+`plan9.lib9pclient.Multiplexer` shares a negotiated connection. Use its
+`walk`, `open` and `create` methods for managed fids. Finish each returned
+file with one close or remove operation. Keep manually assigned fids on
+a separate session.
 
 `plan9.lib9p.serve` dispatches one request at a time per stream to a
 callback, checks negotiated message sizes and sets reply tags. Pass a

@@ -89,6 +89,11 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
         checks += 1
         return result
 
+    section = b"-----BEGIN TEST DATA-----\nYQBiY2Q=\n-----END TEST DATA-----\n"
+    run(nine, ["pemencode", "TEST DATA"], b"a\0bcd", output=section)
+    run(nine, ["pemdecode", "TEST DATA"], section, output=b"a\0bcd")
+    run(nine, ["pemdecode", "MISSING"], section, status=1)
+    run(nine, ["pemencode", "T"], b"abcd", output=b"-----BEGIN T-----\nYWJj\n-----END T-----\n")
     run(nine, ["rio", "-version"])
     for order in ("<", ">"):
         (cwd / "box.o").write_bytes(dwarf_fixture(order))
