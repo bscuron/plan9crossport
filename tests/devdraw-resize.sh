@@ -487,13 +487,15 @@ void packedcopy(void) {
         freeimage(base);
     }
 }
-void clearmask(int nested) {
-    for(int mode=0;mode<12;mode++){
+void layerinputs(int nested,int covered) {
+    for(int mode=0;mode<24;mode++){
         Image *base=allocimage(display,Rect(0,0,16,4),GREY1,0,DBlack);
         Screen *s=allocscreen(base,display->black,0);
         Image *win=_allocimage(nil,display,Rect(1,0,9,4),GREY1,0,DBlack,s->id,Refbackup);
         if(!win)sysfatal("mask window: %r");
         if((mode&1) && originwindow(win,win->r.min,Pt(2,0))<0)sysfatal("mask offset: %r");
+        Image *cover=covered?_allocimage(nil,display,Rect(5,2,6,4),GREY1,0,DBlack,s->id,Refbackup):nil;
+        if(covered && !cover)sysfatal("mask cover: %r");
         Image *parent=win;
         Screen *sub=nil;
         if(nested){
@@ -513,16 +515,28 @@ void clearmask(int nested) {
             gendraw(dst,Rect(2,1,10,2),win,Pt(1,1),mask,Pt(5,0));
         else{
             if(mode<8)gendraw(win,Rect(1,1,9,2),display->black,ZP,mask,Pt(5,0));
-            else gendraw(win,Rect(2,1,9,2),win,Pt(1,1),mask,Pt(5,0));
+            else if(mode<12)gendraw(win,Rect(2,1,9,2),win,Pt(1,1),mask,Pt(5,0));
+            else{
+                // Exercise the same clips with a repeated source and
+                // opaque, non-repeating, and independently tiled masks.
+                Image *tile=allocimage(display,Rect(0,0,4,1),GREY1,1,DBlack);
+                Image *plain=allocimage(display,base->r,GREY1,0,DWhite);
+                replclipr(tile,1,Rect(mode&2?5:0,0,12,1));
+                Image *stencil=mode<16?nil:mode<20?plain:mask;
+                gendraw(win,Rect(1,1,9,2),tile,Pt(5,0),stencil,Pt(1,0));
+                freeimage(plain);
+                freeimage(tile);
+            }
             draw(dst,dst->r,base,nil,ZP);
         }
         uchar row[2];
         if(unloadimage(dst,Rect(0,1,16,2),row,sizeof row)!=2)sysfatal("mask read: %r");
-        print("clear mask %d %.2ux %.2ux\n",mode,row[0],row[1]);
+        print("layer inputs %d %d %d %.2ux %.2ux\n",nested,covered,mode,row[0],row[1]);
         freeimage(mask);
         freeimage(dst);
         freeimage(win);
         if(nested){ freescreen(sub); freeimage(parent); }
+        if(cover)freeimage(cover);
         freescreen(s);
         freeimage(base);
     }
@@ -924,8 +938,10 @@ void main(int argc, char **argv) {
   sharedbase();
   clippedbase();
   packedcopy();
-  clearmask(0);
-  clearmask(1);
+  layerinputs(0,0);
+  layerinputs(1,0);
+  layerinputs(0,1);
+  layerinputs(1,1);
   moveclip(0);
   moveclip(1);
   unloadclip(0);
