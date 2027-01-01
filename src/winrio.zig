@@ -1246,7 +1246,7 @@ const Manager = struct {
                 }
                 if (id == 11) {
                     m.select = null;
-                    ui.sweep(host, 11);
+                    ui.sweep(host, 11, picked.?.requested != null);
                     return true;
                 }
                 m.cancel();
