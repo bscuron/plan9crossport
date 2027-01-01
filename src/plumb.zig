@@ -159,12 +159,16 @@ pub fn plumbunpack(a: Allocator, bytes: Str) !?OwnedMessage {
 pub fn plumbrecv(a: Allocator, reader: *Io.Reader) !?OwnedMessage {
     var frame = try Io.Writer.Allocating.initCapacity(a, 8192);
     defer frame.deinit();
-    while (frame.writer.end == 0) {
-        _ = reader.stream(&frame.writer, .limited(8192)) catch |err| switch (err) {
+    // An allocating writer's sendFile can loop until the buffer fills or
+    // the peer closes. A fixed sink preserves the first read boundary.
+    var first = Io.Writer.fixed(frame.writer.buffer[0..8192]);
+    while (first.end == 0) {
+        _ = reader.stream(&first, .limited(8192)) catch |err| switch (err) {
             error.EndOfStream => return null,
             else => return err,
         };
     }
+    frame.writer.end = first.end;
     var more: usize = 0;
     const result = try plumbunpackpartial(a, frame.written(), &more);
     if (more == 0) return result;
@@ -192,11 +196,17 @@ pub const Plumber = struct {
     session: fs.Session = undefined,
     mounted: bool = false,
 
-    pub fn plumbopenfid(p: *Plumber, name: Str, mode: u8) !fs.File {
+    sender: ?struct { token: Io.File, fid: fs.File } = null,
+
+    fn mount(p: *Plumber) !void {
         if (!p.mounted) {
             try p.session.connect(p.io, p.address, p.user, "", false);
             p.mounted = true;
         }
+    }
+
+    pub fn plumbopenfid(p: *Plumber, name: Str, mode: u8) !fs.File {
+        try p.mount();
         const c = &p.session.client;
         if (c.fid == @import("ninep.zig").nofid) return error.OutOfFids;
         try c.walk(name);
@@ -207,7 +217,41 @@ pub const Plumber = struct {
         return file;
     }
 
+    /// For OWRITE the returned descriptor is a borrowed identity token,
+    /// valid until unmount. Other opens return a caller-owned Unix descriptor.
+    pub fn plumbopen(p: *Plumber, name: Str, mode: u8) !i32 {
+        if (!@import("openfd.zig").supported) return error.Unsupported;
+        try p.mount();
+        if (mode & 3 == 1) {
+            if (p.sender != null) return error.SendAlreadyOpen;
+            const token = try Io.Dir.openFileAbsolute(p.io, "/dev/null", .{ .mode = .write_only });
+            errdefer token.close(p.io);
+            const fid = try p.plumbopenfid(name, mode);
+            p.sender = .{ .token = token, .fid = fid };
+            return token.handle;
+        }
+        if (!std.mem.startsWith(u8, p.address, "unix!")) return error.Unsupported;
+        const c = &p.session.client;
+        if (c.fid == @import("ninep.zig").nofid) return error.OutOfFids;
+        try c.walk(name);
+        return (try p.session.openFd(p.io, mode)).handle;
+    }
+
+    /// Send through the real 9P fid so an invalid plumb write is reported
+    /// synchronously to the caller.
+    pub fn plumbsend(p: *Plumber, a: Allocator, fd: i32, msg: Message) !usize {
+        if (!@import("openfd.zig").supported) return error.Unsupported;
+        if (fd == -1) return error.InvalidFd;
+        const sender = if (p.sender) |*s| s else return error.NotPlumber;
+        if (sender.token.handle != fd) return error.NotPlumber;
+        return plumbsendtofid(a, &sender.fid, msg);
+    }
+
     pub fn plumbunmount(p: *Plumber) void {
+        if (p.sender) |sender| {
+            sender.token.close(p.io);
+            p.sender = null;
+        }
         if (p.mounted) p.session.close(p.io);
         p.mounted = false;
     }
@@ -216,6 +260,8 @@ pub const Plumber = struct {
         return .{ .allocator = a, .key = key, .file = try p.plumbopenfid(port, 0) };
     }
 };
+pub const plumbopen = Plumber.plumbopen;
+pub const plumbsend = Plumber.plumbsend;
 pub const plumbopenfid = Plumber.plumbopenfid;
 pub const plumbunmount = Plumber.plumbunmount;
 pub const eplumb = Plumber.eplumb;
@@ -644,4 +690,85 @@ test "eplumb interleaved event keys, oversized continuations and incomplete head
     try t.expectEqual(4, c.key);
     try t.expectEqualStrings("xyz", c.value.message.data);
     try t.expect(try first.feed(start) == null);
+}
+
+test "plumbopen reserves a single write descriptor and plumbsend propagates server errors" {
+    const fdpass = @import("openfd.zig");
+    if (!fdpass.supported) return error.SkipZigTest;
+    const t = std.testing;
+    const Rpc = @import("ninep.zig").Message;
+    var replies: [512]u8 = undefined;
+    var len: usize = 0;
+    for ([_]Rpc{
+        .{ .kind = .Rwalk, .nwalk = 1 },
+        .{ .kind = .Rerror, .ename = "denied" },
+        .{ .kind = .Rclunk },
+        .{ .kind = .Rwalk, .nwalk = 1 },
+        .{ .kind = .Ropen },
+        .{ .kind = .Rerror, .ename = "no matching rule" },
+        .{ .kind = .Rwrite, .count = 17 },
+    }) |msg| len += (try msg.encode(replies[len..])).len;
+    var input = Io.Reader.fixed(replies[0..len]);
+    var requests = Io.Writer.Allocating.init(t.allocator);
+    defer requests.deinit();
+    const transport = try fdpass.pair(t.io);
+    defer transport[0].close(t.io);
+    var p = Plumber{ .io = t.io, .address = "unix!test", .user = "", .mounted = true };
+    p.session.stream = transport[1];
+    p.session.client = .{ .reader = &input, .writer = &requests.writer, .quiet = true };
+    defer plumbunmount(&p);
+    try t.expectError(error.InvalidFd, plumbsend(&p, t.allocator, -1, .{}));
+    try t.expectError(error.Remote, plumbopen(&p, "send", 1));
+    const fd = try plumbopen(&p, "send", 1);
+    try t.expectError(error.SendAlreadyOpen, plumbopen(&p, "send", 33));
+    try t.expectError(error.NotPlumber, plumbsend(&p, t.allocator, transport[0].socket.handle, .{}));
+    const msg = Message{ .src = "a", .dst = "b", .wdir = "/", .data = "xyz" };
+    try t.expectError(error.Remote, plumbsend(&p, t.allocator, fd, msg));
+    try t.expectEqualStrings("no matching rule", p.session.client.remote_error);
+    try t.expectEqual(17, try plumbsend(&p, t.allocator, fd, msg));
+    try t.expectEqual(0, input.bufferedLen());
+    plumbunmount(&p);
+    try t.expectError(error.NotPlumber, plumbsend(&p, t.allocator, fd, msg));
+}
+
+test "plumbopen exchanges a walked fid for a Unix read descriptor and strips OCEXEC" {
+    const fdpass = @import("openfd.zig");
+    if (!fdpass.supported) return error.SkipZigTest;
+    const t = std.testing;
+    const Rpc = @import("ninep.zig").Message;
+    const transport = try fdpass.pair(t.io);
+    defer transport[0].close(t.io);
+    var p = Plumber{ .io = t.io, .address = "unix!test", .user = "", .mounted = true };
+    const s = &p.session;
+    s.stream = transport[1];
+    defer plumbunmount(&p);
+    s.input = s.stream.reader(t.io, &.{});
+    var requests = Io.Writer.Allocating.init(t.allocator);
+    defer requests.deinit();
+    s.client = .{ .reader = &s.input.interface, .writer = &requests.writer, .quiet = true };
+    const ends = try fdpass.pair(t.io);
+    defer for (ends) |stream| stream.close(t.io);
+    var writer = transport[0].writer(t.io, &s.wb);
+    var frame: [128]u8 = undefined;
+    for ([_]Rpc{
+        .{ .kind = .Rwalk, .nwalk = 1 },
+        .{ .kind = .Ropenfd, .unixfd = 99999 },
+    }) |msg| try writer.interface.writeAll(try msg.encode(&frame));
+    try writer.interface.flush();
+    try fdpass.send(&writer, ends[0]);
+    const fd = try plumbopen(&p, "edit", 32);
+    const file = Io.File{ .handle = fd, .flags = .{ .nonblocking = false } };
+    defer file.close(t.io);
+    const wire = requests.written();
+    const walk_len = std.mem.readInt(u32, wire[0..4], .little);
+    const open = try Rpc.decode(wire[walk_len..]);
+    try t.expectEqual(.Topenfd, open.kind);
+    try t.expectEqual(0, open.mode);
+    try t.expectEqual(2, open.fid);
+    var out = ends[1].writer(t.io, &.{});
+    try out.interface.writeAll("a\nb\n/\ntext\n\n3\nx\x00z");
+    var in = file.readerStreaming(t.io, &frame);
+    var m = (try plumbrecv(t.allocator, &in.interface)).?;
+    defer plumbfree(&m);
+    try t.expectEqualStrings("x\x00z", m.message.data);
 }
