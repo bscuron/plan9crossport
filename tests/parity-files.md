@@ -1004,3 +1004,14 @@ and 42, fsprint returns 260 and sends two buffers of 255 and 5 bytes.
 Returning one less than the requested length for abc makes fsprint
 return -1. The Zig fixture simulates the short flush with a two-byte
 Rwrite followed by Rerror and verifies that the cursor advances by two.
+
+### lib9pclient authentication and attach
+
+Drive the C lib9pclient over a private socket pair. Run fsinit, then
+fsauth twice and fsattach twice with user ann and attach name vol,
+returning Rerror for the first call of each pair. Both Tauth requests
+use afid 0 and both Tattach requests use fid 1 with afid 0. Close
+the authentication fid, then fswalk the attached fid with a nil path.
+The resulting Twalk clones 1 to 0 with zero names. Close the clone
+and attached fid, then attach without authentication or an attach name.
+The last request reuses fid 1 and carries NOFID and an empty name.
