@@ -1100,6 +1100,10 @@ const Context = struct {
     debug: bool = false,
     font_arg: bool = false,
     failure: ?struct { cursor: Cursor, message: Str } = null,
+    // yyparse clears eqnreg for an empty equation, but its error
+    // production leaves the previous equation register and height.
+    result: ?Box = null,
+    recovery: ?struct { source: Source, message: Str } = null,
     defs: std.StringHashMapUnmanaged(Str) = .empty,
     // Macro expansion proceeds during lexing. Drawing uses the glyph
     // value current when the parser reaches each definition.
@@ -1187,6 +1191,38 @@ const Context = struct {
         return ctx.deferFailure(at, rest, try std.fmt.allocPrint(ctx.a, fmt, args));
     }
 
+    // Once getstr or the quoted string loop has started, EOF is a
+    // byte, not a delimiter. Account for the remaining reads up to the
+    // token limit in one operation, including the wrapped error history.
+    fn tokenEof(ctx: *Context, source: Source, pending: *Str, start: Str, value: Str, limit: usize, quoted: bool) error{ EquationFailed, OutOfMemory } {
+        var at = source;
+        at.advance(start);
+        ctx.history.consume(pending, "");
+        const eof: [1000]u8 = @splat(0xff);
+        // An escape reads two input bytes in one getstr iteration.
+        var count: usize = 0;
+        var i: usize = 0;
+        while (i < value.len) : (i += 1) {
+            if (!quoted and value[i] == '\\') i += 1;
+            count += 1;
+        }
+        if (i > value.len) ctx.history.add("\xff");
+        ctx.history.add(eof[count..limit]);
+        var sample: [20]u8 = @splat(0xff);
+        const n = @min(value.len, sample.len);
+        @memcpy(sample[0..n], value[0..n]);
+        const kind: Str = if (quoted) "quoted string" else "token";
+        return ctx.deferFailure(at, "", try std.fmt.allocPrint(ctx.a, "{s} {s}... too long", .{ kind, &sample }));
+    }
+
+    // cstr reads a delimiter and then the first character before
+    // checking EOF. An unquoted field stores that first EOF as data.
+    fn emptyField(ctx: *Context, source: Source, pending: *Str, start: Str, quoted: bool) error{ EquationFailed, OutOfMemory } {
+        ctx.history.consume(pending, "");
+        ctx.history.add("\xff");
+        return ctx.unexpectedEnd(source, pending, start, if (quoted) "" else "\xff");
+    }
+
     fn unexpectedEnd(ctx: *Context, source: Source, pending: *Str, start: Str, value: Str) error{ EquationFailed, OutOfMemory } {
         return ctx.fatalInput(source, pending, start, "", .eof, "Unexpected end of input at {s}", .{value[0..@min(20, value.len)]});
     }
@@ -1202,6 +1238,10 @@ const Context = struct {
         else
             std.mem.findAny(u8, name_start, " \t\n") orelse name_start.len;
         const name = name_start[start..end];
+        if (!quoted and end == name_start.len and source.closing != null) {
+            if (name.len == 0) return ctx.emptyField(source, pending, argument, false);
+            return ctx.unexpectedEnd(source, pending, argument, name);
+        }
         // cstr consumes the closing quote or a single whitespace byte.
         rest.* = name_start[@min(end + 1, name_start.len)..];
         parent.advance(argument[0 .. argument.len - rest.len]);
@@ -1284,7 +1324,7 @@ const Context = struct {
                 }
             }
             const first = if (prefix.len > 0) prefix[0] else s[0];
-            if (has(" \t\n\r", first)) {
+            if (has(" \t\n", first)) {
                 s = s[1..];
                 continue;
             }
@@ -1301,6 +1341,7 @@ const Context = struct {
                 var chunk: usize = 0;
                 var i: usize = 1;
                 while (i < raw.len and raw[i] != '"') : (i += 1) {
+                    if (raw[i] == '\n' and source.closing != null) break;
                     if (raw[i] == '\\' and i + 1 < raw.len) {
                         if (raw[i + 1] == '"') {
                             try value.writer.writeAll(raw[chunk..i]);
@@ -1316,11 +1357,22 @@ const Context = struct {
                     break;
                 }
                 if (chunk != 0) try value.writer.writeAll(raw[chunk..i]);
-                try tokens.append(ctx.a, .{ .word = .{ .text = if (chunk == 0) raw[0..i] else value.written() } });
+                const quoted = if (chunk == 0) raw[0..i] else value.written();
+                if (i == raw.len and source.closing != null)
+                    return ctx.tokenEof(source, &pending, start, quoted[1..], 1000, true);
+                try tokens.append(ctx.a, .{ .word = .{ .text = quoted } });
                 s = s[@min(i + 1, raw.len) - prefix.len ..];
+                if (source.closing != null and raw[i] == '\n') {
+                    ctx.history.consume(&pending, s);
+                    var at = source;
+                    at.advance(start[0 .. start.len - s.len]);
+                    at.physical = s;
+                    ctx.recovery = .{ .source = at, .message = try std.fmt.allocPrint(ctx.a, "missing \" in {s}", .{quoted[1..@min(21, quoted.len)]}) };
+                    return;
+                }
                 continue;
             }
-            const end = std.mem.findAny(u8, s, "{}~^\t \n\r\"") orelse s.len;
+            const end = std.mem.findAny(u8, s, "{}~^\t \n\"") orelse s.len;
             const token = if (prefix.len == 0) s[0..end] else try std.mem.concat(ctx.a, u8, &.{ prefix, s[0..end] });
             if (std.mem.findScalar(u8, token, '(')) |open| {
                 if (ctx.defs.get(token[0..open])) |body| {
@@ -1352,6 +1404,7 @@ const Context = struct {
                     tail.* = token;
                     break;
                 }
+                if (source.closing != null) return ctx.tokenEof(source, &pending, start, token, 1000, false);
             }
             // The keyword has already been traced when cstr continues
             // a directive after an include returns to the parent.
@@ -1376,9 +1429,21 @@ const Context = struct {
             } else if (eq(token, "gsize") or eq(token, "gfont") or eq(token, "space")) {
                 s = std.mem.trimStart(u8, s, " \t\n");
                 const n = std.mem.findAny(u8, s, " \t\n") orelse s.len;
-                if (n == 0) return error.BadDefinition;
+                if (n == 0) {
+                    if (source.closing == null) return error.BadDefinition;
+                    ctx.history.consume(&pending, s);
+                    ctx.history.add("\xff");
+                    if (eq(token, "gsize")) {
+                        var at = source;
+                        at.advance(start);
+                        at.physical = "";
+                        ctx.recovery = .{ .source = at, .message = "illegal gsize  ignored" };
+                    } else if (eq(token, "space")) ctx.space = "";
+                    return;
+                }
                 const limit: usize = if (eq(token, "space")) 1000 else 20;
                 if (n >= limit) return ctx.fatalInput(source, &pending, start, s[limit..], .token, "token {s}... too long", .{s[0..20]});
+                if (n == s.len and source.closing != null) return ctx.tokenEof(source, &pending, start, s, limit, false);
                 const arg = s[0..n];
                 s = s[n..];
                 if (eq(token, "space")) {
@@ -1397,16 +1462,31 @@ const Context = struct {
                 // cstr reads the complete field and one delimiter.
                 const field = s[0..len];
                 const at_end = len == s.len;
+                if (at_end and source.closing != null) {
+                    if (len == 0) return ctx.emptyField(source, &pending, start, false);
+                    return ctx.unexpectedEnd(source, &pending, start, field);
+                }
                 s = s[@min(len + 1, s.len)..];
                 if (len < 2 or !std.ascii.isPrint(field[0]) or !std.ascii.isPrint(field[1]))
                     return ctx.fatalInput(source, &pending, start, s, if (at_end) .field else .token, "Bizarre delimiters", .{});
                 ctx.delim = if (starts(field, "of")) "" else field[0..2];
             } else if (eq(token, "define") or eq(token, "tdefine") or eq(token, "ndefine") or eq(token, "ifdef")) {
                 s = std.mem.trimStart(u8, s, " \t\n");
-                const n = std.mem.findAny(u8, s, " \t\n") orelse return error.BadDefinition;
+                const n = std.mem.findAny(u8, s, " \t\n") orelse s.len;
+                if (n >= 1000) return ctx.fatalInput(source, &pending, start, s[1000..], .token, "token {s}... too long", .{s[0..20]});
+                if (n == s.len) {
+                    if (source.closing == null) return error.BadDefinition;
+                    if (n != 0) return ctx.tokenEof(source, &pending, start, s, 1000, false);
+                    ctx.history.consume(&pending, s);
+                    ctx.history.add("\xff");
+                    return ctx.emptyField(source, &pending, start, true);
+                }
                 const key = s[0..n];
                 s = std.mem.trimStart(u8, s[n..], " \t");
-                if (s.len == 0) return ctx.unexpectedEnd(source, &pending, start, "");
+                if (s.len == 0) {
+                    if (source.closing != null) return ctx.emptyField(source, &pending, start, true);
+                    return ctx.unexpectedEnd(source, &pending, start, "");
+                }
                 const stop = std.mem.findScalar(u8, s[1..], s[0]) orelse s.len - 1;
                 if (stop >= 1000) return ctx.fatalInput(source, &pending, start, s[1001..], .token, "Unterminated definition at {s}", .{s[1..21]});
                 if (stop == s.len - 1) return ctx.unexpectedEnd(source, &pending, start, s[1..]);
@@ -1468,6 +1548,7 @@ const Context = struct {
         }
         ctx.font_arg = false;
         ctx.failure = null;
+        ctx.recovery = null;
         ctx.expansion_left = 1024 * 1024;
         ctx.lex(input, 0, &tokens, ctx.source) catch |err| switch (err) {
             error.EquationFailed => try tokens.append(ctx.a, .failed),
@@ -1475,7 +1556,10 @@ const Context = struct {
         };
         var parser = Parser{ .ps = ctx.base_points, .absolute = ctx.absolute, .ctx = ctx, .tokens = tokens.items };
         _ = try parser.peek();
-        if (parser.tokens.len == 0) return null;
+        if (parser.tokens.len == 0) {
+            ctx.result = null;
+            return null;
+        }
         @memset(parser.used[0 .. id + 1], true);
         const b = try parser.sequence(id, 0, "");
         if (parser.tokens.len > 0) return error.UnbalancedBraces;
@@ -1492,13 +1576,17 @@ const Context = struct {
         }
         if (ctx.absolute) try w.print(".ds {d} {s}\\*({d}\\s\\n(99\n", .{ b.id, try parser.dps(1, 1), b.id });
         ctx.space = null;
-        if (id == 11) {
-            if (ctx.markline != 0) try w.print(".nr MK {d}\n", .{ctx.markline});
-            try w.print(".if {d}m>\\n(.v .ne {d}m\n.rn {d} 10\n", .{ rounded(b.height), rounded(b.height), b.id });
-            if (!ctx.suppress) try w.writeAll("\\&\\*(10\n");
-        }
+        ctx.result = b;
+        if (id == 11) try ctx.display();
         parser.release(b);
         return b.id;
+    }
+    fn display(ctx: *Context) !void {
+        const b = ctx.result orelse return;
+        const w = ctx.out;
+        if (ctx.markline != 0) try w.print(".nr MK {d}\n", .{ctx.markline});
+        try w.print(".if {d}m>\\n(.v .ne {d}m\n.rn {d} 10\n", .{ rounded(b.height), rounded(b.height), b.id });
+        if (!ctx.suppress) try w.writeAll("\\&\\*(10\n");
     }
     fn inlineEnd(input: Str, delim: u8) !usize {
         var quoted = false;
@@ -1513,6 +1601,18 @@ const Context = struct {
         }
         return error.UnclosedEquation;
     }
+    // eprint reads one more physical line for context, then pushes a
+    // newline and .EN without advancing the logical line counter.
+    fn recoverLine(ctx: *Context, input: Str, source: Source, n: *usize) usize {
+        const unread = source.physical.?;
+        const len = @min(unread.len, ctx.history.data.len - 1);
+        const used = if (std.mem.findScalar(u8, unread[0..len], '\n')) |i| i + 1 else len;
+        n.* = source.line;
+        ctx.history.pos = 0;
+        ctx.history.add("\n.EN\n");
+        return input.len - unread.len + used;
+    }
+
     fn process(ctx: *Context, file: Str, input: Str) !void {
         const w = ctx.out;
         try w.print(".lf 1 {s}\n", .{file});
@@ -1536,27 +1636,26 @@ const Context = struct {
                 ctx.source.tail = "";
                 ctx.source.closing = &closing;
                 defer ctx.source.closing = null;
-                _ = ctx.emit(body, 11) catch |err| {
-                    if (err != error.MissingOperand or closing == null) return err;
-                    const end = closing.?;
+                _ = ctx.emit(body, 11) catch |err| recover: {
+                    if (err != error.MissingOperand) return err;
+                    try ctx.display();
+                    // At physical EOF the lexer warning takes precedence
+                    // over the syntax error from a missing operand.
+                    const end = closing orelse break :recover null;
                     var at = ctx.source;
                     at.advance(body[0..end]);
                     const cursor = try Cursor.capture(ctx.history, at, body[end..]);
                     cursor.report(ctx.program, "syntax error");
-                    // eprint reads one more physical line for context,
-                    // then pushes a newline and .EN without advancing
-                    // the logical line counter.
-                    const unread = cursor.source.physical.?;
-                    const len = @min(unread.len, ctx.history.data.len - 1);
-                    const used = if (std.mem.findScalar(u8, unread[0..len], '\n')) |i| i + 1 else len;
-                    lines.index = input.len - unread.len + used;
-                    n = cursor.source.line;
-                    ctx.history.pos = 0;
-                    ctx.history.add("\n.EN\n");
+                    lines.index = ctx.recoverLine(input, cursor.source, &n);
                     try w.print(".EN\n.lf {d}\n.EN\n", .{n + 1});
                     continue;
                 };
-                if (closing) |end| {
+                if (ctx.recovery) |warning| {
+                    const cursor = Cursor{ .history = ctx.history, .source = warning.source };
+                    cursor.report(ctx.program, warning.message);
+                    lines.index = ctx.recoverLine(input, warning.source, &n);
+                    try w.print(".EN\n.lf {d}\n", .{n + 1});
+                } else if (closing) |end| {
                     const tail = std.mem.sliceTo(body[end..], '\n');
                     const next = @min(end + tail.len + 1, body.len);
                     ctx.history.add(body[end..next]);
