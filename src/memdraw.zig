@@ -2059,12 +2059,12 @@ fn stamp(dst: Image, center: P, radius: i32, src: Image, sp: P, op: Op, kind: en
     // Keep the allocation-free path for ordinary paint strokes.
     // For overlapping rows libmemdraw's boolean mask copy reads
     // and writes left-to-right, unlike an unmasked memmove.
-    const copy_row = src.data.ptr == dst.data.ptr and sp.y == center.y and
-        !src.repl and src.depth >= 8 and !alphaChannel(src.chan) and src.chan == dst.chan;
+    const copy_row = src.data.ptr == dst.data.ptr and src.stride == dst.stride and
+        src.r.min.y == dst.r.min.y and sp.y == center.y and !src.repl and src.depth >= 8 and !alphaChannel(src.chan) and src.chan == dst.chan;
     // Alpha composition repacks even transparent corners when the
     // destination has ignored bits. Keep the mask in that case.
     const direct = dst.layer_target == null and op == .SoverD and !(alphaChannel(src.chan) and hasPadding(dst.chan)) and
-        (src.data.ptr != dst.data.ptr or copy_row);
+        (!src.sharesStorage(dst) or copy_row);
     // Line discs start at (0,0), ellipse brushes at (-radius,-radius).
     // Preserve the original mask alignment after clipping the allocation.
     const origin = if (kind == .disc) wrappedSub(center, draw.Pt(radius, radius)) else center;
@@ -2408,8 +2408,10 @@ pub fn memline(destination: Image, p0: P, p1: P, end0: u32, end1: u32, radius: i
     if (!draw.rectclip(&dst.clipr, dst.r) or !clipTranslated(&dst.clipr, src.clipr, d)) return;
     if (!src.repl and !clipTranslated(&dst.clipr, src.r, d)) return;
     // In a self-draw the temporary destination clip also applies to
-    // source reads until the complete line has been drawn.
-    if (src.data.ptr == dst.data.ptr and std.meta.eql(source.clipr, destination.clipr)) src.clipr = dst.clipr;
+    // source reads until the complete line has been drawn. Distinct
+    // views sharing the same Memdata retain their own source clips.
+    if (src.data.ptr == dst.data.ptr and src.stride == dst.stride and src.chan == dst.chan and src.repl == dst.repl and
+        std.meta.eql(src.r, dst.r) and std.meta.eql(source.clipr, destination.clipr)) src.clipr = dst.clipr;
     const delta = wrappedSub(p1, p0);
     const reverse = if (@abs(delta.x) > @abs(delta.y)) p0.x > p1.x else p0.y > p1.y;
     const a = if (reverse) p1 else p0;
@@ -3459,4 +3461,48 @@ test "line bounds include both endpoints and match C custom arrow sizes" {
     try t.expectEqual(draw.Rect(4, 2, 5, 3), memlinebbox(pt, pt, 0, 1, 0));
     try t.expectEqual(draw.Rect(2, 0, 7, 5), memlinebbox(pt, pt, 0, 1, -2));
     try t.expectEqual(draw.Rect(10000000, -10000022, 10000043, -10000000), memlinebbox(draw.Pt(10000010, -10000020), draw.Pt(10000040, -10000010), 0, 1, 2));
+}
+
+test "round line caps and polyline joins read overlapping image views" {
+    const points = [_]P{ draw.Pt(6, 6), draw.Pt(24, 13), draw.Pt(13, 18), draw.Pt(3, 10) };
+    const offsets = [_]P{ draw.Pt(-2, 0), draw.Pt(0, -1), draw.Pt(2, -2), draw.Pt(-4, 2) };
+    // C unloadmemimage CRCs for Memimage views sharing the same Memdata.
+    const cases = [_]struct { u32, u32, [6]u32 }{
+        .{ draw.GREY8, draw.strtochan("m8"), .{ 0x9e0aa94e, 0x0f61b9a9, 0x363ebb84, 0x51ac6372, 0x2933d2c9, 0x8e15fc64 } },
+        .{ draw.RGB16, draw.strtochan("x1r5g5b5"), .{ 0x89a9623e, 0xc0e9e012, 0x966b935d, 0xd6b4fc53, 0x02d57b45, 0x85f5d967 } },
+        .{ draw.RGB24, draw.strtochan("b8g8r8"), .{ 0x7c158624, 0x9e61f31a, 0xbc809c33, 0xfb41a642, 0xfb90a462, 0xb36e1e01 } },
+        .{ draw.XRGB32, draw.strtochan("x8b8g8r8"), .{ 0x56076306, 0xc136f169, 0x1c8de1e3, 0x2666cade, 0xd27bccef, 0x2a5ce251 } },
+    };
+    for (cases) |case| {
+        var dst = try Image.init(std.testing.allocator, draw.Rect(0, 0, 32, 24), case[0]);
+        defer dst.deinit();
+        dst.clipr = draw.Rect(1, 1, 31, 23);
+        for (case[2], 0..) |expected, mode| {
+            var src = dst;
+            switch (mode) {
+                0 => {
+                    src.data = dst.data[dst.depth / 8 ..];
+                    src.r.max.x -= 1;
+                },
+                1 => {
+                    src.data = dst.data[dst.stride..];
+                    src.r.max.y -= 1;
+                },
+                2 => src.r = draw.rectsubpt(src.r, draw.Pt(0, 2)),
+                3 => src.r.max.x -= 5,
+                4 => src.chan = case[1],
+                else => src.repl = true,
+            }
+            var crc = std.hash.Crc32.init();
+            for (offsets) |d| {
+                const sp = draw.addpt(points[0], d);
+                for ([_]bool{ false, true }) |poly| {
+                    for (dst.data, 0..) |*b, i| b.* = @intCast((73 + i * 45 + i / 13) % 128);
+                    if (poly) try mempoly(dst, &points, 0, 1, 3, src, sp, .SoverD) else try memline(dst, points[0], points[1], 1, 1, 4, src, sp, .SoverD);
+                    crc.update(dst.data);
+                }
+            }
+            try std.testing.expectEqual(expected, crc.final());
+        }
+    }
 }
