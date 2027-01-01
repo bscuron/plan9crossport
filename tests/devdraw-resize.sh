@@ -445,6 +445,48 @@ void packededges(int compressed) {
         freeimage(base);
     }
 }
+void packedcopy(void) {
+    // Each group varies the window offset and mask clip. Compare a
+    // plain read, masked self-copies, and a replicated mask.
+    ulong chan[]={GREY1,GREY2,GREY4};
+    for(int c=0;c<3;c++)for(int mode=0;mode<16;mode++){
+        Image *base=allocimage(display,Rect(0,0,16,4),chan[c],0,DWhite);
+        Screen *s=allocscreen(base,display->black,0);
+        Image *win=_allocimage(nil,display,Rect(1,0,9,4),chan[c],0,DBlack,s->id,Refbackup);
+        if(!win)sysfatal("copy window: %r");
+        if((mode&1) && originwindow(win,win->r.min,Pt(2,0))<0)sysfatal("copy origin: %r");
+        Image *cover=_allocimage(nil,display,Rect(5,1,7,3),chan[c],0,DBlack,s->id,Refbackup);
+        if(!cover)sysfatal("copy cover: %r");
+        Image *dst=allocimage(display,base->r,chan[c],0,DBlack);
+        Image *mask=allocimage(display,base->r,GREY1,0,DWhite);
+        draw(win,win->r,display->white,nil,ZP);
+        replclipr(base,0,Rect(4,0,8,4));
+        draw(win,Rect(2,1,4,2),display->black,nil,ZP);
+        replclipr(win,0,Rect(2,0,8,4));
+        draw(mask,Rect(3,1,4,3),display->black,nil,ZP);
+        if(mode&2)replclipr(mask,0,Rect(3,1,6,3));
+        if(mode>=12){
+            replclipr(mask,1,Rect(mode&2?17:1,1,23,3));
+            gendraw(dst,Rect(2,1,10,2),win,Pt(1,1),mask,Pt(17,1));
+        }else{
+            if(mode>=8)gendraw(win,Rect(2,1,7,4),win,Pt(3,0),mask,Pt(2,1));
+            else if(mode&4)gendraw(win,Rect(2,1,8,2),win,Pt(1,1),mask,Pt(1,1));
+            draw(dst,Rect(2,1,10,2),win,nil,Pt(1,1));
+        }
+        uchar row[8];
+        int n=unloadimage(dst,Rect(0,1,16,2),row,sizeof row);
+        if(n!=2*win->depth)sysfatal("copy read: %r");
+        print("packed copy %d %d",c,mode);
+        for(int x=0;x<n;x++)print(" %.2ux",row[x]);
+        print("\n");
+        freeimage(mask);
+        freeimage(dst);
+        freeimage(cover);
+        freeimage(win);
+        freescreen(s);
+        freeimage(base);
+    }
+}
 void clippedbase(void) {
     Image *base,*a,*b;
     Screen *first,*second;
@@ -841,6 +883,7 @@ void main(int argc, char **argv) {
   drawbase();
   sharedbase();
   clippedbase();
+  packedcopy();
   moveclip(0);
   moveclip(1);
   unloadclip(0);
