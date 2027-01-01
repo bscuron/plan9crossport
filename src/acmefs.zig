@@ -8034,6 +8034,24 @@ test "Acme pages preserve selection and Home and End scroll long UTF-8 lines in 
     try t.expectEqual(Range{ .start = 3, .end = 4 }, w.dot);
 }
 
+test "Acme Edit substitutions use whole rune delimiters and diagnose trailing flags" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("doc");
+    try w.doc.body.appendSlice(h.a, "αλα αλα\n");
+    try v.editCommand(w, ",sλ(α)\\λαλ\\1\\λβλg");
+    try t.expectEqualStrings("αλβ αλβ\n", w.doc.body.items);
+    try v.editCommand(w, ",s2 🌟λ🌟!🌟");
+    try t.expectEqualStrings("αλβ α!β\n", w.doc.body.items);
+    try v.editCommand(w, ",s/β/x/g λ");
+    try t.expectEqualStrings("Edit: newline expected (saw λ)\n", h.get(h.error_window.?).?.doc.body.items);
+    try t.expectEqualStrings("αλβ α!β\n", w.doc.body.items);
+    try v.editCommand(w, "X§doc§ ,xλβλ{c🌟B🌟\n}");
+    try t.expectEqualStrings("αλB α!B\n", w.doc.body.items);
+}
+
 test "Acme Edit regexp survives failed matches and addressed filters" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
