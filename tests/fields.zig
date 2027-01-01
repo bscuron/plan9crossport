@@ -57,3 +57,29 @@ test "lib9 byte quoting and bounded splitting" {
         }
     }
 }
+
+extern fn cistrcmp(Cstr, Cstr) c_int;
+extern fn cistrncmp(Cstr, Cstr, c_int) c_int;
+extern fn cistrstr(Cstr, Cstr) ?Cstr;
+extern fn strecpy([*]u8, [*]u8, Cstr) [*]u8;
+
+test "lib9 comparisons, substring positions and byte copies" {
+    const cases = [_][:0]const u8{ "", "a", "A", "AB", "aB", "abC", "α", "aα", "Ä", "ä", "\xff", "a\x00b" };
+    for (cases) |a| {
+        for (cases) |b| {
+            try t.expectEqual(cistrcmp(a, b), p9.utf.cistrcmp(a, b));
+            for (0..6) |n| {
+                try t.expectEqual(cistrncmp(a, b, @intCast(n)), p9.utf.cistrncmp(a, b, n));
+            }
+            const pos: ?usize = if (cistrstr(a, b)) |p| @intFromPtr(p) - @intFromPtr(a.ptr) else null;
+            try t.expectEqual(pos, p9.utf.cistrstr(a, b));
+        }
+        for (0..6) |n| {
+            var expected: [6]u8 = @splat(0xab);
+            var got = expected;
+            const end = strecpy(&expected, expected[n..].ptr, a);
+            try t.expectEqual(@intFromPtr(end) - @intFromPtr(&expected), p9.utf.strecpy(got[0..n], a));
+            try t.expectEqualStrings(&expected, &got);
+        }
+    }
+}

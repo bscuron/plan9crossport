@@ -167,7 +167,7 @@ fn html(data: Str) bool {
         const tag = std.mem.cutScalar(u8, start[1], '>') orelse break;
         rest = tag[1];
         const name = if (starts(tag[0], "/")) tag[0][1..] else tag[0];
-        for ([_]Str{ "title", "body", "head", "strong", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "li", "dl", "br", "em" }) |key| if (name.len <= key.len and std.ascii.eqlIgnoreCase(name, key[0..name.len])) {
+        for ([_]Str{ "title", "body", "head", "strong", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "li", "dl", "br", "em" }) |key| if (utf.cistrncmp(key, name, name.len) == 0) {
             n += 1;
             if (n >= 6) return true;
             break;

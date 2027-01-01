@@ -348,3 +348,53 @@ test "lib9 string conversions pad and truncate in runes" {
     try field.fmtrunestrcpy(&out, null);
     try std.testing.expectEqualStrings("   Aλ|Aλ   |   <ni||  x|�xy | <nil>", out.buffered());
 }
+
+/// lib9 strecpy returns the position of the terminator and, unlike
+/// utfecpy, can truncate in the middle of a multibyte sequence.
+pub fn strecpy(dest: []u8, source: []const u8) usize {
+    if (dest.len == 0) return 0;
+    const n = std.mem.sliceTo(source[0..@min(source.len, dest.len - 1)], 0).len;
+    @memcpy(dest[0..n], source[0..n]);
+    dest[n] = 0;
+    return n;
+}
+
+pub fn cistrcmp(a: []const u8, b: []const u8) i32 {
+    return cistrncmp(a, b, std.math.maxInt(usize));
+}
+
+/// These functions fold only ASCII letters. lib9 returns the actual byte
+/// difference, and reads the final byte as plain char when a ends first.
+pub fn cistrncmp(a: []const u8, b: []const u8, limit: usize) i32 {
+    var i: usize = 0;
+    while (i < limit) : (i += 1) {
+        const y = if (i < b.len) b[i] else 0;
+        if (i == a.len or a[i] == 0) {
+            if (@import("builtin").target.cCharSignedness() == .signed)
+                return -@as(i32, @as(i8, @bitCast(y)));
+            return -@as(i32, y);
+        }
+        const diff = @as(i32, std.ascii.toLower(a[i])) - std.ascii.toLower(y);
+        if (diff != 0) return diff;
+    }
+    return 0;
+}
+
+pub fn cistrstr(haystack: []const u8, needle: []const u8) ?usize {
+    return std.ascii.findIgnoreCase(std.mem.sliceTo(haystack, 0), std.mem.sliceTo(needle, 0));
+}
+
+test "case-insensitive byte operations and bounded byte copies" {
+    const t = std.testing;
+    try t.expectEqual(0, cistrncmp("ABC", "abce", 3));
+    try t.expectEqual(-'E', cistrcmp("abc", "ABCE"));
+    try t.expectEqual(2, cistrcmp("C", "a"));
+    try t.expectEqual(0, cistrcmp("a\x00b", "A"));
+    try t.expect(cistrcmp("É", "é") != 0);
+    try t.expectEqual(2, cistrstr("αAbC", "aB").?);
+    try t.expectEqual(0, cistrstr("x", "").?);
+    try t.expect(cistrstr("abc\x00ABC", "cA") == null);
+    var dest: [3]u8 = undefined;
+    try t.expectEqual(2, strecpy(&dest, "aλ"));
+    try t.expectEqualStrings("a\xce\x00", &dest);
+}

@@ -181,7 +181,7 @@ const Render = struct {
     }
     fn render(root: *Render, data: Str) !void {
         var r = root;
-        if (std.ascii.findIgnoreCase(data, "<meta") != null and std.ascii.findIgnoreCase(data, "charset=") != null) r.opts.encoding = .utf8;
+        if (utf.cistrstr(data, "<meta") != null and utf.cistrstr(data, "charset=") != null) r.opts.encoding = .utf8;
         // libhtml discards the page when the outer frameset closes.
         // Only buffer the document when that can actually happen.
         var pending = Io.Writer.Allocating.init(root.a);
