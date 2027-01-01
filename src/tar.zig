@@ -146,8 +146,15 @@ const Pipe = struct {
                 p.writer.buffer = &.{};
                 try gzip.decompressFilter(p.io, a, source, &p.writer);
             },
-            .bzip2 => try @import("bzip2.zig").decode(a, in, &p.writer),
-            .compress => try @import("compress.zig").decode(a, in, &p.writer, .{}),
+            .bzip2 => @import("bzip2.zig").decode(a, in, &p.writer) catch |err| {
+                if (err == error.WriteFailed) return error.FilterFailed;
+                std.debug.print("bunzip2: decompress failed\n", .{});
+                // The filter's exit flush also delivers decoded bytes
+                // preceding a failed block or stream checksum.
+                p.writer.flush() catch {};
+                return error.Reported;
+            },
+            .compress => try @import("compress.zig").decodeFilter(a, in, &p.writer),
             else => unreachable,
         }
         try p.writer.flush();
