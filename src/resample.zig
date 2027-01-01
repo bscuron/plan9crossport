@@ -147,24 +147,9 @@ fn execute(io: Io, a: std.mem.Allocator, self: []const u8, argv: []const [:0]con
     defer if (args.len != 0) file.close(io);
     var buf: [8192]u8 = undefined;
     var r = file.readerStreaming(io, &buf);
-    const prefix = r.interface.peek(11) catch {
-        std.debug.print("{s}: can't read {f}: readimage: short header\n", .{ self, fmtString(name) });
-        return 1;
-    };
-    const compressed = std.mem.eql(u8, prefix, "compressed\n");
-    const header = r.interface.peek(if (compressed) 71 else 60) catch {
-        std.debug.print("{s}: can't read {f}: {s}: short header (2)\n", .{ self, fmtString(name), if (compressed) "readmemimage" else "readimage" });
-        return 1;
-    };
-    const channel = header[header.len - 60 ..][0..11];
-    var im = mem.readmemimage(a, &r.interface) catch |err| {
-        const reader = if (compressed) "creadimage" else "readimage";
-        switch (err) {
-            error.InvalidHeader => std.debug.print("{s}: can't read {f}: {s}: bad format\n", .{ self, fmtString(name), reader }),
-            error.InvalidChannel => std.debug.print("{s}: can't read {f}: {s}: bad channel string {f}\n", .{ self, fmtString(name), reader, fmtString(channel) }),
-            error.InvalidDepth => std.debug.print("{s}: can't read {f}: {s}: bad ldepth {d}\n", .{ self, fmtString(name), reader, @as(i32, channel[10]) - '0' }),
-            else => return err,
-        }
+    var diagnostic: mem.ReadDiagnostic = .{};
+    var im = mem.readWithDiagnostic(a, &r.interface, &diagnostic) catch |err| {
+        std.debug.print("{s}: can't read {f}: {s}\n", .{ self, fmtString(name), diagnostic.message(err) });
         return 1;
     };
     defer im.deinit();

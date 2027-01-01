@@ -74,3 +74,14 @@ for args in ((), ("-x1%",), ("-x1",), ("-a0x4",), ("-a010",), ("-a08",),
     compare(image("k8"), *args)
 for malformed in (b"", b"compressed\n", b"!" * 59, b"!" * 60, b" " * 60, image("z8")):
     compare(malformed, "-x3")
+
+# readmemimage reports the count in its current whole-scanline chunk.
+for data in (image("k1"), image("k8"), image("r8g8b8", w=11000, h=2),
+             image("m8", w=7000, h=6)):
+    for stop in (60, 61, len(data) - 1):
+        compare(data[:stop], "-x3")
+header = b"compressed\n" + image("k8")[:60]
+for block in (b"", b" " * 23, b"%11d %11d " % (-4, 4), b"%11d %11d " % (1, 4),
+              b"%11d %11d " % (0, 0), b"%11d %11d " % (0, 6001),
+              b"%11d %11d abc" % (0, 4)):
+    compare(header + block, "-x3")
