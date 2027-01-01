@@ -69,6 +69,7 @@ const GlyphMap = struct {
 };
 
 pub const Renderer = struct {
+    const Chunk = union(enum) { source: Str, html: Str };
     const Diversion = struct {
         key: Str,
         parent: *Io.Writer,
@@ -80,6 +81,7 @@ pub const Renderer = struct {
         key: Str,
         stop: Str,
         ignore: bool,
+        append: bool,
         body: Io.Writer.Allocating,
     };
     a: std.mem.Allocator,
@@ -111,7 +113,7 @@ pub const Renderer = struct {
     failed: bool = false,
     diversions: [20]Diversion = undefined,
     diversion_depth: usize = 0,
-    formatted: std.StringHashMapUnmanaged(std.ArrayList(Str)) = .empty,
+    formatted: std.StringHashMapUnmanaged(std.ArrayList(Chunk)) = .empty,
     dot: Str = ".",
     tick: Str = "'",
     escape: Str = "\\",
@@ -444,6 +446,7 @@ pub const Renderer = struct {
             .key = key,
             .stop = stop,
             .ignore = eq(cmd, "ig"),
+            .append = eq(cmd, "am"),
             .body = Io.Writer.Allocating.init(r.a),
         };
         if (eq(cmd, "am")) try r.definition.?.body.writer.writeAll(f.macros.get(key) orelse "");
@@ -487,7 +490,7 @@ pub const Renderer = struct {
         }
         if (!def.ignore) {
             _ = f.saved.remove(def.key);
-            _ = r.formatted.remove(def.key);
+            if (!def.append) _ = r.formatted.remove(def.key);
             try f.macros.put(r.a, def.key, def.body.written());
         }
     }
@@ -601,17 +604,22 @@ pub const Renderer = struct {
     }
     // t7.c saves already formatted output in chunks. A nested diversion
     // closes the current chunk and resumes it in a new one on return.
-    fn flushDiversion(r: *Renderer) !void {
+    fn flushDiversion(r: *Renderer, f: anytype) !void {
         if (r.diversion_depth == 0) return;
         const div = &r.diversions[r.diversion_depth - 1];
         const entry = try r.formatted.getOrPut(r.a, div.key);
         if (!entry.found_existing) entry.value_ptr.* = .empty;
-        try entry.value_ptr.append(r.a, div.output.written());
+        // In t7.c macros, strings and diversions share one namespace.
+        // Keep source appended by .am or .as unevaluated until invocation.
+        if (f.macros.fetchRemove(div.key)) |prefix| {
+            try entry.value_ptr.append(r.a, .{ .source = prefix.value });
+        }
+        try entry.value_ptr.append(r.a, .{ .html = div.output.written() });
         div.output = .init(r.a);
     }
     fn divert(r: *Renderer, f: anytype, key: Str, append: bool) !void {
         try r.close();
-        try r.flushDiversion();
+        try r.flushDiversion(f);
         if (key.len == 0) {
             if (r.diversion_depth != 0) {
                 r.diversion_depth -= 1;
@@ -634,13 +642,22 @@ pub const Renderer = struct {
         r.diversion_depth += 1;
         r.out = &div.output.writer;
     }
-    pub fn replay(r: *Renderer, f: anytype, key: Str) !bool {
+    pub fn replay(r: *Renderer, f: anytype, key: Str, args: Str) anyerror!bool {
         const chunks = r.formatted.get(key) orelse return false;
-        try r.close();
+        const tail = f.macros.get(key);
         for (chunks.items) |chunk| {
-            try r.out.writeAll(chunk);
-            try r.newline(f, false);
+            if (f.stopped) break;
+            switch (chunk) {
+                .source => |source| try f.invoke(source, args, r.input_depth),
+                .html => |html| {
+                    try r.close();
+                    try r.out.writeAll(html);
+                    r.continued = false;
+                    try r.newline(f, false);
+                },
+            }
         }
+        if (tail) |source| if (!f.stopped) try f.invoke(source, args, r.input_depth);
         return true;
     }
     // htmlroff/t3.c through t6.c use different default units and
@@ -944,6 +961,11 @@ pub const Renderer = struct {
                             try r.selectFont(f, arg.bytes, r.source.line);
                             if (arg.eof) return;
                         } else if (try r.fontArgument(f, c, &s)) return;
+                    },
+                    '*' => {
+                        // A formatted string can interrupt an ordinary
+                        // text line. Its final newline resumes the caller.
+                        _ = try r.replay(f, takeName(&s), "");
                     },
                     'n' => {
                         // Font registers are evaluated after preceding
