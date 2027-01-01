@@ -963,3 +963,14 @@ is a. Look up 129, delete 1 and look up 1 again. Insert g under the
 maximum unsigned long. Only the successful lookup retains f. Freemap
 calls the destroy hook on d, e, f and g in that order. The Zig pool
 test also injects allocation failures when adding colliding entries.
+
+### lib9p server request decoding
+
+Use a private C Srv with attach, walk1, read and write callbacks at
+msize 128. Insert NUL before a suffix in the user, attach name and
+walk component. The callbacks only see the string prefixes. Send
+three bytes with an interior NUL, a 105-byte payload and an empty
+write. Their callback counts are 3, 104 and 0. The byte after each
+payload is zero. Return empty followed by NUL and a suffix as the
+last error. A 900-byte read request reaches the callback with count
+104 and returns all three bytes of an x, NUL, y binary reply.

@@ -421,10 +421,21 @@ pub fn Responder(comptime Fid: type) type {
             defer if (@hasField(@TypeOf(hooks), "end")) hooks.end(context, s);
             var input: [max_frame]u8 = undefined;
             while (try receiveFrame(in, input[0..s.limit])) |frame| {
-                const bytes = try s.requests.allocator.dupe(u8, frame);
+                // getreq reserves a terminator for swrite. convM2S
+                // supplies C strings without truncating binary payloads.
+                const bytes = try s.requests.allocator.alloc(u8, frame.len + 1);
                 var owned = true;
                 defer if (owned) s.requests.allocator.free(bytes);
-                const msg = try Msg.decode(bytes);
+                @memcpy(bytes[0..frame.len], frame);
+                var msg = (try Msg.convM2S(bytes[0..frame.len])).message;
+                if (msg.kind == .Twrite) {
+                    msg.count = ReadOnlyFid.readCount(msg.count, s.limit);
+                    bytes[frame.len - msg.data.len + msg.count] = 0;
+                    msg.data = msg.data[0..msg.count];
+                } else if (msg.kind == .Tread and msg.count <= std.math.maxInt(i32)) {
+                    // Leave negative counts for fid-specific error ordering.
+                    msg.count = ReadOnlyFid.readCount(msg.count, s.limit);
+                }
                 const req = try s.accept(&msg, @hasField(@TypeOf(hooks), "flush")) orelse continue;
                 req.value.bytes = bytes;
                 req.value.input = msg;
@@ -537,7 +548,9 @@ pub fn Responder(comptime Fid: type) type {
         }
         fn encode(s: *Self, msg: Msg, buf: *[max_frame]u8) ![]const u8 {
             if (s.limit > buf.len) return error.InvalidLength;
-            return msg.encode(buf[0..s.limit]);
+            const n = try msg.convS2M(buf[0..s.limit]);
+            if (n == 0) return error.ShortBuffer;
+            return buf[0..n];
         }
 
         fn finish(s: *Self, req: *Request, reply: Msg) !void {
@@ -1360,4 +1373,67 @@ test "lib9p flush callback may cancel, queue, or delay past tag reuse" {
         }
     }
     try t.expectEqual(0, response.bufferedLen());
+}
+
+test "lib9p responder uses C wire strings and bounded NUL-terminated binary writes" {
+    const t = std.testing;
+    const Server = Responder(FidPool(struct {}).Fid);
+    const Hooks = struct {
+        fn dispatch(_: void, _: *Server, _: *Server.Request, msg: *const Msg) !?Msg {
+            switch (msg.kind) {
+                .Tattach => {
+                    try t.expectEqualStrings("ann", msg.uname);
+                    try t.expectEqualStrings("name", msg.aname);
+                    return .{ .kind = .Rattach };
+                },
+                .Twalk => {
+                    try t.expectEqualStrings("x", msg.names[0]);
+                    return .{ .kind = .Rwalk, .nwalk = 1 };
+                },
+                .Topen => return .{ .kind = .Ropen },
+                .Twrite => {
+                    try t.expectEqual(msg.count, msg.data.len);
+                    try t.expectEqual(0, msg.data.ptr[msg.data.len]);
+                    if (msg.count == 0) return .{ .kind = .Rerror, .ename = "empty\x00unused" };
+                    if (msg.count == 3) try t.expectEqualStrings("x\x00y", msg.data);
+                    return .{ .kind = .Rwrite, .count = msg.count };
+                },
+                .Tread => {
+                    try t.expectEqual(104, msg.count);
+                    return .{ .kind = .Rread, .data = "x\x00y" };
+                },
+                else => return error.UnexpectedMessage,
+            }
+        }
+    };
+    const data: [105]u8 = @splat('a');
+    var walk = Msg{ .kind = .Twalk, .fid = 1, .newfid = 2, .nwalk = 1 };
+    walk.names[0] = "x\x00long";
+    var wire: [512]u8 = undefined;
+    var len: usize = 0;
+    for ([_]Msg{
+        .{ .kind = .Tversion, .version = "9P2000", .msize = 128 },
+        .{ .kind = .Tattach, .fid = 1, .uname = "ann\x00other", .aname = "name\x00tail" },
+        walk,
+        .{ .kind = .Topen, .fid = 2, .mode = 2 },
+        .{ .kind = .Twrite, .fid = 2, .data = "x\x00y" },
+        .{ .kind = .Twrite, .fid = 2, .data = &data },
+        .{ .kind = .Twrite, .fid = 2 },
+        .{ .kind = .Tread, .fid = 2, .count = 900 },
+    }) |msg| len += (try msg.encode(wire[len..])).len;
+    var input = Io.Reader.fixed(wire[0..len]);
+    var output = Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    var server = Server.init(t.io, t.allocator, &output.writer);
+    defer server.deinit();
+    try server.serve(&input, {}, .{ .dispatch = Hooks.dispatch });
+    var replies = Io.Reader.fixed(output.written());
+    for ([_]p.Kind{ .Rversion, .Rattach, .Rwalk, .Ropen, .Rwrite, .Rwrite, .Rerror, .Rread }, 0..) |kind, i| {
+        const reply = (try receive(&replies, &wire)).?;
+        try t.expectEqual(kind, reply.kind);
+        if (kind == .Rwrite) try t.expectEqual(if (i == 4) @as(u32, 3) else 104, reply.count);
+        if (kind == .Rerror) try t.expectEqualStrings("empty", reply.ename);
+        if (kind == .Rread) try t.expectEqualStrings("x\x00y", reply.data);
+    }
+    try t.expectEqual(0, replies.bufferedLen());
 }
