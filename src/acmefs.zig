@@ -6670,6 +6670,15 @@ const View = struct {
                     w.doc.changes.items[w.doc.revision - 1].continued = true;
             }
         }
+        // texttype records iq1 for Escape and the keyboard clipboard
+        // commands even if they changed only the selection. Home and End
+        // return to this position independently in each Text.
+        if (keycode == 27 or keycode == 0xf100 + 'x' or keycode == 0xf100 + 'v') {
+            if (owner) |w| {
+                const pos = if (keycode == 0xf100 + 'v') dot.end else dot.start;
+                if (v.tagging) w.tag_last_input = pos else w.last_input = pos;
+            }
+        }
         if (!edits_text) {
             if (!anchored) return;
             switch (keycode) {
@@ -12577,6 +12586,47 @@ test "Acme row and column tags start at the end and scroll within one line" {
         try t.expectEqual(0, header.origin);
     }
     try t.expect(!w.doc.dirty);
+}
+
+test "Acme tag End follows keyboard paste, cut and Escape without moving dot" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 480, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const w = try v.newWindow();
+    const end = w.tag.items.len;
+    v.tagging = true;
+    v.cursor = end;
+    try v.clip.write(a, "first\nsecond\nλast");
+    try v.typeKey(0xf100 + 'v');
+    const pasted = w.tag_dot;
+    try t.expectEqualStrings("first\nsecond\nλast", w.tag.items[pasted.start..pasted.end]);
+    try v.typeKey(0xf00e);
+    try v.paint();
+    try v.typeKey(0xf018);
+    try t.expectEqualStrings("λast", w.tag.items[w.tag_origin..]);
+    try t.expectEqual(pasted, w.tag_dot);
+
+    w.tag_origin = 0;
+    w.tag_last_input = 0;
+    w.tag_dot = .{ .start = end + "first\nsecond".len, .end = pasted.end };
+    v.cursor = w.tag_dot.end;
+    try v.typeKey(0xf100 + 'x');
+    try v.typeKey(0xf018);
+    try t.expectEqualStrings("second", w.tag.items[w.tag_origin..]);
+    try t.expectEqualStrings("\nλast", try v.clip.read(a));
+
+    w.tag_origin = 0;
+    w.tag_last_input = 0;
+    try v.typeKey(27);
+    try v.typeKey(0xf018);
+    try t.expectEqualStrings("second", w.tag.items[w.tag_origin..]);
+    try t.expectEqual(0, w.last_input);
 }
 
 test "Acme file tag paging keeps selections and maps clicks to the visible lines" {
