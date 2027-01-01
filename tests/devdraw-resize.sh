@@ -233,10 +233,12 @@ void moveclip(int restack) {
         freeimage(base);
     }
 }
-void unloadclip(void) {
+void unloadclip(int useDraw) {
     // Read a clear window, one hidden-window pixel, the entire
     // partially obscured window, then a clear child on that window.
-    for(int mode=0;mode<4;mode++){
+    // Draw additionally tests destination and mask clipping, then
+    // disjoint and overlapping self-copies.
+    for(int mode=0;mode<(useDraw?8:4);mode++){
         Image *base=allocimage(display,Rect(0,0,8,8),XRGB32,0,0x555555ff);
         Screen *s=allocscreen(base,display->black,0);
         Image *win=allocwindow(s,Rect(1,1,5,6),Refbackup,DWhite);
@@ -248,13 +250,25 @@ void unloadclip(void) {
         uchar data[80];
         Screen *nested=mode==3?allocscreen(win,display->white,0):nil;
         Image *child=nested?allocwindow(nested,win->r,Refbackup,DBlack):win;
-        if(unloadimage(child,r,data,sizeof data)!=Dx(r)*Dy(r)*4)sysfatal("unload: %r");
+        if(!useDraw){
+            if(unloadimage(child,r,data,sizeof data)!=Dx(r)*Dy(r)*4)sysfatal("unload: %r");
+        }else if(mode>=6){
+            draw(win,Rect(2,3,mode==6?3:4,4),win,nil,Pt(1,3));
+        }else{
+            Image *dst=allocimage(display,base->r,XRGB32,0,DWhite);
+            Image *mask=allocimage(display,base->r,GREY1,0,DWhite);
+            if(mode==4)replclipr(dst,0,Rect(0,0,1,8));
+            if(mode==5)replclipr(mask,0,Rect(1,0,2,8));
+            gendraw(dst,Rect(0,0,Dx(r),Dy(r)),child,r.min,mask,ZP);
+            freeimage(mask);
+            freeimage(dst);
+        }
         if(nested){ freeimage(child); freescreen(nested); }
         if(cover)freeimage(cover);
         draw(win,win->r,display->white,nil,ZP);
         replclipr(base,0,Rect(2,0,8,8));
         if(originwindow(win,win->r.min,Pt(4,1))<0)sysfatal("move: %r");
-        sample(base,"moved after unload");
+        sample(base,useDraw?"moved after draw":"moved after unload");
         freeimage(win);
         freescreen(s);
         freeimage(base);
@@ -658,7 +672,8 @@ void main(int argc, char **argv) {
   clippedbase();
   moveclip(0);
   moveclip(1);
-  unloadclip();
+  unloadclip(0);
+  unloadclip(1);
   freescreenbase();
   moveparent();
   attachscreen();

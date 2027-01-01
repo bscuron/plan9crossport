@@ -299,11 +299,11 @@ pub const Screen = struct {
             }
         }
     }
-    // memunload walks clear layers until the read reaches a screen or
-    // a backed window. Only the requested area is saved by memlhide.
-    pub fn unloaded(s: *Screen, l: *Layer, area: R) ?R {
+    // Both memdraw and memunload walk clear layers before memlhide.
+    // Only raw pixel transfers require byte alignment.
+    pub fn readArea(s: *Screen, l: *Layer, area: R, raw: bool) ?R {
         const physical = draw.rectaddpt(area, l.delta());
-        if (l.clear and l.delta().x & @as(i32, 7 / l.image.depth) == 0) return physical;
+        if (l.clear and (!raw or l.delta().x & @as(i32, 7 / l.image.depth) == 0)) return physical;
         if (!l.clear and l.refresh == null) s.saveArea(l, physical);
         return null;
     }
