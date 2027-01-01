@@ -94,6 +94,15 @@ reference was plan9port at `5eb5c9fa`.
   client stayed hidden only in the reference. A transient of the
   active window took focus and a transient of the other window did
   not. Both managers now pass this six-client sequence.
+* RIO-14 and 15. Run `python3 tests/rio-transients.py /path/to/rio`
+  against each manager. On two X screens, the reference focused a
+  fixed-size dialog whose owner was current on the other screen. Zig
+  checked only the local screen. Zig also accepted invalid property
+  types for WM_TRANSIENT_FOR, WM_NORMAL_HINTS and WM_HINTS, and a
+  three-word WM_HINTS could hide a dialog. Both managers now accept
+  the eight- and nine-word layouts. Both already let a dialog change
+  owners while withdrawn, and let owners, dialogs and window group
+  members hide independently. Those paths needed no change.
 * RIO-07 and 13. The hints test also pulls the bottom right corner of
   a 240×150 client with minimum size 100×60, increments 20×15 and
   maximum size 330×240. The reference produced 280×195, 330×240 and
