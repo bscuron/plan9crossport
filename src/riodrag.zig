@@ -10,6 +10,7 @@ const corner = 25;
 button: u8,
 from: Point,
 original: ?Rect = null,
+pulled: bool = false,
 left: bool = false,
 right: bool = false,
 top: bool = false,
@@ -72,13 +73,25 @@ pub fn onBorder(d: Drag, border: i32) bool {
     const y = d.from.y - r.y - border;
     return x < 0 or y < 0 or x >= r.width - 2 * border or y >= r.height - 2 * border;
 }
+// pullcalc compensates for the initial offset until the pointer first
+// leaves the pressed strip. At a corner, the strip extends along that side.
+pub fn stationary(d: Drag, p: Point) bool {
+    const r = d.original orelse return false;
+    if (d.button == 3) return p.x == d.from.x and p.y == d.from.y;
+    if (d.pulled) return false;
+    const x = if (d.left) p.x - r.x else if (d.right) r.x + r.width - p.x else 0;
+    const y = if (d.top) p.y - r.y else if (d.bottom) r.y + r.height - p.y else 0;
+    const vertical = d.from.x <= r.x + d.border or d.from.x >= r.x + r.width - d.border;
+    return x >= 0 and x <= (if (vertical) d.border else corner) and
+        y >= 0 and y <= (if (vertical) corner else d.border);
+}
 pub fn rect(d: Drag, p: Point) Rect {
     var r = d.original orelse {
         var sweep = Rect{ .x = @min(d.from.x, p.x), .y = @min(d.from.y, p.y), .width = @intCast(@abs(d.from.x - p.x)), .height = @intCast(@abs(d.from.y - p.y)) };
         d.hints.apply(&sweep, p.x < d.from.x, p.y < d.from.y, 2 * d.border);
         return sweep;
     };
-    if (p.x == d.from.x and p.y == d.from.y) return r;
+    if (d.stationary(p)) return r;
     const dx = p.x - d.from.x;
     const dy = p.y - d.from.y;
     if (d.button == 3) {
@@ -156,6 +169,7 @@ pub fn erase(d: *Drag, w: *Window) !void {
     d.last = null;
 }
 pub fn motion(d: *Drag, w: *Window, p: Point) !void {
+    if (d.original != null and d.button != 3 and !d.stationary(p)) d.pulled = true;
     const r = d.rect(p);
     if (r.width < 1 or r.height < 1 or r.width > 65535 or r.height > 65535) return d.erase(w);
     const dx = @min(@max(1, d.border), r.width);
@@ -196,4 +210,15 @@ test "border pulls retain the orientation at the initial press" {
     try std.testing.expect(!edge_drag.left and edge_drag.top);
     try std.testing.expectEqual(Rect{ .x = 70, .y = 40, .width = 140, .height = 80 }, corner_drag.rect(.{ .x = 70, .y = 40 }));
     try std.testing.expectEqual(Rect{ .x = 10, .y = 40, .width = 200, .height = 80 }, edge_drag.rect(.{ .x = 70, .y = 40 }));
+}
+
+test "corner pulls tolerate movement only along the pressed side until the first pull" {
+    var d = Drag{ .button = 1, .from = .{ .x = 12, .y = 30 }, .original = .{ .x = 10, .y = 10, .width = 100, .height = 50 }, .left = true, .top = true };
+    try std.testing.expect(d.stationary(.{ .x = 14, .y = 35 }));
+    try std.testing.expect(!d.stationary(.{ .x = 15, .y = 30 }));
+    d.from = .{ .x = 30, .y = 12 };
+    try std.testing.expect(d.stationary(.{ .x = 35, .y = 14 }));
+    try std.testing.expect(!d.stationary(.{ .x = 30, .y = 15 }));
+    d.pulled = true;
+    try std.testing.expectEqual(Rect{ .x = 30, .y = 12, .width = 80, .height = 48 }, d.rect(d.from));
 }
