@@ -36,7 +36,7 @@ fn lockMailbox(io: Io, path: Str) !?Io.File {
 // C fill() writes the consumed prefix, then one pending space, then
 // refills the buffer. A From match anywhere on a line schedules that
 // space. Multiple matches before a refill still add only one space.
-fn append(in: *Io.Reader, out: *Io.Writer, buf: []u8) !usize {
+pub fn append(in: *Io.Reader, out: *Io.Writer, buf: []u8) !usize {
     var pos: usize = 0;
     var end: usize = 0;
     var last: u8 = 0;

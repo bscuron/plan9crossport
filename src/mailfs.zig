@@ -200,6 +200,15 @@ const Log = struct {
     }
 };
 
+/// Local equivalent of the mailbox ctl "save" request.
+pub fn saveMessage(io: Io, a: Alloc, source: Str, target: Str, m: *const mailbox.Message) !void {
+    if (!Registry.valid(target) or std.ascii.eqlIgnoreCase(target, std.fs.path.basename(source))) return error.BadMailboxName;
+    if (m.unixheader.len == 0) return error.InvalidMailbox;
+    const path = try std.fs.path.join(a, &.{ std.fs.path.dirname(source) orelse ".", target });
+    defer a.free(path);
+    try Store.write(io, path, .save, m.raw);
+}
+
 const Store = struct {
     io: Io,
     a: Alloc,
@@ -350,9 +359,8 @@ const Store = struct {
         s.publish(view);
     }
     const Update = union(enum) { replace: Str, save, write };
-    fn write(s: *Store, path: Str, update: Update, content: Str) !void {
+    fn write(io: Io, path: Str, update: Update, content: Str) !void {
         const expected = if (update == .replace) update.replace else null;
-        const io = s.io;
         const cwd = Io.Dir.cwd();
         const info: ?Io.File.Stat = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => if (update == .save) null else return error.MailboxChanged,
@@ -417,7 +425,7 @@ const Store = struct {
             const path = try std.fs.path.join(a, &.{ std.fs.path.dirname(s.path) orelse ".", target });
             for (current.messages) |m| if (m.remote_id == id) {
                 if (m.unixheader.len == 0) return error.InvalidMailbox;
-                return s.write(path, if (op[0] == 's') .save else .write, m.raw);
+                return write(s.io, path, if (op[0] == 's') .save else .write, m.raw);
             };
             return error.MessageUnavailable;
         }
@@ -438,7 +446,7 @@ const Store = struct {
         if (count != removed.items.len) return error.MessageUnavailable;
         const view = try s.build(remaining.written(), removed.items);
         errdefer view.release(s.a);
-        try s.write(s.path, .{ .replace = current.bytes }, view.bytes);
+        try write(s.io, s.path, .{ .replace = current.bytes }, view.bytes);
         if (s.logger) |logger| logger.report(s, view, removed.items);
         s.publish(view);
     }
