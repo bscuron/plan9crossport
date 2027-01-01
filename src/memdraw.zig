@@ -720,13 +720,57 @@ fn stamp(dst: Image, center: P, radius: i32, src: Image, sp: P, op: Op, mask_op:
 
 const ScanMode = enum { normal, arrow, vertical };
 const Crossing = struct {
-    raw: i64,
-    remainder: i64,
-    denominator: i64,
-    x: i32,
+    low: i32,
+    high: i32,
+    x0: i32,
+    num: i32,
     direction: i32,
-    fn less(_: void, l: Crossing, r: Crossing) bool {
-        return l.raw < r.raw;
+
+    // Initialized when the edge first enters the active list.
+    raw: i64 = undefined,
+    remainder: i64 = undefined,
+    denominator: i64 = undefined,
+    step: i64 = undefined,
+    step_rem: i64 = undefined,
+    x: i32 = undefined,
+
+    fn activate(e: *Crossing, first_row: i32, scan: i64, comptime shift: u5) void {
+        const unit = 1 << shift;
+        const half = unit >> 1;
+        const den = @as(i64, e.high) - e.low;
+        const num: i64 = e.num;
+        const start = @max(first_row, (@as(i64, e.low) + half) >> shift);
+        // The initial quotient truncates towards zero. Subsequent
+        // rows carry a positive remainder, including any skipped rows.
+        const initial = start * unit + half - e.low;
+        const bias: i64 = @intFromBool(num < 0 and @rem(initial * num, den) != 0);
+        const product = (scan - e.low) * num;
+        e.raw = bias + e.x0 + @divFloor(product, den);
+        e.remainder = @mod(product, den);
+        e.denominator = den;
+        e.step = @divFloor(num * unit, den);
+        e.step_rem = @mod(num * unit, den);
+        e.x = @intCast((e.raw + half) >> shift);
+    }
+
+    // The order of ties matters for the complementary winding mask.
+    // Use the host's qsort where C uses it, with stable sorting when
+    // building without libc or updating fewer than 20 active edges.
+    extern "c" fn qsort(base: *anyopaque, count: usize, width: usize, cmp: *const fn (*const anyopaque, *const anyopaque) callconv(.c) c_int) void;
+    fn sort(edges: []Crossing, comptime field: []const u8, native: bool) void {
+        const Order = struct {
+            fn less(_: void, l: Crossing, r: Crossing) bool {
+                return @field(l, field) < @field(r, field);
+            }
+            fn compare(a: *const anyopaque, b: *const anyopaque) callconv(.c) c_int {
+                const l: *const Crossing = @ptrCast(@alignCast(a));
+                const r: *const Crossing = @ptrCast(@alignCast(b));
+                return if (less({}, l.*, r.*)) -1 else if (less({}, r.*, l.*)) 1 else 0;
+            }
+        };
+        if (@import("builtin").link_libc and native) {
+            qsort(edges.ptr, edges.len, @sizeOf(Crossing), Order.compare);
+        } else std.mem.sort(Crossing, edges, {}, Order.less);
     }
 };
 
@@ -741,58 +785,102 @@ fn fillScaled(dst: Image, points: []const P, wind: i32, src: Image, offset: P, o
     const unit = 1 << shift;
     const half = unit >> 1;
     const factor: i32 = if (shift == 1) 2 else 1;
-    if (points.len < 3 or wind == 0) return;
+    if (points.len < 3) return;
     const crossings = try dst.a.alloc(Crossing, points.len);
     defer dst.a.free(crossings);
-    var low: i64 = points[0].y *% factor;
-    var high = low;
-    for (points) |p| {
-        low = @min(low, p.y *% factor);
-        high = @max(high, p.y *% factor);
-    }
     var clip = dst.r;
     if (!draw.rectclip(&clip, dst.clipr)) return;
     if (mode == .vertical) {
         std.mem.swap(i32, &clip.min.x, &clip.min.y);
         std.mem.swap(i32, &clip.max.x, &clip.max.y);
     }
-    var y: i32 = @intCast(@max((low + half) >> shift, clip.min.y));
     // The C edge remainder starts at the logical clip boundary,
     // even when only a smaller rectangle has backing storage.
     const first_row = if (mode == .vertical) dst.clipr.min.x else dst.clipr.min.y;
-    const end = @min((high + half) >> shift, clip.max.y);
-    while (y < end) : (y += 1) {
-        var n: usize = 0;
-        var prev = points[points.len - 1];
-        for (points) |p| {
-            defer prev = p;
-            const scan = @as(i64, y) * unit + half;
-            const y0: i64 = prev.y *% factor;
-            const y1: i64 = p.y *% factor;
-            if ((y0 >= scan) == (y1 >= scan)) continue;
-            // C sorts the endpoints before subtracting their 32-bit
-            // coordinates. Only the intersection arithmetic is wider.
-            const bottom = @min(y0, y1);
-            const den = @max(y0, y1) - bottom;
-            const x0 = (if (y0 < y1) prev.x else p.x) *% factor;
-            const x1 = (if (y0 < y1) p.x else prev.x) *% factor;
-            const num: i64 = x1 -% x0;
-            // libmemdraw truncates the initial intersection toward zero,
-            // then carries a positive remainder down the entire edge.
-            const initial = @max(first_row, (bottom + half) >> shift) * unit + half - bottom;
-            const bias: i64 = @intFromBool(num < 0 and @rem(initial * num, den) != 0);
-            const product = (scan - bottom) * num;
-            const x2 = bias + x0 + @divFloor(product, den);
-            crossings[n] = .{ .raw = x2, .denominator = den, .remainder = @mod(product, den), .x = @intCast((x2 + half) >> shift), .direction = if (y0 < y1) 1 else -1 };
+    // Complementary spans can terminate the whole fill on an
+    // unmatched crossing, even on rows above the backing storage.
+    const complementary = wind == -2;
+    if (complementary) {
+        clip.min.y = first_row;
+        clip.max.x = dst.clipr.max.x;
+    }
+    var total: usize = 0;
+    var prev = points[points.len - 1];
+    for (points) |p| {
+        defer prev = p;
+        const y0 = prev.y *% factor;
+        const y1 = p.y *% factor;
+        if (y0 == y1) continue;
+        // C sorts the endpoints before subtracting their 32-bit
+        // coordinates. Only the intersection arithmetic is wider.
+        const x0 = (if (y0 < y1) prev.x else p.x) *% factor;
+        const x1 = (if (y0 < y1) p.x else prev.x) *% factor;
+        crossings[total] = .{
+            .low = @min(y0, y1),
+            .high = @max(y0, y1),
+            .x0 = x0,
+            .num = x1 -% x0,
+            .direction = if (y0 < y1) 1 else -1,
+        };
+        total += 1;
+    }
+    if (total == 0) return;
+    Crossing.sort(crossings[0..total], "low", complementary);
+    var y: i32 = @intCast(@max((@as(i64, crossings[0].low) + half) >> shift, clip.min.y));
+    var next_edge: usize = 0;
+    var n: usize = 0;
+    while (y < clip.max.y) : (y += 1) {
+        const scan = @as(i64, y) * unit + half;
+        // Keep surviving edges in their previous scanline order, then
+        // append newly active edges. Equal crossings retain this order.
+        const active = crossings[0..n];
+        n = 0;
+        for (active) |edge| {
+            if (edge.high < scan) continue;
+            var e = edge;
+            e.raw += e.step;
+            e.remainder += e.step_rem;
+            if (e.remainder >= e.denominator) {
+                e.raw += 1;
+                e.remainder -= e.denominator;
+            }
+            e.x = @intCast((e.raw + half) >> shift);
+            crossings[n] = e;
             n += 1;
         }
-        std.mem.sortUnstable(Crossing, crossings[0..n], {}, Crossing.less);
-        var count: i32 = 0;
-        var first: Crossing = undefined;
-        for (crossings[0..n]) |c| {
-            if (count & wind == 0) first = c;
-            count += c.direction;
-            if (count & wind != 0 or first.x >= clip.max.x or c.x <= clip.min.x) continue;
+        while (next_edge < total and crossings[next_edge].low < scan) : (next_edge += 1) {
+            var e = crossings[next_edge];
+            if (e.high < scan) continue;
+            e.activate(first_row, scan, shift);
+            crossings[n] = e;
+            n += 1;
+        }
+        if (n == 0) {
+            if (next_edge == total) break;
+            y = @intCast(((@as(i64, crossings[next_edge].low) + half) >> shift) - 1);
+            continue;
+        }
+        // Already sorted ties must keep their order across rows.
+        for (crossings[1..n], 0..) |edge, j| {
+            if (edge.raw >= crossings[j].raw) continue;
+            Crossing.sort(crossings[0..n], "raw", complementary and n >= 20);
+            break;
+        }
+        // xscan starts each span with one crossing and always takes
+        // a second before testing the winding mask, even for wind=0.
+        var i: usize = 0;
+        while (i < n) {
+            const first = crossings[i];
+            if (first.x >= clip.max.x) break;
+            i += 1;
+            var count = first.direction;
+            const c = while (i < n) {
+                const next = crossings[i];
+                i += 1;
+                count += next.direction;
+                if (count & wind == 0) break next;
+            } else return; // No closing crossing for this mask.
+            if (c.x <= clip.min.x) continue;
             const start = @max(clip.min.x, first.x);
             const stop = @min(clip.max.x, c.x);
             if (mode != .vertical and start < stop) {
@@ -1207,4 +1295,42 @@ test "arc direction, crossing zero, negative axes and full turns match libmemdra
     @memset(dst.data, 123);
     try memarc(dst, draw.Pt(-1000, 13), 1024, 14, -1, src, draw.Pt(1, 2), 0, 91, .SoverD);
     try std.testing.expectEqual(0x60bc299f, std.hash.Crc32.hash(dst.data));
+}
+
+test "memfillpoly winding masks and clipped source origins match libmemdraw" {
+    var dst = try Image.init(std.testing.allocator, draw.Rect(-4, -5, 36, 27), draw.GREY8);
+    defer dst.deinit();
+    dst.clipr = draw.Rect(0, 0, 32, 22);
+    var src = try Image.init(std.testing.allocator, draw.Rect(0, 0, 8, 5), draw.GREY8);
+    defer src.deinit();
+    for (src.data, 1..) |*byte, i| byte.* = @intCast(i);
+    src.repl = true;
+    src.clipr = draw.Rect(-50000000, -50000000, 50000000, 50000000);
+
+    // CRCs of the complete GREY8 backing storage after C memfillpoly.
+    const star = [_]P{ draw.Pt(16, 1), draw.Pt(23, 20), draw.Pt(1, 7), draw.Pt(30, 7), draw.Pt(8, 20) };
+    const twice = star ++ star;
+    for ([_]i32{ -1, 1, 0, -2 }, [_]u32{ 0xb8539f08, 0x3fd30924, 0x3fd30924, 0xb8539f08 }, [_]u32{ 0xb8539f08, 0x6b928264, 0x6b928264, 0xb8539f08 }) |wind, once_crc, twice_crc| {
+        for (dst.data, 0..) |*v, i| v.* = @intCast(i % 251);
+        try memfillpoly(dst, &star, wind, src, draw.Pt(2, 2), .SoverD);
+        try std.testing.expectEqual(once_crc, std.hash.Crc32.hash(dst.data));
+        for (dst.data, 0..) |*v, i| v.* = @intCast(i % 251);
+        try memfillpoly(dst, &twice, wind, src, draw.Pt(2, 2), .SoverD);
+        try std.testing.expectEqual(twice_crc, std.hash.Crc32.hash(dst.data));
+    }
+    // An unmatched final crossing terminates the fill for mask -2.
+    const crossing = [_]P{ draw.Pt(10, 3), draw.Pt(3, 19), draw.Pt(5, 14), draw.Pt(14, 3), draw.Pt(5, 11), draw.Pt(13, 20) };
+    for (dst.data, 0..) |*v, i| v.* = @intCast(i % 251);
+    try memfillpoly(dst, &crossing, -2, src, draw.Pt(2, 2), .SoverD);
+    try std.testing.expectEqual(@as(u32, 0xe0fec4e8), std.hash.Crc32.hash(dst.data));
+
+    dst.clipr = draw.Rect(6, 5, 32, 22);
+    const clipped = [_]P{ draw.Pt(-2, 11), draw.Pt(8, -4), draw.Pt(22, 1), draw.Pt(11, 17), draw.Pt(29, 15), draw.Pt(5, 19) };
+    const tile = src;
+    src.clipr = draw.Rect(-6, -4, 13, 10);
+    for ([_]Image{ tile, src, dst }, [_]u32{ 0x92456182, 0x57ed28ff, 0xebf18004 }) |source, crc| {
+        for (dst.data, 0..) |*v, i| v.* = @intCast(i % 251);
+        try memfillpoly(dst, &clipped, 1, source, draw.Pt(-2, 3), .SoverD);
+        try std.testing.expectEqual(crc, std.hash.Crc32.hash(dst.data));
+    }
 }
