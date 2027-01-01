@@ -3309,7 +3309,7 @@ const View = struct {
     sweep: ?Sweep = null,
     sweep_press: ?XWindow.Mouse = null,
     header_sweep: ?struct { index: usize, id: u32, anchor: usize, point: usize, lookup: bool, stamp: u64, argument: ?Argument = null } = null,
-    // openfile sets seltext to the destination body without changing
+    // openfile and successful searches set seltext to the body without changing
     // argtext, the previous selection used by B2-B1 chords.
     lookup_owner: ?u32 = null,
     selection_owner: ?u32 = null,
@@ -5212,6 +5212,7 @@ const View = struct {
             // Keep an already visible match at its current screen location.
             w.origin = old_origin;
         }
+        v.lookup_owner = w.id;
         try v.showLook(jump);
     }
     fn openUrl(v: *View, source: ?*Window, url: Str, jump: bool) !void {
@@ -5271,6 +5272,7 @@ const View = struct {
         if (needle.len == 0 or try v.searchTooLong(w, needle)) return;
         const old = w.origin;
         search(w, needle, w.dot.end) catch return;
+        v.lookup_owner = w.id;
         w.origin = old;
         try v.reveal(w);
     }
@@ -9679,6 +9681,42 @@ test "Acme Look wraps and Edit applies sam substitutions as one undoable change"
     try t.expectEqualStrings("αλΩ\nλΩ\n", w.doc.body.items);
     try v.editCommand(w, "2p");
     try t.expectEqualStrings("λΩ\n", h.windows.items[1].doc.body.items);
+}
+
+test "Acme column Cut follows a successful tag search while the argument stays in the tag" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const w = try v.newWindow();
+    try w.replace(&h, zero, "alpha bravo gamma\n");
+    try w.write(&h, .tag, " bravo");
+    const start = w.tag.items.len - "bravo".len;
+    w.tag_dot = .{ .start = start, .end = w.tag.items.len };
+    v.selection_owner = w.id;
+    v.selection_tag = true;
+    try v.lookCommand(w, "absent");
+    try t.expect(v.lookup_owner == null);
+    for ([_]u8{ 'l', 'r' }) |op| {
+        v.lookup_owner = null;
+        try v.action(w, op, .{ .start = start, .end = start }, false);
+        try t.expectEqual(w.id, v.lookup_owner.?);
+        try t.expectEqual(Range{ .start = 6, .end = 11 }, w.dot);
+        try t.expect(v.warp == null);
+    }
+    v.lookup_owner = null;
+    try v.lookCommand(w, "bravo");
+    try v.headerCommand(1, "Cut", null);
+    try t.expectEqualStrings("alpha  gamma\n", w.doc.body.items);
+    try t.expectEqualStrings("bravo", try v.clip.read(a));
+    const arg = View.Argument.capture(&v).?;
+    try t.expect(arg.tag);
+    try t.expectEqualStrings("bravo", w.tag.items[arg.dot.start..arg.dot.end]);
 }
 
 test "Acme column Cut follows B3 file navigation while the tag remains the chord argument" {
