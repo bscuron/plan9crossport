@@ -39,23 +39,34 @@ const Value = struct {
         return num(if (b) 1 else 0);
     }
     fn string(s: Str) Value {
-        var rest = std.mem.trimStart(u8, s, " \t\r\n");
-        const neg = rest.len != 0 and rest[0] == '-';
-        if (neg or (rest.len != 0 and rest[0] == '+')) rest = rest[1..];
-        const end = syntax.numberLength(rest);
-        const v = std.fmt.parseFloat(f64, rest[0..end]) catch 0;
-        return .{ .text = s, .numeric = false, .number = if (neg) -v else v };
+        var v = input(s);
+        v.numeric = false;
+        return v;
     }
     fn input(s: Str) Value {
-        var v = string(s);
-        const trimmed = std.mem.trim(u8, s, " \t\n\r");
-        if (trimmed.len > 0) {
-            if (std.fmt.parseFloat(f64, trimmed)) |n| {
-                v.numeric = true;
-                v.number = n;
-            } else |_| {}
+        // atof consumes a numeric prefix. is_number additionally checks
+        // that strtod consumed all but trailing spaces, tabs and newlines.
+        const body = std.mem.trimStart(u8, s, &std.ascii.whitespace);
+        const neg = body.len != 0 and body[0] == '-';
+        const unsigned = if (neg or (body.len != 0 and body[0] == '+')) body[1..] else body;
+        if (std.ascii.startsWithIgnoreCase(unsigned, "nan")) {
+            return .{ .text = s, .number = std.math.nan(f64), .numeric = std.mem.trimStart(u8, unsigned[3..], " \t\n").len == 0 };
         }
-        return v;
+        if (std.ascii.startsWithIgnoreCase(unsigned, "inf")) {
+            const value = std.math.inf(f64);
+            const tail = if (std.ascii.startsWithIgnoreCase(unsigned, "infinity")) unsigned[8..] else unsigned[3..];
+            return .{ .text = s, .number = if (neg) -value else value, .numeric = neg and std.mem.trimStart(u8, tail, " \t\n").len == 0 };
+        }
+        const token = @import("atof.zig").prefix(body, true);
+        const number = std.fmt.parseFloat(f64, token) catch return .{ .text = s, .numeric = false };
+        var numeric = std.math.isFinite(number) and std.mem.trimStart(u8, body[token.len..], " \t\n").len == 0;
+        if (numeric and @abs(number) < std.math.floatMin(f64)) {
+            // Distinguish zero from underflow of a nonzero significand.
+            const hex = std.ascii.startsWithIgnoreCase(std.mem.trimStart(u8, token, "+-"), "0x");
+            const end = std.mem.findAny(u8, token, if (hex) "pP" else "eE") orelse token.len;
+            numeric = std.mem.findAny(u8, token[0..end], "123456789abcdefABCDEF") == null;
+        }
+        return .{ .text = s, .numeric = numeric, .number = number };
     }
     fn truth(v: Value) bool {
         return if (v.numeric) v.number != 0 else v.text.?.len != 0;
@@ -341,7 +352,20 @@ const Engine = struct {
     }
 
     fn fieldNumber(e: *Engine, node: *Node) anyerror!usize {
-        const value = integer((try e.eval(node.x.?)).number);
+        const ref = try e.operand(node.x.?);
+        const value = integer(try e.numberOf(ref));
+        if (value == 0 and ref != .literal) {
+            const text = try e.textOf(ref);
+            if (!Value.input(text).numeric) {
+                const name = switch (ref) {
+                    .name => |name| name,
+                    .array => |entry| entry.key,
+                    .field => |index| try std.fmt.allocPrint(e.scratch, "{d}", .{index}),
+                    else => if (node.x.?.kind == .string) try std.mem.concat(e.scratch, u8, &.{ text, " " }) else "(null)",
+                };
+                return e.runtimeError(node, "illegal field $({s}), name \"{s}\"", .{ text, name });
+            }
+        }
         if (value < 0) return e.runtimeError(node, "trying to access field {d}", .{value});
         return @intCast(value);
     }
@@ -491,6 +515,31 @@ const Engine = struct {
         };
     }
 
+    // getfval caches the numeric attribute on mutable cells only. Their
+    // original spelling remains available for printing and concatenation.
+    fn numberOf(e: *Engine, ref: Operand) anyerror!f64 {
+        const cell: *Value = switch (ref) {
+            .name => |name| blk: {
+                const owner = e.scope(name);
+                if (owner.arrayLength(name) != null) return e.runtimeErrorAt(e.last_line, "can't read value of {s}; it's an array name.", .{name});
+                break :blk owner.variables.getPtr(name) orelse return 0;
+            },
+            .field => |index| blk: {
+                if (index == 0 and e.record_dirty) try e.rebuild();
+                if (index >= e.fields.items.len) return 0;
+                break :blk &e.fields.items[index];
+            },
+            .array => |entry| try e.arrayCell(entry.name, entry.key),
+            .literal, .temporary => return (try e.valueOf(ref)).number,
+        };
+        if (!cell.numeric) cell.numeric = Value.input(cell.text.?).numeric;
+        return cell.number;
+    }
+
+    fn number(e: *Engine, n: *Node) anyerror!f64 {
+        return e.numberOf(try e.operand(n));
+    }
+
     fn operand(e: *Engine, n: *Node) anyerror!Operand {
         const op = n.text;
         switch (n.kind) {
@@ -505,7 +554,7 @@ const Engine = struct {
             .conditional => return e.operand(if ((try e.eval(n.x.?)).truth()) n.y.? else n.z.?),
             .unary, .postfix => if (eq(op, "++") or eq(op, "--")) {
                 const target = try e.operand(n.x.?);
-                const old = (try e.valueOf(target)).number;
+                const old = try e.numberOf(target);
                 try e.store(target, Value.num(old + @as(f64, if (eq(op, "++")) 1 else -1)));
                 return if (n.kind == .postfix) .{ .temporary = Value.num(old) } else target;
             },
@@ -514,8 +563,7 @@ const Engine = struct {
                 // value only after evaluating the left subscript.
                 const rhs = try e.operand(n.y.?);
                 const target = try e.operand(n.x.?);
-                const y = try e.valueOf(rhs);
-                const result = if (eq(op, "=")) y else try e.arithmetic(n, try e.valueOf(target), y);
+                const result = if (eq(op, "=")) try e.valueOf(rhs) else try e.arithmetic(n, try e.numberOf(target), try e.numberOf(rhs));
                 try e.store(target, result);
                 return target;
             },
@@ -563,9 +611,8 @@ const Engine = struct {
             },
             .call => return e.call(n),
             .unary => {
-                const v = try e.eval(n.x.?);
-                if (eq(op, "!")) return Value.boolean(!v.truth());
-                return Value.num(if (eq(op, "-")) -v.number else v.number);
+                if (eq(op, "!")) return Value.boolean(!(try e.eval(n.x.?)).truth());
+                return Value.num(-try e.number(n.x.?));
             },
             .binary => {},
             else => return error.InvalidExpression,
@@ -576,7 +623,12 @@ const Engine = struct {
             if (eq(op, "concat")) return Value.string(try std.mem.concat(a, u8, &.{ try e.textOf(left), try e.textOf(right) }));
             const x = try e.valueOf(left);
             const y = try e.valueOf(right);
-            const order = if (x.numeric and y.numeric) std.math.order(x.number, y.number) else std.mem.order(u8, try e.textOf(left), try e.textOf(right));
+            const order: std.math.Order = if (x.numeric and y.numeric) blk: {
+                // relop() compares the difference with zero, so an
+                // unordered difference falls through to equality.
+                const diff = x.number - y.number;
+                break :blk if (diff < 0) .lt else if (diff > 0) .gt else .eq;
+            } else std.mem.order(u8, try e.textOf(left), try e.textOf(right));
             return Value.boolean(switch (op[0]) {
                 '=' => order == .eq,
                 '!' => order != .eq,
@@ -590,28 +642,28 @@ const Engine = struct {
             return Value.boolean((try e.array(n.y.?.text)).getPtr(k) != null);
         }
         if (eq(op, "~") or eq(op, "!~")) return Value.boolean((try e.match(try e.string(n.x.?), try e.pattern(n.y.?))) != eq(op, "!~"));
-        const x = try e.eval(n.x.?);
-        if (eq(op, "&&")) return Value.boolean(x.truth() and (try e.eval(n.y.?)).truth());
-        if (eq(op, "||")) return Value.boolean(x.truth() or (try e.eval(n.y.?)).truth());
-        return e.arithmetic(n, x, try e.eval(n.y.?));
+        if (eq(op, "&&")) return Value.boolean((try e.eval(n.x.?)).truth() and (try e.eval(n.y.?)).truth());
+        if (eq(op, "||")) return Value.boolean((try e.eval(n.x.?)).truth() or (try e.eval(n.y.?)).truth());
+        const x = try e.number(n.x.?);
+        return e.arithmetic(n, x, try e.number(n.y.?));
     }
 
-    fn arithmetic(e: *Engine, n: *Node, x: Value, y: Value) !Value {
+    fn arithmetic(e: *Engine, n: *Node, x: f64, y: f64) !Value {
         const op = n.text;
-        if (y.number == 0) {
+        if (y == 0) {
             if (eq(op, "/=")) return e.runtimeError(n, "division by zero in /=", .{});
             if (eq(op, "%=")) return e.runtimeError(n, "division by zero in %=", .{});
             if (eq(op, "/")) return e.runtimeError(n, "division by zero", .{});
             if (eq(op, "%")) return e.runtimeError(n, "division by zero in mod", .{});
         }
         return Value.num(switch (op[0]) {
-            '+' => x.number + y.number,
-            '-' => x.number - y.number,
-            '*' => if (eq(op, "**")) std.math.pow(f64, x.number, y.number) else x.number * y.number,
-            '/' => x.number / y.number,
+            '+' => x + y,
+            '-' => x - y,
+            '*' => if (eq(op, "**")) std.math.pow(f64, x, y) else x * y,
+            '/' => x / y,
             // Both arith() and assign() truncate the rounded quotient.
-            '%' => x.number - y.number * @trunc(x.number / y.number),
-            '^' => std.math.pow(f64, x.number, y.number),
+            '%' => x - y * @trunc(x / y),
+            '^' => std.math.pow(f64, x, y),
             else => return error.InvalidOperator,
         });
     }
@@ -619,20 +671,17 @@ const Engine = struct {
     fn recordBuiltin(e: *Engine, name: Str, args: []const *Node) anyerror!Value {
         // In awk's grammar both a bare builtin and empty parentheses
         // supply the current record. fflush and srand also test for $0.
-        const record_arg = args.len == 0 or (args[0].kind == .field and args[0].x.?.kind == .number and eq(args[0].x.?.text, "0"));
-        const text_arg = oneOf(name, &.{ "length", "tolower", "toupper", "fflush" });
-        const array_len = if (eq(name, "length") and args.len != 0 and args[0].kind == .name) e.scope(args[0].text).arrayLength(args[0].text) else null;
-        const x = if (array_len) |count| Value.count(count) else if (args.len == 0) try e.field(0) else if (text_arg) Value.string(try e.string(args[0])) else try e.eval(args[0]);
-        if (eq(name, "tolower")) return Value.string(try std.ascii.allocLowerString(e.scratch, try e.convert(x)));
-        if (eq(name, "toupper")) return Value.string(try std.ascii.allocUpperString(e.scratch, try e.convert(x)));
+        const ref = if (args.len == 0) Operand{ .field = 0 } else try e.operand(args[0]);
+        if (eq(name, "tolower")) return Value.string(try std.ascii.allocLowerString(e.scratch, try e.textOf(ref)));
+        if (eq(name, "toupper")) return Value.string(try std.ascii.allocUpperString(e.scratch, try e.textOf(ref)));
         if (eq(name, "utf")) {
-            const code = integer(x.number);
+            const code = integer(try e.numberOf(ref));
             if (code <= 0 or code > utf.max) return Value.string("");
             var buf: [4]u8 = undefined;
             const n = utf.runetochar(&buf, @intCast(code));
             return Value.string(try e.scratch.dupe(u8, buf[0..n]));
         }
-        const result = if (array_len != null) x else try e.numericBuiltin(name, args, x, record_arg);
+        const result = try e.numericBuiltin(name, args, ref);
         const used: usize = if (eq(name, "atan2")) 2 else 1;
         if (args.len > used) {
             try e.out.flush();
@@ -642,33 +691,34 @@ const Engine = struct {
         return result;
     }
 
-    fn numericBuiltin(e: *Engine, name: Str, args: []const *Node, x: Value, record_arg: bool) anyerror!Value {
-        if (eq(name, "length")) return Value.count((try e.convert(x)).len);
-        if (eq(name, "int")) return Value.num(@trunc(x.number));
-        if (eq(name, "sqrt")) return Value.num(@sqrt(x.number));
-        if (eq(name, "cos")) return Value.num(@cos(x.number));
-        if (eq(name, "sin")) return Value.num(@sin(x.number));
-        if (eq(name, "log")) return Value.num(@log(x.number));
-        if (eq(name, "exp")) return Value.num(@exp(x.number));
+    fn numericBuiltin(e: *Engine, name: Str, args: []const *Node, ref: Operand) anyerror!Value {
+        const record_arg = ref == .field and ref.field == 0;
+        if (eq(name, "length")) {
+            if (ref == .name) {
+                if (e.scope(ref.name).arrayLength(ref.name)) |count| return Value.count(count);
+            }
+            return Value.count((try e.textOf(ref)).len);
+        }
         if (eq(name, "atan2")) {
             if (args.len < 2) {
                 try e.out.flush();
                 e.diagnostic(e.last_line, "atan2 requires two arguments; returning 1.0", .{});
                 return Value.num(1);
             }
-            return Value.num(std.math.atan2(x.number, (try e.eval(args[1])).number));
+            const y = try e.operand(args[1]);
+            return Value.num(std.math.atan2(try e.numberOf(ref), try e.numberOf(y)));
         }
         if (eq(name, "rand")) {
             e.seed = e.seed *% 6364136223846793005 +% 1;
             return Value.num(@as(f64, @floatFromInt(e.seed >> 11)) / 0x1p53);
         }
         if (eq(name, "srand")) {
-            const seed = if (record_arg) @as(f64, @floatFromInt(Io.Timestamp.now(e.io, .real).toSeconds())) else x.number;
+            const seed = if (record_arg) @as(f64, @floatFromInt(Io.Timestamp.now(e.io, .real).toSeconds())) else try e.numberOf(ref);
             e.seed = @as(u64, @bitCast(integer(seed))) & 0xffffffff;
             return Value.num(seed);
         }
         if (eq(name, "fflush")) {
-            const path = if (record_arg) "" else try e.convert(x);
+            const path = if (record_arg) "" else try e.textOf(ref);
             if (path.len == 0 or eq(path, "/dev/stdout")) {
                 try e.out.flush();
             } else if (!oneOf(path, &.{ "/dev/stdin", "/dev/stderr" }) and !e.streams.isOpen(path)) {
@@ -676,6 +726,13 @@ const Engine = struct {
             }
             return Value.num(0);
         }
+        const x = try e.numberOf(ref);
+        if (eq(name, "int")) return Value.num(@trunc(x));
+        if (eq(name, "sqrt")) return Value.num(@sqrt(x));
+        if (eq(name, "cos")) return Value.num(@cos(x));
+        if (eq(name, "sin")) return Value.num(@sin(x));
+        if (eq(name, "log")) return Value.num(@log(x));
+        if (eq(name, "exp")) return Value.num(@exp(x));
         unreachable;
     }
 
@@ -740,6 +797,17 @@ const Engine = struct {
         if (eq(name, "sprintf")) return Value.string(std.mem.sliceTo(try e.format(args), 0));
         if (args.len == 0) return error.MissingArgument;
         if (eq(name, "sub") or eq(name, "gsub")) return e.substitute(args, eq(name, "gsub"));
+        if (eq(name, "substr")) {
+            if (args.len < 2) return error.MissingArgument;
+            const text = try e.operand(args[0]);
+            const offset = try e.operand(args[1]);
+            const limit = if (args.len > 2) try e.operand(args[2]) else null;
+            const s = try e.textOf(text);
+            if (s.len == 0) return Value.string("");
+            const start = @min(s.len, natural(try e.numberOf(offset)) -| 1);
+            const len = if (limit) |v| @min(s.len - start, natural(try e.numberOf(v))) else s.len - start;
+            return Value.string(s[start..][0..len]);
+        }
         const s = try e.string(args[0]);
         if (eq(name, "close")) {
             e.streams.close(s);
@@ -772,16 +840,11 @@ const Engine = struct {
             try e.set("RLENGTH", Value.num(0));
             return Value.num(0);
         }
-        const y = try e.eval(args[1]);
         if (eq(name, "index")) {
+            const needle = try e.string(args[1]);
             if (s.len == 0) return Value.num(0);
-            const pos = std.mem.find(u8, s, try e.convert(y)) orelse return Value.num(0);
+            const pos = std.mem.find(u8, s, needle) orelse return Value.num(0);
             return Value.count(1 + pos);
-        }
-        if (eq(name, "substr")) {
-            const start = @min(s.len, natural(y.number) -| 1);
-            const len = if (args.len > 2) @min(s.len - start, natural((try e.eval(args[2])).number)) else s.len - start;
-            return Value.string(s[start..][0..len]);
         }
         return error.UnknownFunction;
     }
@@ -866,7 +929,7 @@ const Engine = struct {
         if (i.* < fmt.len and fmt[i.*] == '*') {
             if (j.* >= args.len) return e.runtimeErrorAt(e.last_line, "not enough args in printf({s})", .{fmt});
             i.* += 1;
-            const n = integer((try e.eval(args[j.*])).number);
+            const n = integer(try e.number(args[j.*]));
             j.* += 1;
             return std.math.cast(i31, n) orelse error.InvalidFormat;
         }
@@ -943,7 +1006,7 @@ const Engine = struct {
                 try fieldText(out, f, "", if (explicit) value[0..@min(value.len, f.precision)] else value, 0);
                 continue;
             }
-            const v = try e.eval(arg);
+            const v = if (std.mem.findScalar(u8, "diouxXfgGeE", f.verb) != null) Value.num(try e.number(arg)) else try e.eval(arg);
             switch (f.verb) {
                 'c' => {
                     // The reference passes a single byte to C printf, even
@@ -1050,7 +1113,7 @@ const Engine = struct {
                     return .returned;
                 }
                 if (eq(s, "exit")) {
-                    if (n.args.len > 0) e.status = @truncate(@as(u64, @bitCast(integer((try e.eval(n.args[0])).number))));
+                    if (n.args.len > 0) e.status = @truncate(@as(u64, @bitCast(integer(try e.number(n.args[0])))));
                     return .stop;
                 }
                 if (eq(s, "print") or eq(s, "printf")) {
