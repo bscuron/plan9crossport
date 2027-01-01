@@ -3332,7 +3332,7 @@ const View = struct {
     typed: ?struct { id: u32, generation: u64, tag: bool, header: ?usize, anchor: usize, caret: usize, len: usize, cache_start: usize } = null,
     focus: u32 = 1,
     scroll_hold: ?ScrollHold = null,
-    selection_scroll: ?struct { id: u32, generation: u64, lines: i32, due: i64 } = null,
+    selection_scroll: ?struct { id: u32, in_tag: bool, generation: u64, lines: i32, due: i64 } = null,
     anchor: ?usize = null,
     sweep: ?Sweep = null,
     sweep_press: ?XWindow.Mouse = null,
@@ -4126,6 +4126,7 @@ const View = struct {
             const at = advance(commands, w.tag_origin, offset);
             if (v.buttons & 1 != 0) {
                 v.cursor = at;
+                if (v.tagging) v.selectionEdge(w, &f, point, true);
                 if (!v.tagging) {
                     w.typing_name = null;
                     v.tag_anchor = at;
@@ -6111,19 +6112,25 @@ const View = struct {
     }
     // File tags use their own frame and insertion point. Unlike bodies,
     // textshow does not move a tag to the start or end of its file.
-    fn scrollTag(v: *View, w: *Window, k: u32) !void {
+    fn tagFrame(v: *View, w: *Window) !Frame {
         var rect = v.area(w.column, .file, w);
         rect.min.x = @min(rect.max.x, rect.min.x + v.text_gutter);
         var f = try Frame.init(v.host.a, v.font, rect);
-        defer f.deinit();
+        errdefer f.deinit();
         f.maxtab = v.host.tabs[0];
+        try f.insert(0, w.tag.items[w.tag_origin..]);
+        return f;
+    }
+    fn scrollTag(v: *View, w: *Window, k: u32) !void {
+        var f = try v.tagFrame(w);
+        defer f.deinit();
+        const rect = f.r;
         const text = w.tag.items;
         const org = w.tag_origin;
         const lines = 2 * f.maxlines / 3;
         switch (k) {
             0xf00f => w.tag_origin = backLines(text, org, lines),
             0xf013 => {
-                try f.insert(0, text[org..]);
                 const y = rect.min.y + @as(i32, @intCast(lines)) * v.font.height;
                 w.tag_origin = advance(text, org, f.charOfPoint(draw.Pt(rect.min.x, y)));
             },
@@ -6131,7 +6138,6 @@ const View = struct {
                 w.tag_origin = backLines(text, w.tag_last_input, 1);
             },
             0xf018 => {
-                try f.insert(0, text[org..]);
                 if (w.tag_last_input > advance(text, org, f.count()))
                     w.tag_origin = backLines(text, w.tag_last_input, 1);
             },
@@ -6392,7 +6398,7 @@ const View = struct {
     }
     // libframe scrolls immediately when a selection crosses the edge
     // and calls framescroll(0) to pace each subsequent step at 100 ms.
-    fn selectionEdge(v: *View, w: *Window, f: *const Frame, m: XWindow.Mouse) void {
+    fn selectionEdge(v: *View, w: *Window, f: *const Frame, m: draw.Point, in_tag: bool) void {
         const pt = draw.Pt(m.x, std.math.clamp(m.y, v.target.r.min.y, v.target.r.max.y - 1));
         const lines = f.scrollLines(pt);
         if (lines == 0 or v.buttons != 1 or v.chord) {
@@ -6401,28 +6407,44 @@ const View = struct {
         }
         // scrsleep(100) wakes on mouse input as well as timeout. Each
         // motion past the edge triggers another step, even on the same side.
-        v.selection_scroll = .{ .id = w.id, .generation = w.doc.generation, .lines = lines, .due = 0 };
+        v.selection_scroll = .{ .id = w.id, .in_tag = in_tag, .generation = Sweep.version(w, in_tag), .lines = lines, .due = 0 };
     }
     fn repeatSelection(v: *View, now: i64) !bool {
         var held = v.selection_scroll.?;
         if (now < held.due) return false;
         v.selection_scroll = null;
         const w = v.host.get(held.id) orelse return false;
-        const anchor = v.anchor orelse return false;
-        if (v.focus != held.id or w.doc.generation != held.generation or v.buttons != 1 or v.chord) return false;
+        const point = v.pointer orelse return false;
+        const in_tag = held.in_tag;
+        if (v.focus != held.id or v.tagging != in_tag or v.header != null or v.buttons != 1 or v.chord or
+            Sweep.version(w, in_tag) != held.generation) return false;
+        const anchor = if (in_tag) v.tag_anchor else v.anchor orelse return false;
         const down = held.lines > 0;
-        const text = w.doc.body.items;
+        const text = if (in_tag) w.tag.items else w.doc.body.items;
+        const dot = if (in_tag) &w.tag_dot else &w.dot;
+        const origin = if (in_tag) &w.tag_origin else &w.origin;
         // A selection anchored at EOF still ends there after scrolling
         // upward. Check the moving endpoint before stopping on reversal.
-        const endpoint = if (anchor == w.dot.end) w.dot.start else w.dot.end;
+        const endpoint = if (anchor == dot.end) dot.start else dot.end;
         if (down and endpoint == text.len) return false;
-        const before = w.origin;
-        if (down) try v.scroll(w, true, @abs(held.lines)) else w.origin = backLines(text, w.origin, @abs(held.lines));
-        if (w.origin == before) return false;
-        var f = try v.bodyFrame(w, v.bodyArea(@min(w.column, v.visible() - 1), w));
+        const before = origin.*;
+        if (!down) {
+            origin.* = backLines(text, before, @abs(held.lines));
+        } else if (in_tag) {
+            var f = try v.tagFrame(w);
+            defer f.deinit();
+            const y = f.r.min.y + @min(held.lines, @as(i32, @intCast(f.maxlines))) * v.font.height;
+            origin.* = advance(text, before, f.charOfPoint(draw.Pt(f.r.min.x, y)));
+        } else try v.scroll(w, true, @abs(held.lines));
+        if (origin.* == before) return false;
+        var f = if (in_tag) try v.tagFrame(w) else try v.bodyFrame(w, v.bodyArea(@min(w.column, v.visible() - 1), w));
         defer f.deinit();
-        const pos = advance(text, w.origin, selectionPoint(&f, v.pointer orelse return false));
-        w.dot = .{ .start = @min(anchor, pos), .end = @max(anchor, pos) };
+        const pos = advance(text, origin.*, selectionPoint(&f, point));
+        dot.* = .{ .start = @min(anchor, pos), .end = @max(anchor, pos) };
+        if (in_tag) {
+            v.cursor = pos;
+            w.keep_tag_height = w.tag_height != 0;
+        }
         held.due = now + 100;
         v.selection_scroll = held;
         return true;
@@ -7913,7 +7935,7 @@ const View = struct {
                     return;
                 }
             }
-            if (v.anchor != null) v.selectionEdge(w, &f, m);
+            if (v.anchor != null) v.selectionEdge(w, &f, draw.Pt(m.x, m.y), false);
             const anchor = @min(text.len, v.anchor orelse pos);
             v.anchor = anchor;
             w.dot = .{ .start = @min(anchor, pos), .end = @max(anchor, pos) };
@@ -12166,6 +12188,53 @@ test "Acme short sweeps crossing a character boundary collapse only below the cl
             try t.expectEqualStrings(if (dt < 2 and dx < 4) "word" else "w", event.target().text.bytes());
         }
     }
+}
+
+test "Acme file tag drags scroll collapsed commands before a cut chord" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    defer v.clip.deinit(a);
+    const prefix = w.tag.items.len;
+    try v.paint();
+    try w.write(&h, .tag, "first\nsecond\nλast");
+    w.tag_expanded = false;
+    try v.paint();
+    const x = v.text_gutter + try font.stringWidth(w.tag.items[0..prefix]) + 1;
+    const rect = v.area(0, .file, w);
+    try v.mouse(.{ .buttons = 1, .x = x, .y = rect.min.y + 2, .time = 1 });
+    try v.mouse(.{ .buttons = 1, .x = x, .y = rect.max.y + 2, .time = 2 });
+    try t.expect(try v.repeatScroll(10));
+    try t.expectEqualStrings("second\nλast", w.tag.items[w.tag_origin..]);
+    try t.expect(!try v.repeatScroll(109));
+    try t.expect(try v.repeatScroll(110));
+    try t.expectEqualStrings("first\nsecond\nλast", w.tag.items[w.tag_dot.start..w.tag_dot.end]);
+    try v.mouse(.{ .buttons = 1, .x = v.text_gutter, .y = rect.min.y - 1, .time = 3 });
+    try t.expect(try v.repeatScroll(111));
+    try t.expectEqualStrings("first\n", w.tag.items[w.tag_dot.start..w.tag_dot.end]);
+    try v.mouse(.{ .buttons = 1, .x = x, .y = rect.max.y + 2, .time = 4 });
+    try t.expect(try v.repeatScroll(112));
+    for ([_]u32{ 3, 1, 0 }) |buttons| try v.mouse(.{ .buttons = buttons, .x = x, .y = rect.max.y + 2, .time = 5 });
+    try t.expectEqualStrings("first\nsecond\nλast", try v.clip.read(a));
+    try t.expectEqual(prefix, w.tag.items.len);
+    try t.expect(v.selection_scroll == null);
+    try t.expectEqualStrings("", w.doc.body.items);
+
+    try w.write(&h, .tag, "alpha\nbeta\ngamma");
+    try v.paint();
+    try v.mouse(.{ .buttons = 1, .x = x, .y = rect.min.y + 2, .time = 1000 });
+    try v.mouse(.{ .buttons = 1, .x = x, .y = rect.max.y + 2, .time = 1001 });
+    try t.expect(v.selection_scroll != null);
+    try w.control(&h, "cleartag");
+    try t.expect(!try v.repeatScroll(1002));
+    try t.expect(v.selection_scroll == null);
 }
 
 test "Acme selection scroll wakes on motion over either end of the scrollbar" {
