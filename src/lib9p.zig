@@ -85,6 +85,52 @@ test "distinguish clean EOF from truncated frame and enforce size" {
     try t.expectError(error.InvalidLength, receive(&r, &buf));
 }
 
+/// lib9p dispatch for synthetic files with OREAD-only open callbacks and
+/// no create, write or wstat handlers. Check after the fid lookup. Remove
+/// still goes through the server so it can release the fid before replying.
+pub const ReadOnlyFid = struct {
+    opened: bool = false,
+    dir: DirReader = .{},
+
+    pub fn check(f: *ReadOnlyFid, t: *const Msg, directory: bool) ?[]const u8 {
+        const botch = "9P protocol botch";
+        switch (t.kind) {
+            .Twalk => {
+                if (f.opened) return "cannot clone open fid";
+                if (t.nwalk != 0 and !directory) return "walk in non-directory";
+            },
+            .Topen => {
+                if (f.opened) return botch;
+                if (directory and t.mode & ~@as(u8, 64) != 0) return "is a directory";
+                if (t.mode != 0) return "permission denied";
+                f.opened = true;
+                f.dir = .{};
+            },
+            .Tcreate => {
+                if (f.opened) return botch;
+                return if (directory) "create prohibited" else "create in non-directory";
+            },
+            .Tread => {
+                // The C server accepts OEXEC reads, including omode -1 & 3.
+                if (t.count > std.math.maxInt(i32)) return botch;
+                if (t.offset > std.math.maxInt(i64)) return "bad offset";
+                if (directory and t.offset != 0 and t.offset != f.dir.offset) return "bad offset";
+            },
+            .Twrite => {
+                if (t.offset > std.math.maxInt(i64)) return botch;
+                return if (f.opened) "write on fid with open mode 0x0" else "write on fid with open mode 0xffffffff";
+            },
+            .Twstat => return "wstat prohibited",
+            else => {},
+        }
+        return null;
+    }
+
+    pub fn readCount(count: u32, msize: u32) u32 {
+        return @min(count, msize -| 24);
+    }
+};
+
 /// Per-open-directory position. A read at offset zero rewinds. A short
 /// buffer never advances over an entry or splits a stat record.
 pub const DirReader = struct {
@@ -96,8 +142,9 @@ pub const DirReader = struct {
         var used: usize = 0;
         while (used < buf.len) {
             const entry = generate(context, d.index) orelse break;
-            const data = entry.encode(buf[used..]) catch break;
-            used += data.len;
+            const size = try entry.convD2M(buf[used..]);
+            if (size <= 2) break;
+            used += size;
             d.index += 1;
         }
         d.offset += used;

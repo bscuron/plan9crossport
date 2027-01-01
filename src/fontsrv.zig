@@ -231,7 +231,7 @@ const Host = struct {
 };
 const Fid = struct {
     path: Path = .{},
-    dir: ?lib.DirReader = null,
+    state: lib.ReadOnlyFid = .{},
     data: ?[]u8 = null,
     fn release(f: Fid, a: Alloc) void {
         if (f.data) |d| a.free(d);
@@ -271,9 +271,10 @@ const Session = struct {
             else => {},
         }
         const f = s.fids.getPtr(t.fid) orelse return failure("unknown fid");
+        if (f.state.check(t, f.path.isDir())) |reason| return failure(reason);
         switch (t.kind) {
             .Twalk => {
-                if (f.dir != null) return failure("walk of open file");
+                if (t.fid == t.newfid and t.nwalk == 0) return .{ .kind = .Rwalk };
                 if (t.newfid != t.fid and s.fids.contains(t.newfid)) return failure("duplicate fid");
                 var r = Msg{ .kind = .Rwalk };
                 var path = f.path;
@@ -290,16 +291,13 @@ const Session = struct {
                 return .{ .kind = .Rstat, .stat = try f.path.stat(faces, &name).encode(&s.buf) };
             },
             .Topen => {
-                if (t.mode != 0 or f.dir != null) return failure("permission denied");
-                f.dir = .{};
                 return .{ .kind = .Ropen, .qid = f.path.qid() };
             },
             .Tread => {
-                if (f.dir == null) return failure("permission denied");
-                const count = @min(t.count, s.limit - 11);
+                const count = lib.ReadOnlyFid.readCount(t.count, s.limit);
                 if (f.path.isDir()) {
                     var listing = Directory{ .path = f.path, .faces = faces };
-                    return .{ .kind = .Rread, .data = f.dir.?.read(t.offset, s.buf[0..count], &listing, Directory.next) catch return failure("bad offset") };
+                    return .{ .kind = .Rread, .data = f.state.dir.read(t.offset, s.buf[0..count], &listing, Directory.next) catch return failure("bad offset") };
                 }
                 if (f.data == null) {
                     var w = Io.Writer.Allocating.init(a);
@@ -314,7 +312,7 @@ const Session = struct {
             .Tclunk, .Tremove => {
                 f.release(a);
                 _ = s.fids.remove(t.fid);
-                return if (t.kind == .Tclunk) .{ .kind = .Rclunk } else failure("permission denied");
+                return if (t.kind == .Tclunk) .{ .kind = .Rclunk } else failure("remove prohibited");
             },
             else => return failure("permission denied"),
         }
@@ -473,4 +471,25 @@ test "moving a generated font preserves its allocator across lazy compose glyph 
     initial = undefined;
     defer moved.deinit();
     for ([_]u21{ 'a', 'é', '↔', 'λ' }) |ch| try t.expect(try moved.glyph(ch) != null);
+}
+
+test "fontsrv limits reads to msize minus IOHDRSZ and checks walks on regular files" {
+    const t = std.testing;
+    var h = Host{ .io = t.io, .a = t.allocator, .faces = &.{} };
+    var s = Session{ .h = &h, .limit = 128 };
+    defer s.reset();
+    try s.fids.put(t.allocator, 1, .{ .path = .{ .kind = .descriptor } });
+    const bytes = try t.allocator.alloc(u8, 120);
+    @memset(bytes, 'x');
+    s.fids.getPtr(1).?.data = bytes;
+    const read = Msg{ .kind = .Tread, .fid = 1, .count = 1000 };
+    try t.expectEqual(104, (try s.dispatch(&read, t.io)).data.len);
+    var walk = Msg{ .kind = .Twalk, .fid = 1, .newfid = 1 };
+    try t.expectEqual(.Rwalk, (try s.dispatch(&walk, t.io)).kind);
+    walk.nwalk = 1;
+    walk.names[0] = "..";
+    try t.expectEqualStrings("walk in non-directory", (try s.dispatch(&walk, t.io)).ename);
+    try t.expectEqual(.Ropen, (try s.dispatch(&.{ .kind = .Topen, .fid = 1 }, t.io)).kind);
+    try t.expectEqual(104, (try s.dispatch(&read, t.io)).data.len);
+    try t.expectEqualStrings("cannot clone open fid", (try s.dispatch(&walk, t.io)).ename);
 }
