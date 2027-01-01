@@ -367,3 +367,13 @@ Set both selections to `#6,#8` again and insert `Ω` at `#8` in the
 second window. The first window now selects `Ωa` and the second
 selects `ΩaΩ`. Only the writer advances an endpoint exactly at the
 insertion, including endpoints brought there by a deletion.
+
+Starting with a fresh copy of the same file and a Zerox, send `name`
+with the current filename to the second window. Read both tags after
+each of `addr=dot`, `limit=addr` and `dot=addr`. Only the last command
+publishes Put, in both tags. Each keeps its own commands after the bar.
+
+In a fresh pair, write `#7,#13` to the first address and replace
+`#9,$` with `X` in the second. Sending `dot=addr` to the first clamps
+the end of its selection. Its `rdsel` and subsequent `addr=dot` plus
+`xdata` return `bcX`. The second selection remains empty.
