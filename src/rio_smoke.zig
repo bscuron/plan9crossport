@@ -424,6 +424,28 @@ fn screenSized(init: std.process.Init, host: HWND, pid: u32, client: HWND) !void
     std.debug.print("screen-sized client reshape and corner pull passed\n", .{});
 }
 
+extern "user32" fn GetDC(?HWND) callconv(.winapi) ?win.HDC;
+extern "user32" fn ReleaseDC(?HWND, win.HDC) callconv(.winapi) i32;
+extern "gdi32" fn GetPixel(win.HDC, i32, i32) callconv(.winapi) u32;
+
+// The last hidden row begins with 255 spaces. Only its tail has ink.
+fn expectTitleTail(box: Rect) !void {
+    const row = @divExact(box.bottom - box.top - 4, 6);
+    for (0..20) |_| {
+        Sleep(25);
+        const dc = GetDC(null) orelse return error.NoMenuDC;
+        defer _ = ReleaseDC(null, dc);
+        var y = box.bottom - 2 - row;
+        while (y < box.bottom - 2) : (y += 1) {
+            var x = box.right - 50;
+            while (x < box.right - 6) : (x += 1) {
+                if (GetPixel(dc, x, y) == 0) return;
+            }
+        }
+    }
+    return error.HiddenTitleClipped;
+}
+
 fn hiddenLabelWidth(host: HWND, pid: u32, client: HWND, title: Wide) !i32 {
     var rc: usize = 0;
     if (SendMessageTimeoutW(client, 0xc, 0, @bitCast(@intFromPtr(title)), 2, 3000, &rc) == 0 or rc == 0) return error.RenameFailed;
@@ -431,6 +453,7 @@ fn hiddenLabelWidth(host: HWND, pid: u32, client: HWND, title: Wide) !i32 {
     const popup = try waitForWindow(pid, wide("Plan9RioMenu"));
     var rect: Rect = undefined;
     if (GetWindowRect(popup, &rect) == 0) return error.MenuMissing;
+    if (title[0] == ' ') try expectTitleTail(rect);
     try menuMouse(host, 0x205, 0, 10);
     return rect.right - rect.left;
 }
@@ -581,6 +604,25 @@ pub fn main(init: std.process.Init) !void {
     const manager_pid = GetProcessId(rio.id.?);
     const short = try hiddenLabelWidth(w, manager_pid, second, wide("x:discard this part"));
     const empty = try hiddenLabelWidth(w, manager_pid, second, wide(":discard this part"));
+    const fallback = try hiddenLabelWidth(w, manager_pid, second, wide(""));
+    if (fallback != 8 + 9 * client_class.len) return error.HiddenClassFallback;
+    const work = try @import("winmonitors.zig").Survey.read(a, true);
+    var host_box: Rect = undefined;
+    if (GetWindowRect(w, &host_box) == 0) return error.LostClient;
+    var available = host_box.right - host_box.left;
+    for (work.areas.items) |area| {
+        if (area.contains(host_box.left + 210, host_box.top + 220)) available = area.right - area.left;
+    }
+    const long: [450:0]u16 = @splat('n');
+    if (try hiddenLabelWidth(w, manager_pid, second, &long) != @min(available, 8 + 400 * 9)) return error.HiddenTitleLimit;
+    var tail: [275:0]u16 = @splat(' ');
+    @memset(tail[255..], 'W');
+    if (try hiddenLabelWidth(w, manager_pid, second, &tail) != @min(available, 8 + 275 * 9)) return error.HiddenTitleTail;
+    var pair: [420:0]u16 = @splat('n');
+    @memcpy(pair[399..401], wide("🪟"));
+    const paired = try hiddenLabelWidth(w, manager_pid, second, &pair);
+    pair[401] = 0;
+    if (paired != @min(available, 8 + 401 * 9) or paired != try hiddenLabelWidth(w, manager_pid, second, &pair)) return error.HiddenSurrogateBoundary;
     const renamed = try hiddenLabelWidth(w, manager_pid, second, title);
     if (short != empty or renamed <= short) return error.HiddenLabel;
     std.debug.print("hidden window renames passed\n", .{});
