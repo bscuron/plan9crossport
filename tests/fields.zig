@@ -383,3 +383,61 @@ test "lib9 GMT, local wall time, date strings and reverse conversions" {
         try t.expectEqualStrings(std.mem.span(p9ctime(stamp)), cal.ctime(t.io, path, &buf, stamp));
     }
 }
+
+test "lib9 format flags, width and precision over typed arguments" {
+    var want: [512]u8 = undefined;
+    var got: [512]u8 = undefined;
+    for ([_][:0]const u8{ "%d", "%ud", "%08ux", "%#08ux", "%#o", "%#X", "%+8.3d", "%-12d", "% b", "%,d", "%'ux", "%'016ub", "%.0d", "%#.0o", "%hhd", "%uhd", "%+ud" }) |spec| {
+        for ([_]i32{ 0, 1, -1, 12, 255, -12345, 123456789, 2147483647, -2147483648 }) |value| {
+            const n = snprint(&want, want.len, spec, value);
+            var w = std.Io.Writer.fixed(&got);
+            try p9.format.fmtprint(&w, spec, &.{.{ .int = value }});
+            errdefer std.debug.print("spec {s} value {d}\n", .{ spec, value });
+            try t.expectEqualStrings(want[0..@intCast(n)], w.buffered());
+        }
+    }
+    for ([_][:0]const u8{ "%.2f", "%+.3f", "%9.4g", "%#.6G", "%-12.5e", "%012.3E" }) |spec| {
+        for ([_]f64{ 0.0, -3.125, 1.0, 123456.789, 0.0000125 }) |value| {
+            const n = snprint(&want, want.len, spec, value);
+            var w = std.Io.Writer.fixed(&got);
+            try p9.format.fmtprint(&w, spec, &.{.{ .float = value }});
+            errdefer std.debug.print("spec {s} value {d}\n", .{ spec, value });
+            try t.expectEqualStrings(want[0..@intCast(n)], w.buffered());
+        }
+    }
+    const mixed = "%*.*s %% %C %llud %#llux";
+    const n = snprint(&want, want.len, mixed, @as(c_int, -8), @as(c_int, 2), "λab".ptr, @as(c_int, 'λ'), @as(u64, 0xffffffffffffffff), @as(u64, 0xabcd0000ef));
+    var w = std.Io.Writer.fixed(&got);
+    try p9.format.fmtprint(&w, mixed, &.{ .{ .int = -8 }, .{ .int = 2 }, .{ .str = "λab" }, .{ .int = 'λ' }, .{ .uint = 0xffffffffffffffff }, .{ .uint = 0xabcd0000ef } });
+    try t.expectEqualStrings(want[0..@intCast(n)], w.buffered());
+}
+
+extern fn Binit(*anyopaque, c_int, c_int) c_int;
+extern fn Bprint(*anyopaque, Cstr, ...) c_int;
+extern fn Bbuffered(*anyopaque) c_int;
+extern fn Bterm(*anyopaque) c_int;
+test "libbio Bprint boundaries, including split runes" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for (8186..8195) |width| {
+        const original = try tmp.dir.createFile(t.io, "c", .{ .read = true });
+        defer original.close(t.io);
+        const port = try tmp.dir.createFile(t.io, "zig", .{ .read = true });
+        defer port.close(t.io);
+        var bio: [9216]u8 align(16) = undefined;
+        var w = p9.bio.Writer{ .io = t.io, .file = port };
+        {
+            try t.expectEqual(0, Binit(&bio, original.handle, 1));
+            defer _ = Bterm(&bio);
+            const fmt = "%*s%s %C %02d";
+            const n = Bprint(&bio, fmt, @as(c_int, @intCast(width)), "".ptr, "🐈".ptr, @as(c_int, 'λ'), @as(c_int, 3));
+            const written = try w.print(fmt, &.{ .{ .uint = width }, .{ .str = "" }, .{ .str = "🐈" }, .{ .int = 'λ' }, .{ .int = 3 } });
+            try t.expectEqual(@as(usize, @intCast(n)), written);
+            try t.expectEqual(@as(usize, @intCast(Bbuffered(&bio))), w.buffered());
+        }
+        try w.flush();
+        var a: [8300]u8 = undefined;
+        var b: [8300]u8 = undefined;
+        try t.expectEqualStrings(a[0..try original.readPositionalAll(t.io, &a, 0)], b[0..try port.readPositionalAll(t.io, &b, 0)]);
+    }
+}

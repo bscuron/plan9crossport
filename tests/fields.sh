@@ -7,4 +7,4 @@ tmp=$(mktemp -d)
 trap 'rm -f "$tmp/lib9.a"; rmdir "$tmp"' EXIT
 cp "$lib/lib9.a" "$tmp/lib9.a"
 ar d "$tmp/lib9.a" main.o
-zig test -lc "$tmp/lib9.a" --dep plan9 -Mroot=tests/fields.zig -Mplan9=src/plan9.zig
+zig test -lc "$lib/libbio.a" "$tmp/lib9.a" --dep plan9 -Mroot=tests/fields.zig -Mplan9=src/plan9.zig

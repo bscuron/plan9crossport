@@ -278,6 +278,48 @@ pub const Writer = struct {
         }
     }
 
+    /// Bprint and Bvprint take a typed argument slice in place of C varargs.
+    pub fn print(w: *Writer, format: []const u8, args: []const @import("format.zig").Arg) !usize {
+        if (!w.active) return error.Inactive;
+        const start = w.offset().?;
+        var adapter = FormatWriter{ .bio = w, .out = .{ .vtable = &.{ .drain = FormatWriter.drain }, .buffer = &w.buffer, .end = w.used } };
+        defer w.used = adapter.out.end;
+        try @import("format.zig").fmtprint(&adapter.out, format, args);
+        return @intCast(w.committed + adapter.out.end - start);
+    }
+    pub const vprint = print;
+
+    const FormatWriter = struct {
+        bio: *Writer,
+        out: Io.Writer,
+
+        fn drain(out: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+            const adapter: *FormatWriter = @fieldParentPtr("out", out);
+            const w = adapter.bio;
+            var written: usize = 0;
+            for (data, 0..) |chunk, i| {
+                const times = if (i == data.len - 1) splat else 1;
+                for (0..times) |_| {
+                    var n = @min(chunk.len, out.buffer.len - out.end);
+                    // A formatted rune is emitted as one unit. Bwrite, by
+                    // contrast, may split a multibyte sequence at the edge.
+                    while (n > 0 and n < chunk.len and chunk[n] & 0xc0 == 0x80) n -= 1;
+                    if (n == 0 and out.end == 0) n = @min(chunk.len, out.buffer.len);
+                    @memcpy(out.buffer[out.end..][0..n], chunk[0..n]);
+                    out.end += n;
+                    written += n;
+                    if (n < chunk.len) {
+                        w.used = out.end;
+                        w.flush() catch return error.WriteFailed;
+                        out.end = 0;
+                        return written;
+                    }
+                }
+            }
+            return written;
+        }
+    };
+
     pub fn putc(w: *Writer, c: u8) !void {
         try w.write(&.{c});
     }
@@ -380,4 +422,25 @@ test "file-backed Bio seeks, owns open files and borrows initialized files" {
     borrowed.init(t.io, file);
     borrowed.term();
     try t.expectEqual(11, (try file.stat(t.io)).size);
+}
+
+test "Bprint returns formatted bytes and flushes before an incomplete rune" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "output", .{ .read = true });
+    defer file.close(t.io);
+    var w = Writer{ .io = t.io, .file = file };
+    const fill: [buffer_size - 1]u8 = @splat('x');
+    try w.write(&fill);
+    try t.expectEqual(7, try w.print("%s:%04d", &.{ .{ .str = "λ" }, .{ .int = 42 } }));
+    try t.expectEqual(7, w.buffered());
+    try t.expectEqual(fill.len, (try file.stat(t.io)).size);
+    const large: [2 * buffer_size]u8 = @splat('z');
+    try t.expectEqual(large.len, try w.vprint("%s", &.{.{ .str = &large }}));
+    try t.expectEqual(7, w.buffered());
+    try w.flush();
+    var check: [7]u8 = undefined;
+    try t.expectEqual(7, try file.readPositionalAll(t.io, &check, fill.len));
+    try t.expectEqualStrings("λ:0042", &check);
 }
