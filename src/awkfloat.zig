@@ -132,6 +132,23 @@ fn readBack(digits: u64, exponent: i32) !f64 {
     return std.fmt.parseFloat(f64, text);
 }
 
+// xdtoa adjusts a fixed-width decimal digit string. Carry and borrow
+// change its stored exponent in the directions used by lib9/fltfmt.c,
+// even where that gives a surprising result near a power of ten.
+fn adjust(digits: *u64, exponent: *i32, up: bool) void {
+    const first = 10_000_000_000_000_000;
+    const last = 10 * first - 1;
+    if (up) {
+        if (digits.* == last) {
+            digits.* = first;
+            exponent.* -= 1;
+        } else digits.* += 1;
+    } else if (digits.* == first) {
+        digits.* = last;
+        exponent.* += 1;
+    } else digits.* -= 1;
+}
+
 fn plan9(value: f64) !Decimal {
     if (value == 0) return .zero();
     var exp: i32 = @intFromFloat(@as(f64, @floatFromInt(std.math.frexp(value).exponent)) * 0.301029995664);
@@ -155,7 +172,7 @@ fn plan9(value: f64) !Decimal {
     for (0..10) |_| {
         const back = try readBack(digits, exp);
         if (back == value) break;
-        if (back < value) digits += 1 else digits -= 1;
+        adjust(&digits, &exp, back < value);
     }
     // Prefer trailing 9s with a possible carry, then trailing 0s.
     for ([_]u64{ 10, 100, 1000 }) |unit| {
@@ -163,7 +180,15 @@ fn plan9(value: f64) !Decimal {
         if (candidate != digits and try readBack(candidate, exp) != value) break;
         digits = candidate;
     }
-    if (digits % 10 == 9 and try readBack(digits + 1, exp) == value) digits += 1;
+    if (digits % 10 == 9) {
+        var next = digits;
+        var next_exp = exp;
+        adjust(&next, &next_exp, true);
+        if (try readBack(next, next_exp) == value) {
+            digits = next;
+            exp = next_exp;
+        }
+    }
     for ([_]u64{ 10, 100, 1000 }) |unit| {
         const candidate = digits - digits % unit;
         if (candidate != digits and try readBack(candidate, exp) != value) break;
