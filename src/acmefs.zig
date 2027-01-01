@@ -3909,6 +3909,8 @@ const View = struct {
                 error.NoAddress => "Edit: command takes no address",
                 error.Address => "Edit: address out of range",
                 error.Order => "Edit: addresses out of order",
+                error.BadAddress => "Edit: bad address syntax",
+                error.DifferentFiles => "Edit: addresses in different files",
                 else => @errorName(err),
             } else @errorName(err);
         };
@@ -8279,6 +8281,27 @@ test "Acme Edit groups accept inline members and discard queued writes on a synt
     for ([_]Str{ "n", "q", "!ignored", "}", "1pfoo", "1cXbadX" }) |cmd| try v.editCommand(w, cmd);
     try t.expectEqualStrings("Edit: unknown command z\nEdit: unknown command n\nEdit: unknown command q\nEdit: unknown command !\nEdit: right brace with no left brace\nEdit: newline expected (saw f)\nEdit: bad delimiter X\n\n", log.doc.body.items);
     try t.expectEqual(0, w.doc.revision);
+}
+
+test "Acme Edit compound ranges associate to the right and semicolons reset dot" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("source");
+    const body = "α\nβ\nγ\nδ\n";
+    try w.doc.body.appendSlice(h.a, body);
+    try v.editCommand(w, "1\n1,2,+1p\n1,2;+1p\n3,1,4p");
+    try t.expectEqualStrings("α\nβ\nα\nβ\nγ\nγ\nδ\n", h.get(h.error_window.?).?.doc.body.items);
+    try t.expectError(error.Order, v.editCommand(w, "1,4,2d"));
+    try t.expectError(error.BadAddress, v.editCommand(w, "1,;3d"));
+    const other = try h.create("other");
+    try other.doc.body.appendSlice(h.a, body);
+    try t.expectError(error.DifferentFiles, v.editCommand(w, "1,\"other\"2d"));
+    try t.expectEqualStrings(body, w.doc.body.items);
+    try v.editCommand(w, "\"other\"2;+1;+1d");
+    try t.expectEqualStrings("α\n", other.doc.body.items);
+    try t.expectEqualStrings(body, w.doc.body.items);
 }
 
 test "Acme Edit move checks the entire destination and copy uses its end" {

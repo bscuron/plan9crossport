@@ -489,21 +489,35 @@ const Editor = struct {
     fn addressFrom(e: *Editor, p: *Parser, dot: Range, quoted_from: ?*Editor) !?Range {
         const left = try e.simple(p, dot);
         if (p.peek() != ',' and p.peek() != ';') return left;
-        const lhs = left orelse if (quoted_from != null) dot else span(0, 0);
-        const relative = p.take() == ';';
-        if (relative) e.dot = lhs;
-        // A comma evaluates its second operand in the original file, while
-        // a semicolon switches to the file selected by the first operand.
-        p.skip();
-        const quoted_right = p.peek() == '"';
-        if (quoted_right) {
-            _ = p.take();
-            const other = try (e.owner orelse return error.Command).fileAddress(p);
-            if (other != e) return error.Order;
-        } else if (!relative and quoted_from != null and quoted_from.? != e) return error.Order;
-        const right = try e.simple(p, if (relative) lhs else dot) orelse if (quoted_right) e.dot else span(e.text.len, e.text.len);
-        if (right.end < lhs.start) return error.Order;
-        return span(lhs.start, right.end);
+        const first = left orelse if (quoted_from != null) dot else span(0, 0);
+        var lhs = first;
+        var base = dot;
+        var base_file = quoted_from orelse e;
+        // Acme compoundaddr associates to the right. Each intermediate
+        // start must precede the final endpoint, not the next operand.
+        var min_end = first.start;
+        while (true) {
+            if (p.take() == ';') {
+                base_file = e;
+                base = lhs;
+                e.dot = lhs;
+            }
+            p.skip();
+            const quoted_right = p.peek() == '"';
+            if (quoted_right) {
+                _ = p.take();
+                const other = try (e.owner orelse return error.Command).fileAddress(p);
+                if (other != e) return if (e.acme_edit) error.DifferentFiles else error.Order;
+            } else if (base_file != e) return if (e.acme_edit) error.DifferentFiles else error.Order;
+            const right = try e.simple(p, if (quoted_right and e.acme_edit) e.dot else base);
+            const more = e.acme_edit and (p.peek() == ',' or p.peek() == ';');
+            if (more and right == null and !quoted_right) return error.BadAddress;
+            lhs = right orelse if (quoted_right) e.dot else span(e.text.len, e.text.len);
+            if (!more) break;
+            min_end = @max(min_end, lhs.start);
+        }
+        if (lhs.end < min_end) return error.Order;
+        return span(first.start, lhs.end);
     }
     fn change(e: *Editor, d: Range, s: Str) !void {
         if (d.start == d.end and s.len == 0) return;
