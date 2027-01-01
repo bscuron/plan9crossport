@@ -1188,24 +1188,43 @@ const Window = struct {
         if (w.origin > where.start) w.origin = where.start;
         if (w.last_input > where.start) w.last_input = where.start + text.len + (w.last_input -| where.end);
     }
+    // xfideventwrite reads each coordinate with strtoul, then stores
+    // it as a uint. The second number can start with a sign or a tab.
+    fn eventPosition(input: *Str) !usize {
+        var rest = std.mem.trimStart(u8, input.*, std.ascii.whitespace[0..]);
+        const negative = rest.len != 0 and rest[0] == '-';
+        if (negative or (rest.len != 0 and rest[0] == '+')) rest = rest[1..];
+        var n: usize = 0;
+        while (n < rest.len and std.ascii.isDigit(rest[n])) n += 1;
+        if (n == 0) return error.BadEvent;
+        const pos = std.fmt.parseInt(u64, rest[0..n], 10) catch return error.BadEvent;
+        input.* = rest[n..];
+        return @as(u32, @truncate(if (negative) 0 -% pos else pos));
+    }
     fn reply(w: *Window, h: *Host, bytes: Str) !void {
         // The service thread only parses replies. Run commands and update
         // the active window on the UI thread, without emitting a second event.
-        var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+        var rest = bytes;
         const saved = h.replies.items.len;
         errdefer h.replies.shrinkRetainingCapacity(saved);
-        while (lines.next()) |line| {
-            if (line.len < 3 or line[0] != 'M' or std.mem.findScalar(u8, "xXlLrR", line[1]) == null) return error.BadEvent;
-            var args = std.mem.tokenizeScalar(u8, line[2..], ' ');
-            const q0 = std.fmt.parseInt(usize, args.next() orelse return error.BadEvent, 10) catch return error.BadEvent;
-            const q1 = std.fmt.parseInt(usize, args.next() orelse return error.BadEvent, 10) catch return error.BadEvent;
-            const text = if (std.ascii.isLower(line[1])) w.tag.items else w.doc.body.items;
-            if (q0 > q1 or q1 > runes(text) or args.next() != null) return error.BadEvent;
+        while (rest.len != 0) {
+            if (rest.len < 2 or std.mem.findScalar(u8, "xXlLrR", rest[1]) == null) return error.BadEvent;
+            const origin = rest[0];
+            const op = rest[1];
+            rest = rest[2..];
+            const q0 = try eventPosition(&rest);
+            const q1 = try eventPosition(&rest);
+            rest = std.mem.trimStart(u8, rest, " ");
+            if (rest.len == 0 or rest[0] != '\n') return error.BadEvent;
+            rest = rest[1..];
+            const text = if (std.ascii.isLower(op)) w.tag.items else w.doc.body.items;
+            if (q0 > q1 or q1 > runes(text)) return error.BadEvent;
             if (h.replies.items.len >= 256) return error.TooManyEvents;
-            try h.replies.append(h.a, .{ .id = w.id, .op = line[1], .q0 = q0, .q1 = q1 });
+            try h.replies.append(h.a, .{ .id = w.id, .origin = origin, .op = op, .q0 = q0, .q1 = q1 });
         }
         // Validate every record before consuming any pending gestures.
         for (h.replies.items[saved..]) |*event| {
+            if (event.origin != 'M') continue;
             const r = Range{ .start = event.q0, .end = event.q1 };
             for (w.delegated.items, 0..) |click, i| {
                 if (click.unread != 0) break;
@@ -1357,7 +1376,7 @@ const Host = struct {
     // One column is laid out at a time under the host lock. Reserve all
     // three work arrays together before publishing a new window.
     layout: std.MultiArrayList(struct { window: *Window, weight: i32, measured: i32 }) = .empty,
-    replies: std.ArrayList(struct { id: u32, op: u8, q0: usize, q1: usize, delegated: ?Window.Delegated = null }) = .empty,
+    replies: std.ArrayList(struct { id: u32, origin: u8, op: u8, q0: usize, q1: usize, delegated: ?Window.Delegated = null }) = .empty,
     mutex: Io.Mutex = .init,
     ready: Io.Condition = .init,
     // The log is a broadcast stream. Each open starts at the current end.
@@ -2403,6 +2422,7 @@ const Session = struct {
                     else => {
                         const w = h.get(n.id) orelse return failure("deleted window");
                         (if (n.kind == .ctl) s.control(f, w, t.data) else w.write(h, n.kind, t.data)) catch |err| return failure(switch (err) {
+                            error.BadEvent => "bad event syntax",
                             error.BadControl => "ill-formed control message",
                             error.NullName => "nulls in file name",
                             error.NullDump => "nulls in dump string",
@@ -4478,11 +4498,11 @@ const View = struct {
     }
     fn replay(v: *View) !void {
         const prior = v.host.event_origin;
-        v.host.event_origin = 'M';
         defer v.host.event_origin = prior;
         const replies = &v.host.replies;
         defer replies.clearRetainingCapacity();
         for (replies.items) |event| {
+            v.host.event_origin = event.origin;
             const w = v.host.get(event.id) orelse continue;
             const text = if (std.ascii.isLower(event.op)) w.tag.items else w.doc.body.items;
             if (event.q1 > runes(text)) continue;
@@ -7678,6 +7698,29 @@ test "Acme preserves carriage returns and inserts LF in a CRLF file" {
     try t.expectEqualStrings("a\r  β", w.doc.body.items);
     try v.paste(w, w.dot, "\n1\r\n2\n");
     try t.expectEqualStrings("a\r\n1\r\n2\n  β", w.doc.body.items);
+}
+
+test "Acme 9P event writes require complete records and decimal rune positions" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("");
+    try w.write(&h, .body, "abcλdef\n");
+    var s = Session{ .h = &h };
+    defer s.reset();
+    try s.fids.put(h.a, 1, .{ .node = .{ .kind = .event, .id = w.id } });
+    _ = try s.dispatch(&.{ .kind = .Topen, .fid = 1, .mode = 1 }, h.io);
+    for ([_]Str{ "ML0 0", "\n", "ML0 0\n\n", "ML0 0_0\n", "ML0 9\n", "ML0 0 1\n", "ML2 1\n" }) |data| {
+        const reply = try s.dispatch(&.{ .kind = .Twrite, .fid = 1, .data = data }, h.io);
+        try t.expectEqualStrings("bad event syntax", reply.ename);
+    }
+    try t.expectEqual(0, h.replies.items.len);
+    const valid = "KL 0\t8 \nML0+0\n";
+    const written = try s.dispatch(&.{ .kind = .Twrite, .fid = 1, .data = valid }, h.io);
+    try t.expectEqual(valid.len, written.count);
+    try t.expectEqual(2, h.replies.items.len);
+    try t.expectEqual('K', h.replies.items[0].origin);
+    try t.expectEqual(8, h.replies.items[0].q1);
 }
 
 test "Acme mouse events expand Unicode commands and replay client replies only once" {
@@ -12162,6 +12205,9 @@ test "Acme delegates B2 once per completed 9P event, accepting either click or e
     try v.replay();
     try t.expectEqual(0, v.entry.items.len);
     _ = try s.read(&fid, &.{ .kind = .Tread, .count = 1024 });
+    try w.write(&h, .event, "KX2 2\n");
+    try v.replay();
+    try t.expectEqual(0, v.entry.items.len);
     for ([_]Str{ "MX2 2\n", "MX0 11\n" }) |line| {
         try w.write(&h, .event, line);
         try v.replay();
