@@ -974,3 +974,14 @@ write. Their callback counts are 3, 104 and 0. The byte after each
 payload is zero. Return empty followed by NUL and a suffix as the
 last error. A 900-byte read request reaches the callback with count
 104 and returns all three bytes of an x, NUL, y binary reply.
+
+### fontsrv local dump through lib9p read callbacks
+
+Include the pinned C fontsrv main.c in a private fixture with the main
+entry point renamed and stub font discovery. Set pflag to 2 and call
+dump on "." with no faces, then with Face0 through Face99. The first
+dump emits nothing. The second emits 791 bytes, including a single
+leading byte 1 followed by all 100 names and directory suffixes.
+Calling dump on Face0/not-a-size/font reports Face0/not-a-size as the
+failed path and emits no marker. The Zig test also compares a packed
+subfont larger than 4096 bytes against the concatenated local reads.

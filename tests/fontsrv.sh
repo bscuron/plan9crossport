@@ -12,6 +12,15 @@ export NAMESPACE="$tmp"
 "$nine" fontsrv -p Fixed/15/font | grep -x "         15          11" >/dev/null
 "$nine" fontsrv -p Fixed/31a/font | grep -x '0x000040 0x00005f x000040.bit' >/dev/null
 if "$nine" fontsrv -p Fixed/31a/x000041.bit 2>/dev/null; then exit 1; fi
+if "$nine" fontsrv -pp Fixed/not-a-size/font > "$tmp/file" 2> "$tmp/error"; then exit 1; fi
+test ! -s "$tmp/file"
+grep -Fx 'Fixed/not-a-size: file not found' "$tmp/error" >/dev/null
+if "$nine" fontsrv -Dp . 2> "$tmp/error"; then exit 1; fi
+printf 'usage: fontsrv [-m mtpt]\nor fontsrv -p path\n' > "$tmp/usage"
+cmp "$tmp/usage" "$tmp/error"
+{ printf '\001'; "$nine" fontsrv -p Fixed/15/font; } > "$tmp/expected"
+"$nine" fontsrv -m unused -pp -- //Fixed/./15/font/. > "$tmp/file"
+cmp "$tmp/expected" "$tmp/file"
 "$nine" fontsrv -s testfont &
 pid=$!
 i=0
