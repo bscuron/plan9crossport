@@ -12,6 +12,28 @@ const Options = struct {
     encoding: html.Encoding = .latin1,
 };
 
+// htmlfmt's baseurl accepts a fixed, case-sensitive set of schemes and
+// a prefix of the authority. The last slash, even in a query, ends the base.
+fn hostByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '@' or c == '-';
+}
+
+fn baseUrl(url: Str) ?Str {
+    const scheme = std.mem.find(u8, url, "://") orelse return null;
+    for ([_]Str{ "http", "https", "ftp", "file", "gopher", "mailto", "news", "nntp", "telnet", "wais", "prospero" }) |name| {
+        if (std.mem.eql(u8, url[0..scheme], name)) break;
+    } else return null;
+    var end = scheme + 3;
+    if (end == url.len or !hostByte(url[end])) return null;
+    while (end < url.len) : (end += 1) {
+        if (hostByte(url[end])) continue;
+        if ((url[end] == '.' or url[end] == ':') and end + 1 < url.len and hostByte(url[end + 1])) continue;
+        break;
+    }
+    const slash = std.mem.findScalarLast(u8, url, '/').?;
+    return url[0..@max(end, slash)];
+}
+
 const List = struct {
     style: Str,
     count: i64,
@@ -167,11 +189,10 @@ const Render = struct {
     }
     fn url(r: *Render, value: Str) !Str {
         const href = try html.decode(r.a, value, r.opts.encoding);
-        const base = r.opts.base;
-        const prefix = std.mem.find(u8, base, "://") orelse return href;
-        if (std.mem.find(u8, href, "://") != null) return href;
-        const end = std.mem.findScalarLast(u8, base, '/') orelse base.len;
-        return std.mem.concat(r.a, u8, &.{ if (end < prefix + 3) base else base[0..end], if (std.mem.startsWith(u8, href, "/")) "" else "/", href });
+        const base = baseUrl(r.opts.base) orelse return href;
+        if (baseUrl(href) != null) return href;
+        const separator: Str = if (base[base.len - 1] == '/' or std.mem.startsWith(u8, href, "/")) "" else "/";
+        return std.mem.concat(r.a, u8, &.{ base, separator, href });
     }
     fn link(r: *Render) !void {
         if (r.anchor) |href| {
@@ -316,8 +337,9 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
                     opts.links = true;
                     opts.base = value;
                 } else if (flag == 'c') opts.encoding = .utf8 else {
-                    opts.width = @import("filesystem.zig").number(value, 10);
-                    if (opts.width == 0) return usage();
+                    const width = @import("strtol.zig").atoi(value);
+                    if (width <= 0) return usage();
+                    opts.width = @intCast(width);
                 }
                 break;
             },
@@ -348,4 +370,14 @@ test "htmlfmt text wrapping, relative links and block boundaries" {
     var r = Render{ .a = arena.allocator(), .out = &w, .opts = .{ .width = 20, .links = true, .base = "https://host/dir/page" } };
     try r.render("<h2>Title</h2><p>Sample <a href='link'>page</a>.</p>");
     try std.testing.expectEqualStrings("Title\n\nSample page\n[https://host/dir/link]\n.\n", w.buffered());
+}
+
+test "htmlfmt uses its legacy URL grammar for links and images" {
+    const t = std.testing;
+    try t.expect(baseUrl("custom://host/dir/file") == null);
+    try t.expect(baseUrl("HTTP://host/") == null);
+    try t.expect(baseUrl("file:///local") == null);
+    try t.expectEqualStrings("https://user@host.name:8080", baseUrl("https://user@host.name:8080?arg").?);
+    try t.expectEqualStrings("ftp://host/a/", baseUrl("ftp://host/a//file").?);
+    try t.expectEqualStrings("news://host", baseUrl("news://host..part").?);
 }
