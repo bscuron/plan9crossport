@@ -370,24 +370,36 @@ const Manager = struct {
             // A resize returns a remapped child from BORDER-1 to BORDER.
             // A move alone leaves it in its original place in the frame.
             if (!same_size) c.client_offset = @intFromBool(c.frame_border);
+            const borderless_move = action == .move and c.outer == null;
+            if (borderless_move) {
+                // move() puts the parent at the outline origin without
+                // moving its borderless child inside the frame.
+                c.client_offset = @as(i32, @intFromBool(c.frame_border)) - drag.border;
+                r.x += drag.border;
+                r.y += drag.border;
+            }
             r.x += c.client_offset;
             r.y += c.client_offset;
             if (drag.original == null and c.outer == null) {
                 // Restore the native border in the same ConfigureWindow.
                 try m.w.request(12, 0, &.{ id, 31, @bitCast(r.x), @bitCast(r.y), @intCast(r.width), @intCast(r.height), @intCast(drag.border) }, "");
-            } else if (!unchanged) try r.configure(m.w, id);
+            } else if (!unchanged or borderless_move) try r.configure(m.w, id);
             try m.focus(id, .raise);
-            if (same_size) try m.sendConfig(id, r, drag.border);
+            if (same_size) try m.sendConfig(id, r, if (borderless_move) 0 else drag.border);
         }
     }
     fn startDrag(m: *Manager, drag: Drag, c: *const Client) !void {
         m.drag = drag;
-        // A client's CWBorderWidth request adds a one-pixel parent
-        // border. C calculates pulls and outlines from inside it.
-        m.drag.?.original.?.x -= c.client_offset;
-        m.drag.?.original.?.y -= c.client_offset;
-        if (c.unset_size & 4 != 0) m.drag.?.original.?.width = 2 * drag.border;
-        if (c.unset_size & 8 != 0) m.drag.?.original.?.height = 2 * drag.border;
+        const r = &m.drag.?.original.?;
+        // sweepdrag uses BORDER even when a screen-sized client
+        // requested a borderless frame. Let X clip the four strips.
+        const frame: i32 = m.frame.thickness;
+        const extra = frame - drag.border;
+        m.drag.?.border = frame;
+        r.x -= c.client_offset + extra;
+        r.y -= c.client_offset + extra;
+        r.width = if (c.unset_size & 4 != 0) 2 * frame else r.width + 2 * extra;
+        r.height = if (c.unset_size & 8 != 0) 2 * frame else r.height + 2 * extra;
         m.drag.?.hints = c.hints;
         try m.drag.?.motion(m.w, drag.from);
         m.target = c.id;
