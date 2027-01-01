@@ -88,7 +88,21 @@ fn listing(w: *Io.Writer, line: Str) !void {
     if (std.mem.endsWith(u8, line, " ")) try w.writeAll("\\n");
 }
 
-const Line = struct { id: usize, text: Str, selected: bool = false };
+const Line = struct {
+    id: usize,
+    text: Str,
+    selected: bool = false,
+
+    // ed stores the global-selection bit in the low bit of a rune
+    // offset. Reading another pending line therefore skips its first rune.
+    fn read(line: Line) Str {
+        if (line.selected) {
+            if (utf.decode(line.text)) |r| return line.text[r.width..];
+        }
+        return line.text;
+    }
+};
+const Undo = struct { before: Line, after: usize };
 const Editor = struct {
     io: Io,
     a: Allocator,
@@ -104,7 +118,7 @@ const Editor = struct {
     marks: [26]usize = @splat(0),
     changed: bool = false,
     re: ?regexp.EditorMatcher = null,
-    previous: ?Line = null,
+    previous: ?Undo = null,
     page: usize = 20,
     browse_mode: u8 = 'p',
     quitting: bool = false,
@@ -120,7 +134,8 @@ const Editor = struct {
         if (first == 0 or first > last or last > e.lines.items.len) return error.Address;
         for (e.lines.items[first - 1 .. last], first..) |line, i| {
             if (mode == 'n') try e.out.print("{d}\t", .{i});
-            if (mode == 'l') try listing(e.out, line.text) else try e.out.writeAll(line.text);
+            if (mode == 'N') try e.out.print("{d}\\t", .{i});
+            if (mode == 'l' or mode == 'N') try listing(e.out, line.read()) else try e.out.writeAll(line.read());
             try e.out.writeByte('\n');
         }
         e.dot = last;
@@ -206,8 +221,8 @@ const Editor = struct {
         const w = if (pipe) e.stdout else &writer.interface;
         var count: usize = 0;
         for (e.lines.items[first -| 1..last]) |line| {
-            try w.print("{s}\n", .{line.text});
-            count += runes(line.text) + 1;
+            try w.print("{s}\n", .{line.read()});
+            count += runes(line.read()) + 1;
         }
         try w.flush();
         if (e.verbose) try e.out.print("{d}\n", .{count});
@@ -227,34 +242,58 @@ const Editor = struct {
     }
 
     fn address(e: *Editor, s: *Str) !?usize {
-        s.* = std.mem.trimStart(u8, s.*, " \t");
         const len = e.lines.items.len;
         var addr = e.dot;
-        if (digits(s)) |n| addr = n else if (take(s, '$')) addr = len else if (take(s, '\'')) {
-            if (s.len == 0 or !std.ascii.isLower(s.*[0])) return error.Address;
-            const id = e.marks[s.*[0] - 'a'];
-            s.* = s.*[1..];
-            for (e.lines.items, 1..) |line, i| {
-                if (line.id == id) {
-                    addr = i;
-                    break;
-                }
-            } else return error.Address;
-        } else if (s.len > 0 and (s.*[0] == '/' or s.*[0] == '?')) {
-            const delim = s.*[0];
-            s.* = s.*[1..];
-            try e.compile(s, if (delim == '/') "/" else "?");
-            for (0..len) |_| {
-                addr = if (delim == '/') if (addr == len) 1 else addr + 1 else if (addr <= 1) len else addr - 1;
-                if (try e.re.?.find(e.lines.items[addr - 1].text, 0) != null) break;
-            } else return error.Address;
-        } else if (!take(s, '.') and (s.len == 0 or std.mem.findScalar(u8, "+-^", s.*[0]) == null)) return null;
+        var given = false;
+        var negative = false;
+        var pending = false;
         while (true) {
             s.* = std.mem.trimStart(u8, s.*, " \t");
-            if (take(s, '+')) addr +|= digits(s) orelse 1 else if (take(s, '-') or take(s, '^')) addr -|= digits(s) orelse 1 else break;
+            if (digits(s)) |n| {
+                if (!given) addr = 0;
+                addr = if (negative) std.math.sub(usize, addr, n) catch return error.Address else addr +| n;
+            } else if (take(s, '$')) {
+                if (given) return error.Address;
+                addr = len;
+            } else if (take(s, '.')) {
+                if (given) return error.Address;
+            } else if (take(s, '\'')) {
+                if (given or s.len == 0 or !std.ascii.isLower(s.*[0])) return error.Address;
+                const id = e.marks[s.*[0] - 'a'];
+                s.* = s.*[1..];
+                for (e.lines.items, 1..) |line, i| {
+                    if (line.id == id) {
+                        addr = i;
+                        break;
+                    }
+                } else return error.Address;
+            } else if (s.len > 0 and (s.*[0] == '/' or s.*[0] == '?')) {
+                const delim = s.*[0];
+                s.* = s.*[1..];
+                try e.compile(s, if (delim == '/') "/" else "?");
+                const back = (delim == '?') != negative;
+                for (0..len) |_| {
+                    addr = if (back) if (addr <= 1) len else addr - 1 else if (addr == len) 1 else addr + 1;
+                    if (try e.re.?.find(e.lines.items[addr - 1].read(), 0) != null) break;
+                } else return error.Address;
+            } else {
+                // A sign without a following number or search means one.
+                if (pending) {
+                    addr = if (negative) std.math.sub(usize, addr, 1) catch return error.Address else addr +| 1;
+                    if (addr > len) return error.Address;
+                }
+                if (s.len == 0 or std.mem.findScalar(u8, "+-^", s.*[0]) == null) return if (given) addr else null;
+                negative = s.*[0] != '+';
+                s.* = s.*[1..];
+                pending = true;
+                given = true;
+                continue;
+            }
+            if (addr > len) return error.Address;
+            given = true;
+            negative = false;
+            pending = false;
         }
-        if (addr > len) return error.Address;
-        return addr;
     }
 
     fn replacementPart(rhs: *Str, line: Str, groups: []const ?regexp.Span) !Str {
@@ -288,22 +327,23 @@ const Editor = struct {
         for (first - 1..last) |original| {
             const i = original + offset;
             const line = e.lines.items[i];
+            const text = line.read();
             var w = Io.Writer.Allocating.init(e.a);
-            var length = runes(line.text);
+            var length = runes(text);
             var at: usize = 0;
             var start: usize = 0;
             var n: usize = 0;
-            while (try e.re.?.find(line.text, start)) |match| {
+            while (try e.re.?.find(text, start)) |match| {
                 const span = match.groups[0].?;
                 n += 1;
                 if (n >= nth) {
-                    try w.writer.writeAll(line.text[at..span.start]);
+                    try w.writer.writeAll(text[at..span.start]);
                     // dosub checks each intermediate line, including the
                     // untouched suffix, before looking for the next match.
-                    length -= runes(line.text[span.start..span.end]);
+                    length -= runes(text[span.start..span.end]);
                     var rhs = replacement;
                     while (rhs.len != 0) {
-                        const part = try replacementPart(&rhs, line.text, &match.groups);
+                        const part = try replacementPart(&rhs, text, &match.groups);
                         length += runes(part);
                         if (length >= line_size) return error.LineTooLong;
                         try w.writer.writeAll(part);
@@ -313,15 +353,21 @@ const Editor = struct {
                 }
                 start = span.end;
                 if (span.start == span.end) {
-                    if (start == line.text.len) break;
-                    start += utf.decode(line.text[start..]).?.width;
+                    if (start == text.len) break;
+                    start += utf.decode(text[start..]).?.width;
                 }
             }
             if (n == 0 or n < nth) continue;
-            try w.writer.writeAll(line.text[at..]);
+            try w.writer.writeAll(text[at..]);
             var parts = std.mem.splitScalar(u8, w.written(), '\n');
-            e.previous = line;
-            e.lines.items[i].text = parts.next().?;
+            const updated = e.make(parts.next().?);
+            // Marks follow the new record. Undo restores only the old
+            // record, leaving the marks on the discarded substitution.
+            for (&e.marks) |*mark| {
+                if (mark.* == line.id) mark.* = updated.id;
+            }
+            e.previous = .{ .before = .{ .id = line.id, .text = line.text }, .after = updated.id };
+            e.lines.items[i] = updated;
             e.dot = i + 1;
             while (parts.next()) |part| {
                 try e.lines.insert(e.a, e.dot, e.make(part));
@@ -337,18 +383,21 @@ const Editor = struct {
 
     fn command(e: *Editor, text: Str, input: *Io.Reader, global_cmd: bool) anyerror!void {
         var s = text;
-        const addr = try e.address(&s);
+        var addr = try e.address(&s);
         var given = addr != null;
         var first = addr orelse e.dot;
         var last = first;
         const len = e.lines.items.len;
-        if (s.len != 0 and (s[0] == ',' or s[0] == ';')) {
-            const semi = s[0] == ';';
+        var separator: u8 = 0;
+        while (s.len != 0 and (s[0] == ',' or s[0] == ';')) {
+            if (separator == ',') return error.Address;
+            separator = s[0];
             s = s[1..];
             first = addr orelse @min(1, len);
-            if (semi) e.dot = first;
-            last = try e.address(&s) orelse len;
-            if (semi and s.len == 0) first = last;
+            if (separator == ';') e.dot = first;
+            addr = try e.address(&s);
+            last = addr orelse len;
+            if (separator == ';' and s.len == 0) first = last;
             given = true;
         }
         if (first > last) return error.Address;
@@ -366,11 +415,16 @@ const Editor = struct {
             last = len;
         }
         if (first == 0 and std.mem.findScalar(u8, "cdjklnpmPstux", op) != null) return error.Address;
+        if (first == 0 and len != 0 and std.mem.findScalar(u8, "bgvwW", op) != null) return error.Address;
         if (given and std.mem.findScalar(u8, "eEfqQ!", op) != null) return error.Address;
         if (std.mem.findScalar(u8, "aciudjplnPqQ=", op) != null and !validSuffix(s)) return error.Syntax;
         var suffix: u8 = 0;
         switch (op) {
-            'p', 'P', 'l', 'n' => return e.print(first, last, if (s.len != 0 and s[0] != 'p') s[0] else op),
+            'p', 'P', 'l', 'n' => {
+                const mode = if (s.len != 0 and s[0] != 'p') s[0] else op;
+                const numbered_list = (op == 'n' and mode == 'l') or (op == 'l' and mode == 'n');
+                return e.print(first, last, if (numbered_list) 'N' else mode);
+            },
             '=' => try e.out.print("{d}\n", .{last}),
             'a', 'i', 'c' => {
                 if (op == 'i' and given and first == 0) return error.Address;
@@ -388,9 +442,9 @@ const Editor = struct {
                 var w = Io.Writer.Allocating.init(e.a);
                 var length: usize = 0;
                 for (e.lines.items[first - 1 .. last]) |line| {
-                    length += runes(line.text);
+                    length += runes(line.read());
                     if (length > line_size - 2) return error.LineTooLong;
-                    try w.writer.writeAll(line.text);
+                    try w.writer.writeAll(line.read());
                 }
                 try e.lines.replaceRange(e.a, first - 1, last - first + 1, &.{e.make(w.written())});
                 e.dot = first;
@@ -398,12 +452,13 @@ const Editor = struct {
             },
             'k' => {
                 if (s.len == 0 or !std.ascii.isLower(s[0])) return error.Syntax;
+                if (!validSuffix(s[1..])) return error.Syntax;
                 e.marks[s[0] - 'a'] = e.lines.items[last - 1].id;
                 s = s[1..];
             },
             'b' => {
                 const back = take(&s, '-');
-                _ = take(&s, '+');
+                if (!back) _ = take(&s, '+');
                 if (digits(&s)) |n| if (n > 0) {
                     e.page = n;
                 };
@@ -414,13 +469,21 @@ const Editor = struct {
             't', 'm' => {
                 var dest = try e.address(&s) orelse return error.Address;
                 if (!validSuffix(s)) return error.Syntax;
+                if (op == 'm') {
+                    for (e.lines.items[first - 1 .. last]) |*line| line.selected = false;
+                    if (dest >= first and dest <= last) return error.Address;
+                    if (dest == first - 1) {
+                        e.dot = last;
+                        if (s.len != 0) try e.print(last, last, s[0]);
+                        return;
+                    }
+                }
                 const copy = try e.a.dupe(Line, e.lines.items[first - 1 .. last]);
                 if (op == 'm') {
-                    if (dest >= first and dest <= last) return error.Address;
                     try e.lines.replaceRange(e.a, first - 1, copy.len, &.{});
                     if (dest > last) dest -= copy.len;
                 } else for (copy) |*line| {
-                    line.* = e.make(line.text);
+                    line.* = e.make(line.read());
                 }
                 try e.lines.insertSlice(e.a, dest, copy);
                 e.dot = dest + copy.len;
@@ -431,8 +494,8 @@ const Editor = struct {
             },
             'u' => {
                 const old = e.previous orelse return error.NoUndo;
-                if (e.lines.items[last - 1].id != old.id) return error.NoUndo;
-                e.lines.items[last - 1] = old;
+                if (e.lines.items[last - 1].id != old.after) return error.NoUndo;
+                e.lines.items[last - 1] = old.before;
                 e.previous = null;
                 e.dot = last;
             },
@@ -440,8 +503,8 @@ const Editor = struct {
                 if (global_cmd or s.len == 0) return error.Syntax;
                 const delim = try delimiter(&s);
                 try e.compile(&s, delim);
-                for (e.lines.items, 1..) |*line, i| line.selected = i >= first and i <= last and ((try e.re.?.find(line.text, 0) != null) == (op == 'g'));
                 if (runes(s) >= 256 - 2) return error.Syntax;
+                for (e.lines.items, 1..) |*line, i| line.selected = i >= first and i <= last and ((try e.re.?.find(line.text, 0) != null) == (op == 'g'));
                 const script = if (s.len == 0) "p" else s;
                 while (!e.quitting) {
                     for (e.lines.items, 1..) |*line, i| {
@@ -481,6 +544,8 @@ const Editor = struct {
                 if (op == 'f') return e.out.print("{s}\n", .{path});
                 if (op == 'e' or op == 'E') {
                     e.lines.clearRetainingCapacity();
+                    e.marks = @splat(0);
+                    e.previous = null;
                     e.dot = 0;
                     e.changed = false;
                     last = 0;
