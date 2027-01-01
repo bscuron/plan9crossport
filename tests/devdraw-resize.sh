@@ -913,6 +913,31 @@ void drawreplies(void) {
     freeimage(tile);
     freeimage(base);
 }
+void clientops(void) {
+    int dpi=display->dpi, fd[2];
+    char data[]="          0           0         -10          32          -8 "
+                "         -9           4 \200A\000\000"
+                "         -8           4 \200Z\000\000more";
+    uchar pixels[8];
+    drawsetdebug(1);
+    drawsetdebug(0);
+    if(scalesize(nil,5)!=5)sysfatal("nil scale");
+    display->dpi=133;
+    if(scalesize(display,-5)!=-5)sysfatal("default scale");
+    display->dpi=200;
+    if(scalesize(display,5)!=8 || scalesize(display,-5)!=-7)sysfatal("scale");
+    display->dpi=266;
+    if(scalesize(display,5)!=10 || scalesize(display,-5)!=-9)sysfatal("double scale");
+    display->dpi=dpi;
+    if(pipe(fd)<0 || write(fd[1],data,sizeof data)!=sizeof data)sysfatal("pipe: %r");
+    close(fd[1]);
+    Image *im=creadimage(display,fd[0],0);
+    if(!im || unloadimage(im,im->r,pixels,8)!=8 ||
+       memcmp(pixels,"\276\276\276\276\245\245\245\245",8)!=0 ||
+       readn(fd[0],pixels,4)!=4 || memcmp(pixels,"more",4)!=0)sysfatal("creadimage: %r");
+    freeimage(im);
+    close(fd[0]);
+}
 void curves(void) {
     Point path[] = {{-7,37},{20,58},{38,29},{56,55}};
     Point closed[] = {{72,34},{102,39},{100,60},{62,54},{72,34}};
@@ -976,6 +1001,7 @@ void main(int argc, char **argv) {
     draw(screen,screen->r,display->black,nil,ZP);
     if(flushimage(display,1)<0)sysfatal("flush %r");
   }
+  clientops();
   curves();
   refreshwindows();
   fillwindows();

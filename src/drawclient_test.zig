@@ -448,6 +448,34 @@ test "input multiplexing on isolated X11" {
 }
 
 fn checkImageFiles(d: *Display) !void {
+    try d.setDebug(1);
+    try d.setDebug(0);
+    const saved = d.dpi;
+    defer d.dpi = saved;
+    try t.expectEqual(5, Display.scaleSize(null, 5));
+    for ([_]i32{ 100, 133, 200, 266 }, [_]i32{ 5, 5, 8, 10 }, [_]i32{ -5, -5, -7, -9 }) |dpi, positive, negative| {
+        d.dpi = dpi;
+        try t.expectEqual(positive, Display.scaleSize(d, 5));
+        try t.expectEqual(negative, Display.scaleSize(d, -5));
+    }
+
+    // Both compressed entry points must preserve the following stream.
+    const old = "          0           0         -10          32          -8 " ++
+        "         -9           4 \x80A\x00\x00" ++
+        "         -8           4 \x80Z\x00\x00";
+    var stream = std.Io.Reader.fixed(old ++ "compressed\n" ++ old ++ "more");
+    for (0..2) |i| {
+        const im = if (i == 0) try d.creadImage(&stream) else try d.readImage(&stream);
+        var back = try mem.Image.init(t.allocator, im.r, im.chan);
+        defer back.deinit();
+        try d.unloadImage(im.id, back);
+        try t.expectEqualSlices(u8, "\xbe\xbe\xbe\xbe\xa5\xa5\xa5\xa5", back.data);
+        try im.free();
+    }
+    try t.expectEqualStrings("more", try stream.take(4));
+    var short_block = std.Io.Reader.fixed(old[0 .. old.len - 1]);
+    try t.expectError(error.EndOfStream, d.creadImage(&short_block));
+
     const file = @embedFile("font/lucm/latin1.9");
     var input = std.Io.Reader.fixed(file);
     var sub = try d.readSubfont(&input, null);
