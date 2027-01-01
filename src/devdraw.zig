@@ -8,7 +8,16 @@ const draw = @import("draw.zig");
 const mem = @import("memdraw.zig");
 const Image = mem.Image;
 const layer = @import("memlayer.zig");
-const Stack = struct { base: u32, state: layer.Screen, released: bool = false };
+const Stack = struct {
+    // A detached screen owns its old framebuffer until the last window closes.
+    base: ?u32,
+    state: layer.Screen,
+    released: bool = false,
+    fn deinit(s: *Stack) void {
+        if (s.base == null) s.state.image.deinit();
+        s.state.deinit();
+    }
+};
 const View = struct { screen: u32, window: *layer.Layer };
 const Rect = draw.Rectangle;
 const Point = draw.Point;
@@ -65,6 +74,7 @@ pub const Device = struct {
     a: Alloc,
     images: std.AutoHashMapUnmanaged(u32, Image) = .empty,
     views: std.AutoHashMapUnmanaged(u32, View) = .empty,
+    replacement: ?Image = null,
     flush: bool = false,
     screens: std.AutoHashMapUnmanaged(u32, Stack) = .empty,
     pending: std.ArrayList(u8) = .empty,
@@ -149,7 +159,8 @@ pub const Device = struct {
         while (it.next()) |im| im.deinit();
         d.images.deinit(d.a);
         var stacks = d.screens.valueIterator();
-        while (stacks.next()) |s| s.state.deinit();
+        while (stacks.next()) |s| s.deinit();
+        if (d.replacement) |*im| im.deinit();
         d.screens.deinit(d.a);
         d.views.deinit(d.a);
         d.pending.deinit(d.a);
@@ -168,6 +179,42 @@ pub const Device = struct {
         errdefer im.deinit();
         im.fill(0xffffffff);
         try d.images.put(d.a, 0, im);
+    }
+    fn displayImage(d: *Device) !Image {
+        return d.replacement orelse (try d.image(0)).*;
+    }
+    fn resize(d: *Device, width: u16, height: u16) !bool {
+        const old = (try d.displayImage()).r;
+        if (draw.Dx(old) == width and draw.Dy(old) == height) return false;
+        const rect = draw.Rect(0, 0, width, height);
+        try imageRect(rect);
+        var im = try Image.init(d.a, rect, draw.XRGB32);
+        im.fill(0xffffffff);
+        if (d.replacement) |*prev| prev.deinit();
+        d.replacement = im;
+        return true;
+    }
+    fn attach(d: *Device) !void {
+        // libdraw attaches image 0 before freeing its previous screen and window.
+        const old = try d.image(0);
+        var stacks = d.screens.valueIterator();
+        while (stacks.next()) |s| {
+            if (s.base == 0) {
+                if (d.replacement == null) {
+                    // getwindow may also reattach the current size, e.g. if
+                    // another resize was already consumed by an earlier J.
+                    const snapshot = try Image.init(d.a, old.r, old.chan);
+                    @memcpy(snapshot.data, old.data);
+                    s.state.image = snapshot;
+                }
+                s.base = null;
+                break;
+            }
+        } else if (d.replacement != null) old.deinit();
+        if (d.replacement) |next| {
+            old.* = next;
+            d.replacement = null;
+        }
     }
     fn image(d: *Device, id: u32) !*Image {
         if (d.views.get(id)) |v| return &v.window.image;
@@ -195,7 +242,7 @@ pub const Device = struct {
             stack.released = true;
             return;
         }
-        stack.state.deinit();
+        stack.deinit();
         _ = d.screens.remove(id);
     }
     fn restack(d: *Device, r: *Io.Reader) !void {
@@ -237,7 +284,7 @@ pub const Device = struct {
         if (op == 'r') {
             var stacks = d.screens.valueIterator();
             while (stacks.next()) |s| if (s.state.image.data.ptr == im.data.ptr) {
-                d.refresh(s.base);
+                if (s.base) |base| d.refresh(base);
                 break;
             };
             copyPixels(tmp, im.*, area);
@@ -255,7 +302,7 @@ pub const Device = struct {
                 'i' => try d.initFont(&r),
                 'l' => try d.loadChar(&r),
                 's', 'x' => try d.text(&r, cmd == 'x'),
-                'J' => {},
+                'J' => try d.attach(),
                 'v' => {
                     d.refresh(0);
                     d.flush = true;
@@ -471,6 +518,20 @@ const Events = struct {
     keys: Queue(u32) = .{},
     reads: Queue(u8) = .{},
     keyboard: Queue(struct { tag: u8, kind: u8 }) = .{},
+    delivered: Window.Mouse = .{ .x = 0, .y = 0, .buttons = 0, .time = 0 },
+    resize_pending: bool = false,
+    fn track(e: *Events, m: Window.Mouse, bounds: Rect) void {
+        const q = &e.mouse;
+        if (q.count != 0 and q.values[(q.start + q.count - 1) % q.values.len].buttons == m.buttons) return;
+        var event = m;
+        event.x = std.math.clamp(m.x, bounds.min.x, bounds.max.x);
+        event.y = std.math.clamp(m.y, bounds.min.y, bounds.max.y);
+        q.add(event);
+    }
+    fn resized(e: *Events, bounds: Rect) void {
+        e.resize_pending = true;
+        e.track(e.delivered, bounds);
+    }
     fn dispatch(e: *Events, out: *Io.Writer) !void {
         while (e.mouse.count != 0 and e.reads.count != 0) {
             const m = e.mouse.pop();
@@ -479,8 +540,13 @@ const Events = struct {
             try out.writeInt(i32, m.x, .big);
             try out.writeInt(i32, m.y, .big);
             try out.writeInt(u32, m.buttons, .big);
-            try out.writeInt(u32, m.time, .big);
+            // libdraw/drawfcall.c writes resized at byte 19, overlapping
+            // the second timestamp byte. Its decoder reads the same offset.
+            const flag: u32 = @intFromBool(e.resize_pending);
+            try out.writeInt(u32, (m.time & 0xff00ffff) | (flag << 16), .big);
             try out.writeByte(0);
+            e.delivered = m;
+            e.resize_pending = false;
         }
         while (e.keys.count != 0 and e.keyboard.count != 0) {
             const req = e.keyboard.pop();
@@ -492,6 +558,20 @@ const Events = struct {
         try out.flush();
     }
 };
+
+fn requestResize(device: *Device, window: ?*Window, events: *Events, body: Str) !void {
+    var r = Io.Reader.fixed(body);
+    const x = try r.takeInt(i32, .big);
+    const y = try r.takeInt(i32, .big);
+    const width = @as(i64, try r.takeInt(i32, .big)) - x;
+    const height = @as(i64, try r.takeInt(i32, .big)) - y;
+    if (width <= 0 or width > 8192 or height <= 0 or height > 8192) return error.InvalidRectangle;
+    if (window) |w| {
+        try w.requestResize(@intCast(width), @intCast(height));
+    } else if (try device.resize(@intCast(width), @intCast(height))) {
+        events.resized((try device.displayImage()).r);
+    }
+}
 
 pub fn serve(a: Alloc, in: *Io.Reader, out: *Io.Writer) !void {
     return loop(a, in, out, null);
@@ -507,10 +587,16 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
         if (active and try window.ready(in.bufferedLen() != 0)) {
             switch (try window.event()) {
                 .key => |k| events.keys.add(k),
-                .mouse => |m| events.mouse.add(m),
-                .expose => try window.present((try device.image(0)).*),
+                .mouse => |m| events.track(m, (try device.displayImage()).r),
+                .expose => try window.present(try device.displayImage()),
                 .close => return,
-                .ignored => {},
+                .ignored => if (window.takeResize()) |size| {
+                    if (try device.resize(size.w, size.h)) {
+                        const frame = try device.displayImage();
+                        events.resized(frame.r);
+                        try window.present(frame);
+                    }
+                },
             }
             try events.dispatch(out);
             continue;
@@ -523,7 +609,7 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
         const body = try a.alloc(u8, size - 6);
         defer a.free(body);
         try in.readSliceAll(body);
-        if (active and (kind == 2 or kind == 10 or kind == 32)) {
+        if ((active and (kind == 10 or kind == 32)) or (kind == 2 and device.images.contains(0))) {
             if (kind == 2) events.reads.add(tag) else events.keyboard.add(.{ .kind = kind, .tag = tag });
             try events.dispatch(out);
             continue;
@@ -531,7 +617,8 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
         var reply = Io.Writer.Allocating.init(a);
         defer reply.deinit();
         var code = kind +% 1;
-        device.request(kind, body, &reply.writer) catch |err| {
+        const result = if (kind == 26) requestResize(&device, if (active) &window else null, &events, body) else device.request(kind, body, &reply.writer);
+        result catch |err| {
             code = 1;
             reply.writer.end = 0;
             try putString(&reply.writer, @errorName(err));
@@ -542,7 +629,7 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
                 _ = try string(&fields);
                 const title = try string(&fields);
                 const r = (try device.image(0)).r;
-                try window.open(display.?.io, a, display.?.env, title, @intCast(r.max.x), @intCast(r.max.y));
+                try window.openResizable(display.?.io, a, display.?.env, title, @intCast(r.max.x), @intCast(r.max.y));
                 device.snarf.attach(display.?.io, display.?.env, &window);
                 active = true;
             }
@@ -557,13 +644,14 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
                 try window.label(try string(&fields));
             }
             if (active and device.flush) {
-                try window.present((try device.image(0)).*);
+                try window.present(try device.displayImage());
                 device.flush = false;
             }
         }
         try out.writeInt(u32, @intCast(6 + reply.written().len), .big);
         try out.writeAll(&.{ tag, code });
         try out.writeAll(reply.written());
+        if (kind == 26) try events.dispatch(out);
         try out.flush();
     }
 }
@@ -593,4 +681,46 @@ test "draw image information, readback, malformed commands and dpi" {
     packet[17] = 1;
     try d.write(&packet);
     try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255, 0 }, d.pending.items);
+}
+
+test "resize mouse reply repeats last read, clamps to new bounds and uses libdraw flag offset" {
+    var e: Events = .{};
+    var buf: [69]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    const r = draw.Rect(0, 0, 100, 80);
+    e.track(.{ .x = 80, .y = 70, .buttons = 1, .time = 0xabcdef12 }, r);
+    e.reads.add(7);
+    try e.dispatch(&out);
+    try std.testing.expectEqualSlices(u8, &.{ 0xab, 0, 0xef, 0x12, 0 }, buf[18..23]);
+    e.resized(draw.Rect(0, 0, 50, 30));
+    e.resized(draw.Rect(0, 0, 50, 30));
+    e.track(.{ .x = 15, .y = 25, .buttons = 0, .time = 0xabcdef13 }, r);
+    e.reads.add(8);
+    e.reads.add(9);
+    try e.dispatch(&out);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 23, 8, 3, 0, 0, 0, 50, 0, 0, 0, 30, 0, 0, 0, 1, 0xab, 1, 0xef, 0x12, 0 }, buf[23..46]);
+    try std.testing.expectEqualSlices(u8, &.{ 0xab, 0, 0xef, 0x13, 0 }, buf[64..69]);
+    try std.testing.expectEqual(0, e.mouse.count);
+}
+
+test "screen attached before resize stays live through replacement and release" {
+    var d = Device{ .a = std.testing.allocator };
+    defer d.deinit();
+    try d.initScreen("32x24");
+    var alloc: [14]u8 = @splat(0);
+    alloc[0] = 'A';
+    alloc[1] = 1;
+    try d.write(&alloc);
+    const old = (try d.image(0)).data.ptr;
+    try std.testing.expect(try d.resize(36, 30));
+    try std.testing.expect(try d.resize(40, 35));
+    try std.testing.expect(!try d.resize(40, 35));
+    try std.testing.expectEqual(old, (try d.image(0)).data.ptr);
+    try d.write("f\x00\x00\x00\x00J");
+    try std.testing.expectEqual(draw.Rect(0, 0, 40, 35), (try d.image(0)).r);
+    try std.testing.expectEqual(old, d.screens.get(1).?.state.image.data.ptr);
+    alloc[1] = 2;
+    try d.write(&alloc);
+    try d.write("F\x01\x00\x00\x00");
+    try std.testing.expect(d.isBase(0));
 }

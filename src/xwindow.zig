@@ -267,6 +267,11 @@ pub fn setCursor(w: *Window, shape: ?@import("cursor.zig").Cursor2) !void {
     if (shape != null) try w.request(95, 0, &.{cursor_id}, "");
     try w.output.interface.flush();
 }
+pub fn requestResize(w: *Window, width: u16, height: u16) !void {
+    if (@as(usize, width) * 4 + 24 > w.limit) return error.BadSize;
+    try w.request(12, 0, &.{ w.id, 15, 0, 0, width, height }, ""); // ConfigureWindow
+    try w.output.interface.flush();
+}
 pub fn foreground(w: *Window) !void {
     try w.request(8, 0, &.{w.id}, ""); // MapWindow
     try w.request(12, 0, &.{ w.id, 1 << 6, 0 }, ""); // ConfigureWindow, StackMode Above
