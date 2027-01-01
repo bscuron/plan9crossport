@@ -21,6 +21,21 @@ def check(example, *options):
 
 
 examples = [
+    '',
+    '  \n\t\n',
+    '\n\nint a; \n\nint b;\n\n\n',
+    'int a;   ',
+    'int f()  {   \n x();   \n }   \n\n\n\n',
+    'int f(){\nint a,\n b,\n c;\n}',
+    'int f(){\nint a =\n x+y;\n}',
+    'int f(){\nint a = x\n + y;\n}',
+    'int f(){\nx=\n y+\n z;\n}',
+    'int f()\n{\nx=\n y+\n z;\n}',
+    'typedef struct Foo\n{int a;}\nFoo;\n',
+    'int f(){struct A\n*a;}',
+    'int a[]={{1}};\n\n\n',
+    'int a[]={1};\n\n\n',
+    'int a[]={{1}};\n\nint b;\n',
     'int a[2][2][2]={{{1,2},{3,4}},{{5,6},{7,8}}};\n',
     'int a[]={{{{1},{2}},{{3},{4}}}};\n',
     'int a[]={{1,{2,3}},{4,{5,6}}};\n',
