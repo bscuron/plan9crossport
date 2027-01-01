@@ -631,3 +631,35 @@ test "lib9 locale grouping, numeric padding and decimal widths" {
         }
     }
 }
+
+extern fn werrstr(Cstr, ...) void;
+extern fn rerrstr([*]u8, c_uint) void;
+extern fn errstr([*]u8, c_uint) c_int;
+
+test "lib9 error context, swap and read truncation" {
+    var reg = p9.format.Registry{};
+    var a: [160]u8 = undefined;
+    var b: [160]u8 = undefined;
+    for ([_]c_int{ 0, 1, 119, 120, 124, 130 }) |width| {
+        werrstr("λ");
+        werrstr("%*s%r🐈", width, "".ptr);
+        rerrstr(&a, a.len);
+        try reg.werrstr("λ", &.{});
+        try reg.werrstr("%*s%r🐈", &.{ .{ .int = width }, .{ .str = "" } });
+        try t.expectEqualStrings(std.mem.sliceTo(&a, 0), b[0..reg.rerrstr(&b)]);
+    }
+    for (1..10) |size| {
+        @memset(&a, 0xcc);
+        _ = p9.utf.strecpy(&a, "replacement");
+        b = a;
+        werrstr("λ🐈abc");
+        const status = errstr(&a, @intCast(size));
+        var swapped: [128]u8 = undefined;
+        rerrstr(&swapped, swapped.len);
+        try t.expectEqual(0, status);
+        try reg.werrstr("λ🐈abc", &.{});
+        _ = reg.errstr(&b, size);
+        try t.expectEqualSlices(u8, a[0..size], b[0..size]);
+        try t.expectEqualStrings(std.mem.sliceTo(&swapped, 0), b[0..reg.rerrstr(&b)]);
+    }
+}

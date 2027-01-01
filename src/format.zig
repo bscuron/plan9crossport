@@ -200,9 +200,45 @@ pub const Registry = struct {
     const Entry = struct { rune: u21, convert: ?Conversion };
     entries: [128 - 27]Entry = undefined,
     len: usize = 0,
-    errstr: ?Str = null,
+    system_error: ?Str = null,
+    saved_error: [128]u8 = undefined,
+    saved_len: ?usize = null,
     doquote: ?quote.Predicate = null,
     locale: Locale = .{},
+
+    /// The caller supplies the host error text. A Plan 9 error takes
+    /// precedence until the next system error is recorded.
+    pub fn systemError(reg: *Registry, text: ?Str) void {
+        reg.system_error = text;
+        reg.saved_len = null;
+    }
+
+    fn errorText(reg: *const Registry) ?Str {
+        if (reg.saved_len) |n| return reg.saved_error[0..n];
+        return reg.system_error;
+    }
+
+    pub fn rerrstr(reg: *const Registry, dest: []u8) usize {
+        return utf.strecpy(dest, reg.errorText() orelse "");
+    }
+
+    /// limit bounds only the returned message. The replacement can use
+    /// the entire input slice, up to the first NUL or ERRMAX - 1.
+    pub fn errstr(reg: *Registry, buf: []u8, limit: usize) usize {
+        var tmp: [128]u8 = undefined;
+        const n = utf.strecpy(&tmp, buf);
+        const previous = reg.rerrstr(buf[0..@min(limit, buf.len)]);
+        @memcpy(reg.saved_error[0..n], tmp[0..n]);
+        reg.saved_len = n;
+        return previous;
+    }
+
+    pub fn werrstr(reg: *Registry, format: Str, args: []const Arg) !void {
+        // Render before replacing the previous message, which %r may use.
+        var tmp: [128]u8 = undefined;
+        const n = try bounded(&tmp, format, args, reg);
+        reg.saved_len = utf.strecpy(&reg.saved_error, tmp[0..n]);
+    }
 
     pub fn fmtlocaleinit(reg: *Registry, decimal: ?Str, thousands: ?Str, grouping: ?Str) void {
         const dot = std.mem.sliceTo(decimal orelse ".", 0);
@@ -263,7 +299,7 @@ fn render(out: *Writer, format: Str, values: []const Arg, reg: ?*const Registry)
                 continue;
             }
             if (s.verb == 'r') {
-                if (registry.errstr) |reason| {
+                if (registry.errorText()) |reason| {
                     try s.field.fmtstrcpy(out, reason);
                     continue;
                 }
@@ -383,9 +419,13 @@ fn boundedDrain(w: *Writer, data: []const Str, splat: usize) Writer.Error!usize 
 /// Bounded output keeps a complete UTF-8 prefix and reserves one byte for NUL.
 /// Like lib9, return the count actually stored, not the unbounded length.
 pub fn snprint(buf: []u8, format: Str, args: []const Arg) !usize {
+    return bounded(buf, format, args, null);
+}
+
+fn bounded(buf: []u8, format: Str, args: []const Arg, reg: ?*const Registry) !usize {
     if (buf.len == 0) return error.ShortBuffer;
     var w = Writer{ .buffer = buf[0 .. buf.len - 1], .vtable = &.{ .drain = boundedDrain } };
-    fmtprint(&w, format, args) catch |err| switch (err) {
+    render(&w, format, args, reg) catch |err| switch (err) {
         error.WriteFailed => {},
         else => return err,
     };
@@ -556,7 +596,7 @@ test "local verb registration, precedence and null replacement" {
             try s.field.fmtstrcpy(out, a.str);
         }
     };
-    var reg = Registry{ .errstr = "missing", .doquote = quote.needsrcquote };
+    var reg = Registry{ .system_error = "missing", .doquote = quote.needsrcquote };
     try reg.fmtinstall('λ', Custom.label);
     try reg.fmtinstall('d', Custom.label);
     var buf: [80]u8 = undefined;
@@ -643,4 +683,17 @@ test "locale separators cannot overrun the integer scratch buffer" {
     var buf: [256]u8 = undefined;
     var out = Writer.fixed(&buf);
     try std.testing.expectError(error.SeparatorTooLong, reg.print(&out, "%'d", &.{.{ .int = 12 }}));
+}
+
+test "saved errors stay local to the formatter and reset on system errors" {
+    const t = std.testing;
+    var reg = Registry{ .system_error = "interrupted" };
+    try reg.werrstr("read: %r", &.{});
+    var copy = reg;
+    try copy.werrstr("file: %r", &.{});
+    var buf: [128]u8 = undefined;
+    try t.expectEqualStrings("file: read: interrupted", buf[0..copy.rerrstr(&buf)]);
+    try t.expectEqualStrings("read: interrupted", buf[0..reg.rerrstr(&buf)]);
+    reg.systemError("file not found");
+    try t.expectEqualStrings("file not found", buf[0..reg.rerrstr(&buf)]);
 }
