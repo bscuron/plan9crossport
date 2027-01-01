@@ -9,9 +9,9 @@ reference = root / "bin/deroff"
 nine = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute()
 
 
-def check(data, *args):
+def check(data, *args, cwd=None):
     def run(*command):
-        result = subprocess.run([*command, *args], input=data, capture_output=True, timeout=30)
+        result = subprocess.run([*command, *args], input=data, capture_output=True, cwd=cwd, timeout=30)
         return result.returncode, result.stdout, result.stderr
 
     expected = run(reference)
@@ -58,6 +58,35 @@ with tempfile.TemporaryDirectory() as directory:
     check(f".so {file}\n line\n.so {file}\n.nx {suffix}\nskipped\n".encode())
     check(b"", file.with_name("absent"))
     check(b"", "-ms", file.with_name("absent"))
+    # Use short relative names to stay within getfname's 50-byte array.
+    outer = Path(directory) / "outer"
+    inner = Path(directory) / "inner"
+    outer.write_bytes(b"outer\n.so inner\n.nx leaf\nskipped\n")
+    inner.write_bytes(b"inner\n.so outer\n.EQ\nx+y\n.EN\n.TS\nl l.\na\tb\n.TE\n")
+    (Path(directory) / "leaf").write_bytes(b"leaf $x$ end\npartial")
+    data = b".EQ\ndelim $$\n.EN\n.so outer\n suffix $y$\n.so inner\nend\n"
+    for mode in ([], ["-i"], ["-ms"], ["-w"], ["-ml"]):
+        check(data, *mode, cwd=directory)
+    check(b".nx inner\nskipped\n", "-ms", cwd=directory)
+    for start, end in ((b".DS\n", b".DE\n"), (b".de xx\n", b".. stop\n"),
+                       (b".ce 2\nfirst\n", b""), (b".PS\n", b".PE\n"),
+                       (b".SH\n", b".PP\n"), (b".nf\n", b".fi\n")):
+        inner.write_bytes(start)
+        check(b"before\n.so inner\ncontinued\n" + end + b"after\n", "-ms", cwd=directory)
+    for request in (b".so\tinner", b".so  \\comment", b".so .", b".nx\tinner",
+                    b".nx .", b".nx \\comment", b".so missing\n.so missing",
+                    b".de xx\nhidden\n..end", b".de xx\nhidden\n. .",
+                    b".ce 1 extra", b".ce 2.5", b".ce 0 extra", b".PS malformed <end"):
+        for mode in ([], ["-ms"]):
+            check(b"before\n" + request + b"\nnext line\n.PP\nafter\n", *mode, cwd=directory)
+    escapes = b"".join(b"text\\" + op + b"\n" for op in (b"", b"f", b"(", b"(a", b"*", b"h", b"h!a", b"$", b"n"))
+    escapes += b"more\\s\n123words\ntail\\s\n"
+    check(escapes, cwd=directory)
+    check(escapes, "-ms", cwd=directory)
+    for i in range(70):
+        (Path(directory) / f"next{i}").write_text(f".nx next{i+1}\nskipped\n")
+    (Path(directory) / "next70").write_text("last\n")
+    check(b".so next0\nback\n", cwd=directory)
 check(b"", "-x")
 check(b"", "-m")
 
