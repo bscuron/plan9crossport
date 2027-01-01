@@ -17,7 +17,7 @@ const Context = struct {
     variables: layout.Variables = .{},
     previous: layout.Previous = .{},
     macros: @import("pic/expand.zig").Definitions = .{},
-    fn report(c: *Context, file: Str, line: usize, rest: ?Str, err: ?anyerror, comptime fmt: Str, args: anytype) !void {
+    fn report(c: *Context, pushed_newline: bool, file: Str, line: usize, rest: ?Str, err: ?anyerror, comptime fmt: Str, args: anytype) !void {
         try c.out.flush();
         std.debug.print("{s}: ", .{c.program});
         std.debug.print(fmt, args);
@@ -26,10 +26,10 @@ const Context = struct {
             if (c.tex) std.debug.print(" ({s})", .{message}) else std.debug.print("???: {s}\n", .{message});
         }
         if (c.tex) std.debug.print(" near line {d}, file {s}\n", .{ line -| 1, file }) else std.debug.print(" near {s}:{d}\n", .{ file, line });
-        c.history.context(rest);
+        c.history.context(rest, pushed_newline);
     }
     fn diagnose(c: *Context, file: Str, line: usize, rest: ?Str, err: ?anyerror, comptime fmt: Str, args: anytype) !void {
-        try c.report(file, line, rest, err, fmt, args);
+        try c.report(false, file, line, rest, err, fmt, args);
         return error.PictureFailed;
     }
 
@@ -90,16 +90,21 @@ const Context = struct {
             var drawing = layout.Layout{ .tex = c.tex, .previous = c.previous, .a = c.a, .vars = &c.variables, .io = c.io, .out = c.out, .source_trace = if (directives) &trace else null, .expanded = expanded };
             while (true) {
                 drawing.parse(&l, 0) catch |err| {
-                    if (err != error.PictureWarning) return err;
+                    // A warning can discard a closing parenthesis or the
+                    // rest of a coordinate pair. Keep the original diagnostic.
+                    if (err != error.PictureWarning and !(err == error.Syntax and drawing.warning_input != null)) return err;
                     c.previous = drawing.previous;
                     if (drawing.warning_input) |input| {
                         l = input;
                         drawing.warning_input = null;
                     }
-                    // The warning includes one lookahead token.
                     // eprint consumes the rest of that physical input line,
                     // then the injected .PE returns control to the roff reader.
-                    _ = l.take();
+                    const pushed_newline = drawing.warning_lookahead == .character and std.mem.startsWith(u8, l.rest, "\n");
+                    if (drawing.warning_lookahead == .token) _ = l.take() else if (pushed_newline) {
+                        l.rest = l.rest[1..];
+                    }
+                    drawing.warning_lookahead = .token;
                     // Locate the terminator itself, before any return from copy.
                     const consumed = expanded.len - l.rest.len;
                     var offset = consumed -| 1;
@@ -112,8 +117,8 @@ const Context = struct {
                     const tail = if (origin.resume_at != null) origin.input[offset..] else body[offset..];
                     c.history = history;
                     if (origin.resume_at) |pos| c.history.add(body[0..pos]);
-                    c.history.add(prefix);
-                    try c.report(origin.file, at, tail, null, "{s}", .{drawing.warning.?});
+                    c.history.add(prefix[0..prefix.len -| @as(usize, @intFromBool(pushed_newline))]);
+                    try c.report(pushed_newline, origin.file, at, tail, null, "{s}", .{drawing.warning.?});
                     c.history = .{};
                     c.history.add("\n.PE\n");
                     c.warnings +|= 1;

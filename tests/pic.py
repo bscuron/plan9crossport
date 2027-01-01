@@ -60,7 +60,21 @@ expression_warnings = [
     "print 1/z", "print 3%(a)", "print z", "print z+2", "print 2+a", "print (a)+3", "print sqrt(a)",
     "b=a\n.PE\n.PS\nprint b", "box wid a", "line up a",
 ]
+# Component selection reduces before yacc requests the next token.
+# Short and long spellings differ in the scanner's newline lookahead.
+components = [
+    "A: box\nprint A.rad", "A: arc\nprint A.wid", "A: arc\nprint A.width",
+    "A: arc\nprint A.ht", "A: arc\nprint A.radius", "A: circle\nprint A.n.rad",
+    "A: circle\nprint A.n.wid", "A: spline\nprint A.ht", "A: move\nprint A.wid",
+    "A: arrow\nprint A.rad", "A: 1,2\nprint A.wid", "A: 1,2\nprint A.rad",
+    "A: box\nprint A.foo", "A: [box]\nprint A.foo", "A: [box]\nprint A.bad+2",
+    "A: [foo=2;box]\nprint A.foo+2", "A: box\nprint A.rad; print 3",
+    "box\nprint last box.rad", "A: box\nprint 2*A.rad", "A: box\nprint A.rad+4",
+    "A: box\nx=A.rad\n.PE\n.PS\nprint x", "A: box\nbox at A.rad,2",
+    "A: box\nprint (A.rad)", "print Here.wid", "print Here.rad",
+]
 documents = [
+    *(f"before\n.PS\n{body}\n.PE\nafter\n" for body in components),
     *(f"before\n.PS\n{body}\n.PE\nafter\n" for body in expression_warnings),
     ".PS\nprint sqrt(-1)\nprint log(0)\nprint exp(500)\nprint -4%2\n.PE\n",
     *(f"before\n.PS\n{body}\n.PE\nafter\n" for body in radius_warnings),
@@ -224,6 +238,18 @@ with tempfile.TemporaryDirectory() as tmp:
             for command in ((nine, name), (nine.with_name(name),)):
                 actual = run(command, source, *args)
                 assert actual == expected, (command, source, expected, actual)
+        # The C parser prints a warning then dereferences a null place.
+        # Verify the warning and safe document recovery in the port.
+        for body, message in (
+            ("print Missing", "no such place as Missing"),
+            ("box at last circle", "there is no 1th last"),
+            ("print 2nd box", "there is no 2th "),
+            ("A: [box]\nprint A.X", "there is no .X in that []"),
+        ):
+            for command in ((nine, name), (nine.with_name(name),)):
+                status, output, diagnostic = run(command, f".PS\n{body}\n.PE\nafter\n")
+                assert status == 1 and output.endswith("after\n"), (body, status, output)
+                assert diagnostic.startswith(f"pic: {message} near "), (body, diagnostic)
         # The C implementation dereferences a failed fopen while reporting
         # this diagnostic. Exercise the bounded failure only in the port.
         for command in ((nine, name), (nine.with_name(name),)):
