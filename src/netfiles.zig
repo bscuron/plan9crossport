@@ -60,6 +60,32 @@ fn select(w: *acme.Window, addr: Str) !void {
     try w.ctl("show\n");
 }
 
+// Netfiles expandarg uses Acme's own rune addresses. Extend a body
+// click to whitespace, preserving an explicit selection and the dot.
+// Tag clicks have no xdata counterpart, so use Acme's text directly.
+fn expandArg(a: Alloc, w: *acme.Window, event: *const acme.Event) !Str {
+    const e = event.target();
+    if (e.op == 'l') return e.text.bytes();
+    try w.addr(",");
+    try w.ctl("addr=dot\n");
+    const dot = try w.readAddr();
+    const click = event.original.q0 == event.original.q1;
+    const expand = click and e.q0 != e.q1 and (e.q0 != dot.q0 or e.q1 != dot.q1);
+    var buf: [96]u8 = undefined;
+    const expr = if (expand)
+        try std.fmt.bufPrint(&buf, "#{d}+#1-/[^ \t\\n]*/,#{d}-#1+/[^ \t\\n]*/", .{ e.q0, e.q1 })
+    else
+        try std.fmt.bufPrint(&buf, "#{d},#{d}", .{ e.q0, e.q1 });
+    try w.addr(expr);
+    // Reject an oversized selection before fetching its body. Target.parse
+    // also checks the byte count after decoding Acme's rune range.
+    const range = try w.readAddr();
+    if (range.q1 -| range.q0 >= 1024) return error.BadName;
+    var text = Io.Writer.Allocating.init(a);
+    try w.read("xdata", &text.writer);
+    return text.written();
+}
+
 const Buffer = struct { name: Str, body: Str };
 
 const Debug = enum { off, minimal, chatty };
@@ -206,7 +232,10 @@ const App = struct {
     fn handle(app: *App, a: Alloc, w: *acme.Window, name: *Str, event: acme.Event) !bool {
         const text = event.target().text.bytes();
         switch (event.original.op) {
-            'l', 'L' => try app.show(a, try Target.parse(a, name.*, text, null), false),
+            'l', 'L' => {
+                const arg = try expandArg(a, w, &event);
+                try app.show(a, try Target.parse(a, name.*, arg, null), false);
+            },
             'x', 'X' => {
                 if (eq(text, "Del")) try w.ctl("del\n") else if (eq(text, "Delete")) try w.ctl("delete\n") else if (eq(text, "Get") or eq(text, "Put")) {
                     var tag = Io.Writer.Allocating.init(a);
