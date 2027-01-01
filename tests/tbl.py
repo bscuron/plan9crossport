@@ -95,3 +95,12 @@ with tempfile.TemporaryDirectory() as tmp:
     check(b".TS\nl.\nT{\nalpha\nbeta\n.TE\n")
     check(b".TS\nl.\nT{\nalpha\n")
     check(b".TS\nl l.\na\tT{\nline\n")
+
+    for number in (b"1", b"1.2", b".5", b"1\\&two"):
+        for count in (2, 3, 4):
+            left = number + b"\ta" + b"\n\\^\tb" * (count - 1)
+            right = b"a\t" + number + b"\nb\t\\^" * (count - 1)
+            check(table("n l", left + b"\ne\tf") + table("l n", right + b"\ne\tf"))
+        check(table("n n", number + b"\t2.3\n\\^\t\\^\n\\^\t\\^\ne\tf"))
+        for spec in ("n l, ^ l", "n l, ^t l", "n l, ^d l"):
+            check(table(spec, number + b"\ta\n\tb\n\tc"))
