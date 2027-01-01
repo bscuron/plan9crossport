@@ -2,6 +2,10 @@
 // may participate in a single alt, even if their element types differ.
 const std = @import("std");
 const Io = std.Io;
+pub const Lock = @import("locks.zig").Lock;
+pub const QLock = @import("locks.zig").QLock;
+pub const Rendez = @import("locks.zig").Rendez;
+pub const RWLock = @import("locks.zig").RWLock;
 pub const Processes = @import("threadspawn.zig");
 pub const Waitmsg = Processes.Waitmsg;
 pub const Ioproc = @import("ioproc.zig");
@@ -197,6 +201,7 @@ test "blocking rendezvous chooses once and cancellation unlinks the waiter" {
     try t.expect(d.first == null and d.last == null);
 }
 test {
+    _ = @import("locks.zig");
     _ = Processes;
     _ = Ioproc;
 }

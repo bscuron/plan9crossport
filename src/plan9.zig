@@ -8,6 +8,7 @@ pub const keyboard = @import("keyboard.zig");
 pub const ar = @import("ar.zig");
 pub const mach = @import("mach.zig");
 pub const mux = @import("mux.zig");
+pub const locks = @import("locks.zig");
 pub const thread = @import("thread.zig");
 pub const httpd = @import("httpd.zig");
 pub const html = @import("html.zig");
