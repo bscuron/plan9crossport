@@ -698,6 +698,12 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
     const same_format = src.chan == dst.chan and src.depth >= 8 and !src.repl and !alphaChannel(src.chan);
     const boolean_copy = op == .SoverD and !alphaChannel(src.chan) and dst.depth >= 8 and
         (stencil == null or stencil.?.chan == draw.GREY1);
+    // C chardraw leaves every bit outside a finite one-bit mask
+    // untouched for opaque, single-pixel tiles, even with an alpha
+    // channel. Repacking those pixels would clear the X in XRGB32.
+    const solid_masked = op == .SoverD and !source_alias and dst.depth >= 8 and
+        stencil != null and !stencil.?.repl and stencil.?.depth == 1 and
+        src.repl and draw.Dx(src.r) == 1 and draw.Dy(src.r) == 1 and src.rgba(src.r.min) & 255 == 255;
     const full_mask = stencil == null or fullMask(stencil.?);
     const raw_copy = same_format and (boolean_copy or (full_mask and (op == .S or op == .SoverD)));
     // Unlike an opaque memmove, boolcopy reads left to right from
@@ -723,7 +729,7 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
                 const v = if (live_mask or (mask_alias and at.y != y)) mask.?.rgba(at) else m.rgba(at);
                 break :blk @truncate(if (use_alpha) v else encode(draw.GREY8, v));
             } else 255;
-            if (boolean_copy and coverage == 0) continue;
+            if ((boolean_copy or solid_masked) and coverage == 0) continue;
             if (raw_copy) {
                 dst.put(p, if (live_copy and source_point.y == y) source.pixel(source_point) else src.pixel(source_point));
                 continue;
@@ -1309,6 +1315,32 @@ test "negative file rows retain libdraw stride without padding the pixel buffer"
     defer decoded.deinit();
     try t.expectEqualStrings(im.data, decoded.data);
     try t.expectEqualStrings("xy", decoded.padding);
+}
+
+test "opaque RGBA line caps preserve ignored XRGB bytes outside the disc" {
+    const a = std.testing.allocator;
+    var dst = try Image.init(a, draw.Rect(-4, -5, 36, 27), draw.XRGB32);
+    defer dst.deinit();
+    dst.clipr = draw.Rect(0, 0, 32, 22);
+    // C memline draws a round start and an arrow end. Only a single
+    // opaque pixel selects chardraw for the round cap.
+    const cases = [_]struct { i32, u32, u32 }{
+        .{ 1, 255, 0xb998175e },
+        .{ 1, 128, 0x911086c0 },
+        .{ 2, 255, 0xcc346166 },
+        .{ 2, 128, 0x911086c0 },
+    };
+    for (cases) |case| {
+        const width, const alpha, const expected = case;
+        var src = try Image.init(a, draw.Rect(0, 0, width, 1), draw.RGBA32);
+        defer src.deinit();
+        src.repl = true;
+        src.clipr = draw.Rect(-2000, -2000, 2000, 2000);
+        src.fill(0x63534500 | alpha);
+        for (dst.data, 0..) |*byte, i| byte.* = @truncate(i * 51 + 127);
+        try memline(dst, draw.Pt(6, 7), draw.Pt(25, 16), 1, 2, 3, src, draw.Pt(2, 3), .SoverD);
+        try std.testing.expectEqual(expected, std.hash.Crc32.hash(dst.data));
+    }
 }
 
 // CRCs cover every GREY8 byte (including the untouched border) after
