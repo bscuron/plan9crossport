@@ -5,6 +5,7 @@ import re
 import runpy
 import subprocess as sp
 import time
+import tempfile
 
 private_display = runpy.run_path(str(Path(__file__).with_name("rio-reference.py")))["private_display"]
 plan9 = Path(os.environ["PLAN9"]).resolve()
@@ -12,13 +13,14 @@ ported = Path(os.environ.get("NINE", "zig-out/bin/9")).resolve().parent
 source = plan9 / "bin"
 
 
-def exercise(program, files, stay, finish):
+def exercise(program, files, stay, finish, status=0):
     with private_display(plan9) as (screen, env, cwd):
         env["PLAN9_DISPLAY"] = "x11"
         for i, data in enumerate(files):
-            (cwd / str(i)).write_bytes(data)
+            if data is not None:
+                (cwd / str(i)).write_bytes(data)
         args = [program, "-W", "200x140", *map(str, range(len(files)))]
-        p = sp.Popen(args, env=env, cwd=cwd)
+        p = sp.Popen(args, env=env, cwd=cwd, stderr=sp.PIPE)
         try:
             for _ in range(100):
                 tree = sp.check_output(["xwininfo", "-root", "-tree"], env=env, text=True)
@@ -34,11 +36,13 @@ def exercise(program, files, stay, finish):
                 screen.type(key)
                 assert p.poll() is None, (program, key)
             screen.type(finish)
-            assert p.wait(timeout=3) == 0
+            assert p.wait(timeout=3) == status
+            return p.stderr.read()
         finally:
             if p.poll() is None:
                 p.kill()
             p.wait()
+            p.stderr.close()
 
 
 ppm = b"P6\n16 12\n255\n" + b"\xff\0\0" * (16 * 12)
@@ -56,3 +60,30 @@ for directory in (source, ported):
     exercise(directory / "gif", [finite], "", "x")
     p = sp.run([directory / "png", "-DDd"], input=png, capture_output=True, timeout=5)
     assert (p.returncode, p.stdout, p.stderr) == (0, b"", b"readpng nrow=12 ncol=16\n"), p
+
+# Later operands should only be opened when the user requests the next page.
+for stay, finish, files, status in (("", "q", [ppm, None], 0),
+                                    ("", " ", [ppm, None], 1),
+                                    (" ", "q", [ppm, None, ppm], 0)):
+    a, b = (exercise(directory / "ppm", files, stay, finish, status)
+            for directory in (source, ported))
+    assert a == b, (a, b)
+
+with tempfile.TemporaryDirectory() as cwd:
+    Path(cwd, "image").write_bytes(ppm)
+    Path(cwd, "bad").write_bytes(b"bad")
+    Path(cwd, "short").write_bytes(b"P6 2 2 255\nred")
+    for fmt in ("ppm", "jpg", "gif", "png", "bmp", "yuv"):
+        cases = [["-d", "missing", "image/subfile"]]
+        if fmt == "ppm":
+            cases.extend([["-d", "image", "missing"], ["-d", "missing", "image"],
+                          ["-9", "missing", "bad", "short", "image", "ignored"],
+                          ["-c", "bad", "missing"], ["-d", "short"]])
+        for args in cases:
+            a, b = (sp.run([directory / fmt, *args], cwd=cwd, capture_output=True, timeout=5)
+                    for directory in (source, ported))
+            assert (a.returncode, a.stdout, a.stderr) == (b.returncode, b.stdout, b.stderr), (a, b)
+
+# Returning to a visited page reuses its bytes without repeating open errors.
+errors = exercise(ported / "ppm", [ppm, None, ppm], "npn", "q")
+assert errors.count(b"ppm: can't open 1:") == 1, errors

@@ -108,14 +108,14 @@ pub const Options = struct {
 };
 pub fn read(a: Alloc, bytes: Str, opt: Options) !mem.Image {
     var p = Parser{ .bytes = bytes };
-    if (try p.next() != 'P') return error.BadFormat;
+    if (bytes.len < 2 or try p.next() != 'P') return error.BadFormat;
     const kind = try p.next();
     if (kind < '1' or kind > '6') return error.BadFormat;
     const bitmap = kind == '1' or kind == '4';
     const grey = kind != '3' and kind != '6';
-    const width = try p.number();
-    const height = try p.number();
-    const max = if (bitmap) @as(u32, 1) else try p.number();
+    const width = p.number() catch return error.BadFormat;
+    const height = p.number() catch return error.BadFormat;
+    const max = if (bitmap) @as(u32, 1) else p.number() catch return error.BadFormat;
     if (width == 0 or height == 0 or max == 0 or max > 65535 or width > 0x7fffffff or height > 0x7fffffff) return error.BadFormat;
     const min_bytes = if (kind == '4') (@as(u64, width) + 7) / 8 else width;
     if (min_bytes * height > p.bytes.len) return error.EndOfStream;
@@ -274,6 +274,79 @@ pub fn run(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map
     };
 }
 
+const Input = struct {
+    io: Io,
+    a: Alloc,
+    format: Format,
+    opt: Options,
+    args: Args,
+    fields: bool,
+    direct: bool,
+    index: usize = 0,
+    status: u8 = 0,
+
+    fn path(self: Input) Str {
+        return if (self.args.len == 0) "<stdin>" else self.args[self.index - 1];
+    }
+
+    fn open(self: *Input) !?Io.File {
+        const metadata = @import("metadata.zig");
+        while (self.index < @max(1, self.args.len)) {
+            self.index += 1;
+            self.status = 0;
+            if (self.args.len == 0) return Io.File.stdin();
+            const file = Io.Dir.cwd().openFile(self.io, self.path(), .{}) catch |err| {
+                if (err == error.Canceled) return err;
+                std.debug.print("{s}: can't open {s}: {s}\n", .{ @tagName(self.format), self.path(), metadata.errorText(metadata.pathError(self.io, self.path(), err)) });
+                self.status = 1;
+                continue;
+            };
+            return file;
+        }
+        return null;
+    }
+
+    fn decode(self: *Input, data: Str, sequence: *@import("jpeg.zig").Sequence) !?mem.Image {
+        return switch (self.format) {
+            .ppm => read(self.a, data, self.opt) catch |err| {
+                const reason: Str = switch (err) {
+                    error.BadFormat, error.InvalidCharacter, error.Overflow => "bad file format",
+                    error.EndOfStream => "error reading file",
+                    else => return err,
+                };
+                std.debug.print("ppm: decode {s} failed: {s}\n", .{ self.path(), reason });
+                self.status = 1;
+                return null;
+            },
+            .png => try @import("png.zig").read(self.a, data, self.opt),
+            .jpg => try sequence.frame(),
+            .yuv => try @import("yuv.zig").read(self.a, data, self.opt),
+            .bmp => try @import("bmp.zig").read(self.a, data, self.opt),
+            .gif => try @import("gif.zig").read(self.a, data, self.opt, self.path()),
+        };
+    }
+
+    fn jpeg(self: Input, reader: *Io.Reader) @import("jpeg.zig").Sequence {
+        return .{ .a = self.a, .reader = reader, .opt = self.opt, .jpeg = .{ .direct = self.direct, .fields = self.fields, .legacy = true } };
+    }
+
+    pub fn nextPage(self: *Input, pages: *Io.Writer) !bool {
+        while (try self.open()) |file| {
+            defer if (self.args.len != 0) file.close(self.io);
+            var buf: [8192]u8 = undefined;
+            var reader = file.readerStreaming(self.io, &buf);
+            var sequence = self.jpeg(&reader.interface);
+            const data = if (self.format == .jpg) "" else try reader.interface.allocRemaining(self.a, .unlimited);
+            defer self.a.free(data);
+            var im = try self.decode(data, &sequence) orelse continue;
+            defer im.deinit();
+            try mem.writememimage(im, pages);
+            return true;
+        }
+        return false;
+    }
+};
+
 fn show(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var opt = Options{ .indexed = format == .gif };
@@ -335,14 +408,16 @@ fn show(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, n
     }
     const display = !raw and !compressed and !quiet and !decode_only;
     if (display and !selected) opt.chan = d.RGB24;
-    var pages = Io.Writer.Allocating.init(a);
-    defer pages.deinit();
-    for (0..@max(1, args.len)) |i| {
-        const file = if (args.len == 0) Io.File.stdin() else try Io.Dir.cwd().openFile(io, args[i], .{});
+    var input = Input{ .io = io, .a = a, .format = format, .opt = opt, .args = args, .fields = fields, .direct = direct };
+    if (display and !movie and format != .gif) {
+        if (try viewer.browse(io, a, env, @tagName(format), size, &input)) return 0;
+        return input.status;
+    }
+    while (try input.open()) |file| {
         defer if (args.len != 0) file.close(io);
         var buf: [8192]u8 = undefined;
         var reader = file.readerStreaming(io, &buf);
-        var sequence = @import("jpeg.zig").Sequence{ .a = a, .reader = &reader.interface, .opt = opt, .jpeg = .{ .direct = direct, .fields = fields, .legacy = true } };
+        var sequence = input.jpeg(&reader.interface);
         if (movie and display) {
             if (try viewer.follow(io, a, env, "jpg", size, &sequence)) return 0;
             continue;
@@ -360,18 +435,9 @@ fn show(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, n
             continue;
         }
         while (true) {
-            var im = switch (format) {
-                .ppm => try read(a, data, opt),
-                .png => try @import("png.zig").read(a, data, opt),
-                .jpg => try sequence.frame() orelse break,
-                .yuv => try @import("yuv.zig").read(a, data, opt),
-                .bmp => try @import("bmp.zig").read(a, data, opt),
-                .gif => try @import("gif.zig").read(a, data, opt, if (args.len == 0) "<stdin>" else args[i]),
-            };
+            var im = try input.decode(data, &sequence) orelse break;
             defer im.deinit();
-            if (display) {
-                try mem.writememimage(im, &pages.writer);
-            } else if (raw and !decode_only) {
+            if (raw and !decode_only) {
                 var desc: [8]u8 = undefined;
                 try out.print("{s:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ d.chantostr(&desc, if (format == .gif or format == .jpg) im.chan else opt.chan).?, @as(u32, 0), @as(u32, 0), @as(u32, @intCast(im.r.max.x)), @as(u32, @intCast(im.r.max.y)) });
                 try out.writeAll(im.data);
@@ -379,11 +445,10 @@ fn show(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, n
             if (!movie) break;
             try out.flush();
         }
-        if (raw or compressed) {
+        if ((raw or compressed) and input.status == 0) {
             if (args.len > 1) std.debug.print("{s}: exiting after one file\n", .{@tagName(format)});
             break;
         }
     }
-    if (display) _ = try viewer.display(io, a, env, @tagName(format), pages.written(), size);
-    return 0;
+    return input.status;
 }
