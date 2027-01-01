@@ -16,6 +16,12 @@ pub const Window = union(enum) {
     pub fn openResizable(w: *Window, io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, width: u16, height: u16) !void {
         return w.create(io, a, env, title, width, height, true);
     }
+    pub fn openCocoaFrame(w: *Window, env: *const std.process.Environ.Map, title: []const u8, width: u16, height: u16, origin: @import("draw.zig").Point) !@import("imageview.zig").Size {
+        w.* = .{ .cocoa = undefined };
+        try w.cocoa.createAt(title, width, height, true, origin);
+        w.cocoa.mapButtons(env.get("mousebuttonmap") orelse "");
+        return .{ .w = w.cocoa.width, .h = w.cocoa.height };
+    }
     pub fn openDevdraw(w: *Window, io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, width: u16, height: u16, placement: X.Placement) !void {
         if (!std.mem.eql(u8, env.get("PLAN9_DISPLAY") orelse "", "x11")) return w.openResizable(io, a, env, title, width, height);
         w.* = .{ .x11 = undefined };

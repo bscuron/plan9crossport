@@ -48,7 +48,8 @@ const Objc = struct {
             4 => fn (Id, Id, @TypeOf(args[0]), @TypeOf(args[1]), @TypeOf(args[2]), @TypeOf(args[3])) callconv(.c) R,
             else => @compileError("unsupported Objective-C arity"),
         };
-        const call: *const F = @ptrCast(@alignCast(o.send));
+        // Intel returns NSRect indirectly via objc_msgSend_stret.
+        const call: *const F = @ptrCast(@alignCast(if (R == Rect) o.send_rect else o.send));
         return @call(.auto, call, .{ obj, o.selector(name) } ++ args);
     }
     fn alloc(o: Objc, name: Z) Id {
@@ -181,9 +182,7 @@ fn bitmap(o: Objc, width: u16, height: u16, alpha: bool) !Id {
 }
 fn checkSize(w: *Cocoa) void {
     if (!w.resizable) return;
-    // NSRect is returned indirectly via objc_msgSend_stret on Intel Macs.
-    const bounds: *const fn (Id, Id) callconv(.c) Rect = @ptrCast(@alignCast(w.o.send_rect));
-    const size = bounds(w.view, w.o.selector("bounds")).size;
+    const size = w.o.msg(Rect, w.view, "bounds", .{}).size;
     if (!(size.width >= 1 and size.width <= 8192 and size.height >= 1 and size.height <= 8192)) return;
     const width: u16 = @intFromFloat(size.width);
     const height: u16 = @intFromFloat(size.height);
@@ -210,6 +209,19 @@ pub fn open(w: *Cocoa, title: Str, width: u16, height: u16) !void {
     return w.create(title, width, height, false);
 }
 pub fn create(w: *Cocoa, title: Str, width: u16, height: u16, resizable: bool) !void {
+    return w.createAt(title, width, height, resizable, null);
+}
+
+// mac-screen.m accepts a top-left frame in points. Compute the bottom
+// before clamping the frame to the visible area, just as attach does.
+fn positionedFrame(p: @import("draw.zig").Point, size: Size, screen_height: f64, visible: Size) Rect {
+    return .{
+        .origin = .{ .x = @floatFromInt(p.x), .y = screen_height - (@as(f64, @floatFromInt(p.y)) + size.height) },
+        .size = .{ .width = @min(size.width, visible.width), .height = @min(size.height, visible.height) },
+    };
+}
+
+pub fn createAt(w: *Cocoa, title: Str, requested_width: u16, requested_height: u16, resizable: bool, origin: ?@import("draw.zig").Point) !void {
     if (runtime == null) runtime = try Objc.load();
     const o = runtime.?;
     const pool = o.pool();
@@ -219,11 +231,22 @@ pub fn create(w: *Cocoa, title: Str, width: u16, height: u16, resizable: bool) !
     if (app == 0) return error.NoApplication;
     _ = o.msg(u8, app, "setActivationPolicy:", .{@as(isize, 0)});
     if (o.msg(u8, app, "isRunning", .{}) == 0) o.msg(void, app, "finishLaunching", .{});
-    const rect = Rect{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = @floatFromInt(width), .height = @floatFromInt(height) } };
-    const window = o.msg(Id, o.alloc("NSWindow"), "initWithContentRect:styleMask:backing:defer:", .{ rect, @as(usize, if (resizable) 15 else 7), @as(usize, 2), @as(u8, 0) });
+    const style: usize = if (resizable) 15 else 7;
+    var rect = Rect{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = @floatFromInt(requested_width), .height = @floatFromInt(requested_height) } };
+    if (origin) |p| {
+        const screen = o.msg(Id, o.class("NSScreen"), "mainScreen", .{});
+        if (screen == nil) return error.NoDisplay;
+        const frame = positionedFrame(p, rect.size, o.msg(Rect, screen, "frame", .{}).size.height, o.msg(Rect, screen, "visibleFrame", .{}).size);
+        rect = o.msg(Rect, o.class("NSWindow"), "contentRectForFrameRect:styleMask:", .{ frame, style });
+        if (rect.size.width < 1 or rect.size.height < 1) return error.InvalidSize;
+    }
+    const width: u16 = @intFromFloat(rect.size.width);
+    const height: u16 = @intFromFloat(rect.size.height);
+    const window = o.msg(Id, o.alloc("NSWindow"), "initWithContentRect:styleMask:backing:defer:", .{ rect, style, @as(usize, 2), @as(u8, 0) });
     if (window == nil) return error.NoWindow;
     o.msg(void, window, "setReleasedWhenClosed:", .{@as(u8, 0)});
     errdefer o.release(window);
+    rect.origin = .{ .x = 0, .y = 0 };
     const view = o.msg(Id, o.msg(Id, try Tap.viewClass(o), "alloc", .{}), "initWithFrame:", .{rect});
     if (view == nil) return error.NoView;
     defer o.release(view);
@@ -234,7 +257,7 @@ pub fn create(w: *Cocoa, title: Str, width: u16, height: u16, resizable: bool) !
     errdefer o.release(rep);
     w.* = .{ .o = o, .app = app, .window = window, .view = view, .rep = rep, .width = width, .height = height, .resizable = resizable };
     try w.label(title);
-    o.msg(void, window, "center", .{});
+    if (origin == null) o.msg(void, window, "center", .{});
     o.msg(void, window, "makeKeyAndOrderFront:", .{nil});
     o.msg(void, app, "activateIgnoringOtherApps:", .{@as(u8, 1)});
     w.push(.expose);
@@ -279,8 +302,7 @@ pub fn warpPointer(w: *Cocoa, p: @import("draw.zig").Point) !void {
     if (main == nil) return;
     // AppKit's origin is the bottom left of the menu-bar screen.
     // CoreGraphics uses the top left of that screen, including on Retina.
-    const frame: *const fn (Id, Id) callconv(.c) Rect = @ptrCast(@alignCast(w.o.send_rect));
-    const height = frame(main, w.o.selector("frame")).size.height;
+    const height = w.o.msg(Rect, main, "frame", .{}).size.height;
     const point = Point{ .x = @floatFromInt(p.x), .y = @as(f64, @floatFromInt(w.height)) - @as(f64, @floatFromInt(p.y)) };
     const absolute = w.o.msg(Point, w.window, "convertPointToScreen:", .{point});
     _ = move(.{ .x = absolute.x, .y = height - absolute.y });
@@ -580,6 +602,19 @@ pub fn requestResize(w: *Cocoa, width: u16, height: u16) !void {
     w.o.msg(void, w.window, "setContentSize:", .{Size{ .width = @floatFromInt(width), .height = @floatFromInt(height) }});
     w.checkSize();
 }
+pub fn verifyFrame(w: *Cocoa, expected: @import("draw.zig").Rectangle) !void {
+    const pool = w.o.pool();
+    defer w.o.drain(pool);
+    const screen = w.o.msg(Id, w.o.class("NSScreen"), "mainScreen", .{});
+    const height = w.o.msg(Rect, screen, "frame", .{}).size.height;
+    const frame = w.o.msg(Rect, w.window, "frame", .{});
+    const left: i32 = @intFromFloat(frame.origin.x);
+    const top: i32 = @intFromFloat(height - frame.origin.y - frame.size.height);
+    const draw = @import("draw.zig");
+    try std.testing.expectEqual(expected.min, draw.Pt(left, top));
+    try std.testing.expectEqual(@as(f64, @floatFromInt(draw.Dx(expected))), frame.size.width);
+    try std.testing.expectEqual(@as(f64, @floatFromInt(draw.Dy(expected))), frame.size.height);
+}
 pub fn verifyResize(w: *Cocoa, width: u16, height: u16) !void {
     try w.requestResize(width, height);
     const actual = w.takeResize() orelse return error.NoResize;
@@ -756,4 +791,15 @@ test "Acme Cocoa Option-click aborts compose only on solitary button one" {
     try t.expect(w.mouse(3, p, 3, 0));
     try t.expectEqual(5, w.queue[2].mouse.buttons);
     try t.expect(!w.queue[2].mouse.abort_compose);
+}
+
+test "positioned frame uses screen height before clamping to the visible area" {
+    const visible = Size{ .width = 1280, .height = 750 };
+    const p = @import("draw.zig").Pt(20, 30);
+    const frame = positionedFrame(p, .{ .width = 320, .height = 240 }, 800, visible);
+    try std.testing.expectEqual(Point{ .x = 20, .y = 530 }, frame.origin);
+    try std.testing.expectEqual(Size{ .width = 320, .height = 240 }, frame.size);
+    const large = positionedFrame(p, .{ .width = 1300, .height = 780 }, 800, visible);
+    try std.testing.expectEqual(Point{ .x = 20, .y = -10 }, large.origin);
+    try std.testing.expectEqual(visible, large.size);
 }

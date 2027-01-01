@@ -44,3 +44,19 @@ test "round trip a private macOS pasteboard" {
         try t.expectEqualStrings(text, bytes.items);
     }
 }
+
+test "positioned stats window uses the requested outer frame and presents the content area" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var window: @import("macwindow.zig").Window = undefined;
+    const size = try window.openCocoaFrame(&env, "stats", 320, 240, draw.Pt(101, 119));
+    defer window.close();
+    try window.cocoa.verifyFrame(draw.Rect(101, 119, 421, 359));
+    try t.expect(size.h < 240);
+    var im = try mem.Image.init(t.allocator, draw.Rect(0, 0, size.w, size.h), draw.XRGB32);
+    defer im.deinit();
+    im.fill(0xffffffff);
+    try window.present(im);
+}
