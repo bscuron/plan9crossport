@@ -160,10 +160,17 @@ pub const Check = struct {
     head: Head,
     tail: Trailer,
     verified: bool,
+    calculated: vt.Score,
 };
 
 /// Compute the arena checksum with its own 20-byte slot set to zero.
 pub fn verify(io: Io, a: Alloc, in: *Io.Reader, chunk: u32, delay: u32) !Check {
+    const result = try calculate(io, a, in, chunk, delay);
+    if (!result.verified and !mem.allEqual(u8, &result.tail.score, 0)) return error.ScoreMismatch;
+    return result;
+}
+
+fn calculate(io: Io, a: Alloc, in: *Io.Reader, chunk: u32, delay: u32) !Check {
     if (chunk == 0 or chunk > 16 * 1024 * 1024) return error.BadBlockSize;
     var header: [88]u8 = undefined;
     try in.readSliceAll(&header);
@@ -188,8 +195,7 @@ pub fn verify(io: Io, a: Alloc, in: *Io.Reader, chunk: u32, delay: u32) !Check {
     var calc: vt.Score = undefined;
     hash.final(&calc);
     const valid = mem.eql(u8, &calc, &tail.score);
-    if (!valid and !mem.allEqual(u8, &tail.score, 0)) return error.ScoreMismatch;
-    return .{ .head = head, .tail = tail, .verified = valid };
+    return .{ .head = head, .tail = tail, .verified = valid, .calculated = calc };
 }
 
 pub fn number(w: *Io.Writer, n: u64) !void {
@@ -201,9 +207,10 @@ pub fn number(w: *Io.Writer, n: u64) !void {
     }
 }
 pub fn dumpArena(w: *Io.Writer, arena: Arena, origin: u64, show_score: bool) !void {
-    const head = arena.head;
-    const tail = arena.tail;
-    const base = arena.disk.offset - origin + head.blocksize;
+    try dumpStats(w, arena.head, arena.tail, arena.disk.offset - origin + arena.head.blocksize, show_score);
+}
+
+fn dumpStats(w: *Io.Writer, head: Head, tail: Trailer, base: u64, show_score: bool) !void {
     try w.print("arena='{s}' [{d},{d})\n\tversion={d} created={d} modified={d}", .{
         std.mem.sliceTo(&head.name, 0), base, base + head.size, head.version, tail.created, tail.modified,
     });
@@ -252,9 +259,63 @@ fn describe(io: Io, tz: ?Str, origin: u64, p: Partition, w: *Io.Writer) !void {
     }
 }
 
-pub fn run(io: Io, a: Alloc, tz: ?Str, cmd: @import("command.zig").Command, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+const Command = @import("command.zig").Command;
+
+fn usage(cmd: Command) u8 {
+    switch (cmd) {
+        .@"venti/rdarena" => std.debug.print("usage: rdarena [-qv] arenapart arena\n", .{}),
+        .@"venti/verifyarena" => std.debug.print("usage: verifyarena [-b blocksize] [-s ms] [-v] [arenapart [name...]]\n", .{}),
+        else => {
+            std.debug.print("usage: printarenapart arenafile [offset]\n", .{});
+            return 1;
+        },
+    }
+    return 0;
+}
+
+const Reporter = struct {
+    io: Io,
+    tz: ?Str,
+    err: *Io.Writer,
+    verbose: usize,
+
+    fn stamp(r: Reporter) !void {
+        const tm = @import("calendar.zig").localtime(r.io, r.tz, Io.Timestamp.now(r.io, .real).toSeconds());
+        try r.err.print("{d:0>4}/{d:0>2}{d:0>2} {d:0>2}:{d:0>2}:{d:0>2} ", .{ @as(u32, @intCast(tm.year + 1900)), @as(u32, @intCast(tm.mon + 1)), @as(u32, @intCast(tm.mday)), @as(u32, @intCast(tm.hour)), @as(u32, @intCast(tm.min)), @as(u32, @intCast(tm.sec)) });
+    }
+
+    fn check(r: Reporter, a: Alloc, in: *Io.Reader, name: Str, chunk: u32, delay: u32) !void {
+        if (r.verbose > 0) {
+            try r.stamp();
+            try r.err.print("verify {s}\n", .{name});
+            try r.err.flush();
+        }
+        const result = try calculate(r.io, a, in, chunk, delay);
+        const used = result.tail.disk.used;
+        if (result.verified) {
+            if (r.verbose == 0) return;
+            try r.stamp();
+            try r.err.print("{s}: verified score\n", .{name});
+        } else if (mem.allEqual(u8, &result.tail.score, 0)) {
+            if (r.verbose == 0 and used == 0) return;
+            try r.stamp();
+            try r.err.print("{s}: unsealed ", .{name});
+            try number(r.err, used);
+            try r.err.writeAll(" bytes\n");
+        } else {
+            // verifyarena diagnoses a bad score and continues to the next
+            // name. The library verify function still fails closed.
+            try r.stamp();
+            try r.err.print("{s}: mismatch checksum - found={x} calculated={x}\n", .{ name, &result.tail.score, &result.calculated });
+            return;
+        }
+        if (r.verbose > 1) try dumpStats(r.err, result.head, result.tail, 0, true);
+    }
+};
+
+pub fn run(io: Io, a: Alloc, tz: ?Str, cmd: Command, program: Str, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
     var args = argv;
-    var verbose = false;
+    var verbose: usize = 0;
     var quiet = false;
     var chunk: u32 = 65536;
     var delay: u32 = 0;
@@ -264,27 +325,31 @@ pub fn run(io: Io, a: Alloc, tz: ?Str, cmd: @import("command.zig").Command, argv
         args = args[1..];
         if (mem.eql(u8, arg, "--")) break;
         for (arg[1..], 2..) |flag, end| switch (flag) {
-            'v' => verbose = true,
-            'q' => quiet = true,
+            'v' => if (cmd == .@"venti/printarenapart") return usage(cmd) else {
+                verbose += 1;
+            },
+            'q' => if (cmd != .@"venti/rdarena") return usage(cmd) else {
+                quiet = true;
+            },
             'b', 's' => {
-                if (!checking) return error.Usage;
-                const val = try @import("services.zig").value(arg[end..], &args);
-                if (flag == 's') delay = try std.fmt.parseInt(u32, val, 10) else {
-                    const k = mem.endsWith(u8, val, "k") or mem.endsWith(u8, val, "K");
-                    chunk = try std.fmt.parseInt(u32, val[0 .. val.len - @intFromBool(k)], 0);
-                    if (k) chunk *|= 1024;
-                }
+                if (!checking) return usage(cmd);
+                const val = @import("services.zig").value(arg[end..], &args) catch return usage(cmd);
+                if (flag == 's') delay = @intCast(@max(0, @import("strtol.zig").atoi(val))) else chunk = std.math.cast(u32, try units(val)) orelse return error.BadBlockSize;
                 break;
             },
-            else => return error.Usage,
+            else => return usage(cmd),
         };
     }
+    if (!checking and args.len != @as(usize, if (cmd == .@"venti/rdarena") 2 else 1)) return usage(cmd);
+    var stderr_buf: [1024]u8 = undefined;
+    var stderr = Io.File.stderr().writerStreaming(io, &stderr_buf);
+    const err = &stderr.interface;
+    defer err.flush() catch {};
     var rb: [8192]u8 = undefined;
+    const report = Reporter{ .io = io, .tz = tz, .err = err, .verbose = verbose };
     if (args.len == 0) {
-        if (!checking) return error.Usage;
         var input = Io.File.stdin().readerStreaming(io, &rb);
-        const result = try verify(io, a, &input.interface, chunk, delay);
-        if (verbose) std.debug.print("{s}: {s}\n", .{ text(&result.head.name), if (result.verified) "verified score" else "unsealed" });
+        try report.check(a, &input.interface, "<stdin>", chunk, delay);
         return 0;
     }
     const disk = try @import("ventipart.zig").open(io, args[0]);
@@ -292,32 +357,33 @@ pub fn run(io: Io, a: Alloc, tz: ?Str, cmd: @import("command.zig").Command, argv
     const part = try Partition.open(a, disk);
     defer part.deinit(a);
     if (cmd == .@"venti/printarenapart") {
-        if (args.len != 1) return error.Usage;
         try describe(io, tz, disk.offset, part, out);
         return 0;
     }
-    if (!checking and args.len != 2) return error.Usage;
-    var stderr_buf: [1024]u8 = undefined;
-    var stderr = Io.File.stderr().writerStreaming(io, &stderr_buf);
-    const err = &stderr.interface;
-    if (!checking and verbose) {
-        try dumpPartition(err, args[0], disk.offset, part);
+    if (verbose != 0) {
+        if (checking) {
+            try report.stamp();
+            try err.print("# arena part version=3 blocksize={d} arenabase={d}\n", .{ part.blocksize, part.start });
+        } else try dumpPartition(err, args[0], disk.offset, part);
         try err.flush();
     }
-    var matches: usize = 0;
+    const matched = try a.alloc(bool, args.len - 1);
+    defer a.free(matched);
+    @memset(matched, false);
     for (part.arenas) |arena| {
         const name = text(&arena.head.name);
         if (args.len > 1) {
-            for (args[1..]) |want| {
-                if (mem.eql(u8, want, name)) break;
+            for (args[1..], matched) |want, *seen| {
+                if (!seen.* and mem.eql(u8, want, name)) {
+                    seen.* = true;
+                    break;
+                }
             } else continue;
         }
-        matches += 1;
         var reader = disk.source.file.reader(io, &rb);
         try reader.seekTo(arena.disk.offset);
         if (checking) {
-            const result = try verify(io, a, &reader.interface, chunk, delay);
-            if (verbose) std.debug.print("{s}: {s}\n", .{ name, if (result.verified) "verified score" else "unsealed" });
+            try report.check(a, &reader.interface, name, chunk, delay);
         } else {
             if (!quiet) {
                 try err.print("copying {s} to standard output\n", .{name});
@@ -327,7 +393,15 @@ pub fn run(io: Io, a: Alloc, tz: ?Str, cmd: @import("command.zig").Command, argv
             try reader.interface.streamExact64(out, arena.head.size);
         }
     }
-    if (matches < args.len - 1) return error.ArenaNotFound;
+    for (args[1..], matched) |name, found| {
+        if (found) continue;
+        if (!checking) {
+            try err.print("{s}: couldn't find arena {s}\n", .{ program, name });
+            return 1;
+        }
+        try report.stamp();
+        try err.print("{s}: did not find arena\n", .{name});
+    }
     return 0;
 }
 

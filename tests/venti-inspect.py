@@ -1,6 +1,7 @@
 """Exercise the Venti inspection commands against a private C build."""
 import hashlib
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess as sp
@@ -24,7 +25,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # skips 4 GiB instead of rewinding by the size of the header.
     source = root / "cmparenas.c"
     source.write_text(source.read_text().replace("-HeadSize, 1", "-(vlong)HeadSize, 1"))
-    for cmd in ("printmap", "printindex", "printarenas", "cmparenas", "reseal", "readifile", "rdarena"):
+    for cmd in ("printmap", "printindex", "printarenas", "cmparenas", "reseal", "readifile", "rdarena", "verifyarena", "printarenapart"):
         sp.run(["9c", cmd + ".c"], cwd=root, env=env, check=True)
         sp.run(["9l", "-o", cmd, cmd + ".o", "libvs.a", "-lventi", "-lthread", "-l9", "-lpthread"],
                cwd=root, env=env, check=True)
@@ -68,6 +69,20 @@ with tempfile.TemporaryDirectory() as tmp:
     prefix = bytearray(8192)
     prefix[512:1024] = b"part arenas 16 8208\n".ljust(512, b"\0")
     (root / "disk").write_bytes(prefix + image + bytes(8192))
+    def compare_report(command, args, data=b""):
+        expected = sp.run(["./" + command, *args], input=data, capture_output=True, cwd=root)
+        actual = sp.run([nine, "venti/" + command, *args], input=data, capture_output=True, cwd=root)
+        assert (actual.returncode, actual.stdout) == (expected.returncode, expected.stdout), (args, actual)
+        def normalize(text):
+            return re.sub(rb"(?m)^\d{4}/\d{4} \d\d:\d\d:\d\d ", b"", text.replace(b"./" + command.encode(), b"venti/" + command.encode()))
+        assert normalize(actual.stderr) == normalize(expected.stderr), (args, actual.stderr, expected.stderr)
+
+    for cmd in ("rdarena", "printarenapart", "verifyarena"):
+        compare_report(cmd, ["-x"])
+    compare_report("rdarena", ["left", "missing"])
+    compare_report("verifyarena", ["-vv"], image[794624:1843200])
+    compare_report("verifyarena", ["-vb1M", "disk:arenas", "missing", "sample0", "sample0"])
+    compare_report("verifyarena", ["-vv", "left"])
     for selector in ("disk:8k-4104k", "disk:arenas"):
         for flags in ([], ["-q"], ["-v"], ["-qv"]):
             args = [*flags, selector, "sample1"]
@@ -118,6 +133,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 target.write_bytes(before)
                 result = sp.run([*cmd, *args], cwd=root, capture_output=True, check=True)
                 results.append((result.stderr, target.read_bytes()))
+            compare_report("verifyarena", ["-vv", "copy", "sample0", "sample1"])
             assert results[0][0] == results[1][0], (version, args, results[0][0], results[1][0])
             assert results[0][1] == results[1][1]
             if mismatch and not force:

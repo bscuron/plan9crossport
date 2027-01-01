@@ -127,7 +127,14 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     data[end - 20:end] = hashlib.sha1(data[start:end]).digest()
     if right.read_bytes() != data:
         raise RuntimeError("unexpected Venti trailer or neighboring arena change")
-    run(nine, ["venti/verifyarena", right.name, "check0"])
+    verified = run(nine, ["venti/verifyarena", "-v", right.name, "check0"])
+    if b"check0: verified score" not in verified.stderr:
+        raise RuntimeError(f"missing Venti verification {verified.stderr!r}")
+    data[end - 1] ^= 1
+    right.write_bytes(data)
+    mismatch = run(nine, ["venti/verifyarena", right.name, "check0", "missing"])
+    if b"check0: mismatch checksum" not in mismatch.stderr or b"missing: did not find arena" not in mismatch.stderr:
+        raise RuntimeError(f"missing Venti diagnostics {mismatch.stderr!r}")
 
     run(nine, ["upas/unvf"], b"Content-Transfer-Encoding: base64\n\nAAEC\nZg==\n--end\n", output=b"\0\1\2f")
     run(nine, ["upas/unvf"], b"Content-Transfer-Encoding: quoted-printable\n\nA=3D=\nB=0a=\n", output=b"A=\nB\n")
