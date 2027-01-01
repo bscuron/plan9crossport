@@ -32,6 +32,38 @@ with tempfile.TemporaryDirectory() as directory:
         check("xd", path)
         check("xd", "rows", path, "rows")
     if os.name == "posix":
+        import resource
+        import signal
+
+        def check_write(limit, data, *args):
+            def restrict_output():
+                signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+                resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
+            def run(*cmd):
+                with tempfile.TemporaryFile(dir=directory) as dest:
+                    result = subprocess.run([*cmd, *args], cwd=directory, input=data,
+                                            stdout=dest, stderr=subprocess.PIPE,
+                                            preexec_fn=restrict_output, timeout=10)
+                    dest.seek(0)
+                    return result.returncode, dest.read(), result.stderr
+
+            expected = run(reference / "xd")
+            for cmd in ((nine, "xd"), (nine.with_name("xd"),)):
+                actual = run(*cmd)
+                assert actual == expected, (cmd, limit, len(data), args, expected, actual)
+
+        # Bio ignores a failing flush at exit, but not errors during formatting.
+        for size in (0, 3, 2048, 4096):
+            check_write(2, b"a" * size)
+        # With -u the first empty row occupies nine bytes. A failed flush
+        # of the address becomes visible only if another file prints a title.
+        for limit in (0, 9, 12, 18):
+            check_write(limit, b"", "-u")
+        Path(directory, "empty").write_bytes(b"")
+        for path in ("missing", "rows"):
+            check_write(15, b"", "-u", "empty", path)
+
         name = os.fsdecode(b"name\xff")
         check("xd", name)
         Path(directory, name).write_bytes(b"abcdef")
