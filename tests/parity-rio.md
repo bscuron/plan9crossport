@@ -98,6 +98,14 @@ reference was plan9port at `5eb5c9fa`.
   and allow the next corner pull to resize it to 490×306. A pull to
   the last pixel from a window starting at (-60,-35) already produced
   1335×830 on both managers and needed no changes.
+* Windows screen-sized clients. For a client at (200,0), C rio made
+  the parent 1280×800 at full screen size and 1288×807 when the
+  client requested one pixel less height. Wine originally kept four
+  visible strips at both sizes. The controller now checks for zero,
+  four and zero strips as the height changes from 800 to 799 and back.
+  It repeats the X11 reverse sweep and corner pull above. Screen size
+  uses the monitor rectangle. Native maximization keeps the existing
+  work-area layout with all four handles available.
 * RIO-07 and 08. The `offgrid` probe checks an exception to the
   stationary border click rule. The C manager applies size hints even
   when the pointer has stayed put. A left-edge click on a 240×150

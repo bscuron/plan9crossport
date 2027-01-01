@@ -218,7 +218,7 @@ fn altTab(shift: bool) void {
     keybd_event(0x12, 0x38, 2, 0);
     Sleep(150);
 }
-fn pullEdge(host: HWND, pid: u32, x: i32, y: i32, to: i32) !void {
+fn pullEdge(host: HWND, pid: u32, x: i32, y: i32, to_x: i32, to_y: i32) !void {
     var area: Rect = undefined;
     if (GetWindowRect(host, &area) == 0) return error.LostClient;
     var after: ?HWND = null;
@@ -230,11 +230,60 @@ fn pullEdge(host: HWND, pid: u32, x: i32, y: i32, to: i32) !void {
         if (owner != pid or IsWindowVisible(edge) == 0 or GetWindowRect(edge, &r) == 0) continue;
         if (x < r.left or x >= r.right or y < r.top or y >= r.bottom) continue;
         const press = (@as(isize, y - r.top) << 16) | (x - r.left);
-        const end = (@as(isize, y - area.top) << 16) | (to - area.left);
+        const end = (@as(isize, to_y - area.top) << 16) | (to_x - area.left);
         if (PostMessageW(edge, 0x201, 1, press) == 0 or PostMessageW(host, 0x200, 1, end) == 0 or PostMessageW(host, 0x202, 0, end) == 0) return error.PostFailed;
         return;
     }
     return error.MissingEdge;
+}
+
+fn expectFrames(pid: u32, want: usize) !void {
+    for (0..60) |_| {
+        var n: usize = 0;
+        var after: ?HWND = null;
+        while (FindWindowExW(null, after, wide("Plan9RioFrame"), null)) |edge| {
+            after = edge;
+            var owner: u32 = 0;
+            _ = GetWindowThreadProcessId(edge, &owner);
+            if (owner == pid and IsWindowVisible(edge) != 0) n += 1;
+        }
+        if (n == want) return;
+        Sleep(50);
+    }
+    return error.WrongFrameCount;
+}
+
+// Run before New so every strip belongs to the independent fixture.
+fn screenSized(init: std.process.Init, host: HWND, pid: u32, client: HWND) !void {
+    const survey = try @import("winmonitors.zig").Survey.read(init.arena.allocator(), false);
+    const primary = survey.areas.items[0];
+    const width = primary.right - primary.left;
+    const height = primary.bottom - primary.top;
+    if (width < 700 or height < 450) return;
+    try expectFrames(pid, 4);
+    var area: Rect = undefined;
+    if (GetWindowRect(host, &area) == 0) return error.LostClient;
+    // Mirror the offset screen-sized request in rio-hints.py edges.
+    // A full-width request one pixel short must restore all four strips.
+    for ([_]i32{ height, height - 1, height }) |h| {
+        if (SetWindowPos(client, null, primary.left + 200, primary.top, width, h, 0x14) == 0) return error.ScreenPlacement;
+        try expectFrames(pid, if (h == height) 0 else 4);
+    }
+    const x = @min(primary.right, area.right) - 1;
+    const y = @min(primary.bottom, area.bottom) - 1;
+    const right = x - area.left;
+    const bottom = y - area.top;
+    if (PostMessageW(host, 0x111, 11, -1) == 0) return error.PostFailed;
+    try mouse(host, 0x204, right - 250, bottom - 170);
+    try mouse(host, 0x205, right - 250, bottom - 170);
+    try mouse(host, 0x204, right, bottom);
+    try mouse(host, 0x200, right - 350, bottom - 241);
+    try mouse(host, 0x205, right - 350, bottom - 241);
+    try expectBox(client, .{ .left = x - 346, .top = y - 237, .right = x - 4, .bottom = y - 4 });
+    try expectFrames(pid, 4);
+    try pullEdge(host, pid, x - 348, y - 239, x - 498, y - 314);
+    try expectBox(client, .{ .left = x - 494, .top = y - 310, .right = x - 4, .bottom = y - 4 });
+    std.debug.print("screen-sized client reshape and corner pull passed\n", .{});
 }
 
 fn hiddenLabelWidth(host: HWND, pid: u32, client: HWND, title: Wide) !i32 {
@@ -269,9 +318,9 @@ fn gestures(host: HWND, client: HWND, pid: u32) !void {
     // edge stays fixed. Pull the new right strip back across to undo.
     const mid = shaped.top + 60;
     const crossed = Rect{ .left = shaped.right + 8, .right = shaped.right + 154, .top = shaped.top, .bottom = shaped.bottom };
-    try pullEdge(host, pid, shaped.left - 2, mid, crossed.right + 4);
+    try pullEdge(host, pid, shaped.left - 2, mid, crossed.right + 4, mid);
     try expectBox(client, crossed);
-    try pullEdge(host, pid, crossed.right + 2, mid, shaped.left - 4);
+    try pullEdge(host, pid, crossed.right + 2, mid, shaped.left - 4, mid);
     try expectBox(client, shaped);
     std.debug.print("crossed border pulls passed\n", .{});
     // Move starts immediately on the target press, with no intervening
@@ -320,6 +369,7 @@ pub fn main(init: std.process.Init) !void {
     const w = try manager(GetProcessId(rio.id.?));
     defer cleanup(title);
     std.debug.print("rio started\n", .{});
+    try screenSized(init, w, GetProcessId(rio.id.?), first);
     // A nonterminal -term command should start directly from New.
     try mouse(w, 0x204, 210, 220);
     try mouse(w, 0x205, 210, 220);
