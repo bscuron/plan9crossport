@@ -52,6 +52,21 @@ with tempfile.TemporaryDirectory() as d:
     query(db, "sys", "a")
     index.unlink()
 
+    # A current header with one readable bucket is still an index.
+    # A failed initial slot read ends the search, but a cached miss
+    # advances to the child on subsequent queries.
+    partial = Path(d) / "partial"
+    (Path(d) / "fallback").write_text("sys=b tag=third\n")
+    prefix = b"database file=fallback\n"
+    partial.write_bytes(prefix + b"sys=a tag=first\nsys=b tag=second\n")
+    stamp = int(partial.stat().st_mtime)
+    Path(f"{partial}.sys").write_bytes(stamp.to_bytes(4, "little") +
+                                      (2).to_bytes(4, "little") +
+                                      len(prefix).to_bytes(3, "little"))
+    query(partial, "sys", "a")
+    query(partial, "sys", "b")
+    query(partial, "sys", "b", "tag", "3")
+
     # Skip the first matching entry, then prefer a later field on the
     # matching line over both the line prefix and the entry default.
     db.write_bytes(b"sys=a other=x\ntag=default\n prev=one tag=early sys=a tag=" +
