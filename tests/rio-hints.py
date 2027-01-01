@@ -29,6 +29,10 @@ int main(int argc, char **argv) {
         XSetWMHints(d, w, &wm);
     }
     if (argc > 4) XSetTransientForHint(d, w, strtoul(argv[4], NULL, 0));
+    if (!strcmp(argv[1],"undersized")) {
+        sz.flags |= PMinSize;
+        sz.min_width=260; sz.min_height=170;
+    }
     if (!strcmp(argv[1],"limited")) {
         sz.flags |= PMinSize | PMaxSize | PResizeInc;
         sz.min_width=100; sz.min_height=60;
@@ -177,6 +181,28 @@ def exercise(manager, kind=None):
                 s.move(1000, 500)
                 s.button(3, False)
                 return
+            if kind == "offgrid":
+                a = probe("gravity", 400, 300)
+                s.click(1, 398, 350)
+                assert dimensions(a) == ([410, 300, 230, 149], True), dimensions(a)
+                b = probe("undersized", 100, 100)
+                s.move(900, 240)
+                s.button(3, True)
+                s.move(900, 272)
+                s.button(3, False)
+                s.drag(3, 150, 150, 45, 60)
+                assert dimensions(b) == ([100, 100, 240, 150], True), dimensions(b)
+                s.drag(3, 98, 140, 45, 60)
+                assert dimensions(b) == ([100, 100, 240, 150], True), dimensions(b)
+                s.click(1, 342, 252)
+                assert dimensions(b) == ([100, 100, 260, 170], True), dimensions(b)
+                # The same menu Move now succeeds with the corrected size.
+                s.move(900, 240)
+                s.button(3, True)
+                s.button(3, False)
+                s.drag(3, 150, 150, 45, 60)
+                assert dimensions(b) == ([145, 160, 260, 170], True), dimensions(b)
+                return
             if kind == "gravity":
                 a = probe("gravity", 400, 300)
                 s.drag(1, 398, 298, -50, -47)
@@ -293,5 +319,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
+    for kind in sys.argv[2:] or ("offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)

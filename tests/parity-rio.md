@@ -80,6 +80,13 @@ reference was plan9port at `5eb5c9fa`.
   maximum size 330×240. The reference produced 280×195, 330×240 and
   100×60. The previous port gave 288×203, 418×271 and 106×64. The
   updated port follows the reference for all three gestures.
+* RIO-07 and 08. The `offgrid` probe checks an exception to the
+  stationary border click rule. The C manager applies size hints even
+  when the pointer has stayed put. A left-edge click on a 240×150
+  client with a 74×45 base and 12×8 increments produced 230×149
+  and held the right edge fixed. Zig previously retained 240×150.
+  Both managers now also refuse to move a 240×150 client with a
+  260×170 minimum until a corner click expands it to that size.
 * RIO-07. Run `tests/rio-hints.py` with the manager path followed by
   `gravity GridTerm` for two more comparisons. With SouthEastGravity
   the northwest pull and button 3 move already agreed, so we skipped
