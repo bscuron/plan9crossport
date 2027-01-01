@@ -179,6 +179,18 @@ grep -q 'One=20message' "$tmp/display"
 printf 'From abc Wed\nTo: bob\nSubject: FREE!!!\n\nHello World! 123\n' | "$nine" upas/msgtok >"$tmp/tokens"
 grep -q '^Subject\*FREE!!!$' "$tmp/tokens"
 grep -q '^stem\*world$' "$tmp/tokens"
+# ARGBEGIN consumes -r after the classifier is loaded. The token length
+# uses Plan 9 atoi even for grouped flags and a hexadecimal argument.
+printf 'first abc' >"$tmp/message"
+"$nine" upas/msgtok -Dn0x4 -rmissing -- "$tmp/message" >"$tmp/got" 2>"$tmp/trace"
+printf 'irst\nabc\n' >"$tmp/expected"
+cmp "$tmp/expected" "$tmp/got"
+printf 'f¦irst¦ ¦abc¦' | cmp - "$tmp/trace"
+printf 'foo\377 xyz' | "$nine" upas/msgtok -D >"$tmp/got" 2>"$tmp/trace"
+printf 'foo\nxyz\n' | cmp - "$tmp/got"
+printf 'foo¦ ¦xyz¦' | cmp - "$tmp/trace"
+if "$nine" upas/msgtok -n 2>"$tmp/trace"; then exit 1; fi
+printf 'usage: msgtok [-D] [-r /mail/lib/classify.re] [file]\n' | cmp - "$tmp/trace"
 printf '# hash table\n*nmsg*\t10 2000000000\nwork\t9 2000000000\nbuy\t1 2000000000\n' >"$tmp/good"
 printf '# hash table\n*nmsg*\t10 2000000000\nwork\t1 2000000000\nbuy\t8 2000000000\n' >"$tmp/bad"
 printf '# hash table\nbuy\t1\nunknown\t1\n' >"$tmp/tokens"
