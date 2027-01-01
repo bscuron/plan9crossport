@@ -527,7 +527,7 @@ const Manager = struct {
             m.focused = id;
             if (id != 0) {
                 try m.select(id, true);
-                if (m.find(id)) |i| {
+                if (m.findAny(id)) |i| {
                     m.keyboard.sequence += 1;
                     m.clients.items[i].activation = m.keyboard.sequence;
                 }
@@ -535,9 +535,12 @@ const Manager = struct {
             try m.property(m.atoms.active, 33, id);
         }
         if (mode == .raise or mode == .raised) {
-            if (m.find(id)) |i| m.top(i);
+            if (m.findAny(id)) |i| m.top(i);
         }
         if ((mode == .raise or mode == .initial) and id != 0) try m.w.request(12, 0, &.{ id, 64, 0 }, "");
+        // active() returns immediately for the current client. A prior
+        // raise of an unmapped frame may have left X focus elsewhere.
+        if (!changed and id != 0) return;
         try m.w.request(42, 1, &.{ if (id == 0) m.w.id + 32 else id, 0 }, "");
         if (changed and id != 0) try m.focusProtocol(id, true);
     }
@@ -968,7 +971,9 @@ const Manager = struct {
             n += 1;
         };
         try m.w.request(12, 0, req[0..n], "");
-        if (mask & 64 != 0) try m.focus(id, .raised);
+        // A withdrawn client still has a frame in configurereq. Above
+        // makes it current even though X will reject the focus request.
+        if (raise and m.findAny(id) != null) try m.focus(id, .raised);
     }
     fn cleanup(m: *Manager) !void {
         try m.cancel();
@@ -1059,6 +1064,9 @@ const Manager = struct {
         }
         if (m.debug) std.debug.print("rio: screen {d} event {d} window 0x{x}\n", .{ m.screen, msg[0] & 127, id });
         switch (msg[0] & 127) {
+            0 => if (msg[1] == 8 and msg[10] == 42) {
+                std.debug.print("rio: X_SetInputFocus(0x{x}): BadMatch (invalid parameter attributes)\n", .{X.word(msg, 4)});
+            },
             1 => if (msg[1] != 0) {
                 if (m.menu.n != 0) {
                     try m.menu.close();
@@ -1181,7 +1189,13 @@ const Manager = struct {
                     return null;
                 }
                 if (m.find(window)) |i| {
-                    if (id == m.atoms.active) try m.activate(i);
+                    if (id == m.atoms.active) {
+                        // Explicit EWMH activation can reclaim X focus
+                        // even when rio already considers this client current.
+                        const current = m.focused == window;
+                        try m.activate(i);
+                        if (current) try m.w.request(42, 1, &.{ window, 0 }, "");
+                    }
                     if (id == m.atoms.change and value == 3) try m.hide(i);
                 }
             },

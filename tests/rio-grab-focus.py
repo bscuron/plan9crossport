@@ -20,6 +20,10 @@ def exercise(case):
         names = {}
         state = x.XInternAtom(d, b"_NET_WM_STATE", 0)
 
+        def set_group(w, group):
+            hints = (C.c_ulong * 9)(1 << 6, 0, 0, 0, 0, 0, 0, 0, group)
+            x.XChangeProperty(d, w, 35, 35, 32, 0, hints, 9)
+
         def create(name, screen=0, owner=None, mapped=True, group=None):
             w = x.XCreateSimpleWindow(d, x.XRootWindow(d, screen), 100 + 290*len(names),
                                       100, 230, 150, 1, 0, 0xeeeeee)
@@ -28,8 +32,7 @@ def exercise(case):
             if owner is not None:
                 x.XSetTransientForHint(d, w, owner)
             if group is not None:
-                hints = (C.c_ulong * 9)(1 << 6, 0, 0, 0, 0, 0, 0, 0, group)
-                x.XChangeProperty(d, w, 35, 35, 32, 0, hints, 9)
+                set_group(w, group)
             if name == "T":
                 klass = b"probe\0HeldTerm\0"
                 x.XChangeProperty(d, w, 67, 31, 8, 0, klass, len(klass))
@@ -95,7 +98,9 @@ def exercise(case):
             create("A")
             create("B")
             create("C", screen=int(case == "startup-dual"))
-        rio = sp.Popen([str(Path(sys.argv[1]).resolve()), "-virtuals", "2", "-term", "true"], cwd=cwd, env=env)
+        change_owner = case in ("change-hidden", "change-withdrawn")
+        rio = sp.Popen([str(Path(sys.argv[1]).resolve()), "-virtuals", "2", "-term", "true"],
+                       cwd=cwd, env=env, stderr=sp.PIPE if change_owner else None)
         try:
             time.sleep(.8)
             if case == "startup-iconic":
@@ -192,6 +197,38 @@ def exercise(case):
                     tab()
                     check("forward", expected, "ABC" if i < 4 else "ABCD")
                 assert rio.poll() is None
+                print(case, "passed", flush=True)
+                return
+            if change_owner:
+                a = create("A")
+                b = create("B")
+                dialog = create("D", owner=b, group=a)
+                check("dialog", "D", "ABD")
+                set_group(dialog, b)
+                x.XSetTransientForHint(d, dialog, a)
+                check("switch owner and group", "D", "ABD")
+                if case == "change-hidden":
+                    x.XIconifyWindow(d, a, 0)
+                else:
+                    x.XWithdrawWindow(d, a, 0)
+                check("owner gone", "D", "BD")
+                # Above makes A current in rio, but X cannot focus it
+                # while unmapped. Restoring A leaves X focus on D.
+                x.XRaiseWindow(d, a)
+                check("raise owner", "D", "BD")
+                x.XMapWindow(d, a)
+                check("restore owner", "D", "ABD")
+                x.XWithdrawWindow(d, dialog, 0)
+                check("withdraw dialog", "-", "AB")
+                x.XMapWindow(d, dialog)
+                check("remap dialog", "D", "ABD")
+                x.XIconifyWindow(d, dialog, 0)
+                check("return to new owner", "A", "AB")
+                assert rio.poll() is None
+                rio.terminate()
+                _, errors = rio.communicate(timeout=5)
+                expected = f"rio: X_SetInputFocus({a:#x}): BadMatch (invalid parameter attributes)"
+                assert errors.decode().splitlines().count(expected) == 1, errors
                 print(case, "passed", flush=True)
                 return
             if case in ("hidden-owner", "hidden-owner-switch", "withdrawn-owner-switch"):
@@ -371,6 +408,7 @@ def exercise(case):
 for case in sys.argv[2:] or ("before", "after", "owner-destroy", "dual", "sweep", "terminal", "desktop", "hide",
                               "startup-iconic", "startup-late", "startup-forget", "startup-raise", "startup-lower", "late-map",
                               "startup-0", "startup-1", "startup-2", "startup-3", "startup-dual",
+                              "change-hidden", "change-withdrawn",
                               "hidden-owner", "hidden-owner-switch", "withdrawn-owner-switch",
                               "owner-remap-0", "owner-remap-1", "owner-remap-2", "owner-remap-3",
                               "menu-unmap", "menu-withdraw", "sweep-unmap", "sweep-withdraw"):

@@ -130,6 +130,13 @@ reference was plan9port at `5eb5c9fa`.
   withdrawn still focused A in Zig. The reference retained only B.
   The `hidden-owner-switch` and `withdrawn-owner-switch` probes now
   leave neither client focused after hiding B in both managers.
+  In `change-hidden` and `change-withdrawn`, dialog D switches its
+  owner from B to A and its group leader from A to B while mapped.
+  Raising A while it is unmapped makes it current in C rio but X
+  rejects the focus request with BadMatch. Zig previously took focus
+  from D on unhide or ignored the withdrawn owner's raise. Both now
+  leave X focus on D when A returns and restore focus to A after
+  withdrawing, remapping and hiding D.
   When the probe queued two XMapWindow requests for a dialog of an
   inactive owner, Zig gave the dialog focus on the second request.
   The reference raised the dialog and kept the current client focused.
