@@ -876,10 +876,32 @@ test "libip legacy words, omitted prefixes, embedded IPv4 and masks" {
         "/0x40",                 "/ 32suffix",   "/129",        "/999",           "/bad",                   "255.255.255.0",    "::ffff:255.255.255.0",
     }) |s| {
         var expected: [16]u8 = undefined;
-        _ = parseip(&expected, s);
+        var got: [16]u8 = undefined;
+        try t.expectEqual(parseip(&expected, s), try p9.ip.parseipInto(&got, std.mem.span(s)));
+        try t.expectEqual(expected, got);
         try t.expectEqual(expected, try p9.ip.parseip(std.mem.span(s)));
-        _ = parseipmask(&expected, s);
+        try t.expectEqual(parseipmask(&expected, s), try p9.ip.parseipmaskInto(&got, std.mem.span(s)));
+        try t.expectEqual(expected, got);
         try t.expectEqual(expected, try p9.ip.parseipmask(std.mem.span(s)));
+    }
+}
+
+extern fn defmask([*]const u8) *const [16]u8;
+extern const v4prefix: [16]u8;
+
+test "libip mapped prefix and class mask table" {
+    const ip = p9.ip;
+    try t.expectEqual(v4prefix, ip.v4prefix);
+    var prev = ip.IPnoaddr;
+    for ([_]u8{ 0, 63, 64, 127, 128, 191, 192, 255 }) |first| {
+        const addr = ip.v4tov6(.{ first, 2, 3, 4 });
+        const expected = defmask(&addr).*;
+        try t.expectEqual(expected, ip.classmask[ip.CLASS(addr[ip.IPv4off..])]);
+        try t.expectEqual(expected, ip.mask(ip.defmask(addr)));
+        try t.expect(ip.ipcmp(prev, addr) < 0);
+        try t.expect(ip.ipcmp(addr, prev) > 0);
+        try t.expect(ip.ipmove(&prev, addr) == &prev);
+        try t.expectEqual(0, ip.ipcmp(prev, addr));
     }
 }
 
