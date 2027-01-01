@@ -352,6 +352,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .paint => return @import("paint.zig").run(io, alloc, env, args),
         .ico => return @import("ico.zig").run(io, alloc, env, if (direct != null) self else argv[0], args, false, out),
         .toico => return @import("ico.zig").run(io, alloc, env, if (direct != null) self else argv[0], args, true, out),
+        .jpegdump => return @import("jpegdump.zig").run(io, args, out),
         .ppm, .png, .bmp, .gif, .yuv, .jpg => return @import("ppm.zig").run(std.meta.stringToEnum(@import("ppm.zig").Format, @tagName(cmd)).?, io, alloc, env, args, out),
         .topng => return @import("png.zig").topng(io, alloc, args, out),
         .togif => return @import("togif.zig").run(io, alloc, args, out),
