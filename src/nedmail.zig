@@ -586,8 +586,8 @@ const Reader = struct {
         return .{ .re = try @import("regexp.zig").compile(r.a, pattern, .{}), .delimiter = delimiter };
     }
 
-    fn address(r: *Reader, s: *Str, loc: *Location, default: usize) !void {
-        const last = loc.items.len;
+    fn address(r: *Reader, s: *Str, loc: *Location, nested: bool) !void {
+        var last = loc.items.len;
         var id = loc.id;
         while (true) {
             // parseaddr consumes a sign before deciding which kind of
@@ -608,10 +608,18 @@ const Reader = struct {
                     loc.id = id;
                     if (try search.matches(r, loc)) break;
                 }
-            } else if (s.len != 0 and s.*[0] == ',') {
-                id = @min(1, last);
-            } else if (s.len != 0 and (s.*[0] == '$' or s.*[0] == '.')) {
-                if (s.*[0] == '$') id = last;
+            } else if (s.len != 0 and (s.*[0] == ',' or s.*[0] == '$')) {
+                // parseaddr resolves these against first, even when a
+                // signed address started from a nested current message.
+                if (!nested) {
+                    loc.* = .{ .items = r.messages, .natural = r.cur.natural };
+                    last = r.messages.len;
+                }
+                if (s.*[0] == '$') {
+                    id = last;
+                    s.* = s.*[1..];
+                } else id = @min(1, last);
+            } else if (s.len != 0 and s.*[0] == '.') {
                 s.* = s.*[1..];
             } else if (sign) |direction| {
                 const n = try number(s) orelse 1;
@@ -623,21 +631,26 @@ const Reader = struct {
                     id -= n;
                 }
             } else {
-                id = if (try number(s)) |n| try loc.positionOf(n) else default;
+                if (try number(s)) |n| id = try loc.positionOf(n);
             }
             if (id > last) return error.Address;
             if (s.len == 0 or std.mem.findScalar(u8, "+-/%", s.*[0]) == null) break;
         }
-        loc.id = id;
+        // An unsigned zero names &top at every MIME level. Resolve
+        // chained sibling offsets before returning to the root list.
+        if (id == 0) loc.* = .{ .items = r.messages, .natural = r.cur.natural } else loc.id = id;
     }
     fn select(r: *Reader, s: *Str) !Location {
-        const absolute = s.len != 0 and (std.ascii.isDigit(s.*[0]) or s.*[0] == '$' or s.*[0] == ',');
+        const absolute = s.len != 0 and std.ascii.isDigit(s.*[0]);
         var loc = if (absolute) Location{ .items = r.messages, .natural = r.cur.natural } else r.cur;
-        try r.address(s, &loc, loc.id);
+        try r.address(s, &loc, false);
         while (s.len > 0 and s.*[0] == '.') {
             s.* = s.*[1..];
-            try loc.descend();
-            try r.address(s, &loc, 1);
+            if (loc.id == 0) {
+                if (r.messages.len == 0) return error.NoParts;
+                loc.id = 1;
+            } else try loc.descend();
+            try r.address(s, &loc, true);
         }
         return loc;
     }
