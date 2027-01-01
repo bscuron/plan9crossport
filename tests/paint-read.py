@@ -167,3 +167,27 @@ for case in [
 ]:
     reference = flood(original, *case)
     assert reference == flood(ported, *case), case[:3]
+
+
+def canvas(exe, channel, sample):
+    with private_display(plan9) as (screen, env, cwd):
+        env.update(PLAN9_DISPLAY="x11", font="*default*")
+        header = b"%11s %11d %11d %11d %11d " % (channel, -3, 6, 3, 9)
+        (cwd / "in").write_bytes(header + sample * 18)
+        with window(exe, screen, env, cwd, "in"):
+            def frame(stage):
+                image = screen.snapshot(stage)
+                return b"".join(image.row(440, y, 20) for y in range(295, 305))
+
+            native = frame("native")
+            screen.move(450, 300)
+            screen.type("+")
+            zoom = frame("zoom")
+            screen.type("0")
+            screen.click(1, 450, 300)
+            return native, zoom, frame("stroke")
+
+
+for channel, sample in [(b"r8", b"\x40"), (b"a8", b"\x80"), (b"m8a8", b"\xff\x21")]:
+    reference = canvas(original, channel, sample)
+    assert canvas(ported, channel, sample) == reference, channel
