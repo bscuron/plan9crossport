@@ -667,7 +667,7 @@ const Machine = struct {
             // by the first token, unless a shift on error forbids a default.
             for (st.table, 0..) |*entry, id| {
                 if (entry.* == std.math.minInt(i32)) {
-                    if (m.verbose) try st.errors.append(m.g.a, id);
+                    try st.errors.append(m.g.a, id);
                     entry.* = 0;
                 } else if (entry.* < 0) {
                     const n: usize = @intCast(-entry.*);
@@ -883,21 +883,24 @@ fn generate(m: *const Machine, options: Options, filename: Str, w: *Io.Writer) !
     try w.print("\nstatic const int yytable[{d}][{d}] = {{\n", .{ m.states.items.len, g.symbols.items.len });
     for (m.states.items) |st| {
         try w.writeAll("{");
-        for (st.table) |v| try w.print("{d},", .{v});
+        for (st.table, 0..) |v, id| {
+            // A missing terminal entry falls back to the state's selected
+            // reduction. A nonassociative conflict is an explicit error.
+            const fallback = v == 0 and g.symbols.items[id].code != null and std.mem.indexOfScalar(usize, st.errors.items, id) == null;
+            try w.print("{d},", .{if (fallback) -@as(i32, @intCast(st.default_rule)) else v});
+        }
         try w.writeAll("},\n");
     }
     try w.writeAll("};\nstatic const int yydefault[] = {\n");
+    for (m.states.items) |st| try w.print("-{d},", .{st.default_rule});
+    try w.writeAll("};\nstatic const int yylookahead[] = {\n");
     for (m.states.items) |st| {
-        var reduce: i32 = 0;
-        for (st.table, 0..) |entry, id| {
+        // Simple reduction states do not call yylex until after the action.
+        const read = for (st.table, 0..) |entry, id| {
             if (g.symbols.items[id].code == null or entry == 0) continue;
-            if (entry > 0 or (reduce != 0 and reduce != entry)) {
-                reduce = 0;
-                break;
-            }
-            reduce = entry;
-        }
-        try w.print("{d},", .{reduce});
+            if (entry > 0 or -entry != st.default_rule) break true;
+        } else st.errors.items.len != 0 or st.default_rule == 0;
+        try w.print("{d},", .{@intFromBool(read)});
     }
     try w.writeAll("};\nstatic const int yylength[] = {");
     for (g.rules.items) |r| try w.print("{d},", .{r.rhs.len});
@@ -924,31 +927,36 @@ const parser_start =
     \\{
     \\#define YYACCEPT return 0
     \\#define YYABORT return 1
-    \\#define YYERROR goto yyrecover
+    \\#define YYERROR goto yyerrlab
     \\#define yyclearin (yychar=-1)
     \\#define yyerrok (yyerrflag=0)
     \\    int yystack[YYMAXDEPTH]={0};
     \\    YYSTYPE yyvalues[YYMAXDEPTH]={0};
     \\    int yytop=0, yychar=-1, yycode, yyact, yyrule;
+    \\#ifndef YYARG
+    \\    YYSTYPE yyoldval=yyval, yyoldlval=yylval;
+    \\    int yyolderrs=yynerrs, yyoldflag=yyerrflag;
+    \\#endif
+    \\    yyvalues[0]=yyval;
     \\    yynerrs=yyerrflag=0;
     \\    for(;;) {
     \\        YYTRACE(4,"char %s in %s",yytokname(yychar),yystatname(yystack[yytop]));
     \\yynewstate:
     \\        yyact=yydefault[yystack[yytop]];
-    \\        if(!yyact) {
+    \\        if(yylookahead[yystack[yytop]]) {
     \\            if(yychar<0) {
     \\                yychar=YYLEX();
     \\                YYTRACE(3,"lex " YYHEX " %s\n",(unsigned long)yychar,yytokname(yychar<=0 ? 0 : yychar));
     \\                if(yychar<0) yychar=0;
     \\            }
     \\            yycode=yytranslate(yychar);
-    \\            yyact=yycode<0 ? 0 : yytable[yystack[yytop]][yycode];
+    \\            if(yycode>=0) yyact=yytable[yystack[yytop]][yycode];
     \\        }
-    \\        if(yyact==2147483647) YYACCEPT;
+    \\        if(yyact==2147483647) goto yysuccess;
     \\        if(yyact>0) {
     \\            if(++yytop>=YYMAXDEPTH) goto yyoverflow;
     \\            yystack[yytop]=yyact;
-    \\            yyvalues[yytop]=yylval;
+    \\            yyvalues[yytop]=yyval=yylval;
     \\            yychar=-1;
     \\            if(yyerrflag>0) yyerrflag--;
     \\            continue;
@@ -959,21 +967,22 @@ const parser_start =
     \\                YYTRACE(1,"%ssaw %s\n",yystatname(yystack[yytop]),yytokname(yychar));
     \\                yynerrs++;
     \\            }
-    \\yyrecover:
     \\            if(yyerrflag==3) {
     \\                YYTRACE(YYDISCARD,"error recovery discards %s\n",yytokname(yychar));
-    \\                if(yychar<=0) YYABORT;
+    \\                if(yychar<=0) goto yyfailed;
     \\                yychar=-1;
     \\                goto yynewstate;
     \\            }
+    \\yyrecover:
     \\            yyerrflag=3;
     \\            while((yyact=yytable[yystack[yytop]][1])<=0) {
-    \\                if(yytop==0) YYABORT;
+    \\                if(yytop==0) goto yyfailed;
     \\                YYTRACE(2,"error recovery pops state %d, uncovers %d\n",yystack[yytop],yystack[yytop-1]);
     \\                yytop--;
     \\            }
     \\            if(++yytop>=YYMAXDEPTH) goto yyoverflow;
     \\            yystack[yytop]=yyact;
+    \\            yyvalues[yytop]=yyval;
     \\            continue;
     \\        }
     \\        yyrule=-yyact;
@@ -989,9 +998,25 @@ const parser_end =
     \\        yystack[yytop]=yyact;
     \\        yyvalues[yytop]=yyval;
     \\    }
+    \\yyerrlab:
+    \\    yytop-=yylength[yyrule];
+    \\    yynerrs++;
+    \\    goto yyrecover;
     \\yyoverflow:
     \\    yyerror("yacc stack overflow");
-    \\    YYABORT;
+    \\yyfailed:
+    \\    yyact=1;
+    \\    goto yyreturn;
+    \\yysuccess:
+    \\    yyact=0;
+    \\yyreturn:
+    \\#ifndef YYARG
+    \\    yyval=yyoldval;
+    \\    yylval=yyoldlval;
+    \\    yynerrs=yyolderrs;
+    \\    yyerrflag=yyoldflag;
+    \\#endif
+    \\    return yyact;
     \\}
     \\
 ;
