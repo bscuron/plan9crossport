@@ -479,10 +479,22 @@ def reshape_checks(screen):
     check_frame(changed, *smaller, True)
     check_frame(changed, *first, False)
 
+    # Pick the second client, then start the rectangle inside the first.
+    # Neither the sweep press nor crossing the gap may retarget Reshape.
+    screen.click(3, 950, 100)
+    pick()
+    across = (510, 270, 545, 270)
+    preview = screen.drag(3, *across, "reshape-across")
+    check_outline(preview, *across)
+    check_frame(preview, *smaller, True)
+    check_frame(screen.snapshot("reshape-across-done"), *across, True)
+
     screen.click(3, 950, 100)
     screen.click(3, 850, 380)
     check_outline(screen.drag(3, *second, "reshape-restoring"), *second)
-    check_frame(screen.snapshot("reshape-restored"), *second, True)
+    restored = screen.snapshot("reshape-restored")
+    check_frame(restored, *second, True)
+    check_frame(restored, *first, False)
     screen.click(3, 950, 100)
 
 

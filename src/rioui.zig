@@ -548,6 +548,10 @@ pub fn desktopChanged() void {
 pub fn sweeping() bool {
     return state.mode == .aim or state.mode == .drag;
 }
+pub fn updateSweepMotion(host: HWND, x: i32, y: i32) void {
+    if (state.mode == .aim) return pointer(.aim);
+    if (state.mode == .drag) updateSweep(host, true, x, y);
+}
 // Wine may deliver a button transition to an overlapping client even
 // though rio still owns capture. Reuse the native sweep state machine.
 pub fn updateSweep(host: HWND, pressed: bool, x: i32, y: i32) void {

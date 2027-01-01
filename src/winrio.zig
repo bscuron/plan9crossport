@@ -95,6 +95,26 @@ fn tabHook(code: i32, message: usize, data: isize) callconv(.winapi) isize {
     return CallNextHookEx(null, code, message, data);
 }
 
+// SetCapture alone cannot guarantee a pick over a foreign window when
+// rio is in the background. Grab just the two right-button clicks for
+// Reshape, including a down/up pair shorter than the pointer timer tick.
+// WH_MOUSE_LL runs on our thread. Leave hit testing and layout to the
+// normal message loop and let every other mouse event pass through.
+fn reshapeButton(code: i32, message: usize, data: isize) callconv(.winapi) isize {
+    if (code == 0 and (message == 0x204 or message == 0x205)) {
+        if (active) |m| if (m.host) |host| {
+            if (m.reshape_hook != null and (m.select == 11 or ui.sweeping())) {
+                // MSLLHOOKSTRUCT starts with the screen point.
+                const pt: *const Point = @ptrFromInt(@as(usize, @bitCast(data)));
+                var p = pt.*;
+                _ = MapWindowPoints(null, host, &p, 1);
+                if (PostMessageW(host, ui.grab_message, message, ui.mousePoint(p.x, p.y)) != 0) return 1;
+            }
+        };
+    }
+    return CallNextHookEx(null, code, message, data);
+}
+
 extern "user32" fn GetAsyncKeyState(i32) callconv(.winapi) i16;
 extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
 extern "user32" fn ReleaseCapture() callconv(.winapi) i32;
@@ -543,6 +563,7 @@ const Manager = struct {
     live_resize: bool,
     select: ?usize = null,
     picked: ?HWND = null,
+    reshape_hook: ?Handle = null,
     adopt_pid: ?u32 = null,
     debug: bool = false,
     last_report: ?HWND = null,
@@ -921,6 +942,21 @@ const Manager = struct {
         c.desktop = m.desktop;
         c.state = .mapped;
     }
+    fn releaseReshape(m: *Manager) void {
+        const hook = m.reshape_hook orelse return;
+        m.reshape_hook = null;
+        _ = UnhookWindowsHookEx(hook);
+    }
+    fn selectTarget(m: *Manager, host: HWND, id: usize) void {
+        m.releaseReshape();
+        m.select = id;
+        m.picked = null;
+        captureForeground(host);
+        _ = SetCapture(host);
+        if (id == 11) m.reshape_hook = SetWindowsHookExW(14, reshapeButton, m.instance, 0);
+        _ = SetTimer(host, 2, 16, null);
+        ui.grabPointer(host, .target);
+    }
     fn command(m: *Manager, host: HWND, id: usize, l: isize) void {
         if (m.busy) return;
         m.refresh();
@@ -935,12 +971,7 @@ const Manager = struct {
             return;
         }
         if (l == -1 and (id == 4 or id == 5 or id == 10 or id == 11)) {
-            m.select = id;
-            m.picked = null;
-            captureForeground(host);
-            _ = SetCapture(host);
-            _ = SetTimer(host, 2, 16, null);
-            ui.grabPointer(host, .target);
+            m.selectTarget(host, id);
             return;
         }
         switch (id) {
@@ -959,11 +990,7 @@ const Manager = struct {
                     c.show(false);
                     m.fallback();
                 } else {
-                    m.select = id;
-                    captureForeground(host);
-                    _ = SetCapture(host);
-                    _ = SetTimer(host, 2, 16, null);
-                    ui.grabPointer(host, .target);
+                    m.selectTarget(host, id);
                 }
             },
             6 => m.restore(null),
@@ -1024,6 +1051,17 @@ const Manager = struct {
             d.pointer();
             const pressed = GetAsyncKeyState(d.key()) < 0;
             _ = m.motion(host, if (pressed) 0x200 else d.down + 1, p, false);
+            return;
+        }
+        // Consumed button messages need not update GetAsyncKeyState.
+        // Use the timer only for motion when the grab supplies both edges.
+        if (m.reshape_hook != null) {
+            if (m.select != null) {
+                ui.pointer(.target);
+            } else {
+                _ = MapWindowPoints(null, host, &p, 1);
+                ui.updateSweepMotion(host, p.x, p.y);
+            }
             return;
         }
         const pressed = GetAsyncKeyState(2) < 0;
@@ -1108,15 +1146,14 @@ const Manager = struct {
                 m.cancel();
                 return true;
             }
-            m.select = null;
             const c = m.atPoint(p) orelse {
                 m.cancel();
                 return true;
             };
-            if (id == 10) m.begin(c, p, msg) else {
-                m.select = id;
-                m.picked = c.frames[0];
-            }
+            if (id == 10) {
+                m.select = null;
+                m.begin(c, p, msg);
+            } else m.picked = c.frames[0];
             return true;
         }
         const drag = &m.drag.?;
@@ -1162,6 +1199,7 @@ const Manager = struct {
         if (!std.meta.eql(c.box, d.base)) c.place(d.base);
     }
     fn endGesture(m: *Manager) void {
+        m.releaseReshape();
         m.select = null;
         m.picked = null;
         if (m.host) |host| _ = KillTimer(host, 2);
@@ -1231,6 +1269,7 @@ fn frameProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
 }
 fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
     const m = active orelse return DefWindowProcW(hwnd, msg, w, l);
+    defer if (m.select != 11 and !ui.sweeping()) m.releaseReshape();
     if (msg == 0x21) return 3; // MA_NOACTIVATE
     if (msg == 0x20) {
         if (m.drag) |drag| {
@@ -1399,6 +1438,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     }
     _ = ShowWindow(input_window.?, 4);
     manager.host = host;
+    defer manager.releaseReshape();
     tab_held = false;
     const keys = SetWindowsHookExW(13, tabHook, instance, 0);
     if (keys == null) std.debug.print("rio: could not grab Alt+Tab\n", .{});
