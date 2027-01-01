@@ -1009,6 +1009,12 @@ callers. A transport supplies `send`, `receive` and `discard`. Use `start` and
 `canFinish` for polling, or `rpc` to wait. Cancellation reserves the tag
 until the outstanding response arrives.
 
+Call `startWorkers()` on an idle mux for a dedicated reader and writer.
+Keep the mux at a stable address until `deinit`, which cancels and joins
+both workers. Use a transport that supports cancellable, simultaneous reads
+and writes. The writer queues requests by value. Keep any referenced data
+alive until transmission finishes, even if the caller cancels the RPC.
+
 `plan9.thread.Channel(T)` uses caller-owned storage. Pass an empty slice for
 a rendezvous. Channels in the same `Domain` can exchange different payload
 types in one `alt` call. Null alternatives are disabled. A nonblocking call
@@ -1078,7 +1084,9 @@ Free the first result with the supplied allocator or call `chain.deinit(allocato
 on a non-null chain.
 
 `plan9.string.String` has a cursor for writing and parsing. Use `retain()`
-to share storage, `unique()` before modifying shared data, and `deinit()`
+to share storage and cursor position, or `clone()` for an independent copy.
+Use `len()` to get the cursor offset. Call `unique()` before modifying shared
+data and `deinit()`
 to release each reference. `InputStack` follows nested `#include` directives
 relative to the directory passed to its initializer. It reports excessive
 nesting as an error at 32 open files.
