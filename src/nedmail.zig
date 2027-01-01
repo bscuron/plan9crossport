@@ -50,7 +50,7 @@ fn number(s: *Str, cur: usize, last: usize) !?usize {
     s.* = s.*[i..];
     return n;
 }
-fn header(a: Alloc, m: *const Message, id: Str, out: *Io.Writer) anyerror!void {
+fn headerFields(a: Alloc, m: *const Message, id: Str, out: *Io.Writer) !void {
     const desc = try std.fmt.allocPrint(a, "{s}    {s}", .{ id, m.mime });
     try out.print("{s:<32} {d:<6} ", .{ desc, m.raw.len });
     if (m.filename.len > 0) try out.print("(file,{s})", .{m.filename});
@@ -58,43 +58,102 @@ fn header(a: Alloc, m: *const Message, id: Str, out: *Io.Writer) anyerror!void {
         const s = m.field(field);
         if (s.len > 0) try out.print("({s},{s})", .{ key, s });
     }
+}
+
+fn header(a: Alloc, m: *const Message, id: Str, out: *Io.Writer) anyerror!void {
+    try headerFields(a, m, id, out);
     try out.writeByte('\n');
     for (m.parts.items, 1..) |*part, i| try header(a, part, try std.fmt.allocPrint(a, "{s}.{d}", .{ id, i }), out);
 }
-fn print(a: Alloc, m: *const Message, out: *Io.Writer) !void {
-    try out.writeAll(m.unixheader);
-    if (!m.mime_part and m.header.len > 0) {
-        try out.writeAll(try mailbox.words(a, m.header));
-        try out.writeByte('\n');
-    }
-    if (!try printBody(a, m, out) and (!std.mem.endsWith(u8, m.body, "\n") or m.parts.items.len != 0)) try out.writeByte('\n');
+// findctype uses the first matching prefix. In particular, HTML uses
+// the first of the two extensions in nedmail's table.
+fn extension(m: *const Message) Str {
+    const types = [_]struct { Str, Str }{
+        .{ "text/plain", "txt" },      .{ "text/html", "htm" },               .{ "text/tab-separated-values", "tsv" },
+        .{ "text/richtext", "rtx" },   .{ "text/rtf", "rtf" },                .{ "text", "txt" },
+        .{ "message/rfc822", "msg" },  .{ "message/delivery-status", "txt" }, .{ "image/bmp", "bmp" },
+        .{ "image/jpeg", "jpg" },      .{ "image/gif", "gif" },               .{ "image/png", "png" },
+        .{ "application/pdf", "pdf" }, .{ "application/postscript", "ps" },   .{ "application/", "" },
+        .{ "image/", "" },             .{ "multipart/", "mul" },
+    };
+    for (types) |entry| if (std.mem.startsWith(u8, m.mime, entry[0])) return entry[1];
+    return "bin";
 }
 
-// Return true when printhtml has already emitted its terminating marker.
-fn printBody(a: Alloc, m: *const Message, out: *Io.Writer) anyerror!bool {
-    if (eq(m.mime, "text/html")) {
-        try out.writeAll("!htmlfmt\n");
-        try @import("htmlfmt.zig").renderUtf8(a, m.body, 40, out);
-        try out.writeAll("!\n");
-        return true;
+const Part = struct {
+    id: Str,
+    path: Str,
+
+    fn child(parent: Part, a: Alloc, i: usize) !Part {
+        return .{
+            .id = try std.fmt.allocPrint(a, "{s}.{d}", .{ parent.id, i }),
+            .path = try std.fmt.allocPrint(a, "{s}/{d}", .{ parent.path, i }),
+        };
     }
-    if (m.parts.items.len != 0 and std.mem.startsWith(u8, m.mime, "multipart/")) {
-        if (eq(m.mime, "multipart/alternative") or eq(m.mime, "multipart/related")) {
-            for (m.parts.items) |*part| if (eq(part.mime, "text/plain")) return printBody(a, part, out);
-            if (eq(m.mime, "multipart/alternative")) {
-                for (m.parts.items) |*part| if (displayable(part)) return printBody(a, part, out);
+
+    fn separator(part: Part, a: Alloc, m: *const Message, out: *Io.Writer, is_inline: bool) !void {
+        var buffer: [127]u8 = undefined;
+        var line = Io.Writer.fixed(&buffer);
+        headerFields(a, m, part.id, &line) catch |err| switch (err) {
+            error.WriteFailed => {},
+            else => return err,
+        };
+        try out.writeAll(if (is_inline) "\n--- " else "\n!--- ");
+        // compress() collapses repeated spaces, including those in filenames.
+        var space = true;
+        for (line.buffered()) |c| {
+            if (c != ' ' or !space) try out.writeByte(c);
+            space = c == ' ';
+        }
+        try out.print(" {s}/body", .{part.path});
+        const ext = extension(m);
+        if (ext.len != 0) try out.print(".{s}", .{ext});
+        try out.writeAll(if (is_inline) "\n\n" else "\n");
+    }
+
+    fn display(part: Part, a: Alloc, m: *const Message, out: *Io.Writer, last: bool) anyerror!void {
+        try out.writeAll(m.unixheader);
+        if (!m.mime_part and m.header.len > 0) {
+            try out.writeAll(try mailbox.words(a, m.header));
+            try out.writeByte('\n');
+        }
+        if (eq(m.mime, "text/html")) {
+            try out.writeAll("!htmlfmt\n");
+            try @import("htmlfmt.zig").renderUtf8(a, m.body, 40, out);
+            return out.writeAll("!\n");
+        }
+        if (displayable(m)) {
+            try out.writeAll(m.body);
+            if (last and !std.mem.endsWith(u8, m.body, "\n")) try out.writeByte('\n');
+            return;
+        }
+        const parts = m.parts.items;
+        if (eq(m.mime, "message/rfc822") and parts.len != 0)
+            return (try part.child(a, 1)).display(a, &parts[0], out, last);
+        if (eq(m.mime, "multipart/alternative")) {
+            for (parts, 1..) |*p, i| if (eq(extension(p), "txt"))
+                return (try part.child(a, i)).display(a, p, out, last);
+            for (parts, 1..) |*p, i| if (displayable(p))
+                return (try part.child(a, i)).display(a, p, out, last);
+        } else if (std.mem.startsWith(u8, m.mime, "multipart/") and parts.len != 0) {
+            for (parts, 1..) |*p, i| {
+                const sub = try part.child(a, i);
+                if (i > 1) {
+                    const is_inline = std.ascii.startsWithIgnoreCase(p.field("content-disposition"), "inline");
+                    try sub.separator(a, p, out, is_inline);
+                    if (!is_inline) continue;
+                }
+                try sub.display(a, p, out, last and i == parts.len);
             }
+            return;
+        } else if (!std.mem.startsWith(u8, m.mime, "multipart/")) {
+            return out.print("\n!--- cannot display messages of type {s}\n", .{m.mime});
         }
-        var formatted = false;
-        for (m.parts.items, 0..) |*part, i| {
-            if (i > 0) try out.writeByte('\n');
-            formatted = try printBody(a, part, out);
-        }
-        return formatted;
+        try summary(a, out, part.id, m);
+        try out.writeByte('\n');
     }
-    try m.text(out);
-    return false;
-}
+};
+
 fn append(io: Io, path: Str, data: Str) !void {
     const file = try Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
     defer file.close(io);
@@ -182,6 +241,7 @@ const Reader = struct {
     a: Alloc,
     out: *Io.Writer,
     messages: []const Message,
+    reverse: bool = false,
     cur: Location,
     last_pattern: [255]u8 = undefined,
     pattern_len: usize = 0,
@@ -266,6 +326,21 @@ const Reader = struct {
         }
         return loc;
     }
+    fn print(r: *Reader, loc: *const Location, label: Str) !void {
+        // The visible IDs may be reversed or renumbered. Paths always
+        // refer to the original upas/fs directory number.
+        const root = if (loc.depth == 0) loc.id else loc.parents[0];
+        const number_on_disk = r.messages[root - 1].remote_id orelse if (r.reverse) r.messages.len - root + 1 else root;
+        var path = Io.Writer.Allocating.init(r.a);
+        try path.writer.print("mbox/{d}", .{number_on_disk});
+        if (loc.depth != 0) {
+            for (loc.parents[1..loc.depth]) |parent| try path.writer.print("/{d}", .{parent});
+            try path.writer.print("/{d}", .{loc.id});
+        }
+        const part = Part{ .id = label, .path = path.written() };
+        try part.display(r.a, &loc.items[loc.id - 1], r.out, true);
+    }
+
     fn command(r: *Reader, input: Str) !bool {
         var s = std.mem.trim(u8, input, " \t\r");
         if (eq(s, "x") or eq(s, "q")) return false;
@@ -327,7 +402,7 @@ const Reader = struct {
                     try summary(r.a, r.out, label, m);
                     try r.out.writeByte('\n');
                 },
-                'p' => try print(r.a, m, r.out),
+                'p' => try r.print(&loc, label),
                 'P' => try r.out.writeAll(m.raw),
                 's', 'w' => {
                     const path = std.mem.trimStart(u8, s[1..], " \t");
@@ -404,14 +479,14 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
     }
     const messages = if (path) |file| try mailbox.mbox(a, try mail.load(io, a, env, file)) else try remote(io, a, env, user, service.?);
     if (reverse) std.mem.reverse(Message, messages);
-    var reader = Reader{ .io = io, .a = a, .out = out, .messages = messages, .cur = .{ .items = messages } };
+    var reader = Reader{ .io = io, .a = a, .out = out, .reverse = reverse, .messages = messages, .cur = .{ .items = messages } };
     if (single) {
         if (messages.len == 0) {
             try out.writeAll("no message\n");
             return 0;
         }
-        try print(a, &messages[0], out);
         reader.cur.id = 1;
+        try reader.print(&reader.cur, "1");
     } else try out.print("{d} message{s}\n", .{ messages.len, if (messages.len == 1) "" else "s" });
     var buf: [4096]u8 = undefined;
     var stdin = Io.File.stdin().readerStreaming(io, &buf);
@@ -474,4 +549,35 @@ test "nedmail prefers plain alternatives and renders a selected HTML part" {
     out.writer.end = 0;
     try t.expect(try reader.command("1.1p"));
     try t.expectEqualStrings("!htmlfmt\ntea & toast\n!\n", out.written());
+}
+
+test "nedmail related parts use original mailbox paths and display inline content only" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const messages = try mailbox.mbox(a, "Content-Type: multipart/related; boundary=z\n\n" ++
+        "--z\nContent-Type: text/html\n\n<p>html</p>\n" ++
+        "--z\nContent-Type: text/plain\nContent-Disposition: inline\n\nbody\n" ++
+        "--z\nContent-Type: image/png\nContent-Disposition: attachment; filename=\"a file.png\"\n\nprivate\n--z--\n");
+    messages[0].remote_id = 7;
+    var out = Io.Writer.Allocating.init(a);
+    var reader = Reader{ .io = t.io, .messages = messages, .cur = .{ .items = messages }, .out = &out.writer, .a = a };
+    try t.expect(try reader.command("1p"));
+    try t.expectEqualStrings("Content-Type: multipart/related; boundary=z\n\n!htmlfmt\nhtml\n!\n" ++
+        "\n--- 1.2 text/plain 58  mbox/7/2/body.txt\n\nbody" ++
+        "\n!--- 1.3 image/png 87 (file,a file.png) mbox/7/3/body.png\n", out.written());
+}
+
+test "nedmail opens attached RFC 822 letters through the MIME display path" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const messages = try mailbox.mbox(a, "Content-Type: multipart/mixed; boundary=z\n\n" ++
+        "--z\nContent-Type: message/rfc822\n\nSubject: nested\nContent-Type: text/html\n\n<p>hi &amp; bye</p>\n--z--\n");
+    var out = Io.Writer.Allocating.init(a);
+    var reader = Reader{ .io = t.io, .messages = messages, .cur = .{ .items = messages }, .out = &out.writer, .a = a };
+    try t.expect(try reader.command("1.1p"));
+    try t.expectEqualStrings("Subject: nested\nContent-Type: text/html\n\n!htmlfmt\nhi & bye\n!\n", out.written());
 }
