@@ -399,8 +399,85 @@ fn localSizes(in: *Io.Reader, h: std.zip.LocalFileHeader) !Sizes {
 }
 
 const Central = struct {
-    entry: std.zip.Iterator.Entry,
-    directory: bool,
+    header: std.zip.CentralDirectoryFileHeader,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    file_offset: u64,
+
+    fn directory(c: Central) bool {
+        return c.header.version_needed_to_extract >> 8 == 0 and c.header.external_file_attributes & 0x10 != 0;
+    }
+};
+
+const Directory = struct {
+    source: *Io.File.Reader,
+    offset: u64,
+    remaining: u64,
+
+    fn init(source: *Io.File.Reader, opts: Options, out: *Io.Writer) !Directory {
+        // findCDir seeks back exactly one fixed end record. Disk and size
+        // discrepancies are diagnostics, not limits on the entries read.
+        const path = opts.archive orelse "<stdin>";
+        const size = source.getSize() catch 0;
+        if (size < @sizeOf(std.zip.EndRecord)) return unzipError("can't seek to contents of {s}; try adding -s", .{path});
+        const end = size - @sizeOf(std.zip.EndRecord);
+        try source.seekTo(end);
+        const footer = try source.interface.takeStruct(std.zip.EndRecord, .little);
+        if (!std.mem.eql(u8, &footer.signature, &std.zip.end_record_sig))
+            return unzipError("bad magic number for contents of {s}", .{path});
+        if (footer.comment_len != 0) return error.EndOfStream;
+
+        var offset: u64 = footer.central_directory_offset;
+        var length: u64 = footer.central_directory_size;
+        var count: u64 = footer.record_count_total;
+        if (footer.need_zip64()) {
+            const wide = std.zip.Iterator.init(source) catch return unzipError("bad magic number for contents of {s}", .{path});
+            offset = wide.cd_zip_offset;
+            length = wide.cd_size;
+            count = wide.cd_record_count;
+        }
+        if (opts.verbose > 1) {
+            try out.print("table starts at {d} for {d} bytes\n", .{ offset, length });
+            if (!footer.need_zip64()) {
+                const expected = @as(i128, end) - length;
+                if (expected != offset)
+                    try out.print("\ttable should start at {d}-{d}={d}\n", .{ end, length, expected });
+                if (footer.disk_number != 0 or footer.central_directory_disk_number != 0 or footer.record_count_disk != count)
+                    try out.print("\tcurrent disk={d} start disk={d} table entries on this disk={d}\n", .{ footer.disk_number, footer.central_directory_disk_number, footer.record_count_disk });
+            }
+            if (opts.table) try out.print("{d} items in the archive\n", .{count});
+        }
+        return .{ .source = source, .offset = offset, .remaining = count };
+    }
+
+    fn next(d: *Directory) !?Central {
+        if (d.remaining == 0) return null;
+        const source = d.source;
+        const size = try source.getSize();
+        if (d.offset >= size) return error.EndOfStream;
+        try source.seekTo(d.offset);
+        const sig = try source.interface.peek(4);
+        if (std.mem.eql(u8, sig, &std.zip.end_record_sig)) return null;
+        if (!std.mem.eql(u8, sig, &std.zip.central_file_header_sig))
+            return unzipError("bad magic number {x}", .{std.mem.readInt(u32, sig[0..4], .little)});
+        const h = try source.interface.takeStruct(std.zip.CentralDirectoryFileHeader, .little);
+        const name_offset = source.logicalPos();
+        const tail = @as(u64, h.filename_len) + h.extra_len + h.comment_len;
+        if (tail > size - name_offset) return error.EndOfStream;
+        var entry = Central{ .header = h, .compressed_size = h.compressed_size, .uncompressed_size = h.uncompressed_size, .file_offset = h.local_file_header_offset };
+        if (h.compressed_size == max32 or h.uncompressed_size == max32 or h.local_file_header_offset == max32) {
+            // Keep the standard library's ZIP64 extra-field decoding.
+            var records = std.zip.Iterator{ .input = source, .cd_record_count = 1, .cd_zip_offset = d.offset, .cd_size = name_offset + tail - d.offset };
+            const wide = (try records.next()).?;
+            entry.compressed_size = wide.compressed_size;
+            entry.uncompressed_size = wide.uncompressed_size;
+            entry.file_offset = wide.file_offset;
+            try source.seekTo(name_offset);
+        }
+        d.offset = name_offset + tail;
+        d.remaining -= 1;
+        return entry;
+    }
 };
 
 fn unzipError(comptime fmt: Str, args: anytype) error{Reported} {
@@ -430,7 +507,7 @@ fn readLocal(io: Io, alloc: Allocator, source: *Io.File.Reader, out: *Io.Writer,
     if (opts.lower) _ = std.ascii.lowerString(name, name);
     const local = try localSizes(in, h);
     const wanted = want(name, opts.files);
-    const dos_dir = central != null and central.?.directory;
+    const dos_dir = central != null and central.?.directory();
     const is_dir = dos_dir or std.mem.endsWith(u8, name, "/");
     const time: DosTime = .{ .time = h.last_modification_time, .date = h.last_modification_date };
     if (!opts.table and opts.verbose != 0 and wanted) std.debug.print("extracting {s}\n", .{name});
@@ -458,7 +535,7 @@ fn readLocal(io: Io, alloc: Allocator, source: *Io.File.Reader, out: *Io.Writer,
     };
     const start = source.logicalPos();
     const stats = switch (h.compression_method) {
-        .store => try stored(in, target, if (central) |c| c.entry.compressed_size else local.compressed),
+        .store => try stored(in, target, if (central) |c| c.compressed_size else local.compressed),
         .deflate => flate.inflate(alloc, in, target) catch |err| {
             const reason = flate.flateerr(switch (err) {
                 error.EndOfStream, error.ReadFailed => flate.FlateInputFail,
@@ -498,9 +575,9 @@ fn readLocal(io: Io, alloc: Allocator, source: *Io.File.Reader, out: *Io.Writer,
             }
         }
     }
-    if (stats.crc != crc or (central != null and stats.crc != central.?.entry.crc32))
+    if (stats.crc != crc or (central != null and stats.crc != central.?.header.crc32))
         return unzipError("crc mismatch for {s}", .{name});
-    if (stats.size != expected or (central != null and stats.size != central.?.entry.uncompressed_size))
+    if (stats.size != expected or (central != null and stats.size != central.?.uncompressed_size))
         return unzipError("output size mismatch for {s}", .{name});
     if (consumed != compressed) return unzipError("input size mismatch for {s}", .{name});
     if (dest) |*d| {
@@ -522,7 +599,6 @@ pub fn unzip(io: Io, alloc: Allocator, zone: ?Str, argv: Args, out: *Io.Writer) 
     } else Io.File.stdin();
     defer if (opts.archive != null) file.close(io);
     var buf: [8192]u8 = undefined;
-    var status: u8 = 0;
     if (opts.stream) {
         var source = file.readerStreaming(io, &buf);
         while (readMember(io, alloc, &source, out, opts, null) catch |err| {
@@ -531,40 +607,44 @@ pub fn unzip(io: Io, alloc: Allocator, zone: ?Str, argv: Args, out: *Io.Writer) 
         }) {}
     } else {
         var source = file.reader(io, &buf);
-        var entries = std.zip.Iterator.init(&source) catch {
-            std.debug.print("unzip: can't seek to contents of {s}; try adding -s\n", .{opts.archive orelse "<stdin>"});
-            return 1;
+        return extractDirectory(io, alloc, &source, opts, out) catch |err| switch (err) {
+            error.Reported => 1,
+            error.EndOfStream => blk: {
+                std.debug.print("unzip: unexpected eof reading file information\n", .{});
+                break :blk 1;
+            },
+            else => err,
         };
-        if (opts.verbose > 1) {
-            try out.print("table starts at {d} for {d} bytes\n", .{ entries.cd_zip_offset, entries.cd_size });
-            if (opts.table) try out.print("{d} items in the archive\n", .{entries.cd_record_count});
-        }
-        while (try entries.next()) |entry| {
-            const name = try alloc.alloc(u8, entry.filename_len);
-            defer alloc.free(name);
-            try source.seekTo(entry.header_zip_offset);
-            const h = try source.interface.takeStruct(std.zip.CentralDirectoryFileHeader, .little);
-            try source.interface.readSliceAll(name);
-            if (opts.lower) _ = std.ascii.lowerString(name, name);
-            if (!want(name, opts.files)) continue;
-            if (opts.table) {
-                try list(io, opts, out, name, entry.uncompressed_size, .{ .time = entry.last_modification_time, .date = entry.last_modification_date });
-                if (opts.verbose > 1) {
-                    try printVersion(out, "made", h.version_made_by);
-                    try details(out, h, entry.crc32, entry.compressed_size, entry.uncompressed_size);
-                    try out.print("\tinternal attributes {x}\n\texternal attributes {x}\n\tstarts at {d}\n", .{ h.internal_file_attributes, h.external_file_attributes, entry.file_offset });
-                }
-            } else {
-                try source.seekTo(entry.file_offset);
-                const directory = h.version_needed_to_extract >> 8 == 0 and h.external_file_attributes & 0x10 != 0;
-                const ok = readMember(io, alloc, &source, out, opts, .{ .entry = entry, .directory = directory }) catch |err| blk: {
-                    if (err != error.Reported) return err;
-                    break :blk false;
-                };
-                if (!ok) {
-                    std.debug.print("unzip: skipping {s}\n", .{name});
-                    status = 1;
-                }
+    }
+    return 0;
+}
+
+fn extractDirectory(io: Io, alloc: Allocator, source: *Io.File.Reader, opts: Options, out: *Io.Writer) !u8 {
+    var status: u8 = 0;
+    var entries = try Directory.init(source, opts, out);
+    while (try entries.next()) |entry| {
+        const h = entry.header;
+        const name = try alloc.alloc(u8, h.filename_len);
+        defer alloc.free(name);
+        try source.interface.readSliceAll(name);
+        if (opts.lower) _ = std.ascii.lowerString(name, name);
+        if (!want(name, opts.files)) continue;
+        if (opts.table) {
+            try list(io, opts, out, name, entry.uncompressed_size, .{ .time = h.last_modification_time, .date = h.last_modification_date });
+            if (opts.verbose > 1) {
+                try printVersion(out, "made", h.version_made_by);
+                try details(out, h, h.crc32, entry.compressed_size, entry.uncompressed_size);
+                try out.print("\tinternal attributes {x}\n\texternal attributes {x}\n\tstarts at {d}\n", .{ h.internal_file_attributes, h.external_file_attributes, entry.file_offset });
+            }
+        } else {
+            try source.seekTo(entry.file_offset);
+            const ok = readMember(io, alloc, source, out, opts, entry) catch |err| blk: {
+                if (err != error.Reported) return err;
+                break :blk false;
+            };
+            if (!ok) {
+                std.debug.print("unzip: skipping {s}\n", .{name});
+                status = 1;
             }
         }
     }
@@ -656,6 +736,9 @@ test "ZIP64 descriptors and seekable size patches round-trip through stream extr
         try t.expect(try readMember(t.io, t.allocator, &r, &out, .{ .stdout = true }, null));
         try t.expectEqualStrings(payload, out.buffered());
         try t.expect(!try readMember(t.io, t.allocator, &r, &out, .{ .stdout = true }, null));
+        out.end = 0;
+        try t.expectEqual(0, try extractDirectory(t.io, t.allocator, &r, .{ .stdout = true }, &out));
+        try t.expectEqualStrings(payload, out.buffered());
     }
 }
 
@@ -680,6 +763,11 @@ test "ZIP64 entry count uses locator at the 16-bit sentinel" {
     try t.expectEqual(max16, entries.cd_record_count);
     try t.expectEqual(32, entries.cd_zip_offset);
     try t.expectEqual(0, (try entries.next()).?.file_offset);
+    var sink = Io.Writer.fixed(&.{});
+    var directory = try Directory.init(&r, .{}, &sink);
+    try t.expectEqual(max16, directory.remaining);
+    try t.expectEqual(32, directory.offset);
+    try t.expect((try directory.next()).?.directory());
 }
 
 test "classic streaming ZIP advertises the descriptor only in its local header" {

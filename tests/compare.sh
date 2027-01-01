@@ -288,6 +288,16 @@ for offset in 14 18 22 8 0; do
     compare unzip -stf "$tmp/created"
     "$nine" zip -f "$tmp/created" README.md src/main.zig
 done
+# Classic ZIP stores the end record in the last 22 bytes. The original
+# reports inconsistent disk/count/size fields but still visits the entries.
+footer=$(($(wc -c < "$tmp/created") - 22))
+for offset in 4 10 12 16 20 0; do
+    printf '\003\000' | dd of="$tmp/created" bs=1 seek="$((footer + offset))" conv=notrunc 2>/dev/null
+    compare unzip -tvvf "$tmp/created"
+    "$nine" zip -f "$tmp/created" README.md src/main.zig
+done
+printf 'comment' >> "$tmp/created"
+compare unzip -tf "$tmp/created"
 rm "$tmp/created"
 "$ref/zip" README.md | "$nine" unzip -sc > "$tmp/got"
 cmp README.md "$tmp/got"
