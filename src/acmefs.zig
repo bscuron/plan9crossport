@@ -3970,7 +3970,13 @@ const View = struct {
         }
         const visible_text = text[tagstate.origin..];
         if (hit) |point| {
-            if (v.header_sweep == null and !(active and v.buttons == 1) and !draw.ptinrect(point, f.r)) return;
+            if (v.header_sweep == null and !(active and v.buttons == 1)) {
+                // rowwhich includes the gap after the scrollbar. The
+                // frame maps a press there to its first visible rune.
+                var hit_rect = f.r;
+                hit_rect.min.x = (if (index == 0) v.target.r.min.x else v.pane(index - 1).min.x) + v.scroll_width;
+                if (!draw.ptinrect(point, hit_rect)) return;
+            }
             const at = tagstate.origin + advance(visible_text, 0, selectionPoint(f, point));
             if (v.buttons & 1 != 0) {
                 if (active) v.selectionEdge(null, f, point, true) else v.tag_anchor = at;
@@ -7900,7 +7906,7 @@ const View = struct {
                     m.y += v.slot(i, pane_window).min.y - old_top;
                 }
             } else {
-                if (m.y < v.bodyTop(i) and (pressed & 6 != 0 or m.x >= v.pane(i).min.x + v.text_gutter)) {
+                if (m.y < v.bodyTop(i) and m.x >= v.pane(i).min.x + v.scroll_width) {
                     const owner = v.activeWindow();
                     v.selected = v.columnAt(i);
                     if (pressed == 1) v.client_column = v.selected;
@@ -9238,6 +9244,41 @@ test "Acme double-click starts at release and a drag is not a first click in any
             try t.expectEqual(Range{ .start = pos, .end = pos }, dot.*);
         }
     }
+}
+
+test "Acme row and column tag selections and sweeps start in the gap beside the button" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    v.addColumn();
+    for ([_]usize{ 0, 1, 2 }) |index| {
+        const left = if (index == 0) v.target.r.min.x else v.pane(index - 1).min.x;
+        const x = left + v.scroll_width;
+        const y = if (index == 0) 4 else v.headerHeight(0) + 4;
+        const end = left + v.text_gutter + try font.stringWidth("New") + 1;
+        for ([_]u32{ 1, 1, 3, 1, 0 }, 0..) |buttons, i|
+            try v.mouse(.{ .buttons = buttons, .x = if (i == 0) x else end, .y = y, .time = @intCast(i) });
+        try t.expectEqualStrings("New", try v.clip.read(a));
+        try t.expectEqualStrings(if (index == 0) View.row_text[3..] else View.col_text[3..], h.headers[index].contents(index));
+        for ([_]u32{ 2, 4 }) |button| {
+            try v.mouse(.{ .buttons = button, .x = x + 1, .y = y, .time = 20 });
+            try t.expectEqual(index, v.header_sweep.?.index);
+            try t.expectEqual(0, v.header_sweep.?.anchor);
+            try v.mouse(.{ .buttons = 6, .x = x, .y = y, .time = 30 });
+            try v.mouse(.{ .buttons = 0, .x = x, .y = y, .time = 40 });
+        }
+        try v.mouse(.{ .buttons = 1, .x = x - 1, .y = y, .time = 50 });
+        try t.expectEqual(index != 0, v.drag != null);
+        try t.expect(!v.tagging);
+        try v.mouse(.{ .buttons = 0, .x = x - 1, .y = y, .time = 60 });
+    }
+    try t.expectEqual(0, h.windows.items.len);
 }
 
 test "Acme multiline paste and cut reversal in headers ignore the active filename" {
