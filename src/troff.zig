@@ -664,7 +664,14 @@ const Formatter = struct {
                     } else if (eq(key, "%") or eq(key, "nl")) try w.writeByte('0');
                 },
                 '*' => {
+                    const before = s;
                     const key = if (f.html != null) @import("htmlroff.zig").Renderer.takeName(&s) else name(&s);
+                    if (html_text and f.html.?.formatted.contains(key)) {
+                        try w.writeAll(escape);
+                        try w.writeByte('*');
+                        try w.writeAll(before[0 .. before.len - s.len]);
+                        continue;
+                    }
                     const definitions = if (f.html != null) &f.macros else &f.strings;
                     if (definitions.get(key)) |v| {
                         // Preserve request boundaries inside a macro inserted
@@ -1551,7 +1558,7 @@ const Formatter = struct {
         if (label.len == 0) return;
         const cmd = if (f.html) |*html| html.resolve(label) else label;
         if (f.html == null or cmd.len == 0) {
-            if (f.html) |*html| if (try html.replay(f, label)) return;
+            if (f.html) |*html| if (try html.replay(f, label, line_text)) return;
             if (f.saved.get(label)) |lines| return f.replay(lines);
             if (f.macros.get(label)) |body| return f.invoke(body, line_text, depth);
             if (cmd.len == 0) return;

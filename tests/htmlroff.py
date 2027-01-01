@@ -477,6 +477,36 @@ for document in (
 check(".LP\ntext\n.FS\nnote", "-ms", status=1)
 check(".LP\ntext\n.FS\none\n.FS\ntwo\n.FE\n.FE", "-ms", status=1)
 
+# t7.c stores formatted diversions alongside ordinary macro source.
+# Arguments are expanded on invocation, including after .da and .rn.
+for document in (
+    ".de X\narg \\\\$1\n..\n.da X\nsaved\n.di\n.X hey\nend",
+    ".di X\nsaved\n.di\n.am X\narg \\\\$1\n..\n.X hello\nend",
+    ".de X\nbefore\n..\n.da X\nsaved\n.di\n.am X\nlast\n..\n.rn X Y\n.Y\nend",
+    ".di X\none\n.di\n.am X\ntwo\n..\n.da X\nthree\n.di\n.X\nend",
+    ".ds X text\n.da X\ndiverted\n.di\n.X\nend",
+    ".di X\none\n.di\n.as X appended\n.da X\nthree\n.di\n.X\nend",
+    ".di X\none\n.di\n.as X appended\nbefore \\*X after",
+    ".di AX\nsaved\n.di\nbefore \\*(AX after",
+    ".di X\none\n.di\n.am X\nextra\n..\n\\*X\nend",
+    ".di X\none\n.di\n.am X\nextra\n..\n.ds X replaced\n.X\nend",
+    ".di X\none\n.di\n.am X\nextra\n..\n.rm X\n.X\nend",
+):
+    check(document)
+
+# The first footnote increases dn. RQ inserts a break before fixed
+# keeps and defers floating keeps to the page header at EOF.
+for document in (
+    ".LP\nstart\n.KS\nabc\n.FS\nnote\n.FE\nend\n.KE\nx y\nz",
+    ".LP\nstart\n.KS\nabc\n.FS\nnote\n.FE\nend\n.KE\n.PP\nxyz",
+    ".LP\nstart\n.FS\nnote\n.FE\n.KS\nexample\n.KE\nnext word\nline",
+    ".LP\nstart\n.FS\nnote\n.FE\n.PP\nnext\n.DS\nexample\n.DE\nend",
+    ".LP\nstart\n.KF\nabc\n.FS\nnote\n.FE\nend\n.KE\nx y\nz",
+    ".LP\nstart\n.KF\nabc\n.FS\nnote\n.FE\nend\n.KE\n.PP\nxyz",
+    ".LP\nstart\n.FS\nnote\n.FE\n.PP\nnext\n.KF\nexample\n.KE\n.KF\nsecond\n.KE\nend",
+):
+    check(document, "-ms")
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     src = root / "doc"

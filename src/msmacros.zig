@@ -133,11 +133,16 @@ const HtmlTitle = struct {
 const HtmlDisplay = struct {
     block: bool = false,
     depth: usize = 0,
+    floating: bool = false,
+    has_note: bool = false,
+    no_fill: bool = false,
+    queued: bool = false,
 
     fn beginKeep(d: *HtmlDisplay, out: *Io.Writer, floating: bool) !void {
         // tmac.skeep only starts a diversion at the outermost KS/KF.
         d.depth += 1;
         if (d.depth > 1) return;
+        d.floating = floating;
         if (floating) try out.writeAll(".ps 10\n");
         try out.writeAll(".br\n.nr kF \\n(.f\n.ll 4320u\n.ps 10\n.vs 12\n.di KK\n");
     }
@@ -147,7 +152,24 @@ const HtmlDisplay = struct {
         if (d.depth != 0) return;
         // Replay the formatted keep with the initial vertical spacing
         // of environment 2, then return to the manuscript font.
-        try out.writeAll(".di\n.vs 12u\n.KK\n.rm KK\n.vs 12\n.ft \\n(kF\n");
+        try out.writeAll(".di\n");
+        // FK increases dn by one line at the first footnote. With no
+        // page trap in htmlroff this makes the keep exceed the remaining
+        // space. RQ breaks before a fixed keep or queues a floating one.
+        if (d.has_note and d.floating) {
+            try out.writeAll(".nf\n.da KJ\n\\!.KD \\n(dn 0\n.KK\n.di\n");
+            if (!d.queued) {
+                // EM triggers the page header at EOF and XK replays KJ.
+                try out.writeAll(".de EM\n\\&\\c\n.ps 10\n.ft 1\n.ps 10\n.ft 1\n.sp 360u\n.nf\n.vs 12u\n.KJ\n..\n.em EM\n");
+                d.queued = true;
+            }
+            if (!d.no_fill) try out.writeAll(".fi\n");
+        } else {
+            if (d.has_note) try out.writeAll(".sp 11i\n");
+            try out.writeAll(".vs 12u\n.KK\n.vs 12\n");
+        }
+        if (d.no_fill) try out.writeAll(".nf\n");
+        try out.writeAll(".rm KK\n.ft \\n(kF\n");
     }
     fn begin(d: *HtmlDisplay, out: *Io.Writer, cmd: Str, args: Str) !void {
         var fields = args;
@@ -242,6 +264,9 @@ pub const Manuscript = struct {
             }
             if (html and eq(cmd, "FE")) {
                 if (body_started and footnote) {
+                    if (note_count == 1) try out.writeAll(".nr dn +\\n(.v\n");
+                    display.has_note = true;
+                    if (display.depth > 0) display.no_fill = true;
                     try out.writeAll(".br\n.nr IF 0\n.di\n.in \\n(IBu\n");
                 } else try out.writeAll(".br\n.di\n");
                 footnote = false;
@@ -344,6 +369,7 @@ pub const Manuscript = struct {
             if (paragraph) {
                 active = true;
                 item = eq(cmd, "IP");
+                display.no_fill = false;
                 if (html and eq(cmd, "QE")) quotes -|= 1;
                 try out.print(".br\n.fi\n.ul 0\n.in {d}n\n", .{base});
                 if (title) {
