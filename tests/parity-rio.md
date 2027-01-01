@@ -29,6 +29,24 @@ reference was plan9port at `5eb5c9fa`.
   remain hidden. Repeat with SIGTERM and SIGKILL. Both clients should
   be visible after the manager exits. Both managers passed after the
   port added shutdown handling and X save sets.
+* RIO-03, 04 and 09 recheck at `47188aa4`. Both managers passed
+  `tests/rio-clients.py` actions `delete term kill restart`. The reported
+  DestroyWindow fallback, missing Shift handling and stranded hidden
+  clients no longer reproduced, so those paths needed no replacement.
+  Run `python3 tests/rio-lifecycle.py /path/to/rio` against each manager
+  for additional private Xvfb checks. SIGINT and SIGHUP restored hidden
+  windows. SIGKILL restored a remapped and hidden client and left a
+  withdrawn client unmapped. These checks use visibility because the
+  reference reassigns its WM_STATE atom to _NET_WM_STATE in main.c.
+  The port keeps its existing WM_STATE and EWMH support.
+* The additional Delete probes found two differences. In the reference,
+  Delete sent the release timestamp and used the first 20 WM_PROTOCOLS
+  atoms read when managing a window. Zig sent CurrentTime and reread
+  the property on release. Both now honor a previously advertised
+  WM_DELETE_WINDOW after property removal. Advertising it only later,
+  placing it in slot 21 or using the wrong property type leads to
+  XKillClient. The Shift probes change modifiers while button 3 is
+  down and verify that release determines whether to force a close.
 * RIO-17 remains unconfirmed. A client advertising WM_TAKE_FOCUS
   received no such message from the reference in the focus probe.
   This test did not justify changing delivery.
