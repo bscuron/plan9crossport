@@ -328,6 +328,11 @@ compare bzip2 -c "$tmp/created"
 "$ref/bzip2" -c src/main.zig > "$tmp/created"
 compare bunzip2 -c "$tmp/created"
 compare bunzip2 -9fcq "$tmp/created" "$tmp/created"
+# A damaged block CRC leaves the last Biobuf pending. A subsequent
+# decode replaces it, while a failed open leaves it for the exit flush.
+printf '\000\000\000\000' | dd of="$tmp/created" bs=1 seek=10 conv=notrunc 2>/dev/null
+compare bunzip2 -c "$tmp/created" "$tmp/created"
+compare bunzip2 -c "$tmp/created" "$tmp/absent"
 printf 'BZh0' > "$tmp/created"
 compare bunzip2 -c "$tmp/created"
 compare bunzip2 -c "$tmp/absent" "$tmp/created"

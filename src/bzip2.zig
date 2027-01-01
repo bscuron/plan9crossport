@@ -185,7 +185,31 @@ pub fn decode(alloc: Allocator, in: *Io.Reader, out: *Io.Writer) !void {
     if (try b.read(32) != crc) return error.BadCrc;
 }
 
+// bunzip2 uses an 8192-byte Biobuf for each named file. On failure it
+// skips Bterm, so the last buffer survives until exit unless another
+// input passes the BZh check and reinitializes it.
+const MemberOutput = struct {
+    out: *Io.Writer,
+    writer: Io.Writer,
+
+    fn drain(w: *Io.Writer, data: []const Str, splat: usize) Io.Writer.Error!usize {
+        const self: *MemberOutput = @fieldParentPtr("writer", w);
+        // A full buffer remains pending until another byte arrives.
+        if (w.end < w.buffer.len) {
+            for (data, 0..) |bytes, i| {
+                if (bytes.len == 0 or (i == data.len - 1 and splat == 0)) continue;
+                return w.write(bytes[0..@min(bytes.len, w.buffer.len - w.end)]);
+            }
+        }
+        try self.out.writeAll(w.buffered());
+        try self.out.flush();
+        w.end = 0;
+        return 0;
+    }
+};
+
 const CommandState = struct {
+    pending: MemberOutput,
     stdout_closed: bool = false,
     // bunzipf reports %r after decode errors, even if the last system
     // error came from a previous named file.
@@ -248,7 +272,11 @@ fn process(state: *CommandState, io: Io, alloc: Allocator, path: ?Str, stdout: b
         dest = cwd.createFileAtomic(io, target, .{ .replace = true }) catch |err| return state.createError(unpack, target, err);
         writer = dest.?.file.writerStreaming(io, &outbuf);
     }
-    const output = if (dest != null) &writer.interface else out;
+    var output = if (dest != null) &writer.interface else out;
+    if (unpack and stdout and path != null) {
+        state.pending.writer.end = 0;
+        output = &state.pending.writer;
+    }
     if (!unpack) {
         if (verbose and path != null) std.debug.print("compressing {s} to {s}\n", .{ display, if (dest) |d| d.dest_sub_path else "<stdout>" });
         if (path != null and stdout) {
@@ -299,11 +327,16 @@ pub fn run(io: Io, alloc: Allocator, unpack: bool, argv: Args, out: *Io.Writer) 
             },
         };
     }
-    var state: CommandState = .{};
+    var buf: [8192]u8 = undefined;
+    var state: CommandState = .{ .pending = .{
+        .out = out,
+        .writer = .{ .buffer = &buf, .vtable = &.{ .drain = MemberOutput.drain } },
+    } };
     var status: u8 = 0;
     for (0..@max(1, args.len)) |i| {
         if (!try process(&state, io, alloc, if (args.len == 0) null else args[i], stdout, level, verbose, out)) status = 1;
     }
+    try state.pending.writer.flush();
     return status;
 }
 
