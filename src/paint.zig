@@ -70,7 +70,8 @@ const Editor = struct {
     a: Alloc,
     canvas: ?Image = null,
     history: std.ArrayList(?Image) = .empty,
-    bytes: usize = 0,
+    next_patch: u10 = 0,
+    nundo: usize = 0,
     ink: usize = 0,
     back: usize = 1,
     brush: i32 = 1,
@@ -102,17 +103,17 @@ const Editor = struct {
     // Each drag saves only the area of each segment. As in paint.c,
     // restore up to sixteen patches per u, stopping at a stroke marker.
     fn push(e: *Editor, item: ?Image) !void {
-        try e.history.ensureUnusedCapacity(e.a, 1);
-        const size = if (item) |im| im.data.len else 0;
-        while (e.history.items.len != 0 and (e.history.items.len >= 1024 or e.bytes + size > 64 * 1024 * 1024)) {
-            var expired = e.history.orderedRemove(0);
-            if (expired) |*im| {
-                e.bytes -= im.data.len;
-                im.deinit();
-            }
+        // paint.c counts both stroke boundaries and images in its 1024
+        // slots. A large fill must not evict smaller earlier strokes.
+        const index = e.next_patch;
+        if (index == e.history.items.len) {
+            try e.history.append(e.a, item);
+        } else {
+            if (e.history.items[index]) |*expired| expired.deinit();
+            e.history.items[index] = item;
         }
-        e.bytes += size;
-        e.history.appendAssumeCapacity(item);
+        e.next_patch +%= 1;
+        e.nundo = @min(e.nundo + 1, 1024);
     }
     fn remember(e: *Editor) !void {
         try e.push(null);
@@ -129,8 +130,12 @@ const Editor = struct {
     }
     fn undo(e: *Editor) !void {
         for (0..16) |_| {
-            var patch = (e.history.pop() orelse return) orelse return;
-            e.bytes -= patch.data.len;
+            if (e.nundo == 0) return;
+            e.nundo -= 1;
+            e.next_patch -%= 1;
+            const slot = &e.history.items[e.next_patch];
+            var patch = slot.* orelse return;
+            slot.* = null;
             if (e.canvas == null or e.canvas.?.chan != patch.chan) {
                 if (e.canvas) |*im| im.deinit();
                 e.canvas = patch;
@@ -645,7 +650,7 @@ test "drag expands in every direction and one undo reverts the entire stroke" {
     try t.expectEqual(d.Rect(-9, -1, 2, 5), e.canvas.?.r);
     try t.expectEqual(0xffffff, e.canvas.?.pixel(Pt(-8, 3)));
     try t.expectEqual(0xffffff, e.canvas.?.pixel(Pt(0, 0)));
-    try t.expectEqual(0, e.bytes);
+    try t.expectEqual(0, e.nundo);
 }
 test "flood fill respects barriers and zoom pins the cursor to canvas coordinates" {
     const t = std.testing;
@@ -716,6 +721,29 @@ test "Cmd fits the window, accepts a mouse caret and submits on the label" {
     try t.expectEqual(.submit, try e.mouse(&f, area, Pt(355, 240), 0));
 }
 
+test "Paint keeps the last 512 marked snapshots across undo ring wrap" {
+    const t = std.testing;
+    var e = Editor{ .a = t.allocator };
+    defer e.deinit();
+    const r = d.Rect(0, 0, 1, 1);
+    try e.expand(r);
+    for (0..515) |i| {
+        e.canvas.?.put(d.ZP, @intCast(i));
+        try e.save(r, true);
+    }
+    try t.expectEqual(1024, e.nundo);
+    for (0..512) |i| {
+        try e.undo();
+        try t.expectEqual(514 - i, e.canvas.?.pixel(d.ZP));
+    }
+    try e.undo();
+    try t.expectEqual(3, e.canvas.?.pixel(d.ZP));
+    try e.save(r, true);
+    e.canvas.?.put(d.ZP, 42);
+    try e.undo();
+    try t.expectEqual(3, e.canvas.?.pixel(d.ZP));
+}
+
 test "Paint restores a long drag in sixteen-patch batches" {
     const t = std.testing;
     var e = Editor{ .a = t.allocator, .brush = 0 };
@@ -727,7 +755,7 @@ test "Paint restores a long drag in sixteen-patch batches" {
     try t.expectEqual(0xffffff, im.pixel(Pt(2, 0)));
     try e.undo();
     try t.expectEqual(0xffffff, im.pixel(Pt(1, 0)));
-    try t.expectEqual(0, e.history.items.len);
+    try t.expectEqual(0, e.nundo);
 }
 
 test "Paint drags keep drawing and panning beneath the palette until release" {
@@ -803,7 +831,7 @@ test "sparse drags match paint.c at each zoom and stop before the release sample
         try t.expect(!try e.mouse(release, 0));
         try t.expectEqual(release, e.last);
         try t.expectEqual(0, e.drag);
-        try t.expectEqual(5, e.history.items.len);
+        try t.expectEqual(5, e.nundo);
         const im = e.canvas.?;
         try t.expectEqual(d.Rect(-13, -9, 13, 9), im.r);
         for (rows, 0..) |row, i| {
@@ -814,7 +842,7 @@ test "sparse drags match paint.c at each zoom and stop before the release sample
             try t.expectEqual(row, bits);
         }
         try e.undo();
-        try t.expectEqual(0, e.history.items.len);
+        try t.expectEqual(0, e.nundo);
         try t.expectEqual(colors[e.back], im.pixel(Pt(-12, -8)));
     }
 }
