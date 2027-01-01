@@ -50,6 +50,27 @@ with tempfile.TemporaryDirectory() as tmp:
         check(data)
         check(data, "-TX", "-")
 
+    # Each boundary can gain, lose or change a stroke. Test the same
+    # transitions across requests, horizontal rules and new specifications.
+    forms = ("l l", "|l|l", "l|l", "l||l", "||l||l", "l l|", "l|l|")
+    for option in ("", "box; ", "doublebox; ", "allbox; "):
+        for first in forms:
+            data = bytearray()
+            for second in forms:
+                for separator in (b"", b"_\n", b"=\n", b".sp\n"):
+                    data += table(option + first + "," + second,
+                                  b"x\ty\n" + separator + b"z\tw")
+                data += table(option + first,
+                              b"x\ty\n.T&\n" + second.encode() + b".\nz\tw")
+            check(bytes(data))
+            check(bytes(data), "-TX", "-")
+
+    for spec in ("l|l,l l", "l l,l|l", "l||l,l|l", "|l|l,||l||l",
+                 "doublebox; |l|l,||l||l"):
+        check(b"".join(table(spec, rows) for rows in (
+            b"T{\nabc\nT}\ty\nz\tw", b"x\ty\nT{\nabc\nT}\tw", b"x\ty\n.TH\nz\tw",
+            b"x\ty\n=\tw", b"x\ty\n_\tw", b"x\ty\nz\t=", b"x\ty\nz\t_")))
+
     # The .fc request and all width measurements must agree, even if
     # both default control characters occur in numeric fields and spans.
     for reserved in (b"\x02", b"\x03", b"\x02\x03", b"\x02\x03\x05\x06\x07",
