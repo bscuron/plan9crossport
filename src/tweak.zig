@@ -158,16 +158,13 @@ const Document = struct {
         doc.image.deinit();
     }
 
-    fn open(io: Io, a: Alloc, name: Str) !Document {
-        const file = try Io.Dir.cwd().openFile(io, name, .{});
-        defer file.close(io);
-        var buf: [8192]u8 = undefined;
-        var reader = file.readerStreaming(io, &buf);
-        return read(a, name, &reader.interface);
+    fn read(a: Alloc, name: Str, in: *Io.Reader) !Document {
+        var diagnostic = mem.ReadDiagnostic{ .display = true };
+        return readWithDiagnostic(a, name, in, &diagnostic);
     }
 
-    fn read(a: Alloc, name: Str, in: *Io.Reader) !Document {
-        const prefix = try in.peek(11);
+    fn readWithDiagnostic(a: Alloc, name: Str, in: *Io.Reader, diagnostic: *mem.ReadDiagnostic) !Document {
+        const prefix = in.peek(11) catch |err| if (err == error.EndOfStream) return error.ShortPrefix else return err;
         const body = prefix[@intFromBool(prefix[0] == '{')..];
         const format: Format = if (std.mem.startsWith(u8, body, "0x") and body[4] == ',') .cursor else if (std.mem.startsWith(u8, prefix, "0x")) .face else .image;
         if (format != .image) {
@@ -177,7 +174,7 @@ const Document = struct {
             errdefer image.deinit();
             return .{ .image = image, .format = format, .name = try a.dupe(u8, name) };
         }
-        var image = try mem.readmemimage(a, in);
+        var image = try mem.readWithDiagnostic(a, in, diagnostic);
         errdefer image.deinit();
         const path = try a.dupe(u8, name);
         errdefer a.free(path);
@@ -185,13 +182,15 @@ const Document = struct {
         const header = in.take(36) catch |err| if (err == error.EndOfStream) return doc else return err;
         var fields: [3]i32 = undefined;
         for (&fields, 0..) |*v, i| v.* = std.fmt.parseInt(i32, std.mem.trim(u8, header[i * 12 ..][0..12], " "), 10) catch return doc;
-        if (fields[0] < 1 or fields[0] > 65536) return error.BadSubfont;
+        // readsubfonti failure leaves the already loaded bitmap open.
+        if (fields[0] < 1 or fields[0] > 65536) return doc;
         const info = try a.alloc(Char, @intCast(fields[0] + 1));
-        errdefer a.free(info);
-        try in.readSliceAll(std.mem.sliceAsBytes(info));
+        defer if (doc.metrics == null) a.free(info);
+        const bytes = std.mem.sliceAsBytes(info);
+        if (try in.readSliceShort(bytes) != bytes.len) return doc;
         var x = image.r.min.x;
         for (info) |c| {
-            if (c.start() < x or c.start() > image.r.max.x) return error.BadSubfont;
+            if (c.start() < x or c.start() > image.r.max.x) return doc;
             x = c.start();
         }
         doc.metrics = .{ .height = fields[1], .ascent = fields[2], .info = info };
@@ -708,11 +707,21 @@ const Editor = struct {
         e.message_len = if (std.fmt.bufPrint(&e.message, format, args)) |msg| msg.len else |_| 0;
     }
     fn load(e: *Editor, path: Str) ?Document {
-        return Document.open(e.io, e.a, path) catch |err| {
+        const file = Io.Dir.cwd().openFile(e.io, path, .{}) catch |err| {
+            e.say("can't open {s}: {s}", .{ path, @import("metadata.zig").errorText(err) });
+            return null;
+        };
+        defer file.close(e.io);
+        var buf: [8192]u8 = undefined;
+        var reader = file.readerStreaming(e.io, &buf);
+        var diagnostic = mem.ReadDiagnostic{ .display = true };
+        return Document.readWithDiagnostic(e.a, path, &reader.interface, &diagnostic) catch |err| {
             switch (err) {
+                error.ReadFailed => e.say("can't read {s}: {s}", .{ path, @import("metadata.zig").errorText(reader.err orelse error.InputOutput) }),
+                error.ShortPrefix => e.say("can't read {s}: ", .{path}),
                 error.InvalidFace => e.say("ill-formed face file {s}", .{path}),
                 error.InvalidCursor => e.say("ill-formed cursor file {s}", .{path}),
-                else => e.say("can't open {s}: {s}", .{ path, @import("metadata.zig").errorText(err) }),
+                else => e.say("can't read bitmap file {s}: {s}", .{ path, diagnostic.message(err) }),
             }
             return null;
         };
@@ -1455,4 +1464,30 @@ test "tweak prompts validate edits and keep compatible glyphs open across reads"
     try e.choose(.read, 0);
     try t.expectEqual(2, e.views.items.len);
     try t.expectEqual(65, e.views.items[1].index.?);
+}
+
+test "tweak reads native bitmaps with libdraw batch limits and incomplete subfont fallback" {
+    const t = std.testing;
+    var data: [60 + 65500]u8 = @splat(0);
+    var diagnostic = mem.ReadDiagnostic{ .display = true };
+    for ([_]struct { usize, usize, usize, Str }{
+        .{ 1000, 70, 65002, "readimage: read count 2 not 5000: " },
+        .{ 65436, 2, 65436, "readimage: read count 0 not 65436: " },
+        .{ 65437, 2, 65436, "readimage: read count 65436 not 65437: " },
+        .{ 65468, 1, 65468, "loadimage: image too wide for buffer" },
+        .{ 65469, 1, 0, "readimage: image too wide for buffer" },
+    }) |case| {
+        _ = try std.fmt.bufPrint(data[0..60], "         k8           0           0 {d:>11} {d:>11} ", .{ case[0], case[1] });
+        var input = Io.Reader.fixed(data[0 .. 60 + case[2]]);
+        if (Document.readWithDiagnostic(t.allocator, "test", &input, &diagnostic)) |doc| {
+            var unexpected = doc;
+            defer unexpected.deinit();
+            return error.ExpectedReadFailure;
+        } else |err| try t.expectEqualStrings(case[3], diagnostic.message(err));
+    }
+    var input = Io.Reader.fixed("         k8           0           0           4           1 abcd          1           1           1 x");
+    var doc = try Document.read(t.allocator, "test", &input);
+    defer doc.deinit();
+    try t.expect(doc.metrics == null);
+    try t.expectEqualStrings("abcd", doc.image.data);
 }
