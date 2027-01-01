@@ -3421,8 +3421,12 @@ const View = struct {
             var r = trimUrl(text, if (point) lookupRange(text, arg.dot.start, true) else arg.dot);
             const token = text[r.start..r.end];
             const include = isInclude(text, r, point);
-            const end = addressSeparator(token) orelse token.len;
-            const path = try v.resolvedPath(owner, token[0..end], include);
+            // getarg uses expandfile just like B3. Validate explicit
+            // selections before resolving paths, but keep the complete
+            // source range for the argument text and address.
+            const candidate = if (point or isUrl(token)) token else selectedFilename(token, r.end < text.len) orelse "";
+            const end = addressSeparator(candidate) orelse candidate.len;
+            const path = try v.resolvedPath(owner, candidate[0..end], include);
             errdefer if (path) |resolved| h.a.free(resolved);
             if (point and path == null and (include or end != 0 or token.len == 0)) r = lookupRange(text, arg.dot.start, false);
             const value = if (point) lookupSource(text[r.start..r.end]) else text[r.start..r.end];
@@ -16049,6 +16053,27 @@ test "Acme lookup validates selected filenames and keeps event coordinates" {
     try v.replay();
     try t.expectEqual(Range{ .start = 7, .end = 13 }, w.dot);
     try t.expectEqual(1, h.windows.items.len);
+
+    v.selection_owner = w.id;
+    for ([_]Range{
+        .{ .start = 0, .end = 6 },
+        .{ .start = 14, .end = 19 },
+        .{ .start = 14, .end = 18 },
+        .{ .start = 26, .end = 31 },
+    }, [_]?Str{ null, "foo", "foo", "foo x" }) |where, file| {
+        w.dot = where;
+        const arg = try View.Argument.capture(&v).?.resolve(&v);
+        defer arg.deinit(a);
+        try t.expectEqualStrings(w.doc.body.items[where.start..where.end], arg.text);
+        const location = try std.fmt.allocPrint(a, "{s}:#{d},#{d}", .{ name, where.start, where.end });
+        defer a.free(location);
+        try t.expectEqualStrings(location, arg.location);
+        if (file) |part| {
+            const full = try std.fs.path.join(a, &.{ std.fs.path.dirname(name).?, part });
+            defer a.free(full);
+            try t.expectEqualStrings(full, arg.path.?);
+        } else try t.expect(arg.path == null);
+    }
 }
 
 test "Acme lookup events carry absolute filenames, addresses and source rune coordinates" {
