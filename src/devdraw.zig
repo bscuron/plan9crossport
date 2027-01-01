@@ -411,7 +411,17 @@ pub const Device = struct {
             }
             view = stack.parent orelse return;
         }
-        if (use == .source and view.window.refresh != null) im.clipr = draw.ZR;
+        if (use == .source) {
+            if (view.window.refresh != null) {
+                im.clipr = draw.ZR;
+            } else {
+                im.layer_source = .{ .context = d, .id = id, .save = saveLayerSource };
+            }
+        }
+    }
+    fn saveLayerSource(context: *anyopaque, id: StorageId, area: Rect) void {
+        const d: *Device = @ptrCast(@alignCast(context));
+        d.saveSource(d.views.get(id).?, area, false);
     }
     // Read a composed base from the innermost windows outward. After a
     // direct draw, propagate updated visible pixels in the reverse order.
@@ -949,21 +959,7 @@ pub const Device = struct {
                     // libmemlayer ignores window masks, but devdraw has
                     // already consumed the draw operator and flushes dst.
                     if (d.views.contains(try d.resolve(mask_id))) continue;
-                    const view = d.views.get(try d.resolve(source));
-                    var saved_dst: ?Rect = null;
-                    if (view) |v| {
-                        const clipped = mem.drawclip(dst, area, src, sp, mask, mp) orelse continue;
-                        var read = clipped.src;
-                        // Overlapping self-copies hide the bounding rectangle
-                        // and write the result through the same saved image.
-                        if (src.data.ptr == dst.data.ptr) {
-                            if (draw.rectXrect(read, clipped.dst)) draw.combinerect(&read, clipped.dst);
-                            saved_dst = clipped.dst;
-                        }
-                        d.saveSource(v, read, false);
-                    }
                     try mem.memimagedraw(dst, area, src, sp, mask, mp, op);
-                    if (saved_dst) |written| d.saveSource(view.?, written, false);
                 },
                 'y', 'Y', 'r' => try d.transfer(&r, cmd),
                 else => return error.BadDrawCommand,

@@ -237,8 +237,8 @@ void unloadclip(int useDraw) {
     // Read a clear window, one hidden-window pixel, the entire
     // partially obscured window, then a clear child on that window.
     // Draw additionally tests destination and mask clipping, then
-    // disjoint and overlapping self-copies.
-    for(int mode=0;mode<(useDraw?8:4);mode++){
+    // disjoint and overlapping self-copies and primitive sources.
+    for(int mode=0;mode<(useDraw?13:4);mode++){
         Image *base=allocimage(display,Rect(0,0,8,8),XRGB32,0,0x555555ff);
         Screen *s=allocscreen(base,display->black,0);
         Image *win=allocwindow(s,Rect(1,1,5,6),Refbackup,DWhite);
@@ -252,6 +252,24 @@ void unloadclip(int useDraw) {
         Image *child=nested?allocwindow(nested,win->r,Refbackup,DBlack):win;
         if(!useDraw){
             if(unloadimage(child,r,data,sizeof data)!=Dx(r)*Dy(r)*4)sysfatal("unload: %r");
+        }else if(mode>=8){
+            Image *dst=allocimage(display,base->r,XRGB32,0,DWhite);
+            Point pts[]={{1,1},{5,1},{5,6},{1,6}};
+            if(mode==8)fillpoly(dst,pts,4,1,child,pts[0]);
+            if(mode==9)fillellipse(dst,Pt(3,3),1,2,child,Pt(3,3));
+            if(mode==10)fillarc(dst,Pt(3,3),2,2,child,Pt(3,3),0,90);
+            if(mode>=11){
+                int fd=open("src/font/lucm/latin1.9",OREAD);
+                Subfont *sub=readsubfont(display,nil,fd,0);
+                if(!sub)sysfatal("readsubfont: %r");
+                close(fd);
+                Font *f=mkfont(sub,0);
+                if(!f)sysfatal("mkfont: %r");
+                if(mode==11)string(dst,Pt(0,-4),child,Pt(0,-4),f,"A");
+                else stringbg(dst,Pt(0,-4),display->black,ZP,f,"A",child,Pt(0,-4));
+                freefont(f);
+            }
+            freeimage(dst);
         }else if(mode>=6){
             draw(win,Rect(2,3,mode==6?3:4,4),win,nil,Pt(1,3));
         }else{

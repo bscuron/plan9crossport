@@ -19,6 +19,13 @@ pub const Image = struct {
     // bytesperline can include one byte beyond the last pixel to the
     // left of x=0. Keep this byte per row without changing pixel stride.
     padding: []u8 = &.{},
+    // Set on borrowed layer sources only. Composite primitives call
+    // memimagedraw once per span, glyph or mask with the actual read area.
+    layer_source: ?struct {
+        context: *anyopaque,
+        id: u64,
+        save: *const fn (*anyopaque, u64, R) void,
+    } = null,
 
     pub fn init(a: Alloc, r: R, chan: u32) !Image {
         const depth = draw.chantodepth(chan);
@@ -711,11 +718,12 @@ fn clipInput(r: *R, im: Image, offset: P) bool {
 
 /// Source and destination regions touched after all three draw clips.
 /// Layered sources need these bounds before updating the saved image.
-pub fn drawclip(dst: Image, rect: R, src: Image, sp: P, mask: Image, mp: P) ?struct { dst: R, src: R } {
+fn drawclip(dst: Image, rect: R, src: Image, sp: P, mask: ?Image, mp: P) ?struct { dst: R, src: R } {
     var r = rect;
     if (!draw.rectclip(&r, dst.clipr) or !draw.rectclip(&r, dst.r)) return null;
     const offset = wrappedSub(sp, rect.min);
-    if (!clipInput(&r, src, offset) or !clipInput(&r, mask, wrappedSub(mp, rect.min))) return null;
+    if (!clipInput(&r, src, offset)) return null;
+    if (mask) |m| if (!clipInput(&r, m, wrappedSub(mp, rect.min))) return null;
     return .{ .dst = r, .src = draw.Rpt(wrappedAdd(r.min, offset), wrappedAdd(r.max, offset)) };
 }
 
@@ -864,6 +872,22 @@ fn rowWasWritten(im: Image, dst_min_y: i32, r: R, y: i32, input_y: i32, reverse:
 }
 
 pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, requested: Op) !void {
+    if (source.layer_source) |layer| {
+        const clipped = drawclip(dst, rect, source, sp, mask, mp) orelse return;
+        var read = clipped.src;
+        const self = source.data.ptr == dst.data.ptr;
+        // Overlapping self-copies hide the bounding rectangle and
+        // write the result through the same saved image.
+        if (self and draw.rectXrect(read, clipped.dst)) draw.combinerect(&read, clipped.dst);
+        layer.save(layer.context, layer.id, read);
+        try drawPixels(dst, rect, source, sp, mask, mp, requested);
+        if (self) layer.save(layer.context, layer.id, clipped.dst);
+        return;
+    }
+    return drawPixels(dst, rect, source, sp, mask, mp, requested);
+}
+
+fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, requested: Op) !void {
     // memoptdraw copies through the mask regardless of the requested
     // operator for three bit-aligned, non-replicated GREY1 images.
     // Clipping shifts all three origins by the same amount.
