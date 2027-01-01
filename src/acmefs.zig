@@ -210,7 +210,8 @@ const Window = struct {
     delegated: std.ArrayList(Delegated) = .empty,
     addr: Range = zero,
     addr_runes: ?Range = null,
-    search_limit: ?Range = null,
+    // Acme keeps the forward search endpoint as an absolute rune number.
+    search_limit: ?usize = null,
     addr_open: usize = 0,
     data_open: usize = 0,
     dot: Range = zero,
@@ -914,10 +915,6 @@ const Window = struct {
             // The 9P address and limit belong to the window. Unlike
             // dot and origin, they stay at their absolute rune offsets.
             peer.preserveAddress(0);
-            if (peer.search_limit) |limit| {
-                const start = advance(contents, 0, runes(old[0..limit.start]));
-                peer.search_limit = .{ .start = start, .end = advance(contents, start, runes(old[limit.start..limit.end])) };
-            }
             peer.last_input = 0;
             peer.join_next = false;
             peer.tag_dot = .{ .start = peer.tag.items.len, .end = peer.tag.items.len };
@@ -1104,7 +1101,7 @@ const Window = struct {
                 try w.syncControlMenus(h);
             } else if (eq(line, "limit=addr")) {
                 if (h.editor) |v| v.commitTyping(w, 'F');
-                w.search_limit = w.address();
+                w.search_limit = runes(w.doc.body.items[0..w.address().end]);
             } else if (eq(line, "addr=dot")) {
                 w.setAddress(w.dot);
             } else if (eq(line, "delete") or eq(line, "del")) {
@@ -1298,10 +1295,6 @@ const Window = struct {
             pos.* = where.start + offset;
             if (writer or offset != 0) pos.* += text.len;
         }
-        if (w.search_limit) |*limit| {
-            if (limit.start > where.start) limit.start = where.start + (if (limit.start >= where.end) text.len + (limit.start - where.end) else 0);
-            if (limit.end >= where.start) limit.end = where.start + text.len + (limit.end -| where.end);
-        }
         if (w.origin > where.start) w.origin = where.start;
         if (w.last_input > where.start) w.last_input = where.start + text.len + (w.last_input -| where.end);
     }
@@ -1362,7 +1355,9 @@ const Window = struct {
             .ctl => try w.control(h, bytes),
             .addr => {
                 if (h.editor) |v| v.commitTyping(w, 'F');
-                w.setAddress(try @import("sam.zig").resolveAddrWrite(h.a, w.doc.body.items, w.address(), bytes, w.search_limit));
+                const body = w.doc.body.items;
+                const limit: ?Range = if (w.search_limit) |q| .{ .start = 0, .end = advance(body, 0, q) } else null;
+                w.setAddress(try @import("sam.zig").resolveAddrWrite(h.a, body, w.address(), bytes, limit));
             },
             .tag => {
                 const end = w.tag.items.len;
@@ -9542,7 +9537,7 @@ test "Acme ctl locks belong to an open fid and release on clunk or disconnect" {
     try t.expect(w.ctl_owner == null);
 }
 
-test "Acme limit=addr scopes forward and backward searches to the open address" {
+test "Acme limit=addr bounds forward searches until the final address clunk" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
     defer h.deinit();
@@ -9554,21 +9549,32 @@ test "Acme limit=addr scopes forward and backward searches to the open address" 
     _ = try s.dispatch(&.{ .kind = .Topen, .fid = 1, .mode = 2 }, h.io);
     try w.write(&h, .addr, "#1,#4");
     try w.control(&h, "limit=addr");
+    try s.fids.put(h.a, 2, .{ .node = .{ .kind = .addr, .id = w.id } });
+    _ = try s.dispatch(&.{ .kind = .Topen, .fid = 2, .mode = 2 }, h.io);
+    try t.expectEqual(Range{ .start = 2, .end = 6 }, w.addr);
     try w.write(&h, .addr, "0");
+    try w.write(&h, .addr, "/λ/");
+    try t.expectEqual(Range{ .start = 0, .end = 2 }, w.addr);
     try w.write(&h, .addr, "/λ/");
     try t.expectEqual(Range{ .start = 3, .end = 5 }, w.addr);
     try t.expectError(error.Search, w.write(&h, .addr, "/λ/"));
-    try w.write(&h, .addr, "$");
-    try w.write(&h, .addr, "?λ?");
-    try t.expectEqual(Range{ .start = 3, .end = 5 }, w.addr);
-    try w.write(&h, .data, "b");
+    for ([_]Str{ "$", "0" }) |at| {
+        try w.write(&h, .addr, at);
+        try w.write(&h, .addr, "?λ?");
+        try t.expectEqual(Range{ .start = 6, .end = 8 }, w.addr);
+    }
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 2 }, h.io);
+    try w.write(&h, .addr, "0");
+    try w.write(&h, .data, "ab");
+    try w.write(&h, .addr, "#3");
     try t.expectError(error.Search, w.write(&h, .addr, "/λ/"));
     _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
     try s.fids.put(h.a, 1, .{ .node = .{ .kind = .addr, .id = w.id } });
     _ = try s.dispatch(&.{ .kind = .Topen, .fid = 1, .mode = 2 }, h.io);
     try t.expectEqual(zero, w.addr);
+    try w.write(&h, .addr, "#4");
     try w.write(&h, .addr, "/λ/");
-    try t.expectEqual(Range{ .start = 0, .end = 2 }, w.addr);
+    try t.expectEqual(Range{ .start = 5, .end = 7 }, w.addr);
 }
 
 test "Acme file tag accepts live Unicode edits, events and middle-clicks without changing body" {
@@ -13190,7 +13196,7 @@ test "Acme Get ignores closed Zerox views and resets shared Undo and Redo" {
     try peer.getFile(&h);
     try t.expectEqual(Range{ .start = 2, .end = 3 }, w.address());
     try t.expectEqual(Range{ .start = 3, .end = 7 }, peer.address());
-    try t.expectEqual(peer.address(), peer.search_limit.?);
+    try t.expectEqual(3, peer.search_limit.?);
     for ([_]*Window{ w, peer }) |win| {
         try win.syncMenu(&h);
         try t.expectEqual(Range{ .start = win.tag.items.len, .end = win.tag.items.len }, win.tag_dot);
