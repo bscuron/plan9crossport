@@ -5152,6 +5152,9 @@ const View = struct {
                 const line = std.mem.trimStart(u8, needle, " \t\r\n");
                 const cmd = commandWord(line);
                 const arg = std.mem.trimStart(u8, line[cmd.len..], " \t\r\n");
+                // exec.c looks up the first word. These handlers ignore
+                // any argument, including the rest of a swept line.
+                if (eq(cmd, "Undo") or eq(cmd, "Redo") or eq(cmd, "ID")) return v.execute(w, cmd);
                 if (eq(cmd, "Indent")) return v.indentCommand(w, commandWord(arg));
                 if (eq(cmd, "Tab")) return v.tabCommand(w, arg);
                 if (eq(cmd, "Look")) return if (arg.len == 0) v.execute(w, "Look") else v.lookCommand(w, arg);
@@ -9866,6 +9869,31 @@ test "Acme 9P show reveals the address without taking typing focus" {
     try other.write(&h, .ctl, "show\ndelete\n");
     try t.expect(!try v.showRequested());
     try t.expectEqual(first, try v.current());
+}
+
+test "Acme 9P Execute replies use the first word for Undo, Redo and ID" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    const lines = "  Undo \n   Redo extra\n   ID test\nEdit $a/X/\n";
+    try w.doc.body.appendSlice(a, lines);
+    try w.write(&h, .event, "MX33 44\n");
+    try v.replay();
+    try t.expectEqualStrings(lines ++ "X", w.doc.body.items);
+    try w.write(&h, .event, "MX0 8\n");
+    try v.replay();
+    try t.expectEqualStrings(lines, w.doc.body.items);
+    try w.write(&h, .event, "MX8 22\nMX22 33\n");
+    try v.replay();
+    try t.expectEqualStrings(lines ++ "X", w.doc.body.items);
+    try t.expectEqualStrings("/mnt/acme/1/\n", h.get(h.error_window.?).?.doc.body.items);
+    try t.expectEqual(0, h.active_commands);
 }
 
 test "Acme 9P Execute replies handle inline Look and Tab in the body and tag" {
