@@ -74,6 +74,51 @@ grep -q '^hello$' "$tmp/related"
     printf "1.2p\nq\n" | "$nine" upas/nedmail -S upasfs >"$tmp/remote-display"
     grep -q "One message." "$tmp/remote-display"
 )
+# Capture attachment requests in a private file. No viewer or plumb rules.
+(
+    export NAMESPACE="$tmp"
+    cat >"$tmp/attachments" <<'MESSAGE'
+Content-Type: multipart/mixed; boundary=z
+
+--z
+Content-Type: text/plain
+
+first
+--z
+Content-Type: image/jpeg
+Content-Disposition: attachment; filename="../../other.png"
+
+private
+--z
+Content-Type: application/pdf
+
+private
+--z
+Content-Type: application/octet-stream; name=file.jpg
+
+private
+--z--
+MESSAGE
+    printf '1.2p\nq\n' | "$nine" upas/nedmail -f "$tmp/attachments" >"$tmp/no-plumber"
+    grep -q 'cannot display messages of type image/jpeg' "$tmp/no-plumber"
+    "$nine" ramfs -S plumb &
+    server=$!
+    trap 'kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true' EXIT
+    i=0
+    while [ ! -S "$tmp/plumb" ]; do
+        i=$((i + 1))
+        [ "$i" -lt 100 ] || exit 1
+        sleep 0.05
+    done
+    "$nine" 9p create plumb/send
+    printf '1p\n1.2p\n1.3p\n1.4p\nq\n' | "$nine" upas/nedmail -f "$tmp/attachments" >"$tmp/viewers"
+    grep -q 'using plumber to display message of type image/jpeg' "$tmp/viewers"
+    grep -q 'using plumber to display message of type application/pdf' "$tmp/viewers"
+    grep -q 'cannot display messages of type application/octet-stream' "$tmp/viewers"
+    printf 'mail\nimage\n\ntext\n\n17\nmbox/1/2/body.jpgmail\npostscript\n\ntext\n\n17\nmbox/1/3/body.pdf' >"$tmp/expected"
+    "$nine" 9p read plumb/send >"$tmp/frames"
+    cmp "$tmp/expected" "$tmp/frames"
+)
 cat "$tmp/msg/rawunix" >"$tmp/mbox"
 cat >>"$tmp/mbox" <<'MESSAGE'
 From two Tue Dec 29 00:00:00 2026

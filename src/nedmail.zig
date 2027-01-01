@@ -5,6 +5,8 @@ const Str = []const u8;
 const Alloc = std.mem.Allocator;
 const Env = std.process.Environ.Map;
 const mailbox = @import("mailbox.zig");
+const client = @import("client.zig");
+const plumb = @import("plumb.zig");
 const mail = @import("mail.zig");
 const Message = mailbox.Message;
 const eq = struct {
@@ -18,7 +20,7 @@ pub fn remote(io: Io, a: Alloc, env: *const Env, user: Str, service: Str) ![]Mes
 pub fn remoteBox(io: Io, a: Alloc, env: *const Env, user: Str, service: Str, name: Str) ![]Message {
     const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ service, name }, 0);
     var listing = Io.Writer.Allocating.init(a);
-    const status = try @import("client.zig").run(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"), &.{ "ls", "--", path }, &listing.writer);
+    const status = try client.run(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"), &.{ "ls", "--", path }, &listing.writer);
     if (status != 0) return error.MailboxUnavailable;
     var ids: std.ArrayList(usize) = .empty;
     var lines = std.mem.tokenizeScalar(u8, listing.written(), '\n');
@@ -28,7 +30,7 @@ pub fn remoteBox(io: Io, a: Alloc, env: *const Env, user: Str, service: Str, nam
     for (ids.items) |id| {
         const msgpath = try std.fmt.allocPrintSentinel(a, "{s}/{d}/rawunix", .{ path, id }, 0);
         var raw = Io.Writer.Allocating.init(a);
-        const read_status = try @import("client.zig").run(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"), &.{ "read", "--", msgpath }, &raw.writer);
+        const read_status = try client.run(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"), &.{ "read", "--", msgpath }, &raw.writer);
         if (read_status != 0) return error.MessageUnavailable;
         var message = try Message.parse(a, raw.written(), 0);
         message.remote_id = id;
@@ -80,13 +82,58 @@ fn extension(m: *const Message) Str {
     return "bin";
 }
 
+// The original plumb() caches the first open of "send", including failure.
+const Viewer = struct {
+    io: Io,
+    env: *const Env,
+    session: client.Session = undefined,
+    sender: ?client.File = null,
+    attempted: bool = false,
+
+    fn close(v: *Viewer) void {
+        if (v.sender) |file| {
+            file.close();
+            v.session.close(v.io);
+        }
+    }
+
+    fn show(v: *Viewer, a: Alloc, m: *const Message, path: Str) !bool {
+        // Only a recognized MIME type can choose a port and suffix. Never
+        // include an attachment filename or any message body bytes.
+        const ext = extension(m);
+        const dst: Str = if (eq(ext, "jpg") or eq(ext, "png") or eq(ext, "gif") or eq(ext, "bmp"))
+            "image"
+        else if (eq(ext, "ps") or eq(ext, "pdf"))
+            "postscript"
+        else
+            return false;
+        if (!v.attempted) {
+            v.attempted = true;
+            v.sender = v.session.nsopen(v.io, a, v.env, "plumb", null, "send", 1) catch return false;
+            v.session.client.quiet = true;
+        }
+        const sender = if (v.sender) |*file| file else return false;
+        const msg = plumb.Message{
+            .src = "mail",
+            .dst = dst,
+            .data = try std.fmt.allocPrint(a, "{s}/body.{s}", .{ path, ext }),
+        };
+        // pcmd reports use of the plumber once the port has opened,
+        // even if the plumber subsequently rejects a message.
+        _ = plumb.plumbsendtofid(a, sender, msg) catch return true;
+        return true;
+    }
+};
+
 const Part = struct {
     id: Str,
     path: Str,
+    viewer: ?*Viewer,
 
     fn child(parent: Part, a: Alloc, i: usize) !Part {
         return .{
             .id = try std.fmt.allocPrint(a, "{s}.{d}", .{ parent.id, i }),
+            .viewer = parent.viewer,
             .path = try std.fmt.allocPrint(a, "{s}/{d}", .{ parent.path, i }),
         };
     }
@@ -147,6 +194,10 @@ const Part = struct {
             }
             return;
         } else if (!std.mem.startsWith(u8, m.mime, "multipart/")) {
+            if (part.viewer) |v| {
+                if (try v.show(a, m, part.path))
+                    return out.print("\n!--- using plumber to display message of type {s}\n", .{m.mime});
+            }
             return out.print("\n!--- cannot display messages of type {s}\n", .{m.mime});
         }
         try summary(a, out, part.id, m);
@@ -242,6 +293,7 @@ const Reader = struct {
     out: *Io.Writer,
     messages: []const Message,
     reverse: bool = false,
+    viewer: ?*Viewer = null,
     cur: Location,
     last_pattern: [255]u8 = undefined,
     pattern_len: usize = 0,
@@ -337,7 +389,7 @@ const Reader = struct {
             for (loc.parents[1..loc.depth]) |parent| try path.writer.print("/{d}", .{parent});
             try path.writer.print("/{d}", .{loc.id});
         }
-        const part = Part{ .id = label, .path = path.written() };
+        const part = Part{ .id = label, .path = path.written(), .viewer = r.viewer };
         try part.display(r.a, &loc.items[loc.id - 1], r.out, true);
     }
 
@@ -479,7 +531,9 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
     }
     const messages = if (path) |file| try mailbox.mbox(a, try mail.load(io, a, env, file)) else try remote(io, a, env, user, service.?);
     if (reverse) std.mem.reverse(Message, messages);
-    var reader = Reader{ .io = io, .a = a, .out = out, .reverse = reverse, .messages = messages, .cur = .{ .items = messages } };
+    var viewer = Viewer{ .io = io, .env = env };
+    defer viewer.close();
+    var reader = Reader{ .io = io, .a = a, .out = out, .viewer = &viewer, .reverse = reverse, .messages = messages, .cur = .{ .items = messages } };
     if (single) {
         if (messages.len == 0) {
             try out.writeAll("no message\n");
