@@ -481,6 +481,7 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
         tests.extend((name, ["rio.exe"]) for name in ("rio-term.exe", "rio-test.exe"))
     # The real mouse fixture needs the private 1280x800 Wine desktop.
     if runner and env.get("RIO_TEST_PRIVATE_DESKTOP") == "1":
+        tests.append(("rio-term.exe", ["--mouse", "rio.exe"]))
         tests.append(("rio-test.exe", ["--reshape", "rio.exe"]))
         tests.append(("rio-test.exe", ["--live-chord", "rio.exe"]))
         tests.append(("rio-test.exe", ["--startup", "rio.exe"]))
