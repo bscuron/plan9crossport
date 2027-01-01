@@ -144,3 +144,26 @@ reference = palette(original)
 actual = palette(ported)
 for stage in reference:
     assert actual[stage] == reference[stage], stage
+
+
+def flood(exe, channel, width, height, pixels):
+    with private_display(plan9) as (screen, env, cwd):
+        env.update(PLAN9_DISPLAY="x11", font="*default*")
+        header = b"%11s %11d %11d %11d %11d " % (channel, 4, 6, width + 4, height + 6)
+        (cwd / "in").write_bytes(header + pixels)
+        with window(exe, screen, env, cwd, "in"):
+            screen.type("f")
+            screen.click(1, 450, 300)
+            image = screen.snapshot(f"filled-{width}")
+            return b"".join(image.row(0, y, 900) for y in range(298, 303))
+
+
+for case in [
+    (b"x8r8g8b8", 6, 1, b"".join(bytes((50, 30, 90, i)) for i in range(6))),
+    (b"r8g8b8a8", 6, 1, bytes((255, 10, 40, 50)) * 6),
+    (b"k2", 16, 2, b"\xff" * 8),
+    (b"k8", 4, 3, bytes([80, 80, 80, 20, 80, 80, 20, 80, 80, 80, 80, 80])),
+    (b"k8", 2666, 1, b"x" * 2666),
+]:
+    reference = flood(original, *case)
+    assert reference == flood(ported, *case), case[:3]

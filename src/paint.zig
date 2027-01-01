@@ -32,40 +32,87 @@ const Point = d.Point;
 const Pt = d.Pt;
 const width = 900;
 const height = 600;
+const unload_limit = 8000;
 const colors = [_]u32{
     0x000000, 0xffffff, 0x68372b, 0x70a4b2, 0x6f3d86, 0x588d43, 0x352879, 0xb8c76f,
     0x6f4f25, 0x433900, 0x9a6759, 0x444444, 0x6c6c6c, 0x9ad284, 0x6c5eb5, 0x959595,
 };
-fn stroke(im: Image, from: Point, to: Point, radius: i32, ink: u32) !void {
-    var color = try Image.init(im.a, d.Rect(0, 0, 1, 1), d.RGB24);
-    defer color.deinit();
+fn paletteTile(a: Alloc, ink: u32) !Image {
+    var color = try Image.init(a, d.Rect(0, 0, 1, 1), d.RGB24);
     color.put(d.ZP, ink);
     color.repl = true;
     color.clipr = d.Rect(-0x3fffffff, -0x3fffffff, 0x3fffffff, 0x3fffffff);
+    return color;
+}
+fn stroke(im: Image, from: Point, to: Point, radius: i32, ink: u32) !void {
+    var color = try paletteTile(im.a, ink);
+    defer color.deinit();
     if (!d.eqpt(from, to)) try mem.memline(im, from, to, 1, 1, radius, color, d.ZP, .SoverD);
     try mem.memellipse(im, to, radius, radius, -1, color, d.ZP, .SoverD);
 }
-fn flood(a: Alloc, im: Image, p: Point, ink: u32) !void {
-    const old = im.pixel(p);
-    if (ink == old) return;
-    var stack: std.ArrayList(Point) = .empty;
-    defer stack.deinit(a);
-    try stack.append(a, p);
-    while (stack.pop()) |seed| {
-        if (im.pixel(seed) != old) continue;
-        var x = seed.x;
-        while (x > im.r.min.x and im.pixel(Pt(x - 1, seed.y)) == old) x -= 1;
-        var spans = [_]bool{ false, false };
-        while (x < im.r.max.x and im.pixel(Pt(x, seed.y)) == old) : (x += 1) {
-            im.put(Pt(x, seed.y), ink);
-            for ([_]i32{ -1, 1 }, &spans) |delta, *span| {
-                const q = Pt(x, seed.y + delta);
-                const connected = d.ptinrect(q, im.r) and im.pixel(q) == old;
-                if (connected and !span.*) try stack.append(a, q);
-                span.* = connected;
+// Resume paint.c's recursive fillscan without putting one call frame on
+// the machine stack per scanline. For each adjacent row it checks the
+// seed and pixels to its left, then starts again just right of the seed.
+const FillScan = struct {
+    p: Point,
+    x: i32,
+    pass: u8 = 0,
+
+    fn next(s: *FillScan, mask: Image) ?Point {
+        while (s.pass < 4) {
+            const y = s.p.y + @as(i32, if (s.pass < 2) -1 else 1);
+            const q = Pt(s.x, y);
+            if (d.ptinrect(q, mask.r) and mask.pixel(Pt(s.x, s.p.y)) != 0) {
+                s.x += if (s.pass % 2 == 0) @as(i32, -1) else 1;
+                return q;
             }
+            s.pass += 1;
+            s.x = s.p.x + s.pass % 2;
+        }
+        return null;
+    }
+};
+
+fn flood(a: Alloc, im: Image, p: Point, ink: u32) !void {
+    const r = d.rectsubpt(im.r, im.r.min);
+    const seed = d.subpt(p, im.r.min);
+    // unloadimage cannot read an RGB24 scanline wider than 8000 bytes.
+    if (d.Dx(r) > unload_limit / 3) return;
+    var scan = try Image.init(a, d.Rect(0, 0, r.max.x, 1), d.RGB24);
+    defer scan.deinit();
+    var mask = try Image.init(a, r, d.GREY1);
+    defer mask.deinit();
+    const pixel = d.Rect(0, 0, 1, 1);
+    try mem.memimagedraw(scan, pixel, im, p, null, d.ZP, .SoverD);
+    const old = scan.pixel(d.ZP);
+    var cached: i32 = -1;
+    var stack: std.ArrayList(FillScan) = .empty;
+    defer stack.deinit(a);
+    var pending: ?Point = seed;
+    while (pending) |q| {
+        if (mask.pixel(q) == 0) {
+            if (cached != q.y) {
+                try mem.memimagedraw(scan, scan.r, im, Pt(im.r.min.x, im.r.min.y + q.y), null, d.ZP, .SoverD);
+                cached = q.y;
+            }
+            var x = q.x;
+            while (x >= 0 and scan.pixel(Pt(x, 0)) == old) : (x -= 1) mask.put(Pt(x, q.y), 1);
+            x = q.x + 1;
+            while (x < r.max.x and scan.pixel(Pt(x, 0)) == old) : (x += 1) mask.put(Pt(x, q.y), 1);
+            try stack.append(a, .{ .p = q, .x = q.x });
+        }
+        pending = null;
+        while (stack.items.len > 0) {
+            pending = stack.items[stack.items.len - 1].next(mask);
+            if (pending != null) break;
+            _ = stack.pop();
         }
     }
+    // The palette is a replicated RGB24 source, including when the
+    // destination stores ignored bytes, alpha, or packed grey samples.
+    var color = try paletteTile(a, ink);
+    defer color.deinit();
+    try mem.memimagedraw(im, im.r, color, d.ZP, mask, d.ZP, .SoverD);
 }
 const Editor = struct {
     a: Alloc,
@@ -250,7 +297,7 @@ const Editor = struct {
             e.waiting_release = true;
             try e.save(e.canvas.?.r, true);
             const im = e.canvas.?;
-            try flood(e.a, im, target, mem.encode(im.chan, (colors[color] << 8) | 255));
+            try flood(e.a, im, target, colors[color]);
         } else {
             e.drag = down;
             const from = if (start) target else e.point(e.last);
@@ -353,7 +400,7 @@ const Editor = struct {
     fn writeImage(io: Io, file: Io.File, im: Image) !void {
         // libdraw writeimage uses unloadimage, whose readback buffer
         // requires at least one entire scanline to fit in 8000 bytes.
-        if (d.bytesperline(im.r, im.depth) > 8000) return error.ImageTooWide;
+        if (d.bytesperline(im.r, im.depth) > unload_limit) return error.ImageTooWide;
         var buf: [8192]u8 = undefined;
         var stream = file.writerStreaming(io, &buf);
         mem.writememimage(im, &stream.interface) catch |err| return stream.err orelse err;
@@ -1049,4 +1096,28 @@ test "paint clips twenty-pixel brush cells at the left and top window edges" {
     try t.expectEqual(colors[e.back], screen.pixel(Pt(110, 1)));
     try t.expectEqual(colors[e.ink], screen.pixel(Pt(110, 2)));
     try t.expectEqual(colors[e.ink], screen.pixel(Pt(0, 6)));
+}
+
+test "flood compares RGB24 on a translated canvas and applies the RGB palette through a mask" {
+    const t = std.testing;
+    var im = try Image.init(t.allocator, d.Rect(-3, 6, 3, 7), d.XRGB32);
+    defer im.deinit();
+    var x: i32 = -3;
+    while (x < 3) : (x += 1) im.put(Pt(x, 6), (@as(u32, @intCast(x + 3)) << 24) | 0x5a1e32);
+    im.put(Pt(1, 6), 0x045a1e33);
+    try flood(t.allocator, im, Pt(0, 6), colors[3]);
+    for (0..4) |i| try t.expectEqual(colors[3], im.pixel(Pt(@as(i32, @intCast(i)) - 3, 6)));
+    try t.expectEqual(0x045a1e33, im.pixel(Pt(1, 6)));
+    try t.expectEqual(0x055a1e32, im.pixel(Pt(2, 6)));
+}
+
+test "flood limits the RGB24 scanline even for packed destinations" {
+    const t = std.testing;
+    for ([_]i32{ 2666, 2667 }) |w| {
+        var im = try Image.init(t.allocator, d.Rect(4, 6, w + 4, 7), d.GREY2);
+        defer im.deinit();
+        im.fill(0xffffffff);
+        try flood(t.allocator, im, Pt(1300, 6), 0);
+        try t.expectEqual(@as(u32, if (w == 2666) 0 else 3), im.pixel(Pt(1300, 6)));
+    }
 }
