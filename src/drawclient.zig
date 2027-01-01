@@ -1048,10 +1048,17 @@ pub const TextFont = struct {
         f.* = undefined;
     }
 
-    fn resize(f: *TextFont, capacity: u16, cell: u16) !void {
+    fn resize(f: *TextFont, capacity: u16, cell: u16, depth: u8) !void {
         const height = std.math.cast(u16, f.font.height) orelse return error.BadFont;
         const ascent = std.math.cast(u8, f.font.ascent) orelse return error.BadFont;
-        const new = try f.display.allocFontCache(capacity + look, cell, height, ascent, draw.GREY8);
+        const chan: u32 = switch (depth) {
+            1 => draw.GREY1,
+            2 => draw.GREY2,
+            4 => draw.GREY4,
+            8 => draw.GREY8,
+            else => return error.BadFont,
+        };
+        const new = try f.display.allocFontCache(capacity + look, cell, height, ascent, chan);
         if (f.cache) |*old| old.deinit();
         f.cache = new;
         f.capacity = capacity;
@@ -1070,11 +1077,12 @@ pub const TextFont = struct {
             return f.cache.?.load(slot, blank, draw.ZR, 0, left, advance);
         }
         const r = draw.Rect(0, 0, width, h);
-        var mask = try mem.Image.init(f.display.a, r, draw.GREY8);
+        const chan = f.cache.?.image.chan;
+        var mask = try mem.Image.init(f.display.a, r, chan);
         defer mask.deinit();
         mask.fill(0x000000ff);
         g.render(mask, draw.Pt(-g.bearing, -y), r, 0xffffffff);
-        const bits = try f.display.allocImage(r, draw.GREY8, false, 0);
+        const bits = try f.display.allocImage(r, chan, false, 0);
         defer bits.free() catch {};
         try f.display.loadImage(bits.id, mask);
         try f.cache.?.load(slot, bits, r, y, left, advance);
@@ -1132,9 +1140,10 @@ pub const TextFont = struct {
             const entry = &f.entries[slot];
             if (entry.age == 0 or entry.rune != rune.value) {
                 const cell = if (f.cache) |cache| cache.cell else 0;
+                const depth = if (f.cache) |cache| draw.chantodepth(cache.image.chan) else 0;
                 if (entry.age != 0 and f.age - entry.age < 500 and f.capacity < 1024) {
                     if (n != 0) break;
-                    try f.resize(f.capacity * 2, cell);
+                    try f.resize(f.capacity * 2, cell, depth);
                     continue;
                 }
                 if (entry.age == f.age) break;
@@ -1143,9 +1152,12 @@ pub const TextFont = struct {
                     continue;
                 };
                 const width = std.math.cast(u16, draw.Dx(glyph.rect) * glyph.scale) orelse return error.BadCharacter;
-                if (cell == 0 or width > cell) {
+                // loadchar grows the cell and mask depth independently.
+                // Finish any pending string before discarding its slots.
+                const needed = @min(glyph.image.depth, 8);
+                if (cell == 0 or width > cell or needed > depth) {
                     if (n != 0) break;
-                    try f.resize(f.capacity, @max(1, width));
+                    try f.resize(f.capacity, @max(1, cell, width), @max(depth, needed));
                     continue;
                 }
                 try f.upload(slot, glyph, width);
