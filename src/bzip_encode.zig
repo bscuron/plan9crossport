@@ -86,31 +86,40 @@ fn zeroes(symbols: []u16, len: *usize, count: usize) void {
     }
 }
 
-fn least(weights: []const u32) usize {
-    var result: usize = 0;
-    for (weights, 0..) |w, i| if (w < weights[result]) {
-        result = i;
-    };
-    return result;
-}
+// Match libbzip2's Huffman construction. At equal frequency, shallower
+// subtrees have priority. Exact ties follow binary-heap insertion and
+// removal order, which affects the selectors as well as the final codes.
+const Weight = struct {
+    frequency: u32,
+    depth: u8 = 0,
+
+    fn order(weights: []const Weight, a: usize, b: usize) std.math.Order {
+        const x = weights[a];
+        const y = weights[b];
+        if (x.frequency != y.frequency) return std.math.order(x.frequency, y.frequency);
+        return std.math.order(x.depth, y.depth);
+    }
+};
 
 fn lengthsFor(counts: []const u32, lengths: []u8) void {
-    var freq: [258]u32 = undefined;
-    for (counts, 0..) |n, i| freq[i] = @max(n, 1);
     var parent: [515]usize = undefined;
-    var weights: [515]u32 = undefined;
+    var weights: [515]Weight = undefined;
+    for (counts, 0..) |n, i| weights[i] = .{ .frequency = @max(n, 1) };
+    const root = 2 * lengths.len - 2;
     while (true) {
-        @memcpy(weights[0..lengths.len], freq[0..lengths.len]);
-        const root = 2 * lengths.len - 2;
+        var storage: [258]usize = undefined;
+        var queue: std.PriorityQueue(usize, []const Weight, Weight.order) = .{ .items = storage[0..0], .cap = storage.len, .context = &weights };
+        for (0..lengths.len) |i| queue.push(Allocator.failing, i) catch unreachable;
         for (lengths.len..root + 1) |i| {
-            const left = least(weights[0..i]);
-            const cost = weights[left];
-            weights[left] = std.math.maxInt(u32);
-            const right = least(weights[0..i]);
-            weights[i] = cost + weights[right];
-            weights[right] = std.math.maxInt(u32);
+            const left = queue.pop().?;
+            const right = queue.pop().?;
+            weights[i] = .{
+                .frequency = weights[left].frequency + weights[right].frequency,
+                .depth = 1 + @max(weights[left].depth, weights[right].depth),
+            };
             parent[left] = i;
             parent[right] = i;
+            queue.push(Allocator.failing, i) catch unreachable;
         }
         var max: u8 = 0;
         for (lengths, 0..) |*len, i| {
@@ -120,7 +129,8 @@ fn lengthsFor(counts: []const u32, lengths: []u8) void {
             max = @max(max, len.*);
         }
         if (max <= 20) return;
-        for (freq[0..lengths.len]) |*w| w.* = 1 + w.* / 2;
+        // The reference leaves the end-of-block symbol unchanged.
+        for (weights[0 .. lengths.len - 1]) |*w| w.frequency = 1 + w.frequency / 2;
     }
 }
 
@@ -279,7 +289,8 @@ pub fn encode(alloc: Allocator, in: *Io.Reader, out: *Io.Writer, level: u8) !voi
     while (true) {
         var size: usize = 0;
         var check: Crc = .init();
-        while (size + 5 <= block.len) {
+        // bzcompress.c reserves nineteen bytes before starting another run.
+        while (size < block.len - 19) {
             const c = in.takeByte() catch |err| if (err == error.EndOfStream) break else return err;
             var count: usize = 1;
             while (count < 255) {
@@ -317,4 +328,33 @@ test "bzip2 chooses different tables as symbol distributions change" {
     train(&models, &selectors, &symbols, 3);
     try std.testing.expect(selectors[0] != selectors[1]);
     for (selectors, 0..) |value, i| try std.testing.expectEqual(selectors[i % 2], value);
+}
+
+test "bzip2 reproduces plan9port Huffman ties on an empty tar record" {
+    const data: [10240]u8 = @splat(0);
+    var input = Io.Reader.fixed(&data);
+    var buf: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try encode(std.testing.allocator, &input, &out, 6);
+    var expected: [46]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&expected, "425a6836314159265359597bb8e40000145000c00004000008200030cc0529a61362278bb9229c28482cbddc7200");
+    try std.testing.expectEqualSlices(u8, &expected, out.buffered());
+}
+
+test "bzip2 level one reserves nineteen bytes at the block boundary" {
+    const t = std.testing;
+    const data = try t.allocator.alloc(u8, 100000);
+    defer t.allocator.free(data);
+    var seed: u32 = 1;
+    for (data) |*c| {
+        seed = seed *% 1664525 +% 1013904223;
+        c.* = @truncate(seed >> 24);
+    }
+    var input = Io.Reader.fixed(data);
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    try encode(t.allocator, &input, &out.writer, 1);
+    // Length and CRC of the complete bzip2 -1 output from plan9port.
+    try t.expectEqual(100865, out.written().len);
+    try t.expectEqual(0x69ce2d67, std.hash.Crc32.hash(out.written()));
 }
