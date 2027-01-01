@@ -37,7 +37,18 @@ cat >probe.c <<'C'
 #include <X11/extensions/XTest.h>
 #include <stdio.h>
 #include <unistd.h>
-int main(void){
+static void capture(Display *d, Window w){
+    XSync(d,False);
+    usleep(220000);
+    XImage *im=XGetImage(d,w,0,0,320,240,AllPlanes,ZPixmap);
+    for(int y=0;y<240;y++)for(int x=0;x<320;x++){
+        unsigned long pixel=XGetPixel(im,x,y);
+        putchar(pixel>>16); putchar(pixel>>8); putchar(pixel);
+    }
+    XDestroyImage(im);
+}
+
+int main(int argc, char **argv){
     Display *d=XOpenDisplay(0);
     if(!d) return 1;
     Window root=DefaultRootWindow(d), parent, *wins, w=None;
@@ -55,13 +66,44 @@ int main(void){
     if(!w) return 2;
     XResizeWindow(d,w,320,240);
     XSync(d,False);
-    usleep(1500000);
-    XImage *im=XGetImage(d,w,0,0,320,240,AllPlanes,ZPixmap);
-    for(int y=0;y<240;y++)for(int x=0;x<320;x++){
-        unsigned long pixel=XGetPixel(im,x,y);
-        putchar(pixel>>16); putchar(pixel>>8); putchar(pixel);
+    if(argc == 1){
+        usleep(1250000);
+        capture(d,w);
+    }else{
+        usleep(450000);
+        XWarpPointer(d,None,w,0,0,0,0,160,120);
+        XTestFakeButtonEvent(d,3,True,CurrentTime);
+        capture(d,w);
+        XWarpPointer(d,None,w,0,0,0,0,160,86);
+        capture(d,w);
+        XTestFakeButtonEvent(d,3,False,CurrentTime);
+        capture(d,w);
+        /* Reopen on the previous selection, then cancel outside. */
+        XWarpPointer(d,None,w,0,0,0,0,305,235);
+        XTestFakeButtonEvent(d,3,True,CurrentTime);
+        capture(d,w);
+        XWarpPointer(d,None,w,0,0,0,0,5,5);
+        XTestFakeButtonEvent(d,3,False,CurrentTime);
+        capture(d,w);
+        /* Scroll to the last rows and select a previously hidden item. */
+        XWarpPointer(d,None,w,0,0,0,0,160,120);
+        XTestFakeButtonEvent(d,3,True,CurrentTime);
+        XSync(d,False);
+        usleep(220000);
+        XImage *im=XGetImage(d,w,0,0,320,240,AllPlanes,ZPixmap);
+        int left=0;
+        while(left<320 && XGetPixel(im,left,80)!=0x88cc88) left++;
+        XDestroyImage(im);
+        if(left>=320) return 3;
+        XWarpPointer(d,None,w,0,0,0,0,left+8,229);
+        capture(d,w);
+        XWarpPointer(d,None,w,0,0,0,0,160,224);
+        capture(d,w);
+        XWarpPointer(d,None,w,0,0,0,0,161,225);
+        capture(d,w);
+        XTestFakeButtonEvent(d,3,False,CurrentTime);
+        capture(d,w);
     }
-    XDestroyImage(im);
     XSetInputFocus(d,w,RevertToParent,CurrentTime);
     XTestFakeKeyEvent(d,XKeysymToKeycode(d,'q'),True,CurrentTime);
     XTestFakeKeyEvent(d,XKeysymToKeycode(d,'q'),False,CurrentTime);
@@ -74,11 +116,11 @@ python3 - "$stats" <<'PY'
 import subprocess as sp,sys
 from pathlib import Path
 
-def run(cmd,args):
+def run(cmd,args,menu=False):
     Path("args").write_text("")
     p=sp.Popen([cmd,*args])
     try:
-        data=sp.check_output(["./probe"],timeout=6)
+        data=sp.check_output(["./probe"] + (["menu"] if menu else []),timeout=6)
         status=p.wait(timeout=5)
         return data,status,sorted(Path("args").read_text().splitlines())
     finally:
@@ -90,6 +132,13 @@ for args in (["-Ymw","-W320x240"],["-LS2","-nI","local.example","other.example:f
     b=run(sys.argv[1],args)
     assert a[1:] == b[1:], (a[1:], b[1:])
     assert a[0] == b[0], (args, sum(i!=j for i,j in zip(a[0],b[0])))
+a=run("./ref",["-T30","-l"],True)
+b=run(sys.argv[1],["-T30","-l"],True)
+assert a[1:] == b[1:]
+size=320*240*3
+for i in range(9):
+    x,y=(data[0][i*size:(i+1)*size] for data in (a,b))
+    assert x==y, (i, sum(c!=d for c,d in zip(x,y)))
 for flag in ("-z", "-S0", "-T", "-F", "-W"):
     a=sp.run(["./ref",flag],capture_output=True,timeout=5)
     b=sp.run([sys.argv[1],flag],capture_output=True,timeout=5)

@@ -8,7 +8,7 @@ const d = @import("draw.zig");
 const mem = @import("memdraw.zig");
 const Font = @import("font.zig").Font;
 const window = @import("window.zig");
-const Menu = @import("viewmenu.zig").Menu;
+const MenuLayout = @import("drawmenu.zig").Layout;
 const Size = @import("imageview.zig").Size;
 
 const Metric = enum {
@@ -404,6 +404,52 @@ const Stats = struct {
     }
 };
 
+// menuhit uses the display font, independently of the graph label font.
+const Menu = struct {
+    layout: MenuLayout,
+    selected: ?i32,
+    outside: bool = false,
+
+    fn open(screen: mem.Image, font: *Font, names: []const Str, p: d.Point, last: i32) !Menu {
+        var width: i32 = 0;
+        for (names) |name| width = @max(width, try font.stringWidth(name));
+        const layout = MenuLayout.init(screen.r, p, font.height, width, @intCast(names.len), last);
+        return .{ .layout = layout, .selected = last - layout.offset };
+    }
+    fn motion(m: *Menu, p: d.Point) bool {
+        const old = m.selected;
+        // menuhit consumes the motion back into the text rectangle in
+        // its scroll loop. menuscan selects on the following event.
+        m.selected = if (m.outside) null else m.layout.select(p);
+        m.outside = !d.ptinrect(p, m.layout.text);
+        return m.layout.scroll(p) or m.selected != old;
+    }
+    fn item(m: Menu, screen: mem.Image, font: *Font, names: []const Str, row: i32, selected: bool) !void {
+        const l = m.layout;
+        const name = names[@intCast(l.offset + row)];
+        const width = try font.stringWidth(name);
+        var at = d.Pt(@divTrunc(l.text.min.x + l.text.max.x - width, 2), l.text.min.y + row * l.row);
+        box(screen, l.item(row), if (selected) 0x448844 else 0xeaffea);
+        for (name) |ch| {
+            const glyph = try font.glyph(ch) orelse continue;
+            glyph.render(screen, at, screen.r, if (selected) 0xeaffeaff else 0xff);
+            at.x += glyph.advance;
+        }
+    }
+    fn draw(m: Menu, screen: mem.Image, font: *Font, names: []const Str) !void {
+        const l = m.layout;
+        box(screen, l.box, 0x88cc88);
+        box(screen, d.insetrect(l.box, 2), 0xeaffea);
+        for (0..@intCast(l.shown)) |i| try m.item(screen, font, names, @intCast(i), false);
+        if (l.shown != l.count) {
+            const thumb = l.thumb();
+            box(screen, thumb, 0x88cc88);
+            box(screen, d.insetrect(thumb, 1), 0x448844);
+        }
+        if (m.selected) |row| try m.item(screen, font, names, row, true);
+    }
+};
+
 fn openFont(io: Io, a: Alloc, root: Str, name: ?Str) !Font {
     if (name) |path| {
         if (Font.openAt(io, a, root, path)) |font| return font else |_| {}
@@ -445,6 +491,10 @@ pub fn run(io: Io, a: Alloc, env: *const Env, _: Str, args: []const [:0]const u8
     defer screen.deinit();
     var font = try openFont(io, a, env.get("PLAN9") orelse ".", opt.font);
     defer font.deinit();
+    const root = env.get("PLAN9") orelse ".";
+    var menu_font = Font.openAt(io, a, root, env.get("font") orelse "*default*") catch try Font.openAt(io, a, root, "*default*");
+    defer menu_font.deinit();
+    var last: i32 = 0;
     var menu: ?Menu = null;
     var names: [metrics.len]Str = undefined;
     var labels: [metrics.len][32]u8 = undefined;
@@ -454,19 +504,19 @@ pub fn run(io: Io, a: Alloc, env: *const Env, _: Str, args: []const [:0]const u8
     try stats.draw(screen, &font);
     while (true) {
         const now = Io.Timestamp.now(io, .awake).toMilliseconds();
-        if (now >= tick) {
+        if (menu == null and now >= tick) {
             if (stats.update(io, true)) _ = stats.update(io, false);
             tick = now + opt.interval;
             dirty = true;
         }
         if (dirty) {
             try stats.draw(screen, &font);
-            if (menu) |popup| try popup.draw(screen, &font, 0);
+            if (menu) |popup| try popup.draw(screen, &menu_font, &names);
             try win.present(screen);
             dirty = false;
         }
         const remaining = tick - Io.Timestamp.now(io, .awake).toMilliseconds();
-        if (!try win.waitEvent(@intCast(@max(0, remaining)))) continue;
+        if (menu == null and !try win.waitEvent(@intCast(@max(0, remaining)))) continue;
         switch (try win.event()) {
             .close => return 0,
             .key => |key| if (key == 'q' or key == 127) return 1,
@@ -482,20 +532,21 @@ pub fn run(io: Io, a: Alloc, env: *const Env, _: Str, args: []const [:0]const u8
             .mouse => |mouse| {
                 const p = d.Pt(mouse.x, mouse.y);
                 if (menu) |*popup| {
-                    if (p.y <= popup.rect.min.y + 1 and popup.start > 0) popup.start -= 1;
-                    if (p.y >= popup.rect.max.y - 2 and popup.start + popup.count < metrics.len) popup.start += 1;
-                    popup.hit(p);
                     if (mouse.buttons & 4 == 0) {
-                        if (mouse.buttons == 0) if (popup.selected) |k| {
-                            try stats.toggle(metrics[k]);
+                        // menuscan returns the last highlighted row on release.
+                        if (popup.selected) |row| {
+                            last = popup.layout.offset + row;
+                            try stats.toggle(metrics[@intCast(last)]);
                             _ = stats.update(io, false);
-                        };
+                        }
                         menu = null;
-                    }
-                    dirty = true;
+                        dirty = true;
+                    } else dirty = popup.motion(p);
                 } else if (mouse.buttons == 4) {
                     for (metrics, 0..) |metric, i| names[i] = try std.fmt.bufPrint(&labels[i], "{s}{s}", .{ if (stats.find(metric) == null) "add  " else "drop ", @tagName(metric) });
-                    menu = Menu.open(screen, p, 4, 0, names.len, &names, &font);
+                    menu = try Menu.open(screen, &menu_font, &names, p, last);
+                    const item = menu.?.layout.item(menu.?.selected.?);
+                    win.warp(d.divpt(d.addpt(item.min, item.max), 2));
                     dirty = true;
                 }
             },
