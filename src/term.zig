@@ -34,8 +34,21 @@ const left = 17;
 fn rioMode(env: *const Env) bool {
     return std.mem.eql(u8, env.get("PLAN9_RIO") orelse "", "1");
 }
+const History = struct {
+    high: usize = 64_000_000,
+    low: usize = 400_000,
+
+    // wind.c winsert only discards history preceding both org and qh.
+    // Editing earlier text or reading the start can keep us above high.
+    fn discard(h: History, total: usize, at: usize, org: usize, qh: usize) usize {
+        if (total <= h.high or at < org or at < qh) return 0;
+        return @min(h.high - h.low, org, qh);
+    }
+};
+
 const Text = struct {
     a: Alloc,
+    history: History = .{},
     output: Runes = .empty,
     input: Runes = .empty,
     // Like 9term's q0/q1, the caret and selection are absolute rune
@@ -211,11 +224,13 @@ const Text = struct {
                 try runes.append(t.a, r.value);
                 bytes = bytes[r.width..];
             }
+            const boundary = t.output.items.len;
             try t.output.insertSlice(t.a, here, runes.items);
             // showcandidates selects the old q0 plus the listing length,
             // even when completing an earlier line above the host prompt.
             t.cursor += runes.items.len;
             if (here < t.last_input) t.last_input += runes.items.len;
+            t.trim(here, boundary);
         }
         t.anchor = 0;
         t.end = 0;
@@ -226,6 +241,7 @@ const Text = struct {
     fn receive(t: *Text, data: Str) !void {
         if (data.len != 0) t.keep_thumb = false;
         const boundary = t.output.items.len;
+        var inserted_at = boundary;
         // 9term.c label scans backwards within one PTY read, removing
         // only the last message. Incomplete prefixes stay in the text.
         var skip_start = data.len;
@@ -259,7 +275,10 @@ const Text = struct {
                         // ConPTY can echo spaces as erase-to-end followed
                         // by cursor-forward. Keep that gap in the transcript.
                         if (byte == 'C') if (t.csi_count) |count| {
-                            if (t.cr) t.rewindLine();
+                            if (t.cr) {
+                                t.rewindLine();
+                                inserted_at = @min(inserted_at, t.output.items.len);
+                            }
                             t.cr = false;
                             try t.output.appendNTimes(t.a, ' ', @min(t.columns, @max(1, count)));
                         };
@@ -289,14 +308,20 @@ const Text = struct {
             // Unix wctl coalesces a run of carriage returns before
             // deciding whether the next rune replaces the line.
             if (t.cr and !t.conpty and byte == '\r') continue;
-            if (t.cr and byte != '\n') t.rewindLine();
+            if (t.cr and byte != '\n') {
+                t.rewindLine();
+                inserted_at = @min(inserted_at, t.output.items.len);
+            }
             t.cr = false;
             if (byte == '\r') {
                 t.cr = true;
                 continue;
             }
             if (byte == 8) {
-                if (t.output.items.len != 0 and (!t.conpty or t.output.items[t.output.items.len - 1] != '\n')) _ = t.output.pop();
+                if (t.output.items.len != 0 and (!t.conpty or t.output.items[t.output.items.len - 1] != '\n')) {
+                    _ = t.output.pop();
+                    inserted_at = @min(inserted_at, t.output.items.len);
+                }
                 continue;
             }
             if (byte == 0 or (t.conpty and byte < 32 and byte != '\t' and byte != '\n')) continue;
@@ -326,23 +351,31 @@ const Text = struct {
             t.output.items.len + (t.last_input - boundary)
         else
             @min(t.last_input, t.output.items.len);
-        t.trim();
-    }
-    fn trim(t: *Text) void {
-        if (t.output.items.len > 1024 * 1024) {
-            const keep = 768 * 1024;
-            const dropped = t.output.items.len - keep;
-            std.mem.copyForwards(u21, t.output.items[0..keep], t.output.items[dropped..]);
-            t.output.items.len = keep;
-            t.dropped += dropped;
-            if (t.show) |*at| at.* -|= dropped;
-            t.last_input -|= dropped;
-            t.cursor -|= dropped;
-            t.anchor -|= dropped;
-            t.end -|= dropped;
+        if (t.visible_start > inserted_at) {
+            // wdelete pins a page inside erased output to the deletion
+            // point. A page in pending input instead moves with that input.
+            t.visible_start = if (t.visible_start > boundary)
+                t.output.items.len + (t.visible_start - boundary)
+            else
+                inserted_at;
+            t.origin = t.visible_start;
         }
+        if (t.output.items.len > inserted_at) t.trim(inserted_at, inserted_at);
         t.anchor = @min(t.anchor, t.len());
         t.end = @min(t.end, t.len());
+    }
+    fn trim(t: *Text, at: usize, boundary: usize) void {
+        const dropped = t.history.discard(t.len(), at, t.visible_start, boundary);
+        if (dropped == 0) return;
+        t.output.replaceRangeAssumeCapacity(0, dropped, &.{});
+        t.dropped += dropped;
+        t.visible_start -= dropped;
+        if (t.origin) |*pos| pos.* -|= dropped;
+        if (t.show) |*pos| pos.* -|= dropped;
+        t.last_input -|= dropped;
+        t.cursor -|= dropped;
+        t.anchor -|= dropped;
+        t.end -|= dropped;
     }
     fn erase(t: *Text, begin: usize, stop: usize) void {
         const boundary = t.output.items.len;
@@ -404,7 +437,6 @@ const Text = struct {
         if (t.local_echo) {
             try t.output.appendSlice(t.a, t.input.items[0..n]);
             t.input.replaceRangeAssumeCapacity(0, n, &.{});
-            t.trim();
             return;
         }
         const boundary = t.output.items.len;
@@ -420,6 +452,7 @@ const Text = struct {
         } else try t.input.insertSlice(t.a, t.cursor - boundary, chars);
         if (t.cursor < t.last_input) t.last_input += chars.len;
         t.cursor += chars.len;
+        if (chars.len != 0) t.trim(t.cursor - chars.len, boundary);
     }
     fn insert(t: *Text, ch: u21) !void {
         try t.insertSlice(&.{ch});
@@ -1071,10 +1104,9 @@ const Editor = struct {
                         bytes = bytes[r.width..];
                     }
                     if (newline) try runes.append(t.a, '\n');
-                    const start = t.cursor;
                     try t.insertSlice(runes.items);
                     if (!send) {
-                        t.anchor = start;
+                        t.anchor = t.cursor - runes.items.len;
                         t.end = t.cursor;
                     }
                     if (t.cursor < t.output.items.len) return;
@@ -1894,6 +1926,58 @@ test "9term only follows visible host output, leaving space after the last row" 
     try grid.layout(&text);
     try t.expectEqual(299, grid.first);
     try t.expect(grid.visible(text.output.items.len));
+}
+
+test "9term history trims only before the visible origin and host boundary" {
+    const t = std.testing;
+    const limits = History{};
+    try t.expectEqual(0, limits.discard(64_000_000, 64_000_000, 64_000_000, 64_000_000));
+    try t.expectEqual(63_600_000, limits.discard(64_000_001, 64_000_000, 64_000_000, 64_000_000));
+    try t.expectEqual(0, limits.discard(64_000_001, 5, 4, 12));
+
+    // Run winsert's boundary cases with HiWater=16, LoWater=4.
+    const reduced = History{ .high = 16, .low = 4 };
+    var text = Text{ .a = t.allocator, .history = reduced };
+    defer text.deinit();
+    try text.receive("abcdefghijkl");
+    try text.insertSlice(&.{ 'm', 'n', 'o', 'p' });
+    var grid = Grid{ .a = t.allocator, .rows = 2, .cols = 4, .tab = 8, .cw = 8, .lh = 15 };
+    defer grid.lines.deinit(t.allocator);
+    text.origin = 4;
+    try grid.layout(&text);
+    text.anchor = 2;
+    text.end = 14;
+    try text.receive("X");
+    try grid.layout(&text);
+    const data = try text.encode(0, text.len());
+    defer t.allocator.free(data);
+    try t.expectEqualStrings("efghijklXmnop", data);
+    try t.expectEqual(9, text.output.items.len);
+    try t.expectEqual(0, text.visible_start);
+    try t.expectEqual(0, text.anchor);
+    try t.expectEqual(11, text.end);
+    try t.expectEqual(13, text.cursor);
+    try text.receive("more");
+    try t.expectEqual(17, text.len());
+}
+
+test "9term history protects a page of pending input and trims on later input" {
+    const t = std.testing;
+    var text = Text{ .a = t.allocator, .history = .{ .high = 16, .low = 4 } };
+    defer text.deinit();
+    try text.receive("abcdefghijkl");
+    try text.insertSlice(&.{ 'm', 'n', 'o', 'p' });
+    text.visible_start = 13;
+    try text.receive("X");
+    try t.expectEqual(14, text.visible_start);
+    try t.expectEqual(17, text.len());
+    try text.insert('Y');
+    const data = try text.encode(0, text.len());
+    defer t.allocator.free(data);
+    try t.expectEqualStrings("XmnopY", data);
+    try t.expectEqual(2, text.visible_start);
+    try t.expectEqual(1, text.output.items.len);
+    try t.expectEqual(6, text.cursor);
 }
 
 test "9term keeps the first visible rune while wrapping and trimming history" {
