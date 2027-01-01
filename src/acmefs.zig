@@ -3232,12 +3232,14 @@ const View = struct {
         tag: bool,
         header: ?usize,
 
-        fn capture(v: *View, fallback: ?*Window) ?Argument {
+        fn capture(v: *View) ?Argument {
             if (v.selection_header) |i| {
                 const state = &v.host.headers[i];
                 return .{ .id = 0, .dot = state.dot, .generation = std.hash.Wyhash.hash(0, state.contents(i)), .tag = true, .header = i };
             }
-            const w = (if (v.selection_owner) |id| v.host.get(id) else fallback) orelse return null;
+            // textselect2 supplies argtext only after an argument
+            // selection. The executing window is not a default argument.
+            const w = v.host.get(v.selection_owner orelse return null) orelse return null;
             return .{ .id = w.id, .dot = if (v.selection_tag) w.tag_dot else w.dot, .generation = Sweep.version(w, v.selection_tag), .tag = v.selection_tag, .header = null };
         }
         const Value = struct {
@@ -7006,7 +7008,7 @@ const View = struct {
     }
     // Acme xselect fixes the endpoint on the first button change.
     // textselect23 then drains the remaining buttons before dispatch.
-    fn finishSweep(v: *View, sweep: anytype, w: ?*Window, m: XWindow.Mouse) bool {
+    fn finishSweep(v: *View, sweep: anytype, m: XWindow.Mouse) bool {
         const press = v.sweep_press orelse return true;
         if (m.buttons == press.buttons) return true;
         v.sweep_press = null;
@@ -7017,7 +7019,7 @@ const View = struct {
         // thresholds. Use the release point only for this test.
         if (m.time -% press.time < 2 and @abs(m.x -| press.x) < 4 and @abs(m.y -| press.y) < 4)
             sweep.point = sweep.anchor;
-        if (m.buttons & 1 != 0) sweep.argument = Argument.capture(v, w);
+        if (m.buttons & 1 != 0) sweep.argument = Argument.capture(v);
         return true;
     }
     fn headerLook(v: *View, text: Str, selection: Range, where: Range) !void {
@@ -7050,7 +7052,7 @@ const View = struct {
         const w = v.host.get(pending.id);
         const state = &v.host.headers[pending.index];
         const text = state.contents(pending.index);
-        if ((pending.id != 0 and w == null) or pending.index > v.ncol or pending.stamp != std.hash.Wyhash.hash(0, text) or !v.finishSweep(pending, w, m)) {
+        if ((pending.id != 0 and w == null) or pending.index > v.ncol or pending.stamp != std.hash.Wyhash.hash(0, text) or !v.finishSweep(pending, m)) {
             v.header_sweep = null;
             v.chord = m.buttons != 0;
             return;
@@ -7084,7 +7086,7 @@ const View = struct {
             v.chord = m.buttons != 0;
             return;
         };
-        if (v.focus != pending.id or Sweep.version(w, pending.in_tag) != pending.stamp or !v.finishSweep(pending, w, m)) {
+        if (v.focus != pending.id or Sweep.version(w, pending.in_tag) != pending.stamp or !v.finishSweep(pending, m)) {
             v.sweep = null;
             v.chord = m.buttons != 0;
             return;
@@ -10427,6 +10429,47 @@ test "middle button sweeps command text and cancels on a right chord or a concur
     }
 }
 
+test "Acme cross-tag sweeps use the first chord and omit arguments until a B1 selection" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 500), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    try w.rename(a, "one");
+    try w.doc.body.appendSlice(a, "word\nline\n");
+    try v.paint();
+    const tag = v.area(0, .file, w);
+    const x = tag.min.x + v.text_gutter;
+    const body = tag.max.y + font.height + 2;
+    w.readers = 1;
+    for ([_]u32{ 2, 2, 2, 4, 4, 4, 2, 2 }, [_]u32{ 3, 3, 6, 5, 6, 5, 6, 3 }, 0..) |first, chord, i| {
+        if (i == 7) {
+            for ([_]u32{ 1, 0 }) |button| try v.mouse(.{ .x = x, .y = body - font.height, .buttons = button, .time = 1 });
+        }
+        try v.mouse(.{ .x = x, .y = tag.min.y + 1, .buttons = first, .time = 10 });
+        try v.mouse(.{ .x = x + 80, .y = body, .buttons = first, .time = 20 });
+        try v.mouse(.{ .x = x + 80, .y = body, .buttons = chord, .time = 30 });
+        if (i >= 1 and i <= 4) try v.mouse(.{ .x = x, .y = 2, .buttons = 7, .time = 40 });
+        try v.mouse(.{ .x = x, .y = 2, .buttons = chord ^ first, .time = 50 });
+        try t.expectEqual(0, w.events.items.len);
+        try v.mouse(.{ .x = x, .y = 2, .buttons = 0, .time = 60 });
+        if (first == 4 or chord == 6) {
+            try t.expectEqual(0, w.events.items.len);
+        } else {
+            var input = Io.Reader.fixed(w.events.items);
+            const e = (try @import("acme.zig").Event.read(&input)).?;
+            try t.expectEqualStrings(w.tag.items, e.target().text.bytes());
+            try t.expectEqual(if (i == 7) @as(u8, 8) else 0, e.original.flag);
+            if (i == 7) try t.expectEqualStrings("word", e.arg.bytes());
+            w.events.clearRetainingCapacity();
+        }
+    }
+}
+
 test "middle-left Acme chord supplies a selection from another file and its rune address" {
     const t = std.testing;
     const a = t.allocator;
@@ -12142,7 +12185,7 @@ test "Acme expands selected URL arguments and reuses unplumbed URL windows" {
     try w.replace(&h, zero, url ++ ".");
     w.dot = .{ .start = 0, .end = url.len + 1 };
     v.selection_owner = w.id;
-    const arg = try View.Argument.capture(&v, w).?.resolve(&v);
+    const arg = try View.Argument.capture(&v).?.resolve(&v);
     defer arg.deinit(a);
     try t.expectEqualStrings(url, arg.text);
     try t.expectEqualStrings(url, arg.path.?);
@@ -12826,12 +12869,13 @@ test "Acme chorded Get and Put use the argument directory and protect the relati
     const source = try h.create(source_tag);
     try source.write(&h, .body, "input:1 copy");
     source.dot = .{ .start = 0, .end = 7 };
-    const input = try View.Argument.capture(&v, source).?.resolve(&v);
+    v.selection_owner = source.id;
+    const input = try View.Argument.capture(&v).?.resolve(&v);
     defer input.deinit(a);
     try v.executeArgument(w, "Get copy", input);
     try t.expectEqualStrings("source", w.doc.body.items);
     source.dot = .{ .start = 8, .end = 12 };
-    const copy = try View.Argument.capture(&v, source).?.resolve(&v);
+    const copy = try View.Argument.capture(&v).?.resolve(&v);
     defer copy.deinit(a);
     try v.executeArgument(w, "Put file", copy);
     var buf: [64]u8 = undefined;
@@ -13190,13 +13234,14 @@ test "Acme 2-1 expands an empty body dot and passes tag selections without an ad
     try w.rename(a, "file");
     try w.write(&h, .body, "λ word def");
     w.dot = .{ .start = 4, .end = 4 };
-    const body = try View.Argument.capture(&v, w).?.resolve(&v);
+    v.selection_owner = w.id;
+    const body = try View.Argument.capture(&v).?.resolve(&v);
     defer body.deinit(a);
     try t.expectEqualStrings("word", body.text);
     try t.expectEqualStrings("file:#2,#6", body.location);
     v.selection_tag = true;
     w.tag_dot = .{ .start = 1, .end = 4 };
-    const tag = View.Argument.capture(&v, w).?;
+    const tag = View.Argument.capture(&v).?;
     const value = try tag.resolve(&v);
     defer value.deinit(a);
     try t.expectEqualStrings("ile", value.text);
@@ -13218,7 +13263,7 @@ test "Acme 2-1 header arguments keep relative paths without a body address" {
         try h.headers[i].init(a, "./src/utf.zig:2");
         h.headers[i].dot = .{ .start = 3, .end = 3 };
         v.selection_header = i;
-        try v.actionWithArg(w, 'X', .{ .start = 1, .end = 1 }, false, View.Argument.capture(&v, w));
+        try v.actionWithArg(w, 'X', .{ .start = 1, .end = 1 }, false, View.Argument.capture(&v));
         try t.expectEqualStrings("MX1 1 10 0 \nMX0 4 0 4 echo\nMX0 0 0 11 src/utf.zig\nMX0 0 0 0 \n", w.events.items);
         w.events.clearRetainingCapacity();
     }
@@ -13252,17 +13297,18 @@ test "Acme 2-1 passes resolved filenames with addresses in the original rune ran
     const path = try v.editPath(w, a, "two");
     defer a.free(path);
     _ = try h.create(path);
+    v.selection_owner = w.id;
     w.readers = 1;
     for ([_]Range{ .{ .start = 8, .end = 8 }, .{ .start = 5, .end = 13 } }) |r| {
         w.dot = r;
-        try v.actionWithArg(w, 'X', .{ .start = 1, .end = 1 }, false, View.Argument.capture(&v, w));
+        try v.actionWithArg(w, 'X', .{ .start = 1, .end = 1 }, false, View.Argument.capture(&v));
         const expected = try std.fmt.allocPrint(a, "MX0 0 0 {d} {s}\nMX0 0 0 10 one:#5,#13\n", .{ runes(path), path });
         defer a.free(expected);
         try t.expect(std.mem.endsWith(u8, w.events.items, expected));
         w.events.clearRetainingCapacity();
     }
     w.dot = .{ .start = 17, .end = 17 };
-    const missing = try View.Argument.capture(&v, w).?.resolve(&v);
+    const missing = try View.Argument.capture(&v).?.resolve(&v);
     defer missing.deinit(a);
     try t.expect(missing.path == null);
     try t.expectEqualStrings("missing", missing.text);
@@ -13537,7 +13583,8 @@ test "Acme delegated Send and argument chords reuse the completed local gesture"
     w.dot = .{ .start = 0, .end = 4 };
     w.readers = 1;
     var fid = Fid{ .node = .{ .kind = .event, .id = w.id } };
-    const arg = View.Argument.capture(&v, argument);
+    v.selection_owner = argument.id;
+    const arg = View.Argument.capture(&v);
     try v.actionWithArg(w, 'X', w.dot, false, arg);
     _ = try s.read(&fid, &.{ .kind = .Tread, .count = 1024 });
     try w.write(&h, .event, "MX0 4\n");
@@ -14094,6 +14141,7 @@ test "Acme lookup events carry absolute filenames, addresses and source rune coo
     const w = try h.create(name);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "foo.c", .data = "line1\nline2\nline3\nline4\n" });
     try w.replace(&h, zero, "λ foo.c:2:5: warning\n:2");
+    v.selection_owner = w.id;
     w.readers = 1;
     try v.look(w, 4);
     const full = try std.fs.path.join(a, &.{ std.fs.path.dirname(name).?, "foo.c:2" });
@@ -14143,7 +14191,7 @@ test "Acme lookup events carry absolute filenames, addresses and source rune coo
         var events = Io.Reader.fixed(w.events.items);
         const e = (try @import("acme.zig").Event.read(&events)).?;
         try t.expectEqual(prefix.len, e.expanded.q1);
-        const arg = try View.Argument.capture(&v, w).?.resolve(&v);
+        const arg = try View.Argument.capture(&v).?.resolve(&v);
         defer arg.deinit(a);
         try t.expectEqualStrings(prefix, arg.text);
         const location = try std.fmt.allocPrint(a, "{s}:#0,#{d}", .{ name, prefix.len });
