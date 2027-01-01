@@ -20,6 +20,7 @@ hints: Hints = .{},
 border: i32 = 4,
 
 pub const Hints = struct {
+    terminal: bool = false,
     min: Point = .{ .x = 0, .y = 0 },
     max: Point = .{ .x = 65535, .y = 65535 },
     step: Point = .{ .x = 1, .y = 1 },
@@ -38,13 +39,16 @@ pub const Hints = struct {
         if (flags & 64 != 0) h.step = pair(data, 36);
         return h;
     }
-    fn snap(length: i32, min: i32, max: i32, step: i32, padding: i32) i32 {
-        const n = @max(0, length - padding - min);
-        return @min(max, min + n - @mod(n, @max(1, step))) + padding;
+    fn snap(h: Hints, length: i32, min: i32, max: i32, step: i32, padding: i32) i32 {
+        // Terminals allow a below-minimum outline. Round toward zero
+        // on either side of the base and reject small sizes on release.
+        const delta = length - padding - min;
+        const n = if (h.terminal) delta else @max(0, delta);
+        return @min(max, min + n - @rem(n, @max(1, step))) + padding;
     }
     fn apply(h: Hints, r: *Rect, left: bool, top: bool, padding: i32) void {
-        const width = snap(r.width, h.min.x, h.max.x, h.step.x, padding);
-        const height = snap(r.height, h.min.y, h.max.y, h.step.y, padding);
+        const width = h.snap(r.width, h.min.x, h.max.x, h.step.x, padding);
+        const height = h.snap(r.height, h.min.y, h.max.y, h.step.y, padding);
         if (left) r.x += r.width - width;
         if (top) r.y += r.height - height;
         r.width = width;
@@ -221,4 +225,14 @@ test "corner pulls tolerate movement only along the pressed side until the first
     try std.testing.expect(!d.stationary(.{ .x = 30, .y = 15 }));
     d.pulled = true;
     try std.testing.expectEqual(Rect{ .x = 30, .y = 12, .width = 80, .height = 48 }, d.rect(d.from));
+}
+
+test "terminal sweeps snap toward the base even below the minimum" {
+    var h = Hints{ .terminal = true, .min = .{ .x = 74, .y = 45 }, .step = .{ .x = 12, .y = 8 } };
+    var r = Rect{ .x = 0, .y = 0, .width = 65, .height = 50 };
+    h.apply(&r, true, true, 8);
+    try std.testing.expectEqual(Rect{ .x = -5, .y = -3, .width = 70, .height = 53 }, r);
+    h.terminal = false;
+    h.apply(&r, true, true, 8);
+    try std.testing.expectEqual(Rect{ .x = -17, .y = -3, .width = 82, .height = 53 }, r);
 }

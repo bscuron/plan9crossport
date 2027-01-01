@@ -80,6 +80,15 @@ reference was plan9port at `5eb5c9fa`.
   maximum size 330×240. The reference produced 280×195, 330×240 and
   100×60. The previous port gave 288×203, 418×271 and 106×64. The
   updated port follows the reference for all three gestures.
+* RIO-07. Run `tests/rio-hints.py` with the manager path followed by
+  `gravity GridTerm` for two more comparisons. With SouthEastGravity
+  the northwest pull and button 3 move already agreed, so we skipped
+  gravity changes. A new WM_NORMAL_HINTS property changed increments
+  and limits in C but retained the original grid origin. The same
+  southeast pull gave 274×188 in C and 281×189 in Zig before the fix.
+  A terminal with a 74×45 base, 12×8 increments and 399×251 maximum
+  now sweeps to 398×251 on both managers and stays there after a
+  below-base pull. Zig previously swept to 407×267 and shrank to 74×45.
 * RIO-19. Focusing a child of an inactive top-level client produced a
   NotifyNonlinearVirtual FocusIn. The reference promoted its owner
   and repainted the frame from 9eeeee to 55aaaa. The old port left

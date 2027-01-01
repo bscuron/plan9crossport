@@ -35,8 +35,16 @@ int main(int argc, char **argv) {
         sz.max_width=330; sz.max_height=240;
         sz.width_inc=20; sz.height_inc=15;
     }
+    if (!strcmp(argv[1],"gravity") || !strcmp(argv[1],"GridTerm")) {
+        sz.flags |= PBaseSize | PResizeInc | PWinGravity | PMinSize | PMaxSize;
+        sz.base_width=74; sz.base_height=45;
+        sz.min_width=120; sz.min_height=90;
+        sz.max_width=399; sz.max_height=251;
+        sz.width_inc=12; sz.height_inc=8;
+        sz.win_gravity=SouthEastGravity;
+    }
     XSetWMNormalHints(d, w, &sz);
-    XSelectInput(d, w, StructureNotifyMask);
+    XSelectInput(d, w, StructureNotifyMask | ButtonPressMask);
     XMapWindow(d, w);
     XFlush(d);
     printf("0x%lx\n", w);
@@ -44,6 +52,12 @@ int main(int argc, char **argv) {
     for (;;) {
         XEvent e;
         XNextEvent(d, &e);
+        if (e.type == ButtonPress && !strcmp(argv[1],"gravity")) {
+            sz.base_width=101; sz.base_height=59;
+            sz.width_inc=20; sz.height_inc=13;
+            sz.max_width=315; sz.max_height=198;
+            XSetWMNormalHints(d, w, &sz);
+        }
     }
 }
 """
@@ -89,7 +103,7 @@ def exercise(manager, kind=None):
             return geom, "IsViewable" in out
 
         try:
-            if kind in ("App", "Term", "TinyTerm"):
+            if kind in ("App", "Term", "TinyTerm", "GridTerm"):
                 rio = run(manager, "-term", f"exec ./probe {kind} 245 150 >started")
                 time.sleep(.8)
                 s.click(3, 600, 250)
@@ -104,9 +118,14 @@ def exercise(manager, kind=None):
                     assert dimensions(w) == ([245, 150, 240, 150], True)
                 else:
                     assert not dimensions(w)[1]
-                    s.drag(3, 100, 200, 415 if kind == "Term" else 70, 275)
+                    s.drag(3, 100, 200, 415 if kind != "TinyTerm" else 70, 275)
                     time.sleep(.5)
-                    if kind == "Term":
+                    if kind == "GridTerm":
+                        assert dimensions(w) == ([104, 204, 398, 251], True), dimensions(w)
+                        (x, y, width, height), _ = dimensions(w)
+                        s.drag(1, x+width+2, y+height+2, -360, -218)
+                        assert dimensions(w) == ([104, 204, 398, 251], True), dimensions(w)
+                    elif kind == "Term":
                         assert dimensions(w) == ([104, 204, 407, 267], True)
                     else:
                         assert sp.run(["xwininfo", "-id", w], env=env, capture_output=True).returncode
@@ -157,6 +176,22 @@ def exercise(manager, kind=None):
                 check_size("long-label", 458, 100)
                 s.move(1000, 500)
                 s.button(3, False)
+                return
+            if kind == "gravity":
+                a = probe("gravity", 400, 300)
+                s.drag(1, 398, 298, -50, -47)
+                assert dimensions(a) == ([362, 261, 278, 189], True), dimensions(a)
+                # The client changes base size, increments and maximum on click.
+                s.click(1, 450, 350)
+                time.sleep(.3)
+                s.drag(1, 642, 452, 7, 4)
+                assert dimensions(a) == ([362, 261, 274, 188], True), dimensions(a)
+                (x, y, width, height), _ = dimensions(a)
+                s.drag(3, x-2, y+50, 23, 38)
+                assert dimensions(a) == ([385, 299, 274, 188], True), dimensions(a)
+                (x, y, width, height), _ = dimensions(a)
+                s.drag(1, x+width+2, y+height+2, 80, 40)
+                assert dimensions(a) == ([385, 299, 315, 198], True), dimensions(a)
                 return
             if kind == "gestures":
                 a = probe("a", 300, 100)
@@ -258,5 +293,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in ("nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
+    for kind in sys.argv[2:] or ("gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)
