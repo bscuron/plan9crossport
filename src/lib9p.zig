@@ -113,6 +113,8 @@ fn ReferencePool(comptime kind: enum { fid, request }, comptime Value: type) typ
                 afid: ?*Value = null,
                 old: ?*Entry = null,
                 kind: p.Kind = .Tversion,
+                bytes: ?[]u8 = null,
+                input: Msg = undefined,
                 responded: bool = false,
                 first: ?*Entry = null,
                 last: ?*Entry = null,
@@ -135,6 +137,7 @@ fn ReferencePool(comptime kind: enum { fid, request }, comptime Value: type) typ
                     if (f.value.old) |old| old.close();
                 }
                 if (f.destroy) |drop| drop(f);
+                if (kind == .request) if (f.value.bytes) |bytes| f.allocator.free(bytes);
                 f.allocator.destroy(f);
             }
         };
@@ -202,6 +205,7 @@ pub fn Responder(comptime Fid: type) type {
         output: *Io.Writer,
         limit: u32 = max_frame,
         write_lock: Io.Mutex = .init,
+        debug_name: ?[]const u8 = null,
 
         pub fn init(io: Io, allocator: std.mem.Allocator, output: *Io.Writer) Self {
             return .{ .requests = .{ .io = io, .allocator = allocator }, .output = output };
@@ -210,6 +214,40 @@ pub fn Responder(comptime Fid: type) type {
         pub fn deinit(s: *Self) void {
             s.requests.deinit();
             s.* = undefined;
+        }
+
+        /// Run the lib9p request loop. Optional start and end hooks receive
+        /// (context, server). dispatch(context, server, request, message)
+        /// returns a reply or null to take ownership of the pending request.
+        /// The message and its strings remain valid until request.close().
+        /// The end hook must join deferred handlers before deinit.
+        pub fn serve(s: *Self, in: *Io.Reader, context: anytype, comptime hooks: anytype) !void {
+            if (s.limit < 24 or s.limit > max_frame) return error.InvalidLength;
+            if (@hasField(@TypeOf(hooks), "start")) try hooks.start(context, s);
+            defer if (@hasField(@TypeOf(hooks), "end")) hooks.end(context, s);
+            var input: [max_frame]u8 = undefined;
+            while (try receiveFrame(in, input[0..s.limit])) |frame| {
+                const bytes = try s.requests.allocator.dupe(u8, frame);
+                var owned = true;
+                defer if (owned) s.requests.allocator.free(bytes);
+                const msg = try Msg.decode(bytes);
+                const req = try s.begin(&msg) orelse continue;
+                req.value.bytes = bytes;
+                req.value.input = msg;
+                owned = false;
+                const reply = hooks.dispatch(context, s, req, &req.value.input) catch |err| {
+                    req.close();
+                    return err;
+                } orelse continue;
+                if (reply.kind == .Rversion) {
+                    if (msg.kind != .Tversion or reply.msize < 24 or reply.msize > @min(max_frame, msg.msize)) {
+                        req.close();
+                        return error.InvalidLength;
+                    }
+                    s.limit = reply.msize;
+                }
+                try s.respond(req, reply);
+            }
         }
 
         /// Return null when the request was a duplicate or a flush, both
@@ -264,7 +302,11 @@ pub fn Responder(comptime Fid: type) type {
                 if (msg.kind != .Rerror) msg.kind = @fromBackingInt(@backingInt(r.value.kind) + 1);
 
                 // The payload may borrow memory released by closefid.
-                const frame = try s.encode(msg, &buf);
+                const frame = s.encode(msg, &buf) catch blk: {
+                    msg = .{ .kind = .Rerror, .tag = r.id, .ename = "too large" };
+                    break :blk try s.encode(msg, &buf);
+                };
+                if (s.debug_name) |name| std.debug.print("{s} {d}: {s} -> {s}\n", .{ name, r.id, @tagName(r.value.kind), @tagName(msg.kind) });
                 // C removes the tag while holding the output lock. A flush
                 // for that tag must not get ahead of this response.
                 const removed = s.requests.remove(r.id).?;
@@ -553,4 +595,69 @@ test "lib9p clunk destroys the last fid reference before writing its reply" {
     try t.expectEqual(7, at_close);
     try t.expectEqualStrings("xxx", &text);
     try t.expectEqualStrings("abc", (try Msg.decode(out.buffered()[7..])).data);
+}
+
+test "lib9p server lifecycle keeps deferred write bytes and processes the following flush" {
+    const t = std.testing;
+    const Server = Responder(FidPool(struct {}).Fid);
+    const Service = struct {
+        held: ?*Server.Request = null,
+        initial: u32 = 0,
+        final: u32 = 0,
+        fn start(service: *@This(), server: *Server) !void {
+            service.initial = server.limit;
+        }
+        fn end(service: *@This(), server: *Server) void {
+            service.final = server.limit;
+            if (service.held) |old| old.close();
+        }
+        fn dispatch(service: *@This(), server: *Server, req: *Server.Request, msg: *const Msg) !?Msg {
+            switch (msg.kind) {
+                .Tversion => return .{ .kind = .Rversion, .version = "9P2000", .msize = msg.msize },
+                .Tattach => return .{ .kind = .Rattach },
+                .Topen => return .{ .kind = .Ropen },
+                .Twrite => {
+                    service.held = req;
+                    return null;
+                },
+                .Tread => return .{ .kind = .Rread, .data = service.held.?.value.input.data },
+                .Tclunk => {
+                    const old = service.held.?;
+                    service.held = null;
+                    try server.respond(old, .{ .kind = .Rwrite, .count = @intCast(old.value.input.data.len) });
+                    return .{ .kind = .Rclunk };
+                },
+                else => return error.UnexpectedMessage,
+            }
+        }
+    };
+    var wire: [256]u8 = undefined;
+    var len: usize = 0;
+    for ([_]Msg{
+        .{ .kind = .Tversion, .tag = p.notag, .version = "9P2000", .msize = 128 },
+        .{ .kind = .Tattach, .tag = 1, .fid = 1 },
+        .{ .kind = .Topen, .tag = 2, .fid = 1, .mode = 2 },
+        .{ .kind = .Twrite, .tag = 3, .fid = 1, .data = "old" },
+        .{ .kind = .Tflush, .tag = 4, .oldtag = 3 },
+        .{ .kind = .Tread, .tag = 5, .fid = 1, .count = 3 },
+        .{ .kind = .Tclunk, .tag = 6, .fid = 1 },
+    }) |msg| len += (try msg.encode(wire[len..])).len;
+    var input = Io.Reader.fixed(wire[0..len]);
+    var output = Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    var server = Server.init(t.io, t.allocator, &output.writer);
+    defer server.deinit();
+    var service = Service{};
+    try server.serve(&input, &service, .{ .start = Service.start, .dispatch = Service.dispatch, .end = Service.end });
+    try t.expectEqual(8216, service.initial);
+    try t.expectEqual(128, service.final);
+    var response = Io.Reader.fixed(output.written());
+    for ([_]u16{ p.notag, 1, 2, 5, 3, 4, 6 }, [_]p.Kind{ .Rversion, .Rattach, .Ropen, .Rread, .Rwrite, .Rflush, .Rclunk }) |tag, kind| {
+        const reply = (try receive(&response, &wire)).?;
+        try t.expectEqual(kind, reply.kind);
+        try t.expectEqual(tag, reply.tag);
+        if (kind == .Rread) try t.expectEqualStrings("old", reply.data);
+        if (kind == .Rwrite) try t.expectEqual(3, reply.count);
+    }
+    try t.expectEqual(0, response.bufferedLen());
 }

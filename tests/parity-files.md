@@ -756,3 +756,15 @@ The wire order is Rflush 11, Rerror 7, Rflush 8, Rflush 10,
 Rflush 9, Rread 7 and Rflush 12. Zig also checks duplicate tags,
 late responders, and encoding borrowed data before closing the
 last fid reference and writing the response.
+
+### lib9p server loop and deferred request ownership
+
+Run a private C `srv` on stdin and stdout with start, end, read and
+write callbacks. Attach fid 1 and open it for read/write. Hold the
+Twrite carrying old and its subsequent flush until a Tread callback
+returns the saved write bytes. Then acknowledge the write and clunk
+the fid. With negotiated msize 128 the start and end callbacks report
+8216 and 128. The reply tags are NOTAG, 1, 2, 5, 3, 4 and 6.
+
+The Zig lifecycle test checks that order and payload. A separate
+fontsrv wire test checks session cleanup on a truncated next frame.

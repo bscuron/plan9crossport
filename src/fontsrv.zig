@@ -225,8 +225,10 @@ const Host = struct {
     debug: bool = false,
     fn session(h: *Host, in: *Io.Reader, out: *Io.Writer) !void {
         var s = Session.init(h);
-        defer s.reset();
-        try lib.serve(h.io, in, out, .{ .mutex = &h.mutex, .debug_name = if (h.debug) "fontsrv" else null }, &s, Session.dispatch);
+        var server = Server.init(h.io, h.a, out);
+        defer server.deinit();
+        if (h.debug) server.debug_name = "fontsrv";
+        try server.serve(in, &s, .{ .dispatch = Session.handle, .end = Session.end });
     }
 };
 const Fid = struct {
@@ -241,6 +243,7 @@ fn failure(s: Str) Msg {
     return .{ .kind = .Rerror, .ename = s };
 }
 const Pool = lib.FidPool(Fid);
+const Server = lib.Responder(Pool.Fid);
 const Session = struct {
     h: *Host,
     fids: Pool,
@@ -252,7 +255,16 @@ const Session = struct {
     fn reset(s: *Session) void {
         s.fids.deinit();
     }
-    fn dispatch(s: *Session, t: *const Msg, _: Io) !Msg {
+    fn end(s: *Session, _: *Server) void {
+        s.reset();
+    }
+    fn handle(s: *Session, _: *Server, req: *Server.Request, t: *const Msg) !?Msg {
+        // Faces are shared. Release their lock before writing the response.
+        try s.h.mutex.lock(s.h.io);
+        defer s.h.mutex.unlock(s.h.io);
+        return try s.dispatch(t, req);
+    }
+    fn dispatch(s: *Session, t: *const Msg, request: ?*Server.Request) !Msg {
         const a = s.h.a;
         const faces = s.h.faces;
         switch (t.kind) {
@@ -273,6 +285,7 @@ const Session = struct {
         }
         const ref = s.fids.lookup(t.fid) orelse return failure("unknown fid");
         defer ref.close();
+        if (request) |req| req.value.fid = ref.retain();
         const f = &ref.value;
         if (f.state.check(t, f.path.isDir())) |reason| return failure(reason);
         switch (t.kind) {
@@ -494,15 +507,15 @@ test "fontsrv limits reads to msize minus IOHDRSZ and checks walks on regular fi
     @memset(bytes, 'x');
     initial.value.data = bytes;
     const read = Msg{ .kind = .Tread, .fid = 1, .count = 1000 };
-    try t.expectEqual(104, (try s.dispatch(&read, t.io)).data.len);
+    try t.expectEqual(104, (try s.dispatch(&read, null)).data.len);
     var walk = Msg{ .kind = .Twalk, .fid = 1, .newfid = 1 };
-    try t.expectEqual(.Rwalk, (try s.dispatch(&walk, t.io)).kind);
+    try t.expectEqual(.Rwalk, (try s.dispatch(&walk, null)).kind);
     walk.nwalk = 1;
     walk.names[0] = "..";
-    try t.expectEqualStrings("walk in non-directory", (try s.dispatch(&walk, t.io)).ename);
-    try t.expectEqual(.Ropen, (try s.dispatch(&.{ .kind = .Topen, .fid = 1 }, t.io)).kind);
-    try t.expectEqual(104, (try s.dispatch(&read, t.io)).data.len);
-    try t.expectEqualStrings("cannot clone open fid", (try s.dispatch(&walk, t.io)).ename);
+    try t.expectEqualStrings("walk in non-directory", (try s.dispatch(&walk, null)).ename);
+    try t.expectEqual(.Ropen, (try s.dispatch(&.{ .kind = .Topen, .fid = 1 }, null)).kind);
+    try t.expectEqual(104, (try s.dispatch(&read, null)).data.len);
+    try t.expectEqualStrings("cannot clone open fid", (try s.dispatch(&walk, null)).ename);
 }
 
 test "fontsrv rolls back partial walks and defers cache cleanup until the final fid release" {
@@ -511,23 +524,48 @@ test "fontsrv rolls back partial walks and defers cache cleanup until the final 
     var s = Session.init(&h);
     defer s.reset();
     const attach = Msg{ .kind = .Tattach, .fid = 1 };
-    try t.expectEqual(.Rattach, (try s.dispatch(&attach, t.io)).kind);
-    try t.expectEqualStrings("duplicate fid", (try s.dispatch(&attach, t.io)).ename);
+    try t.expectEqual(.Rattach, (try s.dispatch(&attach, null)).kind);
+    try t.expectEqualStrings("duplicate fid", (try s.dispatch(&attach, null)).ename);
     var walk = Msg{ .kind = .Twalk, .fid = 1, .newfid = 2, .nwalk = 2 };
     walk.names[0] = ".";
     walk.names[1] = "missing";
-    const partial = try s.dispatch(&walk, t.io);
+    const partial = try s.dispatch(&walk, null);
     try t.expectEqual(.Rwalk, partial.kind);
     try t.expectEqual(1, partial.nwalk);
     walk.nwalk = 0;
-    try t.expectEqual(.Rwalk, (try s.dispatch(&walk, t.io)).kind);
+    try t.expectEqual(.Rwalk, (try s.dispatch(&walk, null)).kind);
     const pending = s.fids.lookup(2).?;
     defer pending.close();
     pending.value.data = try t.allocator.dupe(u8, "font data");
-    try t.expectEqual(.Rclunk, (try s.dispatch(&.{ .kind = .Tclunk, .fid = 2 }, t.io)).kind);
-    try t.expectEqual(.Rwalk, (try s.dispatch(&walk, t.io)).kind);
+    try t.expectEqual(.Rclunk, (try s.dispatch(&.{ .kind = .Tclunk, .fid = 2 }, null)).kind);
+    try t.expectEqual(.Rwalk, (try s.dispatch(&walk, null)).kind);
     const replacement = s.fids.lookup(2).?;
     defer replacement.close();
     try t.expect(replacement.value.data == null);
     try t.expectEqualStrings("font data", pending.value.data.?);
+}
+
+test "fontsrv responder drops session fids on truncated input" {
+    const t = std.testing;
+    var h = Host{ .io = t.io, .a = t.allocator, .faces = &.{} };
+    var wire: [128]u8 = undefined;
+    var len: usize = 0;
+    for ([_]Msg{
+        .{ .kind = .Tattach, .tag = 1, .fid = 1 },
+        .{ .kind = .Topen, .tag = 2, .fid = 1 },
+        .{ .kind = .Tflush, .tag = 3, .oldtag = 2 },
+        .{ .kind = .Topen, .tag = 2, .fid = 1 },
+    }) |msg| len += (try msg.encode(wire[len..])).len;
+    wire[len] = 1;
+    var input = Io.Reader.fixed(wire[0 .. len + 1]);
+    var output = Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    try t.expectError(error.EndOfStream, h.session(&input, &output.writer));
+    var replies = Io.Reader.fixed(output.written());
+    for ([_]p.Kind{ .Rattach, .Ropen, .Rflush, .Rerror }) |kind| {
+        const msg = (try lib.receive(&replies, &wire)).?;
+        try t.expectEqual(kind, msg.kind);
+        if (kind == .Rerror) try t.expectEqualStrings("9P protocol botch", msg.ename);
+    }
+    try t.expectEqual(0, replies.bufferedLen());
 }
