@@ -100,6 +100,26 @@ check(".ihtml a <em>\nx\\uy\n.ihtml a <strong>\nz\\da\n.br\nnext")
 check(".ihtml a <u>\nx\\fBy\n.ihtml a\nz\\fP!")
 check(".html x <blockquote>\n.ihtml y <i>\nhi\n.html x\nnext")
 
+# htmlroff paragraph layout and vertical spacing have their own units.
+check(".margin 0\n.in 1i\n.ti -0.5i\nhi\n.br\n.margin 1\nback")
+check(".nr .paragraph 0\nx\n.br\ny\n.br\n.nr .paragraph 1\nz")
+check(".nr .margin 0\nx\n.br\n.nr .margin 1\ny")
+check(".rr .margin\nhi")
+check("a\n.nf\nb\nc\n.fi\nd")
+check(".ns\n.sp 2\nx\n.sp 4\nz")
+check(".ns\n.sv 2\n.rs\n.sv 2\n.sp 6i\n.sp |3\n.sp -1")
+check(".vs 20\n.ls 2\nx\n.br\n.vs\n.ls\ny")
+check(".vs +2\nx\n.br\n.vs 0\ny")
+check(".ad r\n.na\nx\n.br\n.ad\ny\n.br\n.ad 3\nz")
+check(".ad 2\nx\n.br\n.ad 5\ny")
+check(".ad R\nx")
+check(".margin\nx\n.margin 0 1\n.br\ny")
+check(".in 1i\n.ti +.5i\nx\n.in -2i\ny\n.in\nz")
+check(".po +2\n.ll -2\nx\n.br\n.po\n.ll\ny")
+check(".ti\nx\n.in 2 3 4\n.ll 3 4\ny")
+check(".pl 2\n.pn 1\n.rt 0\n.bp\nx\n.bp\ny")
+check("a\\ b\n.ce 2\n\ncentered\nnext")
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     src = root / "doc"
