@@ -27,6 +27,26 @@ fn choose(q: X.Query, preferred: *?Str) !Str {
     }
     return error.BadFont;
 }
+// XTextWidth uses the default glyph for absent characters. An all-zero
+// metric record (excluding attributes) marks a missing glyph, distinct
+// from a glyph with ink but zero advance.
+const Metrics = struct {
+    first: u16,
+    last: u16,
+    fixed: u16,
+    chars: Str,
+
+    fn advance(m: Metrics, ch: usize) ?u16 {
+        if (ch < m.first or ch > m.last) return null;
+        if (m.chars.len == 0) return m.fixed;
+        const offset = (ch - m.first) * 12;
+        if (offset >= m.chars.len) return null;
+        const glyph = m.chars[offset..][0..12];
+        if (std.mem.allEqual(u8, glyph[0..10], 0)) return null;
+        return @intCast(@max(0, X.signed(glyph, 4)));
+    }
+};
+
 pub const Menu = struct {
     w: *Window,
     items: [128]Item = undefined,
@@ -53,14 +73,18 @@ pub const Menu = struct {
         if (row < 2 or row > 1024 or ascent < 0) return error.BadFont;
         // QueryFont contains two bounding boxes, a property list, then
         // optional per-character metrics for proportional fonts.
-        const first = X.half(r.data, 8);
         const metrics = 28 + @as(usize, X.half(r.data, 14)) * 8;
         const count = X.word(r.data, 24);
         if (metrics > r.data.len or count > (r.data.len - metrics) / 12) return error.BadFont;
-        var menu = Menu{ .w = w, .ascent = @intCast(ascent), .row = @intCast(row), .widths = @splat(X.half(&r.msg, 28)) };
-        for (&menu.widths, 0..) |*advance, i| {
-            if (i >= first and i - first < count) advance.* = @intCast(@max(0, X.signed(r.data, metrics + (i - first) * 12 + 4)));
-        }
+        const font = Metrics{
+            .first = X.half(r.data, 8),
+            .last = X.half(r.data, 10),
+            .fixed = X.half(&r.msg, 12),
+            .chars = r.data[metrics..][0 .. count * 12],
+        };
+        const fallback = font.advance(X.half(r.data, 12)) orelse 0;
+        var menu = Menu{ .w = w, .ascent = @intCast(ascent), .row = @intCast(row), .widths = undefined };
+        for (&menu.widths, 0..) |*advance, i| advance.* = font.advance(i) orelse fallback;
         try w.request(2, 0, &.{ w.id, 522, 0xe9ffe9, 0x88cc88, 1 }, "");
         try w.request(12, 0, &.{ w.id, 16, 2 }, "");
         try w.request(55, 0, &.{ w.id + 1, w.id, 0x400c, 0, 0xe9ffe9, w.id + 2 }, "");
@@ -222,4 +246,16 @@ test "PolyText8 splits a full label before the reserved font marker" {
     try std.testing.expectEqualSlices(u8, &.{ 254, 0 }, data[0..2]);
     try std.testing.expectEqualSlices(u8, &.{ 146, 0 }, data[256..258]);
     try std.testing.expectEqualSlices(u8, label[254..], data[258..]);
+}
+
+test "font metrics distinguish absent glyphs from zero-width ink" {
+    var chars: [36]u8 = @splat(0);
+    chars[4] = 9;
+    chars[12 + 10] = 1; // Attributes alone are not ink.
+    chars[24 + 2] = 2;
+    const metrics = Metrics{ .first = 32, .last = 34, .fixed = 8, .chars = &chars };
+    try std.testing.expectEqual(9, metrics.advance(32).?);
+    try std.testing.expect(metrics.advance(33) == null);
+    try std.testing.expectEqual(0, metrics.advance(34).?);
+    try std.testing.expect(metrics.advance(35) == null);
 }
