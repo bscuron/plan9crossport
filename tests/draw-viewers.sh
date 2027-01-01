@@ -28,7 +28,10 @@ static int capture(Display *d, Window w, int width, int height, int colors){
         int radius=(width<height ? width : height)/2-8;
         int ready=XGetPixel(im,width/2+radius,height/2)==0x0000ff &&
             XGetPixel(im,0,0)==0xeaffff;
-        if(colors){
+        if(colors==2){
+            ready=XGetPixel(im,10,height-8)==0x448844 &&
+                  XGetPixel(im,width-10,height-8)==0xeaffea;
+        }else if(colors){
             ready=0;
             if(!clicked && XGetPixel(im,0,0)==0xffffff && XGetPixel(im,width-10,height-10)==0){
                 XEvent e={0};
@@ -81,6 +84,16 @@ int main(int argc, char **argv){
         XFree(wins);
     }
     if(!w) return 2;
+    if(argc==3){
+        if(!capture(d,w,300,40,2) || !capture(d,w,420,80,2)) return 5;
+        XEvent e={0};
+        e.xkey.type=KeyPress;
+        e.xkey.window=w;
+        e.xkey.keycode=XKeysymToKeycode(d,'q');
+        XSendEvent(d,w,False,KeyPressMask,&e);
+        XSync(d,False);
+        return 0;
+    }
     if(argc>1){
         if(!capture(d,w,530,334,1)) return 3;
     }else if(!capture(d,w,240,200,0) || !capture(d,w,201,301,0)) return 4;
@@ -103,7 +116,7 @@ C
 cc -I/usr/X11R6/include "$tmp/probe.c" -L/usr/X11R6/lib -lX11 -o "$tmp/probe"
 export PLAN9=${PLAN9:-$(cd ../plan9port && pwd)}
 PATH="$PLAN9/bin:$PATH" PLAN9_DISPLAY=x11 python3 - "${NINE:-zig-out/bin/9}" "$tmp/probe" <<'PY'
-import os, pathlib, subprocess, sys, time
+import os, pathlib, subprocess, sys, time, tempfile
 nine = pathlib.Path(sys.argv[1]).resolve()
 reference = pathlib.Path(os.environ['PLAN9']) / 'bin/clock'
 
@@ -136,4 +149,41 @@ for args in ([], ["-r"], ["-x"], ["-rx"]):
     actual = capture(nine.with_name("colors"), *args)
     assert expected == actual, (args, sum(a!=b for a,b in zip(expected,actual)),
                                 next(i//3 for i,(a,b) in enumerate(zip(expected,actual)) if a!=b))
+def bar(path):
+    p = subprocess.Popen([path,"-W","300x40","copy"],stdin=subprocess.PIPE)
+    try:
+        p.stdin.write(b"1 2\n")
+        p.stdin.flush()
+        data = subprocess.check_output([sys.argv[2],"status","bar"],timeout=12)
+        assert p.wait(timeout=5)==1
+        return data
+    finally:
+        if p.poll() is None:
+            p.kill()
+        p.wait()
+        p.stdin.close()
+
+# Keep libthread's main process alive while updateproc runs. On OpenBSD
+# returning from threadmain otherwise fails before the first update.
+with tempfile.TemporaryDirectory() as tmp:
+    root = pathlib.Path(os.environ['PLAN9'])
+    src = (root / "src/cmd/draw/statusbar.c").read_text()
+    i = src.rindex("}")
+    (pathlib.Path(tmp)/"ref.c").write_text(src[:i]+"recvp(chancreate(sizeof(void*),0));\n"+src[i:])
+    subprocess.run(["9c","ref.c"],cwd=tmp,check=True)
+    subprocess.run(["9l","-o","ref","ref.o","-lpthread"],cwd=tmp,check=True)
+    ref = pathlib.Path(tmp)/"ref"
+    expected = bar(ref)
+    actual = bar(nine.with_name("statusbar"))
+    assert expected == actual, sum(a!=b for a,b in zip(expected,actual))
+
+    data = (b"0 10\n1 10\n1 10\n'010' 0x10 extra\n1 0\ninvalid\n-1 4\n"
+            b"10 10\n2 10\n3 10\n" + b"X"*8192 + b"\n9 10\n")
+    def textbar(cmd):
+        p = subprocess.run([cmd,"-ktW400x60","--","copy"],input=data,capture_output=True,timeout=6)
+        return p.returncode, p.stdout, p.stderr
+
+    expected = textbar(ref)
+    assert expected[1].startswith(b"|"+b"-"*59+b"|   0% ")
+    assert textbar(nine.with_name("statusbar")) == expected
 PY

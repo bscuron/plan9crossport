@@ -292,6 +292,7 @@ pub const Command = enum {
     img,
     clock,
     colors,
+    statusbar,
     iconv,
     toppm,
     ppm,

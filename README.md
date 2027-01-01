@@ -167,6 +167,7 @@ are separate processes and require an installation of their own.
 | `iconv [-u] [-c chanstr] [file]` | Convert Plan 9 image channels and write compressed or raw pixels. |
 | `clock` | Display an analog clock in local time. Use the right-button menu to exit. |
 | `colors [-rx]` | Inspect the Plan 9 palette or grayscale ramp with the left mouse button. Use the right-button menu to exit. |
+| `statusbar [-kt] [-W winsize] title` | Read progress pairs from stdin and show a window or a text bar. Like plan9port, exits with status 1 at EOF. |
 | `resample [-x size] [-y size] [-a size] [file]` | Resize Plan 9 images using dimensions or percentages |
 | `nobs [file ...]` | Remove overstruck characters |
 | `file [-m] [file ...]` | Identify file formats, text and MIME types |
