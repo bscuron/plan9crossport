@@ -22,7 +22,7 @@ pub fn vtscorefmt(f: *@import("format.zig").Fmt) !c_int {
     return 0;
 }
 
-/// Borrowed fields for Venti RPC diagnostics. Slices carry the lengths of
+/// User-supplied fields are borrowed. Slices carry the lengths of
 /// codec lists and other binary fields, including any embedded zero bytes.
 pub const VtFcall = struct {
     pub const Type = enum(u8) {
@@ -61,12 +61,152 @@ pub const VtFcall = struct {
     score: Score = @splat(0),
     blocktype: u8 = 0,
     count: u32 = 0,
-    data: ?*const Packet = null,
+    data: ?*Packet = null,
+    storage: ?std.heap.ArenaAllocator = null,
+    owned_data: ?*Packet = null,
 
     fn length(bytes: ?Str) i64 {
         return if (bytes) |b| @intCast(b.len) else 0;
     }
 };
+
+fn putText(p: *Packet, text: ?Str) !void {
+    try p.putString(mem.sliceTo(text orelse return error.NullString, 0));
+}
+
+/// Pack an unframed RPC. Rread and Twrite transfer their packet fragments,
+/// leaving the caller's original packet empty as in packetconcat.
+pub fn vtfcallpack(a: Alloc, t: *const VtFcall) !Packet {
+    var p = Packet.init(a);
+    errdefer p.deinit();
+    try p.append(&.{ @backingInt(t.msgtype), t.tag });
+    switch (t.msgtype) {
+        .Rerror => try putText(&p, t.@"error"),
+        .Tping, .Rping, .Tgoodbye, .Tsync, .Rsync => {},
+        .Thello => {
+            try putText(&p, t.version);
+            try putText(&p, t.uid);
+            const crypto = t.crypto orelse "";
+            const codec = t.codec orelse "";
+            try p.append(&.{ t.strength, @truncate(crypto.len) });
+            try p.append(crypto);
+            try p.append(&.{@truncate(codec.len)});
+            try p.append(codec);
+        },
+        .Rhello => {
+            try putText(&p, t.sid);
+            try p.append(&.{ t.rcrypto, t.rcodec });
+        },
+        .Tread => {
+            try p.append(&t.score);
+            try p.append(&.{ toDisk(t.blocktype), 0 });
+            if (t.count < 65536)
+                mem.writeInt(u16, (try p.trailer(2))[0..2], @intCast(t.count), .big)
+            else
+                mem.writeInt(u32, (try p.trailer(4))[0..4], t.count, .big);
+        },
+        .Rread, .Twrite => {
+            if (t.msgtype == .Twrite) try p.append(&.{ toDisk(t.blocktype), 0, 0, 0 });
+            try p.concat(t.data orelse return error.BadPacket);
+        },
+        .Rwrite => try p.append(&t.score),
+        else => return error.UnknownPacketType,
+    }
+    return p;
+}
+
+// The C decoder consumes the length even if the body is short. Packet.getString
+// is transactional, so consume the prefix separately here.
+fn getText(p: *Packet, a: Alloc) !Str {
+    var buf: [2]u8 = undefined;
+    try p.consume(&buf);
+    const n = mem.readInt(u16, &buf, .big);
+    if (n > 1024) return error.BadPacket;
+    const text = try a.allocSentinel(u8, n, 0);
+    try p.consume(text);
+    return mem.sliceTo(text, 0);
+}
+
+fn getList(p: *Packet, a: Alloc, n: u8) !?Str {
+    if (n == 0) return null;
+    const bytes = try a.alloc(u8, n);
+    try p.consume(bytes);
+    return bytes;
+}
+
+/// Consume one unframed packet. The returned call owns its decoded fields
+/// until vtfcallclear. The source packet's allocator must outlive the call.
+pub fn vtfcallunpack(p: *Packet) !VtFcall {
+    var buf: [4]u8 = undefined;
+    try p.consume(buf[0..2]);
+    var t = VtFcall{
+        .msgtype = @fromBackingInt(@intCast(buf[0])),
+        .tag = buf[1],
+        .storage = std.heap.ArenaAllocator.init(p.allocator),
+    };
+    errdefer vtfcallclear(&t);
+    const a = t.storage.?.allocator();
+    switch (t.msgtype) {
+        .Rerror => t.@"error" = try getText(p, a),
+        .Tping, .Rping, .Tgoodbye, .Tsync, .Rsync => {},
+        .Thello => {
+            t.version = try getText(p, a);
+            t.uid = try getText(p, a);
+            try p.consume(buf[0..2]);
+            t.strength = buf[0];
+            t.crypto = try getList(p, a, buf[1]);
+            try p.consume(buf[0..1]);
+            t.codec = try getList(p, a, buf[0]);
+        },
+        .Rhello => {
+            t.sid = try getText(p, a);
+            try p.consume(buf[0..2]);
+            t.rcrypto = buf[0];
+            t.rcodec = buf[1];
+        },
+        .Tread => {
+            try p.consume(&t.score);
+            try p.consume(buf[0..2]);
+            // C stores the disk conversion into a byte before testing its
+            // complement, so unknown types survive as VtCorruptType (255).
+            t.blocktype = fromDisk(buf[0]);
+            if (p.len != 2 and p.len != 4) return error.BadPacket;
+            const n = p.len;
+            try p.consume(buf[0..n]);
+            t.count = if (n == 2) mem.readInt(u16, buf[0..2], .big) else mem.readInt(u32, &buf, .big);
+        },
+        .Rread, .Twrite => {
+            if (t.msgtype == .Twrite) {
+                try p.consume(&buf);
+                t.blocktype = fromDisk(buf[0]);
+            }
+            const payload = try a.create(Packet);
+            payload.* = p.*;
+            p.* = Packet.init(p.allocator);
+            t.data = payload;
+            t.owned_data = payload;
+        },
+        .Rwrite => try p.consume(&t.score),
+        else => return error.UnknownPacketType,
+    }
+    if (p.len != 0) return error.BadPacket;
+    return t;
+}
+
+pub fn vtfcallclear(t: *VtFcall) void {
+    if (t.owned_data) |payload| payload.deinit();
+    if (t.storage) |storage| storage.deinit();
+    t.owned_data = null;
+    t.storage = null;
+    t.data = null;
+    t.@"error" = null;
+    t.version = null;
+    t.uid = null;
+    t.sid = null;
+    t.crypto = null;
+    t.codec = null;
+    t.auth = null;
+}
 
 /// Install as %F alongside vtscorefmt (%V) and encodefmt (%H).
 pub fn vtfcallfmt(f: *@import("format.zig").Fmt) !c_int {
@@ -977,4 +1117,60 @@ test "Venti RPC diagnostics preserve binary lengths and reject missing packets" 
     call.msgtype = .Twrite;
     try std.testing.expectError(error.InvalidArgument, reg.printBounded(&buf, "%F", &args));
     try std.testing.expectError(error.InvalidArgument, reg.printBounded(&buf, "%F", &.{.{ .int = 1 }}));
+}
+
+test "Venti RPC fields and packet transfers survive allocation failures" {
+    const exercise = struct {
+        fn run(a: Alloc) !void {
+            const t = std.testing;
+            var hello = try vtfcallpack(a, &.{
+                .msgtype = .Thello,
+                .version = "04\x00ignored",
+                .uid = "guest",
+                .crypto = "\x00\x01",
+                .codec = "",
+            });
+            defer hello.deinit();
+            var decoded = try vtfcallunpack(&hello);
+            defer vtfcallclear(&decoded);
+            try t.expectEqualStrings("04", decoded.version.?);
+            try t.expectEqualStrings("guest", decoded.uid.?);
+            try t.expectEqualStrings("\x00\x01", decoded.crypto.?);
+            try t.expect(decoded.codec == null);
+            try t.expectEqual(0, hello.len);
+
+            var data = Packet.init(a);
+            defer data.deinit();
+            try data.append("first");
+            try data.append("second");
+            var wire = try vtfcallpack(a, &.{ .msgtype = .Twrite, .data = &data });
+            defer wire.deinit();
+            try t.expectEqual(0, data.len);
+            var call = try vtfcallunpack(&wire);
+            defer vtfcallclear(&call);
+            try t.expectEqual(0, wire.len);
+            var body: [11]u8 = undefined;
+            try call.data.?.copy(0, &body);
+            try t.expectEqualStrings("firstsecond", &body);
+            var repacked = try vtfcallpack(a, &call);
+            defer repacked.deinit();
+            try t.expectEqual(0, call.data.?.len);
+            vtfcallclear(&call);
+            try t.expect(call.data == null);
+            try repacked.copy(6, &body);
+            try t.expectEqualStrings("firstsecond", &body);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, exercise.run, .{});
+}
+
+test "Venti RPC bad lengths leave unconsumed bytes in place" {
+    const t = std.testing;
+    var p = Packet.init(t.allocator);
+    defer p.deinit();
+    try p.append("\x01\x00\x04\x01left");
+    try t.expectError(error.BadPacket, vtfcallunpack(&p));
+    try t.expectEqual(4, p.len);
+    try t.expectError(error.NullString, vtfcallpack(t.allocator, &.{ .msgtype = .Rerror }));
+    try t.expectError(error.UnknownPacketType, vtfcallpack(t.allocator, &.{ .msgtype = .Rgoodbye }));
 }
