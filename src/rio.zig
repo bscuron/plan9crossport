@@ -16,6 +16,8 @@ fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
 const Protocols = struct { delete: bool = false, take: bool = false, lose: bool = false };
+const class_limit = @import("riomenu.zig").label_limit;
+const ClassLabel = [class_limit + 1]u8;
 const Client = struct {
     id: u32,
     desktop: u8,
@@ -40,23 +42,23 @@ const Client = struct {
     state: enum { mapped, hidden, off_desktop, withdrawn } = .mapped,
     // Query.property reads at most 100 32-bit words. Keep the label for
     // unhidec diagnostics even if DestroyNotify has invalidated the ID.
-    desktop_label: [401]u8 = @splat(0),
-    class_label: [401]u8,
+    desktop_label: ?[401]u8 = null,
+    class_label: ClassLabel,
     fn returnToRoot(c: *const Client, w: *Window) !void {
         const xy = (@as(u32, @bitCast(c.origin.x)) & 0xffff) | (@as(u32, @bitCast(c.origin.y)) << 16);
         try w.request(7, 0, &.{ c.id, w.root, xy }, "");
     }
-    fn classLabel(class: ?Str) [401]u8 {
-        var result: [401]u8 = @splat(0);
+    fn classLabel(class: ?Str) ClassLabel {
+        var result: ClassLabel = @splat(0);
         // XGetClassHint supplies the instance at manage time. Later
         // WM_CLASS changes do not rename the hidden entry.
-        const instance = std.mem.sliceTo(class orelse "no label", 0);
-        const n = @min(instance.len, result.len - 1);
-        @memcpy(result[0..n], instance[0..n]);
+        const instance = std.mem.sliceTo(std.mem.sliceTo(class orelse "no label", 0), ':');
+        @memcpy(result[0..instance.len], instance);
         return result;
     }
     fn notHidden(c: *const Client) void {
-        std.debug.print("rio: unhidec: not hidden: {s}(0x{x})\n", .{ std.mem.sliceTo(&c.desktop_label, 0), c.id });
+        const label: Str = if (c.desktop_label) |*saved| saved else &c.class_label;
+        std.debug.print("rio: unhidec: not hidden: {s}(0x{x})\n", .{ std.mem.sliceTo(label, 0), c.id });
     }
 };
 const Atoms = struct {
@@ -155,40 +157,51 @@ const Manager = struct {
     terminal_hints: Drag.Hints = .{},
     terminal_iconic: bool = false,
     terminal_protocols: Protocols = .{},
+    terminal_label: ClassLabel = undefined,
+    menu_labels: std.heap.ArenaAllocator = undefined,
     restarting: bool = false,
     tabcode: u8 = 0,
     fn stringProperty(m: *Manager, id: u32, atom: u32) !?Str {
         // manage.c:getprop asks for 100 XA_STRING words for titles.
         // XGetClassHint reads 1024 words on the reference system so a
         // long instance can still be followed by a terminal class.
-        const words: u32 = if (atom == 67) 1024 else 100;
+        const words: u32 = if (atom == 67) class_limit / 4 else 100;
         const r = try m.q.ask(20, &.{ id, atom, 31, 0, words }, "");
         const len = X.word(&r.msg, 16);
         if (r.msg[1] != 8 or X.word(&r.msg, 8) != 31 or len > r.data.len) return null;
         return r.data[0..len];
     }
-    fn labelFor(m: *Manager, c: *const Client) !Str {
+    fn titleFor(m: *Manager, c: *const Client) !?Str {
         var label = try m.stringProperty(c.id, 37) orelse "";
         if (label.len == 0) label = try m.stringProperty(c.id, 39) orelse "";
-        if (label.len == 0) label = &c.class_label;
+        if (label.len == 0) return null;
         return std.mem.sliceTo(std.mem.sliceTo(label, 0), ':');
     }
     fn rememberLabel(m: *Manager, c: *Client) !void {
-        const label = m.labelFor(c) catch |err| switch (err) {
+        const title = m.titleFor(c) catch |err| switch (err) {
             error.WindowGone => return,
             else => return err,
         };
-        @memcpy(c.desktop_label[0..label.len], label);
-        c.desktop_label[label.len] = 0;
+        // The immutable instance already lives on the client. Only
+        // mutable icon names and titles need a separate snapshot.
+        if (title) |label| {
+            c.desktop_label = @splat(0);
+            @memcpy(c.desktop_label.?[0..label.len], label);
+        } else c.desktop_label = null;
     }
     fn popup(m: *Manager, button: u8, p: Point) !void {
         m.menu.start(button, m.count);
         if (button == 3) {
+            // An Expose can arrive after the query arena has reset.
+            _ = m.menu_labels.reset(.retain_capacity);
             for (m.history.items()) |id| {
                 for (m.screens) |*screen| {
                     const owner = &screen.manager;
                     if (owner.find(id)) |i| {
-                        m.menu.add(m.labelFor(&owner.clients.items[i]) catch break, .restore, id);
+                        const client = &owner.clients.items[i];
+                        const title = m.titleFor(client) catch break;
+                        const label = title orelse std.mem.sliceTo(&client.class_label, 0);
+                        m.menu.add(try m.menu_labels.allocator().dupe(u8, label), .restore, id);
                         break;
                     }
                 }
@@ -826,7 +839,7 @@ const Manager = struct {
         // A completed New sweep already committed to placement before
         // any queued changes to WM_NORMAL_HINTS or WM_TRANSIENT_FOR.
         const place = placement != null or (prior == null and !already and !(fixed and (flags & 1 != 0 or (iconic and flags & 4 != 0) or parent != 0)));
-        const class = if (prior == null) try m.stringProperty(id, 67) else null;
+        const class = if (prior == null and placement == null) try m.stringProperty(id, 67) else null;
         // New starts the command first. Only the next terminal-class
         // window waits for a sweep. Other programs map normally.
         var resize = if (prior) |c|
@@ -835,7 +848,7 @@ const Manager = struct {
             m.terminal_hints.updated(normal)
         else
             Drag.Hints.parse(normal);
-        if (class != null and !already and placement == null and m.placement_state.awaiting_class) {
+        if (class != null and !already and m.placement_state.awaiting_class) {
             // XGetClassHint succeeds even for an empty XA_STRING.
             // In that case New is consumed without starting a sweep.
             m.placement_state.awaiting_class = false;
@@ -849,6 +862,7 @@ const Manager = struct {
                     m.terminal_hints = resize;
                     m.terminal_iconic = iconic;
                     m.terminal_protocols = protocols;
+                    m.terminal_label = Client.classLabel(class);
                     m.pending = .new;
                     m.target = id;
                     try m.grabPointer(m.w.id + 13);
@@ -906,7 +920,7 @@ const Manager = struct {
             .client_offset = offset,
             .origin = .{ .x = x - offset, .y = y - offset },
             .frame_border = if (prior) |c| c.frame_border else false,
-            .class_label = if (prior) |c| c.class_label else Client.classLabel(class),
+            .class_label = if (prior) |c| c.class_label else if (placement != null) m.terminal_label else Client.classLabel(class),
         });
         if (prior != null) m.keyboard.top(id);
         if (iconic and m.history.push(id)) {
@@ -1266,6 +1280,8 @@ const Manager = struct {
     }
     fn start(m: *Manager, conn: *const Window) !void {
         const w = m.w;
+        m.menu_labels = .init(m.a);
+        errdefer m.menu_labels.deinit();
         errdefer m.clients.deinit(m.a);
         errdefer m.registered.deinit(m.a);
         // Only one client can select SubstructureRedirect on a root.
@@ -1331,6 +1347,7 @@ const Screen = struct {
     manager: Manager,
     fn close(screen: *Screen) void {
         screen.manager.cleanup() catch {};
+        screen.manager.menu_labels.deinit();
         screen.manager.clients.deinit(screen.manager.a);
         screen.manager.registered.deinit(screen.manager.a);
         screen.events.close();
