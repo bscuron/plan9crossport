@@ -4001,7 +4001,10 @@ const View = struct {
             // available where possible and never grow a collapsed pane.
             const w = owner.?;
             const slot_rect = v.slot(i, w);
-            rect.max.y = if (w.tag_expanded) @max(rect.min.y + v.font.height, slot_rect.max.y - v.bodyFont(w).height - 1) else rect.min.y + v.font.height;
+            if (w.last_slot == null or !draw.eqrect(slot_rect, w.last_slot.?)) w.keep_tag_height = false;
+            if (w.tag_expanded or v.warp_del == w.id) {
+                rect.max.y = @max(rect.min.y + v.font.height, slot_rect.max.y - v.bodyFont(w).height - 1);
+            } else if (!w.keep_tag_height) rect.max.y = rect.min.y + v.font.height;
         }
         rect.min.x = @min(rect.max.x, rect.min.x + v.text_gutter);
         var f = try Frame.init(v.host.a, v.font, rect);
@@ -4042,8 +4045,16 @@ const View = struct {
             const extra: usize = @intFromBool(std.mem.endsWith(u8, commands, "\n"));
             const rows = @max(1, @min(f.maxlines, f.nlines + extra));
             const slot_rect = v.slot(i, w);
-            if (w.last_slot == null or !draw.eqrect(slot_rect, w.last_slot.?)) w.keep_tag_height = false;
-            const height = if (w.keep_tag_height) w.tag_height else @as(i32, @intCast(rows)) * v.font.height + 1;
+            var height = if (w.keep_tag_height) w.tag_height else @as(i32, @intCast(rows)) * v.font.height + 1;
+            const del_pos = if (v.warp_del == w.id and w.tag_origin == 0) runes(commands[0..w.name_len]) + 2 else f.count();
+            // wintaglines temporarily shows just enough rows to expose
+            // Del after the preceding window closes. Keep this geometry
+            // until the next tag edit or resize, without changing Tagup.
+            if (v.warp_del == w.id and !w.tag_expanded) {
+                height = v.font.height + 1;
+                if (del_pos < f.count()) height += f.pointOfChar(del_pos).y - rect.min.y;
+                w.keep_tag_height = true;
+            }
             rect.max.y = rect.min.y + height - 1;
             // winresize keeps the pointer in the same Text when a tag
             // gains or loses rows. Explicit look and drag targets win.
@@ -4070,9 +4081,8 @@ const View = struct {
             // movetodel uses the new tag geometry after the upper pane closes.
             if (v.warp_del == w.id) {
                 v.warp_del = null;
-                const pos = runes(commands[0..w.name_len]) + 2;
-                if (w.tag_origin == 0 and pos < f.count()) {
-                    const point = f.pointOfChar(pos);
+                if (del_pos < f.count()) {
+                    const point = f.pointOfChar(del_pos);
                     v.warp = draw.Pt(point.x + 4, point.y + v.font.height - 4);
                 }
             }
@@ -13879,6 +13889,37 @@ test "Acme column drops carry headers, hidden panes and focus without renumberin
     try t.expectEqual(2, third.column);
     try t.expectEqual(2, v.selected);
     try v.paint();
+}
+
+test "Acme Del reveals the wrapped Del in the next collapsed tag" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", "*default*");
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 440, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const upper = try v.newWindow();
+    const lower = try v.newWindow();
+    try lower.rename(a, &@as([87]u8, @splat('a')));
+    try v.paint();
+    try t.expectEqual(3 * font.height + 1, lower.tag_height);
+    try v.wheel(.{ .x = 42, .y = v.slot(0, lower).min.y + 4, .buttons = 8, .time = 1 }, false);
+    try v.paint();
+    try t.expectEqual(v.top, lower.tag_height);
+    try v.execute(upper, "Del");
+    try v.paint();
+    try t.expect(!lower.tag_expanded);
+    try t.expectEqual(2 * font.height + 1, lower.tag_height);
+    try t.expectEqual(draw.Pt(398, 60), v.warp.?);
+    v.warp = null;
+    try v.paint();
+    try t.expectEqual(2 * font.height + 1, lower.tag_height);
+    try t.expect(v.warp == null);
+    try v.wheel(.{ .x = 42, .y = 40, .buttons = 16, .time = 2 }, true);
+    try v.paint();
+    try t.expectEqual(3 * font.height + 1, lower.tag_height);
 }
 
 test "Acme cross-column drops stop at the last line of the landing pane" {
