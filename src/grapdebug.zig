@@ -4,6 +4,7 @@ const std = @import("std");
 const Lexer = @import("pic/layout.zig").Lexer;
 const Str = []const u8;
 const Debug = @This();
+const Expansion = @import("pic/expand.zig").Expansion;
 
 out: *std.Io.Writer,
 alloc: std.mem.Allocator,
@@ -12,7 +13,12 @@ rest: Str = "",
 terminator: Str = "",
 pending_newline: bool = false,
 buffer_body: bool = false,
+events: []const Expansion = &.{},
+base: usize = 0,
+macro_depth: usize = 0,
+bodies: std.StringHashMapUnmanaged(Str) = .empty,
 held: ?u8 = null,
+body_end: ?struct { newline: usize, loop: bool, empty: bool, popped: bool = false } = null,
 statement_end: ?usize = null,
 symbols: std.ArrayList(Symbol) = .empty,
 
@@ -56,8 +62,90 @@ pub fn pop(d: *Debug, kind: Str) !void {
     try d.out.print("{d:>3} pop {s}\n", .{ d.depth, kind });
     d.depth -= 1;
 }
-fn chars(d: *Debug, text: Str) !void {
-    for (text) |ch| try d.out.print(" <{c}>", .{ch});
+pub fn newline(d: *Debug) !void {
+    try d.push("char", "\n");
+    try d.popChar('\n');
+    try d.chars("\n");
+}
+pub fn delimited(d: *Debug, body: Str, label: Str) !void {
+    const n = @intFromPtr(body.ptr) - @intFromPtr(d.rest.ptr) - 1;
+    const end = n + body.len + 2;
+    try d.scanPart(d.rest[0..n], d.rest[n..]);
+    try d.scan("");
+    try d.chars(d.rest[n..end]);
+    const delim = d.rest[n];
+    try d.out.print("delimstr {s} {c} <{s}> {c}\n", .{ label, delim, body, delim });
+    d.rest = d.rest[end..];
+}
+fn earlier(_: void, a: Expansion, b: Expansion) bool {
+    return a.offset < b.offset;
+}
+pub fn begin(d: *Debug, data: Str, events: []Expansion) void {
+    d.rest = data;
+    d.base = @intFromPtr(data.ptr);
+    // A nested call may precede a later argument of its caller.
+    std.mem.sort(Expansion, events, {}, earlier);
+    d.events = events;
+}
+fn call(d: *Debug, raw: Str, body: Str, args: []const Str) !void {
+    var l = Lexer{ .rest = raw };
+    const name = l.take();
+    const next = if (l.rest.len == 0) "\n" else l.rest[0..1];
+    try d.chars(name);
+    try d.look(next);
+    try d.lookup(name, true, true);
+    try d.popChar(next[0]);
+    try d.look(next);
+    if (next[0] != '(') return d.push("string", body);
+    try d.popChar('(');
+    try d.chars("(");
+    for (args, 0..) |arg, i| {
+        const separator: Str = if (i + 1 < args.len) "," else ")";
+        try d.chars(arg);
+        try d.look(separator);
+        try d.popChar(separator[0]);
+        try d.chars(separator);
+    }
+    d.macro_depth += 1;
+    for (args, 1..) |arg, i| try d.out.print("arg {d}.{d} = <{s}>\n", .{ d.macro_depth, i, arg });
+    try d.push("macro", body);
+}
+fn transitions(d: *Debug, pos: usize) anyerror!void {
+    while (d.events.len > 0 and d.base + d.events[0].offset == pos) {
+        const event = d.events[0];
+        d.events = d.events[1..];
+        switch (event.kind) {
+            .definition => try d.scan(event.text),
+            .call => try d.call(event.text, event.body, event.args),
+            .argument => try d.push("string", event.text),
+            .end_string => try d.pop("string"),
+            .resume_char => try d.popChar(if (event.text.len != 0) event.text[0] else '\n'),
+            .end_macro => {
+                try d.pop("macro");
+                d.macro_depth -= 1;
+            },
+        }
+    }
+}
+pub fn chars(d: *Debug, text: Str) !void {
+    for (text, 0..) |ch, i| {
+        if (d.events.len != 0) try d.transitions(@intFromPtr(text.ptr) + i);
+        if (d.body_end) |end| {
+            const pos = @intFromPtr(text.ptr) + i;
+            if (pos == end.newline - @intFromBool(!end.empty) and !end.popped) {
+                try d.pop("string");
+                d.body_end.?.popped = true;
+            }
+            if (pos == end.newline) {
+                if (!end.loop) {
+                    try d.pop("free");
+                    try d.popChar('\n');
+                }
+                d.body_end = null;
+            }
+        }
+        try d.out.print(" <{c}>", .{ch});
+    }
 }
 fn look(d: *Debug, ch: Str) !void {
     try d.chars(ch);
@@ -145,7 +233,7 @@ fn scanPart(d: *Debug, text: Str, tail: Str) !void {
         }
         const identifier = std.ascii.isAlphabetic(ch) or ch == '_';
         const next = if (l.rest.len != 0) l.rest else tail;
-        if (next.len != 0 and (identifier or std.ascii.isDigit(ch) or std.mem.findScalar(u8, ".=<>!&|", ch) != null)) {
+        if (next.len != 0 and (identifier or std.ascii.isDigit(ch) or (token.len == 1 and std.mem.findScalar(u8, ".=<>!&|", ch) != null) or ch == '.')) {
             try d.look(next[0..1]);
             if (identifier and !std.ascii.isUpper(ch) and !keyword(token)) try d.install(token, .variable);
             if (l.rest.len == 0) d.held = next[0] else try d.popChar(next[0]);
