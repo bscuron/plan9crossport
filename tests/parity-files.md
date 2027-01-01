@@ -620,3 +620,19 @@ counts indicate failed RPCs. The Zig file cursor test uses encoded
 * `fspwrite` of five bytes at 20 returns four after failure at 24.
 * The next two six-byte `fsreadn` calls return one and then an error.
   The final cursor is 7.
+
+### lib9pclient directory reads
+
+Encode two stat records with C `convD2M`, using names `abc` and
+`second` and the same uid, gid and muid of `x`, `y` and `z`.
+Supply a private `fsread` stub to `lib9pclient/dirread.c` and repeat
+from offset zero for each case.
+
+* Split at byte 17, then return EOF. `fsdirreadall` returns both entries
+  in wire order. A single `fsdirread` fails on the first fragment.
+* Return the complete pair followed by an error. `fsdirreadall` still
+  returns both entries.
+* Fail the first read. `fsdirreadall` returns an error.
+
+The Zig tests also check malformed trailing data, ownership across
+subsequent RPCs and sorted `9p ls` output after a split size field.
