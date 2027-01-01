@@ -197,6 +197,7 @@ const Window = struct {
     file_menu: bool = true,
     menu_origin: u8 = 'K',
     menu_state: ?u4 = 0,
+    keep_typing_menu: bool = false,
     // Acme's putseq belongs to the window. Zerox starts at sequence
     // zero even when another view has already saved a later revision.
     put_revision: ?usize = 0,
@@ -293,6 +294,13 @@ const Window = struct {
         d.changes.appendAssumeCapacity(.{ .at = cut.at, .before = "", .after = cut.after, .modified = true });
         cut.after = .empty;
         d.revision += 1;
+    }
+    // After ctl clean the marks are gone, but the next mark still
+    // covers the uncommitted prefix in the typing cache.
+    fn recordPendingRun(w: *Window, h: *Host, start: usize, end: usize) !void {
+        if (w.doc.changes.items.len != 0) return;
+        try w.doc.changes.ensureUnusedCapacity(h.a, 1);
+        w.recordChange(h, start, "", try h.a.dupe(u8, w.doc.body.items[start..end]), false, w.doc.dirty);
     }
     // Coalesce the current keyboard run in history, while publishing
     // each insertion or erase separately to 9P event readers and Zerox.
@@ -671,11 +679,14 @@ const Window = struct {
     }
     // Drawing and 9P reads should not publish a deferred filemark.
     fn checkMenu(w: *Window, h: *Host) !void {
+        // textcommit after clean does not itself call winsettag.
+        if (w.keep_typing_menu and w.doc.dirty and w.doc.revision == 0 and w.doc.pending_mark == .none) return;
         if (w.doc.pending_mark != .deferred) try w.syncMenu(h);
     }
     // Match winsettag1. Invalidate the generated words when a keyboard
     // edit touches them. Keep the user's command suffix after the bar.
     fn syncMenu(w: *Window, h: *Host) !void {
+        w.keep_typing_menu = false;
         if (w.doc.pending_mark == .deferred) w.doc.pending_mark = .unsaved;
         const cached = if (h.editor) |v| v.hasTyping(w) else false;
         return w.updateMenu(h, cached);
@@ -1154,7 +1165,14 @@ const Window = struct {
                 w.nomark = true;
             } else if (eq(line, "mark")) {
                 w.discardRedo(h.a);
-                w.doc.pending_mark = .unsaved;
+                if (h.editor != null and h.editor.?.hasTyping(w)) {
+                    // fileinsert will record the pending keyboard run
+                    // under this mark when textcommit flushes the cache.
+                    const typed = h.editor.?.typed.?;
+                    try w.markTyping(h.a);
+                    try w.recordPendingRun(h, typed.cache_start, typed.caret);
+                    w.doc.pending_mark = .none;
+                } else w.doc.pending_mark = .unsaved;
                 try w.syncControlMenus(h);
             } else if (std.mem.startsWith(u8, line, "name ")) {
                 // xfidctlwrite marks before winsetname compares names.
@@ -6350,13 +6368,7 @@ const View = struct {
             // and loses the preceding lines of context.
             if (edits_text and dot.start < w.origin) try v.reveal(w);
             const pending = cache_start < dot.start;
-            // After ctl clean the old marks are gone, but a new mark
-            // still covers the uncommitted prefix in the typing cache.
-            if (pending and edits_text and w.doc.revision == 0 and w.doc.changes.items.len == 0) {
-                const a = v.host.a;
-                try w.doc.changes.ensureUnusedCapacity(a, 1);
-                w.recordChange(v.host, cache_start, "", try a.dupe(u8, text[cache_start..dot.start]), false, w.doc.dirty);
-            }
+            if (pending and edits_text) try w.recordPendingRun(v.host, cache_start, dot.start);
             try v.bodyKey(w, k, pending);
             if (w.doc.generation != generation) {
                 w.last_input = w.dot.end;
@@ -6407,7 +6419,14 @@ const View = struct {
     fn commitTyping(v: *View, w: *Window, origin: u8) void {
         if (!v.hasTyping(w)) return;
         v.typed.?.cache_start = v.typed.?.caret;
-        for (w.doc.views.items) |view| view.menu_origin = origin;
+        // clean may have reset File.mod and Window.dirty while the
+        // insertion was still in Text.cache.
+        w.doc.dirty = true;
+        w.dirty = true;
+        for (w.doc.views.items) |view| {
+            view.menu_origin = origin;
+            view.keep_typing_menu = origin == 'F' and w.doc.revision == 0;
+        }
     }
     // xfid commits cached typing, but textinsert and textdelete leave
     // eq0 at its absolute rune number even when they move the caret.
@@ -15373,6 +15392,46 @@ test "Acme ctl publishes changed tag ranges using rune offsets and file-server o
         "Fd18 19 0 0 \nFi18 28 0 10 Undo Put |\nFd18 28 0 0 \nFi18 19 0 1 |\n", w.events.items);
     try t.expectEqualStrings("renamed Del Snarf |", w.tag.items);
     try t.expectEqual(@as(u8, 'K'), h.event_origin);
+}
+
+test "Acme ctl clean and mark order determines history for pending keyboard input" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    h.editor = &v;
+    var s = Session{ .h = &h };
+    defer s.reset();
+    for ([_]struct { commands: Str, dirty: bool, undo: bool }{
+        .{ .commands = "clean\ndirty\nshow\nmark", .dirty = true, .undo = true },
+        .{ .commands = "mark\ndirty\nshow", .dirty = true, .undo = true },
+        .{ .commands = "mark\nshow\nclean", .dirty = false, .undo = false },
+        .{ .commands = "clean\nshow\nmark", .dirty = false, .undo = true },
+        .{ .commands = "dirty\nclean\nshow", .dirty = false, .undo = false },
+    }) |case| {
+        const w = try v.newWindow();
+        try w.rename(a, "one");
+        try w.doc.body.appendSlice(a, "abc");
+        w.dot = .{ .start = 3, .end = 3 };
+        try v.key('x');
+        try v.key('λ');
+        var ctl = Fid{ .node = .{ .kind = .ctl, .id = w.id }, .mode = 1 };
+        try s.control(&ctl, w, case.commands);
+        try t.expectEqual(case.dirty, w.dirty);
+        var addr = Fid{ .node = .{ .kind = .addr, .id = w.id } };
+        _ = try s.read(&addr, &.{ .kind = .Tread, .count = 24 });
+        try t.expect(w.dirty and w.doc.dirty);
+        try w.checkMenu(&h);
+        try t.expect(std.mem.find(u8, w.tag.items, "Undo Put") != null);
+        try w.history(&h, false);
+        try t.expectEqualStrings(if (case.undo) "abc" else "abcxλ", w.doc.body.items);
+        try w.history(&h, true);
+        try t.expectEqualStrings("abcxλ", w.doc.body.items);
+    }
 }
 
 test "Acme clean preserves the pending typing menu until a click or a body read" {

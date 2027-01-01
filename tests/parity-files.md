@@ -510,3 +510,21 @@ From the top, showing `#359,#361` keeps the view in place, but showing
 at rune zero via `data`. The corresponding boundary is now rune 352.
 Showing `#351,#353` leaves the origin at 0 and showing `#352,#354`
 moves it to 262.
+
+### Control batches with an uncommitted keyboard insertion
+
+On a fresh file containing `Undo\nRedo\nabc`, type `xy` after `abc`.
+Send each batch below to `1/ctl` in a single write with newline
+separators. Inspect ctl, read `1/addr` to commit the insertion, then
+execute Undo and Redo. The tag still shows Undo and Put immediately
+after the address read, including when ctl reports no undo history.
+
+| Batch | Dirty before addr read | Dirty after addr read | Last line after Undo |
+| --- | --- | --- | --- |
+| clean dirty show mark | 1 | 1 | abc |
+| mark dirty show | 1 | 1 | abc |
+| mark show clean | 0 | 1 | abcxy |
+| clean show mark | 0 | 1 | abc |
+| dirty clean show | 0 | 1 | abcxy |
+
+The last line after Redo is `abcxy` in every case.
