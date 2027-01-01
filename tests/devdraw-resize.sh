@@ -292,6 +292,40 @@ void unloadclip(int useDraw) {
         freeimage(base);
     }
 }
+void loadclip(int compressed) {
+    // Clear, partial row, full row, nested child, and clipped base.
+    // A later move reveals which pixels reached the saved image.
+    for(int mode=0;mode<5;mode++){
+        Image *base=allocimage(display,Rect(0,0,8,8),XRGB32,0,0x555555ff);
+        Screen *s=allocscreen(base,display->black,0);
+        Image *win=allocwindow(s,Rect(1,1,5,6),Refbackup,DWhite);
+        if(originwindow(win,Pt(1,1),Pt(0,1))<0)sysfatal("offset: %r");
+        Image *cover=mode?allocwindow(s,Rect(3,1,4,6),Refbackup,DBlack):nil;
+        Screen *nested=mode==3?allocscreen(win,display->white,0):nil;
+        Image *child=nested?allocwindow(nested,win->r,Refbackup,DWhite):win;
+        Rectangle r=Rect(1,3,mode==1?2:5,4);
+        int n=4*Dx(r);
+        if(mode==4)replclipr(base,0,Rect(2,0,8,8));
+        uchar block[41];
+        snprint((char*)block,sizeof block,"%11d %11d ",r.max.y,n+1);
+        block[24]=128+n-1;
+        memset(block+25,compressed?0x44:0x33,n);
+        if(compressed){
+            if(cloadimage(child,r,block,n+25)!=n+25)sysfatal("compressed: %r");
+        }else if(loadimage(child,r,block+25,n)!=n)sysfatal("load: %r");
+        sample(base,"loaded");
+        if(mode==4)replclipr(base,0,base->r);
+        if(nested){ freeimage(child); freescreen(nested); }
+        if(cover)freeimage(cover);
+        draw(win,win->r,display->white,nil,ZP);
+        replclipr(base,0,Rect(2,0,8,8));
+        if(originwindow(win,win->r.min,Pt(4,1))<0)sysfatal("move: %r");
+        sample(base,compressed?"moved after cload":"moved after load");
+        freeimage(win);
+        freescreen(s);
+        freeimage(base);
+    }
+}
 void clippedbase(void) {
     Image *base,*a,*b;
     Screen *first,*second;
@@ -692,6 +726,8 @@ void main(int argc, char **argv) {
   moveclip(1);
   unloadclip(0);
   unloadclip(1);
+  loadclip(0);
+  loadclip(1);
   freescreenbase();
   moveparent();
   attachscreen();
