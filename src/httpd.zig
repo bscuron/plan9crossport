@@ -40,12 +40,27 @@ pub fn hurlunesc(a: Alloc, s: Str) !Str {
     return out.toOwnedSlice();
 }
 pub fn hurlfmt(out: *Io.Writer, s: Str) !void {
+    _ = try writeUrl(out, s, 0);
+}
+
+// urlfmt.c reserves the final eight bytes for a complete %U escape.
+fn writeUrl(out: *Io.Writer, s: Str, offset: usize) !usize {
+    var count = offset;
     var rest = s;
     while (utf.decode(rest)) |r| {
-        if (r.value == 0) break;
-        if (r.value <= 32 or r.value == '%' or r.value >= 128) try out.print("%{x:0>2}", .{r.value}) else try out.writeByte(@intCast(r.value));
+        if (count >= 2 * Hio.size - 8 or r.value == 0) break;
+        if (r.value <= 32 or r.value == '%' or r.value >= 128) {
+            var buf: [8]u8 = undefined;
+            const encoded = std.fmt.bufPrint(&buf, "%{x:0>2}", .{r.value}) catch unreachable;
+            try out.writeAll(encoded);
+            count += encoded.len;
+        } else {
+            try out.writeByte(@intCast(r.value));
+            count += 1;
+        }
         rest = rest[r.width..];
     }
+    return count;
 }
 pub fn httpunesc(a: Alloc, s: Str) !Str {
     return @import("html.zig").decode(a, s, .utf8);
@@ -447,29 +462,112 @@ pub fn header(req: *const Request, name: Str) ?Str {
 pub fn http11(req: *const Request) bool {
     return req.head.version == .@"HTTP/1.1";
 }
-pub fn hmoved(req: *Request, a: Alloc, uri: Str) !void {
-    if (std.mem.findAny(u8, uri, "\r\n") != null) return error.InvalidLocation;
-    var body = Io.Writer.Allocating.init(a);
-    defer body.deinit();
-    try body.writer.writeAll("<head><title>Redirection</title></head>\r\n<body><h1>Redirection</h1>\r\nYour selection can be found <a href=\"");
-    try httpfmt(&body.writer, uri);
-    try body.writer.writeAll("\"> here</a>.<p></body>\r\n");
-    try req.respond(body.written(), .{ .status = .moved_permanently, .extra_headers = &.{ .{ .name = "Location", .value = uri }, .{ .name = "Server", .value = "Plan9" }, .{ .name = "Content-Type", .value = "text/html" } } });
-}
-// Reproduce the path used in libhttpd's diagnostics. This is a display
-// path, never a filesystem authorization check.
-fn diagnosticPath(a: Alloc, req: *const Request) !Str {
+
+const RequestUri = struct { path: Str, host: ?Str = null };
+
+fn requestUri(req: *const Request) !RequestUri {
     // A body reader can invalidate the request strings. Use the retained
     // header buffer only while it still belongs to this request.
-    if (req.server.reader.state != .received_head) return a.dupe(u8, "/");
+    if (req.server.reader.state != .received_head) return .{ .path = "/" };
     const head = try Request.Head.parse(req.head_buffer);
     var target = std.mem.sliceTo(head.target, '#');
     if (http11(req)) {
         if (std.ascii.startsWithIgnoreCase(target, "http://")) target = target[5..];
         if (std.mem.startsWith(u8, target, "//")) {
-            target = if (std.mem.findScalarPos(u8, target, 2, '/')) |i| target[i..] else "/";
+            // parseuri ignores the port of an absolute request URI.
+            const end = std.mem.findScalarPos(u8, target, 2, '/') orelse target.len;
+            return .{ .path = if (end == target.len) "/" else target[end..], .host = std.mem.sliceTo(target[2..end], ':') };
         }
     }
+    return .{ .path = target };
+}
+
+fn redirectHost(req: *const Request) !Str {
+    if ((try requestUri(req)).host) |host| return host;
+    if (req.server.reader.state != .received_head) return "";
+    if (!http11(req) and connectionToken(req, "host")) return "";
+    var fields = req.iterateHeaders();
+    var host: Str = "";
+    while (fields.next()) |field| {
+        if (eq(field.name, "Host")) host = field.value;
+    }
+    return host;
+}
+
+const Redirect = struct { location: Str, body: Str };
+
+fn redirect(a: Alloc, req: *const Request, uri: Str, buf: *[Hio.size - 1]u8) !Redirect {
+    if (std.mem.findAny(u8, uri, "\r\n") != null) return error.InvalidLocation;
+    var location = Io.Writer.Allocating.init(a);
+    errdefer location.deinit();
+    // redirected.c treats any colon as a complete URI. For a relative
+    // destination, normalize only the request path and preserve the suffix.
+    const absolute = std.mem.findScalar(u8, uri, ':') != null;
+    if (!absolute) {
+        const host = try redirectHost(req);
+        if (host.len != 0) {
+            try location.writer.writeAll("http://");
+            const lower = try std.ascii.allocLowerString(a, host);
+            defer a.free(lower);
+            try hurlfmt(&location.writer, lower);
+        }
+    }
+    const start = location.writer.end;
+    if (!absolute and !std.mem.startsWith(u8, uri, "/")) {
+        const path = try diagnosticPath(a, req);
+        defer a.free(path);
+        const slash = std.mem.findScalarLast(u8, path, '/').?;
+        try hurlfmt(&location.writer, path[0 .. slash + 1]);
+    }
+    _ = try writeUrl(&location.writer, uri, location.writer.end - start);
+    var body = Io.Writer.fixed(buf);
+    try body.writeAll("<head><title>Redirection</title></head>\r\n<body><h1>Redirection</h1>\r\nYour selection can be found <a href=\"");
+    const html = finishLink(&body, location.written()[start..]);
+    return .{ .location = try location.toOwnedSlice(), .body = html };
+}
+
+// Escape literal quotes without re-encoding percent sequences from %U.
+fn finishLink(w: *Io.Writer, encoded: Str) Str {
+    var parts = std.mem.splitScalar(u8, encoded, '"');
+    while (parts.next()) |part| {
+        w.writeAll(part) catch return truncatedBody(w);
+        if (parts.peek() != null) w.writeAll("%22") catch return truncatedBody(w);
+    }
+    w.writeAll("\"> here</a>.<p></body>\r\n") catch return truncatedBody(w);
+    return w.buffered();
+}
+
+/// Emit the original response bytes on a raw stream, including the caller's
+/// status and date. Use hmoved for a 301 managed by std.http.Server.
+pub fn hredirected(out: *Io.Writer, req: *const Request, a: Alloc, stamp: u32, how: Str, uri: Str) !void {
+    if (std.mem.findAny(u8, how, "\r\n") != null) return error.InvalidStatus;
+    var buf: [Hio.size - 1]u8 = undefined;
+    const reply = try redirect(a, req, uri, &buf);
+    defer a.free(reply.location);
+    try out.print("HTTP/1.1 {s}\r\nDate: ", .{how});
+    try hdatefmt(out, stamp);
+    try out.print("\r\nServer: Plan9\r\nContent-type: text/html\r\nContent-Length: {d}\r\nLocation: {s}\r\n", .{ reply.body.len, reply.location });
+    try connectionHeader(out, req);
+    try out.writeAll("\r\n");
+    if (req.head.method != .HEAD) try out.writeAll(reply.body);
+    try out.flush();
+}
+
+pub fn hmoved(req: *Request, a: Alloc, uri: Str) !void {
+    var buf: [Hio.size - 1]u8 = undefined;
+    const reply = try redirect(a, req, uri, &buf);
+    defer a.free(reply.location);
+    try req.respond(reply.body, .{ .status = .moved_permanently, .extra_headers = &.{
+        .{ .name = "Location", .value = reply.location },
+        .{ .name = "Server", .value = "Plan9" },
+        .{ .name = "Content-Type", .value = "text/html" },
+    } });
+}
+
+// Reproduce the path used in libhttpd's diagnostics. This is a display
+// path, never a filesystem authorization check.
+fn diagnosticPath(a: Alloc, req: *const Request) !Str {
+    const target = (try requestUri(req)).path;
     const decoded = try hurlunesc(a, std.mem.sliceTo(target, '?'));
     defer a.free(decoded);
     const path = decoded[0 .. std.mem.findAny(u8, decoded, "\x60;| ") orelse decoded.len];
@@ -542,7 +640,7 @@ test "request query, Latin-1 fallback and HEAD response" {
     try std.testing.expectEqualStrings("one two", q[1].value);
     try std.testing.expect(!hcheckcontent("text/plain", "image/*, text/*; mxb=34", 40));
     try hmoved(&req, arena.allocator(), "/elsewhere");
-    try std.testing.expect(std.mem.find(u8, out.buffered(), "Location: /elsewhere") != null);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "Location: http://local/elsewhere") != null);
     try std.testing.expect(std.mem.endsWith(u8, out.buffered(), "\r\n\r\n"));
 }
 // Latin-1 spellings from src/libhttpd/escape.h
@@ -688,4 +786,62 @@ test "libhttpd method diagnostic keeps decoded quotes inside the link" {
     var buf: [Hio.size - 1]u8 = undefined;
     const body = methodBody(&buf, "POST", "/a\"b");
     try std.testing.expect(std.mem.find(u8, body, "href=\"/a%22b\"") != null);
+}
+
+test "libhttpd redirects resolve the request directory and prepend the Host only to Location" {
+    const t = std.testing;
+    var in = Io.Reader.fixed("GET /dir/../docs/page?a=b HTTP/1.1\r\nHost: ExAmPle.test:8080\r\nConnection: close\r\n\r\n");
+    var buf: [2048]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var server = Server.init(&in, &out);
+    const req = try server.receiveHead();
+    try t.expectError(error.InvalidStatus, hredirected(&out, &req, t.allocator, 0, "302\r\n", "/"));
+    try t.expectError(error.InvalidLocation, hredirected(&out, &req, t.allocator, 0, "302 Found", "a\nb"));
+    try hredirected(&out, &req, t.allocator, 0, "302 Found", "next page?x=5%&y=é");
+    try t.expectEqualStrings("HTTP/1.1 302 Found\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nServer: Plan9\r\n" ++
+        "Content-type: text/html\r\nContent-Length: 160\r\nLocation: http://example.test:8080/docs/next%20page?x=5%25&y=%e9\r\nConnection: close\r\n\r\n" ++
+        "<head><title>Redirection</title></head>\r\n<body><h1>Redirection</h1>\r\n" ++
+        "Your selection can be found <a href=\"/docs/next%20page?x=5%25&y=%e9\"> here</a>.<p></body>\r\n", out.buffered());
+}
+
+test "libhttpd HEAD redirect without Host preserves parent components in the destination" {
+    var in = Io.Reader.fixed("HEAD /folder/ HTTP/1.0\r\n\r\n");
+    var buf: [2048]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var server = Server.init(&in, &out);
+    const req = try server.receiveHead();
+    try hredirected(&out, &req, std.testing.allocator, 0, "301 Moved Permanently", "../next");
+    try std.testing.expectEqualStrings("HTTP/1.1 301 Moved Permanently\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nServer: Plan9\r\n" ++
+        "Content-type: text/html\r\nContent-Length: 145\r\nLocation: /folder/../next\r\nConnection: Keep-Alive\r\n\r\n", out.buffered());
+}
+
+test "libhttpd absolute request host overrides Host and absolute destinations bypass both" {
+    const t = std.testing;
+    var in = Io.Reader.fixed("GET http://TARGET.example:9000/base/index HTTP/1.1\r\nHost: Host.example:8080\r\n\r\n");
+    var buf: [2048]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var server = Server.init(&in, &out);
+    var req = try server.receiveHead();
+    try hredirected(&out, &req, t.allocator, 0, "301 Moved Permanently", "next");
+    try t.expect(std.mem.find(u8, out.buffered(), "Content-Length: 140\r\nLocation: http://target.example/base/next\r\n\r\n") != null);
+    out.end = 0;
+    try hmoved(&req, t.allocator, "https://Elsewhere.test/x y");
+    try t.expect(std.mem.find(u8, out.buffered(), "Location: https://Elsewhere.test/x%20y\r\n") != null);
+    try t.expect(std.mem.endsWith(u8, out.buffered(), "href=\"https://Elsewhere.test/x%20y\"> here</a>.<p></body>\r\n"));
+}
+
+test "libhttpd URL and body limits truncate separately on an escape boundary" {
+    const t = std.testing;
+    var in = Io.Reader.fixed("GET / HTTP/1.1\r\nHost: local\r\n\r\n");
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    var server = Server.init(&in, &out.writer);
+    const req = try server.receiveHead();
+    const destination: [30000]u8 = @splat('%');
+    try hredirected(&out.writer, &req, t.allocator, 0, "301 Moved Permanently", &destination);
+    const reply = std.mem.cut(u8, out.written(), "\r\n\r\n").?;
+    const location = std.mem.cut(u8, reply[0], "Location: ").?[1];
+    try t.expectEqual(65542, location.len);
+    try t.expect(std.mem.endsWith(u8, location, "%25"));
+    try t.expectEqual(32767, reply[1].len);
 }
