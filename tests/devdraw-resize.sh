@@ -954,6 +954,23 @@ void displayformats(void) {
         freefont(f);
     }
     screen->depth=depth;
+    // D and I use separate ranges pointing at the same file.
+    char *name=smprint("%s.depth",getenv("P9_TEST_FONT"));
+    Font *aged=openfont(display,name);
+    free(name);
+    if(!aged)sysfatal("agefont open: %r");
+    aged->age=9999;
+    if(stringwidth(aged,"D")!=3 || stringwidth(aged,"I")!=3 ||
+       aged->subf[0].f!=aged->subf[1].f)sysfatal("agefont setup: %r");
+    Image *cached=aged->cacheimage;
+    aged->age=65535;
+    if(stringwidth(aged,"D")!=3 || aged->age!=16385 || aged->subf[0].f ||
+       !aged->subf[1].f || aged->subf[1].age!=2501)
+        sysfatal("agefont first rollover: %r");
+    aged->age=65535;
+    if(stringwidth(aged,"DI")!=6 || aged->subf[0].f || aged->subf[1].f ||
+       aged->cacheimage!=cached)sysfatal("agefont second rollover: %r");
+    freefont(aged);
     Image *base=allocimage(display,Rect(0,0,8,8),GREY8,0,DBlack);
     Screen *stack=allocscreen(base,display->black,0);
     if(!stack || allocwindow(stack,base->r,Refbackup,DWhite)!=nil)

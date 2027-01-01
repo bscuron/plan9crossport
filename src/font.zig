@@ -62,6 +62,7 @@ const Range = struct {
     resolved: ?Str = null,
     sub: ?Subfont = null,
     shared: ?*Font.Shared = null,
+    age: u16 = 0,
 };
 pub const Font = struct {
     arena: std.heap.ArenaAllocator,
@@ -430,17 +431,37 @@ pub const Font = struct {
     }
 
     pub fn cachedGlyph(f: *Font, rune: u21, cache: *SubfontCache) !?Glyph {
+        return f.cachedGlyphAt(rune, cache, 1);
+    }
+
+    pub fn cachedGlyphAt(f: *Font, rune: u21, cache: *SubfontCache, age: u16) !?Glyph {
         cache.loaded = false;
-        return f.lookup(rune, true, cache);
+        return f.lookup(rune, true, cache, age);
+    }
+
+    // agefont releases old named subfonts independently of uploaded glyphs.
+    // Keep the resolved name so a later glyph miss reloads the same file.
+    pub fn renormalizeSubfonts(f: *Font) void {
+        for (f.ranges) |*r| {
+            const shared = r.shared orelse continue;
+            if (r.age < 10000) {
+                shared.release();
+                r.shared = null;
+                r.sub = null;
+                r.age = 0;
+            } else {
+                r.age = (r.age >> 2) + 1;
+            }
+        }
     }
 
     pub fn glyph(f: *Font, rune: u21) !?Glyph {
-        return f.lookup(rune, true, null);
+        return f.lookup(rune, true, null, 0);
     }
     pub fn glyphExact(f: *Font, rune: u21) !?Glyph {
-        return f.lookup(rune, false, null);
+        return f.lookup(rune, false, null, 0);
     }
-    fn lookup(f: *Font, rune: u21, comptime fallback: bool, cache: ?*SubfontCache) !?Glyph {
+    fn lookup(f: *Font, rune: u21, comptime fallback: bool, cache: ?*SubfontCache, age: u16) !?Glyph {
         // loadchar stops at the first matching descriptor, even when
         // its subfont is unavailable or the glyph has no advance.
         for (f.ranges) |*r| {
@@ -465,6 +486,7 @@ pub const Font = struct {
                     }
                 }
             }
+            if (cache != null and r.shared != null) r.age = age;
             const sf = &r.sub.?;
             const index = std.math.cast(usize, @as(i64, rune - r.low) + r.offset) orelse break;
             if (index + 1 >= sf.table.len / 6 or sf.table[6 * index + 5] == 0) {
@@ -479,7 +501,7 @@ pub const Font = struct {
             const baseline = std.math.cast(i32, f.ascent - @as(i64, sf.ascent) * f.scale) orelse return error.BadSubfont;
             return .{ .image = sf.bits, .rect = rect, .bearing = @as(i32, @as(i8, @bitCast(ch[4]))) * f.scale, .advance = @as(i32, ch[5]) * f.scale, .baseline = baseline, .scale = f.scale };
         }
-        if (fallback and rune != 0) return f.lookup(0, false, cache);
+        if (fallback and rune != 0) return f.lookup(0, false, cache, age);
         return null;
     }
     pub fn runeWidth(f: *Font, rune: u21) !i32 {
@@ -557,6 +579,31 @@ test "subfont lookup remembers only successfully resolved paths" {
     try t.expectEqual(0, try f.runeWidth('A'));
     try tmp.dir.writeFile(t.io, .{ .sub_path = "retry.3", .data = @embedFile("font/fixed/8x13.0000") });
     try t.expectEqual(8, try f.runeWidth('A'));
+}
+
+test "agefont drops stale subfont references without evicting a newer peer" {
+    const t = std.testing;
+    var cache = Font.SubfontCache{ .a = t.allocator };
+    defer cache.clear();
+    var f = try Font.buildFont(t.io, t.allocator, "15 13 65 65 65 latin1.9 66 66 66 latin1.9", "src/font/lucm/test.font");
+    defer f.deinit();
+    _ = try f.cachedGlyphAt('A', &cache, 9999);
+    _ = try f.cachedGlyphAt('B', &cache, 10000);
+    try t.expectEqual(2, cache.last.?.refs);
+    f.renormalizeSubfonts();
+    try t.expectEqual(1, cache.last.?.refs);
+    try t.expect(f.ranges[0].sub == null);
+    try t.expectEqual(2501, f.ranges[1].age);
+    _ = try f.cachedGlyphAt('A', &cache, 65535);
+    try t.expect(!cache.loaded);
+    f.renormalizeSubfonts();
+    try t.expectEqual(16384, f.ranges[0].age);
+    try t.expect(f.ranges[1].sub == null);
+    f.renormalizeSubfonts();
+    f.renormalizeSubfonts();
+    try t.expect(cache.last == null);
+    _ = try f.cachedGlyphAt('B', &cache, 16385);
+    try t.expect(cache.loaded);
 }
 
 test "shared named subfont survives either font closing first" {
