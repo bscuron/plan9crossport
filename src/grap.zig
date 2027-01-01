@@ -191,6 +191,7 @@ const Fault = struct {
     expanded_line: ?Str = null,
     newline_lookahead: bool = false,
     at_terminator: bool = false,
+    quoted_lookahead: bool = false,
 
     fn mark(fault: *Fault, rest: Str) void {
         if (@intFromPtr(rest.ptr) < @intFromPtr(fault.source.ptr)) return;
@@ -208,7 +209,7 @@ const Fault = struct {
         var stop = if (std.mem.findScalarLast(u8, prefix, '\n')) |i| prefix.len - i - 1 else prefix.len;
         stop = @min(line.len, stop);
         var rest = input[@min(line.len + 1, input.len)..];
-        const next = stop == line.len;
+        const next = stop == line.len and !fault.quoted_lookahead;
         const at = first + line_count + @as(usize, @intFromBool(next));
         const at_eof = next and rest.len == 0 and eof != null;
         const tail = if (next) std.mem.sliceTo(rest, '\n') else line[stop..];
@@ -257,6 +258,7 @@ const Graph = struct {
     auto: u8 = 5,
     inside: u8 = 0,
     index: usize = 0,
+    spot: Str = "\"\\(bu\"",
     frame: [4]?Str = @splat(null),
     name: Str = "Graph",
     placement: Str = "",
@@ -327,7 +329,7 @@ const Graph = struct {
         const c = try graph.optionalName(l);
         const paren = pairParen(l);
         const x = try graph.val(l);
-        _ = l.accept(",");
+        if (!l.accept(",")) return error.InvalidPoint;
         const y = try graph.val(l);
         if (paren) try l.expect(")");
         try graph.tracePoint(l.*, paren, c, x, y);
@@ -340,27 +342,64 @@ const Graph = struct {
         } else try graph.body.print("line {s} from L{s} to {s}; L{s}: Here\n", .{ desc, c.name, xy, c.name });
         if (c.marker) |mark| try graph.body.print("{s} at {s}\n", .{ mark, xy });
     }
-    fn column(values: *Lexer) !?f64 {
-        _ = values.accept(",");
-        if (values.peek().len == 0) return null;
+    fn column(values: *Lexer) !f64 {
         const negative = values.accept("-");
         if (!negative) _ = values.accept("+");
-        const v = try std.fmt.parseFloat(f64, values.take());
+        // grapl.lx accepts a trailing i and starts a new number at
+        // a second decimal point. Neither belongs to the first value.
+        const token = values.peek();
+        if (token.len == 0 or (!std.ascii.isDigit(token[0]) and token[0] != '.')) return error.InvalidRow;
+        var end: usize = 0;
+        while (end < token.len and std.ascii.isDigit(token[end])) end += 1;
+        if (end < token.len and token[end] == '.') {
+            end += 1;
+            while (end < token.len and std.ascii.isDigit(token[end])) end += 1;
+        }
+        if (end < token.len and (token[end] == 'e' or token[end] == 'E')) {
+            var exponent = end + 1;
+            if (exponent < token.len and (token[exponent] == '+' or token[exponent] == '-')) exponent += 1;
+            const first = exponent;
+            while (exponent < token.len and std.ascii.isDigit(token[exponent])) exponent += 1;
+            if (exponent > first) end = exponent;
+        }
+        const v = std.fmt.parseFloat(f64, token[0..end]) catch return error.InvalidRow;
+        const before = values.rest;
+        _ = values.take();
+        const start = before.len - values.rest.len - token.len;
+        values.rest = before[start + end ..];
+        if (std.mem.startsWith(u8, values.rest, "i")) values.rest = values.rest[1..];
         return if (negative) -v else v;
     }
-    fn row(graph: *Graph, s: Str) !void {
-        const c = try graph.lookupCoord(graph.current orelse graph.default.*);
-        var values = Lexer{ .rest = s };
-        const first = try column(&values) orelse return;
-        const second = try column(&values);
-        if (second == null) graph.index += 1;
-        const x = if (second == null) f(graph.index) else first;
-        var y = second orelse first;
+    fn row(graph: *Graph, values: *Lexer) !void {
+        // savenum warns when the 200th column is stored. Do not start
+        // the series or increment auto_x until the row has been parsed.
+        var columns: [200]f64 = undefined;
+        var n: usize = 0;
         while (true) {
+            columns[n] = try column(values);
+            n += 1;
+            if (n == columns.len) {
+                graph.fault.message = "too many numbers";
+                graph.fault.mark(values.rest);
+                graph.fault.newline_lookahead = true;
+                return error.TooManyNumbers;
+            }
+            if (values.peek().len == 0) break;
+            _ = values.accept(",");
+        }
+        const c = try graph.lookupCoord(graph.current orelse graph.default.*);
+        if (n == 1) {
+            graph.index += 1;
+            columns[1] = columns[0];
+            columns[0] = f(graph.index);
+            n = 2;
+        }
+        if (c.marker) |mark| graph.spot = mark;
+        const x = columns[0];
+        for (columns[1..n]) |y| {
             if (!std.math.isFinite(x) or !std.math.isFinite(y)) return error.InvalidNumber;
             const xy = try graph.point(c, x, y);
-            if (c.series) |desc| try graph.next(c, xy, desc) else try graph.body.print("box invis wid 0 ht 1*textht {s} at {s}\n", .{ c.marker orelse "\"\\(bu\"", xy });
-            y = try column(&values) orelse break;
+            if (c.series) |desc| try graph.next(c, xy, desc) else try graph.body.print("box invis wid 0 ht 1*textht {s} at {s}\n", .{ graph.spot, xy });
         }
     }
     fn tick(c: *Coordinate, out: *Writer, sides: u8, inward: u8, grid: bool, desc: Str, t: Tick, inside: bool, labels: u8) !void {
@@ -829,15 +868,24 @@ const Graph = struct {
                 graph.fault.message = if (err == error.DivisionByZero) "division by 0" else "mod division by 0";
                 if (eq(op, "print") and l.rest.len == 0) graph.fault.printed = graph.expr.grap_fallback;
             }
+            if (err == error.TooManyNumbers) return error.Syntax;
             if (err == error.TooManyTicks) graph.fault.message = "too many ticks (200)";
             const tick_statement = eq(op, "ticks") or eq(op, "grid");
             if (l.rest.len != 0 and (err != error.InvalidLogarithm or tick_statement)) {
-                _ = l.take();
+                const unexpected = l.take();
                 graph.fault.mark(l.rest);
-                graph.fault.newline_lookahead = err == error.InvalidStyle or err == error.InvalidCoordinate or err == error.InvalidTicks or err == error.MissingLabel;
+                if (err == error.InvalidRow or err == error.InvalidPoint) {
+                    // Quoted strings stop at the closing quote. Numbers
+                    // and identifiers read one character beyond the token.
+                    graph.fault.quoted_lookahead = string(unexpected);
+                    graph.fault.newline_lookahead = unexpected.len != 0 and std.ascii.isAlphanumeric(unexpected[0]);
+                } else {
+                    graph.fault.newline_lookahead = err == error.InvalidStyle or err == error.InvalidCoordinate or err == error.InvalidTicks or err == error.MissingLabel;
+                }
             } else if (err == error.AxisAsNumber) graph.fault.newline_lookahead = true;
             const at = graph.fault.offset;
             if (at < graph.fault.source.len and graph.fault.source[at] == ';') graph.fault.offset += 1;
+            if (err == error.InvalidPoint or err == error.InvalidRow) return error.Syntax;
             return err;
         };
     }
@@ -858,7 +906,10 @@ const Graph = struct {
             return;
         }
         if (!eq(op, "coord") and !eq(op, "draw") and !eq(op, "new")) graph.code = true;
-        if (number(op)) return graph.row(s);
+        if (number(op)) {
+            l.rest = s;
+            return graph.row(l);
+        }
         if (eq(op, "frame")) {
             while (l.peek().len != 0) {
                 if (l.accept("ht") or l.accept("height")) graph.height = try graph.val(l) else if (l.accept("wid") or l.accept("width")) graph.width = try graph.val(l) else {
@@ -942,12 +993,15 @@ const Graph = struct {
             c.marker = try graph.marker(l);
             c.series = if (style(l.peek()) != null) try graph.description(l) else null;
             if (c.marker == null) c.marker = try graph.marker(l);
+            if ((c.marker == null and c.series == null) or l.peek().len != 0) return error.InvalidRow;
         } else if (eq(op, "next")) {
             const c = try graph.optionalName(l);
-            _ = l.accept("at");
+            if (!l.accept("at")) return error.InvalidPoint;
             const xy = try graph.pair(l);
+            const desc = if (style(l.peek()) != null) try graph.description(l) else c.series orelse "";
+            if (l.peek().len != 0) return error.InvalidPoint;
             if (graph.debug) |d| try d.endStatement();
-            try graph.next(c, xy, if (style(l.peek()) != null) try graph.description(l) else c.series orelse "");
+            try graph.next(c, xy, desc);
         } else if (eq(op, "label")) return graph.axisLabel(l) else if (eq(op, "ticks") or eq(op, "grid")) return graph.ticks(l, eq(op, "grid")) else if (eq(op, "line") or eq(op, "arrow")) {
             var line_style = try graph.description(l);
             _ = l.accept("from");
