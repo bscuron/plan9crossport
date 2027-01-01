@@ -200,6 +200,12 @@ reference was plan9port at `5eb5c9fa`.
   or keyboard. Zig missed the pointer case. Direct grabs on the
   top-level window and ordinary pointer entry already left the previous
   client focused on both managers.
+* The `revert` action in `tests/rio-clients.py` covers withdrawal and
+  remapping. C retained a remapped client's position in the focus
+  history. After Delete on a third client, C returned to the second
+  client and Zig selected the first. Both now restore the second
+  client. Hiding the current client before withdrawal removes it from
+  the history. Withdrawing the only focused client clears the history.
 * RIO-20. XFixes reported an arrow of 201 visible pixels with hotspot
   (0,0) over the reference desktop and the default X cursor with 176
   visible pixels and hotspot (7,7) in the old port.

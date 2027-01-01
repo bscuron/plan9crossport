@@ -69,7 +69,7 @@ def exercise(manager, stop):
             display = env["DISPLAY"] + (".1" if stop.startswith("dual") else "")
             b = run("./probe", "500", "delete", output=open(cwd/"b", "w"), display=display)
             wa, wb = [(cwd/file).read_text().splitlines()[0] for file in ("a", "b")]
-            if stop == "history":
+            if stop in ("history", "revert"):
                 c = run("./probe", "900", output=open(cwd / "c", "w"))
                 wc = (cwd / "c").read_text().splitlines()[0]
             rio = run(manager, "-virtuals", "2")
@@ -113,7 +113,7 @@ def exercise(manager, stop):
                 s.button(1, False)
                 check(state(wa)[2] == 298, "Returning to press position canceled a real pull")
                 return
-            if stop in ("grabs", "chord", "focus", "history", "no-prior", "dual", "dual-switch"):
+            if stop in ("revert", "grabs", "chord", "focus", "history", "no-prior", "dual", "dual-switch"):
                 def focus():
                     window, revert = C.c_ulong(), C.c_int()
                     s.x.XGetInputFocus(s.display, C.byref(window), C.byref(revert))
@@ -219,6 +219,56 @@ def exercise(manager, stop):
                     order.append({wa: "A", wb: "B"}.get(focus(), "-"))
                     check(order == expected, f"Cross-screen focus sequence {order}")
                     return
+                if stop == "revert":
+                    def transition(op, window, active):
+                        w = int(window, 0)
+                        if op == "map":
+                            s.x.XMapWindow(s.display, w)
+                        elif op == "hide":
+                            s.x.XIconifyWindow(s.display, w, 0)
+                        else:
+                            s.x.XWithdrawWindow(s.display, w, 0)
+                        s.x.XSync(s.display, 0)
+                        time.sleep(.25)
+                        actual = focus()
+                        if actual not in (wa, wb, wc):
+                            actual = None
+                        check(actual == active, f"{op} {window} focus {actual}, expected {active}")
+
+                    # Withdraw the only focused client. The next focus
+                    # chain starts empty even if that client remaps.
+                    s.click(1, 600, 310)
+                    transition("withdraw", wb, None)
+                    s.click(1, 170, 310)
+                    transition("map", wb, wa)
+                    transition("hide", wa, None)
+                    # Explicitly hiding the current client skips it when
+                    # choosing a fallback, even after withdrawal and remap.
+                    transition("map", wa, wa)
+                    s.click(1, 600, 310)
+                    transition("hide", wb, wa)
+                    transition("withdraw", wb, wa)
+                    transition("map", wb, wa)
+                    transition("hide", wa, None)
+                    # Ordinary withdrawal preserves a live revert chain.
+                    transition("map", wa, wa)
+                    s.click(1, 600, 310)
+                    transition("withdraw", wb, wa)
+                    transition("map", wb, wa)
+                    transition("hide", wa, wb)
+                    # An inactive hidden client also retains its place.
+                    transition("map", wa, wa)
+                    s.click(1, 600, 310)
+                    s.click(1, 1010, 310)
+                    transition("hide", wb, wc)
+                    transition("withdraw", wb, wc)
+                    transition("map", wb, wc)
+                    menu(3)
+                    s.click(3, 1010, 310)
+                    c.wait(timeout=5)
+                    time.sleep(.25)
+                    check(focus() == wb, "Delete skipped the remapped client")
+                    return
                 if stop == "history":
                     s.click(1, 170, 310)
                     s.click(1, 600, 310)
@@ -318,6 +368,6 @@ def exercise(manager, stop):
                     p.wait(timeout=5)
 
 
-for action in sys.argv[2:] or ["grabs", "chord", "clicks", "focus", "history", "no-prior", "dual", "dual-switch", "delete", "restart", "term", "kill"]:
+for action in sys.argv[2:] or ["revert", "grabs", "chord", "clicks", "focus", "history", "no-prior", "dual", "dual-switch", "delete", "restart", "term", "kill"]:
     exercise(str(Path(sys.argv[1]).resolve()), action)
     print(action, "passed", flush=True)
