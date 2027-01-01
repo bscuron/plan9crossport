@@ -11060,6 +11060,43 @@ test "Acme Edit failed grouped reads retain prior reports and roll back tag and 
     try t.expect(!w.doc.dirty);
 }
 
+test "Acme Edit quoted addresses keep the initiating file current across grouped changes" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    var windows: [2]*Window = undefined;
+    inline for (.{ "first", "second" }, .{ "a\n", "b\n" }, 0..) |name, body, i| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = body });
+        const path = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, name });
+        defer t.allocator.free(path);
+        windows[i] = try h.create(path);
+        try windows[i].getFile(&h);
+    }
+    const first = windows[0];
+    const second = windows[1];
+    try v.editCommand(first, "{\"second$\"1g/b/s/b/B/\n\"^.[+]\\.\"1s/a/A/\n}\n\"second$\"1p\nf renamed\n\"renamed$\"1p");
+    try t.expectEqualStrings("renamed", std.fs.path.basename(try first.path()));
+    try t.expectEqualStrings("second", std.fs.path.basename(try second.path()));
+    try t.expectEqualStrings("A\n", first.doc.body.items);
+    try t.expectEqualStrings("B\n", second.doc.body.items);
+    const log = h.get(h.error_window.?).?;
+    try t.expect(std.mem.startsWith(u8, log.doc.body.items, "b\n'+. "));
+    try t.expect(std.mem.endsWith(u8, log.doc.body.items, "renamed\na\n"));
+    try second.history(&h, false);
+    try t.expectEqualStrings("first", std.fs.path.basename(try first.path()));
+    try t.expectEqualStrings("a\n", first.doc.body.items);
+    try t.expectEqualStrings("b\n", second.doc.body.items);
+    const start = log.doc.body.items.len;
+    try v.editCommand(first, "{1d\n\"first$|second$\"1d\n}");
+    try v.editCommand(first, "\"absent$\"1p");
+    try t.expectEqualStrings("Edit: too many files match \"first$|second$\"\nEdit: no file matches \"absent$\"\n", log.doc.body.items[start..]);
+    try t.expectEqualStrings("a\n", first.doc.body.items);
+    try t.expectEqualStrings("b\n", second.doc.body.items);
+}
+
 test "Acme Edit filename loop stages repeated reads in each new directory before commit" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});

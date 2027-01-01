@@ -675,12 +675,14 @@ const Editor = struct {
             try group.stage(selected);
             const old = selected.dot;
             const addr = try selected.addressFrom(&p, old, e);
-            if (!group.file_loop) menu.current = selected;
+            // Acme cmdexec changes the target of this command only.
+            // Its global curtext (the dot in a filename match) stays put.
+            if (!e.acme_edit and !group.file_loop) menu.current = selected;
             return selected.executeAt(group, p, old, depth, addr);
         }
         const addr = try e.address(&p, initial);
         if (e.owner) |menu| {
-            if (!group.file_loop) menu.current = e;
+            if (!e.acme_edit and !group.file_loop) menu.current = e;
         }
         return e.executeAt(group, p, initial, depth, addr);
     }
@@ -1293,10 +1295,16 @@ const Menu = struct {
         defer filter.deinit();
         var found: ?*Editor = null;
         for (m.files.items) |e| if (try m.matches(e, &filter)) {
-            if (found != null) return error.ManyFiles;
+            if (found != null) {
+                if (e.acme_edit) return e.acmeError("too many files match \"{s}\"", .{m.last_pattern});
+                return error.ManyFiles;
+            }
             found = e;
         };
-        const target = found orelse return error.FileSearch;
+        const target = found orelse {
+            if (m.current) |e| if (e.acme_edit) return e.acmeError("no file matches \"{s}\"", .{m.last_pattern});
+            return error.FileSearch;
+        };
         m.load(target);
         return target;
     }
