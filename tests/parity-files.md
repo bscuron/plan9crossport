@@ -575,3 +575,15 @@ nothing. A three-byte read returns `λb`, then a two-byte data read
 returns `λ`. Replace `#1,#3` with `Ω` via data. The data offset is
 4. Write bytes CE and BC separately to body. Its offset reaches 2.
 Seek to the beginning and read back `aΩλcμ` in eight bytes.
+
+### libacme window cleanup
+
+Use `newwin` and `Window.connect` with a null id against separate
+private Acme servers. Name the new window `scratch-λ`, write `aλbc`
+to body and set the address to `#1,#3`. Read the tag, open event
+and consume the first menu change. Call `winclosefiles` or
+`Window.closeFiles` twice. The next address read gives 0 and 0 and
+the body offset is zero. The body still contains `aλbc` and the tag
+again contains `scratch-λ Del Snarf Undo Put | Look`. A regular
+`del` fails because the file is modified. Force deletion of this
+disposable window with `windel(w, 1)` or `Window.del(true)`.

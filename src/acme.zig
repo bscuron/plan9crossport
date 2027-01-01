@@ -175,6 +175,9 @@ const Alloc = std.mem.Allocator;
 pub const Window = struct {
     session: @import("client.zig").Session,
     id: u32,
+    ctl_open: bool = true,
+    event_open: bool = false,
+    event_generation: usize = 0,
     offsets: [@typeInfo(File).@"enum".field_names.len]?u64 = @splat(null),
 
     pub const File = enum { addr, body, tag, data, xdata };
@@ -182,7 +185,7 @@ pub const Window = struct {
     pub const Address = struct { q0: u32, q1: u32 };
 
     pub fn connect(w: *Window, io: Io, address: Str, user: Str, id: ?u32) !void {
-        w.offsets = @splat(null);
+        w.* = .{ .session = undefined, .id = 0 };
         try w.session.connect(io, address, user, "", false);
         errdefer w.close(io);
         const c = &w.session.client;
@@ -197,12 +200,49 @@ pub const Window = struct {
         c.fid = 3;
     }
     pub fn close(w: *Window, io: Io) void {
+        w.event_open = false;
         w.session.close(io);
+    }
+    /// Like winclosefiles, release all fids without deleting the window
+    /// or disconnecting the session. Further operations reopen on demand.
+    pub fn closeFiles(w: *Window) void {
+        if (w.ctl_open) {
+            w.session.client.fid = 2;
+            w.clunk();
+            w.session.client.fid = 3;
+            w.ctl_open = false;
+        }
+        w.closeFile(.body);
+        w.closeFile(.addr);
+        w.closeFile(.tag);
+        w.closeEvents();
+        w.closeFile(.data);
+        w.closeFile(.xdata);
+    }
+    fn closeEvents(w: *Window) void {
+        if (!w.event_open) return;
+        w.session.client.fid = 4;
+        defer w.session.client.fid = 3;
+        w.clunk();
+        w.event_open = false;
+        w.event_generation +%= 1;
+    }
+    pub fn setName(w: *Window, a: Alloc, name: Str) !void {
+        const command = try std.fmt.allocPrint(a, "name {s}\n", .{name});
+        defer a.free(command);
+        try w.ctl(command);
+    }
+    pub fn del(w: *Window, sure: bool) !void {
+        try w.ctl(if (sure) "delete" else "del");
     }
     pub fn ctl(w: *Window, command: Str) !void {
         const c = &w.session.client;
         c.fid = 2;
         defer c.fid = 3;
+        if (!w.ctl_open) {
+            try w.openFile("ctl", 2);
+            w.ctl_open = true;
+        }
         try c.write(0, command);
     }
     fn clunk(w: *Window) void {
@@ -312,6 +352,53 @@ pub const Window = struct {
         try w.session.client.write(0, data);
     }
 };
+
+test "libacme closeFiles releases window fids once and reopens ctl and event" {
+    const t = std.testing;
+    const Msg = @import("ninep.zig").Message;
+    const name = "name scratch-λ\n";
+    var responses: [512]u8 = undefined;
+    var len: usize = 0;
+    for ([_]Msg{
+        .{ .kind = .Rwrite, .count = name.len },
+        .{ .kind = .Rwalk, .nwalk = 2 },
+        .{ .kind = .Ropen },
+        .{ .kind = .Rclunk },
+        .{ .kind = .Rclunk },
+        .{ .kind = .Rclunk },
+        .{ .kind = .Rwalk, .nwalk = 2 },
+        .{ .kind = .Ropen },
+        .{ .kind = .Rclunk },
+        .{ .kind = .Rwalk, .nwalk = 2 },
+        .{ .kind = .Ropen },
+        .{ .kind = .Rerror, .ename = "file dirty" },
+        .{ .kind = .Rwrite, .count = 6 },
+    }) |msg| len += (try msg.encode(responses[len..])).len;
+    var input = Io.Reader.fixed(responses[0..len]);
+    var requests = Io.Writer.Allocating.init(t.allocator);
+    defer requests.deinit();
+    var w = Window{ .id = 7, .session = undefined };
+    w.session.client = .{ .reader = &input, .writer = &requests.writer, .fid = 3, .quiet = true };
+    w.offsets[@backingInt(Window.File.body)] = 5;
+    try w.setName(t.allocator, "scratch-λ");
+    var old = try Events.open(&w);
+    w.closeFiles();
+    w.closeFiles();
+    try t.expect(!w.ctl_open and !w.event_open);
+    try t.expect(w.offsets[@backingInt(Window.File.body)] == null);
+    var current = try Events.open(&w);
+    old.close();
+    try t.expect(current.active());
+    try t.expect(try old.next() == null);
+    try t.expectError(error.Closed, old.write("MX0 0 \n"));
+    current.close();
+    try t.expectError(error.Remote, w.del(false));
+    try t.expectEqualStrings("file dirty", w.session.client.remote_error);
+    try w.del(true);
+    try t.expectEqual(0, input.bufferedLen());
+    try t.expect(std.mem.find(u8, requests.written(), name) != null);
+    try t.expect(std.mem.endsWith(u8, requests.written(), "delete"));
+}
 
 test "libacme sequential reads, seeks and split writes use independent file offsets" {
     const t = std.testing;
@@ -450,21 +537,24 @@ test "directory window omits hidden and object files and strips executable marks
 /// across reads. Keep its fid separate from ctl and transient files.
 pub const Events = struct {
     window: *Window,
+    generation: usize = 0,
     offset: u64 = 0,
     data: [16384]u8 = undefined,
     len: usize = 0,
     pub fn open(window: *Window) !Events {
+        if (window.event_open) return error.AlreadyOpen;
         const c = &window.session.client;
         c.fid = 4;
         defer c.fid = 3;
         try window.openFile("event", 2);
-        return .{ .window = window };
+        window.event_open = true;
+        return .{ .window = window, .generation = window.event_generation };
+    }
+    fn active(ev: *const Events) bool {
+        return ev.window.event_open and ev.generation == ev.window.event_generation;
     }
     pub fn close(ev: *Events) void {
-        const c = &ev.window.session.client;
-        c.fid = 4;
-        defer c.fid = 3;
-        ev.window.clunk();
+        if (ev.active()) ev.window.closeEvents();
     }
     fn pop(ev: *Events) !?Event {
         var input = Io.Reader.fixed(ev.data[0..ev.len]);
@@ -477,6 +567,7 @@ pub const Events = struct {
         return event;
     }
     pub fn next(ev: *Events) !?Event {
+        if (!ev.active()) return null;
         const c = &ev.window.session.client;
         c.fid = 4;
         defer c.fid = 3;
@@ -497,6 +588,7 @@ pub const Events = struct {
         try ev.write(out.buffered());
     }
     pub fn write(ev: *Events, bytes: Str) !void {
+        if (!ev.active()) return error.Closed;
         const c = &ev.window.session.client;
         c.fid = 4;
         defer c.fid = 3;
