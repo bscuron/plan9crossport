@@ -864,33 +864,28 @@ fn debugFile(m: *const Machine, out: *Io.Writer) !void {
     try out.writeAll("};\n");
 }
 
-fn debugRuntime(g: *const Grammar, options: Options, out: *Io.Writer) !void {
-    const level = options.debug orelse return out.writeAll("#define YYTRACE(level,...) ((void)0)\n");
-    try out.print("#define\tyydebug\t{s}\n#include \"{s}.debug\"\n", .{ level, std.fs.path.basename(options.stem) });
+fn debugRuntime(options: Options, out: *Io.Writer) !void {
+    if (options.debug) |level| {
+        try out.print("#define\tyydebug\t{s}\n#include \"{s}.debug\"\n", .{ level, std.fs.path.basename(options.stem) });
+    } else {
+        try out.writeAll("#define yydebug 0\nstatic const char *yytoknames[1], *yystates[1];\n");
+    }
     if (options.stdio) {
         try out.writeAll("#define YYTRACE(level,...) do { if(yydebug >= (level)) printf(__VA_ARGS__); } while(0)\n#define YYDISCARD 1\n#define YYFMT(buf,fmt,val) snprintf(buf,sizeof(buf),fmt,val)\n#define YYHEX \"%.4lX\"\n");
     } else {
         try out.writeAll("extern int fprint(int, char*, ...);\nextern int sprint(char*, char*, ...);\n#define YYTRACE(level,...) do { if(yydebug >= (level)) fprint(2,__VA_ARGS__); } while(0)\n#define YYDISCARD 2\n#define YYFMT sprint\n#define YYHEX \"%.4lux\"\n");
     }
-    try out.writeAll("static const int yydebugtok[]={0,1,2,");
-    var index: usize = 3;
-    for (g.symbols.items[3..]) |sym| {
-        if (sym.code == null) try out.writeAll("2,") else {
-            try out.print("{d},", .{index});
-            index += 1;
-        }
-    }
     try out.writeAll(
-        \\};
-        \\static const char *yytokname(int token) {
-        \\    int id;
-        \\    if(token<0) return "<-1>";
-        \\    id=yytranslate(token);
-        \\    return yytoknames[id<0 ? 2 : yydebugtok[id]];
-        \\}
-        \\static const char *yystatname(int state) {
+        \\static inline const char *yytokname(int token) {
         \\    static char fallback[24];
-        \\    if(yystates[state]) return yystates[state];
+        \\    if(token>0 && token<=(int)(sizeof yytoknames/sizeof yytoknames[0]) && yytoknames[token-1])
+        \\        return yytoknames[token-1];
+        \\    YYFMT(fallback,"<%d>",token);
+        \\    return fallback;
+        \\}
+        \\static inline const char *yystatname(int state) {
+        \\    static char fallback[24];
+        \\    if(state>=0 && state<(int)(sizeof yystates/sizeof yystates[0]) && yystates[state]) return yystates[state];
         \\    YYFMT(fallback,"<%d>\n",state);
         \\    return fallback;
         \\}
@@ -923,12 +918,25 @@ fn translation(g: *const Grammar, w: *Io.Writer, warnings: *Io.Writer) !void {
             }
         }
     }
-    try w.print("static int yytranslate(int t) {{\nif(t<=0) return {d};\nswitch(t){{\n", .{codes.get(0) orelse 0});
+    // yychar is visible to grammar actions. Yacc numbers only terminals,
+    // starting with $end, error and $unk. Table columns also include
+    // nonterminals, so keep the column mapping separate.
+    const numbers = try g.a.alloc(usize, g.symbols.items.len);
+    @memcpy(numbers[0..3], &[_]usize{ 1, 2, 3 });
+    var next: usize = 4;
+    try w.writeAll("static const int yycolumn[]={-1,0,1,-1,");
+    for (g.symbols.items[3..], 3..) |sym, id| {
+        if (sym.code == null) continue;
+        numbers[id] = next;
+        next += 1;
+        try w.print("{d},", .{id});
+    }
+    try w.print("}};\nstatic int yytranslate(long t) {{\nif(t<=0) return {d};\nswitch(t){{\n", .{numbers[codes.get(0) orelse 0]});
     for (g.symbols.items[1..], 1..) |sym, id| if (sym.code) |code| {
         const entry = try codes.getOrPutValue(g.a, code, id);
-        if (entry.value_ptr.* == id) try w.print("case {d}: return {d};\n", .{ code, id });
+        if (entry.value_ptr.* == id) try w.print("case {d}: return {d};\n", .{ code, numbers[id] });
     };
-    try w.writeAll("default: return -1;\n}\n}\n");
+    try w.print("default: return {d};\n}}\n}}\n", .{numbers[codes.get(0xe001).?]});
 }
 
 fn generate(m: *const Machine, options: Options, filename: Str, w: *Io.Writer, warnings: *Io.Writer) !void {
@@ -974,7 +982,7 @@ fn generate(m: *const Machine, options: Options, filename: Str, w: *Io.Writer, w
     for (g.rules.items) |r| try w.print("{d},", .{r.lhs});
     try w.writeAll("};\n");
     try translation(g, w, warnings);
-    try debugRuntime(g, options, w);
+    try debugRuntime(options, w);
     if (options.argument) try w.writeAll("#define yylval yyarg->yylval\n#define yyval yyarg->yyval\n#define yyerrflag yyarg->yyerrflag\n#define yynerrs yyarg->yynerrs\n#define YYLEX() yylex(yyarg)\nint yyparse(struct Yyarg *yyarg)\n") else try w.writeAll("#define YYLEX() yylex()\nint yyparse(void)\n");
     try w.writeAll(parser_start);
     try w.writeAll("switch(yyrule) {\n");
@@ -995,7 +1003,8 @@ const parser_start =
     \\#define yyerrok (yyerrflag=0)
     \\    int yystack[YYMAXDEPTH]={0};
     \\    YYSTYPE yyvalues[YYMAXDEPTH]={0};
-    \\    int yytop=0, yychar=-1, yycode, yyact, yyrule;
+    \\    int yytop=0, yycode, yyact, yyrule;
+    \\    long yychar=-1;
     \\#ifndef YYARG
     \\    YYSTYPE yyoldval=yyval, yyoldlval=yylval;
     \\    int yyolderrs=yynerrs, yyoldflag=yyerrflag;
@@ -1008,11 +1017,11 @@ const parser_start =
     \\        yyact=yydefault[yystack[yytop]];
     \\        if(yylookahead[yystack[yytop]]) {
     \\            if(yychar<0) {
-    \\                yychar=YYLEX();
-    \\                YYTRACE(3,"lex " YYHEX " %s\n",(unsigned long)yychar,yytokname(yychar<=0 ? 0 : yychar));
-    \\                if(yychar<0) yychar=0;
+    \\                long raw=YYLEX();
+    \\                yychar=yytranslate(raw);
+    \\                YYTRACE(3,"lex " YYHEX " %s\n",(unsigned long)raw,yytokname(yychar));
     \\            }
-    \\            yycode=yytranslate(yychar);
+    \\            yycode=yychar<(long)(sizeof yycolumn/sizeof yycolumn[0]) ? yycolumn[yychar] : -1;
     \\            if(yycode>=0) yyact=yytable[yystack[yytop]][yycode];
     \\        }
     \\        if(yyact==2147483647) goto yysuccess;
@@ -1032,7 +1041,7 @@ const parser_start =
     \\            }
     \\            if(yyerrflag==3) {
     \\                YYTRACE(YYDISCARD,"error recovery discards %s\n",yytokname(yychar));
-    \\                if(yychar<=0) goto yyfailed;
+    \\                if(yychar==YYEOFCODE) goto yyfailed;
     \\                yychar=-1;
     \\                goto yynewstate;
     \\            }
