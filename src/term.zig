@@ -711,10 +711,8 @@ const Grid = struct {
             t.back_lines = step;
             return;
         }
-        // wkeyctl asks frcharofpt for the left edge of the target row.
-        // The frame ends after its last visible rune, even on a partial row.
-        const row = g.first + @min(step, g.rows);
-        t.origin = if (row < g.lines.items.len) g.lines.items[row] else t.len();
+        // frcharofpt cannot advance beyond the visible frame.
+        t.top +|= @min(step, g.rows);
     }
     fn jump(g: *Grid, t: *Text, home: bool) void {
         const lines = g.lines.items;
@@ -729,7 +727,11 @@ const Grid = struct {
         if (t.origin != null or t.back_lines != null or t.top != g.first or t.show != null) t.keep_thumb = false;
         // wresize keeps the first visible rune, even partway through
         // a wrapped line. Account for scrollback removed since the last frame.
-        var origin = if (t.top < g.lines.items.len) g.lines.items[t.top] -| t.dropped else 0;
+        // Down, PageDown and wheel motion use frcharofpt at the target
+        // row. Below a partial last line that returns the end of the text.
+        var origin = if (t.top < g.lines.items.len)
+            g.lines.items[t.top] -| t.dropped
+        else if (t.top != 0) t.len() else 0;
         if (t.origin) |at| {
             origin = at;
             t.origin = null;
@@ -1354,8 +1356,9 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     dirty = true;
                     continue;
                 }
+                if (dirty and editing and (k == 0xf00d or k == 0xf018 or k == 0x80 or k == 0xf013))
+                    try grid.layout(&text);
                 if (editing and (k == 0xf00d or k == 0xf018)) {
-                    if (dirty) try grid.layout(&text);
                     grid.jump(&text, k == 0xf00d);
                 } else if (editing and (k == 6 or k == 0xf014)) {
                     editor.complete(&text, .cwd()) catch {};
@@ -2172,17 +2175,19 @@ test "9term counts logical lines upwards and frame rows downwards" {
     try t.expectEqual(text.len() - 256, text.nextLine(text.len() - 512));
 }
 
+const NavigationSession = struct {
+    fn send(_: @This(), _: Str) !void {
+        return error.UnexpectedInput;
+    }
+    fn cooked(_: @This()) bool {
+        return true;
+    }
+};
+
 test "9term arrow and page keys round down in one and two row frames" {
     const t = std.testing;
     const key = @import("keyboard.zig");
-    const session = struct {
-        fn send(_: @This(), _: Str) !void {
-            return error.UnexpectedInput;
-        }
-        fn cooked(_: @This()) bool {
-            return true;
-        }
-    }{};
+    const session = NavigationSession{};
     var text = Text{ .a = t.allocator };
     defer text.deinit();
     try text.receive("line1\nline2\nline3\nline4\nline5\nline6\n");
@@ -2201,6 +2206,23 @@ test "9term arrow and page keys round down in one and two row frames" {
         try text.key(session, k, true, grid.rows);
         try grid.layout(&text);
         try t.expectEqual(6, text.visible_start);
+    }
+}
+
+test "9term Down and PageDown reach the end of a partial last line" {
+    const t = std.testing;
+    const key = @import("keyboard.zig");
+    const session = NavigationSession{};
+    var text = Text{ .a = t.allocator };
+    defer text.deinit();
+    try text.receive("\ntail");
+    var grid = Grid{ .a = t.allocator, .rows = 3, .cols = 10, .tab = 4, .cw = 8, .lh = 15 };
+    defer grid.lines.deinit(t.allocator);
+    try grid.layout(&text);
+    for ([_]u32{ key.Kdown, key.Kdown, key.Kpgup, key.Kpgdown }, [_]usize{ 1, 5, 0, 5 }) |k, expected| {
+        try text.key(session, k, true, grid.rows);
+        try grid.layout(&text);
+        try t.expectEqual(expected, text.visible_start);
     }
 }
 
