@@ -538,3 +538,25 @@ then search for `/λ/`. The endpoints are 1 and 2. Read `λ` through
 `xdata`. The next `/λ/` fails and the endpoints remain 2 and 2.
 Close the C client's files with `winclosefiles` or release the Zig
 address handle with `closeAddr`. A fresh address read returns 0 and 0.
+
+### libacme interpreted event and reply
+
+Feed the following records to plan9port's `winreadevent` and the Zig
+`Event.read` followed by `interpret`. In the private C fixture use
+`Win.bufp` and `Win.nbuf` for input and capture the event write.
+Include a trailing space after the first record's final zero.
+
+```text
+MX3 3 10 0
+Mx1 6 1 5 a λ'b
+MA0 2 0 2 λδ
+ML0 4 0 4 x:#0
+ML2 3 2 1 λ
+ML0 3 5 3 xyλ
+```
+
+The empty click uses the second record with flags 10, original range
+3 to 3, five runes and six bytes. The C event formatter and Zig
+`{f}` produce `Mx 1 6 10 5 'a λ''b'`. The reply is `Mx1 6 \n`.
+The explicit selection consumes its expansion but formats as
+`ML 2 3 2 1 λ` and replies with `ML2 3 \n`.
