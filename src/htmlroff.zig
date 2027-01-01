@@ -20,6 +20,7 @@ pub const default_font =
     \\.if \n(.f==4 .ihtml f1 <b><i>
     \\.if \n(.f==5 .ihtml f1 <tt>
     \\.if \n(.f==6 .ihtml f1 <tt><i>
+    \\..
     \\
 ;
 
@@ -88,6 +89,9 @@ pub const Renderer = struct {
     continued: bool = false,
     input_depth: u8 = 0,
     at_eof: bool = false,
+    dot: Str = ".",
+    tick: Str = "'",
+    escape: Str = "\\",
     output_trap: ?Str = null,
     requests: std.StringHashMapUnmanaged(Str) = .empty,
     tags: std.ArrayList(Tag) = .empty,
@@ -114,7 +118,7 @@ pub const Renderer = struct {
             }
             rune = r.map.?.special(name);
         }
-        if (rune == 0xfffd) std.debug.print("htmlroff: {s}:{d}: unknown char \\({s}\n", .{ r.source.path, r.source.line, name });
+        if (rune == 0xfffd) std.debug.print("htmlroff: {s}:{d}: unknown char {s}({s}\n", .{ r.source.path, r.source.line, r.escape, name });
         return rune;
     }
 
@@ -313,7 +317,7 @@ pub const Renderer = struct {
         const valid = digit >= '0' and digit <= '9';
         if (!relative and !valid) {
             const bad = if (first) |c| s.*[0..c.width] else "\n";
-            std.debug.print("htmlroff: {s}:{d}: bad size \\s{s}\n", .{ r.source.path, r.source.line +| @as(i64, @intFromBool(first == null)), bad });
+            std.debug.print("htmlroff: {s}:{d}: bad size {s}s{s}\n", .{ r.source.path, r.source.line +| @as(i64, @intFromBool(first == null)), r.escape, bad });
             return false;
         }
         if (first) |c| s.* = s.*[c.width..];
@@ -328,7 +332,7 @@ pub const Renderer = struct {
             n = n * 10 + next - '0';
         }
         if (malformed) {
-            std.debug.print("htmlroff: {s}:{d}: bad size \\s{s}{s}\n", .{ r.source.path, r.source.line +| @as(i64, @intFromBool(joined)), start[0 .. start.len - s.len], if (joined) "\n" else "" });
+            std.debug.print("htmlroff: {s}:{d}: bad size {s}s{s}{s}\n", .{ r.source.path, r.source.line +| @as(i64, @intFromBool(joined)), r.escape, start[0 .. start.len - s.len], if (joined) "\n" else "" });
         } else {
             if (relative) n = f.style.size +| (if (start[0] == '-') -n else n);
             try r.pointSize(f, n);
@@ -342,8 +346,8 @@ pub const Renderer = struct {
         return false;
     }
     fn fontArgument(r: *Renderer, f: anytype, c: u8, s: *Str) !bool {
-        if (!std.mem.startsWith(u8, s.*, "\\n")) return r.fontEscape(f, c, s);
-        s.* = s.*[2..];
+        if (!std.mem.startsWith(u8, s.*, r.escape) or s.len <= r.escape.len or s.*[r.escape.len] != 'n') return r.fontEscape(f, c, s);
+        s.* = s.*[r.escape.len + 1 ..];
         const key = takeName(s);
         const value = r.fontRegister(f, key) orelse return false;
         const reg = f.regs.get(key) orelse @import("troff/register.zig"){};
@@ -392,14 +396,26 @@ pub const Renderer = struct {
         if (eq(cmd, "de") or eq(cmd, "am") or eq(cmd, "ig")) return if (eq(label, "am") or eq(label, "ig")) label else "de";
         return cmd;
     }
+    pub fn controlWidth(r: *const Renderer, input: Str) usize {
+        if (std.mem.startsWith(u8, input, r.dot)) return r.dot.len;
+        if (std.mem.startsWith(u8, input, r.tick)) return r.tick.len;
+        return 0;
+    }
     fn warn(r: *Renderer, msg: Str, cmd: Str) void {
-        if (r.at_eof) return std.debug.print("htmlroff: <no input>: {s} .{s}\n", .{ msg, cmd });
-        std.debug.print("htmlroff: {s}:{d}: {s} .{s}\n", .{ r.source.path, r.source.line +| 1, msg, cmd });
+        if (r.at_eof) return std.debug.print("htmlroff: <no input>: {s} {s}{s}\n", .{ msg, r.dot, cmd });
+        std.debug.print("htmlroff: {s}:{d}: {s} {s}{s}\n", .{ r.source.path, r.source.line +| 1, msg, r.dot, cmd });
     }
     // htmlroff/t3.c through t6.c use different default units and
     // break rules from the typesetter, including signed indents.
     pub fn layout(r: *Renderer, f: anytype, cmd: Str, label: Str, arg: Str, rest: Str) !bool {
-        if (eq(cmd, "ft")) {
+        if (eq(cmd, "cc") or eq(cmd, "c2") or eq(cmd, "ec")) {
+            const default: Str = if (eq(cmd, "cc")) "." else if (eq(cmd, "c2")) "'" else "\\";
+            const first = if (utf.decode(arg)) |c| arg[0..c.width] else default;
+            if (eq(cmd, "cc")) r.dot = first else if (eq(cmd, "c2")) r.tick = first else r.escape = first;
+        } else if (eq(cmd, "eo")) {
+            if (arg.len != 0) r.warn("too many arguments for", label);
+            r.escape = "";
+        } else if (eq(cmd, "ft")) {
             try r.selectFont(f, arg, r.source.line +| 1);
         } else if (eq(cmd, "fp")) {
             if (rest.len == 0) {
@@ -619,21 +635,61 @@ pub const Renderer = struct {
         return .{ .bytes = bytes[0..len], .count = count };
     }
 
+    pub fn deviceLength(s: Str) ?usize {
+        const first = utf.decode(s) orelse return null;
+        const end = std.mem.find(u8, s[first.width..], s[0..first.width]) orelse return null;
+        return first.width + end + first.width;
+    }
     pub fn text(r: *Renderer, f: anytype, line: Str, lines: anytype, physical: bool) !void {
         r.line_started = r.continued;
         r.continued = false;
         var s = line;
         while (s.len > 0) {
-            if (s[0] == '\\' and s.len == 1 and lines.index != null) {
+            const escape = r.escape;
+            const escaped = escape.len != 0 and std.mem.startsWith(u8, s, escape);
+            if (escaped and s.len == r.escape.len and lines.index != null) {
                 if (physical) r.source.line +|= 1;
                 s = try f.expandLine(lines.next().?, 0, false, true);
                 if (s.len == 0 and lines.index == null) return;
                 continue;
             }
-            if (s[0] == '\\' and s.len >= 2) {
-                const c = s[1];
-                s = s[2..];
+            if (escaped) {
+                s = s[r.escape.len..];
+                const next = utf.decode(s) orelse return;
+                s = s[next.width..];
+                if (next.value > 127) {
+                    try r.style(f);
+                    try r.put(next.value);
+                    continue;
+                }
+                const c: u8 = @intCast(next.value);
                 switch (c) {
+                    '!' => {
+                        var copied = try f.expandLine(std.mem.trimStart(u8, s, " \t"), 0, true, false);
+                        while (utf.decode(copied)) |rune| {
+                            copied = copied[rune.width..];
+                            if (rune.value == 39 or rune.value == 96 or rune.value == ' ') {
+                                try r.literal(rune.value, f.fill);
+                            } else try r.put(rune.value);
+                        }
+                        try r.out.writeByte('\n');
+                        r.continued = r.line_started;
+                        return;
+                    },
+                    'X' => {
+                        if (deviceLength(s)) |n| {
+                            s = s[n..];
+                            continue;
+                        }
+                        if (lines.index == null) {
+                            std.debug.print("htmlroff: <no input>: eof in {s}X'...'\n", .{escape});
+                        } else {
+                            std.debug.print("htmlroff: {s}:{d}: newline in {s}X'...'\n", .{ r.source.path, r.source.line +| 1, escape });
+                            try r.out.writeByte('\n');
+                            r.continued = r.line_started;
+                        }
+                        return;
+                    },
                     'f', 's' => {
                         if (c == 'f' and s.len > 0 and s[0] == '[') {
                             var bytes: [99 * 4]u8 = undefined;
@@ -652,7 +708,7 @@ pub const Renderer = struct {
                             try reg.write(r.out, value);
                         }
                     },
-                    'C' => std.debug.print("htmlroff: {s}:{d}: ignoring \\C\n", .{ r.source.path, r.source.line }),
+                    'C' => std.debug.print("htmlroff: {s}:{d}: ignoring {s}C\n", .{ r.source.path, r.source.line, r.escape }),
                     '&', '%' => try r.open(f),
                     '|', '^' => continue,
                     ' ' => {
@@ -683,7 +739,7 @@ pub const Renderer = struct {
                         var bytes: [1023 * 4]u8 = undefined;
                         const arg = try r.delimited(f, &s, lines, physical, &bytes, 39);
                         if (arg.malformed and (c == 'N' or c == 'w')) {
-                            const msg = if (c == 'N') "malformed \\N'...'" else "no arg for \\w";
+                            const msg = if (c == 'N') try std.fmt.allocPrint(r.a, "malformed {s}N'...'", .{r.escape}) else "no arg for \\w";
                             if (arg.eof) {
                                 std.debug.print("htmlroff: <no input>: {s}\n", .{msg});
                             } else {
@@ -710,7 +766,7 @@ pub const Renderer = struct {
                         var n: usize = 0;
                         for (0..2) |_| {
                             const rune = utf.decode(s[n..]) orelse {
-                                std.debug.print("htmlroff: {s}:{d}: malformed \\(xx\n", .{ r.source.path, r.source.line +| 1 });
+                                std.debug.print("htmlroff: {s}:{d}: malformed {s}(xx\n", .{ r.source.path, r.source.line +| 1, r.escape });
                                 return;
                             };
                             n += rune.width;
@@ -734,7 +790,7 @@ pub const Renderer = struct {
                     },
                     else => {
                         try r.style(f);
-                        try r.put(if (c == 'e') '\\' else c);
+                        try r.put(if (c == 'e' or c == '\\') utf.decode(escape).?.value else c);
                     },
                 }
                 continue;

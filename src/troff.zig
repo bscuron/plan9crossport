@@ -486,34 +486,55 @@ const Formatter = struct {
     fn expand(f: *Formatter, input: Str, depth: u8, copy: bool) !Str {
         return f.expandLine(input, depth, copy, false);
     }
+    fn controlWidth(f: *Formatter, input: Str) usize {
+        if (f.html) |*html| return html.controlWidth(input);
+        return @intFromBool(input.len != 0 and (input[0] == '.' or input[0] == 39));
+    }
     pub fn expandLine(f: *Formatter, input: Str, depth: u8, copy: bool, html_text: bool) !Str {
         if (depth > 32) return error.StringRecursion;
-        const markup = f.html != null and depth == 0 and input.len > 1 and (input[0] == '.' or input[0] == 39) and blk: {
-            var rest = input[1..];
+        const control = f.controlWidth(input);
+        const markup = f.html != null and depth == 0 and control != 0 and blk: {
+            var rest = input[control..];
             const request_name = f.html.?.resolve(takeWord(&rest));
             break :blk eq(request_name, "html") or eq(request_name, "ihtml");
         };
-        if (std.mem.findScalar(u8, input, '\\') == null) return input;
+        const escape: Str = if (f.html) |*html| html.escape else "\\";
+        if (escape.len == 0 or std.mem.find(u8, input, escape) == null) return input;
         var s = input;
         var result = Io.Writer.Allocating.init(f.d.a);
         const w = &result.writer;
         while (s.len > 0) {
             if (result.written().len > 1024 * 1024) return error.ExpansionTooLarge;
-            if (s[0] != '\\' or s.len < 2) {
+            if (s.len <= escape.len or !starts(s, escape)) {
                 try w.writeByte(s[0]);
                 s = s[1..];
                 continue;
             }
-            const c = s[1];
-            s = s[2..];
+            const c = s[escape.len];
+            s = s[escape.len + 1 ..];
             if (markup and c != 'n' and c != '*' and c != '$') {
                 try w.writeByte(c);
+                continue;
+            }
+            if (html_text and (c == '!' or c == 'X')) {
+                // Transparent input uses copy mode. Device controls skip
+                // all input up to their delimiter without expanding it.
+                try w.writeAll(escape);
+                try w.writeByte(c);
+                const n = if (c == '!') s.len else @import("htmlroff.zig").Renderer.deviceLength(s) orelse s.len;
+                try w.writeAll(s[0..n]);
+                s = s[n..];
+                continue;
+            }
+            if (f.html != null and copy and (c == 'a' or c == 't')) {
+                try w.writeByte(if (c == 'a') 7 else '\t');
                 continue;
             }
             // getqarg and bracketed names consume raw runes, before
             // register or string expansion. The renderer handles newlines.
             if (html_text and (c == 'w' or c == 'N' or c == 'h' or c == 'v' or c == 'f')) {
-                try w.writeAll(&.{ '\\', c });
+                try w.writeAll(escape);
+                try w.writeByte(c);
                 const bracket = c == 'f';
                 if (s.len != 0 and s[0] == (if (bracket) @as(u8, '[') else 39)) {
                     const n = if (std.mem.findScalar(u8, s[1..], if (bracket) ']' else 39)) |end| end + 2 else s.len;
@@ -526,7 +547,8 @@ const Formatter = struct {
                 '"' => break,
                 'w' => {
                     if (copy or s.len == 0) {
-                        try w.writeAll("\\w");
+                        try w.writeAll(escape);
+                        try w.writeByte('w');
                         continue;
                     }
                     const stop = std.mem.findScalar(u8, s[1..], s[0]) orelse break;
@@ -544,7 +566,8 @@ const Formatter = struct {
                     const key = if (f.html != null) @import("htmlroff.zig").Renderer.takeName(&s) else name(&s);
                     if (key.len == 0) continue;
                     if (html_text and f.html.?.fontRegister(f, key) != null) {
-                        try w.writeAll("\\n");
+                        try w.writeAll(escape);
+                        try w.writeByte('n');
                         try w.writeAll(before[0 .. before.len - s.len]);
                         continue;
                     }
@@ -583,8 +606,14 @@ const Formatter = struct {
                     s = s[1..];
                     if (i != 0 and i <= f.params.len) try w.writeAll(f.params[i - 1]);
                 },
-                '\\' => try w.writeAll(if (copy) "\\" else "\\\\"),
-                else => try w.writeAll(&.{ '\\', c }),
+                '\\' => {
+                    try w.writeAll(escape);
+                    if (!copy) try w.writeByte(c);
+                },
+                else => {
+                    try w.writeAll(escape);
+                    try w.writeByte(c);
+                },
             }
         }
         return result.written();
@@ -1199,7 +1228,7 @@ const Formatter = struct {
         try f.output(glyphs.items, 0, f.spacing);
     }
     fn request(f: *Formatter, line_input: Str, depth: u8) anyerror!void {
-        var line_text = line_input[1..];
+        var line_text = line_input[f.controlWidth(line_input)..];
         const label = if (f.html == null and starts(line_text, "ti") and line_text.len > 2 and std.ascii.isDigit(line_text[2])) blk: {
             line_text = line_text[2..];
             break :blk "ti";
@@ -1549,8 +1578,9 @@ const Formatter = struct {
                     continue;
                 }
             }
-            if (starts(raw, ".\\\"") or (f.html == null and starts(raw, "\\\""))) continue;
-            var rest = if (raw.len != 0 and (raw[0] == '.' or raw[0] == 39)) raw[1..] else "";
+            const control = f.controlWidth(raw);
+            if ((control != 0 and starts(raw[control..], "\\\"")) or (f.html == null and starts(raw, "\\\""))) continue;
+            var rest = if (control != 0) raw[control..] else "";
             const label = takeWord(&rest);
             const cmd = if (f.html) |*html| html.resolve(label) else label;
             const defining = if (f.html != null)
@@ -1580,7 +1610,7 @@ const Formatter = struct {
                 }
                 continue;
             }
-            if (raw.len == 0 or (raw[0] != '.' and raw[0] != 39)) try f.pageStart();
+            if (control == 0) try f.pageStart();
             // Expand only the test before selecting a conditional branch.
             // Register increments in a skipped body must have no effect.
             if ((f.html != null or (raw.len > 1 and raw[1] != ' ' and raw[1] != '\t')) and
@@ -1589,7 +1619,7 @@ const Formatter = struct {
                 try f.request(raw, depth);
                 continue;
             }
-            const html_text = f.html != null and raw.len > 0 and raw[0] != '.' and raw[0] != 39;
+            const html_text = f.html != null and raw.len > 0 and control == 0;
             const copy = if (f.html != null) eq(cmd, "ds") or eq(cmd, "as") else starts(raw, ".ds ") or starts(raw, ".as ");
             const expanded = try f.expandLine(raw, 0, copy, html_text);
             if (f.html != null and std.mem.findScalar(u8, expanded, '\n') != null) {
@@ -1600,16 +1630,16 @@ const Formatter = struct {
                     source.?.line +|= 1;
                 };
                 try f.process(inserted, depth + 1);
-            } else if (expanded.len > 0 and (expanded[0] == '.' or expanded[0] == '\'')) {
+            } else if (f.controlWidth(expanded) != 0) {
                 if (f.html != null) {
-                    var args = expanded[1..];
+                    var args = expanded[f.controlWidth(expanded)..];
                     const called = takeWord(&args);
                     const macro = if (f.html.?.requests.contains(called)) null else f.macros.get(called);
                     if (macro) |body| {
                         // .ds adds no newline. A trailing request reads its
                         // arguments through the next input record.
                         const tail = if (std.mem.findScalarLast(u8, body, '\n')) |i| body[i + 1 ..] else body;
-                        if (tail.len > 0 and (tail[0] == '.' or tail[0] == 39)) {
+                        if (f.controlWidth(tail) != 0) {
                             const next = lines.next() orelse "";
                             const end: Str = if (lines.index != null) "\n" else "";
                             const joined = try std.mem.concat(f.d.a, u8, &.{ body, next, end });
@@ -1869,6 +1899,7 @@ pub fn htmlRun(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, pr
     for (args) |path| try f.file(path, 0);
     if (args.len == 0 or stdin) try f.file("-", 0);
     f.stopped = false;
+    f.html.?.dot = ".";
     f.html.?.at_eof = true;
     f.html.?.continued = false;
     if (f.macros.get("eof")) |body| try f.invoke(body, "", 0);
