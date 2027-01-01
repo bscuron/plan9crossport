@@ -116,7 +116,7 @@ fn tokenBody(out: *Writer, tok: html.Item, attrs: []const html.Attributes.Entry)
     try out.writeByte('>');
 }
 
-pub fn traceToken(out: *Writer, state: u32, arena: std.mem.Allocator, input: html.Item, terminated: bool) !void {
+pub fn traceToken(out: *Writer, state: ?u32, offset: ?usize, arena: std.mem.Allocator, input: html.Item, terminated: bool) !void {
     var tok = input;
     if (tok.kind == .text) tok.text = try tok.decodeText(arena, terminated);
     var attrs: std.ArrayList(html.Attributes.Entry) = .empty;
@@ -124,8 +124,10 @@ pub fn traceToken(out: *Writer, state: u32, arena: std.mem.Allocator, input: htm
     while (iter.next()) |attr| try attrs.append(arena, attr);
     var buf: [1998]u8 = undefined; // %T uses the same buffer limit as %I
     var bounded = Writer.fixed(&buf);
+    if (offset) |start| try bounded.print("[{d}]", .{start});
     tokenBody(&bounded, tok, attrs.items) catch trimPartialRune(&bounded);
-    try out.print("build: curstate {x}, token {s}\n", .{ state, bounded.buffered() });
+    if (state) |bits| try out.print("build: curstate {x}, token ", .{bits}) else try out.writeAll("lex: got token ");
+    try out.print("{s}\n", .{bounded.buffered()});
 }
 
 fn printItem(out: *Writer, item: *const h.Item) Writer.Error!void {
