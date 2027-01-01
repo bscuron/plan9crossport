@@ -281,10 +281,8 @@ pub fn backup(io: Io, a: Alloc, env: *const Env, argv: Args, out: *Io.Writer) !u
     const root = vt.Root{ .name = args[0], .kind = kind, .blocksize = bs, .prev = prev, .link = try c.write(vt.dir_type, &try entry.pack()) };
     const result = try c.write(vt.root_type, &try root.pack());
     try c.sync();
-    const windows = @import("builtin").os.tag == .windows;
-    var hostbuf: [if (windows) 0 else std.posix.HOST_NAME_MAX]u8 = undefined;
-    const hostname: Str = if (windows) env.get("COMPUTERNAME") orelse "gnot" else std.posix.gethostname(&hostbuf) catch "gnot";
-    const host = o.mount orelse env.get("sysname") orelse std.mem.sliceTo(hostname, '.');
+    var system: @import("environment.zig").Cache = .{};
+    const host = o.mount orelse system.sysname(env);
     const guessed = if (o.place == null) guessPlace(io, a, args[0]) catch null else null;
     defer if (guessed) |path| a.free(path);
     const now = Io.Timestamp.now(io, .real);
