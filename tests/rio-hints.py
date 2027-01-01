@@ -181,6 +181,28 @@ def exercise(manager, kind=None):
                 s.move(1000, 500)
                 s.button(3, False)
                 return
+            if kind == "edges":
+                # Offset a screen-sized window to leave room for the menu.
+                a = probe("a", 200, 120)
+                s.x.XMoveResizeWindow(s.display, int(a, 0), 200, 0, 1280, 800)
+                s.x.XSync(s.display, 0)
+                time.sleep(.3)
+                assert dimensions(a) == ([200, 0, 1280, 800], True), dimensions(a)
+                s.move(90, 320)
+                s.button(3, True)
+                s.move(90, 336)
+                s.button(3, False)
+                s.click(3, 400, 220)
+                # Sweep backward from the last screen pixel, then pull
+                # the restored frame toward the top left.
+                s.drag(3, 1279, 799, -350, -241)
+                assert dimensions(a) == ([933, 562, 342, 233], True), dimensions(a)
+                s.drag(1, 931, 560, -150, -75)
+                assert dimensions(a) == ([785, 489, 490, 306], True), dimensions(a)
+                b = probe("b", -60, -35)
+                s.drag(1, 182, 117, 1097, 682)
+                assert dimensions(b) == ([-60, -35, 1335, 830], True), dimensions(b)
+                return
             if kind == "offgrid":
                 a = probe("gravity", 400, 300)
                 s.click(1, 398, 350)
@@ -319,5 +341,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
+    for kind in sys.argv[2:] or ("edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)

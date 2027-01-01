@@ -204,21 +204,25 @@ const Manager = struct {
             if (action == .new) try m.killClient(id);
             return;
         }
-        // Sweep dimensions include both edges of the four-pixel frame.
+        // A menu sweep includes both frame edges even if the client
+        // had previously requested a borderless full-screen rectangle.
         var r = drag.rect(p);
         if (drag.original) |original| {
             if (std.meta.eql(original, r)) return m.focus(id, true);
         }
-        const border: i32 = if (action == .new) m.frame.thickness else X.half(&try m.q.dimensions(id), 20);
-        r.width -= 2 * border;
-        r.height -= 2 * border;
+        r.width -= 2 * drag.border;
+        r.height -= 2 * drag.border;
         const invalid = r.width < 4 or r.height < 4 or r.width > 65535 or r.height > 65535 or
             r.width < drag.hints.min.x or r.height < drag.hints.min.y;
         if (action == .new) {
             if (invalid) return m.killClient(id);
             try m.manage(id, false, r);
-        } else if (!invalid and m.find(id) != null) {
-            try r.configure(m.w, id);
+        } else if (!invalid) {
+            const i = m.find(id) orelse return;
+            if (drag.original == null and m.clients.items[i].outer == null) {
+                // Restore the native border in the same ConfigureWindow.
+                try m.w.request(12, 0, &.{ id, 31, @bitCast(r.x), @bitCast(r.y), @intCast(r.width), @intCast(r.height), @intCast(drag.border) }, "");
+            } else try r.configure(m.w, id);
             try m.focus(id, true);
         }
     }
@@ -237,7 +241,6 @@ const Manager = struct {
                 } else {
                     const i = m.find(m.target) orelse return m.cancel();
                     m.drag.?.hints = m.clients.items[i].hints;
-                    m.drag.?.border = if (m.clients.items[i].outer == null) 0 else m.frame.thickness;
                 }
                 return;
             }
