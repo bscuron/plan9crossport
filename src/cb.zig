@@ -69,8 +69,11 @@ fn control(s: Str) bool {
 fn dataType(s: Str) bool {
     return any(s, &.{ "int", "float", "double", "long", "short", "char", "unsigned" });
 }
-fn binary(s: Str, prev: Str) bool {
-    if (any(s, &.{ "*", "&", "-" })) return prev.len > 0 and !dataType(prev) and (word(prev[0]) or any(prev, &.{ ")", "]" }));
+fn typeKeyword(s: Str) bool {
+    return dataType(s) or any(s, &.{ "extern", "register", "static", "typedef" });
+}
+fn binary(s: Str, prev: Str, in_expression: bool) bool {
+    if (any(s, &.{ "*", "&", "-" })) return in_expression and prev.len > 0 and (word(prev[0]) or any(prev, &.{ ")", "]" }));
     return any(s, &.{ "+", "/", "%", "|", "^", "=", "<", ">", "?", "<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||" });
 }
 
@@ -80,11 +83,11 @@ const Style = struct {
     limit: usize = 2048,
     max_tabs: usize = 8,
 
-    const Block = enum { code, aggregate, enumeration, initializer, row };
+    const Block = enum { code, aggregate, enumeration, initializer };
 
     fn opening(parent: Block, before: Str, prev: Str) Block {
         if (eq(prev, "=")) return .initializer;
-        if (parent == .initializer) return .row;
+        if (parent == .initializer) return .initializer;
         if (eq(prev, "enum") or eq(before, "enum")) return .enumeration;
         if (any(before, &.{ "struct", "union" }) or any(prev, &.{ "struct", "union" })) return .aggregate;
         return .code;
@@ -94,6 +97,14 @@ const Style = struct {
         const tokens = try scan(a, input);
         var blocks: std.ArrayList(Block) = .empty;
         var depth: usize = 0;
+        // cb hides the second of two opening braces, then consumes
+        // adjacent closing braces together while in its SINIT state.
+        // Text indentation can therefore differ from syntactic depth.
+        var hidden_open = false;
+        var hidden_close = false;
+        var sinit = false;
+        var declaration = false;
+        var paired_end = false;
         var after_initializer = false;
         var folded = false;
         var extra: usize = 0;
@@ -117,12 +128,16 @@ const Style = struct {
             const gap = t.gap[0 .. std.mem.findScalar(u8, t.gap, '\n') orelse t.gap.len];
             const before = if (index >= 2) tokens[index - 2].text else "";
             const cast = eq(prev, ")") and dataType(before);
-            const struct_type = any(before, &.{ "struct", "union" });
-            const op = (binary(s, prev) and !(cast or struct_type)) or (eq(s, ":") and conditional);
+            const struct_type = any(before, &.{ "struct", "union", "enum" }) and prev.len != 0 and word(prev[0]);
+            if (parens == 0 and gap.len != 0 and (typeKeyword(prev) or any(prev, &.{ "struct", "union", "enum" }))) declaration = true;
+            const op = (binary(s, prev, depth > 0 and !declaration) and !(cast or struct_type)) or (eq(s, ":") and conditional);
             const brace = eq(s, "{");
             const closing = eq(s, "}");
             const parent = blocks.getLastOrNull() orelse .code;
             const block = if (brace) opening(parent, before, prev) else parent;
+            const row_open = brace and parent == .initializer and ((eq(prev, "{") and !hidden_open) or (eq(prev, ",") and eq(before, "}") and hidden_close));
+            const paired = closing and eq(prev, "}") and hidden_close;
+            const row_close = closing and block == .initializer and !paired and (eq(next, ",") or (sinit and eq(next, "}")));
             const case = any(s, &.{ "case", "default" });
             const continued = newlines > 0 and !break_line and depth > 0 and !closing and !brace and !eq(prev, "else") and !eq(prev, "do");
             var split = break_line or newlines != 0;
@@ -134,12 +149,12 @@ const Style = struct {
                     _ = ifs.pop();
                 }
                 _ = blocks.pop();
-                depth -|= 1;
+                if (!row_close) depth -|= 1;
                 extra = 0;
                 // cb emits a data initializer's closing brace at the
                 // current text position, preceded by the outer indentation.
                 if (block == .code or block == .aggregate or eq(prev, "}")) split = true;
-                if (block == .row) split = false;
+                if (row_close) split = eq(prev, "}");
             }
             if (t.kind == .comment and newlines == 0) split = false;
             if (split and column != 0) {
@@ -167,10 +182,15 @@ const Style = struct {
                 spacing = if (newlines != 0) " " else gap;
                 if (eq(prev, "}") and (eq(s, "else") or (style.strict and eq(s, "while")))) spacing = " ";
                 if (style.strict and t.kind != .comment) {
-                    if (dataType(prev) and parens == 0 and !dataType(s) and !eq(s, ")")) spacing = "\t" else if (control(prev) or any(prev, &.{ "else", "do", ",", ";" }) or op or prev_binary or brace) spacing = " " else if (any(s, &.{ ";", ",", ")", "]", "." }) or any(prev, &.{ "(", "[", ".", "->" })) spacing = "";
+                    if (!prev_binary and any(prev, &.{ "*", "&", "-" }) and gap.len > 0 and gap[0] == ' ') spacing = gap[1..];
+                    if (typeKeyword(prev) and gap.len != 0 and !eq(s, ")")) {
+                        spacing = if (parens == 0 and dataType(prev) and !typeKeyword(s)) "\t" else " ";
+                    } else if (struct_type or any(prev, &.{ "struct", "union", "enum" })) {
+                        spacing = " ";
+                    } else if (control(prev) or any(prev, &.{ "else", "do", ",", ";" }) or op or prev_binary or brace) spacing = " " else if (any(s, &.{ ";", ",", ")", "]", "." }) or any(prev, &.{ "(", "[", ".", "->" })) spacing = "";
                 }
-                if (style.strict and ((block == .row and closing) or (parent == .row and eq(prev, "{")) or (eq(prev, "}") and t.kind == .atom))) spacing = " ";
-                if (closing and (block == .initializer or block == .enumeration)) try w.splatByteAll('\t', indent);
+                if (style.strict and (row_close or (hidden_open and eq(prev, "{")) or (eq(prev, "}") and (t.kind == .atom or eq(s, "*"))))) spacing = " ";
+                if (closing and !row_close and (block == .initializer or block == .enumeration)) try w.splatByteAll('\t', indent);
                 // putch tests the current column at a breakable character.
                 // An operator is emitted before breaking, a space is dropped.
                 const boundary = if (style.strict) prev_binary or (op and gap.len == 0) or eq(prev, ",") else spacing.len != 0 or prev_binary;
@@ -188,6 +208,7 @@ const Style = struct {
                 }
                 try w.splatByteAll('\t', if (folded) indent - style.max_tabs else indent);
                 column = indent * 8;
+                if (style.strict and parent == .initializer and ((brace and !row_open) or row_close)) spacing = " ";
                 if (continued and !style.join) {
                     try w.writeAll("    ");
                     column += 4;
@@ -214,21 +235,30 @@ const Style = struct {
                 }
             } else if (brace) {
                 try blocks.append(a, block);
-                depth += 1;
+                hidden_open = row_open;
+                if (block == .code) declaration = false;
+                // A row following a comma inherits the existing state.
+                if (block == .initializer and (!row_open or eq(prev, "{"))) sinit = row_open;
+                if (!row_open) depth += 1;
                 if (eq(prev, "do")) try do_depth.append(a, depth);
-                break_line = block != .row;
+                break_line = !row_open;
             } else if (closing) {
+                declaration = block == .aggregate or block == .enumeration;
+                hidden_close = row_close;
+                if (row_close and eq(next, "}")) sinit = false;
+                paired_end = paired;
                 const loop = do_depth.getLastOrNull() == depth + 1;
                 if (loop) _ = do_depth.pop();
                 break_line = !any(next, &.{ ";", ",", "else" }) and !(loop and eq(next, "while"));
-                if (block == .aggregate and next.len != 0 and word(next[0])) break_line = false;
+                if ((block == .aggregate or block == .enumeration) and next.len != 0 and (word(next[0]) or eq(next, "*"))) break_line = false;
                 after_initializer = block == .initializer and depth == 0;
                 previous_function = style.strict and depth == 0 and break_line;
             } else if (eq(s, ",") and eq(prev, "}") and parent == .initializer) {
-                break_line = eq(next, "{") or style.strict;
+                break_line = !hidden_close or eq(next, "{") or style.strict;
             } else if (eq(s, ";") and parens == 0) {
+                declaration = false;
                 previous_function = style.strict and after_initializer;
-                if (after_initializer and next.len == 0 and (style.strict or (index >= 3 and eq(tokens[index - 2].text, "}")))) try w.writeByte('\n');
+                if (after_initializer and next.len == 0 and (style.strict or paired_end)) try w.writeByte('\n');
                 after_initializer = false;
                 break_line = true;
                 extra = 0;

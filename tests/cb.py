@@ -21,6 +21,20 @@ def check(example, *options):
 
 
 examples = [
+    'int a[2][2][2]={{{1,2},{3,4}},{{5,6},{7,8}}};\n',
+    'int a[]={{{{1},{2}},{{3},{4}}}};\n',
+    'int a[]={{1,{2,3}},{4,{5,6}}};\n',
+    'int a[]={1,{2,3}};\n',
+    'int a[]={{1,2},3};\n',
+    'void f(){int a[]={{{1,2},{3,4}},{{5,6},{7,8}}};foo();}\n',
+    'typedef enum E{A,B,C} E;\n',
+    'typedef enum{A,B,C}E;\n',
+    'typedef struct S{int a;}*P;\n',
+    'typedef struct S {struct S*next;int n;} S, *Sp;\n',
+    'typedef struct T T;struct T{T*next;int v;};T a[]={{0,1},{0,2}};\n',
+    'typedef union{char*x;int i;}U;\n',
+    'typedef void (*Fn)(void*);\n',
+    'typedef  unsigned   long  int   U;U *p;U*q;\n',
     'int a[]={1,2,3};\n',
     'int a[][2]={{1,2},{3,4}};\n',
     'struct S {int x;int y;};\nstruct S a[]={{1,2},{3,4}};\n',
