@@ -866,3 +866,20 @@ the Zig tree callback test. At msize 128 the 105-byte write stores
 version 1 after the write and after the rejection, then version 2 after
 the short write. Reopening with truncation after a failed open clears
 the length and leaves version 2.
+
+### lib9p tree stat, wstat and remove callbacks
+
+Replay the 24 requests in the 9ptree metadata test against a private
+C Srv. Create x with length zero and y with length one. The stat
+callback adds seven to the reply only. Remove rejects empty files.
+Wstat rejects length 42 and otherwise applies an explicit length.
+A rejected remove consumes the fid but leaves x in the tree.
+
+The pinned OpenBSD amd64 C server stores the 32-bit Qid.vers wire
+value in a 64-bit unsigned long. Complementing 0xffffffff therefore
+rejects even a length-only update as a qid change. Preserve the native
+C width in the responder. To check the 32-bit branch separately, use
+a temporary copy of srv.c with the two swstat casts from ulong to
+uint. This simulates the comparison width on the same host. In that
+fixture, the length 12 update succeeds despite an incorrect inner
+size word and stat returns 19. Both fixtures reject trailing bytes.

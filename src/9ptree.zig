@@ -28,12 +28,18 @@ pub const Tree = struct {
         create: ?Handler = null,
         read: ?Handler = null,
         write: ?Handler = null,
+        stat: ?Handler = null,
+        wstat: ?Handler = null,
+        remove: ?Handler = null,
     };
 
     /// Borrowed for a single callback. Read handlers fill data and set count.
     /// Write handlers set count. Create handlers transfer a new file reference
     /// in created. The server uses that file as the open fid on success.
+    /// Stat may edit dir for the reply. Wstat receives the validated changes
+    /// in dir and applies them to file. Remove may veto the default unlink.
     pub const Call = struct {
+        dir: Stat = .{},
         file: *File,
         user: Str,
         input: Msg,
@@ -58,7 +64,11 @@ pub const Tree = struct {
     /// Serve one connection. The caller retains the tree. Dispatch is
     /// serialized across connections, with transport I/O outside the lock.
     pub fn serve(tree: *Tree, comptime name: Str, in: *Io.Reader, out: *Io.Writer) !void {
-        const Session = TreeSession(name);
+        return tree.serveWithLong(name, in, out, c_ulong);
+    }
+
+    fn serveWithLong(tree: *Tree, comptime name: Str, in: *Io.Reader, out: *Io.Writer, comptime ULong: type) !void {
+        const Session = TreeSession(name, ULong);
         var session = Session{
             .tree = tree,
             .fids = .{ .io = tree.io, .allocator = tree.allocator, .destroy = State.destroy },
@@ -266,7 +276,7 @@ fn failure(reason: Str) Msg {
     return .{ .kind = .Rerror, .ename = reason };
 }
 
-fn TreeSession(comptime name: Str) type {
+fn TreeSession(comptime name: Str, comptime ULong: type) type {
     return struct {
         const Self = @This();
         const denied = "permission denied";
@@ -330,7 +340,15 @@ fn TreeSession(comptime name: Str) type {
             var call = Tree.Call{ .file = file, .user = f.user, .input = t.* };
             switch (t.kind) {
                 .Twalk => return try s.walk(req, t),
-                .Tstat => return .{ .kind = .Rstat, .stat = file.dir.encode(&s.buf) catch return failure("stat too large") },
+                .Tstat => {
+                    call.dir = file.dir;
+                    if (hooks.stat) |stat| {
+                        if (try stat(&call)) |reason| return s.callbackError(reason);
+                    }
+                    const n = try call.dir.convD2M(&s.buf);
+                    if (n <= 2) return failure("stat too large");
+                    return .{ .kind = .Rstat, .stat = s.buf[0..n] };
+                },
                 .Tclunk => return .{ .kind = .Rclunk },
                 .Topen => {
                     if (f.mode != null) return failure(botch);
@@ -397,6 +415,9 @@ fn TreeSession(comptime name: Str) type {
                 },
                 .Tremove => {
                     if (!f.canRemove()) return failure(denied);
+                    if (hooks.remove) |remove| {
+                        if (try remove(&call)) |reason| return s.callbackError(reason);
+                    }
                     file.retain().removefile() catch |err| {
                         const reason: Str = switch (err) {
                             error.HasChildren => "has children",
@@ -408,9 +429,140 @@ fn TreeSession(comptime name: Str) type {
                     };
                     return .{ .kind = .Rremove };
                 },
-                .Twstat => return failure("wstat prohibited"),
+                .Twstat => {
+                    const wstat = hooks.wstat orelse return failure("wstat prohibited");
+                    if (t.stat.len != 0) {
+                        const decoded = Stat.convM2D(t.stat, &s.buf) catch return failure("bad directory in wstat");
+                        if (decoded.consumed != t.stat.len) return failure("bad directory in wstat");
+                        call.dir = decoded.entry;
+                        inline for (.{ "name", "uid", "gid", "muid" }) |key| {
+                            @field(call.dir, key) = std.mem.sliceTo(@field(call.dir, key), 0);
+                        }
+                    }
+                    // A zero-length convM2D returns zero, matching nstat,
+                    // and leaves the zeroed Dir for swstat's type check.
+                    const d = call.dir;
+                    if (~d.kind != 0) return failure("wstat -- attempt to change type");
+                    if (~d.dev != 0) return failure("wstat -- attempt to change dev");
+                    // lib9p complements Qid.vers as an unsigned long after
+                    // widening the 32-bit wire value, including on LP64.
+                    if (~d.qid.kind != 0 or ~@as(ULong, d.qid.version) != 0 or ~d.qid.path != 0)
+                        return failure("wstat -- attempt to change qid");
+                    if (d.muid.len != 0) return failure("wstat -- attempt to change muid");
+                    if (~@as(ULong, d.mode) != 0 and (d.mode & directory != 0) != is_dir)
+                        return failure("wstat -- attempt to change DMDIR bit");
+                    if (try wstat(&call)) |reason| return s.callbackError(reason);
+                    return .{ .kind = .Rwstat };
+                },
                 else => return failure(botch),
             }
         }
     };
+}
+
+test "lib9p tree validates wstat with native unsigned long width before calling hooks" {
+    try checkMetadata(c_ulong);
+    if (@sizeOf(c_ulong) != 4) try checkMetadata(u32);
+}
+
+fn checkMetadata(comptime ULong: type) !void {
+    const t = std.testing;
+    const Hooks = struct {
+        fn stat(c: *Tree.Call) !?Str {
+            c.dir.length += 7;
+            return null;
+        }
+        fn wstat(c: *Tree.Call) !?Str {
+            if (c.dir.length == 42) return "wstat denied";
+            if (c.dir.length != std.math.maxInt(u64)) c.file.dir.length = c.dir.length;
+            return null;
+        }
+        fn remove(c: *Tree.Call) !?Str {
+            if (c.file.dir.length == 0) return "remove denied";
+            return null;
+        }
+    };
+    const tree = try Tree.init(t.io, t.allocator, "ann", "staff", 0o755, null);
+    defer tree.deinit();
+    tree.callbacks = .{ .stat = Hooks.stat, .wstat = Hooks.wstat, .remove = Hooks.remove };
+    (try tree.root.createfile("x", "ann", 0o600, null)).closefile();
+    const y = try tree.root.createfile("y", "ann", 0o600, null);
+    y.dir.length = 1;
+    y.closefile();
+
+    const wide = @sizeOf(ULong) > 4;
+    const qid_error = "wstat -- attempt to change qid";
+    const bad_type = "wstat -- attempt to change type";
+    var changes: [10]Stat = @splat(Stat.nulldir());
+    changes[0].kind = 1;
+    changes[0].dev = 2;
+    changes[1].dev = 2;
+    changes[2].qid.kind = 0;
+    changes[3].qid.version = 1;
+    changes[4].qid.path = 0;
+    changes[5].muid = "ann";
+    changes[6].mode = directory;
+    changes[8].length = 42;
+    changes[9].length = 12;
+    var encoded: [10][64]u8 = undefined;
+    var updates: [10]Msg = undefined;
+    for (changes, &encoded, &updates) |change, *buf, *msg| {
+        msg.* = .{ .kind = .Twstat, .fid = 2, .stat = try change.encode(buf) };
+    }
+    updates[7].stat = encoded[7][0 .. updates[7].stat.len + 1];
+    encoded[7][updates[7].stat.len - 1] = 'x';
+    encoded[9][0] = 1; // convM2D ignores the inner size word.
+    var walk = Msg{ .kind = .Twalk, .fid = 1, .newfid = 2, .nwalk = 1 };
+    walk.names[0] = "x";
+    var second = walk;
+    second.names[0] = "y";
+    second.newfid = 3;
+    const stat = Msg{ .kind = .Tstat, .fid = 2 };
+    const remove = Msg{ .kind = .Tremove, .fid = 2 };
+    const cases = [_]struct { Msg, p.Kind, Str }{
+        .{ .{ .kind = .Tversion, .version = "9P2000", .msize = 256 }, .Rversion, "" },
+        .{ .{ .kind = .Tattach, .fid = 1, .uname = "ann" }, .Rattach, "" },
+        .{ walk, .Rwalk, "" },
+        .{ stat, .Rstat, "" },
+        .{ remove, .Rerror, "remove denied" },
+        .{ stat, .Rerror, "unknown fid" },
+        .{ walk, .Rwalk, "" },
+        .{ .{ .kind = .Twstat, .fid = 2 }, .Rerror, bad_type },
+        .{ updates[0], .Rerror, bad_type },
+        .{ updates[1], .Rerror, "wstat -- attempt to change dev" },
+        .{ updates[2], .Rerror, qid_error },
+        .{ updates[3], .Rerror, qid_error },
+        .{ updates[4], .Rerror, qid_error },
+        .{ updates[5], .Rerror, if (wide) qid_error else "wstat -- attempt to change muid" },
+        .{ updates[6], .Rerror, if (wide) qid_error else "wstat -- attempt to change DMDIR bit" },
+        .{ updates[7], .Rerror, "bad directory in wstat" },
+        .{ updates[8], .Rerror, if (wide) qid_error else "wstat denied" },
+        .{ updates[9], if (wide) .Rerror else .Rwstat, if (wide) qid_error else "" },
+        .{ stat, .Rstat, "" },
+        .{ remove, if (wide) .Rerror else .Rremove, if (wide) "remove denied" else "" },
+        .{ walk, if (wide) .Rwalk else .Rerror, if (wide) "" else "file not found" },
+        .{ second, .Rwalk, "" },
+        .{ .{ .kind = .Tremove, .fid = 3 }, .Rremove, "" },
+        .{ second, .Rerror, "file not found" },
+    };
+    var wire: [2048]u8 = undefined;
+    var len: usize = 0;
+    for (cases) |case| len += (try case[0].encode(wire[len..])).len;
+    var input = Io.Reader.fixed(wire[0..len]);
+    var output = Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    try tree.serveWithLong("tree", &input, &output.writer, ULong);
+    var replies = Io.Reader.fixed(output.written());
+    var first_stat = true;
+    for (cases) |case| {
+        const msg = (try lib.receive(&replies, &wire)).?;
+        try t.expectEqual(case[1], msg.kind);
+        if (msg.kind == .Rerror) try t.expectEqualStrings(case[2], msg.ename);
+        if (msg.kind == .Rstat) {
+            const result = try Stat.decode(msg.stat);
+            try t.expectEqual(if (first_stat or wide) @as(u64, 7) else 19, result.length);
+            first_stat = false;
+        }
+    }
+    try t.expectEqual(0, replies.bufferedLen());
 }
