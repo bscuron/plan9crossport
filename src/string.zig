@@ -154,33 +154,41 @@ pub const String = struct {
         return s.bytes()[start..];
     }
     pub fn getLine(s: *String, r: *Io.Reader) !?Str {
-        while (try s.logicalLine(r, false)) |line| {
-            if (!std.mem.startsWith(u8, line, "#")) return line;
-            s.pos -= line.len;
-            try s.terminate();
-        }
-        return null;
+        return s.logicalLine(r, .plain);
     }
-    fn logicalLine(s: *String, r: *Io.Reader, strip_cr: bool) !?Str {
+    fn logicalLine(s: *String, r: *Io.Reader, mode: enum { plain, stack }) !?Str {
         try s.terminate();
         const start = s.pos;
+        // s_getline skips physical comments. s_rdinstack interprets directives
+        // and comments only after assembling a logical line.
+        while (true) {
+            const first = r.peekByte() catch |err| if (err == error.EndOfStream) return null else return err;
+            if (whitespace(first) or first == '\r') {
+                r.toss(1);
+            } else if (mode == .plain and first == '#') {
+                while (true) {
+                    const c = r.takeByte() catch |err| if (err == error.EndOfStream) return null else return err;
+                    if (c == '\n') break;
+                }
+            } else break;
+        }
         while (true) {
             const c = r.takeByte() catch |err| if (err == error.EndOfStream) break else return err;
-            if (s.pos == start and (whitespace(c) or c == '\r')) continue;
-            if (c == '\n') break;
-            if (c == '\r' and strip_cr) continue;
+            if (c == '\n') {
+                if (mode == .stack and s.pos == start) continue;
+                break;
+            }
+            if (c == '\r' and mode == .stack) continue;
             if (c == '\\') {
-                const escaped = r.takeByte() catch |err| if (err == error.EndOfStream) {
-                    try s.put(c);
-                    break;
-                } else return err;
+                // Bgetc returns -1 at EOF, which s_putc stores as a byte.
+                const escaped = r.takeByte() catch |err| if (err == error.EndOfStream) 0xff else return err;
                 if (escaped == '\n') continue;
                 try s.put(c);
                 try s.put(escaped);
             } else try s.put(c);
         }
         try s.terminate();
-        return if (s.pos == start) null else s.bytes()[start..];
+        return s.bytes()[start..];
     }
 };
 
@@ -218,11 +226,11 @@ pub const InputStack = struct {
     pub fn next(stack: *InputStack, dest: *String) !?Str {
         while (stack.depth != 0) {
             const frame = stack.frames[stack.depth - 1];
-            const line = try dest.logicalLine(&frame.reader.interface, true) orelse {
+            const line = try dest.logicalLine(&frame.reader.interface, .stack) orelse {
                 stack.pop();
                 continue;
             };
-            if (line[0] != '#') return line;
+            if (line.len == 0 or line[0] != '#') return line;
             dest.pos -= line.len;
             if (std.mem.startsWith(u8, line, "#include ") or std.mem.startsWith(u8, line, "#include\t")) {
                 const path = std.mem.trimStart(u8, line[8..], " \t");
@@ -289,4 +297,38 @@ test "raw reads, newline preservation and logical lines" {
     try t.expectEqualStrings("end", (try s.getLine(&input)).?);
     try t.expect(try s.getLine(&input) == null);
     try t.expectEqualStrings("abcd\ntwopartsend", s.bytes());
+}
+
+test "physical comments, continuation whitespace and an escaped EOF" {
+    const t = std.testing;
+    const data = "  #comment\\\n  kept\r\n\\\n  spaces\n\\\n\nnext\ntrailing\\";
+    var s = try String.copy(t.allocator, "prefix");
+    defer s.deinit();
+    var r = Io.Reader.fixed(data);
+    for ([_]Str{ "kept\r", "  spaces", "", "next", "trailing\\\xff" }) |want| {
+        try t.expectEqualStrings(want, (try s.getLine(&r)).?);
+    }
+    try t.expect(try s.getLine(&r) == null);
+    try t.expectEqualStrings("prefixkept\r  spacesnexttrailing\\\xff", s.bytes());
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "lines", .data = data });
+    var stack = try InputStack.init(t.allocator, t.io, tmp.dir, "lines");
+    defer stack.deinit();
+    try s.reset();
+    for ([_]Str{ "  spaces", "next", "trailing\\\xff" }) |want| {
+        try t.expectEqualStrings(want, (try stack.next(&s)).?);
+    }
+    try t.expect(try stack.next(&s) == null);
+}
+
+test "plain comments do not need destination space" {
+    const t = std.testing;
+    var buffer: [3]u8 = undefined;
+    var s = try String.array(t.allocator, &buffer);
+    defer s.deinit();
+    var r = Io.Reader.fixed("# long ignored comment\nok\n# last");
+    try t.expectEqualStrings("ok", (try s.getLine(&r)).?);
+    try t.expect(try s.getLine(&r) == null);
 }

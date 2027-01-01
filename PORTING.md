@@ -280,7 +280,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/lib9` | 180 | Partial (fmtcharstod, high-precision decimal formatting, UTF rune I/O, classification, case mapping, bounded UTF copies, lengths, searches and rune string operations. tests/runetype.sh compares every code point and multibyte truncation with the pinned lib9) |
 | `src/lib9p` | 15 | Partial (framed request dispatch, directory read offsets and concurrent namespace socket posting, native mounts and full server API pending) |
 | `src/lib9pclient` | 20 | Partial (9P2000 connection, walk, open, read, write, stat and Unix openfd receipt. Console reads and writes share a fid with separate tags. General multiplexing and authenticated mounts pending) |
-| `src/libString` | 19 | Partial |
+| `src/libString` | 19 | Partial (shared and fixed buffers, cursor parsing, binary and line reads, nested includes. Physical comments, continuations and escaped EOF compared on OpenBSD) |
 | `src/libacme` | 2 | Partial (window control, file reads and writes, fragmented 256-rune event streams and replies) |
 | `src/libauth` | 22 | Pending |
 | `src/libauthsrv` | 17 | Pending |
