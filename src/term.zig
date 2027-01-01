@@ -1358,7 +1358,9 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     chord = false;
                     continue;
                 }
-                if (buttons & 1 != 0 and pressed & 6 != 0 and m.x >= left) {
+                // wselect owns the entire drag. Crossing into the margin
+                // or scrollbar does not disable the cut and paste chords.
+                if (buttons & 1 != 0 and pressed & 6 != 0) {
                     chord = true;
                     selection = .{};
                     editor.action(if (pressed & 2 != 0) .cut else .paste, &text, &grid, &session) catch |err| std.debug.print("9term: {s}\n", .{@errorName(err)});
