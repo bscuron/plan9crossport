@@ -3173,7 +3173,7 @@ const View = struct {
             const path = try v.resolvedPath(owner, token[0..end], include);
             errdefer if (path) |resolved| h.a.free(resolved);
             if (point and path == null and (end != 0 or token.len == 0)) r = lookupRange(text, arg.dot.start, false);
-            const value = text[r.start..r.end];
+            const value = if (point) lookupSource(text[r.start..r.end]) else text[r.start..r.end];
             const q0 = runes(text[0..r.start]);
             const q1 = q0 + runes(value);
             const location = if (name.len == 0) "" else if (q0 == q1) try std.fmt.allocPrint(h.a, "{s}:#{d}", .{ name, q0 }) else try std.fmt.allocPrint(h.a, "{s}:#{d},#{d}", .{ name, q0, q1 });
@@ -4476,6 +4476,15 @@ const View = struct {
         return .{ .start = lo, .end = hi };
     }
     const address_chars = "0123456789#.,;$+-/?";
+    // expandfile records q1 at the first non-address character. The
+    // address parser can read past it (e.g. file:/pattern/) for opening
+    // the file and for the expanded name sent to an event reader.
+    fn lookupSource(needle: Str) Str {
+        const colon = addressSeparator(needle) orelse return needle;
+        var end = colon + 1;
+        while (end < needle.len and std.mem.findScalar(u8, address_chars, needle[end]) != null) end += 1;
+        return needle[0..end];
+    }
     fn canLookFile(v: *View, w: *Window, candidate: Str, include: bool) !bool {
         if (candidate.len == 0) return false;
         const file = candidate[0 .. addressSeparator(candidate) orelse candidate.len];
@@ -4787,7 +4796,8 @@ const View = struct {
             try w.record(v.host, 'M', op, start, start + runes(input), flags | if (expanded) @as(u8, 2) else 0, input);
             if (expanded) {
                 const q0 = runes(text[0..lo]);
-                try w.record(v.host, 'M', op, q0, q0 + runes(needle), if (lookup) flags else 0, filename orelse needle);
+                const source_text = if (lookup and where.start == where.end and !selected_click and !directory_entry) lookupSource(needle) else needle;
+                try w.record(v.host, 'M', op, q0, q0 + runes(source_text), if (lookup) flags else 0, filename orelse source_text);
             }
             if (source) |src| {
                 const location = src.location;
@@ -13030,6 +13040,30 @@ test "Acme lookup events carry absolute filenames, addresses and source rune coo
     try t.expectEqual(3, target.original.flag);
     try t.expectEqual(1, target.expanded.flag);
     try t.expectEqualStrings(":2", target.expanded.text.bytes());
+    for ([_]Str{ "./dir/../foo.c:/line[34]/", "./foo.c:?line[12]/", ":/file/" }, [_]Str{ "./dir/../foo.c:/", "./foo.c:?", ":/" }) |token, prefix| {
+        w.readers = 0;
+        try w.replace(&h, .{ .start = 0, .end = w.doc.body.items.len }, token);
+        w.dot = zero;
+        w.readers = 1;
+        w.events.clearRetainingCapacity();
+        try v.look(w, 1);
+        var events = Io.Reader.fixed(w.events.items);
+        const e = (try @import("acme.zig").Event.read(&events)).?;
+        try t.expectEqual(prefix.len, e.expanded.q1);
+        const arg = try View.Argument.capture(&v, w).?.resolve(&v);
+        defer arg.deinit(a);
+        try t.expectEqualStrings(prefix, arg.text);
+        const location = try std.fmt.allocPrint(a, "{s}:#0,#{d}", .{ name, prefix.len });
+        defer a.free(location);
+        try t.expectEqualStrings(location, arg.location);
+        if (token[0] == ':') {
+            try t.expectEqualStrings(prefix, e.expanded.text.bytes());
+        } else {
+            const expected = try std.fs.path.join(a, &.{ std.fs.path.dirname(name).?, token[std.mem.find(u8, token, "foo.c").?..] });
+            defer a.free(expected);
+            try t.expectEqualStrings(expected, e.expanded.text.bytes());
+        }
+    }
 }
 
 test "Acme ctl publishes changed tag ranges using rune offsets and file-server origin" {
