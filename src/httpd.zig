@@ -6,6 +6,7 @@ const Str = []const u8;
 const Alloc = std.mem.Allocator;
 const calendar = @import("calendar.zig");
 const utf = @import("utf.zig");
+const fmt = @import("format.zig");
 const eq = std.ascii.eqlIgnoreCase;
 pub const Server = std.http.Server;
 pub const Hio = @import("hio.zig");
@@ -141,6 +142,10 @@ fn httpName(r: u21) ?Str {
 /// Use a Unicode-preserving escaper for untrusted HTML.
 pub fn httpfmt(out: *Io.Writer, s: Str) !void {
     var buf: [Hio.size * 2]u8 = undefined;
+    try utf.writeFmtString(out, encodeHtml(&buf, s));
+}
+
+fn encodeHtml(buf: *[Hio.size * 2]u8, s: Str) Str {
     var n: usize = 0;
     var rest = s;
     while (utf.decode(rest)) |r| {
@@ -154,7 +159,38 @@ pub fn httpfmt(out: *Io.Writer, s: Str) !void {
         }
         rest = rest[r.width..];
     }
-    try utf.writeFmtString(out, buf[0..n]);
+    return buf[0..n];
+}
+
+/// HTTP-specific fmtinstall table. Standalone Hio writers can opt in via
+/// their registry field without changing the usual lib9 %D directory verb.
+pub const httpFormats: fmt.Registry = blk: {
+    var reg = fmt.Registry{};
+    installFormats(&reg) catch unreachable;
+    break :blk reg;
+};
+
+pub fn installFormats(reg: *fmt.Registry) !void {
+    try reg.fmtinstall('D', httpConversion);
+    try reg.fmtinstall('U', httpConversion);
+    try reg.fmtinstall('H', httpConversion);
+}
+
+fn httpConversion(out: *Io.Writer, spec: fmt.Spec, args: *[]const fmt.Arg) !void {
+    const arg = try fmt.next(args);
+    // hdatefmt calls fmtprint directly. Only %H and %U pass the original
+    // width and precision to fmtstrcpy after encoding.
+    if (spec.verb == 'D') return hdatefmt(out, switch (arg) {
+        .uint => arg.uint,
+        .int => std.math.cast(u64, arg.int) orelse return error.InvalidDate,
+        else => return error.InvalidArgument,
+    });
+    if (arg != .str or arg.str == null) return error.InvalidArgument;
+    var buf: [Hio.size * 2]u8 = undefined;
+    if (spec.verb == 'H') return spec.field.fmtstrcpy(out, encodeHtml(&buf, arg.str.?));
+    var url = Io.Writer.fixed(&buf);
+    try hurlfmt(&url, arg.str.?);
+    try spec.field.fmtstrcpy(out, url.buffered());
 }
 
 fn escapeDiagnostic(out: *Io.Writer, s: Str) !void {
@@ -707,7 +743,9 @@ pub const HConnect = struct {
     domain: ?Str = null,
 
     pub fn init(a: Alloc, in: *Io.Reader, out: *Io.Writer) HConnect {
-        return .{ .allocator = a, .hin = Hio.reader(in), .hout = Hio.writer(out) };
+        var hout = Hio.writer(out);
+        hout.registry = &httpFormats;
+        return .{ .allocator = a, .hin = Hio.reader(in), .hout = hout };
     }
 
     pub fn deinit(c: *HConnect) void {
@@ -2033,4 +2071,22 @@ test "libhttpd replog observes the formatted reply before flush and survives cle
         "Reply: 500 Internal Error\nReason: Temporary Failure\n" ++
         "Reply: 400 Bad Request\nReason: Strange Request\n" ++
         "Reply: 501 Not Implemented\nReason: Unknown http version\n", logs.buffered());
+}
+
+test "Hio HTTP formats apply string field precision after escaping and leave dates intact" {
+    const t = std.testing;
+    var reader = Io.Reader.fixed("");
+    var buf: [100]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var c = HConnect.init(t.allocator, &reader, &out);
+    defer c.deinit();
+    try t.expectEqual(0, try c.hout.print(t.allocator, "[%40.5D][%10.5U][%-9.6H] %U %H %d\n", &.{
+        .{ .uint = 0 },    .{ .str = "a %" }, .{ .str = "<&" },
+        .{ .str = "λ%" },
+        .{ .str = "x&y" }, .{ .int = 42 },
+    }));
+    try c.hout.flush();
+    try t.expectEqualStrings("[Thu, 01 Jan 1970 00:00:00 GMT][     a%20%][&lt;&a   ] %3bb%25 x&amp;y 42\n", out.buffered());
+    try t.expectError(error.InvalidArgument, c.hout.print(t.allocator, "%U", &.{.{ .int = 42 }}));
+    try t.expectError(error.MissingArgument, c.hout.print(t.allocator, "%D", &.{}));
 }

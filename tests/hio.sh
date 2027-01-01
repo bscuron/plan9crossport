@@ -1,5 +1,5 @@
 #!/bin/sh
-# Repeat src/hio.zig fixtures against the pinned libhttpd archive.
+# Repeat the Hio and HTTP formatting fixtures against the pinned libhttpd archive.
 set -eu
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -20,6 +20,7 @@ main(void)
     char *dump;
     char reply[] = "Content-Length: 3\r\n\r\nabc1\r\nx\r\n2\r\nyz\r\n0\r\n\r\n";
     char data[] = "3;ext\r\na\0b\r\n2\ncd\n0\r\nZ";
+    char httpfmtreply[] = "[Thu, 01 Jan 1970 00:00:00 GMT][     a%20%][&lt;&a   ] %3bb%25 x&amp;y 42\n";
     char buf[100];
     int fd, i;
 
@@ -72,9 +73,19 @@ main(void)
     assert(read(fd, buf, sizeof buf) == 15);
     assert(memcmp(buf, "\r\n3\r\nλ!\r\n0\r\n\r\n", 15) == 0);
     close(fd);
+    assert(hinit(&out, create("httpfmt", OWRITE, 0600), Hwrite) == 0);
+    fmtinstall('D', hdatefmt);
+    fmtinstall('U', hurlfmt);
+    fmtinstall('H', httpfmt);
+    assert(hprint(&out, "[%40.5D][%10.5U][%-9.6H] %U %H %d\n", (ulong)0, "a %", "<&", "λ%", "x&y", 42) == 0);
+    hclose(&out);
+    fd = open("httpfmt", OREAD);
+    assert(read(fd, buf, sizeof buf) == sizeof(httpfmtreply)-1);
+    assert(memcmp(buf, httpfmtreply, sizeof(httpfmtreply)-1) == 0);
+    close(fd);
     exits(nil);
 }
 C
-cc -I"$PLAN9/include" "$tmp/ref.c" -L"$PLAN9/lib" -lhttpd -l9 -lm -lpthread -o "$tmp/ref"
+cc -I"$PLAN9/include" "$tmp/ref.c" -L"$PLAN9/lib" -lhttpd -lbin -l9 -lm -lpthread -o "$tmp/ref"
 (cd "$tmp" && timeout 10 ./ref)
-zig test src/hio.zig -lc --test-filter Hio
+zig test src/httpd.zig -lc --test-filter Hio
