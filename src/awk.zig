@@ -71,13 +71,93 @@ const Value = struct {
 };
 
 const Table = std.StringHashMapUnmanaged(Value);
+// for (k in a) exposes tran.c's bucket order, including the reversal
+// of chains each time the table grows. Only awk arrays need this order.
+const Array = struct {
+    const Cell = struct { key: Str, value: Value, next: ?*Cell };
+    buckets: []?*Cell = &.{},
+    count: usize = 0,
+
+    fn hash(key: Str, size: usize) usize {
+        var code: u32 = 0;
+        for (key) |c| {
+            const byte: i8 = @bitCast(c);
+            code = code *% 31 +% @as(u32, @bitCast(@as(i32, byte)));
+        }
+        return code % size;
+    }
+
+    fn grow(t: *Array, a: Allocator) !void {
+        const buckets = try a.alloc(?*Cell, if (t.buckets.len == 0) 50 else t.buckets.len * 4);
+        @memset(buckets, null);
+        for (t.buckets) |head| {
+            var item = head;
+            while (item) |cell| {
+                item = cell.next;
+                const i = hash(cell.key, buckets.len);
+                cell.next = buckets[i];
+                buckets[i] = cell;
+            }
+        }
+        a.free(t.buckets);
+        t.buckets = buckets;
+    }
+
+    fn link(t: *Array, key: Str) *?*Cell {
+        var ptr = &t.buckets[hash(key, t.buckets.len)];
+        while (ptr.*) |cell| {
+            if (eq(key, cell.key)) break;
+            ptr = &cell.next;
+        }
+        return ptr;
+    }
+
+    fn getPtr(t: *Array, key: Str) ?*Value {
+        if (t.count == 0) return null;
+        const cell = t.link(key).* orelse return null;
+        return &cell.value;
+    }
+
+    fn set(t: *Array, a: Allocator, key: Str, v: Value) !void {
+        var stored = v;
+        if (v.text) |s| stored.text = try a.dupe(u8, s);
+        errdefer if (stored.text) |s| a.free(s);
+        if (t.getPtr(key)) |old| {
+            if (old.text) |s| a.free(s);
+            old.* = stored;
+            return;
+        }
+        if (t.count == 2 * t.buckets.len) try t.grow(a);
+        const i = hash(key, t.buckets.len);
+        const cell = try a.create(Cell);
+        errdefer a.destroy(cell);
+        cell.* = .{ .key = try a.dupe(u8, key), .value = stored, .next = t.buckets[i] };
+        t.buckets[i] = cell;
+        t.count += 1;
+    }
+
+    fn unlink(t: *Array, a: Allocator, ptr: *?*Cell) void {
+        const cell = ptr.* orelse return;
+        ptr.* = cell.next;
+        if (cell.value.text) |s| a.free(s);
+        a.free(cell.key);
+        a.destroy(cell);
+        t.count -= 1;
+    }
+    fn clear(t: *Array, a: Allocator) void {
+        for (t.buckets) |*head| while (head.* != null) t.unlink(a, head);
+        a.free(t.buckets);
+        t.* = .{};
+    }
+};
+
 const Variables = struct {
     // Array parameters name the caller's storage. Storing the owner and key
     // keeps references valid when a nested call grows the caller's table.
     const Alias = struct { owner: *Variables, name: Str };
     variables: Table = .empty,
     aliases: std.StringHashMapUnmanaged(Alias) = .empty,
-    arrays: std.StringHashMapUnmanaged(Table) = .empty,
+    arrays: std.StringHashMapUnmanaged(Array) = .empty,
 
     fn deinit(v: *Variables, a: Allocator) void {
         v.aliases.deinit(a);
@@ -85,7 +165,7 @@ const Variables = struct {
         var it = v.arrays.iterator();
         while (it.next()) |entry| {
             a.free(entry.key_ptr.*);
-            clear(a, entry.value_ptr);
+            entry.value_ptr.clear(a);
         }
         v.arrays.deinit(a);
     }
@@ -117,15 +197,15 @@ const Variables = struct {
     fn arrayLength(v: *Variables, name: Str) ?usize {
         if (v.aliases.get(name)) |alias| return alias.owner.arrayLength(alias.name);
         const table = v.arrays.getPtr(name) orelse return null;
-        return table.count();
+        return table.count;
     }
 
-    fn array(v: *Variables, a: Allocator, name: Str) !*Table {
+    fn array(v: *Variables, a: Allocator, name: Str) !*Array {
         if (v.aliases.get(name)) |alias| return alias.owner.array(a, alias.name);
         if (v.arrays.getPtr(name)) |arr| return arr;
         const key = try a.dupe(u8, name);
         errdefer a.free(key);
-        try v.arrays.put(a, key, .empty);
+        try v.arrays.put(a, key, .{});
         return v.arrays.getPtr(name).?;
     }
 };
@@ -201,7 +281,7 @@ const Engine = struct {
     fn set(e: *Engine, name: Str, value: Value) !void {
         try Variables.set(e.gpa, &e.scope(name).variables, name, value);
     }
-    fn array(e: *Engine, name: Str) !*Table {
+    fn array(e: *Engine, name: Str) !*Array {
         return e.scope(name).array(e.gpa, name);
     }
     fn copy(e: *Engine, value: Value) !Value {
@@ -273,7 +353,7 @@ const Engine = struct {
             },
             .array => {
                 const k = try e.key(node.args);
-                try Variables.set(e.gpa, try e.array(node.text), k, v);
+                try (try e.array(node.text)).set(e.gpa, k, v);
             },
             else => return error.NotAssignable,
         }
@@ -348,7 +428,7 @@ const Engine = struct {
         const k = try e.key(n.args);
         const t = try e.array(n.text);
         if (t.getPtr(k)) |v| return v;
-        try Variables.set(e.gpa, t, k, .{ .text = "" });
+        try t.set(e.gpa, k, .{ .text = "" });
         return t.getPtr(k).?;
     }
 
@@ -433,7 +513,7 @@ const Engine = struct {
         const x = try e.eval(n.x.?);
         if (eq(op, "&&")) return Value.boolean(x.truth() and (try e.eval(n.y.?)).truth());
         if (eq(op, "||")) return Value.boolean(x.truth() or (try e.eval(n.y.?)).truth());
-        if (eq(op, "in")) return Value.boolean((try e.array(n.y.?.text)).contains(try e.convert(x)));
+        if (eq(op, "in")) return Value.boolean((try e.array(n.y.?.text)).getPtr(try e.convert(x)) != null);
         if (eq(op, "~") or eq(op, "!~")) return Value.boolean((try e.match(try e.convert(x), try e.pattern(n.y.?))) != eq(op, "!~"));
         const y = try e.eval(n.y.?);
         if (oneOf(op, &.{ "==", "!=", "<", ">", "<=", ">=" })) {
@@ -568,8 +648,8 @@ const Engine = struct {
             const sep = if (args.len > 2) try e.pattern(args[2]) else try e.setting("FS");
             const parts = try e.split(s, sep, if (args.len > 2 and args[2].kind == .regex) .regex else .string);
             const t = try e.array(args[1].text);
-            Variables.clear(e.gpa, t);
-            for (parts, 1..) |part, i| try Variables.set(e.gpa, t, try std.fmt.allocPrint(a, "{d}", .{i}), part);
+            t.clear(e.gpa);
+            for (parts, 1..) |part, i| try t.set(e.gpa, try std.fmt.allocPrint(a, "{d}", .{i}), part);
             return Value.count(parts.len);
         }
         if (eq(name, "match")) {
@@ -830,15 +910,24 @@ const Engine = struct {
                 }
             },
             .each => {
-                const table = try e.array(n.y.?.text);
+                // Snapshot one chain before running the body so deleting
+                // the current key is safe. Reacquire the array for each
+                // bucket because the body can create or resize arrays.
+                var i: usize = 0;
                 var keys: std.ArrayList(Str) = .empty;
-                var it = table.keyIterator();
-                while (it.next()) |k| try keys.append(e.scratch, try e.scratch.dupe(u8, k.*));
-                for (keys.items) |k| {
-                    try e.assign(n.x.?, Value.input(k));
-                    const flow = try e.exec(n.body.?);
-                    if (flow == .leave) break;
-                    if (flow != .normal and flow != .again) return flow;
+                while (true) : (i += 1) {
+                    const table = try e.array(n.y.?.text);
+                    if (i >= table.buckets.len) break;
+                    keys.clearRetainingCapacity();
+                    var item = table.buckets[i];
+                    while (item) |cell| : (item = cell.next)
+                        try keys.append(e.scratch, try e.scratch.dupe(u8, cell.key));
+                    for (keys.items) |k| {
+                        try e.assign(n.x.?, Value.string(k));
+                        const flow = try e.exec(n.body.?);
+                        if (flow == .leave) return .normal;
+                        if (flow != .normal and flow != .again) return flow;
+                    }
                 }
             },
             .stmt => {
@@ -874,11 +963,8 @@ const Engine = struct {
                     if (target.kind == .array) {
                         const k = try e.key(target.args);
                         const table = try e.array(target.text);
-                        if (table.fetchRemove(k)) |entry| {
-                            e.gpa.free(entry.key);
-                            if (entry.value.text) |v| e.gpa.free(v);
-                        }
-                    } else Variables.clear(e.gpa, try e.array(target.text));
+                        if (table.count != 0) table.unlink(e.gpa, table.link(k));
+                    } else (try e.array(target.text)).clear(e.gpa);
                 }
             },
             else => _ = try e.eval(n),
@@ -941,7 +1027,7 @@ const Engine = struct {
                 if (e.arg_index < natural(e.get("ARGC").number)) {
                     const index = try std.fmt.allocPrint(e.scratch, "{d}", .{e.arg_index});
                     e.arg_index += 1;
-                    const arg = (try e.array("ARGV")).get(index) orelse continue;
+                    const arg = ((try e.array("ARGV")).getPtr(index) orelse continue).*;
                     path = try arg.str(e.scratch);
                     if (path.len == 0 or try e.option(path)) continue;
                 } else if (e.used_input) return null;
@@ -1126,12 +1212,12 @@ pub fn runProgram(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, a
     };
     if (!e.safe) {
         const environ = try e.array("ENVIRON");
-        for (env.keys(), env.values()) |key, val| try Variables.set(gpa, environ, key, Value.input(val));
+        for (env.keys(), env.values()) |key, val| try environ.set(gpa, key, Value.input(val));
     }
     try e.set("ARGC", Value.count(args.len + 1));
     const arguments = try e.array("ARGV");
-    try Variables.set(gpa, arguments, "0", Value.string("awk"));
-    for (args, 1..) |s, i| try Variables.set(gpa, arguments, try std.fmt.allocPrint(a, "{d}", .{i}), Value.input(s));
+    try arguments.set(gpa, "0", Value.string("awk"));
+    for (args, 1..) |s, i| try arguments.set(gpa, try std.fmt.allocPrint(a, "{d}", .{i}), Value.input(s));
     return process(&e, &arena) catch |err| if (err == error.RuntimeError) 2 else err;
 }
 
@@ -1176,4 +1262,20 @@ test "awk rebuilds a dirty record only on first read" {
     const script = "BEGIN { $0=\"a b c\"; NF=2; print $0; $1=1/3; OFS=\":\"; CONVFMT=\"%.2f\"; print $0; OFS=\"-\"; print $0,$3 }";
     try std.testing.expectEqual(0, try run(std.testing.io, std.testing.allocator, &.{ .array_hash_map = .empty, .allocator = std.testing.allocator }, &.{script}, &out));
     try std.testing.expectEqualStrings("a b c\n0.33:b\n0.33:b-c\n", out.buffered());
+}
+
+test "awk array collisions, growth and deletion during iteration" {
+    var buf: [64]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    const script =
+        \\BEGIN {
+        \\    a["a"]=0; a["/"]=1; a["a"]=2
+        \\    for(k in a) print k,a[k]
+        \\    for(i=0;i<402;i++) a[i]=i
+        \\    for(k in a) delete a[k]
+        \\    print length(a)
+        \\}
+    ;
+    try std.testing.expectEqual(0, try run(std.testing.io, std.testing.allocator, &.{ .array_hash_map = .empty, .allocator = std.testing.allocator }, &.{script}, &out));
+    try std.testing.expectEqualStrings("/ 1\na 2\n0\n", out.buffered());
 }

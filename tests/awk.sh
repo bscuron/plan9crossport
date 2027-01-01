@@ -122,3 +122,11 @@ compare '{NF=1;$3="z";print $0,$2,NF}'
 compare '{$1=1/3;CONVFMT="%.2f";print $1;CONVFMT="%.4f";print $0}'
 compare '{$1=1/3;CONVFMT="%.2f";print $0;CONVFMT="%.3f";print $1,$0}'
 compare '{$1=$1; OFS=":"; if (/a:b/ || length()==5) print; $0="hello there";print NF,$0}'
+
+# for-in walks chains in bucket order. Growth reverses the old chains.
+compare 'BEGIN{a[1]=1;a[10]=1;a["alpha"]=3;a["日"]=5;a["β"]=4;for(k in a) print k,a[k],(k<2),k+0}'
+compare 'BEGIN{for(i=0;i<100;i++)a[i]=i;for(k in a)print k;a[100]=100;for(k in a)print k;for(i=101;i<402;i++)a[i]=i;for(k in a)print k}'
+compare 'BEGIN{for(i=0;i<105;i++)a[i]=i;for(k in a){print k;delete a[k]};print length(a);a[1]=1;a[51]=2;for(k in a)print k}'
+compare 'BEGIN{a["aa"]=1;a["aa"]=2;a["ab"]=3;delete a["ab"];a["ab"]=4;for(k in a)print k,a[k];delete a;print length(a)}'
+compare 'function show(a,i) {for(i in a)print i,a[i]} BEGIN{split("A B C D E F G",a);show(a);ARGV[0]="awk";show(ARGV)}'
+compare 'BEGIN{a["d"]=1;for(k in a){print k;a["e"]=2;other[k]=3}}'
