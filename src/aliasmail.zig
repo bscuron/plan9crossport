@@ -5,83 +5,115 @@ const Io = std.Io;
 const Alloc = std.mem.Allocator;
 const Env = std.process.Environ.Map;
 const Str = []const u8;
-const eq = std.ascii.eqlIgnoreCase;
+const String = @import("string.zig").String;
+const InputStack = @import("string.zig").InputStack;
+
 fn unescape(a: Alloc, name: Str) !Str {
     const lower = try std.ascii.allocLowerString(a, name);
     var i: usize = 0;
     var n: usize = 0;
     while (i < lower.len) : (i += 1) {
-        if (i + 4 <= lower.len and std.mem.startsWith(u8, lower[i..], "%%") and std.ascii.isHex(lower[i + 2]) and std.ascii.isHex(lower[i + 3])) {
-            lower[n] = try std.fmt.parseInt(u8, lower[i + 2 .. i + 4], 16);
+        if (i + 4 <= lower.len and std.mem.startsWith(u8, lower[i..], "%%")) {
+            // hex2uint returns -512 for an invalid digit. Its low byte
+            // is zero when unescapespecial stores the result in a char.
+            const hi = std.fmt.charToDigit(lower[i + 2], 16) catch 0;
+            const lo = std.fmt.charToDigit(lower[i + 3], 16) catch 0;
+            lower[n] = (hi << 4) | lo;
             i += 3;
         } else lower[n] = lower[i];
+        if (lower[n] == 0) break;
         n += 1;
     }
     return lower[0..n];
 }
-fn loop(name: Str, target: Str, hosts: []const Str) bool {
-    if (eq(name, target)) return true;
-    const pair = if (std.mem.cutScalar(u8, target, '!')) |v| v else if (std.mem.cutScalar(u8, target, '@')) |v| .{ v[1], v[0] } else return false;
-    if (!eq(name, pair[1])) return false;
-    for (hosts) |h| if (h.len != 0 and eq(h, pair[0])) return true;
-    return false;
-}
+
 const Files = struct {
     io: Io,
     a: Alloc,
     dir: Io.Dir,
-    tables: std.ArrayList(Str) = .empty,
+    listing: String,
+    alias: String,
     debug: bool = false,
+    previous: Str = "",
     out: *Io.Writer,
-    fn read(f: *Files, path: Str, listing: bool, depth: usize) !void {
-        if (depth > 32) return error.IncludeLoop;
-        const data = f.dir.readFileAlloc(f.io, path, f.a, .unlimited) catch |err| switch (err) {
-            error.FileNotFound => return,
-            else => return err,
+
+    fn open(f: *Files, path: Str) !?InputStack {
+        return InputStack.init(f.a, f.io, f.dir, path) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => return err,
+            else => null,
         };
-        var lines = std.mem.tokenizeAny(u8, data, "\n\r");
-        while (lines.next()) |raw| {
-            const line = std.mem.trim(u8, raw, " \t");
-            if (line.len == 0) continue;
-            if (std.mem.startsWith(u8, line, "#include ")) {
-                const include = std.mem.trim(u8, line[9..], " \t\"'");
-                try f.read(include, listing, depth + 1);
-                continue;
-            }
-            if (line[0] == '#') continue;
-            if (listing) {
-                var names = std.mem.tokenizeAny(u8, line, " \t");
-                while (names.next()) |file| {
-                    if (file[0] == '#') break;
-                    if (f.debug) try f.out.print("file {s}\n", .{file});
-                    try f.read(file, false, depth + 1);
-                }
-            } else try f.tables.append(f.a, line);
-        }
     }
-    fn translate(f: *Files, name: Str, hosts: []const Str, from: bool) !void {
-        if (std.mem.findScalar(u8, name, '!') == null) for (f.tables.items) |line| {
-            var fields = std.mem.tokenizeAny(u8, line, " \t");
-            const key = fields.next() orelse continue;
-            if (f.debug) try f.out.print("comparing {s} to {s}\n", .{ key, name });
-            if (!eq(key, name)) continue;
-            var found = false;
-            while (fields.next()) |token| {
-                if (token[0] == '#') break;
-                const target = if (loop(name, token, hosts)) try std.mem.concat(f.a, u8, &.{ "local!", name }) else token;
-                if (from) {
-                    const domain = if (std.mem.cutScalar(u8, target, '!')) |v| v[0] else if (std.mem.cutScalar(u8, target, '@')) |v| v[1] else target;
-                    return f.out.writeAll(domain);
-                }
-                try f.out.print("{s}\n", .{target});
-                found = true;
+
+    fn read(f: *Files, path: Str) !void {
+        if (try f.open(path)) |input| {
+            var stack = input;
+            defer stack.deinit();
+            while (try stack.next(&f.listing) != null) try f.listing.append(" ");
+        }
+        if (f.debug) try f.out.print("files are {s}\n", .{f.listing.text()});
+    }
+
+    fn compare(f: *Files, left: Str, right: Str) !bool {
+        if (f.debug) try f.out.print("comparing {s} to {s}\n", .{ left, right });
+        return std.ascii.eqlIgnoreCase(left, right);
+    }
+
+    fn lookup(f: *Files, path: Str, names: []const Str) !bool {
+        if (f.debug) try f.out.print("lookup({s}, {s}, {s}, {s})\n", .{ names[0], if (names.len > 1) names[1] else "", path, f.previous });
+        try f.alias.reset();
+        var stack = try f.open(path) orelse return false;
+        defer stack.deinit();
+        var line = try String.init(f.a, 128);
+        defer line.deinit();
+        while (true) {
+            try line.restart();
+            const raw = try stack.next(&line) orelse break;
+            if (f.debug) try f.out.print("line is {s}\n", .{raw});
+            try line.restart();
+            const key = line.parse() orelse continue;
+            if (try f.compare(key, "#include")) continue;
+            if (!try f.compare(key, names[0])) continue;
+            while (line.parse()) |target| {
+                // Only convert user@host to host!user for loop detection.
+                const pair = std.mem.cutScalar(u8, target, '@');
+                const bang = if (pair) |v| try std.mem.concat(f.a, u8, &.{ v[1], "!", v[0] }) else target;
+                defer if (pair != null) f.a.free(bang);
+                for (names) |local| {
+                    if (try f.compare(bang, local)) {
+                        try f.alias.append("local!");
+                        try f.alias.append(names[0]);
+                        break;
+                    }
+                } else try f.alias.append(target);
+                try f.alias.append("\n");
             }
-            if (found) return;
-            break;
-        };
+            return true;
+        }
+        return false;
+    }
+
+    fn translate(f: *Files, names: []const Str, from: bool) !void {
+        const name = names[0];
+        if (std.mem.findScalar(u8, name, '!') == null) {
+            if (f.debug) try f.out.print("translate({s}, {s}, {s})\n", .{ name, f.listing.text(), f.previous });
+            try f.listing.restart();
+            while (f.listing.parse()) |path| {
+                const found = try f.lookup(path, names);
+                f.previous = f.alias.text();
+                if (!found) continue;
+                if (f.previous.len == 0) break;
+                if (!from) return f.out.writeAll(f.previous);
+                const first = std.mem.sliceTo(f.previous, '\n');
+                f.previous = std.mem.sliceTo(first, '!');
+                if (f.previous.len < first.len) return f.out.writeAll(f.previous);
+                if (std.mem.cutScalar(u8, first, '@')) |v| return f.out.writeAll(v[1]);
+                return f.out.writeAll(first);
+            }
+        }
         if (!from) try f.out.print("local!{s}\n", .{name});
     }
 };
+
 pub fn run(io: Io, gpa: Alloc, env: *const Env, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -89,33 +121,78 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, argv: []const [:0]const u8, out:
     const root = env.get("PLAN9") orelse try std.fs.path.resolve(a, &.{ try std.process.executableDirPathAlloc(io, a), ".." });
     const dir = try Io.Dir.cwd().openDir(io, try std.fs.path.join(a, &.{ root, "mail", "lib" }), .{});
     defer dir.close(io);
-    var files = Files{ .a = a, .io = io, .dir = dir, .out = out };
+    var listing = try String.init(gpa, 128);
+    defer listing.deinit();
+    var alias = try String.init(gpa, 128);
+    defer alias.deinit();
+    var files = Files{ .a = gpa, .io = io, .dir = dir, .out = out, .listing = listing, .alias = alias };
     var args = argv;
-    var listing: Str = "namefiles";
+    var path: Str = "namefiles";
     var from = false;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const arg = args[0];
         args = args[1..];
-        switch (arg[1]) {
+        if (std.mem.eql(u8, arg, "--")) break;
+        for (arg[1..], 2..) |flag, next| switch (flag) {
             'f' => from = true,
             'd' => files.debug = true,
             'n' => {
-                if (args.len == 0) return error.Usage;
-                listing = args[0];
-                args = args[1..];
+                if (next < arg.len) {
+                    path = arg[next..];
+                } else {
+                    if (args.len == 0) return error.Usage;
+                    path = args[0];
+                    args = args[1..];
+                }
+                break;
             },
-            else => return error.Usage,
-        }
+            else => {},
+        };
     }
-    try files.read(if (from) "fromfiles" else listing, true, 0);
-    const hosts = [_]Str{ env.get("sysname") orelse "", env.get("HOSTNAME") orelse "", env.get("COMPUTERNAME") orelse "" };
-    for (args) |name| try files.translate(try unescape(a, name), &hosts, from);
+    try files.read(if (from) "fromfiles" else path);
+    for (args) |arg| {
+        var names: [4]Str = undefined;
+        names[0] = try unescape(a, arg);
+        var count: usize = 1;
+        for ([_]Str{ "sysname", "HOSTNAME", "COMPUTERNAME" }) |key| {
+            const host = env.get(key) orelse continue;
+            if (host.len == 0) continue;
+            names[count] = try std.mem.concat(a, u8, &.{ host, "!", names[0] });
+            count += 1;
+        }
+        try files.translate(names[0..count], from);
+    }
     return 0;
 }
-test "self aliases and escaped input" {
+
+test "aliasmail escaped input" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     try std.testing.expectEqualStrings("name!user", try unescape(arena.allocator(), "Name%%21USER"));
-    try std.testing.expect(loop("name", "HOST!Name", &.{"host"}));
-    try std.testing.expect(!loop("name", "name@other", &.{"host"}));
+    try std.testing.expectEqualStrings("name", try unescape(arena.allocator(), "Name%%00USER"));
+}
+
+test "aliasmail follows libString includes, quoting, continuations and first match" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "mail/lib");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "mail/lib/alternate", .data = "#include\tlisting\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "mail/lib/listing", .data = "absent 'names one'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "mail/lib/fromfiles", .data = "\"names one\"\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "mail/lib/names one", .data = "#include\tmore\nSelf fallback\nempty fallback\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "mail/lib/more", .data = "  # ignored\n'space name' \"First Last\" \\\nnext@Example # literal\nSelf SELF@Here\nempty\nsender a@Domain second\n" });
+    const root = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path });
+    defer t.allocator.free(root);
+    var env = Env.init(t.allocator);
+    defer env.deinit();
+    try env.put("PLAN9", root);
+    try env.put("sysname", "here");
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try t.expectEqual(0, try run(t.io, t.allocator, &env, &.{ "-nalternate", "--", "SPACE%%20NAME", "Self", "empty", "X%%21Y" }, &out.writer));
+    try t.expectEqualStrings("First Last\nnext@Example\n#\nliteral\nlocal!self\nlocal!empty\nlocal!x!y\n", out.written());
+    out.clearRetainingCapacity();
+    try t.expectEqual(0, try run(t.io, t.allocator, &env, &.{ "-fnabsent", "Self", "sender" }, &out.writer));
+    try t.expectEqualStrings("localDomain", out.written());
 }
