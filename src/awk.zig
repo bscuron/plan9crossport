@@ -140,6 +140,9 @@ const Engine = struct {
     input: ?Io.File.Reader = null,
     stdin: bool = false,
     input_buf: [8192]u8 = undefined,
+    // readrec retains FS for later resplitting of $0. Before any input
+    // has been read, even in BEGIN, the saved separator is a space.
+    input_fs: [100]u8 = [_]u8{' '} ++ @as([99]u8, @splat(0)),
     globals: Variables = .{},
     locals: ?*Variables = null,
     fields: std.ArrayList(Value) = .empty,
@@ -267,8 +270,10 @@ const Engine = struct {
         e.fields.items[0] = Value.input(w.written());
         try e.set("NF", Value.count(e.fields.items.len - 1));
     }
-    fn split(e: *Engine, s: Str, sep: Str, explicit_regex: bool) ![]const Value {
+    const SplitMode = enum { record, string, regex };
+    fn split(e: *Engine, s: Str, sep: Str, mode: SplitMode) ![]const Value {
         const a = e.scratch;
+        const explicit_regex = mode == .regex;
         var parts: std.ArrayList(Value) = .empty;
         if (!explicit_regex and s.len == 0) return parts.items;
         if (!explicit_regex and eq(sep, " ")) {
@@ -277,22 +282,25 @@ const Engine = struct {
         } else if (!explicit_regex and sep.len == 0) {
             var rest = s;
             while (utf.decode(rest)) |r| {
-                try parts.append(a, Value.string(rest[0..r.width]));
+                try parts.append(a, Value.input(rest[0..r.width]));
                 rest = rest[r.width..];
             }
         } else if (!explicit_regex and sep.len == 1) {
-            var it = std.mem.splitSequence(u8, s, sep);
+            // A single-byte separator also splits embedded newlines.
+            var it = std.mem.splitAny(u8, s, &.{ sep[0], '\n' });
             while (it.next()) |part| try parts.append(a, Value.input(part));
         } else {
             const re = try e.compiled(sep);
             var start: usize = 0;
-            var at: usize = 0;
-            while (at < s.len) {
-                const span = (try re.find(s, at)) orelse break;
+            while (start < s.len) {
+                // refldbld restarts the regexp on each record suffix.
+                // split() advances within the original string, so ^ only
+                // matches its beginning (or a position after a newline).
+                const base = if (mode == .record) start else 0;
+                const span = (try re.find(s[base..], start - base)) orelse break;
                 if (span.start == span.end) break;
-                try parts.append(a, Value.input(s[start..span.start]));
-                start = span.end;
-                at = start;
+                try parts.append(a, Value.input(s[start .. base + span.start]));
+                start = base + span.end;
             }
             try parts.append(a, Value.input(s[start..]));
         }
@@ -301,7 +309,7 @@ const Engine = struct {
     fn splitRecord(e: *Engine, s: Str) !void {
         e.fields = .empty;
         try e.fields.append(e.scratch, Value.input(s));
-        try e.fields.appendSlice(e.scratch, try e.split(s, try e.setting("FS"), false));
+        try e.fields.appendSlice(e.scratch, try e.split(s, std.mem.sliceTo(&e.input_fs, 0), .record));
         try e.set("NF", Value.count(e.fields.items.len - 1));
     }
 
@@ -461,7 +469,7 @@ const Engine = struct {
         if (args.len < 2) return error.MissingArgument;
         if (eq(name, "split")) {
             const sep = if (args.len > 2) try e.pattern(args[2]) else try e.setting("FS");
-            const parts = try e.split(s, sep, args.len > 2 and args[2].kind == .regex);
+            const parts = try e.split(s, sep, if (args.len > 2 and args[2].kind == .regex) .regex else .string);
             const t = try e.array(args[1].text);
             Variables.clear(e.gpa, t);
             for (parts, 1..) |part, i| try Variables.set(e.gpa, t, try std.fmt.allocPrint(a, "{d}", .{i}), part);
@@ -760,6 +768,10 @@ const Engine = struct {
     }
 
     fn readRecord(e: *Engine, r: *Io.Reader) !?[]u8 {
+        const fs = try e.setting("FS");
+        if (fs.len >= e.input_fs.len) return e.runtimeErrorAt(e.last_line, "field separator {s}... is too long", .{fs[0..10]});
+        @memcpy(e.input_fs[0..fs.len], fs);
+        e.input_fs[fs.len] = 0;
         const rs = try e.setting("RS");
         const delim = if (rs.len == 0) '\n' else rs[0];
         var record_buf = Io.Writer.Allocating.init(e.gpa);
@@ -780,6 +792,8 @@ const Engine = struct {
             if (c == '\n') break;
             try record_buf.writer.writeByte('\n');
         }
+        // Read through RS before exposing the NUL-terminated C string.
+        record_buf.writer.end = std.mem.sliceTo(record_buf.written(), 0).len;
         return try record_buf.toOwnedSlice();
     }
     fn finishInput(e: *Engine) void {

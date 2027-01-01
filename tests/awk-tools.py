@@ -86,6 +86,8 @@ with TemporaryDirectory() as path:
         'BEGIN{\nx=1\nprint x/0\n}',
         '{print 1%0}',
         '{print $-2}',
+        'BEGIN{FS="' + 'x' * 100 + '"}{print NF}',
+        '{FS="' + 'β' * 50 + '"}',
     ]:
         def check_error(command):
             result = subprocess.run(
