@@ -90,6 +90,8 @@ pub const Device = struct {
     names: std.StringHashMapUnmanaged(StorageId) = .empty,
     aliases: std.AutoHashMapUnmanaged(u32, Alias) = .empty,
     info_id: ?u32 = 0,
+    display: ?Display = null,
+    dpi: i32 = 100,
 
     replacement: ?Image = null,
     flush: bool = false,
@@ -196,14 +198,25 @@ pub const Device = struct {
         d.snarf.deinit(d.a);
     }
     pub fn initScreen(d: *Device, size: Str) !void {
+        if (d.images.contains(0)) return error.AlreadyInitialized;
         var width: i32 = 800;
         var height: i32 = 600;
         var sizes = std.mem.tokenizeAny(u8, size, "xX, +-");
         if (sizes.next()) |s| width = std.fmt.parseInt(u16, s, 10) catch 800;
         if (sizes.next()) |s| height = std.fmt.parseInt(u16, s, 10) catch 600;
+        // xattach skips X resources entirely when winsize is supplied.
+        if (size.len == 0 and @import("builtin").os.tag != .windows) {
+            if (d.display) |host| {
+                if (std.mem.eql(u8, host.env.get("PLAN9_DISPLAY") orelse "", "x11")) {
+                    const defaults = try @import("window.zig").xDefaults(host.io, d.a, host.env);
+                    width = defaults.size.w;
+                    height = defaults.size.h;
+                    d.dpi = defaults.dpi orelse 100;
+                }
+            }
+        }
         const rect = draw.Rect(0, 0, width, height);
         try imageRect(rect);
-        if (d.images.contains(0)) return error.AlreadyInitialized;
         var im = try Image.init(d.a, rect, draw.XRGB32);
         errdefer im.deinit();
         im.fill(0xffffffff);
@@ -554,7 +567,9 @@ pub const Device = struct {
                 'q' => {
                     const count = try r.takeByte();
                     for (try r.take(count)) |key| if (key != 'd') return error.BadQuery;
-                    const dpi = "        100 ";
+                    var digits: [11]u8 = undefined;
+                    var field: [12]u8 = undefined;
+                    const dpi = try std.fmt.bufPrint(&field, "{s:>11} ", .{try std.fmt.bufPrint(&digits, "{d}", .{d.dpi})});
                     const reply = try d.newReply(@as(usize, count) * dpi.len);
                     for (0..count) |i| @memcpy(reply[i * dpi.len ..][0..dpi.len], dpi);
                 },
@@ -890,7 +905,7 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
     var active = false;
     defer if (active) window.close();
     var events: Events = .{};
-    var device = Device{ .a = a };
+    var device = Device{ .a = a, .display = display };
     defer device.deinit();
     while (true) {
         if (active and try window.ready(in.bufferedLen() != 0)) {

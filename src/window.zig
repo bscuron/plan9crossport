@@ -40,9 +40,7 @@ fn resourceDpi(resources: []const u8) ?i32 {
         const pair = std.mem.cutScalar(u8, line, ':') orelse continue;
         const key = std.mem.trim(u8, pair[0], " \t");
         if (!std.mem.eql(u8, key, "Xft.dpi") and !std.mem.eql(u8, key, "Xft*dpi")) continue;
-        var values = std.mem.tokenizeAny(u8, pair[1], " \t\r.");
-        const dpi = std.fmt.parseInt(i32, values.next() orelse continue, 10) catch continue;
-        if (dpi > 0 and dpi <= 2048) return dpi;
+        return @import("strtol.zig").atoi(pair[1]);
     }
     return null;
 }
@@ -76,10 +74,18 @@ pub fn desktop(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ
         return .{ .size = screenFraction(@intCast(width), @intCast(height)) };
     }
     if (mac and !std.mem.eql(u8, env.get("PLAN9_DISPLAY") orelse "", "x11")) return .{ .size = .{ .w = 800, .h = 600 } };
+    const defaults = try xDefaults(io, a, env);
+    const dpi = defaults.dpi orelse 133;
+    return .{ .size = defaults.size, .dpi = if (dpi > 0 and dpi <= 2048) dpi else 133 };
+}
+
+// Keep an absent resource distinct from a configured value. libdraw
+// applications and the devdraw protocol use different fallback DPIs.
+pub fn xDefaults(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map) !struct { size: Size, dpi: ?i32 } {
     var screen: @import("xwindow.zig") = undefined;
     try screen.openHidden(io, a, env);
     defer screen.close();
-    return .{ .size = screenFraction(screen.root_width, screen.root_height), .dpi = (xDpi(&screen, io, a, env) catch null) orelse 133 };
+    return .{ .size = screenFraction(screen.root_width, screen.root_height), .dpi = xDpi(&screen, io, a, env) catch null };
 }
 
 test "devdraw startup size limits wide and tall desktops" {
