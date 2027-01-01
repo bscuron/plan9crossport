@@ -1021,6 +1021,20 @@ transfers. Raw command and snarf replies are borrowed until the next
 request. Call `close` when done. Run `zig test src/drawclient_test.zig`
 after installation to exercise the offscreen server.
 
+Use `plan9.Display.TextFont` with an open display and a local
+`plan9.font.Font`. Both `measure` and `stringN` accept UTF-8 bytes
+(`.{ .utf8 = "café" }`) or a slice of `u21` code points (`.{ .runes = text }`).
+The limit counts characters. Pass `TextFont.all` for the usual libdraw
+limit. Both forms stop at a zero character. Measurement populates the same
+glyph cache as drawing. Call `deinit` on the text font before closing the
+display or freeing the local font.
+
+Use `Image.getRect` for an interactive sweep. To handle mouse events
+yourself, create a `plan9.Display.Outline` with `.dst` set to the target
+image. Pair each `show` with `restore`. Only the border strips are saved,
+so updates inside the outline survive. Call `deinit` before freeing the
+image.
+
 `plan9.memdraw.Image` holds packed scanlines. `readmemimage` reads compressed
 or uncompressed Plan 9 images, including legacy depth headers.
 `memellipse` draws filled and outlined ellipses, including brushed strokes
@@ -1046,8 +1060,9 @@ the 9P2000 codec,
 a synchronous client and the stream-based RAM filesystem server.
 Use `plan9.ar.Header` for fixed-width archive members and `plan9.keyboard`
 for special key runes. `plan9.cursor.scalecursor` doubles the masks and
-offset of a 16-pixel cursor. `Display.setCursor` installs
-the supplied 32-pixel shape or doubles the 16-pixel one. Pass two nulls
+offset of a 16-pixel cursor. `Display.setCursor` sends
+both sizes, doubling the 16-pixel shape if no larger shape is supplied.
+X11 devdraw uses the 16-pixel shape. Pass two nulls
 to restore the standard arrow. `plan9.mach.source` finds a named function
 in an ELF image with embedded DWARF.
 Keep registered AVL walks at a stable address until `end()`. Release an
