@@ -59,3 +59,14 @@ compare("%%\na/b/c ;\n%%\n", "-Q")
 compare("%%" + trailer, "-t", scan=b"abc\nabc\n")
 for grammar in ("%%\na {\n", "%%\na { /*", '%%\na { "abc', '%%\na { "abc\n', "%{\nabc\n"):
     compare(grammar)
+
+# Counted repetition binds to the current concatenation, and the finite
+# range production behaves differently from the exact and open-ended ones.
+for pattern in ("ab{2}", "a[bc]{2}", "a(b){2}", "a(b{2})", "a|b{2}", "x{D}{2}",
+                "a{2}b{2}", "a{2}{2}", "ab{2,3}", "ab{2,}", "a{3,1}b", "a{0}b",
+                "a{0,0}b", "a{0,2}b", "a{0,}b", "a{1,}b", "a{2}+", "a{2,4}?",
+                "a{010}", "a{09}b", "a{4294967295}", "a{4294967295,}", '"ab"+',
+                '"ab"*b', '(a/b){2}', '(a/b){1,3}', 'a/b{2}', 'a{2}/b'):
+    compare("D [0-9]\n%%\n" + pattern + ' { printf("<%s>",yytext); }\n. ECHO;' + trailer, "-t",
+            scan=b"abba abab ababab aab aabaab aaaab b ab abbb abcc x11 x1x2 aa aaa aaaaaaaa\n")
+compare("%%\na{0,0} ;\na{4294967295} ;\na{-1} ;\n%%\n")
