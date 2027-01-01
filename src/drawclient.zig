@@ -33,7 +33,7 @@ pub fn open(io: Io, a: Alloc, argv: []const Str, env: ?*const std.process.Enviro
 }
 
 fn openClient(io: Io, a: Alloc, argv: []const Str, env: ?*const std.process.Environ.Map, size: Str, title: Str, trace: bool) !Display {
-    var d = Display{ .io = io, .a = a, .trace = trace, .subfont_cache = .{ .a = a, .fit_ascent = fitSubfontAscent }, .child = try std.process.spawn(io, .{ .argv = argv, .environ_map = env, .stdin = .pipe, .stdout = .pipe }) };
+    var d = Display{ .io = io, .a = a, .trace = trace, .subfont_cache = .{ .a = a, .on_attach = attachSubfont }, .child = try std.process.spawn(io, .{ .argv = argv, .environ_map = env, .stdin = .pipe, .stdout = .pipe }) };
     errdefer d.close();
     var buf = Io.Writer.Allocating.init(a);
     defer buf.deinit();
@@ -611,13 +611,15 @@ fn remoteSubfont(d: *Display, shared: *TextFont.LocalFont.Shared) !Subfont {
     return stored.*;
 }
 
-// loadchar permanently raises the shared bitmap the first time a range
-// attaches to a subfont with excess ascent. Leave the sentinel unchanged.
-fn fitSubfontAscent(cache: *TextFont.LocalFont.SubfontCache, shared: *TextFont.LocalFont.Shared, ascent: i32) !void {
-    const actual: i8 = @truncate(shared.sub.ascent *% shared.scale);
-    if (actual <= ascent) return;
-    if (ascent < 0) return error.BadFont;
+fn attachSubfont(cache: *TextFont.LocalFont.SubfontCache, shared: *TextFont.LocalFont.Shared, ascent: i32) !void {
     const d: *Display = @fieldParentPtr("subfont_cache", cache);
+    // _getsubfont scales the packed Fontchars before loadchar checks for
+    // a zero advance or uses the signed bearing to position the glyph.
+    if (shared.scale != 1) _ = try d.remoteSubfont(shared);
+    if (shared.sub.ascent <= ascent) return;
+    if (ascent < 0) return error.BadFont;
+    // Raise the shared bitmap on first attachment to a font with lower
+    // ascent. Leave the sentinel unchanged.
     const sub = try d.remoteSubfont(shared);
     const delta: u8 = @intCast(sub.ascent - ascent);
     const b = sub.bits;

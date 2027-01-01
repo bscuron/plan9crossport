@@ -245,6 +245,7 @@ test "libdraw named attachment, public screen, stacking and window origins" {
         try t.expectEqual(cache_id, mixed.cache.?.image.id);
     }
     if (env.get("P9_TEST_FONT")) |spec| {
+        try checkScaledMetrics(&d, spec);
         try checkSharedAscent(&d);
         try checkEditedSubfont(&d);
         try checkLoadChar(&d);
@@ -255,6 +256,30 @@ test "libdraw named attachment, public screen, stacking and window origins" {
         try checkDefaultSubfonts(&d);
         try checkDisplayFormats(&d, spec);
     }
+}
+
+fn checkScaledMetrics(d: *Display, spec: []const u8) !void {
+    const descriptor = "8 6\n65 67 wrap\n";
+    const scaled = try std.fmt.allocPrint(d.a, "2*{s}", .{spec});
+    defer d.a.free(scaled);
+    var f = try d.buildFont(descriptor, scaled);
+    defer f.deinit();
+    const dst = try d.allocImage(draw.Rect(0, 0, 16, 6), draw.GREY8, false, 0xffffffff);
+    defer dst.free() catch {};
+    try t.expectEqual(262, (try f.string(dst, draw.Pt(4, 0), dst.r, "ABC", .{ .image = try d.constant(false) }, null, .SoverD)).x);
+    var row = try mem.Image.init(d.a, draw.Rect(0, 0, 16, 1), draw.GREY8);
+    defer row.deinit();
+    try d.unloadImage(dst.id, row);
+    for (row.data, 0..) |value, i| try t.expectEqual(@as(u8, if (i == 2 or i == 3 or i == 10 or i == 11) 0 else 255), value);
+    const key = (try Display.subfontName(d.io, d.a, "wrap", scaled, 8)).?;
+    defer d.a.free(key);
+    var sf = (try d.lookupSubfont(key)).?;
+    defer sf.deinit();
+    try t.expectEqual(4, sf.table[5]);
+    try t.expectEqual(0, sf.table[11]);
+    try t.expectEqual(254, sf.table[17]);
+    try t.expectEqual(-2, @as(i8, @bitCast(sf.table[4])));
+    try t.expectEqual(2, sf.table[16]);
 }
 
 fn checkSharedAscent(d: *Display) !void {
