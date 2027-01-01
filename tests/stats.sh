@@ -18,6 +18,7 @@ cat >auxstats <<'SH'
 echo "$*" >>"$PWD/args"
 /bin/sleep 0.45
 printf 'mem =50 100\nswap =25 100\n'
+if [ -f overflow ]; then printf 'cpu =130 100\nbattery =-1 100\n'; fi
 SH
 chmod +x auxstats
 # Keep threadmain attached on OpenBSD while updateproc and keyboard run.
@@ -66,7 +67,16 @@ int main(int argc, char **argv){
     if(!w) return 2;
     XResizeWindow(d,w,320,240);
     XSync(d,False);
-    if(argc == 1){
+    if(argc == 3){
+        /* A changed maximum redraws the graph, clearing the overflow text.
+           The next sample prints it until the window is resized. */
+        usleep(1250000);
+        capture(d,w);
+        usleep(750000);
+        capture(d,w);
+        XResizeWindow(d,w,321,240);
+        capture(d,w);
+    }else if(argc == 1){
         usleep(1250000);
         capture(d,w);
     }else{
@@ -116,26 +126,34 @@ python3 - "$stats" <<'PY'
 import subprocess as sp,sys
 from pathlib import Path
 
-def run(cmd,args,menu=False):
+def run(cmd,args,*mode):
     Path("args").write_text("")
     p=sp.Popen([cmd,*args])
     try:
-        data=sp.check_output(["./probe"] + (["menu"] if menu else []),timeout=6)
+        data=sp.check_output(["./probe"] + list(mode),timeout=6)
         status=p.wait(timeout=5)
         return data,status,sorted(Path("args").read_text().splitlines())
     finally:
         if p.poll() is None: p.kill()
         p.wait()
 
+size=320*240*3
+Path("overflow").touch()
+a=run("./ref",["-YCb"],"overflow","resize")
+b=run(sys.argv[1],["-YCb"],"overflow","resize")
+assert a[1:] == b[1:]
+for i in range(3):
+    x,y=(data[0][i*size:(i+1)*size] for data in (a,b))
+    assert len(x)==size and x==y, (i, sum(c!=d for c,d in zip(x,y)))
+Path("overflow").unlink()
 for args in (["-Ymw","-W320x240"],["-LS2","-nI","local.example","other.example:fixture"]):
     a=run("./ref",args)
     b=run(sys.argv[1],args)
     assert a[1:] == b[1:], (a[1:], b[1:])
     assert a[0] == b[0], (args, sum(i!=j for i,j in zip(a[0],b[0])))
-a=run("./ref",["-T30","-l"],True)
-b=run(sys.argv[1],["-T30","-l"],True)
+a=run("./ref",["-T30","-l"],"menu")
+b=run(sys.argv[1],["-T30","-l"],"menu")
 assert a[1:] == b[1:]
-size=320*240*3
 for i in range(9):
     x,y=(data[0][i*size:(i+1)*size] for data in (a,b))
     assert x==y, (i, sum(c!=d for c,d in zip(x,y)))

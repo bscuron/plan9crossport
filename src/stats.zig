@@ -213,7 +213,7 @@ fn text(screen: mem.Image, font: *Font, origin: d.Point, string: Str, limit: i32
 
 const Trace = struct {
     history: std.ArrayList(u64) = .empty,
-    max: u64 = 1,
+    max: u64 = 0,
 
     fn resize(t: *Trace, a: Alloc, width: usize) !void {
         const old = t.history.items.len;
@@ -224,7 +224,8 @@ const Trace = struct {
         const data = t.history.items;
         if (data.len == 0) return;
         @memmove(data[1..], data[0 .. data.len - 1]);
-        data[0] = value;
+        // update1 receives the unsigned reading as a signed long.
+        data[0] = if (value > std.math.maxInt(i64)) 0 else value;
     }
     fn y(t: Trace, r: d.Rectangle, v: u64, opt: *const Options) i32 {
         var ratio = float(v) / (float(t.max) * opt.scale);
@@ -237,13 +238,15 @@ const Trace = struct {
         const n = try @import("format.zig").snprint(buf, "%g", &.{.{ .float = value }});
         return buf[0..n];
     }
-    fn paint(t: Trace, screen: mem.Image, r: d.Rectangle, colors: Palette, opt: *const Options, font: *Font) !void {
+    fn paint(t: Trace, screen: mem.Image, r: d.Rectangle, colors: Palette, opt: *const Options, font: *Font, redraw: bool) !void {
         if (d.Dx(r) <= 0 or d.Dy(r) < 2) return;
         const data = t.history.items;
         var prev = t.y(r, data[0], opt);
         for (data[1..], 0..) |value, i| {
             const x = r.max.x - 1 - @as(i32, @intCast(i));
             const cur = t.y(r, value, opt);
+            // redraw starts with a single point at the left edge.
+            if (redraw and x == r.min.x) prev = cur;
             const upper = @min(prev, cur);
             const lower = @max(prev, cur) + 2;
             box(screen, d.Rect(x, r.min.y, x + 1, upper), colors.background);
@@ -251,7 +254,7 @@ const Trace = struct {
             box(screen, d.Rect(x, lower, x + 1, r.max.y), colors.fill);
             prev = cur;
         }
-        if (float(data[0]) > float(t.max) * opt.scale * (if (opt.log) @as(f64, 10) else 1) and d.Dx(r) >= try font.stringWidth("9999999")) {
+        if (!redraw and float(data[0]) > float(t.max) * opt.scale * (if (opt.log) @as(f64, 10) else 1) and d.Dx(r) >= try font.stringWidth("9999999")) {
             var buf: [32]u8 = undefined;
             try text(screen, font, r.min, try std.fmt.bufPrint(&buf, "{d}", .{data[0]}), r.max.x);
         }
@@ -280,6 +283,8 @@ const Stats = struct {
     machines: []Machine,
     rows: std.ArrayList(Row) = .empty,
     next_color: usize = 0,
+    redraw: bool = true,
+    changed_max: bool = false,
 
     fn deinit(s: *Stats) void {
         for (s.rows.items) |row| row.deinit(s.a);
@@ -329,8 +334,8 @@ const Stats = struct {
             if (s.rows.items.len > 1) s.rows.orderedRemove(i).deinit(s.a);
         } else try s.add(metric);
     }
-    fn update(s: *Stats, io: Io, push: bool) bool {
-        var changed = false;
+    fn update(s: *Stats, io: Io, push: bool) void {
+        s.redraw = !push;
         for (s.machines, 0..) |*m, i| {
             m.lock.lockUncancelable(io);
             defer m.lock.unlock(io);
@@ -339,12 +344,17 @@ const Stats = struct {
                 const t = &row.traces[i];
                 const value = c.sample(row.metric, s.opt.interval);
                 const max = @max(c.max, 1);
-                if (t.max != max) changed = true;
+                if (t.max != max) s.changed_max = true;
                 t.max = max;
                 if (push) t.push(value);
             }
         }
-        return changed;
+        // Like updateproc, consume pending maximum changes only on a
+        // timer tick. A full redraw takes a fresh reading without scrolling.
+        if (push and s.changed_max) {
+            s.changed_max = false;
+            s.update(io, false);
+        }
     }
     fn draw(s: *Stats, screen: mem.Image, font: *Font) !void {
         const w = d.Dx(screen.r);
@@ -398,7 +408,7 @@ const Stats = struct {
                 box(screen, d.Rect(x - 1, y, x, bottom), 0);
                 if (end <= x) continue;
                 try trace.resize(s.a, @intCast(end - x));
-                try trace.paint(screen, d.Rect(x, y, end, bottom), row.palette, s.opt, font);
+                try trace.paint(screen, d.Rect(x, y, end, bottom), row.palette, s.opt, font, s.redraw);
             }
         }
     }
@@ -500,12 +510,12 @@ pub fn run(io: Io, a: Alloc, env: *const Env, _: Str, args: []const [:0]const u8
     var labels: [metrics.len][32]u8 = undefined;
     var dirty = true;
     var tick = Io.Timestamp.now(io, .awake).toMilliseconds();
-    _ = stats.update(io, false);
+    stats.update(io, false);
     try stats.draw(screen, &font);
     while (true) {
         const now = Io.Timestamp.now(io, .awake).toMilliseconds();
         if (menu == null and now >= tick) {
-            if (stats.update(io, true)) _ = stats.update(io, false);
+            stats.update(io, true);
             tick = now + opt.interval;
             dirty = true;
         }
@@ -525,7 +535,7 @@ pub fn run(io: Io, a: Alloc, env: *const Env, _: Str, args: []const [:0]const u8
                 const next = try mem.Image.init(a, d.Rect(0, 0, r.w, r.h), d.XRGB32);
                 screen.deinit();
                 screen = next;
-                _ = stats.update(io, false);
+                stats.update(io, false);
                 menu = null;
                 dirty = true;
             },
@@ -537,7 +547,7 @@ pub fn run(io: Io, a: Alloc, env: *const Env, _: Str, args: []const [:0]const u8
                         if (popup.selected) |row| {
                             last = popup.layout.offset + row;
                             try stats.toggle(metrics[@intCast(last)]);
-                            _ = stats.update(io, false);
+                            stats.update(io, false);
                         }
                         menu = null;
                         dirty = true;
@@ -616,4 +626,32 @@ test "expand stats flags, keep history through resize and retain the last graph"
     try t.expectEqual(Metric.idle, stats.rows.items[0].metric);
     try stats.toggle(.mem);
     try t.expectEqual(2, stats.rows.items.len);
+}
+
+test "maximum changes resample all rows without scrolling the load history twice" {
+    const t = std.testing;
+    var machines = [_]Machine{.{ .name = "local" }};
+    var stats = Stats{ .a = t.allocator, .machines = &machines, .opt = &.{} };
+    defer stats.deinit();
+    try stats.add(.load);
+    try stats.add(.battery);
+    for (stats.rows.items) |row| try row.traces[0].resize(t.allocator, 3);
+    const load = &machines[0].counters[@backingInt(Metric.load)];
+    const battery = &machines[0].counters[@backingInt(Metric.battery)];
+    battery.* = .{ .absolute = true, .value = 130, .max = 100 };
+
+    stats.update(t.io, false);
+    stats.update(t.io, true);
+    try t.expect(stats.redraw);
+    try t.expectEqual(3, load.ticks);
+    stats.update(t.io, true);
+    try t.expect(!stats.redraw);
+    try t.expectEqual(4, load.ticks);
+
+    battery.max = 200;
+    battery.value = std.math.maxInt(u64);
+    stats.update(t.io, true);
+    try t.expect(stats.redraw);
+    try t.expectEqual(6, load.ticks);
+    try t.expectEqualSlices(u64, &.{ 0, 130, 130, 0 }, stats.rows.items[1].traces[0].history.items);
 }
