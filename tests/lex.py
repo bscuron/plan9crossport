@@ -70,3 +70,11 @@ for pattern in ("ab{2}", "a[bc]{2}", "a(b){2}", "a(b{2})", "a|b{2}", "x{D}{2}",
     compare("D [0-9]\n%%\n" + pattern + ' { printf("<%s>",yytext); }\n. ECHO;' + trailer, "-t",
             scan=b"abba abab ababab aab aabaab aaaab b ab abbb abcc x11 x1x2 aa aaa aaaaaaaa\n")
 compare("%%\na{0,0} ;\na{4294967295} ;\na{-1} ;\n%%\n")
+
+# A reversed range excludes the lower endpoint unless another entry
+# includes it. Lex warns when a range crosses ASCII letter/digit groups.
+for pattern in ("[z-a]", "[9-0]", "[a-zA-Z_]", "[A-z]", "[z-A]", "[^Z-A]", "[a-b-c]",
+                "[-0-9]", "[a-]", r"[\-a]", r"[\101-\132]", r"[\]-a]", r"[\a]", r"\a"):
+    compare("%%\n" + pattern + ' { printf("<%s>",yytext); }\n. ECHO;' + trailer, "-t",
+            scan=b"abc xyz ABC XYZ 012389 _-]\\^\x07\n")
+compare("%%\n[A-z] {\n ECHO;\n}\n[0-A] ;\n%%\n")
