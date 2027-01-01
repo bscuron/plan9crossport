@@ -1138,6 +1138,7 @@ pub const TextFont = struct {
             for (f.entries[0 .. f.capacity + look]) |*e| {
                 if (e.age != 0) e.age = (e.age >> 2) + 1;
             }
+            f.font.renormalizeSubfonts();
             f.age = 16384;
         }
         f.age += 1;
@@ -1196,7 +1197,7 @@ pub const TextFont = struct {
                 if (entry.age == f.age) break;
                 // C cachechars returns the current batch before loading
                 // a new subfont. The foreground restarts on the next draw.
-                const found = f.font.cachedGlyph(rune.value, &f.display.subfont_cache) catch |err| switch (err) {
+                const found = f.font.cachedGlyphAt(rune.value, &f.display.subfont_cache, f.age) catch |err| switch (err) {
                     // Flush the valid prefix with its original font, then
                     // retry this rune and the rest of the call in the
                     // default font. Stop if the default itself failed.
