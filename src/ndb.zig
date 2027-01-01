@@ -518,13 +518,8 @@ pub const FileSearch = struct {
         if (info == null or info.?.inode != db.inode or Ndb.qidVersion(info.?) != db.version)
             try ndbreopen(db);
         s.generation = db.generation;
-        for (db.cache.items, 0..) |item, i| {
-            if (!eq(item.key, s.key) or !eq(item.value, s.value)) continue;
-            _ = db.cache.orderedRemove(i);
-            db.cache.insertAssumeCapacity(0, item);
-            s.position = item.position;
-            return item.entry;
-        }
+        // hfopen runs before _ndbcachesearch. A new index is retained
+        // for subsequent lookups even if this query resumes a cached scan.
         const a = db.arena.allocator();
         var index: ?Index = null;
         if (!db.nohash) {
@@ -533,6 +528,13 @@ pub const FileSearch = struct {
                 index = try db.source.indexFor(db.io, a, s.key);
                 if (index != null) try db.source.indexes.put(a, try a.dupe(u8, s.key), index);
             }
+        }
+        for (db.cache.items, 0..) |item, i| {
+            if (!eq(item.key, s.key) or !eq(item.value, s.value)) continue;
+            _ = db.cache.orderedRemove(i);
+            db.cache.insertAssumeCapacity(0, item);
+            s.position = item.position;
+            return item.entry;
         }
         s.position = .{ .offsets = if (index) |h| h.lookup(s.value) else null };
         const hit = if (index == null and db.source.bytes.len > 128 * 1024) blk: {
@@ -1506,4 +1508,35 @@ test "file ndbgetvalue and ndbgetval return the same entry and preserve continua
     try t.expectEqualStrings("default", found.?.fields[0].value);
     try t.expectEqualStrings(long, bounded.fields[1].value);
     try t.expect(value.ptr != found.?.fields[1].value.ptr);
+}
+
+test "cached NDB lookup opens a new index without changing the cached continuation" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "db" });
+    defer t.allocator.free(path);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "db", .data = "sys=a tag=first\nsys=b tag=second\nsys=a tag=third\n" });
+    var log = Io.Writer.Discarding.init(&.{});
+    const db = try ndbopen(t.io, t.allocator, path, &log.writer);
+    defer ndbclose(db);
+    var scan = db.search("sys", "a", &log.writer);
+    try t.expectEqualStrings("first", (try scan.nextValue("tag")).?);
+
+    // A current one-slot index with no entries distinguishes an indexed
+    // miss from a linear search of the underlying data.
+    var index: [11]u8 = undefined;
+    std.mem.writeInt(u32, index[0..4], db.source.mtime, .little);
+    std.mem.writeInt(u32, index[4..8], 1, .little);
+    std.mem.writeInt(u24, index[8..11], empty, .little);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "db.sys", .data = &index });
+    var cached = db.search("sys", "a", &log.writer);
+    try t.expectEqualStrings("first", (try cached.nextValue("tag")).?);
+    try tmp.dir.deleteFile(t.io, "db.sys");
+    try t.expectEqualStrings("third", (try cached.nextValue("tag")).?);
+    var indexed = db.search("sys", "b", &log.writer);
+    try t.expect(try indexed.next() == null);
+    try ndbreopen(db);
+    var fresh = db.search("sys", "b", &log.writer);
+    try t.expectEqualStrings("second", (try fresh.nextValue("tag")).?);
 }
