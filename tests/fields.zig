@@ -816,6 +816,31 @@ test "lib9 opentemp access modes, private permissions and ORCLOSE" {
     }
 }
 
+extern fn readn(c_int, [*]u8, c_long) c_long;
+extern fn p9write(c_int, [*]const u8, c_long) c_long;
+
+test "lib9 readn and write counts include binary data and stop at EOF" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const original = try tmp.dir.createFile(t.io, "original", .{ .read = true });
+    defer original.close(t.io);
+    const port = try tmp.dir.createFile(t.io, "port", .{ .read = true });
+    defer port.close(t.io);
+    const data = "a\x00bxyz";
+    for ([_][]const u8{ "", data[0..2], data[2..] }) |part| {
+        const n = p9write(original.handle, part.ptr, @intCast(part.len));
+        try t.expectEqual(@as(usize, @intCast(n)), try p9.write(t.io, port, part));
+    }
+    for ([_]std.Io.File{ original, port }) |f| try t.io.vtable.fileSeekTo(t.io.userdata, f, 0);
+    for ([_]usize{ 0, 2, 7, 1 }) |size| {
+        var a: [7]u8 = @splat(0xcc);
+        var b = a;
+        const n = readn(original.handle, &a, @intCast(size));
+        try t.expectEqual(@as(usize, @intCast(n)), try p9.readn(t.io, port, b[0..size]));
+        try t.expectEqualSlices(u8, &a, &b);
+    }
+}
+
 // Install last since lib9's global table has no uninstall operation.
 test "lib9 fmtinstall can replace a length flag with a conversion" {
     const Custom = struct {
