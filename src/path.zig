@@ -56,12 +56,22 @@ test "Plan 9 paths keep slash and prefix rules on every host" {
 
 const Str = []const u8;
 
+fn checkAccess(io: std.Io, dir: std.Io.Dir, path: Str, execute: bool) !void {
+    if (@import("builtin").os.tag == .windows) {
+        // NtQueryAttributesFile can miss relative names under Wine.
+        // Use the handle-based stat while keeping the literal spelling.
+        _ = try dir.statFile(io, path, .{});
+        return;
+    }
+    try dir.access(io, path, .{ .execute = execute });
+}
+
 /// Like lib9 searchpath, search even when the name contains an internal
 /// slash. Pass PATH explicitly and free a successful result with a.
 pub fn searchpath(io: std.Io, a: std.mem.Allocator, dir: std.Io.Dir, path: ?Str, name: Str) !?[]u8 {
     const file = std.mem.sliceTo(name, 0);
     if (std.mem.startsWith(u8, file, "/") or std.mem.startsWith(u8, file, "./") or std.mem.startsWith(u8, file, "../")) {
-        dir.access(io, file, .{ .execute = true }) catch return null;
+        checkAccess(io, dir, file, true) catch return null;
         return try a.dupe(u8, file);
     }
     var rest = std.mem.sliceTo(path orelse return null, 0);
@@ -72,7 +82,7 @@ pub fn searchpath(io: std.Io, a: std.mem.Allocator, dir: std.Io.Dir, path: ?Str,
         const part = rest[0..end];
         rest = if (end == rest.len) "" else rest[end + 1 ..];
         const candidate = if (part.len == 0) try a.dupe(u8, file) else try std.mem.concat(a, u8, &.{ part, "/", file });
-        dir.access(io, candidate, .{ .execute = true }) catch {
+        checkAccess(io, dir, candidate, true) catch {
             a.free(candidate);
             continue;
         };
@@ -91,7 +101,7 @@ pub fn netmkaddr(io: std.Io, dir: std.Io.Dir, buf: *[256]u8, linear: Str, defnet
         return buf[0..try print(buf, "%s!%s", &.{ .{ .str = addr }, .{ .str = defsrv } })];
     }
     const net = defnet orelse "net";
-    if (dir.access(io, addr, .{})) |_| {
+    if (checkAccess(io, dir, addr, false)) |_| {
         return buf[0..try print(buf, "unix!%s", &.{.{ .str = addr }})];
     } else |_| {}
     if (std.mem.cutScalar(u8, addr, ':')) |pair| {
@@ -133,19 +143,48 @@ pub const TempOptions = struct {
     remove_on_close: bool = false,
 };
 
+/// Remember the original run of Xs so collisions can be retried after
+/// the caller's buffer has been modified.
+pub const TempName = struct {
+    name: []u8,
+    suffix: []u8,
+
+    pub fn init(template: []u8) !TempName {
+        const name = std.mem.sliceTo(template, 0);
+        const suffix = name[std.mem.trimEnd(u8, name, "X").len..];
+        if (suffix.len < 6) return error.InvalidTemplate;
+        return .{ .name = name, .suffix = suffix };
+    }
+
+    fn randomBytes(io: std.Io, buf: []u8) !void {
+        io.randomSecure(buf) catch |err| {
+            if (@import("builtin").os.tag != .windows or err != error.EntropyUnavailable) return err;
+            // Wine can provide RtlGenRandom even when Zig cannot open the
+            // Windows CNG device directly.
+            const win = struct {
+                extern "advapi32" fn SystemFunction036([*]u8, u32) callconv(.winapi) u8;
+            };
+            if (win.SystemFunction036(buf.ptr, std.math.cast(u32, buf.len) orelse return err) == 0) return err;
+        };
+    }
+
+    pub fn next(self: TempName, io: std.Io) ![]const u8 {
+        const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        try randomBytes(io, self.suffix);
+        for (self.suffix) |*c| {
+            while (c.* >= 4 * alphabet.len) try randomBytes(io, c[0..1]);
+            c.* = alphabet[c.* % alphabet.len];
+        }
+        return self.name;
+    }
+};
+
 /// Replace the trailing Xs in place. As in lib9's ORCLOSE, remove
 /// the directory entry before returning the still-open file.
 pub fn opentemp(io: std.Io, dir: std.Io.Dir, template: []u8, options: TempOptions) !std.Io.File {
-    const name = std.mem.sliceTo(template, 0);
-    const suffix = name[std.mem.trimEnd(u8, name, "X").len..];
-    if (suffix.len < 6) return error.InvalidTemplate;
-    const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    const candidate = try TempName.init(template);
     for (0..128) |_| {
-        try io.randomSecure(suffix);
-        for (suffix) |*c| {
-            while (c.* >= 4 * alphabet.len) try io.randomSecure(c[0..1]);
-            c.* = alphabet[c.* % alphabet.len];
-        }
+        const name = try candidate.next(io);
         var file = dir.createFile(io, name, .{
             .read = options.mode == .read_write,
             .exclusive = true,
@@ -185,5 +224,5 @@ test "opentemp replaces trailing Xs, preserves the prefix and leaves a usable fi
     var buf: [4]u8 = undefined;
     try t.expectEqual(4, try file.readPositionalAll(t.io, &buf, 0));
     try t.expectEqualStrings("test", &buf);
-    try tmp.dir.access(t.io, name[0..14], .{});
+    _ = try tmp.dir.statFile(t.io, name[0..14], .{});
 }
