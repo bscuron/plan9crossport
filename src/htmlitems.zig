@@ -720,7 +720,10 @@ const Builder = struct {
 
     fn add(b: *Builder, data: Item.Data) !*Item {
         const item = try b.a.create(Item);
-        item.* = .{ .anchorid = b.anchor, .state = b.state, .data = data };
+        // Constructor flags belong to this item alone. In particular, a
+        // skipped image must never set IFsmap on the surrounding paragraph.
+        item.* = .{ .anchorid = 0, .state = 0, .data = data };
+        if (data == .image and data.image.ismap) item.state = IFsmap;
         if (data == .float or data == .float_table) {
             const floating = try b.a.create(Ifloat);
             floating.* = .{
@@ -735,14 +738,6 @@ const Builder = struct {
             item.state |= IFwrap;
         }
         if (b.skipping) {
-            // additem rejects skipped items before attaching the paragraph
-            // state or current anchor. The constructor's own flags remain.
-            item.anchorid = 0;
-            item.state = switch (data) {
-                .float, .float_table => IFwrap,
-                .image => |img| if (img.ismap) IFsmap else 0,
-                else => 0,
-            };
             if (b.shared.warnings) |out| {
                 try out.writeAll("warning: skipping item: ");
                 try @import("htmlinspect.zig").printItem(out, item);
@@ -750,6 +745,8 @@ const Builder = struct {
             }
             return item;
         }
+        item.anchorid = b.anchor;
+        item.state |= b.state;
         if (b.last) |prev| prev.next = item else b.first = item;
         b.before_last = b.last;
         b.can_unlink_last = true;
@@ -1363,7 +1360,7 @@ const Builder = struct {
             .alignment = side,
             .imwidth = try number(b.shared.warnings, tok, "width", 0),
             .imheight = try number(b.shared.warnings, tok, "height", 0),
-            .hspace = @truncate(try number(b.shared.warnings, tok, "hspace", if (floating) 2 else 0)),
+            .hspace = @truncate(try number(b.shared.warnings, tok, "hspace", 0)),
             .vspace = @truncate(try number(b.shared.warnings, tok, "vspace", 0)),
             .border = @truncate(try number(b.shared.warnings, tok, "border", if (b.anchor != 0) 2 else 0)),
             .usemap = if (map) |m| m.name else null,
@@ -1373,11 +1370,12 @@ const Builder = struct {
         };
         if (!b.skipping) b.doc.images = img;
         if (floating) {
+            // build.c applies the float default only for an absent attribute.
+            if (tok.attributeEntry("hspace") == null) img.hspace = 2;
             const wrapper = try b.tagged(tok, .{ .float = img });
             img.item = &wrapper.floating.?.item;
         } else {
             b.skip_white = false;
-            if (img.ismap) b.state |= IFsmap;
             img.item = try b.tagged(tok, .{ .image = img });
         }
     }
@@ -2458,6 +2456,32 @@ test "libhtml nested anchors reset the active ID while retaining stacked decorat
         try t.expectEqual(id, item.?.anchorid);
         try t.expectEqual(0xcc, item.?.data.text.fg);
         try t.expectEqual(1, item.?.data.text.ul);
+        item = item.?.next;
+    }
+    try t.expect(item == null);
+}
+
+test "libhtml skipped server-side maps leave following text and images unchanged" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<noframes><img src=x ismap></noframes>visible<img src=z ismap>after", "a", .utf8);
+    defer doc.deinit();
+    const first = doc.items.?;
+    try t.expectEqualStrings("visible", first.data.text.s);
+    try t.expectEqual(IFwrap, first.state);
+    const img = first.next.?;
+    try t.expectEqual(IFwrap | IFsmap, img.state);
+    try t.expectEqual(IFwrap, img.next.?.state);
+    try t.expect(doc.images == img.data.image and doc.images.?.nextimage == null);
+}
+
+test "libhtml only defaults floating image spacing when hspace is absent" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<img align=left src=default><img align=left src=bare hspace>" ++
+        "<img align=right src=empty hspace=''><img align=left src=value hspace=3>", "a", .utf8);
+    defer doc.deinit();
+    var item = doc.items;
+    for ([_]u8{ 2, 0, 0, 3 }) |expected| {
+        try t.expectEqual(expected, item.?.data.float.hspace);
         item = item.?.next;
     }
     try t.expect(item == null);
