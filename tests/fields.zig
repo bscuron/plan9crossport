@@ -667,7 +667,7 @@ test "lib9 error context, swap and read truncation" {
 extern fn eipfmt(*anyopaque) c_int;
 test "libip eipfmt addresses, masks, words, ethernet and field padding" {
     var registry = p9.format.Registry{};
-    for ("EIiVM") |verb| {
+    for ("EIiVMJ") |verb| {
         try t.expectEqual(0, fmtinstall(verb, eipfmt));
         try registry.fmtinstall(verb, p9.ip.eipfmt);
     }
@@ -681,6 +681,7 @@ test "libip eipfmt addresses, masks, words, ethernet and field padding" {
             try t.expectEqualStrings(a[0..@intCast(n)], w.buffered());
         }
     }.run;
+    try compare(&registry, "%12.5J %V", &.{ 192, 0, 2, 1 });
     for (0..129) |bits| try compare(&registry, "%8M", &p9.ip.mask(@intCast(bits)));
     const words = [_]c_ulong{ 0x20010db8, 0, 0, 1 };
     try compare(&registry, "%i", std.mem.asBytes(&words));
@@ -906,12 +907,18 @@ test "libip mapped prefix and class mask table" {
 }
 
 test "libip Ethernet pairs consume hexadecimal prefixes" {
-    for ([_]Cstr{ "00:AA:bb:12:23:34", "abcdef123456", "aa:bbcc:ddeeffextra", "xy:f?:-1: 5:0x:5z", "", "aa:bb:cc:dd:ee:f" }) |s| {
-        var expected: [6]u8 = undefined;
-        if (parseether(&expected, s) < 0)
-            try t.expectError(error.InvalidAddress, p9.ip.parseether(std.mem.span(s)))
-        else
-            try t.expectEqual(expected, try p9.ip.parseether(std.mem.span(s)));
+    for ([_]Cstr{ "00:AA:bb:12:23:34", "abcdef123456", "aa:bbcc:ddeeffextra", "xy:f?:-1: 5:0x:5z", "", "a", "aa:bb:", "aa:bb:cc:dd:ee:f" }) |s| {
+        var expected: [6]u8 = @splat(0x55);
+        var got = expected;
+        const text = std.mem.span(s);
+        if (parseether(&expected, s) < 0) {
+            try t.expectError(error.InvalidAddress, p9.ip.parseetherInto(&got, text));
+            try t.expectError(error.InvalidAddress, p9.ip.parseether(text));
+        } else {
+            try p9.ip.parseetherInto(&got, text);
+            try t.expectEqual(expected, try p9.ip.parseether(text));
+        }
+        try t.expectEqual(expected, got);
     }
 }
 
@@ -928,11 +935,16 @@ test "libip mapped addresses and unspecified address conversions" {
     for ([_]Cstr{ "::", "::1", "::ffff:0.0.0.0", "::ffff:192.0.2.42", "2001:db8::1" }) |s| {
         var v6: [16]u8 = undefined;
         _ = parseip(&v6, s);
-        var v4: [4]u8 = undefined;
-        if (v6tov4(&v4, &v6) < 0)
-            try t.expectError(error.NotIPv4, p9.ip.v6tov4(v6))
-        else
+        var v4: [4]u8 = @splat(0x55);
+        var got = v4;
+        if (v6tov4(&v4, &v6) < 0) {
+            try t.expectError(error.NotIPv4, p9.ip.v6tov4Into(&got, v6));
+            try t.expectError(error.NotIPv4, p9.ip.v6tov4(v6));
+        } else {
+            try p9.ip.v6tov4Into(&got, v6);
             try t.expectEqual(v4, try p9.ip.v6tov4(v6));
+        }
+        try t.expectEqual(v4, got);
     }
 }
 
