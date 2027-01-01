@@ -1041,3 +1041,16 @@ Mount the C client on a private socket pair. Reply to Tattach with path
 a/b reports path 11 through fsqid. A walk of 16 components followed by
 a slash and dot sends a second Twalk with no names and reports 42.
 Ending with just the slash sends one Twalk and reports 25.
+
+### Upas filterkit deliver
+
+Run `NINE=zig-out/bin/9 python3 tests/upasdeliver.py` for isolated local
+delivery. Set REF_DELIVER to the absolute path of the C command for a
+second run over the same cases in another temporary directory. Each
+fixture provides its own PLAN9, log/mail, address file and mailbox.
+The C source uses main with a threaded exit macro. For a standalone
+fixture link deliver.c, readaddrs.c, common/appendfiletombox.c and
+common/libsys.c with libString, libbio and lib9. Supply wrappers mapping
+threadexitsall and do_not_call_exits_in_threaded_programs to exits.
+Supply L.mbox for the C test on hosts that reject creation with DMEXCL.
+The port uses an advisory lock on this file and tests its creation.
