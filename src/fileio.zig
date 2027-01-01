@@ -185,6 +185,21 @@ fn lockWindows(file: Io.File, shared: bool) !void {
         };
 }
 
+/// Open an existing file without following a final symlink and immediately
+/// take a shared reader or exclusive writer lock. Keep the native Unix flock
+/// protocol, but use LockFileEx on Windows where Wine rejects Zig's NtLockFile.
+pub fn openLockedNoFollow(io: Io, dir: Io.Dir, name: []const u8, writable: bool) !Io.File {
+    const file = try dir.openFile(io, name, .{
+        .mode = if (writable) .read_write else .read_only,
+        .follow_symlinks = false,
+        .lock = if (windows) .none else if (writable) .exclusive else .shared,
+        .lock_nonblocking = true,
+    });
+    errdefer file.close(io);
+    if (windows) try lockWindows(file, !writable);
+    return file;
+}
+
 fn openWindows(io: Io, dir: Io.Dir, name: []const u8, mode: u32, create: bool, temporary: bool) !Io.File {
     if (mode & ONONBLOCK != 0) return error.UnsupportedMode;
     const access: Io.Dir.OpenFileOptions.Mode = switch (mode & 3) {
@@ -1328,5 +1343,51 @@ test "numeric owner mode covers path, descriptor and directory records without c
         const owner = meta.ownerFd(file).?;
         try t.expectEqual(@as(i32, @bitCast(owner.uid)), try std.fmt.parseInt(i32, path.entry.uid, 10));
         try t.expectEqual(@as(i32, @bitCast(owner.gid)), try std.fmt.parseInt(i32, path.entry.gid, 10));
+    }
+}
+
+test "locked no-follow opens share readers and exclude writers without truncation" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = tmp.dir;
+    try d.writeFile(t.io, .{ .sub_path = "arena", .data = "data" });
+    {
+        const first = try openLockedNoFollow(t.io, d, "arena", false);
+        defer first.close(t.io);
+        const second = try openLockedNoFollow(t.io, d, "arena", false);
+        second.close(t.io);
+        try t.expectError(error.WouldBlock, openLockedNoFollow(t.io, d, "arena", true));
+    }
+    {
+        const writer = try openLockedNoFollow(t.io, d, "arena", true);
+        defer writer.close(t.io);
+        try t.expectError(error.WouldBlock, openLockedNoFollow(t.io, d, "arena", false));
+        try t.expectError(error.WouldBlock, openLockedNoFollow(t.io, d, "arena", true));
+        try writer.writePositionalAll(t.io, "D", 0);
+    }
+    const final = try openLockedNoFollow(t.io, d, "arena", false);
+    defer final.close(t.io);
+    var buf: [4]u8 = undefined;
+    try t.expectEqual(4, try final.readPositionalAll(t.io, &buf, 0));
+    try t.expectEqualStrings("Data", &buf);
+}
+
+test "locked no-follow opens reject final Unix symlinks" {
+    if (windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = tmp.dir;
+    try d.writeFile(t.io, .{ .sub_path = "arena", .data = "data" });
+    try d.symLink(t.io, "arena", "link", .{});
+    for ([_]bool{ false, true }) |writable| {
+        if (openLockedNoFollow(t.io, d, "link", writable)) |f| {
+            f.close(t.io);
+            return error.FollowedSymbolicLink;
+        } else |err| switch (err) {
+            error.SymLinkLoop, error.AccessDenied => {},
+            else => return err,
+        }
     }
 }
