@@ -630,6 +630,29 @@ def exercise(manager, kind=None):
                 s.drag(3, 440, 370, -3, -5)
                 assert dimensions(a) == ([336, 306, 100, 60], True), dimensions(a)
                 return
+            if kind == "corners":
+                a = probe("small-client", 200, 200)
+
+                def pull(width, height, x, y, dx, dy, expected):
+                    s.x.XMoveResizeWindow(s.display, int(a, 0), 200, 200, width, height)
+                    s.x.XSync(s.display, 0)
+                    time.sleep(.3)
+                    assert dimensions(a) == ([200, 200, width, height], True), dimensions(a)
+                    s.drag(1, x, y, dx, dy)
+                    assert dimensions(a) == (expected, True), (x, y, dimensions(a))
+
+                # The bottom border falls within 25 pixels of the top.
+                # Pulling the left strip at the same y still uses NW.
+                pull(240, 16, 211, 218, -56, 60, [159, 200, 281, 74])
+                pull(240, 16, 320, 218, 0, 60, [200, 200, 240, 74])
+                pull(240, 16, 429, 218, 56, 60, [200, 200, 281, 74])
+                pull(240, 16, 198, 218, -43, -78, [159, 144, 281, 72])
+                # The right border overlaps the left corner region. It
+                # has no direction in the middle, and NW or SW at the ends.
+                pull(16, 150, 218, 265, 55, 38, [200, 200, 16, 150])
+                pull(16, 150, 218, 198, 55, 38, [224, 240, 45, 110])
+                pull(16, 150, 218, 352, 55, 38, [224, 200, 45, 186])
+                return
             if kind == "large":
                 x, d = s.x, s.display
                 root = x.XDefaultRootWindow(d)
@@ -817,5 +840,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("move", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("move", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)

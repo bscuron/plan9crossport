@@ -59,19 +59,33 @@ pub const Hints = struct {
 pub fn begin(button: u8, from: Point, g: X.Message) Drag {
     const border: i32 = X.half(&g, 20);
     const original = Rect{ .x = X.signed(&g, 12), .y = X.signed(&g, 14), .width = X.half(&g, 16) + 2 * border, .height = X.half(&g, 18) + 2 * border };
-    const direction = orientation(original, from);
+    const direction = orientation(original, from, border);
     return .{ .border = border, .button = button, .from = from, .original = original, .left = direction == .nw or direction == .w or direction == .sw, .right = direction == .ne or direction == .e or direction == .se, .top = direction == .nw or direction == .n or direction == .ne, .bottom = direction == .sw or direction == .s or direction == .se };
 }
-fn orientation(r: Rect, p: Point) cursors.Direction {
-    return cursors.direction(p.x - r.x, p.y - r.y, r.width, r.height, corner);
+// event.c checks the left corner strip before the right edge. On
+// narrow clients the two can overlap, even between the top and bottom.
+fn verticalSide(x: i32, width: i32, border: i32) bool {
+    return x <= border or (x > corner and x >= width - border);
 }
-pub fn borderCursor(w: *Window, r: Rect, p: Point) u32 {
-    return w.id + 18 + @as(u32, @backingInt(orientation(r, p)));
+fn orientation(r: Rect, p: Point, border: i32) ?cursors.Direction {
+    const x = p.x - r.x;
+    const y = p.y - r.y;
+    if (verticalSide(x, r.width, border)) return cursors.direction(x, y, r.width, r.height, corner);
+    // A horizontal strip uses the actual border for its vertical
+    // threshold, even if the entire client fits inside CORNER.
+    if (y <= border) return if (x <= corner) .nw else if (x >= r.width - corner) .ne else .n;
+    if (y >= r.height - border) return if (x <= corner) .sw else if (x >= r.width - corner) .se else .s;
+    return null;
+}
+pub fn borderCursor(w: *Window, r: Rect, p: Point, border: i32) u32 {
+    const direction = orientation(r, p, border) orelse return 0;
+    return w.id + 18 + @as(u32, @backingInt(direction));
 }
 pub fn cursor(d: Drag, w: *Window) u32 {
-    return if (d.button == 3 or d.original == null) w.id + 14 else borderCursor(w, d.original.?, d.from);
+    return if (d.button == 3 or d.original == null) w.id + 14 else borderCursor(w, d.original.?, d.from, d.border);
 }
 pub fn onBorder(d: Drag, inactive: bool) bool {
+    if (!d.left and !d.right and !d.top and !d.bottom) return false;
     const r = d.original.?;
     const border = d.border;
     const x = d.from.x - r.x - border;
@@ -89,7 +103,7 @@ pub fn stationary(d: Drag, p: Point) bool {
     if (d.pulled) return false;
     const x = if (d.left) p.x - r.x else if (d.right) r.x + r.width - p.x else 0;
     const y = if (d.top) p.y - r.y else if (d.bottom) r.y + r.height - p.y else 0;
-    const vertical = d.from.x <= r.x + d.border or d.from.x >= r.x + r.width - d.border;
+    const vertical = verticalSide(d.from.x - r.x, r.width, d.border);
     return x >= 0 and x <= (if (vertical) d.border else corner) and
         y >= 0 and y <= (if (vertical) corner else d.border);
 }

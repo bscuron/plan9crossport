@@ -47,7 +47,7 @@ pub fn motion(f: *Frame, w: *Window, id: u32, r: X.Rect, p: Point) !void {
         f.client = id;
         try w.request(12, 0, &.{ strip(w), 0x6f, @bitCast(rect.x), @bitCast(rect.y), @intCast(@min(65535, rect.width)), @intCast(@min(65535, rect.height)), id, 0 }, "");
     } else if (f.client == 0) return;
-    const value = Drag.borderCursor(w, f.outer, p);
+    const value = Drag.borderCursor(w, f.outer, p, f.thickness);
     if (f.cursor != value) {
         try w.request(2, 0, &.{ strip(w), 1 << 14, value }, "");
         f.cursor = value;
