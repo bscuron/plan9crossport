@@ -20,13 +20,16 @@ def exercise(case):
         names = {}
         state = x.XInternAtom(d, b"_NET_WM_STATE", 0)
 
-        def create(name, screen=0, owner=None, mapped=True):
+        def create(name, screen=0, owner=None, mapped=True, group=None):
             w = x.XCreateSimpleWindow(d, x.XRootWindow(d, screen), 100 + 290*len(names),
                                       100, 230, 150, 1, 0, 0xeeeeee)
             names[w] = name
             x.XStoreName(d, w, name.encode())
             if owner is not None:
                 x.XSetTransientForHint(d, w, owner)
+            if group is not None:
+                hints = (C.c_ulong * 9)(1 << 6, 0, 0, 0, 0, 0, 0, 0, group)
+                x.XChangeProperty(d, w, 35, 35, 32, 0, hints, 9)
             if name == "T":
                 klass = b"probe\0HeldTerm\0"
                 x.XChangeProperty(d, w, 67, 31, 8, 0, klass, len(klass))
@@ -191,6 +194,33 @@ def exercise(case):
                 assert rio.poll() is None
                 print(case, "passed", flush=True)
                 return
+            if case in ("hidden-owner", "hidden-owner-switch", "withdrawn-owner-switch"):
+                leader = create("G", mapped=False)
+                a = create("A", group=leader)
+                b = create("B", owner=a, group=leader)
+                check("dialog")
+                x.XIconifyWindow(d, a, 0)
+                check("hide owner", "B", "B")
+                # Compare an uninterrupted revert chain with a desktop
+                # round trip while A is either hidden or withdrawn.
+                if case == "withdrawn-owner-switch":
+                    x.XWithdrawWindow(d, a, 0)
+                    check("withdraw owner", "B", "B")
+                if case != "hidden-owner":
+                    s.click(5, 50, 50)
+                    check("away", "-", "")
+                    s.click(4, 50, 50)
+                    check("back", "B", "B")
+                if case != "withdrawn-owner-switch":
+                    x.XWithdrawWindow(d, a, 0)
+                    check("withdraw owner", "B", "B")
+                x.XMapWindow(d, a)
+                check("return owner")
+                x.XIconifyWindow(d, b, 0)
+                check("hide dialog", "A" if case == "hidden-owner" else "-", "A")
+                assert rio.poll() is None
+                print(case, "passed", flush=True)
+                return
             a = create("A")
             b = create("B")
             check("start")
@@ -341,6 +371,7 @@ def exercise(case):
 for case in sys.argv[2:] or ("before", "after", "owner-destroy", "dual", "sweep", "terminal", "desktop", "hide",
                               "startup-iconic", "startup-late", "startup-forget", "startup-raise", "startup-lower", "late-map",
                               "startup-0", "startup-1", "startup-2", "startup-3", "startup-dual",
+                              "hidden-owner", "hidden-owner-switch", "withdrawn-owner-switch",
                               "owner-remap-0", "owner-remap-1", "owner-remap-2", "owner-remap-3",
                               "menu-unmap", "menu-withdraw", "sweep-unmap", "sweep-withdraw"):
     exercise(case)

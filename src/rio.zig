@@ -649,7 +649,13 @@ const Manager = struct {
             const peer = &screen.manager;
             for (peer.clients.items) |*c| {
                 switch (c.state) {
-                    .hidden, .withdrawn => continue,
+                    .hidden, .withdrawn => {
+                        // switch_to saves only the current client.
+                        // An inactive owner remapped after a round trip
+                        // must not regain its old place in the chain.
+                        if (c.desktop == peer.desktop) c.activation = 0;
+                        continue;
+                    },
                     .mapped => if (c.desktop == desktop) continue,
                     .off_desktop => {
                         if (c.desktop != desktop) continue;

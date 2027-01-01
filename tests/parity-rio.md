@@ -123,6 +123,13 @@ reference was plan9port at `5eb5c9fa`.
   owner B. Withdrawing B and remapping it as an inactive dialog left
   no client focused after A was hidden. Zig incorrectly returned focus
   to B. The probe repeats the sequence with A and B exchanging roles.
+  In the `hidden-owner` case in `tests/rio-grab-focus.py`, owner A
+  and dialog B share an unmapped group leader. After A is hidden,
+  withdrawn and remapped, hiding B returns focus to A. Repeating
+  the sequence with a desktop round trip while A was hidden or
+  withdrawn still focused A in Zig. The reference retained only B.
+  The `hidden-owner-switch` and `withdrawn-owner-switch` probes now
+  leave neither client focused after hiding B in both managers.
   When the probe queued two XMapWindow requests for a dialog of an
   inactive owner, Zig gave the dialog focus on the second request.
   The reference raised the dialog and kept the current client focused.
