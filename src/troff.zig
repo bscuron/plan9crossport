@@ -916,7 +916,13 @@ const Formatter = struct {
         for (lines) |line| {
             if (f.fuel == 0) return error.ExpansionTooLarge;
             f.fuel -= 1;
-            if (!f.fill or line.glyphs.len == 0) {
+            if (f.fill and line.glyphs.len == 0) {
+                // getch ignores the saved FLSS in fill mode. Only the
+                // newline survives, even for reverse or multi-line motion.
+                try f.text("");
+                continue;
+            }
+            if (!f.fill) {
                 try f.appendWord();
                 try f.flush(false);
                 if (line.spacing < 0) {
@@ -926,13 +932,37 @@ const Formatter = struct {
                 try f.output(line.glyphs, if (line.glyphs.len == 0) 0 else line.indent + f.indent, line.spacing);
                 continue;
             }
-            f.pending += line.indent;
-            for (line.glyphs) |g| {
-                if (g.word) try f.appendWord();
-                try f.word.append(f.d.a, g);
+            // tbreak stored each space as WORDSP and horizontal motion.
+            // Keep its device marker, but only the newline separating
+            // saved lines is a new opportunity for adjustment or wrapping.
+            const start = f.word.items.len;
+            try f.word.appendSlice(f.d.a, line.glyphs);
+            const saved = f.word.items[start..];
+            saved[0].gap += line.indent;
+            for (saved) |*g| {
+                if (g.word) g.markers = @max(g.markers, g.space_count);
+                g.word = false;
+                if (g.gap != 0) f.no_break = true;
             }
+            // A leading marker in the saved line follows the marker
+            // introduced by joining it to a previous word, if any.
+            saved[0].space_count = saved[0].markers +| 1;
             try f.appendWord();
-            f.pending = try f.d.width(f.style, " ", false);
+            if (f.center > 0) {
+                try f.flush(false);
+                f.center -= 1;
+                continue;
+            }
+            const space = try f.d.width(f.style, " ", false);
+            f.pending = space;
+            var tail = line.glyphs;
+            while (tail.len > 0) : (tail = tail[0 .. tail.len - 1]) {
+                const code = tail[tail.len - 1].code;
+                if (code.len != 1) break;
+                if (std.mem.findScalar(u8, "\")]*'", code[0]) != null) continue;
+                if (std.mem.findScalar(u8, ".!?", code[0]) != null) f.pending += space;
+                break;
+            }
         }
     }
 

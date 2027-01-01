@@ -693,3 +693,88 @@ end
 ROFF
 compare nroff
 compare troff
+# Refill between saved lines, leaving their internal motions fixed even
+# when one saved line is wider than the new measure.
+cat >"$tmp/in" <<'ROFF'
+.pl 15v
+.nh
+.nf
+.di XX
+one two three
+four five six
+.di
+.ll 8n
+.fi
+.na
+pre
+.XX
+post
+.br
+ROFF
+compare nroff
+compare troff
+# Preserve saved word markers, leading spaces and sentence spacing
+# when joining lines. Replaying twice must leave saved glyphs intact.
+cat >"$tmp/in" <<'ROFF'
+.pl 15v
+.nf
+.di XX
+one  two   three
+  four five
+six!
+seven
+.di
+.ll 60n
+.fi
+.na
+pre
+.XX
+post
+.br
+.XX
+.br
+ROFF
+compare nroff
+compare troff
+# Refill an adjusted diversion at a new measure and indentation.
+cat >"$tmp/in" <<'ROFF'
+.pl 15v
+.nh
+.ll 12n
+.di XX
+one two three
+four five six
+.br
+.di
+.ll 11n
+.in 1n
+.fi
+.ad b
+pre
+.XX
+post
+.br
+ROFF
+compare nroff
+compare troff
+# Saved vertical motions are blank input lines in fill mode, including
+# reverse motion. Centering counts only the nonempty lines.
+cat >"$tmp/in" <<'ROFF'
+.pl 12v
+.nf
+.di XX
+one
+.sp -1v
+two
+.sp 3v
+three
+.di
+.ll 20n
+.fi
+.ce 2
+.XX
+third
+.br
+ROFF
+compare nroff
+compare troff
