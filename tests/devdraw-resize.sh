@@ -292,6 +292,46 @@ void sharedimages(void) {
         print("scene freed %d\n",namedimage(display,"scene")==nil);
     }
 }
+void stalescreens(void) {
+    Image *base,*tile,*owner,*alias,*outer,*inner,*fresh;
+    Screen *s,*nested;
+    int fill;
+    for(fill=0;fill<=1;fill++){
+        base=allocimage(display,Rect(0,0,8,8),XRGB32,0,DBlack);
+        tile=allocimage(display,Rect(0,0,1,1),XRGB32,1,DBlack);
+        owner=fill?tile:base;
+        if(!nameimage(owner,"screenpart",1))sysfatal("publish: %r");
+        alias=namedimage(display,"screenpart");
+        if(!alias)sysfatal("attach: %r");
+        s=allocscreen(fill?base:alias,fill?alias:tile,0);
+        outer=allocwindow(s,Rect(1,1,7,7),Refbackup,DWhite);
+        if(!outer)sysfatal("outer: %r");
+        nested=allocscreen(outer,display->white,0);
+        inner=allocwindow(nested,Rect(2,2,6,6),Refbackup,DBlack);
+        if(!inner)sysfatal("inner: %r");
+        freeimage(alias);
+        draw(inner,Rect(2,2,4,6),display->white,nil,ZP);
+        if(flushimage(display,0)<0)sysfatal("valid window: %r");
+        sample(base,"alias released");
+        if(!nameimage(owner,"screenpart",0) || !nameimage(owner,"screenpart",1))
+            sysfatal("replace: %r");
+        fresh=namedimage(display,"screenpart");
+        if(!fresh)sysfatal("fresh: %r");
+        draw(inner,inner->r,display->white,nil,ZP);
+        print("inner invalid %d\n",flushimage(display,0)<0);
+        draw(outer,outer->r,display->black,nil,ZP);
+        print("outer invalid %d\n",flushimage(display,0)<0);
+        sample(base,"after stale writes");
+        freeimage(inner);
+        freescreen(nested);
+        freeimage(outer);
+        freescreen(s);
+        sample(base,"after stale frees");
+        freeimage(fresh);
+        freeimage(tile);
+        freeimage(base);
+    }
+}
 void main(int argc, char **argv) {
   Mouse m;
   Rectangle r;
@@ -319,6 +359,7 @@ void main(int argc, char **argv) {
   moveparent();
   attachscreen();
   sharedimages();
+  stalescreens();
   closedisplay(display);
   exits(nil);
 }

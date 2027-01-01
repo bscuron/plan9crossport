@@ -18,6 +18,11 @@ const Stack = struct {
     parent: ?View = null,
     state: layer.Screen,
     fill: StorageId,
+    // Screens retain the exact attachments used by A, even when their
+    // client IDs are freed and reused before a name is removed.
+    base_name: ?Str = null,
+    fill_name: ?Str = null,
+    stale: bool = false,
     // A and S each add a client attachment. Live windows independently
     // keep the screen available for reattachment after the last F.
     attachments: usize = 1,
@@ -234,10 +239,45 @@ pub const Device = struct {
         d.images.putAssumeCapacity(0, next);
         d.replacement = null;
     }
+    fn staleWindow(d: *Device, id: StorageId) bool {
+        const view = d.views.get(id) orelse return false;
+        return d.screens.getPtr(view.screen).?.stale;
+    }
     fn resolve(d: *Device, id: u32) !StorageId {
-        const alias = d.aliases.get(id) orelse return id;
-        if (alias.name == null) return error.UnknownImage;
-        return alias.owner;
+        if (d.aliases.get(id)) |alias| {
+            if (alias.name == null) return error.UnknownImage;
+            return alias.owner;
+        }
+        if (d.staleWindow(id)) return error.UnknownImage;
+        return id;
+    }
+    fn aliasName(d: *Device, id: u32) ?Str {
+        return if (d.aliases.get(id)) |alias| alias.name else null;
+    }
+    fn staleInput(d: *Device, id: StorageId, name: ?Str, removed: Str) bool {
+        return if (name) |key| key.ptr == removed.ptr else d.staleWindow(id);
+    }
+    fn invalidateName(d: *Device, key: Str) void {
+        var aliases = d.aliases.valueIterator();
+        while (aliases.next()) |alias| {
+            if (alias.name != null and alias.name.?.ptr == key.ptr) alias.name = null;
+        }
+        // Propagate invalidation to nested screens once, at unname time.
+        // A subsequent N with the same spelling cannot revive an old window.
+        var changed = true;
+        while (changed) {
+            changed = false;
+            var stacks = d.screens.valueIterator();
+            while (stacks.next()) |s| {
+                if (s.stale) continue;
+                if (d.staleInput(s.base, s.base_name, key) or d.staleInput(s.fill, s.fill_name, key)) {
+                    s.base_name = null;
+                    s.fill_name = null;
+                    s.stale = true;
+                    changed = true;
+                }
+            }
+        }
     }
     fn image(d: *Device, id: u32) !*Image {
         return d.storage(try d.resolve(id));
@@ -368,7 +408,7 @@ pub const Device = struct {
             return;
         }
         if (d.aliases.contains(id)) return error.SharedImage;
-        _ = try d.image(id);
+        _ = try d.storage(id);
         if (publish) {
             if (d.names.contains(name)) return error.NameInUse;
             const key = try d.a.dupe(u8, name);
@@ -378,10 +418,7 @@ pub const Device = struct {
             if ((d.names.get(name) orelse return error.UnknownName) != id) return error.WrongImage;
             const key = d.names.fetchRemove(name).?.key;
             defer d.a.free(key);
-            var aliases = d.aliases.valueIterator();
-            while (aliases.next()) |alias| {
-                if (alias.name != null and alias.name.?.ptr == key.ptr) alias.name = null;
-            }
+            d.invalidateName(key);
         }
     }
     fn referenced(d: *Device, id: StorageId) bool {
@@ -511,15 +548,24 @@ pub const Device = struct {
                 },
                 'A' => {
                     const screen = try number(&r);
-                    const base = try d.resolve(try number(&r));
+                    const base_id = try number(&r);
+                    const base = try d.resolve(base_id);
                     const output = try d.storage(base);
-                    const fill = try d.resolve(try number(&r));
+                    const fill_id = try number(&r);
+                    const fill = try d.resolve(fill_id);
                     _ = try d.storage(fill);
                     _ = try r.takeByte();
                     if (screen == 0 or d.screens.contains(screen) or d.screenForBase(base) != null) return error.ScreenExists;
                     var stack = try layer.Screen.init(d.a, output.*);
                     errdefer stack.deinit();
-                    try d.screens.put(d.a, screen, .{ .base = base, .parent = d.views.get(base), .state = stack, .fill = fill });
+                    try d.screens.put(d.a, screen, .{
+                        .base = base,
+                        .base_name = d.aliasName(base_id),
+                        .parent = d.views.get(base),
+                        .state = stack,
+                        .fill = fill,
+                        .fill_name = d.aliasName(fill_id),
+                    });
                 },
                 'S' => {
                     // The screen map is per client. Its owner may attach even
@@ -1088,4 +1134,30 @@ test "named image metadata, alias invalidation and owner ID reuse" {
     try d.write("f\x04\x00\x00\x00");
     try std.testing.expectEqual(0, d.names.count());
     try std.testing.expectError(error.UnknownName, d.write(attach_x));
+}
+
+test "a screen retains the particular name used for its fill, not the old wire ID" {
+    const a = std.testing.allocator;
+    var d = Device{ .a = a };
+    defer d.deinit();
+    try d.initScreen("2x2");
+    const rect = draw.Rect(0, 0, 2, 2);
+    try d.images.put(a, 1, try Image.init(a, rect, draw.XRGB32));
+    try d.write("N\x01\x00\x00\x00\x01\x01xN\x01\x00\x00\x00\x01\x01y");
+    try d.write("n\x02\x00\x00\x00\x01x");
+    var packet: [14]u8 = @splat(0);
+    packet[0] = 'A';
+    packet[1] = 1;
+    packet[9] = 2;
+    try d.write(&packet);
+    const window = try d.screens.getPtr(1).?.state.create(rect, 0xffffffff);
+    try d.views.put(a, 3, .{ .screen = 1, .window = window });
+    try d.write("f\x02\x00\x00\x00n\x02\x00\x00\x00\x01y");
+    try d.write("N\x01\x00\x00\x00\x00\x01y");
+    try std.testing.expectError(error.UnknownImage, d.image(2));
+    _ = try d.image(3);
+    try d.write("N\x01\x00\x00\x00\x00\x01xN\x01\x00\x00\x00\x01\x01x");
+    try std.testing.expectError(error.UnknownImage, d.image(3));
+    try d.write("f\x03\x00\x00\x00F\x01\x00\x00\x00");
+    try std.testing.expectEqual(0, d.screens.count());
 }
