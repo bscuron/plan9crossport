@@ -270,6 +270,7 @@ are separate processes and require an installation of their own.
 | `macargv` | Print file and URL arguments received through AppKit on macOS |
 | `macedit`, `vwhois` | Send editor requests and sender notifications via the plumber |
 | `dhcpleases` | Show active leases from local `$PLAN9/ndb/dhcp` binding files |
+| `dnsquery [-x service]` | Send interactive queries to a 9P DNS service in the current namespace |
 | `ndbquery`, `ndbipquery` | Look up local network attributes and inherited subnet settings |
 | `ndbmkdb`, `ndbmkhash` | Convert host lists to network database records and build attribute indexes |
 | `ndbmkhosts` | Generate domain, equivalence, and host listings in `/lib/ndb` |
