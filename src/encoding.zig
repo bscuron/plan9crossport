@@ -64,9 +64,12 @@ pub fn dec32(out: []u8, in: []const u8) ?usize {
         const len: usize = @min(src.len, 8);
         if (len == 1 or len == 3 or len == 6) return null;
         var bits: u40 = 0;
-        for (src[0..len]) |c| {
+        for (src[0..len], 0..) |c, i| {
             const v = std.mem.indexOfScalar(u8, alphabet32, c) orelse 0;
-            bits = (bits << 5) | @as(u5, @intCast(v));
+            // strchr also matches the alphabet's terminator. Only the
+            // three unmasked digits in lib9 retain that extra bit.
+            const digit = if (c == 0 and (i == 2 or i == 5 or i == 7)) 32 else v;
+            bits = (bits << 5) | @as(u6, @intCast(digit));
         }
         for (0..len * 5 / 8) |i| {
             out[n] = @truncate(bits >> @intCast(len * 5 - (i + 1) * 8));
@@ -118,4 +121,48 @@ test "lib9 truncation and permissive alphabets" {
     try std.testing.expect(dec32(&buf, "ava") == null);
     try std.testing.expectEqualStrings("Zg==", buf[0..enc64(&buf, "f")]);
     try std.testing.expectEqualStrings("foo", buf[0..dec64(&buf, "Z=m 9v")]);
+}
+
+/// In encodefmt precision specifies the byte count before encoding.
+/// Width still applies to the entire encoded string.
+pub fn encodefmt(a: std.mem.Allocator, out: *std.Io.Writer, field: @import("utf.zig").StringFormat, verb: u8, long: bool, data: ?[]const u8) !void {
+    const source = data orelse return field.fmtstrcpy(out, null);
+    const invalid = "<encodefmt>";
+    const n = field.precision orelse return field.fmtstrcpy(out, invalid);
+    var format = field;
+    format.precision = null;
+    if (n > source.len) return format.fmtstrcpy(out, invalid);
+    const len = switch (verb) {
+        'H' => n * 2 + 1,
+        '<' => (8 * n + 4) / 5 + 3,
+        '[' => (8 * n + 5) / 6 + 4,
+        else => return format.fmtstrcpy(out, invalid),
+    };
+    var local: [64]u8 = undefined;
+    const buf = if (len <= local.len) local[0..len] else a.alloc(u8, len) catch return format.fmtstrcpy(out, invalid);
+    defer if (len > local.len) a.free(buf);
+    const count = switch (verb) {
+        'H' => enc16(buf, source[0..n]),
+        '<' => enc32(buf, source[0..n]).?,
+        '[' => enc64(buf, source[0..n]),
+        else => unreachable,
+    };
+    if (verb == 'H' and long) {
+        for (buf[0..count]) |*c| c.* = std.ascii.toLower(c.*);
+    }
+    try format.fmtstrcpy(out, buf[0..count]);
+}
+
+test "encodefmt counts input bytes and pads the encoded result" {
+    var buf: [200]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buf);
+    const a = std.testing.allocator;
+    try encodefmt(a, &out, .{ .width = 6, .precision = 2 }, 'H', true, "\xaa\xfc\x80");
+    try encodefmt(a, &out, .{ .width = 6, .precision = 1, .left = true }, '[', false, "abc");
+    try encodefmt(a, &out, .{ .precision = 3 }, '<', false, "\xff\xff\xff");
+    try encodefmt(a, &out, .{}, 'H', false, "foo");
+    try encodefmt(a, &out, .{ .precision = 3 }, 'H', false, null);
+    try encodefmt(a, &out, .{ .precision = 34 }, 'H', false, &@as([34]u8, @splat(0xfa)));
+    try std.testing.expectEqualStrings("  aafcYQ==  zzzi<encodefmt><ni", out.buffered()[0 .. out.end - 68]);
+    for (0..34) |i| try std.testing.expectEqualStrings("FA", out.buffered()[out.end - 68 + 2 * i ..][0..2]);
 }

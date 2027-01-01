@@ -93,7 +93,7 @@ extern fn dec64([*]u8, c_int, [*]const u8, c_int) c_int;
 
 test "lib9 binary conversions at every output boundary" {
     inline for (.{ enc16, enc32, enc64, dec16, dec32, dec64 }, .{ "enc16", "enc32", "enc64", "dec16", "dec32", "dec64" }) |reference, name| {
-        for ([_][]const u8{ "\xff\xb3\x82\x7f\xce\xab\xc0\xde\xff\xff", "z2q34tvrbs78xp9j", "Ab+! /cd==ef0Zf7" }) |input| {
+        for ([_][]const u8{ "\xff\xb3\x82\x7f\xce\xab\xc0\xde\xff\xff", "z2q34tvrbs78xp9j", &@as([8]u8, @splat(0)), "Ab+! /cd==ef0Zf7" }) |input| {
             for (0..input.len + 1) |n| {
                 for (1..36) |limit| {
                     if (comptime reference == dec32) {
