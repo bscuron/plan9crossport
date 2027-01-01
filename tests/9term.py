@@ -480,6 +480,23 @@ def menu(screen):
 
 
 def chords(screen, cwd):
+    # wselect compares a second click with the caret after Right.
+    right = screen.x.XKeysymToKeycode(screen.display, C.c_ulong(0xff53))
+    for offset in (0, 9):
+        screen.move(80, 7)
+        for down in (1, 0):
+            screen.xt.XTestFakeButtonEvent(screen.display, 1, down, C.c_ulong(35))
+        for down in (1, 0):
+            screen.xt.XTestFakeKeyEvent(screen.display, right, down, C.c_ulong(50))
+        screen.xt.XTestFakeMotionEvent(screen.display, 0, 80 + offset, 7, C.c_ulong(40))
+        for down in (1, 0):
+            screen.xt.XTestFakeButtonEvent(screen.display, 1, down, C.c_ulong(40))
+        screen.x.XSync(screen.display, 0)
+        time.sleep(.3)
+        im = screen.snapshot(f"caret-{offset}")
+        selected = [x for x in range(17, 220) if im.color(x, 1) == "cccccc"]
+        check(selected == (list(range(53, 143)) if offset else []), "Double click ignored caret motion")
+        time.sleep(.3)
     # Drag after double-clicking the middle of "watermelon".
     screen.move(80, 7)
     for down in (1, 0, 1):
@@ -511,7 +528,6 @@ def chords(screen, cwd):
     screen.button(1, False)
     # Neither Right at the end nor Ctrl-A at the input boundary can
     # move the caret. The pasted text should still be selected.
-    right = screen.x.XKeysymToKeycode(screen.display, C.c_ulong(0xff53))
     for down in (1, 0):
         screen.xt.XTestFakeKeyEvent(screen.display, right, down, C.c_ulong(20))
     control(screen, "a")
