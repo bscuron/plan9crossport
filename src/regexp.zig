@@ -677,7 +677,11 @@ pub const EditorMatcher = struct {
     /// newline is required for $, and a match may start at the limit only
     /// when the search starts there too. Keep the queues across iterations.
     pub fn findSam(m: *EditorMatcher, input: Str, region: Span) !?Capture(10) {
-        return m.work.bounded(&m.re, u8, input, region.start, @min(region.end, input.len), false, .sam_text);
+        return m.findText(input, region, .sam);
+    }
+    pub fn findText(m: *EditorMatcher, input: Str, region: Span, mode: enum { sam, acme_edit }) !?Capture(10) {
+        const bounds: Bounds = if (mode == .acme_edit) .edit_text else .sam_text;
+        return m.work.bounded(&m.re, u8, input, region.start, @min(region.end, input.len), false, bounds);
     }
     pub const AddressMode = enum { sam, acme, acme_edit };
     pub fn findAddress(m: *EditorMatcher, input: Str, region: Span, reverse: bool, mode: AddressMode) !?Span {
@@ -691,7 +695,7 @@ pub const EditorMatcher = struct {
     }
 };
 
-const Bounds = enum { normal, sam_text, sam_address, edit_address };
+const Bounds = enum { normal, sam_text, edit_text, sam_address, edit_address };
 fn Workspace(comptime groups: usize) type {
     return struct {
         const State = Capture(groups);
@@ -732,7 +736,7 @@ fn Workspace(comptime groups: usize) type {
                 // the forward machine and compares match ends at acceptance.
                 const can_start = switch (mode) {
                     .normal => true,
-                    .sam_text => pos < end or start == end,
+                    .sam_text, .edit_text => pos < end or start == end,
                     .sam_address, .edit_address => reverse or pos < end,
                 };
                 if ((reverse or best == null) and can_start) {
@@ -740,10 +744,10 @@ fn Workspace(comptime groups: usize) type {
                     initial.groups[0] = .{ .start = pos, .end = pos };
                     try current.append(alloc, .{ .pc = re.start, .match = initial });
                 }
-                // libregexp schedules split alternatives at the back of
-                // the current list. This breaks ties between captures
-                // when two paths produce the same whole match.
-                const fifo = re.options.libregexp;
+                // libregexp and Acme rxexecute append split alternatives
+                // to the current list. The first path wins capture ties
+                // when both paths produce the same whole match.
+                const fifo = re.options.libregexp or mode == .edit_text;
                 if (!fifo) std.mem.reverse(Thread, current.items);
                 var head: usize = 0;
                 while (head < current.items.len) {
