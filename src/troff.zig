@@ -758,7 +758,7 @@ const Formatter = struct {
             f.trap_runs +%= 1;
             // A trap encountered between input lines can continue filling
             // the current paragraph until the macro itself requests a break.
-            if (mode == .input) {
+            if (mode != .output) {
                 try f.fire(t.key);
                 continue;
             }
@@ -831,6 +831,11 @@ const Formatter = struct {
     }
 
     fn output(f: *Formatter, glyphs: []const Glyph, left: i64, spacing: i64) !void {
+        try f.emit(glyphs, left, spacing);
+        try f.pageTraps(.output);
+    }
+
+    fn emit(f: *Formatter, glyphs: []const Glyph, left: i64, spacing: i64) !void {
         if (f.diversion) |div| {
             var width = left;
             for (glyphs) |g| width += g.gap + g.width;
@@ -851,7 +856,6 @@ const Formatter = struct {
             const limit = if (f.nextTrap()) |t| t.absolute(f.d.page_len) else f.d.page_len;
             try f.d.space(@min(spacing, limit - f.d.y), f.style.size);
         } else try f.d.outputLine(glyphs, left, spacing);
-        try f.pageTraps(.output);
     }
 
     fn replay(f: *Formatter, lines: []const SavedLine) !void {
@@ -900,6 +904,10 @@ const Formatter = struct {
         return left + (opts.indent + opts.width + opts.gap) * digit_width;
     }
     fn flush(f: *Formatter, justify: bool) !void {
+        try f.flushLine(justify, false);
+    }
+
+    fn flushLine(f: *Formatter, justify: bool, ejecting: bool) !void {
         if (f.line.items.len == 0) {
             f.pending = 0;
             return;
@@ -934,14 +942,21 @@ const Formatter = struct {
         }
         if (f.numbering.enabled) left = try f.numberLine(left);
         const traps = f.trap_runs;
-        try f.output(f.line.items, left, f.spacing);
+        try f.emit(f.line.items, left, f.spacing);
         // Extra newlines belong to tbreak, not .sp, empty lines or
-        // titles. Stop as soon as a trap takes over the page.
+        // titles. Stop as soon as a trap takes over the page. At EOF the
+        // eject loop runs that trap after this line has been cleared.
         var lines = f.line_spacing;
-        while (lines > 1 and traps == f.trap_runs) : (lines -= 1) {
+        while (true) : (lines -= 1) {
+            if (ejecting) {
+                if (f.nextTrap()) |t| {
+                    if (t.absolute(f.d.page_len) <= f.d.y) break;
+                }
+            } else try f.pageTraps(.output);
+            if (lines <= 1 or traps != f.trap_runs) break;
             if (f.fuel == 0) return error.ExpansionTooLarge;
             f.fuel -= 1;
-            try f.output(&.{}, 0, f.spacing);
+            try f.emit(&.{}, 0, f.spacing);
         }
         f.temp = null;
         f.position = 0;
@@ -1763,14 +1778,25 @@ const Formatter = struct {
     fn finish(f: *Formatter) !void {
         // An explicit break at the bottom has already advanced to the
         // next page. A line filled by the final flush does not advance.
-        if (f.d.active and f.d.y >= f.d.page_len) {
-            try f.pageStart(.output);
+        if (!f.before_first_page and (!f.d.active or f.d.y >= f.d.page_len)) {
+            try f.pageStart(.input);
             try f.d.startPage(f.style);
         }
         if (f.end_macro.len > 0) try f.fire(f.end_macro);
         try f.appendWord();
-        try f.flush(false);
+        try f.flushLine(false, true);
         if (f.d.active) try f.pageTraps(.finish);
+        // A trap run during ejection may leave text unbroken. The first
+        // eject carries it to the next page, where the header can add to
+        // it. Like done1, the final eject does not start another text line.
+        if (f.line.items.len != 0 or f.word.items.len != 0) {
+            try f.d.pageEnd(false);
+            f.trap_floor = -1;
+            try f.pageStart(.input);
+            try f.appendWord();
+            try f.flushLine(false, true);
+            if (f.d.active) try f.pageTraps(.finish);
+        }
         try f.d.pageEnd(true);
     }
 };
