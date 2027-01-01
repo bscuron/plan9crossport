@@ -4194,15 +4194,7 @@ const View = struct {
             chord orelse inline_arg;
         if (eq(cmd, "Indent")) {
             const value = if (chord != null and arg.len > 0) arg else commandWord(inline_arg);
-            const on = eq(value, "ON");
-            if (on or eq(value, "OFF") or eq(value, "OF")) {
-                v.host.autoindent = on;
-                for (v.host.windows.items) |view| view.indent = null;
-                try v.host.warn("Indent {s}\n", .{if (on) "ON" else "OFF"});
-            } else if (owner) |w| {
-                if (runes(value) >= 2) w.indent = eq(value, "on");
-            }
-            return;
+            return v.indentCommand(owner, value);
         }
         if (eq(cmd, "Dump") or eq(cmd, "Load")) return v.dumpCommand(eq(cmd, "Dump"), arg);
         if (eq(cmd, "Local")) {
@@ -4288,6 +4280,16 @@ const View = struct {
         if (eq(cmd, "Look")) return v.lookCommand(w, arg);
         if (v.builtin(cmd)) return v.execute(w, cmd);
         return v.submitLocal(w, .run, text);
+    }
+    fn indentCommand(v: *View, owner: ?*Window, value: Str) !void {
+        const on = eq(value, "ON");
+        if (on or eq(value, "OFF") or eq(value, "OF")) {
+            v.host.autoindent = on;
+            for (v.host.windows.items) |view| view.indent = null;
+            try v.host.warn("Indent {s}\n", .{if (on) "ON" else "OFF"});
+        } else if (owner) |w| {
+            if (runes(value) >= 2) w.indent = eq(value, "on");
+        }
     }
     fn tabCommand(v: *View, w: *Window, value: Str) !void {
         const n = if (value.len > 0 and std.ascii.isDigit(value[0])) @import("strtol.zig").atoi(value) else 0;
@@ -5147,6 +5149,7 @@ const View = struct {
                 const line = std.mem.trimStart(u8, needle, " \t\r\n");
                 const cmd = commandWord(line);
                 const arg = std.mem.trimStart(u8, line[cmd.len..], " \t\r\n");
+                if (eq(cmd, "Indent")) return v.indentCommand(w, commandWord(arg));
                 if (eq(cmd, "Tab")) return v.tabCommand(w, arg);
                 if (eq(cmd, "Look")) return if (arg.len == 0) v.execute(w, "Look") else v.lookCommand(w, arg);
                 if (eq(cmd, "Edit") and arg.len != 0)
@@ -9889,6 +9892,36 @@ test "Acme 9P Execute replies handle inline Look and Tab in the body and tag" {
     try t.expectEqualStrings(": Tab 7\n", h.get(h.error_window.?).?.doc.body.items);
     try t.expectEqual(0, w.events.items.len);
     try t.expectEqual(0, h.active_commands);
+}
+
+test "Acme 9P Indent replies distinguish per-window and global settings" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const other = try v.newWindow();
+    other.indent = false;
+    const w = try v.newWindow();
+    try w.write(&h, .body, "Indent ON\nIndent OF\n");
+    const arg = "Indent on extra";
+    try w.write(&h, .tag, " λ " ++ arg);
+    const end = runes(w.tag.items);
+    var buf: [64]u8 = undefined;
+    try w.write(&h, .event, try std.fmt.bufPrint(&buf, "Mx{d} {d}\n", .{ end - arg.len, end }));
+    try v.replay();
+    try t.expect(w.indent.? and !other.indent.? and !h.autoindent);
+    try t.expect(h.error_window == null);
+    try w.write(&h, .event, "MX0 9\n");
+    try v.replay();
+    try t.expect(w.indent == null and other.indent == null and h.autoindent);
+    try w.write(&h, .event, "MX10 19\n");
+    try v.replay();
+    try t.expect(!h.autoindent);
+    try t.expectEqualStrings("Indent ON\nIndent OFF\n", h.get(h.error_window.?).?.doc.body.items);
 }
 
 test "Acme B2 submits local commands and never executes unsolicited external 9P event replies" {
