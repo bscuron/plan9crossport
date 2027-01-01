@@ -156,6 +156,7 @@ const Envelope = struct {
     sender: Str,
     date: ?Str,
     raw: Str,
+    headers: Headers = .{},
 
     fn parse(a: Alloc, bytes: Str, fallback: Str) !Envelope {
         var input = Io.Reader.fixed(bytes);
@@ -286,7 +287,12 @@ const Equiv = struct {
             if (c == '<' or (c == ':' and !angle)) {
                 angle = c == '<';
             } else if (c == '>' or ((c == ',' or c == ';') and !angle)) {
-                if (start != null and !phrase) {
+                if (angle and c == '>' and i > 0 and value[i - 1] == '<') {
+                    // nobody() in smtp/rfc822.y replaces an empty route.
+                    try out.writeAll(value[copied .. i - 1]);
+                    try out.writeAll("pOsTmAsTeR");
+                    copied = i + 1;
+                } else if (start != null and !phrase) {
                     var pos = start.?;
                     while (std.mem.cutScalar(u8, value[pos..i], '!')) |pair| {
                         if (!e.hosts.contains(pair[0])) break;
@@ -314,63 +320,119 @@ const Equiv = struct {
         try out.writeAll(value[copied..]);
     }
 
-    fn rewrite(e: *const Equiv, a: Alloc, raw: Str) !Str {
+    fn rewrite(e: *const Equiv, a: Alloc, raw: Str, headers: *Headers) !Str {
+        // rfc822cruft reconstructs parsed fields before routing. A failed
+        // parse is retained as body text unless another field follows it.
         var out = Io.Writer.Allocating.init(a);
-        var rest = raw;
-        while (rest.len != 0) {
-            const end = std.mem.findScalar(u8, rest, '\n') orelse break;
-            const colon = std.mem.findScalar(u8, rest[0..end], ':') orelse break;
-            var n = end + 1;
-            while (n < rest.len and (rest[n] == ' ' or rest[n] == '\t')) {
-                n = (std.mem.findScalarPos(u8, rest, n, '\n') orelse break) + 1;
+        var next: usize = 0;
+        var consumed: usize = 0;
+        while (next < raw.len) {
+            const start = next;
+            if (raw[start] == '\n' and consumed < start) {
+                // yacc error recovery skips newlines until the next field.
+                next += 1;
+                continue;
             }
-            if (addressField(rest[0..colon])) {
-                try out.writer.writeAll(rest[0 .. colon + 1]);
-                try e.addresses(rest[colon + 1 .. n], &out.writer);
-            } else try out.writer.writeAll(rest[0..n]);
-            rest = rest[n..];
+            if (std.ascii.isWhitespace(raw[start])) break;
+            const end = std.mem.findScalarPos(u8, raw, start, '\n') orelse raw.len;
+            next = @min(end + 1, raw.len);
+            while (next < raw.len and (raw[next] == ' ' or raw[next] == '\t')) {
+                const fold = std.mem.findScalarPos(u8, raw, next, '\n') orelse raw.len;
+                next = @min(fold + 1, raw.len);
+            }
+            const bytes = raw[start..next];
+            // yylex and yywhite discard NUL bytes in header tokens only.
+            const field = if (std.mem.findScalar(u8, bytes, 0) != null) try std.mem.replaceOwned(u8, a, bytes, "\x00", "") else bytes;
+            const colon = std.mem.findScalar(u8, field, ':') orelse continue;
+            const key = std.mem.trimEnd(u8, field[0..colon], " \t\r");
+            if (key.len == 0 or std.mem.findAny(u8, key, " \t\r\n") != null) break;
+            var value = field[colon + 1 ..];
+            var field_end = next;
+            const body = std.mem.trim(u8, value, " \t\r\n");
+            const from = std.ascii.eqlIgnoreCase(key, "from");
+            const date = std.ascii.eqlIgnoreCase(key, "date");
+            const address = addressField(key);
+            if ((date or std.ascii.eqlIgnoreCase(key, "resent-date")) and body.len == 0) continue;
+            if (address) {
+                if (!validAddress(key, body, raw[next - 1] == '\n')) continue;
+                // An addr-spec containing @ reduces before an unexpected
+                // following word. rfc822cruft resumes at node->end + 1.
+                if (std.mem.findScalar(u8, body, '@') != null and std.mem.findAny(u8, body, "<>,(\"") == null) {
+                    var words = std.mem.tokenizeAny(u8, value, " \t\r\n");
+                    const first = words.next().?;
+                    if (std.mem.findScalar(u8, first, '@') != null and words.rest().len != 0) {
+                        const tail = words.rest().len;
+                        value = value[0 .. value.len - tail];
+                        field_end = next - tail + 1;
+                    }
+                }
+            }
+
+            // smtp/rfc822.y missing() restores a skipped run just once.
+            const skipped = raw[consumed..start];
+            if (skipped.len > 1 and !std.mem.startsWith(u8, skipped, "From ")) {
+                try out.writer.writeAll("BadHeader: ");
+                try out.writer.writeAll(skipped);
+            }
+            headers.from = headers.from or from;
+            headers.date = headers.date or date;
+            headers.mime = headers.mime or std.ascii.eqlIgnoreCase(key, "mime-version");
+            if (address) {
+                try out.writer.writeAll(field[0 .. colon + 1]);
+                try e.addresses(value, &out.writer);
+            } else try out.writer.writeAll(field);
+            if (field_end != next or field[field.len - 1] != '\n') try out.writer.writeByte('\n');
+            consumed = field_end;
         }
-        try out.writer.writeAll(rest);
+        if (consumed == 0) return raw;
+        if (consumed == raw.len or raw[consumed] != '\n') try out.writer.writeByte('\n');
+        try out.writer.writeAll(raw[consumed..]);
         return out.written();
+    }
+
+    fn validAddress(key: Str, value: Str, terminated: bool) bool {
+        const name = if (std.ascii.startsWithIgnoreCase(key, "resent-")) key[7..] else key;
+        if (value.len == 0) {
+            return std.ascii.eqlIgnoreCase(name, "to") or std.ascii.eqlIgnoreCase(name, "cc") or std.ascii.eqlIgnoreCase(name, "bcc");
+        }
+        // A bare word needs a following delimiter to reduce to a mailbox.
+        // Multiple words are a phrase and need an angle address.
+        if (std.mem.findAny(u8, value, "@<,:\"") == null) {
+            var comment: usize = 0;
+            var words: usize = 0;
+            var in_word = false;
+            for (value) |c| {
+                if (c == '(') comment += 1;
+                if (comment != 0) {
+                    if (c == ')') comment -= 1;
+                    in_word = false;
+                    continue;
+                }
+                if (std.ascii.isWhitespace(c)) {
+                    in_word = false;
+                } else if (!in_word) {
+                    words += 1;
+                    in_word = true;
+                }
+            }
+            return terminated and words == 1;
+        }
+        return true;
     }
 };
 
-fn rewriteEquivalentHosts(io: Io, a: Alloc, env: *const Env, raw: Str) !Str {
-    if (std.mem.findScalar(u8, raw, '!') == null) return raw;
+fn loadEquivalentHosts(io: Io, a: Alloc, env: *const Env, raw: Str) !Equiv {
+    if (std.mem.findScalar(u8, raw, '!') == null) return .{};
     const root = env.get("PLAN9") orelse try std.fs.path.resolve(a, &.{ try std.process.executableDirPathAlloc(io, a), ".." });
     const path = try std.fs.path.join(a, &.{ root, "mail", "lib", "equivlist" });
-    const list = Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch return raw;
-    const equiv = try Equiv.load(a, list);
-    return equiv.rewrite(a, raw);
+    const list = Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch return .{};
+    return Equiv.load(a, list);
 }
 
 const Headers = struct {
     date: bool = false,
     from: bool = false,
     mime: bool = false,
-
-    fn scan(text: Str) Headers {
-        var headers = Headers{};
-        var lines = std.mem.splitScalar(u8, text, '\n');
-        var last: ?*bool = null;
-        while (lines.next()) |line| {
-            if (line.len == 0 or std.mem.eql(u8, line, "\r")) break;
-            if (line[0] != ' ' and line[0] != '\t') {
-                const pair = std.mem.cutScalar(u8, line, ':') orelse break;
-                last = if (std.ascii.eqlIgnoreCase(pair[0], "from"))
-                    &headers.from
-                else if (std.ascii.eqlIgnoreCase(pair[0], "date"))
-                    &headers.date
-                else if (std.ascii.eqlIgnoreCase(pair[0], "mime-version"))
-                    &headers.mime
-                else
-                    null;
-                if (std.mem.trim(u8, pair[1], " \t\r").len == 0) continue;
-            }
-            if (last) |present| present.* = true;
-        }
-        return headers;
-    }
 };
 
 fn writeDateHeader(date: Str, zone: calendar.Zone, out: *Io.Writer) !void {
@@ -403,7 +465,7 @@ fn writeHeaders(a: Alloc, message: Envelope, date: Str, zone: calendar.Zone, pas
     const sender = unescape(try a.dupe(u8, message.sender));
     try out.print("From {s} {s}\n", .{ sender, date });
     const text = std.mem.sliceTo(message.raw, 0);
-    const headers = Headers.scan(text);
+    const headers = message.headers;
     if (!headers.date) try writeDateHeader(date, zone, out);
     if (!headers.mime) {
         for (text) |c| {
@@ -457,7 +519,8 @@ pub fn filter(io: Io, gpa: Alloc, env: *const Env, user: Str, argv: []const [:0]
         return 1;
     };
     defer if (spill.file) |f| f.close(io);
-    message.raw = try rewriteEquivalentHosts(io, a, env, message.raw);
+    const equiv = try loadEquivalentHosts(io, a, env, message.raw);
+    message.raw = try equiv.rewrite(a, message.raw, &message.headers);
     const path = try destination(a, &message, args, header, body);
     var data = Io.Writer.Allocating.init(a);
     const now = Io.Timestamp.now(io, .real).toSeconds();
@@ -583,7 +646,8 @@ test "filter generates Date, MIME and From in m_print order" {
     try writeHeaders(a, message, stamp, zone, "me:x:42:42:Example User:/home/me:/bin/sh\n", &w.writer);
     try std.testing.expectEqualStrings("From me Fri Jan  1 12:34:56 NST 2027\nDate: Fri, 1 Jan 2027 12:34:56 -0330\nMIME-Version: 1.0\nContent-Type: text/plain; charset=\"UTF-8\"\nContent-Transfer-Encoding: 8bit\nFrom: \"Example User\" <me>\n", w.written());
     w.clearRetainingCapacity();
-    const existing = Envelope{ .sender = "Abc%%21X", .date = stamp, .raw = "DATE: Fri\nFrom: other\nMime-Version: 1.0\n\ncafé\n" };
+    var existing = Envelope{ .sender = "Abc%%21X", .date = stamp, .raw = "DATE: Fri\nFrom: other\nMime-Version: 1.0\n\ncafé\n" };
+    existing.raw = try (Equiv{}).rewrite(a, existing.raw, &existing.headers);
     try writeHeaders(a, existing, stamp, zone, "", &w.writer);
     try std.testing.expectEqualStrings("From Abc!X Fri Jan  1 12:34:56 NST 2027\n", w.written());
     w.clearRetainingCapacity();
@@ -611,7 +675,8 @@ test "filter strips equivalent host prefixes only in RFC address nodes" {
         "Resent-Cc: Friends: bob, q;\n" ++
         "Return-Path: <outer!test>\nReturn_Path: test\n" ++
         "Subject: outer!test\n\nFrom: outer!bob\n";
-    try std.testing.expectEqualStrings(expected, try equiv.rewrite(a, raw));
+    var headers: Headers = .{};
+    try std.testing.expectEqualStrings(expected, try equiv.rewrite(a, raw, &headers));
 }
 
 test "filter reads the first ordinary line after remote hops before applying the memory limit" {
@@ -627,4 +692,34 @@ test "filter reads the first ordinary line after remote hops before applying the
     const remote = try Envelope.parse(a, "From sender Wed remote from site\n" ++ raw, "login");
     try std.testing.expectEqual(memory_limit + 1, remote.raw.len);
     try std.testing.expectEqualStrings("match", try destination(a, &remote, rules, true, true));
+}
+
+test "filter recovers bad fields, recognizes folded headers and rewrites anonymous addresses before routing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const equiv: Equiv = .{};
+    var msg = Envelope{ .sender = "sender", .date = null, .raw = "Subject: hi\nFrom: two words\nDate:\n Fri\nTo: <>\nMIME-Version:\n\nbody\n" };
+    msg.raw = try equiv.rewrite(a, msg.raw, &msg.headers);
+    try std.testing.expectEqualStrings("Subject: hi\nBadHeader: From: two words\nDate:\n Fri\nTo: pOsTmAsTeR\nMIME-Version:\n\nbody\n", msg.raw);
+    try std.testing.expect(!msg.headers.from and msg.headers.date and msg.headers.mime);
+    try std.testing.expectEqualStrings("reject", try destination(a, &msg, &.{ "reader", "main", "^BadHeader:", "reject" }, true, false));
+}
+
+test "filter reconstructs the header separator and strips NULs only from parsed fields" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const equiv: Equiv = .{};
+    for ([_][2]Str{
+        .{ "Subject: a\x00b\n\nbo\x00dy", "Subject: ab\n\nbo\x00dy" },
+        .{ "Subject: hi\ncontinued text\n", "Subject: hi\n\ncontinued text\n" },
+        .{ "Subject: hi", "Subject: hi\n\n" },
+        .{ "From: a@b bad\nSubject: hi\n\nbody", "From: a@b \nBadHeader: ad\nSubject: hi\n\nbody" },
+        .{ "From: me\r\n\r\nbody", "From: me\r\n\n\r\nbody" },
+        .{ "no fields\n\nbody", "no fields\n\nbody" },
+    }) |pair| {
+        var headers: Headers = .{};
+        try std.testing.expectEqualStrings(pair[1], try equiv.rewrite(a, pair[0], &headers));
+    }
 }
