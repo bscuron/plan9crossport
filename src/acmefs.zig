@@ -4485,6 +4485,33 @@ const View = struct {
         while (end < needle.len and std.mem.findScalar(u8, address_chars, needle[end]) != null) end += 1;
         return needle[0..end];
     }
+    // addr.c scans the address without evaluating it before look3 sends
+    // a filename. Dot and dollar only start a component of a range.
+    fn lookupAddress(expr: Str) Str {
+        var start: usize = 0;
+        var i: usize = 0;
+        while (i < expr.len) : (i += 1) {
+            switch (expr[i]) {
+                '0'...'9', '+', '-' => {},
+                ',', ';' => start = i + 1,
+                '.', '$' => if (i != start) return expr[0..i],
+                '#' => {
+                    if (i + 1 == expr.len) return expr[0..i];
+                    if (!std.ascii.isDigit(expr[i + 1])) return expr[0 .. i + 1];
+                },
+                '/', '?' => {
+                    i += 1;
+                    while (i < expr.len) : (i += 1) {
+                        if (expr[i] == '\n') return expr[0..i];
+                        if (expr[i] == '/') break;
+                        if (expr[i] == '\\' and i + 1 < expr.len) i += 1;
+                    }
+                },
+                else => return expr[0..i],
+            }
+        }
+        return expr;
+    }
     fn canLookFile(v: *View, w: *Window, candidate: Str, include: bool) !bool {
         if (candidate.len == 0) return false;
         const file = candidate[0 .. addressSeparator(candidate) orelse candidate.len];
@@ -4529,7 +4556,8 @@ const View = struct {
             defer h.a.free(path);
             try v.openPath(path);
         }
-        return v.applyAddress(raw[sep + 1 ..]);
+        const expr = lookupAddress(raw[sep + 1 ..]);
+        if (expr.len != 0) try v.applyAddress(expr);
     }
     fn applyAddress(v: *View, expression: Str) !void {
         const h = v.host;
@@ -4613,8 +4641,10 @@ const View = struct {
         const end = if (literal) needle.len else addressSeparator(needle) orelse needle.len;
         const path = try v.resolvedPath(w, needle[0..end], include) orelse return null;
         if (end == needle.len) return path;
+        const expr = lookupAddress(needle[end + 1 ..]);
+        if (expr.len == 0) return path;
         defer v.host.a.free(path);
-        return try std.mem.concat(v.host.a, u8, &.{ path, needle[end..] });
+        return try std.mem.concat(v.host.a, u8, &.{ path, ":", expr });
     }
     fn resolvedPath(v: *View, w: ?*Window, name: Str, include: bool) !?Str {
         const a = v.host.a;
@@ -6802,7 +6832,10 @@ const View = struct {
             defer v.host.a.free(path);
             _ = try v.openPathFrom(path, null, v.selected, false);
         }
-        if (sep) |at| try v.applyAddress(needle[at + 1 ..]);
+        if (sep) |at| {
+            const expr = lookupAddress(needle[at + 1 ..]);
+            if (expr.len != 0) try v.applyAddress(expr);
+        }
         try v.placeLook(true);
     }
     fn headerSweepMouse(v: *View, m: XWindow.Mouse) !void {
@@ -13040,6 +13073,26 @@ test "Acme lookup events carry absolute filenames, addresses and source rune coo
     try t.expectEqual(3, target.original.flag);
     try t.expectEqual(1, target.expanded.flag);
     try t.expectEqualStrings(":2", target.expanded.text.bytes());
+    // Source coordinates follow isaddrc, while the filename carries
+    // only the prefix consumed by address(). Verified with C 9P events.
+    for ([_]Str{ "1..", "2$", "..", "1,.$", "1,$.", ".+2.", "#2.", "1#", "1#.", "1,.+2.", "1,", "1;", "1,2." }, [_]Str{ "1", "2", ".", "1,.", "1,$", ".+2", "#2", "1", "1#", "1,.+2", "1,", "1;", "1,2" }) |raw, parsed| {
+        const token = try std.mem.concat(a, u8, &.{ "foo.c:", raw });
+        defer a.free(token);
+        w.readers = 0;
+        try w.replace(&h, .{ .start = 0, .end = w.doc.body.items.len }, token);
+        w.dot = zero;
+        w.readers = 1;
+        w.events.clearRetainingCapacity();
+        try v.look(w, 1);
+        var events = Io.Reader.fixed(w.events.items);
+        const e = (try @import("acme.zig").Event.read(&events)).?;
+        try t.expectEqual(token.len, e.expanded.q1);
+        const expected = try std.mem.concat(a, u8, &.{ full[0 .. full.len - 1], parsed });
+        defer a.free(expected);
+        try t.expectEqualStrings(expected, e.expanded.text.bytes());
+    }
+    try t.expectEqualStrings("/fi\\/le/", View.lookupAddress("/fi\\/le/."));
+    try t.expectEqualStrings("?f.*/", View.lookupAddress("?f.*/."));
     for ([_]Str{ "./dir/../foo.c:/line[34]/", "./foo.c:?line[12]/", ":/file/" }, [_]Str{ "./dir/../foo.c:/", "./foo.c:?", ":/" }) |token, prefix| {
         w.readers = 0;
         try w.replace(&h, .{ .start = 0, .end = w.doc.body.items.len }, token);
