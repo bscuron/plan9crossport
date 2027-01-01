@@ -662,40 +662,74 @@ const Host = struct {
     }
 };
 
-pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, args: []const [:0]const u8, out: *Io.Writer) !u8 {
-    var stdio = false;
-    var debug = false;
-    var name: Str = "ramfs";
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (arg.len < 2 or arg[0] != '-') return error.Usage;
-        for (arg[1..], 2..) |flag, end| switch (flag) {
-            'i' => stdio = true,
-            'D' => debug = true,
-            's' => {},
-            'S' => {
-                name = if (end < arg.len) arg[end..] else blk: {
-                    i += 1;
-                    if (i == args.len) return error.Usage;
-                    break :blk args[i];
-                };
-                break;
-            },
-            else => return error.Usage,
-        };
+const Options = struct {
+    stdio: bool = false,
+    debug: bool = false,
+    private: bool = false,
+    name: Str = "ramfs",
+
+    fn parse(args: []const [:0]const u8) !Options {
+        var opts = Options{};
+        var i: usize = 0;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
+            if (arg.len < 2 or arg[0] != '-' or eq(arg, "--")) break;
+            for (arg[1..], 2..) |flag, end| switch (flag) {
+                'i' => opts.stdio = true,
+                'D' => opts.debug = true,
+                'p' => opts.private = true,
+                's' => {},
+                'm', 'S' => {
+                    // The Unix port consumes -m with ARGF but never mounts.
+                    // Only -S requires its argument (EARGF).
+                    if (end == arg.len) i += 1;
+                    if (flag == 'S') {
+                        if (i == args.len) return error.Usage;
+                        opts.name = if (end == arg.len) args[i] else arg[end..];
+                    }
+                    break;
+                },
+                else => return error.Usage,
+            };
+        }
+        return opts;
     }
-    if (!stdio) {
+};
+
+fn protect(io: Io) !void {
+    const pid = switch (@import("builtin").os.tag) {
+        .windows => return error.Unsupported,
+        .linux => std.os.linux.getpid(),
+        else => std.c.getpid(),
+    };
+    var buf: [32]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "/proc/{d}/ctl", .{pid});
+    const ctl = try Io.Dir.openFileAbsolute(io, path, .{ .mode = .write_only });
+    defer ctl.close(io);
+    try ctl.writeStreamingAll(io, "noswap\n");
+    try ctl.writeStreamingAll(io, "private\n");
+}
+
+pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, args: []const [:0]const u8, out: *Io.Writer) !u8 {
+    const opts = Options.parse(args) catch {
+        std.debug.print("usage: ramfs [-is] [-m mountpoint]\n", .{});
+        return 1;
+    };
+    if (opts.private) protect(io) catch |err| switch (@as(anyerror, err)) {
+        error.Canceled => return error.Canceled,
+        else => std.debug.print("can't protect ramfs\n", .{}),
+    };
+    if (!opts.stdio) {
         var owner = try Server.init(a, user, seconds(io));
         defer owner.deinit();
         owner.next_path = 2;
-        var host = Host{ .owner = &owner, .io = io, .debug = debug };
-        try @import("post9p.zig").serve(io, a, user, env, name, &host, Host.session);
+        var host = Host{ .owner = &owner, .io = io, .debug = opts.debug };
+        try @import("post9p.zig").serve(io, a, user, env, opts.name, &host, Host.session);
         return 0;
     }
     var buf: [max_frame]u8 = undefined;
     var input = Io.File.stdin().readerStreaming(io, &buf);
-    try serve(io, a, user, &input.interface, out, debug);
+    try serve(io, a, user, &input.interface, out, opts.debug);
     return 0;
 }
 
@@ -791,4 +825,17 @@ test "ramfs checks parent permissions at ORCLOSE open and at explicit remove" {
     try t.expectEqual(4, s.nodes[0].?.stat.mtime);
     try t.expectEqual(.Rclunk, (try s.respond(&.{ .kind = .Tclunk, .fid = 100 }, 8)).kind);
     try t.expectEqualStrings(badfid, (try s.respond(&.{ .kind = .Tstat, .fid = 100 }, 8)).ename);
+}
+
+test "ramfs consumes the unused mountpoint and honors private and service flags" {
+    const t = std.testing;
+    const opts = try Options.parse(&.{ "-ippp", "-m", "-D", "-Sprivate" });
+    try t.expect(opts.stdio and opts.private and !opts.debug);
+    try t.expectEqualStrings("private", opts.name);
+    try t.expect(!(try Options.parse(&.{ "-i", "--", "-p" })).private);
+    try t.expect(!(try Options.parse(&.{ "-i", "ignored", "-p" })).private);
+    try t.expect((try Options.parse(&.{ "-i", "-m" })).stdio);
+    try t.expectEqualStrings("name", (try Options.parse(&.{ "-im/path", "-S", "name" })).name);
+    try t.expectError(error.Usage, Options.parse(&.{ "-i", "-S" }));
+    try t.expectError(error.Usage, Options.parse(&.{"-x"}));
 }

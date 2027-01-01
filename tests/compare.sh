@@ -527,6 +527,14 @@ compare mtime "$tmp/input" "$tmp/created"
 cmp "$tmp/ref" "$tmp/got"
 test "$(wc -c < "$tmp/got")" -eq 119
 
+# ramfs -p warns once when the process control file is unavailable.
+# The C child also logs EOF on shutdown, independently of -p.
+"$ref/ramfs" -ipp -m "$tmp/unused" < "$tmp/input" 2>"$tmp/referr" | cat > "$tmp/ref"
+"$nine" ramfs -ipp -m "$tmp/unused" < "$tmp/input" > "$tmp/got" 2>"$tmp/err"
+cmp "$tmp/ref" "$tmp/got"
+sed -n "/^can't protect ramfs$/p" "$tmp/referr" | cmp - "$tmp/err"
+test ! -e "$tmp/unused"
+
 compare cal sept 1752
 compare cal feb 1900
 compare cal 2024
