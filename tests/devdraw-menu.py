@@ -1,4 +1,4 @@
-"""Compare libdraw popup pixels and selections with the original C client."""
+"""Compare libdraw click indicators, popup pixels and selections with the original C client."""
 import ctypes as C
 import os
 from pathlib import Path
@@ -28,6 +28,29 @@ void threadmain(int argc, char **argv) {
     if(initdraw(nil,"*default*","menu")<0) sysfatal("initdraw: %r");
     if(getwindow(display,Refbackup)<0)sysfatal("getwindow: %r");
     drawtopwindow();
+    if(getenv("visibleclicks")){
+        Mouse m;
+        Image *base=allocimage(display,Rect(0,0,8,8),screen->chan,0,DBlack);
+        Screen *stack=allocscreen(base,display->black,0);
+        Image *w=allocwindow(stack,Rect(0,0,4,4),Refbackup,DWhite);
+        if(!w)sysfatal("click window: %r");
+        int resized, buttons[]={1,3,7,6,4,0,1,0,1};
+        draw(screen,screen->r,display->black,nil,ZP);
+        flushimage(display,1);
+        print("ready\n");
+        for(i=0;i<nelem(buttons);i++){
+            do {
+                if(_displayrdmouse(display,&m,&resized)<0)sysfatal("rdmouse: %r");
+            } while(m.buttons!=buttons[i]);
+            if(m.buttons==3)originwindow(w,ZP,Pt(2,2));
+            else if(m.buttons==7)_displaymoveto(display,Pt(145,100));
+            else if(m.buttons==6)freeimage(w);
+            else if(m.buttons==4)freescreen(stack);
+            else flushimage(display,1);
+            print("done\n");
+        }
+        threadexitsall(nil);
+    }
     mc=initmouse(nil,screen);
     if(!mc) sysfatal("initmouse: %r");
     for(i=0;i<30;i++) longlist[i]=smprint("row%02d",i);
@@ -45,10 +68,12 @@ void threadmain(int argc, char **argv) {
 """
 
 
-def exercise(client, server):
+def exercise(client, server, clicks=False):
     with fixture["private_display"](plan9) as (screen, env, cwd):
         screen.move(900, 600)
         env.update(PLAN9_DISPLAY="x11", DEVDRAW=str(server), P9_TEST_MENU_SERVER=str(server))
+        if clicks:
+            env["visibleclicks"] = "1yes"
         with sp.Popen([client], stdout=sp.PIPE, cwd=cwd, env=env) as proc:
             def reply():
                 if not select.select([proc.stdout], [], [], 10)[0]:
@@ -77,6 +102,17 @@ def exercise(client, server):
                         x.XDestroyImage(raw)
 
                 frames, hits = [], []
+                if clicks:
+                    move(105, 90)
+                    for i, button in enumerate((1, 2, 3, -1, -2, -3, 1, -1, 1)):
+                        if i == 6:
+                            move(18, 16)
+                        screen.button(abs(button), button > 0)
+                        assert reply() == b"done"
+                        if i != 8:
+                            frames.append(pixels())
+                    assert proc.wait(timeout=5) == 0
+                    return hits, frames
                 for path in ([(105, 108)], [(15, 15)], [(78, 156), (110, 50), (111, 50)]):
                     move(105, 90)
                     screen.button(3, True)
@@ -111,3 +147,12 @@ with tempfile.TemporaryDirectory() as tmp:
         for i, (old, new) in enumerate(zip(frames, images)):
             assert old == new, (server, i, sum(a != b for a, b in zip(old, new)))
         print(server, "menu selections and pixels passed")
+
+    _, clicks = exercise(c, plan9/"bin/devdraw", True)
+    assert not any(map(any, clicks[5])) and clicks[5] == clicks[7]
+    assert len(set(clicks)) == 7
+    for server in (plan9/"bin/devdraw", ported):
+        _, images = exercise(zig, server, True)
+        for i, (old, new) in enumerate(zip(clicks, images)):
+            assert old == new, (server, i, sum(a != b for a, b in zip(old, new)))
+        print(server, "visibleclicks pixels passed")

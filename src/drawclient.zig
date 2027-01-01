@@ -23,6 +23,7 @@ quarter_mask: ?Image = null,
 dpi: i32 = 100,
 fonts: std.DoublyLinkedList = .{},
 default_font: ?*TextFont = null,
+clicks: ?VisibleClicks = null,
 window: ?struct { base: Image, stack: Screen, image: Image } = null,
 
 pub fn open(io: Io, a: Alloc, argv: []const Str, env: ?*const std.process.Environ.Map, size: Str, title: Str) !Display {
@@ -57,7 +58,10 @@ pub fn initDraw(d: *Display, io: Io, a: Alloc, argv: []const Str, env: *const st
         try d.openFontAt(root, spec)
     else
         try d.openFont(spec);
-    return d.attachWindow(.none, base);
+    const screen = try d.attachWindow(.none, base);
+    if (std.mem.startsWith(u8, env.get("visibleclicks") orelse "", "1"))
+        d.clicks = try VisibleClicks.init(d, screen.chan, d.default_font.?);
+    return screen;
 }
 
 pub fn close(d: *Display) void {
@@ -159,7 +163,14 @@ fn waitInput(d: *Display, wanted: ?Input) !Event {
             if (wanted != null and wanted.? != item.input) continue;
             d.ready_count -= 1;
             if (i < d.ready_count) d.ready[i] = d.ready[d.ready_count];
-            return item.result;
+            const event = try item.result;
+            if (event == .mouse) {
+                if (d.clicks) |*clicks| {
+                    clicks.xy = event.mouse.xy;
+                    clicks.buttons = event.mouse.buttons;
+                }
+            }
+            return event;
         }
         if (d.pending.count() == 0) return error.NoPendingInput;
         _ = try d.receive(null);
@@ -213,8 +224,59 @@ pub fn scaleSize(display: ?*const Display, n: i32) i32 {
     return @divTrunc(n *% d.dpi +% (default_dpi / 2), default_dpi);
 }
 
+const VisibleClicks = struct {
+    labels: Image,
+    saved: Image,
+    xy: draw.Point = draw.ZP,
+    buttons: u32 = 0,
+
+    fn init(d: *Display, chan: u32, font: *TextFont) !VisibleClicks {
+        const r = draw.Rect(0, 0, 64, 22);
+        const labels = try d.allocImage(r, chan, false, 0xffffffff);
+        const black = try d.constant(false);
+        for ([_]draw.Rectangle{ r, draw.Rect(0, 0, 22, 22), draw.Rect(42, 0, 64, 22) }) |box|
+            try labels.border(box, 1, black, draw.ZP, .SoverD);
+        for ([_]Str{ "1", "2", "3" }, 0..) |s, i| {
+            const size = try font.measure(.{ .utf8 = s }, 1);
+            const p = draw.Pt(10 + 21 * @as(i32, @intCast(i)) - @divTrunc(size.x, 2), 11 - @divTrunc(size.y, 2));
+            _ = try font.string(labels, p, r, s, .{ .image = black }, null, .SoverD);
+        }
+        return .{ .labels = labels, .saved = try d.allocImage(r, chan, false, 0) };
+    }
+
+    fn show(c: *const VisibleClicks, screen: Image) !void {
+        const r = draw.Rect(c.xy.x -| 32, c.xy.y -| 25, c.xy.x +| 32, c.xy.y -| 3);
+        if (!draw.rectXrect(screen.r, r)) return screen.display.writeDraw("v");
+        try c.saved.genDraw(c.saved.r, screen, r.min, null, r.min, .S);
+        errdefer screen.genDraw(r, c.saved, draw.ZP, null, draw.ZP, .S) catch {};
+        for ([_]u32{ 1, 2, 4 }, [_]i32{ 0, 21, 42 }) |button, x| {
+            if (c.buttons & button == 0) continue;
+            const box = draw.rectaddpt(draw.Rect(x, 0, x + 22, 22), r.min);
+            const p = draw.Pt(x, 0);
+            try screen.genDraw(box, c.labels, p, null, p, .S);
+        }
+        // Publish the temporary overlay, then restore the drawing surface
+        // without presenting it until the caller's next visible flush.
+        try screen.display.writeDraw("v");
+        try screen.genDraw(r, c.saved, draw.ZP, null, draw.ZP, .S);
+    }
+};
+
+// originwindow, freeimage and freescreen can also request a visible
+// flush. Insert the overlay before their trailing 'v'.
+fn writeVisible(d: *Display, commands: Str) !void {
+    std.debug.assert(commands[commands.len - 1] == 'v');
+    if (d.clicks) |*clicks| {
+        if (clicks.buttons != 0 and d.window != null) {
+            if (commands.len > 1) try d.writeDraw(commands[0 .. commands.len - 1]);
+            return clicks.show(d.window.?.image);
+        }
+    }
+    try d.writeDraw(commands);
+}
+
 pub fn flush(d: *Display) !void {
-    try d.writeDraw("v");
+    try d.writeVisible("v");
 }
 // libdraw/init.c sets the command buffer size. loadimage reserves
 // 64 bytes, while unloadimage has its own smaller readback limit.
@@ -394,6 +456,7 @@ pub fn moveTo(d: *Display, p: draw.Point) !void {
     std.mem.writeInt(i32, body[0..4], p.x, .big);
     std.mem.writeInt(i32, body[4..8], p.y, .big);
     if ((try d.request(4, &body)).len != 0) return error.BadReply;
+    if (d.clicks) |*clicks| clicks.xy = p;
     try d.flush();
 }
 /// Forward a mouse press to the window manager in display coordinates.
@@ -670,7 +733,7 @@ pub const Image = struct {
         try writePoint(&w, logical);
         try writePoint(&w, physical);
         try w.writeByte('v');
-        try im.display.writeDraw(w.buffered());
+        try im.display.writeVisible(w.buffered());
         const delta = draw.subpt(logical, im.r.min);
         im.r = draw.rectaddpt(im.r, delta);
         im.clipr = draw.rectaddpt(im.clipr, delta);
@@ -1150,7 +1213,7 @@ fn release(d: *Display, op: u8, id: u32, visible: bool) !void {
     buf[0] = op;
     std.mem.writeInt(u32, buf[1..5], id, .little);
     buf[5] = 'v';
-    try d.writeDraw(buf[0..if (visible) @as(usize, 6) else 5]);
+    if (visible) try d.writeVisible(&buf) else try d.writeDraw(buf[0..5]);
 }
 /// Borrow the display-owned black or white pixel. Do not free this handle.
 pub fn constant(d: *Display, white: bool) !Image {
