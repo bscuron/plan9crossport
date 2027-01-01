@@ -526,3 +526,38 @@ the new `+Errors` body through 9P. Both editors produced these results.
 - Completing `empty/` reports `error attempting completion: Undefined
   error: 0` on OpenBSD. The reference prints the system message for a
   successful directory read that returned no entries.
+
+### Paging in file tags and short bodies
+
+Use a single 800×600 column and append `A`, `B`, `C`, `D`, `E` and
+`F` on separate lines at the end of the file tag. After each key
+below, click near the right edge of the first visible tag line and
+type `X`. Read `1/tag` through 9P to locate the insertion.
+
+| Key | Line receiving the insertion |
+| --- | --- |
+| Page Down | E |
+| Page Up | D |
+| Page Down | F |
+| Home | F |
+| End | F |
+
+The reference and patched port give this sequence. The tag shrinks to
+two lines after the first Page Down, so Page Up moves back by one line.
+After paging down from the original six lines, click at the start of
+`E`. Backspace, Ctrl-W and Ctrl-U leave the hidden lines intact.
+Starting over, press Up to collapse the tag and End to show the line
+containing the last insertion. The first visible line is now `F`.
+If the last insertion was on line `A`, Page Down followed by Home
+restores `A`.
+
+For a body containing `start`, a newline and 5000 copies of `W`,
+Page Down in a 480×75 window with one body row leaves the origin at
+zero. The old port advanced six runes. At 480×400 both editors
+already advanced 496 runes.
+
+Appending 350 copies of `W` through `1/tag` leaves the current tag
+height unchanged. Move the pointer over it and press Down, then Page
+Down. Clicking at (17, 40) and typing `X` now inserts inside the run
+of `W` characters in both editors. The exact wrap depends on the
+width of the temporary filename. Previously this changed the filename.
