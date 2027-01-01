@@ -376,7 +376,16 @@ void sharedimages(void) {
         if(!nameimage(window,"window",1))sysfatal("window name: %r");
         alias=namedimage(display,"window");
         if(!alias)sysfatal("window attach: %r");
+        Image *dst=allocimage(display,r,XRGB32,0,0x555555ff);
+        draw(dst,window->r,display->white,window,window->r.min);
+        sample(dst,"window mask");
         freeimage(window);
+        draw(dst,alias->r,display->black,alias,alias->r.min);
+        sample(dst,"retained alias mask");
+        drawop(dst,alias->r,display->white,alias,alias->r.min,D);
+        draw(dst,Rect(2,2,4,4),display->white,display->opaque,ZP);
+        sample(dst,"ordinary mask after window mask");
+        freeimage(dst);
         draw(alias,Rect(2,2,4,4),display->black,nil,ZP);
         sample(copy,"named window");
         freeimage(alias);

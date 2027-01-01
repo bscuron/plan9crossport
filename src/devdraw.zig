@@ -914,12 +914,16 @@ pub const Device = struct {
                     const dst = try d.drawable(target);
                     defer d.syncScreen(target, .capture);
                     const src = try d.drawable(try number(&r));
-                    const mask = try d.drawable(try number(&r));
+                    const mask_id = try number(&r);
+                    const mask = try d.drawable(mask_id);
                     const area = try rectangle(&r);
                     const sp = try point(&r);
                     const mp = try point(&r);
                     const op = d.op;
                     d.op = .SoverD;
+                    // libmemlayer ignores window masks, but devdraw has
+                    // already consumed the draw operator and flushes dst.
+                    if (d.views.contains(try d.resolve(mask_id))) continue;
                     try mem.memimagedraw(dst, area, src, sp, mask, mp, op);
                 },
                 'y', 'Y', 'r' => try d.transfer(&r, cmd),
