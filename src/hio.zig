@@ -11,6 +11,7 @@ const Encoding = enum { identity, chunked, continuation };
 state: State,
 source: ?*Io.Reader = null,
 sink: ?*Io.Writer = null,
+registry: ?*const fmt.Registry = null,
 parent: ?*Hio = null,
 encoding: Encoding = .identity,
 remaining: usize = std.math.maxInt(usize),
@@ -251,11 +252,16 @@ const fmt = @import("format.zig");
 const utf = @import("utf.zig");
 
 pub fn print(h: *Hio, a: std.mem.Allocator, pattern: Str, args: []const fmt.Arg) !usize {
-    const text = try fmt.smprint(a, pattern, args);
-    defer a.free(text);
+    var text = Io.Writer.Allocating.init(a);
+    defer text.deinit();
+    if (h.registry) |registry| {
+        try registry.print(&text.writer, pattern, args);
+    } else {
+        try fmt.fmtprint(&text.writer, pattern, args);
+    }
     // fmtvprint fills the current block one rune at a time and returns
     // zero on success. A rune never straddles two output chunks.
-    var rest: Str = text;
+    var rest = text.written();
     while (utf.decode(rest)) |rune| {
         if (h.state != .write or rune.width > size - h.pos) try h.flush();
         @memcpy(h.buf[h.pos..][0..rune.width], rest[0..rune.width]);
