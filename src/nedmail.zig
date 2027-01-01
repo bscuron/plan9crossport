@@ -18,6 +18,9 @@ pub fn remote(io: Io, a: Alloc, env: *const Env, user: Str, service: Str) ![]Mes
     return remoteBox(io, a, env, user, service, "mbox");
 }
 pub fn remoteBox(io: Io, a: Alloc, env: *const Env, user: Str, service: Str, name: Str) ![]Message {
+    return readRemote(io, a, env, user, service, name, null);
+}
+fn readRemote(io: Io, a: Alloc, env: *const Env, user: Str, service: Str, name: Str, only: ?usize) ![]Message {
     const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ service, name }, 0);
     var listing = Io.Writer.Allocating.init(a);
     const status = try client.run(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"), &.{ "ls", "--", path }, &listing.writer);
@@ -26,7 +29,7 @@ pub fn remoteBox(io: Io, a: Alloc, env: *const Env, user: Str, service: Str, nam
     var lines = std.mem.tokenizeScalar(u8, listing.written(), '\n');
     while (lines.next()) |s| {
         const id = std.fmt.parseInt(usize, s, 10) catch continue;
-        if (id != 0) try ids.append(a, id);
+        if (id != 0 and (only == null or only.? == id)) try ids.append(a, id);
     }
     std.mem.sort(usize, ids.items, {}, std.sort.asc(usize));
     var messages: std.ArrayList(Message) = .empty;
@@ -468,7 +471,7 @@ const Reader = struct {
         }
         return loc;
     }
-    fn print(r: *Reader, loc: *const Location, label: Str) !void {
+    fn print(r: *Reader, loc: *const Location, label: Str, finish_line: bool) !void {
         // The visible IDs may be reversed or renumbered. Paths always
         // refer to the original upas/fs directory number.
         const root = if (loc.depth == 0) loc.id else loc.parents[0];
@@ -480,7 +483,7 @@ const Reader = struct {
             try path.writer.print("/{d}", .{loc.id});
         }
         const part = Part{ .id = label, .path = path.written(), .viewer = r.viewer };
-        try part.display(r.a, &loc.items[loc.id - 1], r.out, true);
+        try part.display(r.a, &loc.items[loc.id - 1], r.out, finish_line);
     }
 
     fn command(r: *Reader, input: Str) !bool {
@@ -544,7 +547,7 @@ const Reader = struct {
                     try summary(r.a, r.out, label, m, r.stored.contains(m));
                     try r.out.writeByte('\n');
                 },
-                'p' => try r.print(&loc, label),
+                'p' => try r.print(&loc, label, true),
                 'P' => try r.out.writeAll(m.raw),
                 's', 'w' => {
                     const path = std.mem.trimStart(u8, s[1..], " \t");
@@ -604,6 +607,32 @@ pub fn readMail(args: []const [:0]const u8) bool {
     return first.len >= 2 and first[0] == '-' and std.mem.indexOfScalar(u8, "frcmSn", first[1]) != null;
 }
 
+const Singleton = struct {
+    box: Str,
+    id: usize,
+    part: ?usize = null,
+
+    fn component(s: Str) ?usize {
+        if (s.len == 0 or s[0] == '0') return null;
+        for (s) |ch| if (!std.ascii.isDigit(ch)) return null;
+        return std.fmt.parseInt(usize, s, 10) catch null;
+    }
+
+    fn parse(path: Str) ?Singleton {
+        var parts = std.mem.splitScalar(u8, path, '/');
+        const box = parts.next().?;
+        const id = component(parts.next() orelse return null) orelse return null;
+        // dosingleton returns as soon as the first child matches.
+        const part = if (parts.next()) |p| component(p) orelse return null else null;
+        return .{ .box = box, .id = id, .part = part };
+    }
+};
+
+fn noMessage(out: *Io.Writer) !u8 {
+    try out.writeAll("no message\n");
+    return 0;
+}
+
 pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]const u8, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -612,7 +641,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
     var service: ?Str = null;
     var reverse = true;
     var natural = false;
-    var single = false;
+    var single: ?Str = null;
     var create = false;
     var rest = args;
     while (rest.len != 0 and rest[0].len > 1 and rest[0][0] == '-') {
@@ -633,10 +662,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
                     rest = rest[1..];
                     break :blk arg;
                 };
-                if (flag == 'S') service = value else {
-                    path = value;
-                    single = flag == 's';
-                }
+                if (flag == 'S') service = value else if (flag == 's') single = value else path = value;
                 break;
             },
             else => return error.Usage,
@@ -655,8 +681,21 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
     // With an explicit service, -f names a mounted mailbox. Keep the
     // standalone reader's local -f behavior when no service is supplied.
     var box: Str = "mbox";
-    if (service != null and path != null and !single) {
-        box = path.?;
+    var selection: ?Singleton = null;
+    if (single) |item| {
+        // A local -s file remains usable without an explicit service.
+        path = item;
+        const address = Singleton.parse(item);
+        if (service == null and address != null) {
+            if (Io.Dir.cwd().statFile(io, item, .{})) |_| {} else |err| switch (err) {
+                error.FileNotFound, error.NotDir => service = "mail",
+                else => return err,
+            }
+        }
+        if (service != null) selection = address orelse return noMessage(out);
+    }
+    if (service != null and path != null) {
+        box = if (selection) |sel| sel.box else path.?;
         if (!@import("post9p.zig").validName(box) or std.mem.findAny(u8, box, "!\r\n\t") != null) return error.BadMailboxName;
         path = null;
     }
@@ -664,13 +703,13 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
         const local = try std.fs.path.join(a, &.{ env.get("HOME") orelse ".", "mail", "mbox" });
         if (Io.Dir.cwd().statFile(io, local, .{})) |_| path = local else |_| service = "mail";
     }
-    const messages = if (path) |file| try mailbox.mbox(a, try mail.load(io, a, env, file)) else try remoteBox(io, a, env, user, service.?, box);
+    const messages = if (path) |file| try mailbox.mbox(a, try mail.load(io, a, env, file)) else try readRemote(io, a, env, user, service.?, box, if (selection) |sel| sel.id else null);
     if (reverse) std.mem.reverse(Message, messages);
     var viewer = Viewer{ .io = io, .env = env };
     defer viewer.close();
     var reader = Reader{ .io = io, .a = a, .out = out, .viewer = &viewer, .reverse = reverse, .messages = messages, .cur = .{ .items = messages } };
     reader.box = box;
-    if (natural and path == null) reader.cur.natural = messages;
+    if (natural and path == null and selection == null) reader.cur.natural = messages;
     reader.save = .{
         .permanent = a,
         .box = box,
@@ -678,13 +717,18 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
         .service = if (path == null) service else null,
         .env = env,
     };
-    if (single) {
-        if (messages.len == 0) {
-            try out.writeAll("no message\n");
-            return 0;
-        }
+    if (single != null) {
+        if (messages.len == 0) return noMessage(out);
         reader.cur.id = 1;
-        try reader.print(&reader.cur, "1");
+        if (selection) |sel| {
+            if (sel.part) |part| {
+                reader.cur.descend() catch return noMessage(out);
+                if (part > reader.cur.items.len) return noMessage(out);
+                reader.cur.id = part;
+            }
+        }
+        // Direct server display copies the body up to its last byte.
+        try reader.print(&reader.cur, try reader.cur.label(a), selection == null);
     } else try out.print("{d} message{s}\n", .{ messages.len, if (messages.len == 1) "" else "s" });
     var buf: [4096]u8 = undefined;
     var stdin = Io.File.stdin().readerStreaming(io, &buf);
