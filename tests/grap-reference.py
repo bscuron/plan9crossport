@@ -24,6 +24,8 @@ cases = [
     "ticks bottom from 1 to 201 by 1 in .2", "ticks left from 1 to 205; print 7",
     "ticks bottom from 1 to 5 by 0", "ticks bottom from 0 to 4 by * 2",
     "ticks bottom from 2 to 1 by / 1",
+    "coord A x 0,10\ncoord A log x\nframe", "coord A x 0,10\ncoord A log x\nframe\ngraph B\n1 2",
+    "1 0\ncoord log y", "0 1\ncoord log x", "coord log x log x\n1 2",
     "coord log log x 1,100 y 1,100\n1 1\n10 10",
     "print sqrt(-1)\nprint log(0)\nprint exp(500)",
 ]
@@ -55,6 +57,7 @@ def run(exe, prefix, source, flags=("-l",)):
 with tempfile.TemporaryDirectory() as cwd:
     documents = [f"before\n.G1\n{case}\n.G2\nafter\n" for case in cases]
     documents.extend([
+        ".G1\n0 1\ncoord log x\n.G2\n",
         ".G1", ".G1\n", ".G1\nprint 2\n", ".G1\n2 2", ".G1\n1 1\n.G2",
         ".G1\n1\t2\n", ".G1\n1 2\n\n", ".G1\nprint 1\n.G2\n.G1\nprint 2\n",
         ".G1\nprint 1/0\n", ".G1\nprint z\nprint 2\n", ".G1\ncoord log x\n0 1\n",
@@ -88,11 +91,25 @@ with tempfile.TemporaryDirectory() as cwd:
         "graph A\n1 2\ngraph B\n3 4\ngraph C\n5 6",
         "graph A\nframe dashed\ngraph B\nframe\n.G2\n.G1\nframe",
     )
-    for body in (*graphs, "graph\nframe", "graph \nframe", "graph lower at 1,2\n1 2",
+    # A generated default coordinate survives reset, but the first
+    # declaration in the initial graph still refers to the literal gg.
+    coordinates = (
+        "coord x 0,10\ncoord y 0,10\n1 2\n.G2\n.G1\n1 2",
+        "coord x 0,10\ncoord y 0,10\n1 2\ngraph B\n1 2",
+        "coord x 0,10\ncoord y 0,10\n1 2\n.G2\n.G1\ncoord x 0,10\ncoord y 0,10\ncoord x 1,2\n1 2",
+        "coord x 0,10\ncoord y 0,10\n1 2\n.G2\n.G1\ncoord A x 1,10\ncoord B x 1,10\ncoord y 0,10\n1 2",
+        "coord A log x\ncoord A\n10 2\n20 4",
+        "coord log x x 1,100 log y y 1,100\n10 10",
+        "coord log x log y x 1,100 y 1,100\n10 10",
+        "coord log x x 0,10 log y\n10 10",
+        "coord log x\nframe", "coord log x\nticks off\nframe",
+        "coord log y\nticks bottom at 1,2", "coord log x\nticks left at 1,2",
+    )
+    for body in (*coordinates, *graphs, "graph\nframe", "graph \nframe", "graph lower at 1,2\n1 2",
                  "graph A\n1 2\ngraph b\n3 4"):
         documents.append(f"before\n.G1\n{body}\n.G2\nafter\n")
     comparisons = [(source, ("-l",)) for source in documents]
-    comparisons.extend((f".G1\n{body}\n.G2\n", ("-d", "-l")) for body in graphs)
+    comparisons.extend((f".G1\n{body}\n.G2\n", ("-d", "-l")) for body in (*coordinates, *graphs))
     comparisons.append(("text only\n", ("-d",)))
     for case in ("", "print 1+2*3\nprint \"hello\"", "a=2\nprint a", "1 2\n3 4",
                  "frame ht 2 wid 4", "ticks off\n1 2", "# test\nprint 3; print 4",
