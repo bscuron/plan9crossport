@@ -280,6 +280,7 @@ test "libdraw named attachment, public screen, stacking and window origins" {
         try t.expectEqual(cache_id, mixed.cache.?.image.id);
     }
     if (env.get("P9_TEST_FONT")) |spec| {
+        try checkPackedTransfer(&d);
         try checkScaledMetrics(&d, spec);
         try checkSharedAscent(&d);
         try checkEditedSubfont(&d);
@@ -291,6 +292,37 @@ test "libdraw named attachment, public screen, stacking and window origins" {
         try checkDefaultSubfonts(&d);
         try checkDisplayFormats(&d, spec);
     }
+}
+
+fn checkPackedTransfer(d: *Display) !void {
+    const im = try d.allocImage(draw.Rect(-8, -1, 8, 1), draw.GREY1, false, 0xffffffff);
+    defer im.free() catch {};
+    const r = draw.Rect(-3, -1, 6, 1);
+    const src = [_]u8{ 0, 0, 1, 128, 33 };
+    var dst = [_]u8{ 1, 2, 3, 4, 5 };
+    try t.expectError(error.EndOfStream, im.loadImage(r, src[0..3]));
+    try t.expectError(error.EndOfStream, im.unloadImage(r, dst[0..3]));
+    try t.expectError(error.BadRectangle, im.loadImage(draw.Rect(-9, 0, 0, 1), &src));
+    try t.expectError(error.BadRectangle, im.unloadImage(draw.Rect(0, 0, 9, 1), &dst));
+    try t.expectEqual(0, try im.loadImage(draw.Rect(0, 0, 8, 0), &src));
+    try t.expectEqual(0, try im.unloadImage(draw.Rect(0, 0, 8, 0), &dst));
+    try t.expectEqual(4, try im.loadImage(r, &src));
+    try t.expectEqual(4, try im.unloadImage(r, &dst));
+    try t.expectEqualSlices(u8, &.{ 248, 3, 249, 131, 5 }, &dst);
+
+    const n = 997 * 75;
+    const large = try d.allocImage(draw.Rect(2, 3, 999, 78), draw.GREY8, false, 0x000000ff);
+    defer large.free() catch {};
+    const input = try d.a.alloc(u8, n + 1);
+    defer d.a.free(input);
+    const output = try d.a.alloc(u8, n + 1);
+    defer d.a.free(output);
+    for (input, 0..) |*p, i| p.* = @truncate(i * 17 + i / 997);
+    output[n] = 99;
+    try t.expectEqual(n, try large.loadImage(large.r, input));
+    try t.expectEqual(n, try large.unloadImage(large.r, output));
+    try t.expectEqual(99, output[n]);
+    try t.expectEqualSlices(u8, input[0..n], output[0..n]);
 }
 
 fn checkScaledMetrics(d: *Display, spec: []const u8) !void {

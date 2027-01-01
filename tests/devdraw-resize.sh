@@ -928,6 +928,26 @@ void descriptors(void) {
         if(buildfont(nil,bad[i],"probe.font"))
             sysfatal("buildfont accepted invalid descriptor %d",i);
 }
+void packedtransfer(void) {
+    Image *im=allocimage(display,Rect(-8,-1,8,1),GREY1,0,DWhite);
+    Rectangle r=Rect(-3,-1,6,1);
+    uchar in[]={0,0,1,128,33}, out[]={1,2,3,4,5};
+    uchar want[]={248,3,249,131,5};
+    if(!im || loadimage(im,r,in,3)!=-1 || unloadimage(im,r,out,3)!=-1 ||
+       loadimage(im,Rect(-9,0,0,1),in,5)!=-1 || unloadimage(im,Rect(0,0,9,1),out,5)!=-1 ||
+       loadimage(im,Rect(0,0,8,0),in,5)!=0 || unloadimage(im,Rect(0,0,8,0),out,5)!=0 ||
+       loadimage(im,r,in,5)!=4 || unloadimage(im,r,out,5)!=4 || memcmp(out,want,5))
+        sysfatal("packed transfer %ux %ux %ux %ux: %r",out[0],out[1],out[2],out[3]);
+    freeimage(im);
+    enum { N=997*75 };
+    static uchar src[N+1], dst[N+1];
+    for(int i=0;i<N;i++)src[i]=i*17+i/997;
+    dst[N]=99;
+    im=allocimage(display,Rect(2,3,999,78),GREY8,0,DBlack);
+    if(!im || loadimage(im,im->r,src,N+1)!=N || unloadimage(im,im->r,dst,N+1)!=N ||
+       dst[N]!=99 || memcmp(dst,src,N))sysfatal("multi-packet raw transfer: %r");
+    freeimage(im);
+}
 void scaledmetrics(void) {
     char descriptor[]="8 6\n65 67 wrap\n";
     char *spec=smprint("2*%s",getenv("P9_TEST_FONT"));
@@ -1204,6 +1224,7 @@ void defaultsubfonts(void) {
     }
 }
 void displayformats(void) {
+    packedtransfer();
     scaledmetrics();
     sharedascent();
     editedsubfont();
