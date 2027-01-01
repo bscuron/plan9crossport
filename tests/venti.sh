@@ -200,6 +200,18 @@ end=$((first+1048576))
 dd if=/dev/zero of=mirror bs=1 seek=$((end-16384)) count=25 conv=notrunc 2>/dev/null
 dd if=/dev/zero of=mirror bs=1 seek=$((end-8192+72)) count=8 conv=notrunc 2>/dev/null
 dd if=/dev/zero of=mirror bs=1 seek=$((end-8192+92)) count=16 conv=notrunc 2>/dev/null
+# The reference only compares explicitly selected arenas.
+"$bin/venti/cmparenas" dst mirror >out 2>list
+test ! -s out
+test "$(wc -l <list)" -eq 2
+"$nine" venti/cmparenas -b8K dst mirror dst0 missing >out 2>list
+grep -q '^missing: did not find arena$' list
+grep -q '^mismatch at fe000$' out
+if test -n "${REF_INSPECT:-}"; then
+    "$REF_INSPECT/cmparenas" -b8K dst mirror dst0 missing >record 2>dump
+    cmp record out
+    cmp dump list
+fi
 if "$nine" venti/checkarenas -a mirror 2>/dev/null; then exit 1; fi
 "$nine" venti/checkarenas -af mirror dst0
 cmp dst mirror

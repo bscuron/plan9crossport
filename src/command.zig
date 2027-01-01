@@ -87,6 +87,7 @@ pub const Command = enum {
     netfilestat,
     @"9fs",
     @"venti/conf",
+    @"venti/cmparenas",
     @"venti/printmap",
     @"venti/printindex",
     @"venti/printarenas",

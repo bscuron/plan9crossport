@@ -96,7 +96,11 @@ pub const Partition = struct {
     pub fn deinit(p: Partition, a: Alloc) void {
         a.free(p.arenas);
     }
-    pub fn open(a: Alloc, disk: Disk) !Partition {
+    // Keep the original table bytes for cmparenas, which compares the
+    // two maps before reading any arena data.
+    pub const Map = struct { blocksize: u32, start: u32, bytes: []u8 };
+
+    pub fn readMap(a: Alloc, disk: Disk) !Map {
         var b: [16]u8 = undefined;
         try disk.read(blank, &b);
         if (u32at(&b, 0) != part_magic or u32at(&b, 4) != 3) return error.BadPartition;
@@ -106,9 +110,17 @@ pub const Partition = struct {
         const table = mem.alignForward(u32, blank + 512, bs);
         if (start <= table or start % bs != 0 or start > disk.size or start - table > 16 * 1024 * 1024) return error.BadArenaMap;
         const buf = try a.alloc(u8, start - table);
-        defer a.free(buf);
+        errdefer a.free(buf);
         try disk.read(table, buf);
-        var fields = mem.tokenizeAny(u8, mem.sliceTo(buf, 0), " \t\r\n");
+        return .{ .blocksize = bs, .start = start, .bytes = buf };
+    }
+
+    pub fn open(a: Alloc, disk: Disk) !Partition {
+        const map = try readMap(a, disk);
+        defer a.free(map.bytes);
+        const bs = map.blocksize;
+        const start = map.start;
+        var fields = mem.tokenizeAny(u8, mem.sliceTo(map.bytes, 0), " \t\r\n");
         const n = try std.fmt.parseInt(u32, fields.next() orelse return error.BadArenaMap, 10);
         if (n > 31 * 1024) return error.BadArenaMap;
         const arenas = try a.alloc(Arena, n);
@@ -163,7 +175,7 @@ pub fn verify(io: Io, a: Alloc, in: *Io.Reader, chunk: u32, delay: u32) !Check {
     return .{ .head = head, .tail = tail, .verified = valid };
 }
 
-fn number(w: *Io.Writer, n: u64) !void {
+pub fn number(w: *Io.Writer, n: u64) !void {
     var buf: [20]u8 = undefined;
     const s = try std.fmt.bufPrint(&buf, "{d}", .{n});
     for (s, 0..) |ch, i| {

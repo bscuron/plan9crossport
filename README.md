@@ -310,6 +310,7 @@ are separate processes and require an installation of their own.
 | `venti/venti [-rsdw] [-a address] [-B blockbytes] [-C databytes] [-I indexbytes] [-c config]` | Read and append blocks in Venti arena partitions |
 | `venti/fmtarenas [-4Z] [-a arenasize] [-b blocksize] name file` | Format an existing regular file as a Venti partition |
 | `9 awk -f $PLAN9/lib/mirror-log.awk mirror.txt` | Render a Venti mirror log as an HTML status report. |
+| `venti/cmparenas [-b size] [-s ms] [-v] left right [name ...]` | Compare named arenas and print differing rows in hex. With no names, the reference normally checks only the partition tables. |
 | `venti/printmap [-B size] config` | List the configured bucket and arena address ranges. |
 | `venti/printarenas [-B size] config [arena ...]` | List directory entries in physical storage order. |
 | `venti/printindex [-B size] config [section ...]` | List stored entries in bucket order, including address, score, type and length. |

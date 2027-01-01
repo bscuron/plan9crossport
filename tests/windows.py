@@ -89,6 +89,21 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
         checks += 1
         return result
 
+    left = cwd / "left.arenas"
+    right = cwd / "right.arenas"
+    with left.open("wb") as f:
+        f.truncate(3 * 1024 * 1024)
+    run(nine, ["venti/fmtarenas", "-a1M", "check", left.name])
+    shutil.copyfile(left, right)
+    with right.open("r+b") as f:
+        # First arena starts after the partition header and table.
+        f.seek(794624 + 8192)
+        f.write(b"Z")
+    run(nine, ["venti/cmparenas", left.name, right.name, "check1"])
+    delta = run(nine, ["venti/cmparenas", "-b8K", left.name, right.name, "check0"], output=None)
+    if not delta.stdout.startswith(b"mismatch at 2000\n2000  00 ") or b"\n      5a " not in delta.stdout:
+        raise RuntimeError(f"unexpected arena difference {delta.stdout[:200]!r}")
+
     run(nine, ["upas/unvf"], b"Content-Transfer-Encoding: base64\n\nAAEC\nZg==\n--end\n", output=b"\0\1\2f")
     run(nine, ["upas/unvf"], b"Content-Transfer-Encoding: quoted-printable\n\nA=3D=\nB=0a=\n", output=b"A=\nB\n")
     (cwd / "addresses").write_bytes(b"User@Sub.Ex.Org user@ex.org\n")
