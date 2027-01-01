@@ -8,10 +8,15 @@ reference = Path(os.environ.get("PLAN9", "../plan9port")).resolve() / "bin/join"
 nine = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute()
 
 
-def check(*options, data=b"abc\n123\n"):
+def check(*options, data=b"abc\n123\n", offset=None):
     def run(*cmd):
-        result = subprocess.run([*cmd, *options], cwd=tmp, input=data,
-                                capture_output=True, timeout=10)
+        with tempfile.TemporaryFile() as source:
+            if offset is not None:
+                source.write(data)
+                source.seek(offset)
+            stream = dict(input=data) if offset is None else dict(stdin=source)
+            result = subprocess.run([*cmd, *options], cwd=tmp, **stream,
+                                    capture_output=True, timeout=10)
         return result.returncode, result.stdout, result.stderr
 
     expected = run(reference)
@@ -108,3 +113,19 @@ with tempfile.TemporaryDirectory() as tmp:
         result = subprocess.run([*cmd, left, left], cwd=tmp, capture_output=True,
                                 timeout=10, check=True)
         assert (result.stdout, result.stderr) == ("�".encode() * 1022 + b"\n", b"")
+
+    # ftell probes seekability rather than checking for regular files.
+    # fgets also treats a failed directory read as end of input.
+    left.write_bytes(b"A left\nB black\nB blue\nD last\n")
+    if os.name == "posix":
+        for empty in (".", "/dev/null"):
+            for pair in ((empty, left), (left, empty), (empty, "-"), ("-", empty), (empty, empty)):
+                check("-a1", "-a2", *pair, data=left.read_bytes())
+
+    # A seekable stdin starts at its inherited offset. Replaying the
+    # matching group must account for bytes buffered beyond its end.
+    for prefix in (b"", b"A ignored\n", b"X" * 2048):
+        for copies in (1, 2, 150):
+            data = prefix + b"A right\n" + b"B banana\n" * copies + b"C cow\n"
+            for pair in ((left, "-"), ("-", left)):
+                check("-a1", "-a2", *pair, data=data, offset=len(prefix))
