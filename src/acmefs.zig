@@ -5093,10 +5093,12 @@ const View = struct {
         try h.output(0, msg);
     }
     fn editPath(v: *View, owner: ?*Window, a: Alloc, file: Str) !Str {
+        return v.editPathAt(if (owner) |w| w.tag.items[0..w.name_len] else "", a, file);
+    }
+    fn editPathAt(v: *View, name: Str, a: Alloc, file: Str) !Str {
         const cwd = try std.process.currentPathAlloc(v.host.io, a);
         defer a.free(cwd);
-        const w = owner orelse return std.fs.path.resolve(a, &.{ cwd, file });
-        const dir = lookupDirectory(w) orelse cwd;
+        const dir = if (std.mem.endsWith(u8, name, "/")) name else std.fs.path.dirname(name) orelse cwd;
         return std.fs.path.resolve(a, &.{ cwd, dir, file });
     }
     fn editFileCommand(v: *View, w: *Window, script: Str) !bool {
@@ -5194,6 +5196,15 @@ const View = struct {
             count += 1;
         }
         if (first) |i| {
+            // A read following f uses the staged tag. Validate the input
+            // before changing either the name or the shared document.
+            for (windows.items, buffers) |win, f| {
+                if (eq(win.tag.items[0..win.name_len], f.name)) continue;
+                if (count != 1 or f.nested.op != 'r' or f.nested.ranges.items.len != 1) return error.MixedCommands;
+                try h.output(0, result);
+                const op = f.nested.ranges.items[0];
+                return v.editFileNamed(win, op.where, try std.mem.concat(a, u8, &.{ "r ", op.command }), f.name);
+            }
             const nested = buffers[i].nested;
             if (nested.op == 'e') return v.reloadEdit(a, windows.items, buffers);
             if (shell) {
@@ -5381,17 +5392,24 @@ const View = struct {
         }
     }
     fn editFileIO(v: *View, w: *Window, where: Range, cmd: Str) !void {
+        return v.editFileNamed(w, where, cmd, null);
+    }
+    fn editFileNamed(v: *View, w: *Window, where: Range, cmd: Str, staged: ?Str) !void {
         const h = v.host;
+        const edit_name = staged orelse w.tag.items[0..w.name_len];
         const op = cmd[0];
         if (cmd.len > 1 and !std.ascii.isWhitespace(cmd[1])) return error.Blank;
         const arg = std.mem.trim(u8, cmd[1..], " \t");
         if (op == 'e' and !try w.canDiscard(h)) return;
-        if (arg.len == 0 and w.name_len == 0) {
+        if (arg.len == 0 and edit_name.len == 0) {
             try h.output(0, if (op == 'w') "Edit: no name specified for 'w' command\n" else "Edit: no file name given\n");
             v.edit_reported = true;
             return error.NoFile;
         }
-        const path = if (arg.len == 0) try h.a.dupe(u8, try w.path()) else try v.editPath(w, h.a, arg);
+        const path = if (arg.len == 0)
+            try h.a.dupe(u8, staged orelse try w.path())
+        else
+            try v.editPathAt(edit_name, h.a, arg);
         defer h.a.free(path);
         if (arg.len != 0) try warnDuplicate(h, w, path);
         if (op == 'w') return writeEdit(h, w, where, path) catch |err| {
@@ -5411,7 +5429,15 @@ const View = struct {
             return err;
         };
         defer h.a.free(file.text);
+        const before = w.doc.revision;
+        if (staged) |name| {
+            try w.changeName(h, name);
+            w.doc.setDirty(true);
+        }
         try v.applyFile(w, where, op, path, file);
+        if (staged != null) for (w.doc.changes.items[before..w.doc.revision], 0..) |*change, i| {
+            change.continued = i != 0;
+        };
     }
     fn readEdit(h: *Host, path: Str) !Window.FileText {
         if (h.selfMount(path)) return error.SelfMount;
@@ -10866,8 +10892,47 @@ test "Acme Edit grouped f stages relative names with text and undoes both across
     try t.expectEqualStrings("λbc\n", w.doc.body.items);
     try v.editCommand(w, "{f ignored\nf invalid name\n}");
     try t.expectEqualStrings("sub/nested/new", try w.path());
-    try t.expectError(error.MixedCommands, v.editCommand(w, "{f ignored\nw\n}"));
-    try t.expectEqualStrings("sub/nested/new", try w.path());
+}
+
+test "Acme Edit grouped f resolves reads at the new tag and blocks pending writes" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(t.io, "sub", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "old", .data = "old\nbody\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "input", .data = "wrong\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "sub/input", .data = "λ\n" });
+    const path = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "old" });
+    defer t.allocator.free(path);
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create(path);
+    try w.getFile(&h);
+    try v.editCommand(w, "{f sub/new\n1r input\n}");
+    try t.expectEqualStrings("new", std.fs.path.basename(try w.path()));
+    try t.expectEqualStrings("λ\nbody\n", w.doc.body.items);
+    try t.expect(w.doc.dirty);
+    try w.history(&h, false);
+    try t.expectEqualStrings(path, try w.path());
+    try t.expectEqualStrings("old\nbody\n", w.doc.body.items);
+    try v.editCommand(w, ",{f sub/input\nr\n}");
+    try t.expectEqualStrings("λ\n", w.doc.body.items);
+    try t.expect(!w.doc.dirty);
+    try w.history(&h, false);
+    try t.expectError(error.FileNotFound, v.editCommand(w, ",{f sub/missing\nr\n}"));
+    try t.expectEqualStrings(path, try w.path());
+    try t.expectEqualStrings("old\nbody\n", w.doc.body.items);
+    try t.expectError(error.MixedCommands, v.editCommand(w, "{1r input\nf sub/new\n}"));
+    try t.expectError(error.MixedCommands, v.editCommand(w, "{f sub/new\n1r input\n2r input\n}"));
+    for ([_]Str{ "{f sub/new\nw\n}", "{f sub/new\nw input\n}" }) |script| {
+        try v.editCommand(w, script);
+        try t.expect(std.mem.endsWith(u8, h.get(h.error_window.?).?.doc.body.items, "Edit: can't write file with pending modifications\n"));
+    }
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "sub/new", .{}));
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("λ\n", try tmp.dir.readFile(t.io, "sub/input", &buf));
+    try t.expectEqualStrings("old\nbody\n", try tmp.dir.readFile(t.io, "old", &buf));
 }
 
 test "Acme Edit filename loop resolves each tag and groups undo across files" {
@@ -10884,7 +10949,6 @@ test "Acme Edit filename loop resolves each tag and groups undo across files" {
     try b.history(&h, false);
     try t.expectEqualStrings("one/file", try a.path());
     try t.expectEqualStrings("two/file", try b.path());
-    try t.expectError(error.MixedCommands, v.editCommand(a, "{f temp\nw\nf file\n}"));
 }
 
 test "Acme Edit f preserves relative names and separates blank names from bare status" {
