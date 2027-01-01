@@ -85,14 +85,22 @@ pub fn display(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?
     return play(io, a, env, title, data, size, &.{}, 1);
 }
 pub fn play(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Winsize, delays: []const i32, loops: u16) !bool {
-    return playInput(io, a, env, title, data, size, delays, loops, null);
+    return playInput(io, a, env, title, data, size, delays, loops, null, null);
 }
 /// Live sources return a newly owned image or null on clean EOF. Queue at
 /// most one decoded frame while handling expose, resize and pause events.
 pub fn follow(io: Io, a: Alloc, env: *const Env, title: Str, size: ?Winsize, source: anytype) !bool {
-    return playInput(io, a, env, title, "", size, &.{}, 1, source);
+    return playInput(io, a, env, title, "", size, &.{}, 1, source, null);
 }
-fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Winsize, delays: []const i32, loops: u16, source: anytype) !bool {
+/// Read the next file only when advancing beyond the last visited page.
+pub fn browse(io: Io, a: Alloc, env: *const Env, title: Str, size: Winsize, input: anytype) !bool {
+    var pages = Io.Writer.Allocating.init(a);
+    defer pages.deinit();
+    if (!try input.nextPage(&pages.writer)) return false;
+    return playInput(io, a, env, title, pages.written(), size, &.{}, 1, null, .{ .input = input, .pages = &pages });
+}
+
+fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Winsize, delays: []const i32, loops: u16, source: anytype, files: anytype) !bool {
     const live = @TypeOf(source) != @TypeOf(null);
     if (!live and data.len == 0) return false;
     var src = Io.Reader.fixed(data);
@@ -269,7 +277,14 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
             if (index == 0) continue;
             index -= 1;
         } else {
-            if (src.bufferedLen() == 0) return false;
+            if (src.bufferedLen() == 0) {
+                if (@TypeOf(files) == @TypeOf(null)) return false;
+                const end = src.seek;
+                if (!try files.input.nextPage(&files.pages.writer)) return false;
+                // The append may have relocated the compressed page buffer.
+                src = Io.Reader.fixed(files.pages.written());
+                src.seek = end;
+            }
             index += 1;
             if (index == offsets.items.len) try offsets.append(a, src.seek);
         }
