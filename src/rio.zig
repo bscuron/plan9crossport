@@ -1036,7 +1036,12 @@ const Manager = struct {
             2 => if (m.tabcode != 0 and msg[1] == m.tabcode and X.half(msg, 28) & 8 != 0)
                 try m.shuffle(X.half(msg, 28) & 1 != 0),
             4, 5, 6, 7 => {
-                const p = Point{ .x = X.signed(msg, 20), .y = X.signed(msg, 22) };
+                // menuhit receives coordinates relative to the menu.
+                // X reports (0,0) there when the pointer crosses screens.
+                const p: Point = if (m.menu.n != 0 and id != m.w.root and msg[30] == 0 and msg[0] & 127 != 7)
+                    .{ .x = m.menu.x + 2, .y = m.menu.y + 2 }
+                else
+                    .{ .x = X.signed(msg, 20), .y = X.signed(msg, 22) };
                 // Original devdraw forwards unused terminal buttons to the
                 // root via XSendEvent with CurrentTime. The original press
                 // was already dispatched to this active client.
