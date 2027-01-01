@@ -7,6 +7,36 @@ import tempfile
 reference = Path(os.environ["PLAN9"]).resolve() / "bin"
 nine = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute()
 documents = [
+    """.PS
+A: box wid 2 ht 1 at 4,5
+B: box at 2,1
+line from A-B-(1,1) to (A.wid/4)<A,B>
+line from A.wid,A.ht to (A.x/8) between A and B
+.PE
+""",
+    # Position offsets associate left, and both interpolation forms
+    # accept fractions built from scalar place components.
+    """.PS
+A: (10,11)
+B: (2,3)
+C: (1,1)
+print A-B-C
+print A-B+C
+print A-(2,3)-(1,1)
+print A-(B.x,C.y)+B
+print (1/2)<A,B>
+print (1/2) between A and B
+print A.x/20 between B and C
+print (A.x/20)<B,C>
+print A.wid,B.ht
+print ((A.x+B.x)/2),0
+print max(1,2),min(3,4)
+i=0
+print (i=i+1,2)
+print ((i=i+1),3)
+print i
+.PE
+""",
     'before\n.PS <outer trailing fields\nafter\n',
     '.PS\nprint pid\n.PE\n',
     '.PS\ncopy "missing"\n.PE\n',

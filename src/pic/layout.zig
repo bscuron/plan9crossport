@@ -370,8 +370,8 @@ pub const Layout = struct {
         } else {
             const w = l.take();
             if (w.len == 0) return error.Syntax;
-            if (std.ascii.isDigit(w[0]) or w[0] == '.') v = try std.fmt.parseFloat(f64, w) else if (min == 1 and l.accept("=")) {
-                v = try self.value(l, 1);
+            if (std.ascii.isDigit(w[0]) or w[0] == '.') v = try std.fmt.parseFloat(f64, w) else if ((min == 1 or (!self.grap and min == 4)) and l.accept("=")) {
+                v = try self.value(l, min);
                 if (self.grap) try self.vars.map.put(self.a, w, v) else try self.vars.assign(self.a, w, v);
             } else if (eq(w, "rand") and l.accept("(")) {
                 try l.expect(")");
@@ -463,46 +463,67 @@ pub const Layout = struct {
         if (self.depth >= 100) return error.TooDeep;
         self.depth += 1;
         defer self.depth -= 1;
-        var p: P = undefined;
-        const corner = prefix(l);
-        var trial = l.*;
-        const scalar = if (eq(l.peek(), "(")) self.value(&trial, 4) catch null else null;
-        if (scalar != null and trial.accept(",")) {
-            l.* = trial;
-            p = .{ .x = scalar.?, .y = try self.value(l, 4) };
-        } else if (l.accept("(")) {
-            p = try self.position(l);
-            if (l.accept(",")) p.y = (try self.position(l)).y;
-            try l.expect(")");
-        } else if (self.named(l.peek())) {
-            const saved = l.*;
-            const o = try self.place(l);
-            const side = corner orelse if (l.accept(".")) l.take() else "";
-            if (eq(side, "x") or eq(side, "y") or eq(l.peek(), ".")) {
-                l.* = saved;
-                p.x = try self.value(l, 4);
-                try l.expect(",");
-                p.y = try self.value(l, 4);
-            } else p = o.anchor(side);
-        } else {
-            const x = try self.value(l, 4);
-            const angled = l.accept("<");
-            if (angled or l.accept("between")) {
-                const a = try self.position(l);
-                try l.expect(if (angled) "," else "and");
-                const b = try self.position(l);
-                if (angled) try l.expect(">");
-                p = asPlace(a.add(b.sub(a).mul(x)));
-            } else {
-                try l.expect(",");
-                p = .{ .x = x, .y = try self.value(l, 4) };
-            }
-        }
+        var p = try self.positionTerm(l);
         while (eq(l.peek(), "+") or eq(l.peek(), "-")) {
             const sign: f64 = if (l.take()[0] == '+') 1 else -1;
-            p = p.add((try self.position(l)).mul(sign));
+            p = asPlace(p.add((try self.positionTerm(l)).mul(sign)));
         }
         return p;
+    }
+
+    // Disambiguate a grouped position from a parenthesized coordinate
+    // or interpolation fraction without executing assignments or rand().
+    fn groupedPosition(self: *Layout, input: Lexer) !bool {
+        var l = input;
+        if (!l.accept("(")) return false;
+        const body = l.rest;
+        var nesting: usize = 1;
+        while (true) {
+            const word = l.take();
+            if (word.len == 0 or eq(word, ";")) return error.Syntax;
+            if (eq(word, "(")) nesting += 1;
+            if (eq(word, ")")) {
+                nesting -= 1;
+                if (nesting == 0) return self.printsPosition(.{ .rest = body[0 .. body.len - l.rest.len - 1] });
+            }
+        }
+    }
+    fn dimension(o: Object, key: Str) bool {
+        if (o.block) |block| if (block.vars.map.contains(key)) return true;
+        for ([_]Str{ "x", "y", "wid", "width", "ht", "height", "rad", "radius" }) |field| {
+            if (eq(key, field)) return true;
+        }
+        return false;
+    }
+    fn positionTerm(self: *Layout, l: *Lexer) anyerror!P {
+        if (try self.groupedPosition(l.*)) {
+            try l.expect("(");
+            var p = try self.position(l);
+            if (l.accept(",")) p.y = (try self.position(l)).y;
+            try l.expect(")");
+            return p;
+        }
+        var trial = l.*;
+        const corner = prefix(&trial);
+        if (self.named(trial.peek())) {
+            const o = try self.place(&trial);
+            const side = corner orelse if (trial.accept(".")) trial.take() else "";
+            if (!dimension(o, side) and !eq(trial.peek(), ".")) {
+                l.* = trial;
+                return o.anchor(side);
+            }
+        }
+        const x = try self.value(l, 4);
+        const angled = l.accept("<");
+        if (angled or l.accept("between")) {
+            const a = try self.position(l);
+            try l.expect(if (angled) "," else "and");
+            const b = try self.position(l);
+            if (angled) try l.expect(">");
+            return asPlace(a.add(b.sub(a).mul(x)));
+        }
+        try l.expect(",");
+        return .{ .x = x, .y = try self.value(l, 4) };
     }
     // Decide which grammar production follows print without evaluating
     // expressions twice. Commas in function argument lists are not pairs.
@@ -518,10 +539,7 @@ pub const Layout = struct {
                     _ = l.take();
                     continue;
                 }
-                if (o.block) |block| if (block.vars.map.contains(key)) continue;
-                for ([_]Str{ "x", "y", "wid", "width", "ht", "height", "rad", "radius" }) |dimension| {
-                    if (eq(key, dimension)) break;
-                } else return true;
+                if (!dimension(o, key)) return true;
                 continue;
             }
             const word = l.take();
@@ -967,4 +985,24 @@ test "grap and pic accept rand without arguments and use their own normalization
         const x = try layout.value(&l, 1);
         try std.testing.expect(l.rest.len == 0 and x >= 0 and x <= @as(f64, if (grap) 1 else 65539));
     }
+}
+
+test "pic uses scalar dimensions for interpolation and chains place offsets from the left" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var vars = Variables{};
+    var layout = Layout{ .a = arena.allocator(), .vars = &vars };
+    var l = Lexer{ .rest =
+        \\A: box wid 2 ht 1 at 4,5
+        \\B: box at 2,1
+        \\line from A-B-(1,1) to (A.wid/4)<A,B>
+        \\line from A.wid,A.ht to (A.x/8) between A and B
+    };
+    try layout.parse(&l, 0);
+    const chained = layout.objects.items[2].path;
+    try std.testing.expectEqual(P{ .x = 1, .y = 3 }, chained[0]);
+    try std.testing.expectEqual(P{ .x = 3, .y = 3 }, chained[1]);
+    const dimensions = layout.objects.items[3].path;
+    try std.testing.expectEqual(P{ .x = 2, .y = 1 }, dimensions[0]);
+    try std.testing.expectEqual(chained[1], dimensions[1]);
 }
