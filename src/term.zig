@@ -847,11 +847,13 @@ const Grid = struct {
         t.keep_thumb = false;
         const span: usize = @intCast(@max(1, height - 4));
         const dy: usize = @intCast(std.math.clamp(y - 2, 0, @max(0, height - 4)));
-        const n = dy / @as(usize, @intCast(g.lh));
+        const line_height: usize = @intCast(g.lh);
         if (buttons & 1 != 0) {
-            t.back_lines = n;
+            t.back_lines = dy / line_height;
         } else if (buttons & 4 != 0) {
-            t.top +|= n;
+            // wscroll uses frcharofpt for button 3. The text frame
+            // starts one pixel above the inset track used by button 1.
+            t.top +|= @min(g.rows, (dy + 1) / line_height);
         } else if (buttons & 2 != 0) {
             const offset = @min(dy, span -| 2);
             const target = if (t.len() > 1024 * 1024) (((t.len() >> 10) * offset / span) << 10) else t.len() * offset / span;
@@ -1954,6 +1956,24 @@ test "9term selection drag advances one frame at most and stops on the last newl
     try t.expectEqual(6, text.top);
     try t.expectEqual(0, text.anchor);
     try t.expectEqual(9, text.end);
+}
+
+test "9term right scrollbar clicks use frame rows and left clicks use the inset track" {
+    const t = std.testing;
+    var text = Text{ .a = t.allocator };
+    defer text.deinit();
+    for (0..9) |_| try text.receive("\n");
+    var grid = Grid{ .a = t.allocator, .rows = 3, .cols = 10, .tab = 8, .cw = 8, .lh = 15 };
+    defer grid.lines.deinit(t.allocator);
+    for ([_]u32{ 1, 4 }, [_][3]usize{ .{ 3, 3, 2 }, .{ 3, 4, 4 } }) |button, origins| {
+        for (origins, 15..) |expected, y| {
+            text.origin = 3;
+            try grid.layout(&text);
+            grid.scrollAt(&text, @intCast(y), 47, button);
+            try grid.layout(&text);
+            try t.expectEqual(expected, text.visible_start);
+        }
+    }
 }
 
 test "9term held scrollbar waits 300 ms, repeats every 100 ms and pauses off track" {
