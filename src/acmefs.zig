@@ -4830,11 +4830,22 @@ const View = struct {
             v.warning = @errorName(err);
         };
     }
+    fn plumbDirectory(v: *View, w: ?*Window) !Str {
+        // look3 sends dirname as written, except that "." and an empty
+        // dirname become Acme's working directory.
+        const h = v.host;
+        if (try v.relativeLookup(w, ".")) |relative| {
+            if (!eq(relative, ".")) return relative;
+            h.a.free(relative);
+            return v.editPath(null, h.a, ".");
+        }
+        return v.editPath(w, h.a, ".");
+    }
     fn sendLook(v: *View, w: ?*Window, text: Str, r: Range) bool {
         const plumbing = v.plumbing orelse return false;
         if (!plumbing.ready.load(.acquire)) return false;
         const h = v.host;
-        const dir = if (w) |owner| v.editPath(owner, h.a, ".") catch return false else std.process.currentPathAlloc(h.io, h.a) catch return false;
+        const dir = v.plumbDirectory(w) catch return false;
         defer h.a.free(dir);
         return plumbing.send(dir, text, r.start, r.end) catch false;
     }
@@ -11914,6 +11925,26 @@ test "Acme B2 and B3 apply different word boundaries to URLs and delimiters" {
         const start = std.mem.find(u8, text, expected).?;
         try t.expectEqual(runes(text[0..start]), e.expanded.q0);
         try t.expectEqual(runes(text[0..start]) + runes(expected), e.expanded.q1);
+    }
+}
+
+test "Acme plumber receives the cleaned source directory for B3 messages" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const cwd = try std.process.currentPathAlloc(t.io, a);
+    defer a.free(cwd);
+    const header_dir = try v.plumbDirectory(null);
+    defer a.free(header_dir);
+    try t.expectEqualStrings(cwd, header_dir);
+    const w = try h.create("one");
+    for ([_]Str{ "one", "src/../one", "proj/../src/one", "../src/", "a/b/c" }, [_]Str{ cwd, cwd, "src", "../src", "a/b" }) |label, expected| {
+        try w.rename(a, label);
+        const dir = try v.plumbDirectory(w);
+        defer a.free(dir);
+        try t.expectEqualStrings(expected, dir);
     }
 }
 
