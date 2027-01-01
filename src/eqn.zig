@@ -16,6 +16,23 @@ const spacing = [_][11]u8{
     .{ 1, 1, 1, 1, 1, 1, 1, 2, 2, 0, 0 },
     .{ 4, 4, 4, 4, 4, 4, 4, 4, 5, 4, 1 },
 };
+// tuning.c installs these as ordinary definitions. They are visible
+// to ifdef and can be replaced even when the operator itself is built in.
+const glyphs = [_]struct { Str, Str }{
+    .{ "vec_def", "\\f1\\v'-.5m'\\s-3\\(->\\s0\\v'.5m'\\fP" },
+    .{ "dyad_def", "\\f1\\v'-.5m'\\s-3\\z\\(<-\\|\\(->\\s0\\v'.5m'\\fP" },
+    .{ "hat_def", "\\f1\\v'-.05m'\\s+1^\\s0\\v'.05m'\\fP" },
+    .{ "tilde_def", "\\f1\\v'-.05m'\\s+1~\\s0\\v'.05m'\\fP" },
+    .{ "dot_def", "\\f1\\v'-.67m'.\\v'.67m'\\fP" },
+    .{ "dotdot_def", "\\f1\\v'-.67m'..\\v'.67m'\\fP" },
+    .{ "utilde_def", "\\f1\\v'1.0m'\\s+2~\\s-2\\v'-1.0m'\\fP" },
+    .{ "sum_def", "\\|\\v'.3m'\\s+5\\(*S\\s-5\\v'-.3m'\\|" },
+    .{ "prod_def", "\\|\\v'.3m'\\s+5\\(*P\\s-5\\v'-.3m'\\|" },
+    .{ "union_def", "\\|\\v'.3m'\\s+5\\(cu\\s-5\\v'-.3m'\\|" },
+    .{ "inter_def", "\\|\\v'.3m'\\s+5\\(ca\\s-5\\v'-.3m'\\|" },
+    .{ "int_def", "\\v'.1m'\\s+4\\(is\\s-4\\v'-.1m'" },
+};
+
 const names = [_]struct { Str, Str }{
     .{ ">=", "\\(>=" },
     .{ "<=", "\\(<=" },
@@ -128,18 +145,27 @@ fn rounded(n: f64) f64 {
     while (@abs(n) * factor < 100000) factor *= 10;
     return @round(n * factor) / factor;
 }
+// REL converts global ems to the local point size and suppresses
+// insignificant movements, including negative zero.
+fn relative(distance: f64, scale: f64) f64 {
+    const value = distance / scale;
+    return if (@abs(value) <= 0.001) 0 else rounded(value);
+}
+
 const Box = struct {
     id: usize,
     height: f64,
     base: f64 = 0,
     left: u8 = 0,
     right: u8 = 0,
+    right_italic: bool = false,
     fn combine(b: *Box, r: Box, w: *Io.Writer) !void {
         const base = @max(b.base, r.base);
         b.height = base + @max(b.height - b.base, r.height - r.base);
         b.base = base;
         try w.print(".as {d} \"{s}\\*({d}\n", .{ b.id, pad(spacing[b.right][r.left]), r.id });
         b.right = r.right;
+        b.right_italic = r.right_italic;
     }
     const Accent = enum { vec, dyad, hat, tilde, dot, dotdot, utilde, bar, highbar, lowbar, under };
 
@@ -165,18 +191,8 @@ const Box = struct {
             .under => try w.print("\\v'-0.1m'\\l'\\n({d}u-0.05m\\(ul'\\h'0.05m'\\v'0.1m'\n", .{b.id}),
             .bar, .lowbar, .highbar => try w.print("\\v'-0.68m'\\h'0.05m'\\l'\\n({d}u-0.1m'\\h'0.05m'\\v'0.68m'\n", .{b.id}),
             else => {
-                const def = switch (kind) {
-                    .vec => "\\f1\\v'-.5m'\\s-3\\(->\\s0\\v'.5m'\\fP",
-                    .dyad => "\\f1\\v'-.5m'\\s-3\\z\\(<-\\|\\(->\\s0\\v'.5m'\\fP",
-                    .hat => "\\f1\\v'-.05m'\\s+1^\\s0\\v'.05m'\\fP",
-                    .tilde => "\\f1\\v'-.05m'\\s+1~\\s0\\v'.05m'\\fP",
-                    .dot => "\\f1\\v'-.67m'.\\v'.67m'\\fP",
-                    .dotdot => "\\f1\\v'-.67m'..\\v'.67m'\\fP",
-                    .utilde => "\\f1\\v'1.0m'\\s+2~\\s-2\\v'-1.0m'\\fP",
-                    else => unreachable,
-                };
                 const key = try std.fmt.allocPrint(ctx.a, "{s}_def", .{@tagName(kind)});
-                try w.print("{s}\n", .{ctx.defs.get(key) orelse def});
+                try w.print("{s}\n", .{ctx.defs.get(key).?});
             },
         }
         if (kind == .under or kind == .utilde) {
@@ -192,24 +208,27 @@ const Box = struct {
         try measured(p, b.id, scale);
         try measured(p, r.id, scale);
         try w.print(".nr {d} \\n({d}\n.if \\n({d}>\\n({d} .nr {d} \\n({d}\n.nr {d} \\n({d}+0.5m\n", .{ tmp, b.id, r.id, tmp, tmp, r.id, tmp, tmp });
-        const down = rounded(r.height - r.base - 0.3);
-        const up = rounded(0.6 + b.base);
-        try w.print(".ds {d} \\v'{d}m'\\h'\\n({d}u-\\n({d}u/2u'\\*({d}\\v'{d}m'\\\n", .{ b.id, down, tmp, r.id, r.id, -down });
-        try w.print("\\h'-\\n({d}u-\\n({d}u/2u'\\v'{d}m'\\*({d}\\v'{d}m'\\\n", .{ r.id, b.id, -up, b.id, up });
+        const gap = 0.3 * scale;
+        const down = r.height - r.base - gap;
+        const up = 2 * gap + b.base;
+        try w.print(".ds {d} \\v'{d}m'\\h'\\n({d}u-\\n({d}u/2u'\\*({d}\\v'{d}m'\\\n", .{ b.id, relative(down, scale), tmp, r.id, r.id, relative(-down, scale) });
+        try w.print("\\h'-\\n({d}u-\\n({d}u/2u'\\v'{d}m'\\*({d}\\v'{d}m'\\\n", .{ r.id, b.id, relative(-up, scale), b.id, relative(up, scale) });
         try w.print("\\h'-\\n({d}u-\\n({d}u/2u+0.1m'\\v'-0.3m'\\l'\\n({d}u-0.2m'\\h'0.1m'\\v'0.3m'\n", .{ tmp, b.id, tmp });
-        b.base = r.height - 0.3;
-        b.height += r.height + 0.3;
+        b.base = r.height - gap;
+        b.height += r.height + gap;
+        b.right_italic = false;
     }
     fn paired(b: *Box, lower: Box, upper: Box, p: *Parser, scale: f64, small: f64) !void {
         const tmp = try p.reserve();
         defer p.used[tmp] = false;
         const w = p.ctx.out;
         const top = b.height - b.base;
-        var subshift = 0.2 * scale;
+        const available = (1 - p.ctx.supshift) * top;
+        var subshift = p.ctx.subbase * scale;
         if (b.base > lower.base + subshift) subshift += b.base;
-        const supshift = if (upper.height < 0.6 * top) -top + upper.height - upper.base - 0.2 * small else -0.4 * top - upper.base;
+        const supshift = if (upper.height < available) -top + upper.height - upper.base - p.ctx.subbase * small else -p.ctx.supshift * top - upper.base;
         b.base = subshift + lower.base - b.base;
-        b.height += b.base + @max(0, upper.height - 0.6 * top);
+        b.height += b.base + @max(0, upper.height - available);
         try w.print(".ds {d} \\^\\*({d}\n", .{ lower.id, lower.id });
         try measured(p, lower.id, small);
         try w.print(".ds {d} {s}\\*({d}\n", .{ upper.id, pad(if (b.right == 8) 4 else 1), upper.id });
@@ -217,23 +236,23 @@ const Box = struct {
         try w.print(".nr {d} \\n({d}\n.if \\n({d}>\\n({d} .nr {d} \\n({d}\n", .{ tmp, upper.id, lower.id, tmp, tmp, lower.id });
         const shrink = try p.dps(scale, small);
         const grow = try p.dps(small, scale);
-        const y1 = rounded(subshift / small);
-        const y2 = rounded(supshift / small);
-        try w.print(".as {d} {s}\\v'{d}m'\\*({d}\\v'{d}m'\\h'-\\n({d}u'\\\n", .{ b.id, shrink, y1, lower.id, -y1, lower.id });
-        try w.print("\\v'{d}m'\\*({d}\\v'{d}m'\\h'-\\n({d}u+\\n({d}u'{s}\\^\n", .{ y2, upper.id, -y2, upper.id, tmp, grow });
+        try w.print(".as {d} {s}\\v'{d}m'\\*({d}\\v'{d}m'\\h'-\\n({d}u'\\\n", .{ b.id, shrink, relative(subshift, small), lower.id, relative(-subshift, small), lower.id });
+        try w.print("\\v'{d}m'\\*({d}\\v'{d}m'\\h'-\\n({d}u+\\n({d}u'{s}\\^\n", .{ relative(supshift, small), upper.id, relative(-supshift, small), upper.id, tmp, grow });
         b.right = upper.right;
+        if (lower.right_italic) b.right_italic = false;
     }
     fn shift(b: *Box, r: Box, sup: bool, p: *Parser, scale: f64, small: f64) !void {
         const w = p.ctx.out;
         const top = b.height - b.base;
-        const dy = if (!sup) b.base + 0.2 * scale else if (r.height < 0.6 * top) -top + r.height - r.base - 0.2 * small else -0.4 * top - r.base;
-        const shift_by = rounded(dy / scale);
+        const rise = p.ctx.supshift * top;
+        const dy = if (!sup) b.base + p.ctx.subbase * scale else if (rise + r.height < top) -top + r.height - r.base - p.ctx.subbase * small else -rise - r.base;
         const shrink = try p.dps(scale, small);
         const grow = try p.dps(small, scale);
-        const gap = if (sup and b.right == 8) @as(u8, 4) else if (sup and b.right != 2 and b.right != 9) @max(1, spacing[b.right][r.left]) else @max(2, spacing[b.right][r.left]);
-        try w.print(".as {d} \\v'{d}m'{s}{s}\\*({d}{s}\\^\\v'{d}m'\n", .{ b.id, shift_by, shrink, pad(gap), r.id, grow, -shift_by });
+        const gap = if (sup and b.right == 8) @as(u8, 4) else if (sup and !b.right_italic) @max(1, spacing[b.right][r.left]) else @max(2, spacing[b.right][r.left]);
+        try w.print(".as {d} \\v'{d}m'{s}{s}\\*({d}{s}\\^\\v'{d}m'\n", .{ b.id, relative(dy, scale), shrink, pad(gap), r.id, grow, relative(-dy, scale) });
+        b.right_italic = false;
         if (sup) {
-            b.height += @max(0, r.height - 0.6 * top);
+            b.height += @max(0, r.height - (1 - p.ctx.supshift) * top);
             b.right = r.right;
         } else {
             b.base = dy + r.base;
@@ -267,17 +286,17 @@ fn setFont(w: *Io.Writer, prev: *Str, font: Str) !void {
 fn text(p: *Parser, b: *Box, token: Str, font: Str) !void {
     const w = p.ctx.out;
     const scale = b.height;
-    for ([_]Str{ "sum", "prod", "union", "inter" }, [_]Str{ "*S", "*P", "cu", "ca" }) |op, code| {
+    inline for (.{ "sum", "prod", "union", "inter" }) |op| {
         if (eq(token, op)) {
             b.height = p.scaled(p.points(scale) + 5) - 0.2 * scale;
             b.base = 0.3 * scale;
-            return w.print(".ds {d} \\|\\v'.3m'\\s+5\\({s}\\s-5\\v'-.3m'\\|\n", .{ b.id, code });
+            return w.print(".ds {d} {s}\n", .{ b.id, p.ctx.defs.get(op ++ "_def").? });
         }
     }
     if (eq(token, "int")) {
         b.height = 1.15 * p.scaled(p.points(scale) + 4);
         b.base = 0.3 * scale;
-        return w.print(".ds {d} \\v'.1m'\\s+4\\(is\\s-4\\v'-.1m'\n", .{b.id});
+        return w.print(".ds {d} {s}\n", .{ b.id, p.ctx.defs.get("int_def").? });
     }
     try w.print(".ds {d} \"", .{b.id});
     if (starts(token, "\"")) {
@@ -301,6 +320,7 @@ fn text(p: *Parser, b: *Box, token: Str, font: Str) !void {
             }
         }
         b.right = kind;
+        b.right_italic = kind == 2 or kind == 8 or kind == 9;
         const roman = std.ascii.isDigit(c) or has(":;!%?()[],", c) or (c == '.' and eq(prev, "1"));
         try setFont(w, &prev, if (roman and eq(font, "2")) "1" else font);
         i += 1;
@@ -743,6 +763,20 @@ const Context = struct {
     defs: std.StringHashMapUnmanaged(Str) = .empty,
     device: Str = "post",
     expansion_left: usize = 0,
+    subbase: f64 = 0.2,
+    supshift: f64 = 0.4,
+
+    fn define(ctx: *Context, key: Str, body: Str) !void {
+        // Numeric tuning names do not enter the macro table.
+        const target = if (eq(key, "Subbase")) &ctx.subbase else if (eq(key, "Supshift")) &ctx.supshift else return ctx.defs.put(ctx.a, key, body);
+        const arg = std.mem.trimStart(u8, body, " \t");
+        var reader = Io.Reader.fixed(arg);
+        const value = try @import("charstod.zig").read(&reader);
+        const next = if (arg.len != 0 and has("+-", arg[0])) target.* + value else value;
+        if (!std.math.isFinite(next)) return error.BadDefinition;
+        target.* = next;
+    }
+
     fn expand(ctx: *Context, body: Str, rest: *Str) !Str {
         var args: [20]Str = @splat("");
         var index: usize = 0;
@@ -860,7 +894,7 @@ const Context = struct {
                 const body = s[1 .. stop + 1];
                 if (eq(token, "ifdef")) {
                     if (ctx.defs.contains(key) or eq(key, ctx.device)) try ctx.lex(body, depth + 1, tokens);
-                } else if (!eq(token, "ndefine")) try ctx.defs.put(ctx.a, key, body);
+                } else if (!eq(token, "ndefine")) try ctx.define(key, body);
                 s = s[stop + 2 ..];
             } else if (ctx.defs.get(token)) |definition| {
                 try ctx.lex(definition, depth + 1, tokens);
@@ -876,6 +910,9 @@ const Context = struct {
             try ctx.out.writeAll(".nr MK 0\n");
         }
         if (ctx.absolute) try ctx.out.writeAll(".nr 99 \\n(.s\n");
+        if (ctx.defs.count() == 0) {
+            for (glyphs) |entry| try ctx.defs.put(ctx.a, entry[0], entry[1]);
+        }
         ctx.expansion_left = 1024 * 1024;
         try ctx.lex(input, 0, &tokens);
         if (tokens.items.len == 0) return null;
@@ -883,14 +920,14 @@ const Context = struct {
         @memset(parser.used[0 .. id + 1], true);
         const b = try parser.sequence(id, 0, ctx.global_font, 1);
         if (parser.tokens.len > 0) return error.UnbalancedBraces;
-        const up = rounded(b.height - b.base - 1.2);
-        const down = rounded(b.base - 0.2);
+        const up = b.height - b.base - 1.2;
+        const down = b.base - 0.2;
         const w = ctx.out;
         if (ctx.space != null or up > 0.01 or down > 0.01) {
             try w.print(".ds {d} ", .{b.id});
-            if (ctx.space) |amount| try w.print("\\x'0-{s}'", .{amount}) else if (up > 0.01) try w.print("\\x'0-{d}m'", .{up});
+            if (ctx.space) |amount| try w.print("\\x'0-{s}'", .{amount}) else if (up > 0.01) try w.print("\\x'0-{d}m'", .{rounded(up)});
             try w.print("\\*({d}", .{b.id});
-            if (ctx.space == null and down > 0.01) try w.print("\\x'{d}m'", .{down});
+            if (ctx.space == null and down > 0.01) try w.print("\\x'{d}m'", .{rounded(down)});
             try w.writeByte('\n');
         }
         if (ctx.absolute) try w.print(".ds {d} {s}\\*({d}\\s\\n(99\n", .{ b.id, try parser.dps(1, 1), b.id });
@@ -1056,4 +1093,29 @@ test "macro arguments require closing parentheses and bounded expansion" {
     try std.testing.expectError(error.UnclosedArguments, ctx.emit("define f /$1/ f(x", 11));
     try std.testing.expectError(error.DefinitionTooDeep, ctx.emit("define f /f($1)/ f(x)", 11));
     try std.testing.expectError(error.BadSize, ctx.emit("size -10 x", 11));
+}
+
+test "eqn tuning persists across equations and numeric knobs are not macros" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const src =
+        \\.EQ
+        \\define Subbase !.5! define Supshift !+.2! define sum_def !custom!
+        \\.EN
+        \\.EQ
+        \\ifdef sum_def !sum! ifdef Supshift !wrong!
+        \\.EN
+        \\.EQ
+        \\x sub i
+        \\.EN
+        \\.EQ
+        \\x sup 2
+        \\.EN
+        \\
+    ;
+    const output = try manual(arena.allocator(), src);
+    try std.testing.expect(std.mem.find(u8, output, ".ds 11 custom\n") != null);
+    try std.testing.expect(std.mem.find(u8, output, "wrong") == null);
+    try std.testing.expect(std.mem.find(u8, output, ".as 11 \\v'0.5m'") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".as 11 \\v'-0.6m'") != null);
 }
