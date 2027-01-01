@@ -4079,8 +4079,12 @@ const View = struct {
             v.fill(draw.Rect(left, rect.min.y, rect.min.x, rect.max.y), 0xeaffff);
             const line = @as(i32, @intFromBool(rect.max.y < slot_rect.max.y));
             v.fill(draw.Rect(left, rect.max.y, rect.max.x, rect.max.y + line), 0x8888cc);
-            const square = draw.Rect(left, rect.min.y, left + v.scroll_width, rect.min.y + v.font.height + line);
-            v.fill(square, 0x8888cc);
+            // windrawbutton clips the fixed-size button image when only
+            // the tag fits. Keep the inset anchored to the original image.
+            const square = draw.Rect(left, rect.min.y, left + v.scroll_width, rect.min.y + v.font.height + 1);
+            var visible_button = square;
+            visible_button.max.y = @min(square.max.y, slot_rect.max.y);
+            v.fill(visible_button, 0x8888cc);
             v.fill(draw.insetrect(square, v.divider), if (w.modified()) 0x000099 else 0xeaffff);
         }
         if (hit) |point| {
@@ -7140,11 +7144,11 @@ const View = struct {
             const r = v.slot(to, landing);
             const body = v.bodyArea(to, landing);
             var divider = @min(y, r.max.y - v.fileHeight(landing) - line - v.divider);
-            if (drop == null) {
-                // coladd gives the new window unused lines below the text.
-                const lines = v.usedLines(landing, body);
-                divider = @min(divider, if (lines == 0) r.min.y + v.font.height else body.min.y + lines * v.bodyFont(landing).height);
-            }
+            // coladd gives unused lines below the landing text to the
+            // new window even when moving an existing window by hand.
+            const lines = v.usedLines(landing, body);
+            const text_end = if (lines == 0) r.min.y + v.fileHeight(landing) - 1 else body.min.y + lines * line;
+            divider = @min(divider, text_end);
             v.measureStack(to, members);
             v.divideFiles(landing, w, r.min.y, r.max.y + v.dividerBefore(landing != members.windows[members.len - 1]), divider);
             // Only presentation order changes. File IDs, 9P references
@@ -13877,6 +13881,36 @@ test "Acme column drops carry headers, hidden panes and focus without renumberin
     try v.paint();
 }
 
+test "Acme cross-column drops stop at the last line of the landing pane" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const landing = try v.newWindow();
+    v.addColumn();
+    for ([_]usize{ 0, 3, 60 }, [_]i32{ 51, 97, 442 }) |lines, expected| {
+        landing.doc.body.clearRetainingCapacity();
+        for (0..lines) |_| try landing.doc.body.appendSlice(a, "a\n");
+        v.selected = 1;
+        const moved = try v.newWindow();
+        try v.mouse(.{ .buttons = 1, .x = 484, .y = 40, .time = 1 });
+        try v.mouse(.{ .buttons = 0, .x = 185, .y = 450, .time = 2 });
+        try t.expectEqual(0, moved.column);
+        try t.expectEqual(expected, v.slot(0, moved).min.y);
+        if (lines == 0) {
+            try v.paint();
+            try t.expectEqual(0xeaffff, v.target.pixel(draw.Pt(4, 47)));
+            try t.expectEqual(0x8888cc, v.target.pixel(draw.Pt(4, 48)));
+            try t.expectEqual(0, v.target.pixel(draw.Pt(4, 49)));
+        }
+        try v.execute(moved, "Del");
+    }
+}
+
 test "Acme window drops split the landing pane, reorder within a column and flick right" {
     const t = std.testing;
     const a = t.allocator;
@@ -13889,6 +13923,8 @@ test "Acme window drops split the landing pane, reorder within a column and flic
     const one = try v.newWindow();
     const two = try v.newWindow();
     const three = try v.newWindow();
+    // A filled landing pane allows a drop at the pointer.
+    for (0..30) |_| try three.doc.body.appendSlice(a, "a\n");
     try v.split();
     const right = try v.current();
     const far = try v.newWindow();
