@@ -18,9 +18,9 @@ pub fn remote(io: Io, a: Alloc, env: *const Env, user: Str, service: Str) ![]Mes
     return remoteBox(io, a, env, user, service, "mbox");
 }
 pub fn remoteBox(io: Io, a: Alloc, env: *const Env, user: Str, service: Str, name: Str) ![]Message {
-    return readRemote(io, a, env, user, service, name, null);
+    return readRemote(io, a, env, user, service, name, .{});
 }
-fn readRemote(io: Io, a: Alloc, env: *const Env, user: Str, service: Str, name: Str, only: ?usize) ![]Message {
+fn readRemote(io: Io, a: Alloc, env: *const Env, user: Str, service: Str, name: Str, filter: struct { only: ?usize = null, after: usize = 0, keep: ?Alloc = null }) ![]Message {
     const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ service, name }, 0);
     var listing = Io.Writer.Allocating.init(a);
     const status = try client.run(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"), &.{ "ls", "--", path }, &listing.writer);
@@ -29,7 +29,7 @@ fn readRemote(io: Io, a: Alloc, env: *const Env, user: Str, service: Str, name: 
     var lines = std.mem.tokenizeScalar(u8, listing.written(), '\n');
     while (lines.next()) |s| {
         const id = std.fmt.parseInt(usize, s, 10) catch continue;
-        if (id != 0 and (only == null or only.? == id)) try ids.append(a, id);
+        if (id > filter.after and (filter.only == null or filter.only.? == id)) try ids.append(a, id);
     }
     std.mem.sort(usize, ids.items, {}, std.sort.asc(usize));
     var messages: std.ArrayList(Message) = .empty;
@@ -38,7 +38,8 @@ fn readRemote(io: Io, a: Alloc, env: *const Env, user: Str, service: Str, name: 
         var raw = Io.Writer.Allocating.init(a);
         const read_status = try client.run(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"), &.{ "read", "--", msgpath }, &raw.writer);
         if (read_status != 0) return error.MessageUnavailable;
-        var message = try Message.parse(a, raw.written(), 0);
+        const bytes = if (filter.keep) |keep| try keep.dupe(u8, raw.written()) else raw.written();
+        var message = try Message.parse(filter.keep orelse a, bytes, 0);
         message.remote_id = id;
         try messages.append(a, message);
     }
@@ -214,6 +215,8 @@ fn attachmentName(m: *const Message) !Str {
 
 const Save = struct {
     permanent: Alloc,
+    gpa: Alloc,
+    user: Str,
     source: Str,
     box: Str,
     service: ?Str,
@@ -222,12 +225,16 @@ const Save = struct {
     fn remoteMailbox(s: Save, io: Io, a: Alloc, target: Str, id: usize) !void {
         if (!@import("post9p.zig").validName(target) or std.mem.findAny(u8, target, "' \t\r\n") != null)
             return error.InvalidFilename;
+        const request = try std.fmt.allocPrint(a, "save {s} {d}", .{ target, id });
+        try s.control(io, a, request);
+    }
+
+    fn control(s: Save, io: Io, a: Alloc, request: Str) !void {
         var session: client.Session = undefined;
         const path = try std.fmt.allocPrint(a, "{s}/ctl", .{s.box});
         const ctl = try session.nsopen(io, a, s.env, s.service.?, null, path, 1);
         defer session.close(io);
         defer ctl.close();
-        const request = try std.fmt.allocPrint(a, "save {s} {d}", .{ target, id });
         if (request.len > session.client.unit) return error.CommandTooLong;
         try session.client.write(0, request);
     }
@@ -431,6 +438,8 @@ const Reader = struct {
     out: *Io.Writer,
     messages: []const Message,
     reverse: bool = false,
+    natural: bool = false,
+    grown: []Message = &.{},
     box: Str = "mbox",
     viewer: ?*Viewer = null,
     save: ?Save = null,
@@ -550,6 +559,61 @@ const Reader = struct {
         try part.display(r.a, &loc.items[loc.id - 1], r.out, finish_line);
     }
 
+    fn incorporate(r: *Reader, loc: Location) !void {
+        r.cur = loc;
+        const save = r.save orelse return;
+        const old = r.messages;
+        const added = if (save.service) |service| blk: {
+            save.control(r.io, r.a, "refresh") catch |err| switch (err) {
+                error.Canceled, error.OutOfMemory => return err,
+                else => {}, // Like icmd, still read the directory.
+            };
+            var highest: usize = 0;
+            for (old) |m| highest = @max(highest, m.remote_id orelse 0);
+            break :blk try readRemote(r.io, r.a, save.env, save.user, service, save.box, .{ .after = highest, .keep = save.permanent });
+        } else blk: {
+            // Local mailboxes have no persistent ID. Only incorporate an
+            // appended suffix after verifying every original message.
+            if (eq(save.source, "-")) return;
+            const cwd = Io.Dir.cwd();
+            const stat = cwd.statFile(r.io, save.source, .{}) catch |err| switch (err) {
+                error.FileNotFound => return error.MailboxChanged,
+                else => return err,
+            };
+            if (stat.kind != .file) return;
+            var data: Str = try cwd.readFileAlloc(r.io, save.source, r.a, .unlimited);
+            for (0..old.len) |i| {
+                const bytes = old[if (r.reverse) old.len - 1 - i else i].raw;
+                if (!std.mem.startsWith(u8, data, bytes)) return error.MailboxChanged;
+                data = data[bytes.len..];
+            }
+            if (data.len == 0) return;
+            if (!std.mem.startsWith(u8, data, "From ")) return error.MailboxChanged;
+            break :blk try mailbox.mbox(save.permanent, try save.permanent.dupe(u8, data));
+        };
+        if (added.len == 0) return;
+        if (r.reverse) std.mem.reverse(Message, added);
+        const shift = if (r.reverse) added.len else 0;
+        const next = try save.gpa.alloc(Message, old.len + added.len);
+        errdefer save.gpa.free(next);
+        @memcpy(next[shift..][0..old.len], old);
+        @memcpy(next[if (r.reverse) 0 else old.len..][0..added.len], added);
+        // Only root message records move. MIME children retain their
+        // original allocations and the selected child remains current.
+        for (old, 0..) |*m, i| {
+            if (r.stored.remove(m)) try r.stored.put(save.permanent, &next[i + shift], {});
+        }
+        try r.out.print("{d} new message{s}\n", .{ added.len, if (added.len == 1) "" else "s" });
+        if (loc.depth == 0) {
+            r.cur.items = next;
+            if (loc.id != 0) r.cur.id += shift;
+        } else r.cur.parents[0] += shift;
+        if (r.natural) r.cur.natural = next;
+        save.gpa.free(r.grown);
+        r.grown = next;
+        r.messages = next;
+    }
+
     fn browse(r: *Reader, start: Location) !void {
         // bcmd starts a fresh ten-header window at each selected message.
         var loc = start;
@@ -571,6 +635,7 @@ const Reader = struct {
             '=' => try r.out.writeAll("0\n"),
             'h', 'H' => {},
             'b' => try r.browse(top),
+            'i', 'y' => try r.incorporate(top),
             'p', 'P', '"' => r.cur = top,
             'w', 's', 'f' => return error.Address,
             else => return error.IllegalCommand,
@@ -607,13 +672,13 @@ const Reader = struct {
         const cmd = if (s.len == 0) "p" else s[0 .. std.mem.findAny(u8, s, " \t\r") orelse s.len];
         if (cmd.len != 1 and !eq(cmd, "help")) return error.IllegalCommand;
         const op = cmd[0];
-        if (s.len > cmd.len and std.mem.findScalar(u8, "bfhHpP\"qx", op) != null) {
+        if (s.len > cmd.len and std.mem.findScalar(u8, "bfhHiyP\"qx", op) != null) {
             try r.out.print("!{s} doesn't take an argument\n", .{cmd});
             return true;
         }
         if (op == 'x' or op == 'q') return false;
         if (eq(cmd, "help")) {
-            try r.out.writeAll("/re/     search forward in summaries\n?re?     search backward in summaries\n%re%     search raw messages\ng/re/    run a command on each match\nb        print the next 10 headers\nf        file message by from address\nh        print elided message summary (,h for all)\nH        print message's MIME structure\np        print the processed message\nP        print the raw message\ns [file] append message to mailbox (default stored)\nw [file] write decoded body (default attachment filename)\n=        print current message number\nq        exit\n");
+            try r.out.writeAll("/re/     search forward in summaries\n?re?     search backward in summaries\n%re%     search raw messages\ng/re/    run a command on each match\nb        print the next 10 headers\nf        file message by from address\nh        print elided message summary (,h for all)\nH        print message's MIME structure\ni        incorporate new mail\ny        synchronize with mail box\np        print the processed message\nP        print the raw message\ns [file] append message to mailbox (default stored)\nw [file] write decoded body (default attachment filename)\n=        print current message number\nq        exit\n");
             return true;
         }
         if ((from == 0 and to == 0) or (global and last == 0)) {
@@ -632,6 +697,7 @@ const Reader = struct {
                 '=' => try r.out.print("{d}\n", .{loc.visible(id, loc.depth)}),
                 'H' => try header(r.a, m, label, r.out),
                 'b' => try r.browse(loc),
+                'i', 'y' => {},
                 'h' => {
                     try summary(r.a, r.out, label, m, r.stored.contains(m));
                     try r.out.writeByte('\n');
@@ -662,7 +728,7 @@ const Reader = struct {
             }
             if (op != 'H' and op != 'h' and op != '=' and op != 'b') r.cur = loc;
         }
-        if (!any) try r.atTop(op);
+        if (!any) try r.atTop(op) else if (op == 'i' or op == 'y') try r.incorporate(r.cur);
         return true;
     }
     fn interact(r: *Reader, gpa: Alloc, in: *Io.Reader) !void {
@@ -679,6 +745,7 @@ const Reader = struct {
             if (in.bufferedLen() != 0) in.toss(1) else if (n == 0) return;
             if (!(r.command(line.written()) catch |err| {
                 try r.out.writeAll(switch (err) {
+                    error.MailboxChanged => "!mailbox changed\n",
                     error.Address, error.Overflow => "!address\n",
                     error.NoParts => "!no sub parts\n",
                     error.NullRange => "!null address range\n",
@@ -797,15 +864,19 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
         const local = try std.fs.path.join(a, &.{ env.get("HOME") orelse ".", "mail", "mbox" });
         if (Io.Dir.cwd().statFile(io, local, .{})) |_| path = local else |_| service = "mail";
     }
-    const messages = if (path) |file| try mailbox.mbox(a, try mail.load(io, a, env, file)) else try readRemote(io, a, env, user, service.?, box, if (selection) |sel| sel.id else null);
+    const messages = if (path) |file| try mailbox.mbox(a, try mail.load(io, a, env, file)) else try readRemote(io, a, env, user, service.?, box, .{ .only = if (selection) |sel| sel.id else null });
     if (reverse) std.mem.reverse(Message, messages);
     var viewer = Viewer{ .io = io, .env = env };
     defer viewer.close();
     var reader = Reader{ .io = io, .a = a, .out = out, .viewer = &viewer, .reverse = reverse, .messages = messages, .cur = .{ .items = messages } };
+    defer gpa.free(reader.grown);
+    reader.natural = natural and path == null;
     reader.box = box;
     if (natural and path == null and selection == null) reader.cur.natural = messages;
     reader.save = .{
         .permanent = a,
+        .gpa = gpa,
+        .user = user,
         .box = box,
         .source = path orelse try std.fs.path.join(a, &.{ env.get("HOME") orelse ".", "mail", box }),
         .service = if (path == null) service else null,
@@ -828,6 +899,46 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
     var stdin = Io.File.stdin().readerStreaming(io, &buf);
     try reader.interact(gpa, &stdin.interface);
     return 0;
+}
+
+test "nedmail incorporation retains selected and stored letters through repeated prepends" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = Env.init(a);
+    defer env.deinit();
+    const one = "From alice Tue\nSubject: first\n\nbody\n";
+    const two = "From bob Wed\nSubject: second\n\nmore\n";
+    const three = "From eve Thu\nSubject: third\n\nlast\n";
+    const messages = try mailbox.mbox(a, one);
+    var out = Io.Writer.Allocating.init(a);
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "inbox" });
+    var reader = Reader{
+        .io = t.io,
+        .messages = messages,
+        .cur = .{ .items = messages, .id = 1 },
+        .reverse = true,
+        .save = .{ .gpa = t.allocator, .permanent = a, .source = path, .box = "mbox", .env = &env, .user = "fixture", .service = null },
+        .out = &out.writer,
+        .a = a,
+    };
+    defer t.allocator.free(reader.grown);
+    try reader.stored.put(a, &messages[0], {});
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "inbox", .data = one ++ two });
+    try t.expect(try reader.command("i"));
+    try t.expect(try reader.command("i"));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "inbox", .data = one ++ two ++ three });
+    try t.expect(try reader.command("y"));
+    try t.expect(try reader.command("="));
+    try t.expectEqualStrings("1 new message\n1 new message\n3\n", out.written());
+    try t.expect(reader.stored.contains(&reader.messages[2]));
+    try t.expectEqualStrings(three, reader.messages[0].raw);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "inbox", .data = two });
+    try t.expectError(error.MailboxChanged, reader.command("i"));
+    try t.expectEqualStrings(one, reader.cur.items[reader.cur.id - 1].raw);
 }
 
 test "nedmail raw search matches overlapping reads and terminates at NUL" {
