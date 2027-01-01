@@ -3,7 +3,10 @@ const Io = std.Io;
 const Str = []const u8;
 const layout = @import("pic/layout.zig");
 const Device = @import("pic/device.zig").Device;
+const mapping = @import("pic/trace.zig");
 const Context = struct {
+    program: Str = "pic",
+    history: mapping.History = .{},
     io: Io,
     a: std.mem.Allocator,
     out: *Io.Writer,
@@ -12,6 +15,19 @@ const Context = struct {
     pen: i32 = 9,
     variables: layout.Variables = .{},
     macros: @import("pic/expand.zig").Definitions = .{},
+    fn diagnose(c: *Context, file: Str, line: usize, rest: ?Str, err: ?anyerror, comptime fmt: Str, args: anytype) !void {
+        try c.out.flush();
+        std.debug.print("{s}: ", .{c.program});
+        std.debug.print(fmt, args);
+        if (err) |e| {
+            const message = @import("metadata.zig").errorText(e);
+            if (c.tex) std.debug.print(" ({s})", .{message}) else std.debug.print("???: {s}\n", .{message});
+        }
+        if (c.tex) std.debug.print(" near line {d}, file {s}\n", .{ line -| 1, file }) else std.debug.print(" near {s}:{d}\n", .{ file, line });
+        c.history.context(rest);
+        return error.PictureFailed;
+    }
+
     fn process(c: *Context, source: Str, path_name: Str, depth: usize) anyerror!void {
         var name = path_name;
         if (depth >= 32) return error.IncludeDepth;
@@ -30,13 +46,18 @@ const Context = struct {
             }
             const options = std.mem.trimStart(u8, line[3..], " ");
             if (options.len > 0 and options[0] == '<') {
-                const path = std.mem.trim(u8, options[1..], " \t\r");
-                const included = try Io.Dir.cwd().readFileAlloc(c.io, path, c.a, .unlimited);
+                var fields = std.mem.tokenizeAny(u8, options[1..], " \t\r");
+                const path = fields.next() orelse return error.MissingCopySource;
+                const included = Io.Dir.cwd().readFileAlloc(c.io, path, c.a, .unlimited) catch |err| switch (err) {
+                    error.Canceled, error.OutOfMemory => return err,
+                    else => return c.diagnose(name, n + 1, null, err, "can't open {s}", .{path}),
+                };
                 try c.process(included, path, depth + 1);
                 if (!c.svg and !c.tex) try c.out.print(".lf {d} {s}\n", .{ n, name });
                 continue;
             }
-            if (!c.svg and !c.tex) c.macros.source = .{ .out = c.out, .file = name, .line = n + 1 };
+            const first = n + 1;
+            c.macros.source = .{ .out = c.out, .file = name, .line = n + 1 };
             const body = rest;
             var count = rest.len;
             var ending: Str = ".PE";
@@ -46,15 +67,33 @@ const Context = struct {
                 const len = body.len - rest.len;
                 rest = rest[@min(stop + 1, rest.len)..];
                 n += 1;
-                if (std.mem.startsWith(u8, current, ".PE") or std.mem.startsWith(u8, current, ".PF")) {
+                if (stop < body.len - len and (std.mem.startsWith(u8, current, ".PE") or std.mem.startsWith(u8, current, ".PF"))) {
                     count = len;
                     ending = current;
                     break;
                 }
             }
-            var l = layout.Lexer{ .rest = try c.macros.expand(c.io, c.a, body[0..count], 0) };
-            var drawing = layout.Layout{ .a = c.a, .vars = &c.variables, .io = c.io, .out = c.out };
+            const eof = count == body.len;
+            if (eof) count = if (std.mem.findScalarLast(u8, body, '\n')) |i| i + 1 else 0;
+            var trace = mapping.Trace{ .history = &c.history };
+            c.macros.trace = &trace;
+            defer c.macros.trace = null;
+            const expanded = try c.macros.expand(c.io, c.a, body[0..count], 0);
+            var l = layout.Lexer{ .rest = expanded };
+            const directives = !c.svg and !c.tex;
+            var drawing = layout.Layout{ .a = c.a, .vars = &c.variables, .io = c.io, .out = c.out, .source_trace = if (directives) &trace else null, .expanded = expanded };
             try drawing.parse(&l, 0);
+            if (directives) try trace.emit(c.out, expanded.len);
+            if (trace.failure) |failure| {
+                var offset = expanded.len;
+                const change = trace.locate(&offset) orelse return failure.err;
+                const origin = change.origin;
+                const line_number = origin.first + std.mem.countScalar(u8, origin.input[0..offset], '\n');
+                const source_tail = if (origin.resume_at == null) body[offset..] else origin.input[offset..];
+                return c.diagnose(origin.file, line_number, source_tail, failure.err, "can't open file {s}", .{failure.path});
+            }
+            c.history.add(body[count .. body.len - rest.len]);
+            if (eof) return c.diagnose(name, first + std.mem.countScalar(u8, body, '\n'), "", null, "end of file inside .PS/.PE", .{});
             if (drawing.objects.items.len != 0) {
                 if (c.tex) {
                     try @import("pic/tpic.zig").render(c.out, &drawing, options, &c.pen);
@@ -67,11 +106,19 @@ const Context = struct {
         }
     }
 };
-pub fn run(io: Io, gpa: std.mem.Allocator, args: []const [:0]const u8, svg: bool, tex: bool, out: *Io.Writer) !u8 {
+pub fn run(io: Io, gpa: std.mem.Allocator, program: Str, args: []const [:0]const u8, svg: bool, tex: bool, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    var c = Context{ .io = io, .a = a, .svg = svg, .tex = tex, .out = out };
+    var c = Context{ .program = program, .io = io, .a = a, .svg = svg, .tex = tex, .out = out };
+    const pid = switch (@import("builtin").os.tag) {
+        .windows => std.os.windows.GetCurrentProcessId(),
+        .linux => std.os.linux.getpid(),
+        else => std.c.getpid(),
+    };
+    const def = try std.fmt.allocPrint(a, "/{d}/", .{pid});
+    c.history.add(def);
+    try c.macros.map.put(a, "pid", def[1 .. def.len - 1]);
     var files = false;
     for (args) |arg| {
         if (arg.len != 0 and arg[0] == '-') {
@@ -82,12 +129,19 @@ pub fn run(io: Io, gpa: std.mem.Allocator, args: []const [:0]const u8, svg: bool
             continue;
         }
         files = true;
-        try c.process(try Io.Dir.cwd().readFileAlloc(io, arg, a, .unlimited), arg, 0);
+        const data = Io.Dir.cwd().readFileAlloc(io, arg, a, .unlimited) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => return err,
+            else => {
+                std.debug.print("{s}: can't open {s}\n", .{ program, arg });
+                return 1;
+            },
+        };
+        c.process(data, arg, 0) catch |err| return if (err == error.PictureFailed) 1 else err;
     }
     if (!files) {
         var buf: [8192]u8 = undefined;
         var in = Io.File.stdin().readerStreaming(io, &buf);
-        try c.process(try in.interface.allocRemaining(a, .unlimited), "-", 0);
+        c.process(try in.interface.allocRemaining(a, .unlimited), "-", 0) catch |err| return if (err == error.PictureFailed) 1 else err;
     }
     return 0;
 }

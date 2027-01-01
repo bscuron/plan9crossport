@@ -1,4 +1,4 @@
-// Grap parses a buffer after expansion. Keep the file transitions until the
+// Pic and grap parse a buffer after expansion. Keep the file transitions until the
 // parser reaches them, so an error cannot emit later .lf directives.
 const std = @import("std");
 const Str = []const u8;
@@ -20,6 +20,7 @@ pub const Trace = struct {
         // caller's input, just after the invocation.
         replacement_end: ?usize = null,
     };
+    history: ?*History = null,
     changes: std.ArrayList(Change) = .empty,
     emitted: usize = 0,
     calls: std.ArrayList(struct { at: usize, name: Str }) = .empty,
@@ -70,5 +71,34 @@ pub const Trace = struct {
             return event;
         }
         return null;
+    }
+};
+
+// pic/input.c uses a shared 200-byte diagnostic buffer. The leading
+// sentinel reproduces the first-line NUL without reading before the array.
+pub const History = struct {
+    data: [201]u8 = @splat(0),
+    pos: usize = 1,
+    pub fn add(h: *History, text: Str) void {
+        var rest = text;
+        while (rest.len != 0) {
+            if (h.pos == h.data.len) h.pos = 1;
+            const n = @min(rest.len, h.data.len - h.pos);
+            @memcpy(h.data[h.pos..][0..n], rest[0..n]);
+            h.pos += n;
+            rest = rest[n..];
+        }
+    }
+    pub fn context(h: *const History, rest: ?Str) void {
+        const prefix = h.data[0..h.pos];
+        const end = prefix.len - @as(usize, @intFromBool(prefix[prefix.len - 1] == '\n'));
+        const start = if (std.mem.findScalarLast(u8, prefix[0..end], '\n')) |i| i + 1 else 0;
+        const line = prefix[start..];
+        const mark = std.mem.findLastAny(u8, line, " \t\n") orelse 0;
+        std.debug.print(" context is\n\t{s} >>> {s} <<< ", .{ line[0..mark], line[mark..] });
+        if (rest) |tail| {
+            const next = if (tail.len == 0) std.mem.sliceTo(h.data[1..], 0) else tail[0..@min(std.mem.sliceTo(tail, '\n').len + 1, tail.len, 199)];
+            std.debug.print("{s}", .{next});
+        }
     }
 };
