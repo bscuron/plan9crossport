@@ -63,10 +63,59 @@ def check(program, data, spec):
                 second = pixels("-second")
                 assert second[:3] == b"\0\xff\0"
                 frame += second
+            # A static image redraws in place after a user resize.
+            width, height = 217, 93
+            screen.x.XResizeWindow(screen.display, int(match[1], 16), width, height)
+            screen.x.XSync(screen.display, 0)
+            time.sleep(.3)
+            tree = sp.check_output(["xwininfo", "-root", "-tree"], env=env, text=True)
+            assert f" {width}x{height}+{x}+{y}" in tree, tree
+            frame += pixels("-resize")
             return hints, frame
         finally:
             p.kill()
             p.wait()
+
+
+def check_resize(program, data, explicit):
+    """An unforced animation reissues drawresizewindow on every new frame."""
+    with private_display(plan9) as (screen, env, cwd):
+        env["PLAN9_DISPLAY"] = "x11"
+        flags = ["-W320x240@20,30"] if explicit else []
+        live = program.name == "jpg"
+        if live:
+            flags.append("-F")
+        else:
+            (cwd / "animation").write_bytes(data)
+            flags.append("animation")
+        p = sp.Popen([program, *flags], cwd=cwd, env=env, stdin=sp.PIPE)
+        try:
+            if live:
+                p.stdin.write(data * 2)
+                p.stdin.flush()
+            native = "16x32+0+0" if live else "16x16+0+0"
+            initial = "320x240+20+30" if explicit else native
+            for _ in range(80):
+                tree = sp.check_output(["xwininfo", "-root", "-tree"], env=env, text=True)
+                match = re.search(r'(0x[0-9a-f]+).* ' + re.escape(initial), tree)
+                if match:
+                    break
+                time.sleep(.05)
+            else:
+                raise AssertionError((program, tree))
+            screen.x.XMoveResizeWindow(screen.display, int(match[1], 16), 32, 44, 130, 110)
+            screen.x.XSync(screen.display, 0)
+            if live:
+                p.stdin.write(data * 2)
+                p.stdin.flush()
+            time.sleep(.5)
+            tree = sp.check_output(["xwininfo", "-root", "-tree"], env=env, text=True)
+            expected = "130x110+32+44" if explicit else native
+            assert " " + expected in tree, (program, flags, tree)
+        finally:
+            p.kill()
+            p.wait()
+            p.stdin.close()
 
 
 ppm = b"P6\n16 16\n255\n" + b"\xff\0\0" * 256
@@ -80,6 +129,15 @@ with private_display(plan9) as (_, env, cwd):
     for fmt in ("png", "gif", "ico"):
         images[fmt] = sp.check_output([source / ("to" + fmt)], input=raw, cwd=cwd, env=env, timeout=5)
 
+    (cwd / "frame").write_bytes(raw)
+    animation = sp.check_output([source / "togif", "-d", "100", "-l", "0", "frame", "frame"],
+                                cwd=cwd, env=env, timeout=5)
+for directory in (source, ported):
+    for explicit in (False, True):
+        check_resize(directory / "gif", animation, explicit)
+        if "jpg" in images:
+            check_resize(directory / "jpg", images["jpg"], explicit)
+
 for i, (fmt, data) in enumerate(images.items()):
     spec = "320x240@20,30" if i % 2 == 0 else "20 30 340 270"
     for geometry in (spec, None):
@@ -88,7 +146,8 @@ for i, (fmt, data) in enumerate(images.items()):
         if fmt == "bmp":
             # bmp.c's eresized never draws the loaded image. Keep the port's
             # visible BMP at the same origin as the other RGB viewers.
-            assert b[1][:3] == b"\xff\0\0"
+            assert a[1] == b"\xff" * len(a[1])
+            assert b[1][:3] == b[1][-217*93*3:][:3] == b"\xff\0\0"
         else:
             assert a[1] == b[1], (fmt, sum(x != y for x, y in zip(a[1], b[1])))
 
