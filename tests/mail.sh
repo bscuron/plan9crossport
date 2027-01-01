@@ -97,6 +97,12 @@ grep -q '^hello$' "$tmp/related"
     cmp "$tmp/msg/third" "$tmp/msg/singleton"
     printf '=\n$=\n2=\nq\n' | "$nine" upas/nedmail -Supasfs -smbox/3/2 >"$tmp/part-address"
     printf 'One message.1.2: 2\n1.2: 1\n1.2: !address\n1.2: ' | cmp - "$tmp/part-address"
+    # A singleton starts with just one letter. i and y pick up later
+    # server IDs without losing the current MIME part or duplicating mail.
+    printf 'i\ny\ng=\nq\n' | "$nine" upas/nedmail -Supasfs -smbox/1/2 >"$tmp/incorporate"
+    printf 'One message.1.2: 1 new message\n2.2: 2.2: 1\n2\n2.2: ' | cmp - "$tmp/incorporate"
+    printf 'y\ni\ng=\nq\n' | "$nine" upas/nedmail -nSupasfs -smbox/1/2 >"$tmp/incorporate"
+    printf 'One message.1.2: 1 new message\n1.2: 1.2: 1\n3\n1.2: ' | cmp - "$tmp/incorporate"
     ln -s "$tmp/upasfs" "$tmp/mail"
     printf 'q\n' | "$nine" upas/nedmail -s mbox/3/2 >"$tmp/default-service"
     printf 'One message.1.2: ' | cmp - "$tmp/default-service"
