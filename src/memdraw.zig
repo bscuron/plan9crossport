@@ -167,9 +167,11 @@ pub fn decode(channel: u32, value: u32) u32 {
         const part = v & ((@as(u32, 1) << n) - 1);
         const byte = spread(part, n);
         switch ((desc >> 4) & 15) {
-            0 => rgb |= byte << 16,
-            1 => rgb |= byte << 8,
-            2 => rgb |= byte,
+            // _imgtorgba assigns components in low-to-high field order.
+            // A preceding grey field may already have set all three.
+            0 => rgb = (rgb & 0x00ffff) | (byte << 16),
+            1 => rgb = (rgb & 0xff00ff) | (byte << 8),
+            2 => rgb = (rgb & 0xffff00) | byte,
             3 => rgb = byte * 0x010101,
             4 => alpha = byte,
             5 => rgb = draw.cmap2rgb(@intCast(part)),
@@ -730,7 +732,8 @@ const pad_map = draw.strtochan("x8m8");
 // readbyte ignores palette fields narrower than eight bits.
 fn scanlineChannel(im: Image) u32 {
     if (im.depth < 8) return (draw.GREY8 & 0xf0) | im.depth;
-    return ignoreMap(im.chan, true);
+    const chan = ignoreMap(im.chan, true);
+    return if (hasChannel(chan, 3) and !hasChannel(chan, 5)) greyScanlineChannel(chan) else chan;
 }
 
 // Replace CMap fields with CIgnore of the same width. readbyte ignores
@@ -747,9 +750,8 @@ fn ignoreMap(channel: u32, narrow_only: bool) u32 {
 // Packed grey scanlines expand the whole sample as one intensity.
 // At byte depth and above readbyte and writebyte use grey and alpha,
 // ignoring any separately declared RGB components.
-fn greyDestinationChannel(dst: Image) u32 {
-    if (dst.depth < 8) return scanlineChannel(dst);
-    var chan = dst.chan;
+fn greyScanlineChannel(channel: u32) u32 {
+    var chan = channel;
     inline for (.{ 0, 8, 16, 24 }) |shift| {
         const field = (chan >> shift) & 255;
         if (field != 0 and field >> 4 < 3) {
@@ -834,7 +836,7 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
     const op: Op = if (aligned) .SoverD else requested;
     const indexed = dst.chan != draw.CMAP8 and hasChannel(dst.chan, 5);
     const grey_dst = !indexed and hasChannel(dst.chan, 3);
-    const grey_chan = if (grey_dst) greyDestinationChannel(dst) else dst.chan;
+    const grey_chan = if (grey_dst) scanlineChannel(dst) else dst.chan;
     var r = rect;
     if ((op == .D and !hasPadding(dst.chan) and !indexed and grey_chan == dst.chan) or !draw.rectclip(&r, dst.clipr) or !draw.rectclip(&r, dst.r)) return;
     var src = source;
@@ -1262,6 +1264,53 @@ test "indexed alpha scanlines and solid tile draws match libmemdraw" {
         try std.testing.expectEqual(alpha, dst.pixel(draw.ZP));
         try memimagedraw(dst, r, src, draw.ZP, null, draw.ZP, .SoverD);
         try std.testing.expectEqual(alpha, dst.pixel(draw.Pt(1, 0)));
+    }
+}
+
+fn constantChannelTile(name: []const u8, full: bool) !Image {
+    var im = try Image.init(std.testing.allocator, draw.Rect(0, 0, 1, 1), draw.strtochan(name));
+    const bytes = [_]u8{ 0x43, 0x75, 0x1d, 0x53 };
+    if (full) @memset(im.data, 255) else @memcpy(im.data, bytes[0..im.data.len]);
+    im.repl = true;
+    im.clipr = draw.Rect(-100, -100, 100, 100);
+    return im;
+}
+
+test "mixed grey and color tiles match C solid fills and replicated scanlines" {
+    const r = draw.Rect(0, 0, 12, 2);
+    // C unloadmemimage CRCs include both partial and full mask tiles.
+    const masks = [_][]const u8{ "k8", "k8a8", "a8k8", "k8r8", "b8k8", "m8a8", "a8m8", "k4a2r2" };
+    const names = [_][]const u8{
+        "r8k8",   "k8r8",   "g8k8",   "k8g8",   "b8k8",   "k8b8",
+        "r8a8k8", "k8a8g8", "a8b8k8", "k4r2a2", "g2k4a2", "a2b2k4",
+        "k8",     "k8a8",   "a8k8",   "r5g6b5", "m8a8",   "a8m8",
+    };
+    const checksums = [_]u32{
+        0xafb6d7d1, 0x5a491a1f, 0xf3261ecb, 0x5a491a1f, 0xf3490eaa, 0x5a491a1f,
+        0x8c4fed72, 0xe5ad130b, 0x632cc34e, 0x345a1107, 0x37487781, 0xd683a478,
+        0x51beea64, 0x7953206c, 0x8c4fed72, 0x91c943f5, 0x69ef788d, 0x8de813c9,
+    };
+    for (names, checksums) |name, expected| {
+        var src = try constantChannelTile(name, false);
+        defer src.deinit();
+        var crc = std.hash.Crc32.init();
+        for ([_]u32{ draw.GREY8, draw.RGB16, draw.RGBA32 }) |chan| {
+            var dst = try Image.init(std.testing.allocator, r, chan);
+            defer dst.deinit();
+            dst.clipr = draw.Rect(1, 0, 11, 2);
+            for (masks) |mask_name| {
+                for ([_]bool{ false, true }) |full| {
+                    var mask = try constantChannelTile(mask_name, full);
+                    defer mask.deinit();
+                    for (0..12) |op| {
+                        for (dst.data, 0..) |*byte, i| byte.* = @intCast((13 + i * 45) % 128);
+                        try memimagedraw(dst, r, src, draw.Pt(-4, -2), mask, draw.Pt(-1, -5), @fromBackingInt(@intCast(op)));
+                        crc.update(dst.data);
+                    }
+                }
+            }
+        }
+        try std.testing.expectEqual(expected, crc.final());
     }
 }
 
