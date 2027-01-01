@@ -186,7 +186,12 @@ const Parser = struct {
             if (n >= s.len) return error.MissingQuote;
             p.rest = s[n + 1 ..];
             return .{ .kind = .string, .text = try decode(p.a, s[1..n]) };
-        } else if (s.len >= 2 and oneOf(s[0..2], &.{ "++", "--", "==", ">=", "<=", "!=", "!~", "||", "&&", "+=", "-=", "*=", "/=", "%=", "^=", "**", ">>" })) n = 2;
+        } else if (std.mem.startsWith(u8, s, "**")) {
+            // lex.c maps both spellings to POWER and POWEQ.
+            const assign = s.len >= 3 and s[2] == '=';
+            p.rest = s[if (assign) @as(usize, 3) else 2..];
+            return .{ .kind = .symbol, .text = if (assign) "^=" else "^", .adjacent = s.len == original };
+        } else if (s.len >= 2 and oneOf(s[0..2], &.{ "++", "--", "==", ">=", "<=", "!=", "!~", "||", "&&", "+=", "-=", "*=", "/=", "%=", "^=", ">>" })) n = 2;
         p.rest = s[n..];
         return .{ .kind = kind, .text = s[0..n], .adjacent = s.len == original };
     }
@@ -337,7 +342,8 @@ const Parser = struct {
                 }
                 if (eq(t.text, "$")) return p.node(.{ .kind = .field, .x = try p.expr(13) });
                 if (eq(t.text, "+")) return p.expr(10);
-                if (oneOf(t.text, &.{ "-", "!", "++", "--" })) return p.node(.{ .kind = .unary, .text = t.text, .x = try p.expr(10) });
+                if (oneOf(t.text, &.{ "++", "--" })) return p.node(.{ .kind = .unary, .text = t.text, .x = try p.expr(12) });
+                if (oneOf(t.text, &.{ "-", "!" })) return p.node(.{ .kind = .unary, .text = t.text, .x = try p.expr(10) });
             },
             else => {},
         }
@@ -345,10 +351,14 @@ const Parser = struct {
     }
 
     fn expr(p: *Parser, min: u8) anyerror!*Node {
+        return p.expressionFrom(min, null);
+    }
+
+    fn expressionFrom(p: *Parser, min: u8, first: ?*Node) anyerror!*Node {
         if (p.depth > 128) return error.TooDeep;
         p.depth += 1;
         defer p.depth -= 1;
-        var x = try p.primary();
+        var x = first orelse try p.primary();
         while (true) {
             const t = p.token;
             if (p.depth == p.printing and (p.is(">") or p.is("|"))) break;
@@ -366,7 +376,7 @@ const Parser = struct {
                 if (eq(t.text, "in")) break :blk 5;
                 if (oneOf(t.text, &.{ "else", "while", "print", "printf", "exit", "next", "return" })) break;
                 break :blk 7;
-            } else if (oneOf(t.text, &.{ "=", "+=", "-=", "*=", "/=", "%=", "^=" })) 1 else if (eq(t.text, "?")) 2 else if (eq(t.text, "||")) 3 else if (eq(t.text, "&&")) 4 else if (oneOf(t.text, &.{ "~", "!~" })) 5 else if (oneOf(t.text, &.{ "==", "!=", "<", ">", "<=", ">=" })) 6 else if (oneOf(t.text, &.{ "(", "$" })) 7 else if (oneOf(t.text, &.{ "+", "-" })) 8 else if (oneOf(t.text, &.{ "*", "/", "%" })) 9 else if (oneOf(t.text, &.{ "^", "**" })) 11 else if (oneOf(t.text, &.{ "++", "--" })) 12 else break;
+            } else if (oneOf(t.text, &.{ "=", "+=", "-=", "*=", "/=", "%=", "^=" })) 1 else if (eq(t.text, "?")) 2 else if (eq(t.text, "||")) 3 else if (eq(t.text, "&&")) 4 else if (oneOf(t.text, &.{ "~", "!~" })) 5 else if (oneOf(t.text, &.{ "==", "!=", "<", ">", "<=", ">=" })) 6 else if (oneOf(t.text, &.{ "(", "$" })) 7 else if (oneOf(t.text, &.{ "+", "-" })) 8 else if (oneOf(t.text, &.{ "*", "/", "%" })) 9 else if (eq(t.text, "^")) 11 else if (oneOf(t.text, &.{ "++", "--" })) 12 else break;
             if (prec < min) break;
             if (prec != 7) try p.advance();
             if (prec == 12) {
@@ -465,12 +475,16 @@ const Parser = struct {
             const empty = p.is("}") or p.is(";") or p.is("\n") or p.token.kind == .eof or (print and (p.is(">") or p.is(">>") or p.is("|")));
             p.printing = if (print and !parens) p.depth + 1 else 0;
             var args: []const *Node = if (empty) &.{} else try p.list(if (parens) ")" else "", "");
-            // In print (expr), expr the parentheses group just the
-            // first argument, leaving the remaining list at print depth.
-            if (parens and args.len == 1 and try p.take(",")) {
+            // A single expression in parentheses can still be the
+            // start of a larger argument, as in print (x+1)^2, y.
+            if (parens and args.len == 1) {
                 p.printing = p.depth + 1;
-                try p.breaks();
-                args = try std.mem.concat(p.a, *Node, &.{ args, try p.list("", "") });
+                const first = try p.expressionFrom(1, args[0]);
+                if (first != args[0]) args = try p.a.dupe(*Node, &.{first});
+                if (try p.take(",")) {
+                    try p.breaks();
+                    args = try std.mem.concat(p.a, *Node, &.{ args, try p.list("", "") });
+                }
             }
             p.printing = 0;
             const stmt = try p.node(.{ .kind = .stmt, .text = keyword, .args = args });

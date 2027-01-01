@@ -24,6 +24,26 @@ fn natural(n: f64) usize {
     return @intCast(@max(0, integer(n)));
 }
 
+// run.c ipow rounds x * half before multiplying by half again for an
+// odd exponent. Reassociating those operations changes printed digits.
+fn integerPower(x: f64, n: u32) f64 {
+    if (n == 0) return 1;
+    const half = integerPower(x, n / 2);
+    return if (n % 2 == 0) half * half else x * half * half;
+}
+
+fn power(x: f64, y: f64) f64 {
+    if (y >= 0 and y == @trunc(y)) {
+        // The pinned C build converts exponents to signed int before
+        // ipow, where nonpositive results return the identity.
+        if (y >= 0x1p31) return 1;
+        return integerPower(x, @intFromFloat(y));
+    }
+    const result = std.math.pow(f64, x, y);
+    if (std.math.isNan(result) and x < 0 and std.math.isFinite(y)) return -std.math.nan(f64);
+    return result;
+}
+
 const Value = struct {
     text: ?Str = null,
     numeric: bool = true,
@@ -77,7 +97,7 @@ const Value = struct {
         if (integral and @abs(v.number) <= 0x1p53) return std.fmt.allocPrint(a, "{d}", .{v.number});
         var buf: [600]u8 = undefined;
         const digits = try awkfloat.render(.{ .precision = if (integral) 30 else 6 }, &buf, @abs(v.number));
-        return std.fmt.allocPrint(a, "{s}{s}", .{ if (v.number < 0) "-" else "", digits });
+        return std.fmt.allocPrint(a, "{s}{s}", .{ if (std.math.signbit(v.number)) "-" else "", digits });
     }
 };
 
@@ -659,11 +679,11 @@ const Engine = struct {
         return Value.num(switch (op[0]) {
             '+' => x + y,
             '-' => x - y,
-            '*' => if (eq(op, "**")) std.math.pow(f64, x, y) else x * y,
+            '*' => x * y,
             '/' => x / y,
             // Both arith() and assign() truncate the rounded quotient.
             '%' => x - y * @trunc(x / y),
-            '^' => std.math.pow(f64, x, y),
+            '^' => power(x, y),
             else => return error.InvalidOperator,
         });
     }
