@@ -635,26 +635,34 @@ fn compositeLayout(src: u32, dst: u32, coverage: u8, op: Op, layout: u32) u32 {
         .D, .DoverS => 255,
         else => 0,
     };
-    if (layout != 0 and layout <= 0xffff) {
+    if (layout != 0 and missingRgb(layout) != 0) {
         // readbyte points absent colors at byte zero. Each calculator
         // stores red, green then blue, observing any earlier writes to
-        // the same byte. Only a declared upper channel uses byte one.
-        const pixel = encode(layout, dst);
-        var bytes = [2]u32{ pixel & 255, pixel >> 8 };
+        // the same byte. Declared components use their byte offsets.
+        var offsets: [5]u2 = @splat(0);
+        var desc = layout;
+        var offset: u8 = 0;
+        while (desc != 0) : (desc >>= 8) {
+            const kind = (desc >> 4) & 15;
+            if (kind < offsets.len) offsets[kind] = @intCast(offset);
+            offset += 1;
+        }
+        var bytes: [4]u8 = undefined;
+        std.mem.writeInt(u32, &bytes, encode(layout, dst), .little);
         inline for (.{ 24, 16, 8 }, 0..) |shift, kind| {
-            const index = @intFromBool(layout > 0xff and layout >> 12 == kind);
-            bytes[index] = div255(fs * ((src >> shift) & 255) + fd * bytes[index]) & 255;
+            const index = offsets[kind];
+            bytes[index] = @truncate(div255(fs * ((src >> shift) & 255) + fd * bytes[index]));
         }
         if (alphaChannel(layout)) {
-            const index = @intFromBool(layout >> 12 == 4);
+            const index = offsets[4];
             // These operators reread alpha after writing the colors.
             const alpha = switch (op) {
                 .DinS, .DoutS, .SoverD => bytes[index],
                 else => da,
             };
-            bytes[index] = div255(fs * (src & 255) + fd * alpha) & 255;
+            bytes[index] = @truncate(div255(fs * (src & 255) + fd * alpha));
         }
-        return decode(layout, bytes[0] | (bytes[1] << 8));
+        return decode(layout, std.mem.readInt(u32, &bytes, .little));
     }
     if (layout != 0 and fs + fd > 255) {
         const s = encode(layout, src);
@@ -835,7 +843,7 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
     const src_layout = rgbaLayout(src);
     // Solid fills and boolean copies convert to the target format
     // directly, bypassing readbyte's shared component pointers.
-    const shared_byte = !dst.repl and !solid and !boolean_copy and dst.depth <= 16 and
+    const shared_byte = !dst.repl and !solid and !boolean_copy and
         byteChannels(dst.chan) and missingRgb(dst.chan) != 0;
     const layout = if (shared_byte) dst.chan else if (src_layout == rgbaLayout(dst)) src_layout else 0;
     const use_alpha = if (stencil) |m| alphaChannel(m.chan) else false;
@@ -958,7 +966,7 @@ test "overflow in packed alpha scanlines follows C component pairs" {
     }
 }
 
-test "one- and two-byte destinations share component writes like libmemdraw" {
+test "incomplete byte-channel destinations share component writes like libmemdraw" {
     const a = std.testing.allocator;
     const r = draw.Rect(0, 0, 16, 2);
     var mask = try Image.init(a, r, draw.GREY1);
@@ -971,12 +979,15 @@ test "one- and two-byte destinations share component writes like libmemdraw" {
     // C unloadmemimage bytes for opaque tiles, repeated scanlines
     // and finite sources with all twelve operators.
     const names = [_][]const u8{
-        "r8",   "g8",   "b8",   "a8",
-        "r8g8", "g8r8", "r8b8", "b8r8",
-        "g8b8", "b8g8", "a8r8", "r8a8",
-        "a8g8", "g8a8", "a8b8", "b8a8",
-        "x8r8", "r8x8", "x8g8", "g8x8",
-        "x8b8", "b8x8", "x8a8", "a8x8",
+        "r8",       "g8",       "b8",       "a8",
+        "r8g8",     "g8r8",     "r8b8",     "b8r8",
+        "g8b8",     "b8g8",     "a8r8",     "r8a8",
+        "a8g8",     "g8a8",     "a8b8",     "b8a8",
+        "x8r8",     "r8x8",     "x8g8",     "g8x8",
+        "x8b8",     "b8x8",     "x8a8",     "a8x8",
+        "r8g8a8",   "r8a8g8",   "a8b8r8",   "g8x8r8",
+        "x8b8g8",   "r8g8b8",   "a8r8x8g8", "x8g8a8r8",
+        "r8x8b8a8", "b8a8x8g8", "g8x8a8b8", "r8g8b8a8",
     };
     const checksums = [_]u32{
         0x65c88164, 0x836fe294, 0xd5a0206c, 0x0b88be5f,
@@ -985,6 +996,9 @@ test "one- and two-byte destinations share component writes like libmemdraw" {
         0xc0f57e82, 0xc621a535, 0x9f1e43b0, 0x3653c6d6,
         0x38e77810, 0xdc837040, 0x5a62d4f2, 0xdbfe8954,
         0x0589e9c0, 0x445621f9, 0x9938fa56, 0xbaa43da2,
+        0x745ad577, 0x4dbd91b5, 0x98708b08, 0xc94b9b0e,
+        0xe02cfe95, 0x3e82e947, 0x477af49f, 0x290ff84f,
+        0xfb60a37c, 0xcc15ffa1, 0x9b0a3364, 0x6bfee7d2,
     };
     for (names, checksums) |name, expected| {
         var dst = try Image.init(a, r, draw.strtochan(name));
