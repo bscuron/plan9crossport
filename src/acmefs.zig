@@ -4725,7 +4725,10 @@ const View = struct {
             errdefer a.free(relative);
             if (try v.lookupExists(relative)) return relative;
             a.free(relative);
-            if (w == null) return null;
+            // A relative source directory is part of the client label.
+            // An absolute, unsaved window in cwd cannot satisfy it.
+            // Keep cwd-based lookup for untitled and bare-name buffers.
+            if (w == null or lookupDirectory(w.?) != null) return null;
         }
         const path = try v.editPath(w, a, name);
         errdefer a.free(path);
@@ -4863,7 +4866,8 @@ const View = struct {
         if (lookup and !directory_entry) hi = trimUrl(text, .{ .start = lo, .end = hi }).end;
         const needle = text[lo..hi];
         const bracketed = lookup and !directory_entry and isInclude(text, .{ .start = lo, .end = hi }, where.start == where.end and !selected_click);
-        if (bracketed and addressSeparator(needle) == 0) literal_word = true;
+        if (lookup and !directory_entry and (selected_click or where.start != where.end) and addressSeparator(needle) != null)
+            literal_word = !try v.canLookFile(w, needle, bracketed);
         const source = if (argument) |arg| try arg.resolve(v) else null;
         defer if (source) |src| src.deinit(v.host.a);
         const argtext = if (source) |src| src.path orelse src.text else "";
@@ -13330,6 +13334,52 @@ test "Acme B3 cleans parent components before making relative file references ab
     defer a.free(absolute);
     try t.expectEqualStrings(absolute, try target.path());
     try t.expectEqual(std.mem.findScalar(u8, target.doc.body.items, '\n').? + 1, target.dot.start);
+}
+
+test "Acme missing addressed relative labels search locally despite absolute unsaved windows" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const relative = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "one" });
+    defer a.free(relative);
+    const absolute = try v.editPath(null, a, relative);
+    defer a.free(absolute);
+    const source = try h.create(absolute);
+    const missing = try v.editPath(source, a, "missing.txt");
+    defer a.free(missing);
+    const other = try h.create(missing);
+    const item = "missing.txt:2";
+    const text = item ++ "\nmissing again\n" ++ item ++ "\n";
+    try source.replace(&h, zero, text);
+    try other.replace(&h, zero, "msg\nbody\n");
+    v.activate(source.id);
+    try v.look(source, 2);
+    try t.expectEqual(other.id, v.focus);
+    try t.expectEqualStrings("body\n", other.doc.body.items[other.dot.start..other.dot.end]);
+
+    v.activate(source.id);
+    try source.rename(a, relative);
+    source.readers = 1;
+    try v.look(source, 2);
+    try t.expectEqualStrings("ML2 2 2 0 \nML0 7 0 7 missing\n", source.events.items);
+    source.readers = 0;
+    try v.look(source, 2);
+    try t.expectEqual(source.id, v.focus);
+    try t.expectEqual(item.len + 1, source.dot.start);
+    try t.expectEqualStrings("missing", text[source.dot.start..source.dot.end]);
+
+    source.dot = .{ .start = 0, .end = item.len };
+    try v.look(source, 2);
+    try t.expectEqual(source.id, v.focus);
+    try t.expectEqual(text.len - item.len - 1, source.dot.start);
+    try t.expectEqualStrings(item, text[source.dot.start..source.dot.end]);
 }
 
 test "Acme lookup events carry absolute filenames, addresses and source rune coordinates" {
