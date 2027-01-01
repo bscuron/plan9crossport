@@ -817,7 +817,7 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool, startup: ?
                 try expectFocus(h, "before Hide");
                 try desktopCommand(host, 5, h, false);
             }
-            for ([_]HWND{ windows[0], windows[2] }) |h| {
+            for ([_]HWND{ windows[0], windows[1], windows[2] }, 0..) |h, i| {
                 try moveTo(host, 610, 90);
                 {
                     mouse_event(8, 0, 0, 0, 0);
@@ -825,9 +825,20 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool, startup: ?
                     const popup = try waitForWindow(manager_pid, wide("Plan9RioMenu"));
                     var rect: Rect = undefined;
                     if (GetWindowRect(popup, &rect) == 0) return error.MenuMissing;
-                    try moveTo(popup, @divTrunc(rect.left + rect.right, 2), rect.bottom - 50);
+                    // grab.c positions the menu by its content height.
+                    // The 15-pixel font at 8x gives 121-pixel rows. On
+                    // the second pass, cross the remembered last row's
+                    // three-pixel margin to select the row above it.
+                    const row = 15 * 8 + 1;
+                    const border: i32 = std.math.clamp(rect.bottom - rect.top - 7 * row, 0, 4);
+                    const offset: i32 = if (i == 1) row + 3 + border else 50;
+                    try moveTo(popup, @divTrunc(rect.left + rect.right, 2), rect.bottom - offset);
                 }
-                try expectFocus(h, "oldest client from tall hidden menu");
+                try expectFocus(h, "restored client from tall hidden menu");
+                if (i == 1) {
+                    try desktopCommand(host, 5, h, false);
+                    try expectFocus(windows[0], "Hide after restoring middle row");
+                }
                 if (IsWindowVisible(windows[1]) != 0) return error.WrongHiddenOrder;
             }
             try desktopCommand(host, 6, windows[1], true);

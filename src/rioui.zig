@@ -362,12 +362,14 @@ fn open(host: HWND, button: u32, p: Point, ui: Ui, version: bool) void {
         }
     }
     if (state.n == 0) return;
-    state.height = @as(i32, @intCast(state.n)) * row + 4;
+    const content_height = @as(i32, @intCast(state.n)) * row;
     // Wine can truncate a popup surface with a large negative origin.
     // Clip the top and left on this monitor. grab.c aligns oversized
     // menus at the bottom right, keeping the oldest hidden rows visible.
-    state.clip_top = @max(0, state.height - (area.bottom - area.top));
-    state.height -= state.clip_top;
+    // XMoveResizeWindow positions the content without its outer border.
+    // Include the border only in the size of the Win32 drawing surface.
+    state.clip_top = @max(0, content_height - (area.bottom - area.top));
+    state.height = @min(content_height + 4, area.bottom - area.top);
     state.width = @min(state.width, area.right - area.left);
     state.x = std.math.clamp(p.x - @divTrunc(state.width - 4, 2), area.left, area.right - state.width);
     // Like rio/grab.c, place the last selection under the mouse, even
