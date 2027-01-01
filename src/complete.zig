@@ -36,9 +36,10 @@ fn less(_: void, a: Str, b: Str) bool {
 
 /// An empty directory yields null. With no matches, return all candidates
 /// and no insertion string. The caller owns the result and calls deinit.
-pub fn complete(gpa: std.mem.Allocator, io: Io, base: Io.Dir, path: Str, prefix: Str) !?Completion {
+pub fn complete(gpa: std.mem.Allocator, io: Io, base: Io.Dir, path: Str, input: Str) !?Completion {
+    const prefix = std.mem.sliceTo(input, 0);
     if (std.mem.findScalar(u8, prefix, '/') != null) return error.SlashInName;
-    var dir = try base.openDir(io, path, .{ .iterate = true });
+    var dir = try base.openDir(io, std.mem.sliceTo(path, 0), .{ .iterate = true });
     defer dir.close(io);
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
@@ -50,17 +51,18 @@ pub fn complete(gpa: std.mem.Allocator, io: Io, base: Io.Dir, path: Str, prefix:
     while (try it.next(io)) |entry| {
         const match = std.mem.startsWith(u8, entry.name, prefix);
         if (!match and matched) continue;
+        // lib9 dirreadall skips entries that fail fstatat, even when
+        // readdir already identified the file type. Inspect the link
+        // itself so directory targets do not acquire a trailing slash.
+        const info = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.Canceled => return err,
+            else => continue,
+        };
         if (match and !matched) {
             matched = true;
             names.clearRetainingCapacity();
         }
-        const directory = switch (entry.kind) {
-            .directory => true,
-            // lib9 marks a symbolic link DMSYMLINK even for a directory target.
-            .unknown => if (dir.statFile(io, entry.name, .{ .follow_symlinks = false })) |info| info.kind == .directory else |_| false,
-            else => false,
-        };
-        const name = if (directory) try std.mem.concat(a, u8, &.{ entry.name, "/" }) else try a.dupe(u8, entry.name);
+        const name = if (info.kind == .directory) try std.mem.concat(a, u8, &.{ entry.name, "/" }) else try a.dupe(u8, entry.name);
         if (match) shared = if (names.items.len == 0) name[0..entry.name.len] else common(shared, entry.name);
         try names.append(a, name);
     }
@@ -133,4 +135,94 @@ test "completion leaves links to directories and broken links unsuffixed in list
         try t.expectEqualStrings(" ", result.string.?);
         try t.expectEqualStrings(name, result.filename[0]);
     }
+}
+
+test "completion skips directory entries whose metadata cannot be read" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(t.io, "blocked", .default_dir);
+    var blocked = try tmp.dir.openDir(t.io, "blocked", .{ .iterate = true });
+    defer blocked.close(t.io);
+    try blocked.writeFile(t.io, .{ .sub_path = "name", .data = "" });
+    try blocked.setPermissions(t.io, .fromMode(0o400));
+    defer blocked.setPermissions(t.io, .fromMode(0o700)) catch {};
+    // Privileged test processes may still be able to search this directory.
+    if (blocked.statFile(t.io, "name", .{ .follow_symlinks = false })) |_| {
+        return error.SkipZigTest;
+    } else |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => {},
+        else => return err,
+    }
+    for ([_]Str{ "", "n", "missing" }) |prefix| {
+        if (try complete(t.allocator, t.io, tmp.dir, "blocked", prefix)) |result| {
+            var unexpected = result;
+            defer unexpected.deinit();
+            return error.UnexpectedCandidate;
+        }
+    }
+}
+
+test "case-sensitive prefixes, NUL arguments and sorted directory suffixes" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = tmp.dir;
+    try d.createDir(t.io, "am", .default_dir);
+    for ([_]Str{ "Ambient", "amber", "am.bak" }) |name|
+        try d.writeFile(t.io, .{ .sub_path = name, .data = "" });
+    const all = [_]Str{ "Ambient", "am.bak", "am/", "amber" };
+    const cases = [_]struct { Str, ?Str, usize, []const Str }{
+        .{ "", "", 4, &all },
+        .{ "AM", null, 0, &all },
+        .{ "A", "mbient ", 1, all[0..1] },
+        .{ "a", "m", 3, all[1..] },
+        .{ "am", "", 3, all[1..] },
+        .{ "am.b\x00/ignored", "ak ", 1, all[1..2] },
+    };
+    for (cases) |case| {
+        var result = (try complete(t.allocator, t.io, d, ".\x00ignored", case[0])).?;
+        defer result.deinit();
+        try t.expectEqual(case[2], result.nmatch);
+        try t.expectEqual(case[2] == 1, result.complete);
+        try t.expectEqual(case[1] != null and case[1].?.len != 0, result.advance);
+        if (case[1]) |suffix| try t.expectEqualStrings(suffix, result.string.?) else try t.expect(result.string == null);
+        try t.expectEqual(case[3].len, result.filename.len);
+        for (case[3], result.filename) |expected, actual| try t.expectEqualStrings(expected, actual);
+    }
+    try d.createDir(t.io, "am/amber", .default_dir);
+    for ([_]Str{ "", "amber" }, [_]Str{ "amber/", "/" }) |prefix, suffix| {
+        var result = (try complete(t.allocator, t.io, d, "am", prefix)).?;
+        defer result.deinit();
+        try t.expect(result.advance and result.complete);
+        try t.expectEqualStrings(suffix, result.string.?);
+        try t.expectEqualStrings("amber/", result.filename[0]);
+    }
+}
+
+test "malformed names match by bytes before comparison by rune" {
+    switch (@import("builtin").os.tag) {
+        .windows, .macos, .wasi => return error.SkipZigTest,
+        else => {},
+    }
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]Str{ "x\x80a1", "x\xffa2" }) |name|
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = "" });
+    var shared = (try complete(t.allocator, t.io, tmp.dir, ".", "x")).?;
+    defer shared.deinit();
+    try t.expect(shared.advance and !shared.complete);
+    try t.expectEqual(2, shared.nmatch);
+    // The inserted byte is the first one in directory enumeration order.
+    try t.expectEqual(2, shared.string.?.len);
+    try t.expect(shared.string.?[0] == 0x80 or shared.string.?[0] == 0xff);
+    try t.expectEqual('a', shared.string.?[1]);
+    try t.expectEqualStrings("x\x80a1", shared.filename[0]);
+    try t.expectEqualStrings("x\xffa2", shared.filename[1]);
+    var exact = (try complete(t.allocator, t.io, tmp.dir, ".", "x\x80")).?;
+    defer exact.deinit();
+    try t.expect(exact.complete);
+    try t.expectEqualStrings("a1 ", exact.string.?);
 }
