@@ -286,10 +286,10 @@ cmp "$tmp/expected" "$tmp/good"
 "$nine" topng "$tmp/faces" >"$tmp/faces.png"
 test -s "$tmp/faces.png"
 (
-    export PLAN9="$tmp/distribution" sysname=here
+    export PLAN9="$tmp/distribution" sysname=127.0.0.1
     mkdir -p "$PLAN9/mail/lib"
     printf 'names.local\n' >"$PLAN9/mail/lib/namefiles"
-    printf 'group\tone two@example.invalid\nself\tself@here\n' >"$PLAN9/mail/lib/names.local"
+    printf 'group\tone two@example.invalid\nself\tself@127.0.0.1\n' >"$PLAN9/mail/lib/names.local"
     "$nine" upas/aliasmail Group SELF 'other%%21user' >"$tmp/got"
     printf 'one\ntwo@example.invalid\nlocal!self\nlocal!other!user\n' >"$tmp/expected"
     cmp "$tmp/expected" "$tmp/got"

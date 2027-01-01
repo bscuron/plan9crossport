@@ -114,7 +114,99 @@ const Files = struct {
     }
 };
 
+const builtin = @import("builtin");
+const windows = builtin.os.tag == .windows;
+
+// Both POSIX and Winsock start hostent with the canonical name and a
+// null-terminated alias vector. Copy both before the resolver reuses them.
+const HostNames = extern struct {
+    name: ?[*:0]const u8,
+    aliases: ?[*:null]const ?[*:0]const u8,
+
+    fn copy(h: *const HostNames, a: Alloc) ![]const Str {
+        var names: std.ArrayList(Str) = .empty;
+        if (h.name) |s| try names.append(a, try a.dupe(u8, std.mem.span(s)));
+        if (h.aliases) |aliases| {
+            for (std.mem.span(aliases)) |s| try names.append(a, try a.dupe(u8, std.mem.span(s.?)));
+        }
+        return names.items;
+    }
+};
+const Resolver = if (windows) struct {
+    extern "ws2_32" fn WSAStartup(u16, *anyopaque) callconv(.winapi) i32;
+    extern "ws2_32" fn WSACleanup() callconv(.winapi) i32;
+    extern "ws2_32" fn gethostname([*]u8, i32) callconv(.winapi) i32;
+    extern "ws2_32" fn gethostbyname([*:0]const u8) callconv(.winapi) ?*const HostNames;
+} else struct {
+    extern "c" fn gethostbyname([*:0]const u8) ?*const HostNames;
+};
+
+// libc-free Unix builds can still recover canonical names and aliases
+// from the matching IPv4 hosts entry.
+fn hostsEntry(a: Alloc, data: Str, query: Str) ![]const Str {
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeAny(u8, std.mem.sliceTo(line, '#'), " \t\r");
+        const ip = fields.next() orelse continue;
+        _ = Io.net.Ip4Address.parse(ip, 0) catch continue;
+        const start = fields;
+        while (fields.next()) |host| {
+            if (!std.ascii.eqlIgnoreCase(host, query)) continue;
+            fields = start;
+            var names: std.ArrayList(Str) = .empty;
+            while (fields.next()) |item| try names.append(a, item);
+            return names.items;
+        }
+    }
+    return &.{};
+}
+
+fn resolve(io: Io, a: Alloc, query: [:0]const u8) ![]const Str {
+    if (windows or builtin.link_libc) {
+        if (Resolver.gethostbyname(query.ptr)) |h| return h.copy(a);
+        return &.{};
+    }
+    const data = Io.Dir.cwd().readFileAlloc(io, "/etc/hosts", a, .unlimited) catch return &.{};
+    return hostsEntry(a, data, query);
+}
+
+fn localNames(io: Io, a: Alloc, env: *const Env, comptime lookup: anytype) ![]const Str {
+    var startup: [512]u8 align(8) = undefined;
+    const ready = !windows or Resolver.WSAStartup(0x202, &startup) == 0;
+    defer if (windows and ready) {
+        _ = Resolver.WSACleanup();
+    };
+    var buf: [256]u8 = @splat(0);
+    var host: Str = env.get("sysname") orelse "";
+    if (host.len == 0 and ready) {
+        if (windows) {
+            if (Resolver.gethostname(&buf, buf.len) == 0) host = std.mem.sliceTo(&buf, 0);
+        } else {
+            var system: [std.posix.HOST_NAME_MAX]u8 = undefined;
+            host = try a.dupe(u8, std.posix.gethostname(&system) catch "");
+        }
+    }
+    if (ready and host.len != 0) {
+        // alt_sysname_read uses a 128-byte buffer, including the NUL.
+        const query = try a.dupeSentinel(u8, host[0..@min(host.len, 127)], 0);
+        const names = try lookup(io, a, query);
+        if (names.len != 0) return names;
+    }
+    // Preserve the local fallback when the host has no resolver entry.
+    var names: std.ArrayList(Str) = .empty;
+    if (host.len != 0) try names.append(a, try a.dupe(u8, host));
+    for ([_]Str{ "HOSTNAME", "COMPUTERNAME" }) |key| {
+        const value = env.get(key) orelse continue;
+        if (value.len != 0 and !std.ascii.eqlIgnoreCase(value, host)) try names.append(a, value);
+    }
+    return names.items;
+}
+
 pub fn run(io: Io, gpa: Alloc, env: *const Env, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+    return runWithResolver(io, gpa, env, argv, out, resolve);
+}
+
+fn runWithResolver(io: Io, gpa: Alloc, env: *const Env, argv: []const [:0]const u8, out: *Io.Writer, comptime lookup: anytype) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -149,18 +241,13 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, argv: []const [:0]const u8, out:
             else => {},
         };
     }
+    const hosts = try localNames(io, a, env, lookup);
     try files.read(if (from) "fromfiles" else path);
+    const names = try a.alloc(Str, hosts.len + 1);
     for (args) |arg| {
-        var names: [4]Str = undefined;
         names[0] = try unescape(a, arg);
-        var count: usize = 1;
-        for ([_]Str{ "sysname", "HOSTNAME", "COMPUTERNAME" }) |key| {
-            const host = env.get(key) orelse continue;
-            if (host.len == 0) continue;
-            names[count] = try std.mem.concat(a, u8, &.{ host, "!", names[0] });
-            count += 1;
-        }
-        try files.translate(names[0..count], from);
+        for (hosts, names[1..]) |host, *full| full.* = try std.mem.concat(a, u8, &.{ host, "!", names[0] });
+        try files.translate(names, from);
     }
     return 0;
 }
@@ -172,6 +259,10 @@ test "aliasmail escaped input" {
     try std.testing.expectEqualStrings("name", try unescape(arena.allocator(), "Name%%00USER"));
 }
 
+fn fixtureHosts(_: Io, a: Alloc, query: [:0]const u8) ![]const Str {
+    return hostsEntry(a, "192.0.2.3 mail.example.invalid here mailhost alias3 alias4 # comment\n", query);
+}
+
 test "aliasmail follows libString includes, quoting, continuations and first match" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -181,7 +272,7 @@ test "aliasmail follows libString includes, quoting, continuations and first mat
     try tmp.dir.writeFile(t.io, .{ .sub_path = "mail/lib/listing", .data = "absent 'names one'\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "mail/lib/fromfiles", .data = "\"names one\"\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "mail/lib/names one", .data = "#include\tmore\nSelf fallback\nempty fallback\n" });
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "mail/lib/more", .data = "  # ignored\n'space name' \"First Last\" \\\nnext@Example # literal\nSelf SELF@Here\nempty\nsender a@Domain second\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "mail/lib/more", .data = "  # ignored\n'space name' \"First Last\" \\\nnext@Example # literal\nSelf SELF@Here\nempty\nsender a@Domain second\nlist list@mail.example.invalid ALIAS4!list list@elsewhere\n" });
     const root = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path });
     defer t.allocator.free(root);
     var env = Env.init(t.allocator);
@@ -190,9 +281,24 @@ test "aliasmail follows libString includes, quoting, continuations and first mat
     try env.put("sysname", "here");
     var out = Io.Writer.Allocating.init(t.allocator);
     defer out.deinit();
-    try t.expectEqual(0, try run(t.io, t.allocator, &env, &.{ "-nalternate", "--", "SPACE%%20NAME", "Self", "empty", "X%%21Y" }, &out.writer));
-    try t.expectEqualStrings("First Last\nnext@Example\n#\nliteral\nlocal!self\nlocal!empty\nlocal!x!y\n", out.written());
+    try t.expectEqual(0, try runWithResolver(t.io, t.allocator, &env, &.{ "-nalternate", "--", "SPACE%%20NAME", "Self", "empty", "X%%21Y", "list" }, &out.writer, fixtureHosts));
+    try t.expectEqualStrings("First Last\nnext@Example\n#\nliteral\nlocal!self\nlocal!empty\nlocal!x!y\nlocal!list\nlocal!list\nlist@elsewhere\n", out.written());
     out.clearRetainingCapacity();
-    try t.expectEqual(0, try run(t.io, t.allocator, &env, &.{ "-fnabsent", "Self", "sender" }, &out.writer));
+    try t.expectEqual(0, try runWithResolver(t.io, t.allocator, &env, &.{ "-fnabsent", "Self", "sender" }, &out.writer, fixtureHosts));
     try t.expectEqualStrings("localDomain", out.written());
+}
+
+test "aliasmail copies the canonical name followed by every resolver alias" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var first: [4:0]u8 = "here".*;
+    const aliases = [_:null]?[*:0]const u8{ &first, "other" };
+    const result = HostNames{ .name = "mail.example.invalid", .aliases = &aliases };
+    const names = try result.copy(arena.allocator());
+    first[0] = 'X';
+    try t.expectEqual(3, names.len);
+    try t.expectEqualStrings("mail.example.invalid", names[0]);
+    try t.expectEqualStrings("here", names[1]);
+    try t.expectEqualStrings("other", names[2]);
 }
