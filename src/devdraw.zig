@@ -205,12 +205,15 @@ pub const Device = struct {
         if (d.images.contains(0)) return error.AlreadyInitialized;
         var width: i32 = 800;
         var height: i32 = 600;
-        if (size.len != 0) d.placement.mode = .explicit;
-        var sizes = std.mem.tokenizeAny(u8, size, "xX, +-");
-        if (sizes.next()) |s| width = std.fmt.parseInt(u16, s, 10) catch 800;
-        if (sizes.next()) |s| height = std.fmt.parseInt(u16, s, 10) catch 600;
         // xattach skips X resources entirely when winsize is supplied.
-        if (size.len == 0 and @import("builtin").os.tag != .windows) {
+        if (size.len != 0) {
+            const target = @import("xshove.zig").windowSize(size) catch return error.BadWindowSize;
+            if (target.width > 65535 or target.height > 65535) return error.InvalidRectangle;
+            width = target.width;
+            height = target.height;
+            // Only the host window moves. Image zero retains its local origin.
+            d.placement = .{ .mode = .explicit, .x = target.x, .y = target.y };
+        } else if (@import("builtin").os.tag != .windows) {
             if (d.display) |host| {
                 if (std.mem.eql(u8, host.env.get("PLAN9_DISPLAY") orelse "", "x11")) {
                     const defaults = try @import("window.zig").xDefaults(host.io, d.a, host.env, title);
@@ -959,6 +962,11 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
             else => device.request(kind, body, &reply.writer),
         };
         result catch |err| {
+            if (err == error.BadWindowSize and display != null and std.mem.eql(u8, display.?.env.get("PLAN9_DISPLAY") orelse "", "x11")) {
+                var fields = Io.Reader.fixed(body);
+                std.debug.print("devdraw: bad syntax in window size '{s}'\n", .{try string(&fields)});
+                return err;
+            }
             code = 1;
             reply.writer.end = 0;
             try putString(&reply.writer, @errorName(err));
@@ -1008,7 +1016,10 @@ pub fn run(io: Io, a: Alloc, env: *const Env, args: []const [:0]const u8, out: *
     var buf: [8192]u8 = undefined;
     var input = Io.File.stdin().readerStreaming(io, &buf);
     const use_display = @import("window.zig").enabled(env);
-    try loop(a, &input.interface, out, if (use_display) .{ .io = io, .env = env } else null);
+    loop(a, &input.interface, out, if (use_display) .{ .io = io, .env = env } else null) catch |err| {
+        if (err == error.BadWindowSize) return 1;
+        return err;
+    };
     return 0;
 }
 test "draw image information, readback, malformed commands and dpi" {
@@ -1338,4 +1349,20 @@ test "keyboard wrap drops a full ring and preserves legacy and wide reply widths
         0,    0,    0, 10, 245, 33, 0,    1,
         0xf6, 0x80,
     }, out.buffered());
+}
+
+test "devdraw explicit window positions keep local image bounds and reject unsafe dimensions" {
+    const t = std.testing;
+    var d = Device{ .a = t.allocator };
+    defer d.deinit();
+    for ([_]Str{ "+30x20", "10,20", "30x20@-5,1", "30x20+5+1", "30X20", "08x30", "1,2 31,22" }) |size| {
+        try t.expectError(error.BadWindowSize, d.initScreen(size));
+    }
+    for ([_]Str{ "5,6,3,10", "70000x1", "1000000x1000000" }) |size| {
+        try t.expectError(error.InvalidRectangle, d.initScreen(size));
+    }
+    try d.initScreen("10 20 60 50");
+    try t.expectEqual(10, d.placement.x);
+    try t.expectEqual(20, d.placement.y);
+    try t.expectEqual(draw.Rect(0, 0, 50, 30), (try d.displayImage()).r);
 }
