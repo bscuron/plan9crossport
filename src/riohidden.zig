@@ -1,10 +1,12 @@
 // Like rio's hiddenc, this list spans virtual desktops and X screens.
 // Keep the most recently hidden window first, independent of creation order.
 const std = @import("std");
+pub const capacity = 128;
+
 pub fn History(comptime Id: type) type {
     return struct {
         const Self = @This();
-        ids: [128]Id = undefined,
+        ids: [capacity]Id = undefined,
         len: usize = 0,
 
         pub fn items(h: *const Self) []const Id {
