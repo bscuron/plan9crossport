@@ -121,7 +121,7 @@ pub const Device = struct {
         const id = try number(r);
         _ = try d.image(id);
         const n = try number(r);
-        if (id == 0 or n == 0 or n > 4096) return error.BadFont;
+        if (id == 0 or d.views.contains(try d.resolve(id)) or n == 0 or n > 4096) return error.BadFont;
         const ascent = try r.takeByte();
         const chars = try d.a.alloc(Char, n);
         errdefer d.a.free(chars);

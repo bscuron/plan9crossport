@@ -367,6 +367,98 @@ pub const Image = struct {
     }
 };
 
+// A cache slot stores the mask and advance of one glyph. The server
+// consumes slot numbers, not Unicode code points.
+pub const FontCache = struct {
+    image: Image,
+    ascent: u8,
+    cell: u16,
+    widths: []u8,
+
+    pub fn deinit(f: *FontCache) void {
+        f.image.display.a.free(f.widths);
+        f.image.free() catch {};
+        f.* = undefined;
+    }
+
+    pub fn load(f: FontCache, index: u16, bits: Image, r: draw.Rectangle, baseline: i32, left: i8, width: u8) !void {
+        if (bits.display != f.image.display) return error.DifferentDisplays;
+        if (index >= f.widths.len or !draw.rectinrect(r, bits.r) or draw.Dx(r) > f.cell or draw.Dx(r) < 0 or draw.Dy(r) < 0) return error.BadCharacter;
+        const x = @as(i32, index) * f.cell;
+        const area = draw.Rect(x, r.min.y + baseline, x + draw.Dx(r), r.max.y + baseline);
+        if (!draw.rectinrect(area, f.image.r)) return error.BadCharacter;
+        var buf: [37]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        try w.writeByte('l');
+        try w.writeInt(u32, f.image.id, .little);
+        try w.writeInt(u32, bits.id, .little);
+        try w.writeInt(u16, index, .little);
+        try writePoint(&w, area.min);
+        try writePoint(&w, area.max);
+        try writePoint(&w, r.min);
+        try w.writeByte(@bitCast(left));
+        try w.writeByte(width);
+        try f.image.display.writeDraw(w.buffered());
+        f.widths[index] = width;
+    }
+
+    pub const Paint = struct { image: Image, point: draw.Point = draw.ZP };
+    pub fn text(f: FontCache, dst: Image, origin: draw.Point, clip: draw.Rectangle, indexes: []const u16, fg: Paint, bg: ?Paint, op: mem.Op) !draw.Point {
+        const d = f.image.display;
+        if (dst.display != d or fg.image.display != d or (bg != null and bg.?.image.display != d)) return error.DifferentDisplays;
+        var p = origin;
+        var rest = indexes;
+        // string.c batches 100 indices, restarting the foreground source
+        // but advancing the background by the width of each batch.
+        while (rest.len > 0) {
+            const batch = rest[0..@min(100, rest.len)];
+            var buf: [2 + 59 + 200]u8 = undefined;
+            var w = Io.Writer.fixed(&buf);
+            try dst.begin(&w, if (bg == null) 's' else 'x', op);
+            try w.writeInt(u32, fg.image.id, .little);
+            try w.writeInt(u32, f.image.id, .little);
+            try writePoint(&w, draw.Pt(p.x, p.y + f.ascent));
+            try writePoint(&w, clip.min);
+            try writePoint(&w, clip.max);
+            try writePoint(&w, fg.point);
+            try w.writeInt(u16, @intCast(batch.len), .little);
+            if (bg) |b| {
+                try w.writeInt(u32, b.image.id, .little);
+                try writePoint(&w, draw.addpt(b.point, draw.subpt(p, origin)));
+            }
+            for (batch) |index| {
+                if (index >= f.widths.len) return error.BadCharacter;
+                try w.writeInt(u16, index, .little);
+                p.x += f.widths[index];
+            }
+            try d.writeDraw(w.buffered());
+            rest = rest[batch.len..];
+        }
+        return p;
+    }
+};
+
+pub fn allocFontCache(d: *Display, count: u16, cell: u16, height: u16, ascent: u8, chan: u32) !FontCache {
+    if (count == 0 or count > 4096 or cell == 0 or height == 0) return error.BadFont;
+    switch (chan) {
+        draw.GREY1, draw.GREY2, draw.GREY4, draw.GREY8 => {},
+        else => return error.BadChannel,
+    }
+    const widths = try d.a.alloc(u8, count);
+    errdefer d.a.free(widths);
+    @memset(widths, 0);
+    const im = try d.allocImage(draw.Rect(0, 0, @as(i32, count) * cell, height), chan, false, 0);
+    errdefer im.free() catch {};
+    var buf: [10]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    try w.writeByte('i');
+    try w.writeInt(u32, im.id, .little);
+    try w.writeInt(u32, count, .little);
+    try w.writeByte(ascent);
+    try d.writeDraw(w.buffered());
+    return .{ .image = im, .ascent = ascent, .cell = cell, .widths = widths };
+}
+
 pub const Screen = struct {
     display: *Display,
     id: u32,

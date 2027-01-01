@@ -144,6 +144,10 @@ test "libdraw named attachment, public screen, stacking and window origins" {
     try t.expectEqual(white.r, white.clipr);
     try d.unloadImage(0, pixels);
     try t.expectEqual(dark, pixels.pixel(draw.Pt(20, 20)));
+    // A window image cannot serve as a font cache.
+    var bad_font = [_]u8{ 'i', 0, 0, 0, 0, 1, 0, 0, 0, 1 };
+    std.mem.writeInt(u32, bad_font[1..5], white.id, .little);
+    try t.expectError(error.ServerError, d.writeDraw(&bad_font));
     try white.free();
     try black.free();
     try second.free();
@@ -169,6 +173,7 @@ test "libdraw named attachment, public screen, stacking and window origins" {
     try t.expectEqualSlices(u8, &want, rows.data);
     try target.free();
     try checkPrimitives(&d);
+    try checkText(&d);
     for ([_]u32{ draw.XRGB32, draw.GREY8, draw.RGB24 }) |chan| {
         const mix = try d.allocImageMix(chan, 0x000000ff, 0xffffffff);
         try t.expect(mix.repl);
@@ -249,4 +254,50 @@ fn checkPrimitives(d: *Display) !void {
     try tile.free();
     try ink.free();
     try dst.free();
+}
+
+fn checkText(d: *Display) !void {
+    var font = try @import("font.zig").Font.embedded(t.io, t.allocator, @embedFile("font/lucm/latin1.9"));
+    defer font.deinit();
+    const a = (try font.glyph('A')).?;
+    const g = (try font.glyph('g')).?;
+    const bits = try d.allocImage(a.image.r, a.image.chan, false, 0);
+    try d.loadImage(bits.id, a.image);
+    var cache = try d.allocFontCache(257, 16, @intCast(font.height), @intCast(font.ascent), a.image.chan);
+    defer cache.deinit();
+    for ([_]@TypeOf(a){ a, g }, [_]u16{ 0, 256 }) |glyph, index| {
+        try cache.load(index, bits, glyph.rect, glyph.baseline, @intCast(glyph.bearing), @intCast(glyph.advance));
+    }
+    try bits.free();
+    const r = draw.Rect(0, 0, 104 * a.advance, 2 * font.height);
+    const dst = try d.allocImage(r, draw.GREY8, false, 0xffffffff);
+    const ink = try d.allocImage(draw.Rect(0, 0, 1, 1), draw.GREY8, true, 0x000000ff);
+    const bg = try d.allocImage(draw.Rect(0, 0, 1, 1), draw.GREY8, true, 0x888888ff);
+    var expected = try mem.Image.init(t.allocator, r, dst.chan);
+    defer expected.deinit();
+    expected.fill(0xffffffff);
+    const clip = draw.Rect(3, 1, r.max.x, r.max.y - 1);
+    const run = [_]u16{ 0, 256 };
+    const fg = Display.FontCache.Paint{ .image = ink };
+    const end = try cache.text(dst, draw.ZP, clip, &run, fg, null, .SoverD);
+    try t.expectEqual(draw.Pt(a.advance + g.advance, 0), end);
+    a.render(expected, draw.ZP, clip, 0x000000ff);
+    g.render(expected, draw.Pt(a.advance, 0), clip, 0x000000ff);
+    const start = draw.Pt(1, font.height);
+    const long: [101]u16 = @splat(0);
+    const next = try cache.text(dst, start, clip, &long, fg, .{ .image = bg }, .SoverD);
+    try t.expectEqual(draw.Pt(1 + 101 * a.advance, font.height), next);
+    var y = start.y;
+    while (y < clip.max.y) : (y += 1) {
+        var x = clip.min.x;
+        while (x < next.x) : (x += 1) expected.put(draw.Pt(x, y), 0x88);
+    }
+    for (0..long.len) |i| a.render(expected, draw.Pt(1 + @as(i32, @intCast(i)) * a.advance, start.y), clip, 0x000000ff);
+    var actual = try mem.Image.init(t.allocator, r, dst.chan);
+    defer actual.deinit();
+    try d.unloadImage(dst.id, actual);
+    try t.expectEqualSlices(u8, expected.data, actual.data);
+    try dst.free();
+    try ink.free();
+    try bg.free();
 }
