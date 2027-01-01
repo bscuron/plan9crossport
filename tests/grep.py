@@ -99,3 +99,19 @@ with tempfile.TemporaryDirectory() as tmp:
                     if child.poll() is None:
                         child.kill()
                         child.wait()
+
+    # rclass emits a raw 0xff byte for empty ranges and splits Unicode
+    # intervals at page boundaries before checking their UTF lengths.
+    classes = b"\xff\n\x80\n" + "𐀀\n𐀁\n🐈\n日\n\uFFFF\nA\na\nz\n1\n".encode()
+    for pattern in ("[z-a]", "[z-a0-9]", "[^z-a]", "[^a]", "[^ab]", "[a-𐀀]",
+                    "[a-𐀁]", "[a-𐀿]", "[^𐀀]", "[^𐀁]", "[^𐀿]", "[a-🐈]",
+                    "[\ufffe-🐈]", "[^\uffff]", "[^🐈]", "[𐀀-🐈]", "[日-🐈]"):
+        check(pattern, data=classes)
+    # Use unterminated classes to test lexer limits independently of the
+    # much smaller range table used by the reference compiler.
+    for prefix, limit in (("[", 16379), ("[^", 16375)):
+        for n in (limit-1, limit):
+            pattern = prefix + "x" * n
+            check(pattern)
+            (Path(tmp) / "patterns").write_text(pattern)
+            check("-f", "patterns")

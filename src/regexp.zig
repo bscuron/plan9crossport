@@ -112,7 +112,7 @@ const Op = union(enum) {
 };
 const Inst = struct { op: Op, next: usize = undefined };
 const Fragment = struct { start: usize, tail: usize };
-const ParseError = error{ InvalidPattern, TooManyGroups, OutOfMemory };
+const ParseError = error{ InvalidPattern, TooManyGroups, OutOfMemory, GrepClassTooLong, GrepClassLength };
 
 const Parser = struct {
     re: Regex,
@@ -174,6 +174,55 @@ const Parser = struct {
         return .{ .class = .{ .start = start, .end = ranges.items.len, .negated = negated } };
     }
 
+    // grep/comp.c splits at the one- and two-byte UTF boundaries,
+    // then at partial 64- and 4096-rune pages. A remaining span that
+    // crosses U+10000 has different endpoint lengths and is rejected.
+    fn grepRange(lo: u21, hi: u21) ParseError!Range {
+        if (lo > hi) {
+            // rclass represents an empty span with the raw byte 0xff.
+            const raw_ff = utf.max + 1 + 0xff;
+            return .{ .lo = raw_ff, .hi = raw_ff };
+        }
+        var low = @max(lo, 0x800);
+        var high = hi;
+        for ([_]u21{ 0x3f, 0xfff }) |mask| {
+            if (low >= 0x10000 or high < 0x10000) break;
+            if (low & mask != 0) low = (low | mask) + 1;
+            if (high & mask != mask) high = (high & ~mask) - 1;
+        }
+        if (low < 0x10000 and high >= 0x10000) return error.GrepClassLength;
+        return .{ .lo = lo, .hi = hi };
+    }
+
+    fn rangeLess(_: void, a: Range, b: Range) bool {
+        return a.lo < b.lo or (a.lo == b.lo and a.hi < b.hi);
+    }
+
+    fn grepClass(p: *Parser, start: usize, negated: bool) !Op {
+        const ranges = &p.re.ranges;
+        const items = ranges.items[start..];
+        std.mem.sort(Range, items, {}, rangeLess);
+        var count: usize = 0;
+        for (items) |r| {
+            if (count != 0 and r.lo > r.hi) continue;
+            if (count != 0 and items[count - 1].hi >= r.lo) {
+                items[count - 1].hi = @max(items[count - 1].hi, r.hi);
+            } else {
+                items[count] = r;
+                count += 1;
+            }
+        }
+        ranges.items.len = start + count;
+        var low: u21 = 0;
+        for (items[0..count]) |*r| {
+            const next = r.hi + 1;
+            r.* = if (negated and r.lo == 0) try grepRange(1, 0) else if (negated) try grepRange(low, r.lo - 1) else try grepRange(r.lo, r.hi);
+            low = next;
+        }
+        if (negated) try ranges.append(p.re.alloc, try grepRange(low, 0xffff));
+        return .{ .class = .{ .start = start, .end = ranges.items.len, .negated = false } };
+    }
+
     fn class(p: *Parser) !Op {
         if (p.re.options.libregexp) return p.libClass();
         errdefer {
@@ -181,6 +230,17 @@ const Parser = struct {
         }
         const negated = p.take('^');
         const start = p.re.ranges.items.len;
+        if (p.re.options.grep) {
+            // The lexer reserves five bytes and inserts ^ followed by
+            // a newline-to-newline range for a negated class.
+            const limit: usize = if (negated) 16379 - 4 else 16379;
+            var i: usize = 0;
+            while (i < p.rest.len and p.rest[i] != ']' and i < limit) : (i += 1) {
+                if (p.rest[i] == '\\' and i + 1 < p.rest.len) i += 1;
+            }
+            if (i >= limit) return error.GrepClassTooLong;
+            if (negated) try p.re.ranges.append(p.re.alloc, .{ .lo = '\n', .hi = '\n' });
+        }
         while (!p.take(']')) {
             if (!p.re.options.grep and p.take('-')) return error.InvalidPattern;
             const lo = try p.rune();
@@ -192,6 +252,7 @@ const Parser = struct {
             }
             try p.re.ranges.append(p.re.alloc, .{ .lo = lo, .hi = hi });
         }
+        if (p.re.options.grep) return p.grepClass(start, negated);
         return .{ .class = .{ .start = start, .end = p.re.ranges.items.len, .negated = negated } };
     }
 
@@ -989,4 +1050,17 @@ test "libregexp reports errors in reduction order" {
         try t.expectError(error.InvalidPattern, compileDiagnostic(t.allocator, expr, .{ .libregexp = true }, &message));
         try t.expectEqualStrings(expected, message);
     }
+}
+
+test "grep complements preserve empty spans and check UTF range lengths" {
+    const t = std.testing;
+    try t.expectError(error.GrepClassLength, compile(t.allocator, "[a-🐈]", .{ .grep = true }));
+    var m = try Matcher.init(t.allocator, "[^ab]", .{ .grep = true });
+    defer m.deinit();
+    try t.expect(try m.matches("\xff"));
+    try t.expect(!try m.matches("\xfe"));
+    try t.expect(!try m.matches("ab"));
+    var ordinary = try Matcher.init(t.allocator, "[a-🐈]", .{});
+    defer ordinary.deinit();
+    try t.expect(try ordinary.matches("日"));
 }

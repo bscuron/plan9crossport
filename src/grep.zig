@@ -208,6 +208,16 @@ fn expand(io: Io, a: Allocator, argv: []const [:0]const u8) !?[]const [:0]const 
     return args.items;
 }
 
+fn classError(err: anyerror) bool {
+    const diagnostic: Str = switch (err) {
+        error.GrepClassTooLong => "class too long",
+        error.GrepClassLength => "length",
+        else => return false,
+    };
+    std.debug.print("grep: internal error: {s}\n", .{diagnostic});
+    return true;
+}
+
 fn usage() u8 {
     std.debug.print("usage: grep [-bchiLlnsv] [-e pattern] [-f patternfile] [file ...]\n", .{});
     return 1;
@@ -257,6 +267,7 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, shorthand: bool
                 }
                 g.add(value) catch |err| {
                     if (err == error.OutOfMemory) return err;
+                    if (classError(err)) return 1;
                     if (g.pattern_file) |file| {
                         std.debug.print("grep: {s}:{d}: syntax error\n", .{ file, g.pattern_line });
                     } else std.debug.print("grep: syntax error\n", .{});
@@ -271,6 +282,7 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, shorthand: bool
         if (args.len == 0) return usage();
         g.add(args[0]) catch |err| {
             if (err == error.OutOfMemory) return err;
+            if (classError(err)) return 1;
             std.debug.print("grep: syntax error\n", .{});
             return 1;
         };
