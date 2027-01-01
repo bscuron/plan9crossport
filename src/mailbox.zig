@@ -176,6 +176,9 @@ pub const Message = struct {
     unixheader: Str = "",
     header: Str = "",
     mime_part: bool = false,
+    // The MIME boundary owns the preceding newline. Keep track of it
+    // for readers that follow upas/fs's inclusive part boundaries.
+    boundary_newline: bool = false,
     body: Str = "",
     mime: Str = "text/plain",
     filename: Str = "",
@@ -252,9 +255,12 @@ pub const Message = struct {
                     if (suffix.len == 0 or eq(suffix, "--")) {
                         if (first) |from| {
                             var bytes = m.body[from..pos];
-                            if (std.mem.endsWith(u8, bytes, "\n")) bytes = bytes[0 .. bytes.len - 1];
+                            const newline = std.mem.endsWith(u8, bytes, "\n");
+                            if (newline) bytes = bytes[0 .. bytes.len - 1];
                             if (std.mem.endsWith(u8, bytes, "\r")) bytes = bytes[0 .. bytes.len - 1];
-                            try m.parts.append(a, try parsePart(a, bytes, depth + 1, true));
+                            var part = try parsePart(a, bytes, depth + 1, true);
+                            part.boundary_newline = newline;
+                            try m.parts.append(a, part);
                         }
                         if (suffix.len != 0) {
                             first = null;
