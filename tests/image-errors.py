@@ -58,3 +58,17 @@ with tempfile.TemporaryDirectory() as cwd:
                  ihdr() + chunk(b"PLTE", b"abcdefRGB") + pixels + end]:
         a, b = (result(directory, "png", ["-D9"], magic + body) for directory in (source, ported))
         assert a == b, (body, a, b)
+
+    # Extension parsing precedes image conversion. An unknown block ends
+    # the strip with a warning, but an unknown extension fails the read.
+    gif = header[:10] + b"\x80\0\0" + bytes(3) + b"\xff\xff\xff"
+    frame = b",\0\0\0\0\1\0\1\0\0\2\2\x44\1\0"
+    app = b"!\xff\x0bNETSCAPE2.0"
+    for body in [b"!", b"!\1", b"!\xff", b"!\xff\6abc", b"!\xf9\xff",
+                 b"!\xfe\4xx", b"!\x11", b"\n", frame + b"\1", frame + b"!\x11",
+                 b"!\xf9\5\0\0\0\0\0" + frame, app + b"\0" + frame,
+                 b"!\xfe\3abc\0" + frame, b"!\1\x0c" + bytes(12) + b"\0" + frame,
+                 frame * 2 + b";"]:
+        for args in ([], ["-9"]):
+            a, b = (result(directory, "gif", args, gif + body) for directory in (source, ported))
+            assert a == b, (body, args, a, b)
