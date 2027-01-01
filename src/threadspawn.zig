@@ -278,3 +278,23 @@ test "threadspawn reports Plan 9 signal text" {
     const w = try p.procwait(pid);
     try t.expectEqualStrings("signal: kill", w.msg());
 }
+
+test "threadspawn shares a duplex pipe across all standard streams and releases it on exit" {
+    const fileio = @import("fileio.zig");
+    var d = thread.Domain{ .io = t.io };
+    var p: Processes = undefined;
+    p.init(&d, t.allocator, .by_pid);
+    defer p.deinit();
+    const ends = try fileio.p9pipe();
+    defer ends[0].close(t.io);
+    const args: []const Str = if (windows) &.{ "cmd.exe", "/d", "/c", "echo reply" } else &.{ "/bin/sh", "-c", "echo reply" };
+    const pid = p.threadspawn(.{ ends[1], ends[1], ends[1] }, args) catch |err| {
+        ends[1].close(t.io);
+        return err;
+    };
+    const w = try p.procwait(pid);
+    try t.expectEqualStrings("", w.msg());
+    var buf: [32]u8 = undefined;
+    const n = try fileio.readn(t.io, ends[0], &buf);
+    try t.expectEqualStrings(if (windows) "reply\r\n" else "reply\n", buf[0..n]);
+}

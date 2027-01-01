@@ -1054,6 +1054,32 @@ supplied buffer capacity even at EOF. Use `plan9.ninep.read9pmsg` on a
 reader when you need the actual byte count. Run `sh tests/ioproc.sh`
 with `PLAN9` set to a built plan9port tree to check both implementations.
 
+Use `plan9.thread.Processes` to spawn children and collect their exit
+messages. Keep the domain and process manager at stable addresses.
+
+```zig
+var domain = plan9.thread.Domain{ .io = io };
+var children: plan9.thread.Processes = undefined;
+children.init(&domain, allocator, .by_pid);
+defer children.deinit();
+const pid = try children.threadspawn(.{ null, null, null }, &.{ "9", "pwd" });
+const reply = try children.procwait(pid);
+if (reply.msg().len != 0) return error.ChildFailed;
+```
+
+Each null inherits the corresponding standard stream. A successful spawn
+consumes each distinct file once. On failure the caller retains the files.
+Use `threadspawnd` to request a working directory. As in plan9port, a failed
+directory change leaves the child in the inherited directory.
+
+Choose `.channel` at initialization to receive `Waitmsg` values from
+`try children.threadwaitchan()` in completion order. The channel buffers four
+messages. Wait before teardown if the children must finish. Use
+`return children.threadexec(...)` to end a task after notifying a PID
+channel. A failed spawn sends the maximum `u32` value. The executable is
+always the first argument. Run `sh tests/threadspawn.sh` with `PLAN9` set
+to a built plan9port tree to compare process behavior.
+
 `plan9.Display.open(io, allocator, &.{ "9", "devdraw" }, env, "800x600", "Title")`
 starts a synchronous display connection. Pass null for the inherited
 environment. Use `loadImage`, `flush` and `unloadImage` for packed pixel
