@@ -961,8 +961,9 @@ const Editor = struct {
                 while (pos <= d.end) {
                     const m = try r.findSam(input, span(pos, d.end)) orelse break;
                     const hit = m.groups[0].?;
-                    pos = if (hit.start == hit.end) next(e.text, hit.end) else hit.end;
-                    if (hit.start == hit.end and prev == hit.end and n > 0) continue;
+                    pos = if (hit.start == hit.end) next(input, hit.end) else hit.end;
+                    // Acme looper starts y with a previous match at the range start.
+                    if (hit.start == hit.end and prev == hit.end and (n > 0 or (e.acme_edit and cmd == 'y'))) continue;
                     n += 1;
                     if (cmd == 's') {
                         if (n >= nth) {
@@ -977,7 +978,8 @@ const Editor = struct {
                     } else try e.execute(group, p.s, if (cmd == 'x') hit else span(prev, hit.start), depth + 1);
                     prev = hit.end;
                 }
-                if (cmd == 'y') try e.execute(group, p.s, span(prev, d.end), depth + 1);
+                // Acme emits the tail only on search failure, not after stepping past the end.
+                if (cmd == 'y' and (!e.acme_edit or pos <= d.end)) try e.execute(group, p.s, span(prev, d.end), depth + 1);
                 if (!e.acme_edit and cmd == 's' and n >= nth) e.substitution = d;
                 if (cmd == 's' and n < nth and !group.text_loop and !group.file_loop) return error.Substitution;
             },

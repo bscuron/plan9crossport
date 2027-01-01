@@ -8726,6 +8726,23 @@ test "Acme Edit g and v require the newline inside the addressed range for dolla
     try t.expectEqualStrings("αX\nsecond\n", w.doc.body.items);
 }
 
+test "Acme Edit empty matches advance by rune and y omits empty boundary gaps" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("");
+    try w.doc.body.appendSlice(h.a, "α🌟β");
+    try v.editCommand(w, ",x/z*/=#\n,y/z*/=#");
+    const log = h.get(h.error_window.?).?;
+    const positions = "#0\n#1\n#2\n#3\n" ++ "#0,#1\n#1,#2\n#2,#3\n";
+    try t.expectEqualStrings(positions, log.doc.body.items);
+    try v.editCommand(w, ",y/β*/=#\n,y/β/=#");
+    try t.expectEqualStrings(positions ++ "#0,#1\n#1,#2\n" ++ "#0,#2\n#3\n", log.doc.body.items);
+    try v.editCommand(w, "#1,#1y/z*/i/X/\n#1,#2y/z*/c/!/");
+    try t.expectEqualStrings("α!β", w.doc.body.items);
+}
+
 test "Acme Edit skipped conditions preserve dot and groups reset dot per member" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
