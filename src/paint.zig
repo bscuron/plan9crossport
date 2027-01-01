@@ -23,6 +23,7 @@
 const std = @import("std");
 const d = @import("draw.zig");
 const mem = @import("memdraw.zig");
+const metadata = @import("metadata.zig");
 const Image = mem.Image;
 const Io = std.Io;
 const Alloc = std.mem.Allocator;
@@ -69,6 +70,9 @@ fn flood(a: Alloc, im: Image, p: Point, ink: u32) !void {
 const Editor = struct {
     a: Alloc,
     canvas: ?Image = null,
+    filename: std.ArrayList(u8) = .empty,
+    read_error: [256]u8 = undefined,
+    read_error_len: usize = 0,
     history: std.ArrayList(?Image) = .empty,
     next_patch: u10 = 0,
     nundo: usize = 0,
@@ -99,6 +103,7 @@ const Editor = struct {
         if (e.canvas) |*im| im.deinit();
         for (e.history.items) |*item| if (item.*) |*im| im.deinit();
         e.history.deinit(e.a);
+        e.filename.deinit(e.a);
     }
     // Each drag saves only the area of each segment. As in paint.c,
     // restore up to sixteen patches per u, stopping at a stroke marker.
@@ -308,12 +313,28 @@ const Editor = struct {
             try stroke(screen, p, p, @min(b, @as(i32, @intCast((w - split) / 22))), colors[e.ink]);
         }
     }
+    fn readImage(e: *Editor, input: *Io.File.Reader) !Image {
+        var diagnostic: mem.ReadDiagnostic = .{ .display = true };
+        return mem.readWithDiagnostic(e.a, &input.interface, &diagnostic) catch |err| {
+            const reason = if (input.err) |failure| metadata.errorText(failure) else diagnostic.message(err);
+            const message = try std.fmt.bufPrint(&e.read_error, "readimage: {s}", .{reason});
+            e.read_error_len = message.len;
+            return error.ReadImage;
+        };
+    }
+    fn errorText(e: *const Editor, err: anyerror) Str {
+        if (err == error.ReadImage) return e.read_error[0..e.read_error_len];
+        return metadata.errorText(err);
+    }
     fn load(e: *Editor, io: Io, path: Str) !void {
-        const file = try Io.Dir.cwd().openFile(io, path, .{});
+        const file = Io.Dir.cwd().openFile(io, path, .{}) catch |err| return metadata.pathError(io, path, err);
         defer file.close(io);
         var buf: [8192]u8 = undefined;
         var input = file.readerStreaming(io, &buf);
-        var im = try mem.readmemimage(e.a, &input.interface);
+        // paint remembers the opened path even if readimage fails. Only
+        // a successfully decoded bitmap changes the canvas or undo stack.
+        try e.filename.replaceRange(e.a, 0, e.filename.items.len, path);
+        var im = try e.readImage(&input);
         errdefer im.deinit();
         try e.replace(im);
     }
@@ -359,7 +380,7 @@ const Editor = struct {
         if (sink) {
             var buf: [8192]u8 = undefined;
             var input = child.stdout.?.readerStreaming(io, &buf);
-            result = try mem.readmemimage(e.a, &input.interface);
+            result = try e.readImage(&input);
             _ = try input.interface.discardRemaining();
         }
         if (task) |*sender| try sender.await(io);
@@ -371,6 +392,7 @@ const Editor = struct {
             .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o660),
         });
         defer file.close(io);
+        try e.filename.replaceRange(e.a, 0, e.filename.items.len, path);
         const im = e.canvas orelse return;
         var buf: [8192]u8 = undefined;
         var output = file.writerStreaming(io, &buf);
@@ -466,9 +488,11 @@ const Entry = struct {
         return d.insetrect(d.Rect(x, y, x + w, y + h), -2);
     }
     fn label(im: Image, font: *Font, p: *Point, text: Str, ink: u32) !void {
-        var it = std.unicode.Utf8View.initUnchecked(text).iterator();
-        while (it.nextCodepoint()) |r| {
-            const g = try font.glyph(r) orelse continue;
+        // A bad channel string in a readimage error can contain arbitrary bytes.
+        var rest = text;
+        while (@import("utf.zig").decode(rest)) |r| {
+            rest = rest[r.width..];
+            const g = try font.glyph(r.value) orelse continue;
             g.render(im, p.*, im.r, ink);
             p.x += g.advance;
         }
@@ -511,16 +535,25 @@ const Entry = struct {
     }
 };
 
-pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const [:0]const u8) !u8 {
-    if (args.len > 1 or (args.len == 1 and std.mem.startsWith(u8, args[0], "-"))) return error.Usage;
+fn usage(name: Str) u8 {
+    std.debug.print("usage: {s} [ file ]\n", .{name});
+    return 1;
+}
+
+pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, argv: []const [:0]const u8) !u8 {
+    var args = argv;
+    if (args.len != 0 and args[0].len > 1 and args[0][0] == '-') {
+        if (!std.mem.eql(u8, args[0], "--")) return usage(name);
+        args = args[1..];
+    }
+    if (args.len > 1) return usage(name);
     var editor = Editor{ .a = a };
     defer editor.deinit();
-    var filename: std.ArrayList(u8) = .empty;
-    defer filename.deinit(a);
-    if (args.len == 1) {
-        try editor.load(io, args[0]);
-        try filename.appendSlice(a, args[0]);
-    }
+    if (args.len == 1) editor.load(io, args[0]) catch |err| {
+        const prefix: Str = if (err == error.ReadImage) "" else "open: ";
+        std.debug.print("{s}: {s}{s}\n", .{ name, prefix, editor.errorText(err) });
+        return 1;
+    };
     var win: @import("window.zig").Window = undefined;
     try win.openResizable(io, a, env, "paint", width, height);
     defer win.close();
@@ -572,16 +605,9 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const 
                             else => {},
                         };
                         result catch |err| {
-                            entry = .{ .anchor = editor.last, .message = switch (err) {
-                                error.FileNotFound => "No such file or directory",
-                                else => @errorName(err),
-                            } };
+                            entry = .{ .anchor = editor.last, .message = editor.errorText(err) };
                             continue;
                         };
-                        if (text[0] == 'r' or text[0] == 'w') {
-                            filename.clearRetainingCapacity();
-                            try filename.appendSlice(a, path);
-                        }
                     }
                 }
                 entry = null;
@@ -624,7 +650,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const 
                         editor.zoom = 1;
                         editor.center();
                     },
-                    else => entry = Entry.start(editor.last, key, filename.items),
+                    else => entry = Entry.start(editor.last, key, editor.filename.items),
                 }
                 dirty = true;
             },
@@ -932,4 +958,30 @@ test "changing the pressed buttons consumes the transition without extending the
     try t.expectEqual(colors[e.back], e.canvas.?.pixel(Pt(12, 5)));
     try e.undo();
     try t.expectEqual(colors[e.ink], e.canvas.?.pixel(Pt(12, 5)));
+}
+
+test "paint only replaces the canvas on successful reads and remembers the last opened file" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const raw = "         k8           0           0           4           1 ";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "good", .data = raw ++ "abcd" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "bad", .data = "compressed\n" ++ raw ++ "          2           1 " });
+    const good = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "good" });
+    defer t.allocator.free(good);
+    const bad = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "bad" });
+    defer t.allocator.free(bad);
+    var e = Editor{ .a = t.allocator };
+    defer e.deinit();
+    try e.load(t.io, good);
+    try t.expectEqualStrings(good, e.filename.items);
+    try t.expectError(error.ReadImage, e.load(t.io, bad));
+    try t.expectEqualStrings("readimage: creadimage: bad maxy 2", e.errorText(error.ReadImage));
+    try t.expectEqualStrings(bad, e.filename.items);
+    try t.expectEqualStrings("abcd", e.canvas.?.data);
+    try t.expectEqual(0, e.nundo);
+    try tmp.dir.deleteFile(t.io, "good");
+    try t.expectError(error.FileNotFound, e.load(t.io, good));
+    try t.expectEqualStrings(bad, e.filename.items);
+    try t.expectEqualStrings("abcd", e.canvas.?.data);
 }
