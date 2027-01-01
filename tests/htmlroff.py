@@ -45,6 +45,23 @@ check(".nf\nx\ty" + r"\N'9'y\N'32'z")
 check(r"xy\N!66!z")
 check(r"abc\N'88c")
 
+check("x\\N'65\n.abc\n'xyz\\(zz")
+check("x\\N'65\nunterminated")
+check("x\\N\ny\\(zz")
+check("x\\w'abc\n•'y")
+check("x\\w'abc\ny")
+check("x\\w\ny")
+check(r"x\w'\(em'y\w'\nX'z")
+check("x\\w'" + "界" * 1024 + "'y")
+check("x\\h'3m\n.ignored\n'y")
+check(r"x\0\|\^y\h!ab!z")
+check("x\\\ny\\(zz")
+
+check("\\N'65\nunterminated")
+check("\\h'3m\n'")
+check("x\n\\h'3m\n'\ny")
+check("x\n\\&\ny")
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     src = root / "doc"
