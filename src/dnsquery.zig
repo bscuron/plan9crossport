@@ -72,13 +72,7 @@ fn interact(io: Io, c: *client.Client, out: *Io.Writer) !void {
 
 fn openDns(c: *client.Client, user: Str) !void {
     try c.mount(user, "");
-    // nsopen unmounts the namespace root as soon as fsopen returns.
-    // The walked file remains available for the interactive session.
-    const root = client.File{ .client = c, .fid = c.root_fid };
-    defer root.close();
-    try c.walk("dns");
-    errdefer c.file().close();
-    try c.open(2);
+    _ = try c.openAndUnmount("dns", 2);
 }
 
 pub fn run(io: Io, a: std.mem.Allocator, user: Str, namespace: ?Str, display: ?Str, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
