@@ -144,3 +144,21 @@ with tempfile.TemporaryDirectory() as tmp:
         check("n n", f"{number}\t2.3\n\\^\t\\^\n\\^\t\\^\ne\tf", block=False)
         for spec in ("n l, ^ l", "n l, ^t l", "n l, ^d l"):
             check(spec, number + "\ta\n\tb\n\tc", block=False)
+
+    # A diversion interprets its own requests before tbl measures the
+    # cell. Paragraph macros can reset the narrower diversion line length.
+    for text in (".in 2n\none two three four", ".ti 2n\none two three four",
+                 ".ce 2\none\ntwo\nthree", "one\n.sp 2\ntwo",
+                 ".ll 8n\none two three four", ".B bold\nplain",
+                 ".hy 14\nprogramming languages and explanations",
+                 "programming languages and explanations", ".if n yes\n.if t no",
+                 ".ta 4n 8n\nA\tB\tC", ".ad r\none two\n.br\nthree four",
+                 ".ds XX world\nHello \\*(XX", ".nr XX 5\nanswer \\n(XX",
+                 ".ls 2\nfirst\n.br\nsecond", ".nf\nraw\\eshare\n.fi",
+                 "a\\%bcdefghijklmn", ".IP x\none two three four",
+                 "one\n.PP\ntwo three four five", ".HP 3\none two three four",
+                 ".TP\nlabel\none two three four", ".RS\none two three four\n.RE\nnext"):
+        check("lw(12)", text)
+    for spec in ("l l", "box; l l", "allbox; l l"):
+        check(spec, "T{\n.in 2n\none\n.sp\ntwo\nT}\tend\nx\ty", block=False)
+        check(spec, "x\tT{\n.ce 2\none\ntwo\nT}\na\tb", block=False)

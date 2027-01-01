@@ -143,10 +143,16 @@ pub const Page = struct {
     manual: Str = "Plan 9",
     body: Str = "",
     pub fn parse(a: Allocator, raw: Str, terminal: bool) !Page {
+        return parseSource(a, raw, terminal, false);
+    }
+    pub fn parseTableBlock(a: Allocator, raw: Str) !Page {
+        return parseSource(a, raw, true, true);
+    }
+    fn parseSource(a: Allocator, raw: Str, terminal: bool, block: bool) !Page {
         var page = Page{};
         var output = Io.Writer.Allocating.init(a);
         const w = &output.writer;
-        try w.writeAll(if (terminal) ".na\n.in 5n\n.nr PD 1\n" else ".hy 14\n.ps 9\n.vs 11p\n.nr PD 1\n");
+        try w.writeAll(if (block) ".na\n.nr PD 1\n" else if (terminal) ".na\n.in 5n\n.nr PD 1\n" else ".hy 14\n.ps 9\n.vs 11p\n.nr PD 1\n");
         var lines = std.mem.splitScalar(u8, raw, '\n');
         var heading = false;
         var indent: usize = 5;
@@ -185,6 +191,11 @@ pub const Page = struct {
             }
             var rest = trim(line[1..]);
             const cmd = arg(&rest);
+            // tmac.an resets LL at paragraph boundaries, even when tg.c
+            // set a narrower line length for a diverted table cell.
+            if (block and (starts(cmd, "PP") or eq(cmd, "P") or eq(cmd, "LP") or
+                eq(cmd, "IP") or eq(cmd, "HP") or eq(cmd, "TP") or eq(cmd, "RS") or eq(cmd, "RE")))
+                try w.writeAll(".br\n.ll 65n\n");
             if (eq(cmd, "TH")) {
                 const title = arg(&rest);
                 const number = arg(&rest);

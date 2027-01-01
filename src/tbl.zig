@@ -176,9 +176,11 @@ const Diagnostic = struct {
     message: Str = "",
 };
 
+const Manual = struct { io: Io, root: Str };
+
 const Table = struct {
     diagnostic: ?*Diagnostic = null,
-    terminal_output: bool = false,
+    manual: ?Manual = null,
     fill: bool = true,
     line_length: usize = 65,
     spec_count: usize = 0,
@@ -241,7 +243,7 @@ const Table = struct {
             if (eq(name, "delim")) t.delim = arg;
             if (eq(name, "linesize")) {
                 t.linesize = arg;
-                if (!t.terminal_output) try t.out.print(".nr 33 {s}\n", .{arg});
+                if (t.manual == null) try t.out.print(".nr 33 {s}\n", .{arg});
             }
         }
         return t.fail("Illegal option");
@@ -280,7 +282,7 @@ const Table = struct {
                     if (cols.items.len == 0) return t.fail("first column can not be S-type");
                     const prev = &cols.items[cols.items.len - 1];
                     if (any("na", prev.kind)) {
-                        if (!t.terminal_output) try t.out.print(".tm warning: can't span {c}-type cols, changed to {c}\n", .{ prev.kind, if (prev.kind == 'n') @as(u8, 'c') else 'l' });
+                        if (t.manual == null) try t.out.print(".tm warning: can't span {c}-type cols, changed to {c}\n", .{ prev.kind, if (prev.kind == 'n') @as(u8, 'c') else 'l' });
                         prev.kind = if (prev.kind == 'n') 'c' else 'l';
                     }
                 }
@@ -424,7 +426,7 @@ const Table = struct {
                 cell.block = diversions[t.blocks];
                 t.blocks += 1;
                 if (t.diagnostic) |d| d.line = line.* + 1;
-                if (!t.terminal_output) {
+                if (t.manual == null) {
                     var span: usize = 1;
                     while (i + span < formats.len and formats[i + span].kind == 's') span += 1;
                     try t.startCapture(cell.*, i, span);
@@ -439,9 +441,9 @@ const Table = struct {
                         parts = std.mem.splitScalar(u8, if (body.len > 2) body[3..] else "", t.tab);
                         break;
                     }
-                    if (!t.terminal_output) try t.out.print("{s}\n", .{body});
+                    if (t.manual == null) try t.out.print("{s}\n", .{body});
                 } else return error.UnclosedBlock;
-                if (!t.terminal_output) try t.endCapture(cell.*);
+                if (t.manual == null) try t.endCapture(cell.*);
                 continue;
             }
             if (f.kind == 'n' or f.kind == 'a') {
@@ -513,62 +515,11 @@ const Table = struct {
 
     // In tg.c the diversion restores the surrounding fill mode and
     // uses the larger of its line length and the ordinary column width.
-    fn refill(t: *Table, text: Str, limit: usize) !Str {
-        const width = @import("manmacros.zig").terminalWidth;
-        var output = Io.Writer.Allocating.init(t.a);
-        const out = &output.writer;
-        var lines = std.mem.splitScalar(u8, text, '\n');
-        var fill = t.fill;
-        var pos: usize = 0;
-        var gap: usize = 0;
-        while (lines.next()) |line| {
-            if (line.len == 0 and lines.index == null) break;
-            if (starts(line, ".\\\"")) continue;
-            const request = eq(line, ".br") or eq(line, ".nf") or eq(line, ".fi");
-            if (request or line.len == 0 or line[0] == ' ') {
-                if (pos != 0) try out.writeByte('\n');
-                pos = 0;
-                if (request) {
-                    if (!eq(line, ".br")) fill = eq(line, ".fi");
-                    continue;
-                }
-            }
-            if (!fill or line.len == 0) {
-                try out.print("{s}\n", .{line});
-                continue;
-            }
-            var i: usize = 0;
-            while (i < line.len) {
-                const spaces = i;
-                while (i < line.len and line[i] == ' ') i += 1;
-                if (i == line.len) break;
-                if (i != 0) gap = i - spaces;
-                const begin = i;
-                while (i < line.len and line[i] != ' ') : (i += 1) {
-                    if (line[i] == '\\' and i + 1 < line.len) i += 1;
-                }
-                const word = line[begin..i];
-                const n = width(word);
-                if (pos != 0 and pos + gap + n > limit) {
-                    try out.writeByte('\n');
-                    gap = 0;
-                    pos = 0;
-                }
-                if (pos != 0 or begin != 0) {
-                    try out.splatByteAll(' ', gap);
-                    pos += gap;
-                }
-                try out.writeAll(word);
-                pos += n;
-                gap = if (any(".!?", word[word.len - 1])) 2 else 1;
-            }
-        }
-        if (pos != 0) try out.writeByte('\n');
-        return output.written();
-    }
-
     fn fillBlocks(t: *Table) !void {
         const width = @import("manmacros.zig").terminalWidth;
+        const manual = t.manual.?;
+        var scratch = std.heap.ArenaAllocator.init(t.a);
+        defer scratch.deinit();
         for (t.cols, 0..) |col, i| {
             var minimum: usize = 0;
             for (t.rows.items) |row| {
@@ -587,7 +538,10 @@ const Table = struct {
                 const automatic = (t.line_length * (last - i + 1) + t.cols.len / 2) / (t.cols.len + 1);
                 const specified = std.fmt.parseInt(u16, col.minimum, 10) catch automatic;
                 const limit = @max(minimum, specified) -| @as(usize, if (cell.fmt.kind == 'a') 2 else 0);
-                cell.text = try t.refill(cell.text, limit);
+                defer _ = scratch.reset(.retain_capacity);
+                const rendered = try @import("troff.zig").formatTableBlock(manual.io, scratch.allocator(), manual.root, cell.text, limit, t.fill);
+                // Protect literal backslashes from the surrounding manual pass.
+                cell.text = try std.mem.replaceOwned(u8, t.a, rendered, "\\", "\\e");
             }
         }
     }
@@ -1464,20 +1418,20 @@ pub fn process(a: Allocator, input: Str, file: Str, out: *Io.Writer) !void {
     return format(a, input, file, out, .{});
 }
 
-pub fn terminalManual(a: Allocator, input: Str) !Str {
+pub fn terminalManual(io: Io, a: Allocator, root: Str, input: Str) !Str {
     if (std.mem.find(u8, input, ".TS") == null) return input;
     var buffer = Io.Writer.Allocating.init(a);
-    try format(a, input, "-", &buffer.writer, .{ .terminal = true });
+    try format(a, input, "-", &buffer.writer, .{ .manual = .{ .io = io, .root = root } });
     return buffer.written();
 }
 const Config = struct {
-    terminal: bool = false,
+    manual: ?Manual = null,
     whole_lines: bool = false,
     diagnostic: ?*Diagnostic = null,
 };
 
 fn format(a: Allocator, input: Str, file: Str, out: *Io.Writer, config: Config) !void {
-    const terminal = config.terminal;
+    const terminal = config.manual != null;
     var lines = std.mem.splitScalar(u8, input, '\n');
     var line: usize = 0;
     var fill = true;
@@ -1500,7 +1454,7 @@ fn format(a: Allocator, input: Str, file: Str, out: *Io.Writer, config: Config) 
             .a = a,
             .out = out,
             .whole_lines = config.whole_lines,
-            .terminal_output = terminal,
+            .manual = config.manual,
             .diagnostic = config.diagnostic,
             .fill = fill,
             .line_length = line_length,
@@ -1596,32 +1550,32 @@ test "table formatting, numeric fields and missing terminator" {
 test "terminal spans reserve width before following fields" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const result = try terminalManual(arena.allocator(), ".TS\nc s l, l l l.\nlongheading\tend\na\tb\tc\n.TE\n");
+    const result = try terminalManual(std.testing.io, arena.allocator(), "", ".TS\nc s l, l l l.\nlongheading\tend\na\tb\tc\n.TE\n");
     try std.testing.expectEqualStrings(".nf\n\\&longheading   end\n\\&a   b         c\n.fi\n", result);
-    try std.testing.expectError(error.BadFormat, terminalManual(arena.allocator(), ".TS\ns l.\nabc\n.TE\n"));
+    try std.testing.expectError(error.BadFormat, terminalManual(std.testing.io, arena.allocator(), "", ".TS\ns l.\nabc\n.TE\n"));
 }
 
 test "terminal text blocks preserve column positions on continuation lines" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const result = try terminalManual(a, ".TS\ntab(:);l l r.\nT{\nx\n.br\nyy\nT}:T{\nfoo\n.br\nz\nT}:123\n.TE\n");
+    const result = try terminalManual(std.testing.io, a, "", ".TS\ntab(:);l l r.\nT{\nx\n.br\nyy\nT}:T{\nfoo\n.br\nz\nT}:123\n.TE\n");
     try std.testing.expectEqualStrings(".nf\n\\&           123\n.sp -1\n\\&x\n\\&yy\n.sp -2\n\\&     foo\n\\&     z\n.fi\n", result);
-    try std.testing.expectError(error.UnclosedBlock, terminalManual(a, ".TS\nl.\nT{\nabc\n.TE\n"));
+    try std.testing.expectError(error.UnclosedBlock, terminalManual(std.testing.io, a, "", ".TS\nl.\nT{\nabc\n.TE\n"));
 }
 
 test "center vertically spanned terminal fields" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try std.testing.expectEqualStrings(".nf\n\\&    B\n\\&    C\n\\&\n.sp -1\n\\&A\n\\&    D\n.fi\n", try terminalManual(a, ".TS\nl l, ^ l.\nA\tB\n\tC\n\tD\n.TE\n"));
-    try std.testing.expectError(error.BadFormat, terminalManual(a, ".TS\n^ l.\n\tbad\n.TE\n"));
+    try std.testing.expectEqualStrings(".nf\n\\&    B\n\\&    C\n\\&\n.sp -1\n\\&A\n\\&    D\n.fi\n", try terminalManual(std.testing.io, a, "", ".TS\nl l, ^ l.\nA\tB\n\tC\n\tD\n.TE\n"));
+    try std.testing.expectError(error.BadFormat, terminalManual(std.testing.io, a, "", ".TS\n^ l.\n\tbad\n.TE\n"));
 }
 
 test "zero-width numeric headings do not shift later terminal columns" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const result = try terminalManual(arena.allocator(), ".TS\nnz l, l l.\n123456.7\tend\nx\ty\n.TE\n");
+    const result = try terminalManual(std.testing.io, arena.allocator(), "", ".TS\nnz l, l l.\n123456.7\tend\nx\ty\n.TE\n");
     try std.testing.expectEqualStrings(".nf\n\\&123456.7end\n\\&x   y\n.fi\n", result);
 }
 
@@ -1629,15 +1583,15 @@ test "terminal block refilling respects widths and wider ordinary cells" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const narrow = try terminalManual(a, ".TS\nlw(8) l.\nT{\none two\nthree four\nT}\tend\n.TE\n");
+    const narrow = try terminalManual(std.testing.io, a, "", ".TS\nlw(8) l.\nT{\none two\nthree four\nT}\tend\n.TE\n");
     try std.testing.expectEqualStrings(".nf\n\\&           end\n.sp -1\n\\&one two\n\\&three\n\\&four\n.fi\n", narrow);
-    const wide = try terminalManual(a, ".TS\nlw(8).\nlongest cell\nT{\none two\nthree four\nT}\n.TE\n");
+    const wide = try terminalManual(std.testing.io, a, "", ".TS\nlw(8).\nlongest cell\nT{\none two\nthree four\nT}\n.TE\n");
     try std.testing.expectEqualStrings(".nf\n\\&longest cell\n\\&\n.rs\n.sp\n.sp -1\n\\&one two\n\\&three four\n.fi\n", wide);
 }
 
 test "terminal spanning block centers from the saved row after ordinary fields" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const result = try terminalManual(arena.allocator(), ".TS\nl l.\nT{\nX\nT}\ta\n\\^\tb\n\\^\tc\n.TE\n");
+    const result = try terminalManual(std.testing.io, arena.allocator(), "", ".TS\nl l.\nT{\nX\nT}\ta\n\\^\tb\n\\^\tc\n.TE\n");
     try std.testing.expectEqualStrings(".nf\n\\&    a\n\\&    b\n\\&    c\n.sp -1\n.sp -2\n.sp 1\n\\&X\n.sp 1\n.fi\n", result);
 }
