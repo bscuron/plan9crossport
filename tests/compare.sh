@@ -11,7 +11,13 @@ compare() {
     shift
     expected=0
     actual=0
-    "$ref/$cmd" "$@" < "$tmp/input" > "$tmp/ref" 2>"$tmp/referr" || expected=$?
+    if [ "$cmd" = tar ]; then
+        # tar includes argv[0] in diagnostics. Invoke both versions as tar.
+        test -x "$ref/tar"
+        PATH="$ref:$PATH" tar "$@" < "$tmp/input" > "$tmp/ref" 2>"$tmp/referr" || expected=$?
+    else
+        "$ref/$cmd" "$@" < "$tmp/input" > "$tmp/ref" 2>"$tmp/referr" || expected=$?
+    fi
     "$nine" "$cmd" "$@" < "$tmp/input" > "$tmp/got" 2>"$tmp/err" || actual=$?
     test "$expected" = "$actual" || { echo "$cmd status $actual, expected $expected" >&2; exit 1; }
     cmp "$tmp/ref" "$tmp/got" || { echo "failed $cmd $*" >&2; exit 1; }
@@ -223,6 +229,17 @@ for payload in '\003' '\007' '\001\003\000\374\377ab' '\003\002\000'; do
     compare gunzip -c "$tmp/created"
 done
 rm "$tmp/created"
+compare tar t
+compare tar tf "$tmp/input"
+dd if=/dev/zero of="$tmp/created" bs=512 count=1 2>/dev/null
+compare tar tf "$tmp/created"
+printf 'bad' | dd of="$tmp/created" conv=notrunc 2>/dev/null
+compare tar tf "$tmp/created"
+longname="$tmp/$(printf '%0101d' 1)"
+printf data > "$longname"
+compare tar cv "$longname" "$tmp/input"
+compare tar cvP "$longname" "$tmp/input"
+rm "$longname"
 "$ref/tar" cf "$tmp/created" ./src//main.zig README.md
 compare tar tf "$tmp/created" src/main.zig
 compare tar tf "$tmp/created" ./src
