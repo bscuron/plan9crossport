@@ -5,9 +5,11 @@ const meta = @import("metadata.zig");
 const Str = []const u8;
 const Args = []const [:0]const u8;
 const Header = [512]u8;
+const default_record_size = 20 * @sizeOf(Header);
 const NameBuffer = [4096]u8;
 const Options = struct {
     verb: u8 = 0,
+    record_size: usize = default_record_size,
     archive: ?Str = null,
     files: Args = &.{},
     verbose: bool = false,
@@ -308,7 +310,8 @@ const Archive = struct {
     fn finish(a: *Archive) !void {
         for (a.opts.files) |path| try a.add(path, 0);
         const len = a.bytes + 1024;
-        try a.out.splatByteAll(0, @intCast(1024 + (10240 - len % 10240) % 10240));
+        const record = a.opts.record_size;
+        try a.out.splatByteAll(0, @intCast(1024 + (record - len % record) % record));
     }
 };
 
@@ -318,31 +321,71 @@ fn endOfArchive(h: *const Header) bool {
     return h[0] == 0 and (h[345] == 0 or !std.mem.eql(u8, h[257..263], "ustar\x00"));
 }
 
-fn appendOffset(io: Io, file: Io.File) !u64 {
-    var pos: u64 = 0;
-    var h: Header = undefined;
-    const end = (try file.stat(io)).size;
-    while (true) {
-        const n = try file.readPositionalAll(io, &h, pos);
-        if (n == 0 or (n == 512 and endOfArchive(&h))) return pos;
-        if (n != 512 or checksum(&h) != try octal(h[148..156])) return error.BadHeader;
-        const size = if (hasPayload(&h)) try memberLength(&h) else 0;
-        const remaining = end -| (pos + 512);
-        if (size > remaining or padding(size) > remaining - size) return error.BadHeader;
-        pos += 512 + size + padding(size);
-    }
+fn report(comptime fmt: Str, args: anytype) error{Reported} {
+    std.debug.print("tar: " ++ fmt ++ "\n", args);
+    return error.Reported;
 }
 
-fn create(io: Io, alloc: std.mem.Allocator, opts: Options, out: *Io.Writer) !void {
+fn firstRecord(n: usize) !void {
+    if (n == 0) return report("error reading archive: {s}", .{switch (@import("builtin").os.tag) {
+        .openbsd, .netbsd, .freebsd, .macos => "Undefined error: 0",
+        else => "Success",
+    }});
+    if (n % 512 != 0) return report("archive block size ({d}) error", .{n});
+    if (n != default_record_size) std.debug.print("tar: blocking = {d}\n", .{n / 512});
+}
+
+fn badChecksum(h: *const Header) error{Reported} {
+    return report("bad archive header checksum: name {s}... {d} {d}", .{ std.mem.sliceTo(h[0..64], 0), checksum(h), octal(h[148..156]) catch 0 });
+}
+
+fn appendOffset(io: Io, file: Io.File, end: u64) !u64 {
+    var pos: u64 = 0;
+    var h: Header = undefined;
+    const last_record = end - end % default_record_size;
+    // Only a short record after the first gets zero-padded, and only
+    // through its own boundary. Never seek past it on a bogus member size.
+    const limit = if (last_record != 0 and last_record != end) last_record + default_record_size else end;
+    while (pos < limit) {
+        if (pos >= last_record and end % 512 != 0) return report("partial block read from archive", .{});
+        if (pos >= end) return pos;
+        const n = try file.readPositionalAll(io, &h, pos);
+        if (n != 512) return error.BadHeader;
+        if (endOfArchive(&h)) return pos;
+        if (checksum(&h) != (octal(h[148..156]) catch 0)) return badChecksum(&h);
+        const size = if (hasPayload(&h)) try memberLength(&h) else 0;
+        if (size >= limit - pos - 512) return error.BadHeader;
+        pos += 512 + size + padding(size);
+    }
+    return error.BadHeader;
+}
+
+fn openArchive(io: Io, path: Str, verb: u8) !Io.File {
     const cwd = Io.Dir.cwd();
-    const file = if (opts.archive) |path| (if (opts.verb == 'c') try cwd.createFile(io, path, .{}) else try cwd.openFile(io, path, .{ .mode = .read_write })) else null;
+    const file = switch (verb) {
+        'c' => cwd.createFile(io, path, .{}),
+        'r' => cwd.openFile(io, path, .{ .mode = .read_write }),
+        else => cwd.openFile(io, path, .{}),
+    };
+    return file catch |err| report("can't open archive {s}: {s}", .{ path, meta.errorText(meta.pathError(io, path, err)) });
+}
+
+fn create(io: Io, alloc: std.mem.Allocator, options_in: Options, out: *Io.Writer) !void {
+    var opts = options_in;
+    const file = if (opts.archive) |path| try openArchive(io, path, opts.verb) else null;
     defer if (file) |f| f.close(io);
     var buf: [8192]u8 = undefined;
     var fw: Io.File.Writer = undefined;
     var pos: u64 = 0;
     if (file) |f| {
         if (opts.verb == 'r') {
-            pos = try appendOffset(io, f);
+            const end = (try f.stat(io)).size;
+            opts.record_size = @intCast(@min(default_record_size, end));
+            try firstRecord(opts.record_size);
+            pos = appendOffset(io, f, end) catch |err| switch (err) {
+                error.BadHeader => return report("unexpected EOF reading archive", .{}),
+                else => return err,
+            };
             try io.vtable.fileSeekTo(io.userdata, f, pos);
         }
         fw = f.writerStreaming(io, &buf);
@@ -413,16 +456,16 @@ fn detail(io: Io, out: *Io.Writer, opts: Options, file: std.tar.Iterator.File, m
 }
 
 fn read(io: Io, alloc: std.mem.Allocator, opts: Options, out: *Io.Writer) !void {
-    const input = if (opts.archive) |path| try Io.Dir.cwd().openFile(io, path, .{}) else Io.File.stdin();
+    const input = if (opts.archive) |path| try openArchive(io, path, opts.verb) else Io.File.stdin();
     defer if (opts.archive != null) input.close(io);
     var buf: [8192]u8 = undefined;
-    var fr = input.readerStreaming(io, &buf);
     const kind = codec(opts);
+    var fr = input.readerStreaming(io, if (kind == .plain) &.{} else &buf);
     if (kind == .bzip2 or kind == .compress) {
         var pipe: Pipe = undefined;
         pipe.init(io);
         var worker = try io.concurrent(Pipe.decode, .{ &pipe, kind, &fr.interface });
-        const result = readStream(io, opts, out, &pipe.reader);
+        const result = readStream(io, opts, out, &pipe.reader, false);
         pipe.close();
         const decoded = worker.await(io);
         try result;
@@ -437,7 +480,8 @@ fn read(io: Io, alloc: std.mem.Allocator, opts: Options, out: *Io.Writer) !void 
     var hashbuf: [8192]u8 = undefined;
     var checked = decoder.reader.hashed(flate.Container.Hasher.init(.gzip), &hashbuf);
     const reader = if (zip) &checked.reader else &fr.interface;
-    try readStream(io, opts, out, reader);
+    const seekable = !zip and (if (input.stat(io)) |info| info.kind == .file else |_| false);
+    try readStream(io, opts, out, reader, seekable);
     if (zip) {
         const trailer = decoder.container_metadata.gzip;
         if (trailer.crc != checked.hasher.gzip.crc.final() or trailer.count != checked.hasher.gzip.count) return error.BadChecksum;
@@ -453,7 +497,10 @@ const Records = struct {
     first: bool = true,
     padded: bool = false,
     failed: bool = false,
-    data: [10240]u8 = undefined,
+    single_read: bool,
+    seekable: bool,
+    record_size: usize = default_record_size,
+    data: [default_record_size]u8 = undefined,
     rest: Str = "",
     offset: u64 = 0,
     next_header: u64 = 0,
@@ -474,25 +521,30 @@ const Records = struct {
                 if (r.offset < r.next_header) return r.fail("unexpected EOF on archive extracting {s}", .{r.member});
                 return r.fail("unexpected EOF instead of archive header", .{});
             }
-            const n = try r.input.readSliceShort(&r.data);
+            const n = if (r.first and r.single_read) blk: {
+                var vec = [_][]u8{&r.data};
+                break :blk r.input.readVec(&vec) catch |err| switch (err) {
+                    error.EndOfStream => 0,
+                    else => return err,
+                };
+            } else try r.input.readSliceShort(r.data[0..r.record_size]);
             // A seekable skip over a full record only encounters EOF on the
             // subsequent read, even if the skipped record was truncated.
-            if (n < r.data.len and r.skipping and r.next_header -| r.offset >= r.data.len)
+            if (n < r.record_size and r.skipping and r.next_header -| r.offset >= r.record_size)
                 return r.fail("unexpected EOF reading archive", .{});
             if (r.first and r.named) {
-                if (n == 0) return r.fail("error reading archive: {s}", .{switch (@import("builtin").os.tag) {
-                    .openbsd, .netbsd, .freebsd, .macos => "Undefined error: 0",
-                    else => "Success",
-                }});
-                if (n % 512 != 0) return r.fail("archive block size ({d}) error", .{n});
-                if (n != r.data.len) std.debug.print("tar: blocking = {d}\n", .{n / 512});
+                firstRecord(n) catch {
+                    r.failed = true;
+                    return error.ReadFailed;
+                };
+                r.record_size = n;
                 r.rest = r.data[0..n];
             } else {
                 if (n == 0) return r.fail("unexpected EOF reading archive", .{});
                 if (n % 512 != 0) return r.fail("partial block read from archive", .{});
-                r.padded = n != r.data.len;
-                @memset(r.data[n..], 0);
-                r.rest = &r.data;
+                r.padded = n != r.record_size;
+                @memset(r.data[n..r.record_size], 0);
+                r.rest = r.data[0..r.record_size];
             }
             r.first = false;
             r.offset += r.rest.len;
@@ -504,8 +556,8 @@ const Records = struct {
     }
 };
 
-fn readStream(io: Io, opts: Options, out: *Io.Writer, reader: *Io.Reader) !void {
-    var records = Records{ .input = reader, .named = opts.archive != null };
+fn readStream(io: Io, opts: Options, out: *Io.Writer, reader: *Io.Reader, seekable: bool) !void {
+    var records = Records{ .input = reader, .named = opts.archive != null, .single_read = opts.archive != null and codec(opts) == .plain, .seekable = seekable };
     var buffer: [512]u8 = undefined;
     records.reader.buffer = &buffer;
     readRecords(io, opts, out, &records) catch |err| {
@@ -526,8 +578,7 @@ fn readRecords(io: Io, opts: Options, out: *Io.Writer, records: *Records) !void 
             const actual = checksum(h);
             const stored = octal(h[148..156]) catch 0;
             if (actual == stored) return err;
-            std.debug.print("tar: bad archive header checksum: name {s}... {d} {d}\n", .{ std.mem.sliceTo(h[0..64], 0), actual, stored });
-            return error.Reported;
+            return badChecksum(h);
         },
         else => return err,
     }) |file| {
@@ -535,7 +586,7 @@ fn readRecords(io: Io, opts: Options, out: *Io.Writer, records: *Records) !void 
         records.member = file.name;
         const pos = records.offset - records.rest.len - records.reader.bufferedLen();
         records.next_header = pos +| it.unread_file_bytes +| it.padding;
-        records.skipping = records.named and codec(opts) == .plain and (!wanted or opts.verb == 't');
+        records.skipping = records.seekable and (!wanted or opts.verb == 't');
         if (!wanted) continue;
         const mtime: u32 = @truncate(octal(it.header_buffer[136..148]) catch 0);
         if (opts.verb == 'x') {
@@ -555,7 +606,8 @@ pub fn run(io: Io, alloc: std.mem.Allocator, zone: ?Str, args: Args, out: *Io.Wr
         return 1;
     };
     opts.zone = zone;
-    if (opts.verb == 'c' or opts.verb == 'r') try create(io, alloc, opts, out) else read(io, alloc, opts, out) catch |err| {
+    const result = if (opts.verb == 'c' or opts.verb == 'r') create(io, alloc, opts, out) else read(io, alloc, opts, out);
+    result catch |err| {
         if (err == error.Reported) return 1;
         return err;
     };
@@ -621,7 +673,7 @@ test "tar keeps Plan 9 binary sizes separate from GNU sizes and tracks padding" 
     try t.expectEqual(info.size, it.unread_file_bytes);
     // Appending to an incomplete member must not create a huge hole.
     try file.writePositionalAll(t.io, &h, 0);
-    try t.expectError(error.BadHeader, appendOffset(t.io, file));
+    try t.expectError(error.BadHeader, appendOffset(t.io, file, (try file.stat(t.io)).size));
     @memcpy(h[100..108], "0000644\x00");
     const gnu: u64 = (1 << 42) + 32;
     std.mem.writeInt(u64, h[128..136], gnu, .big);
@@ -665,7 +717,7 @@ test "tar preserves nominal sizes of special entries without skipping the next h
     }
     try t.expect((try nextFile(&it)) == null);
     try file.writePositionalAll(t.io, &archive, 0);
-    try t.expectEqual(512 * kinds.len, try appendOffset(t.io, file));
+    try t.expectEqual(512 * kinds.len, try appendOffset(t.io, file, (try file.stat(t.io)).size));
 }
 
 test "tar splits at the last slash that fits both ustar fields" {
@@ -696,6 +748,44 @@ test "tar pads a short block-aligned record on standard input" {
     var in = Io.Reader.fixed(&data);
     var buf: [32]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
-    try readStream(t.io, .{ .verb = 't' }, &out, &in);
+    try readStream(t.io, .{ .verb = 't' }, &out, &in, false);
     try t.expectEqualStrings("item\n", out.buffered());
+}
+
+test "tar honors the first short read from a named stream" {
+    const t = std.testing;
+    const Source = struct {
+        reads: usize = 0,
+        input: Io.Reader = .{ .vtable = &.{ .stream = stream }, .buffer = &.{}, .seek = 0, .end = 0 },
+
+        fn stream(reader: *Io.Reader, writer: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+            const self: *@This() = @fieldParentPtr("input", reader);
+            self.reads += 1;
+            if (self.reads > 2) return error.EndOfStream;
+            const n = limit.minInt(512);
+            try writer.splatByteAll(0, n);
+            return n;
+        }
+    };
+    var source: Source = .{};
+    var out = Io.Writer.fixed(&.{});
+    try readStream(t.io, .{ .verb = 't', .archive = "fifo" }, &out, &source.input, false);
+    try t.expectEqual(1, source.reads);
+}
+
+test "tar append pads only a short final record after a full one" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "short", .{ .read = true });
+    defer file.close(t.io);
+    var h: Header = @splat(0);
+    fill(&h, "member");
+    fill(h[124..136], "00000024000");
+    _ = try std.fmt.bufPrint(h[148..156], "{o:>6}", .{checksum(&h)});
+    try file.writePositionalAll(t.io, &h, 0);
+    try file.setLength(t.io, default_record_size);
+    try t.expectError(error.BadHeader, appendOffset(t.io, file, default_record_size));
+    try file.setLength(t.io, default_record_size + 512);
+    try t.expectEqual(default_record_size + 512, try appendOffset(t.io, file, default_record_size + 512));
 }
