@@ -1,20 +1,45 @@
 const std = @import("std");
-pub const Address = [16]u8;
+pub const IPaddrlen = 16;
+pub const IPv4addrlen = 4;
+pub const IPv4off = IPaddrlen - IPv4addrlen;
+pub const IPllen = 4;
+pub const Address = [IPaddrlen]u8;
 const Str = []const u8;
-const v4prefix = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255 };
+pub const v4prefix: Address = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0 };
+
+pub fn ipcmp(a: Address, b: Address) i32 {
+    for (a, b) |x, y| if (x != y) return @as(i32, x) - y;
+    return 0;
+}
+pub fn ipmove(dst: *Address, src: Address) *Address {
+    dst.* = src;
+    return dst;
+}
+pub fn CLASS(addr: *const [IPv4addrlen]u8) u2 {
+    return @intCast(addr[0] >> 6);
+}
+
 pub fn isv4(ip: Address) bool {
-    return std.mem.eql(u8, ip[0..12], &v4prefix);
+    return std.mem.eql(u8, ip[0..IPv4off], v4prefix[0..IPv4off]);
 }
 /// Callers validating access rules and file names require a complete address.
 pub fn parseipStrict(text: Str) !Address {
     return switch (try std.Io.net.IpAddress.parse(text, 0)) {
-        .ip4 => |v| v4prefix ++ v.bytes,
+        .ip4 => |v| v4tov6(v.bytes),
         .ip6 => |v| v.bytes,
     };
 }
 /// Plan 9 consumes up to eight hexadecimal words. A dotted suffix
 /// switches to base-zero IPv4 octets, as does a lone numeric word.
 pub fn parseip(text: Str) !Address {
+    var result: Address = undefined;
+    _ = try parseipInto(&result, text);
+    return result;
+}
+
+/// C parseip returns the IPv4 word or 6 for colon syntax, even when the
+/// colon form produced an IPv4-mapped address.
+pub fn parseipInto(dst: *Address, text: Str) !u32 {
     var result: Address = @splat(0);
     var rest = std.mem.sliceTo(text, 0);
     var i: usize = 0;
@@ -46,15 +71,19 @@ pub fn parseip(text: Str) !Address {
         @memset(result[gap..end], 0);
     }
     if (v4) @memset(result[10..12], 255);
-    return result;
+    dst.* = result;
+    return if (v4) nhgetl(result[IPv4off..]) else 6;
 }
 
+const classbits = [4]u8{ 104, 104, 112, 120 };
+pub const classmask = blk: {
+    var values: [4]Address = undefined;
+    for (&values, classbits) |*value, bits| value.* = mask(bits);
+    break :blk values;
+};
+
 pub fn defmask(ip: Address) u8 {
-    return switch (ip[12] >> 6) {
-        0, 1 => 104,
-        2 => 112,
-        else => 120,
-    };
+    return classbits[CLASS(ip[IPv4off..])];
 }
 pub fn mask(bits: u8) Address {
     var m: Address = @splat(0);
@@ -68,13 +97,22 @@ pub fn parseipmaskStrict(s: Str) !Address {
     return m;
 }
 pub fn parseipmask(s: Str) !Address {
+    var result: Address = undefined;
+    _ = try parseipmaskInto(&result, s);
+    return result;
+}
+
+/// A /prefix returns its low 32 bits. Literal masks retain parseip's
+/// original return value before the IPv4 prefix is filled with ones.
+pub fn parseipmaskInto(dst: *Address, s: Str) !u32 {
     if (std.mem.startsWith(u8, s, "/")) {
         const bits = @import("strtol.zig").atoi(s[1..]);
-        return mask(@intCast(std.math.clamp(bits, 0, 128)));
+        dst.* = mask(@intCast(std.math.clamp(bits, 0, 128)));
+        return nhgetl(dst[IPv4off..]);
     }
-    var m = try parseip(s);
-    if (isv4(m)) @memset(m[0..12], 255);
-    return m;
+    const value = try parseipInto(dst, s);
+    if (isv4(dst.*)) @memset(dst[0..IPv4off], 255);
+    return value;
 }
 pub fn maskip(ip: Address, m: Address) Address {
     var net: Address = undefined;
@@ -156,7 +194,7 @@ pub fn eipfmt(out: *std.Io.Writer, spec: fmt.Spec, args: *[]const fmt.Arg) !void
             }
             break :blk w.buffered();
         },
-        'V' => if (data.len >= 4) formatAddress(&buf, v4prefix ++ data[0..4].*) else return error.InvalidArgument,
+        'V' => if (data.len >= 4) formatAddress(&buf, v4tov6(data[0..4].*)) else return error.InvalidArgument,
         'i' => blk: {
             const size = @sizeOf(c_ulong);
             if (data.len < 4 * size) return error.InvalidArgument;
@@ -241,7 +279,7 @@ pub const IPv4allsys = v4tov6(.{ 224, 0, 0, 1 });
 pub const IPv4allrouter = v4tov6(.{ 224, 0, 0, 2 });
 
 pub fn v4tov6(v4: [4]u8) Address {
-    return v4prefix ++ v4;
+    return v4prefix[0..IPv4off].* ++ v4;
 }
 pub fn v6tov4(addr: Address) ![4]u8 {
     if (isv4(addr) or std.mem.eql(u8, &addr, &IPnoaddr)) return addr[12..16].*;
@@ -253,6 +291,7 @@ pub fn equivip(a: [4]u8, b: [4]u8) bool {
 
 const interfaces = @import("ipifc.zig");
 pub const Ipifc = interfaces.Ipifc;
+pub const Ipv6rp = interfaces.Ipv6rp;
 pub const Iplifc = interfaces.Iplifc;
 pub const readipifc = interfaces.readipifc;
 pub const freeipifc = interfaces.freeipifc;

@@ -14,14 +14,32 @@ pub const Iplifc = struct {
     validlt: u32 = 0,
 };
 
+pub const Ipv6rp = struct {
+    mflag: i32 = 0,
+    oflag: i32 = 0,
+    maxraint: i32 = 0,
+    minraint: i32 = 0,
+    linkmtu: u32 = 0,
+    reachtime: i32 = 0,
+    rxmitra: i32 = 0,
+    ttl: i32 = 0,
+    routerlt: i32 = 0,
+};
+
 pub const Ipifc = struct {
     next: ?*Ipifc = null,
     lifc: ?*Iplifc = null,
     index: u32,
     dev: [63:0]u8 = @splat(0),
     ether: [6]u8 = @splat(0),
+    sendra6: u8 = 0,
+    recvra6: u8 = 0,
     mtu: u32 = 0,
-    rp: struct { linkmtu: u32 = 0 } = .{},
+    pktin: c_ulong = 0,
+    pktout: c_ulong = 0,
+    errin: c_ulong = 0,
+    errout: c_ulong = 0,
+    rp: Ipv6rp = .{},
 
     fn add(ifc: *Ipifc, a: Alloc, address: Address, mask: Address) !*Iplifc {
         var tail = &ifc.lifc;
@@ -430,6 +448,9 @@ test "Linux netlink dumps preserve address ordering, peer address and cache life
     const ifc = list.head.?;
     try t.expectEqualStrings("e0", std.mem.sliceTo(&ifc.dev, 0));
     try t.expectEqual(1500, ifc.mtu);
+    try t.expectEqual(Ipv6rp{ .linkmtu = 1500 }, ifc.rp);
+    try t.expectEqual(0, ifc.sendra6 | ifc.recvra6);
+    try t.expectEqual(0, ifc.pktin | ifc.pktout | ifc.errin | ifc.errout);
     try t.expectEqual(first.ether[0..6].*, ifc.ether);
 
     const Reply = extern struct {
