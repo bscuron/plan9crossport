@@ -312,7 +312,7 @@ def exercise(manager, kind=None):
                 e = launch(1, "Term", redirect=True)
                 sweep(0, e)
                 return
-            if kind in ("App", "Term", "PlacedTerm", "IconTerm", "TinyTerm", "GridTerm", "ChordTerm", "AbortTerm"):
+            if kind in ("App", "Term", "PlacedTerm", "IconTerm", "LineTerm", "TinyTerm", "GridTerm", "ChordTerm", "AbortTerm"):
                 rio = run(manager, "-term", f"exec ./probe {kind} 245 150 >started")
                 time.sleep(.8)
                 s.click(3, 600, 250)
@@ -339,6 +339,27 @@ def exercise(manager, kind=None):
                         assert dimensions(w) == ([254, 154, 300, 105], True), dimensions(w)
                     else:
                         assert sp.run(["xwininfo", "-id", w], env=env, capture_output=True).returncode
+                elif kind == "LineTerm":
+                    s.move(550, 400)
+                    s.button(3, True)
+                    # Cross each axis in both directions, measuring the
+                    # red outline halfway along its long side.
+                    steps = ((0, 190), (1, 190), (-2, 190), (3, 190),
+                             (190, 0), (190, -1), (190, 2), (190, -3))
+                    for i, (dx, dy) in enumerate(steps):
+                        s.move(550 + dx, 400 + dy)
+                        time.sleep(.2)
+                        shot = s.snapshot(f"line-{i}")
+                        xs = [x for x in range(540, 560) if shot.color(x, 500) == "dd0000"]
+                        ys = [y for y in range(390, 410) if shot.color(650, y) == "dd0000"]
+                        assert xs == (list(range(549, 554)) if dx == 3 else []), (dx, dy, xs)
+                        assert ys == (list(range(396, 401)) if dy == -3 else []), (dx, dy, ys)
+                    s.move(240, 210)
+                    time.sleep(.2)
+                    fixture["check_outline"](s.snapshot("reverse"), 240, 210, 310, 190)
+                    s.button(3, False)
+                    time.sleep(.4)
+                    assert dimensions(w) == ([244, 214, 302, 182], True), dimensions(w)
                 elif kind == "IconTerm":
                     assert dimensions(w) == ([245, 150, 240, 150], False), dimensions(w)
                     assert (cwd / "config").read_text().splitlines() == ["245 150 240 150 1 1"]
@@ -840,5 +861,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("move", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("move", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "LineTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)

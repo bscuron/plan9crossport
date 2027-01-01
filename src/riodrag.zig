@@ -198,14 +198,15 @@ pub fn erase(d: *Drag, w: *Window) !void {
 pub fn motion(d: *Drag, w: *Window, p: Point) !void {
     if (d.original != null and d.button != 3 and !d.stationary(p)) d.pulled = true;
     const r = d.rect(p);
-    if (r.width < 1 or r.height < 1 or r.width > 65535 or r.height > 65535) return d.erase(w);
-    const dx = @min(@max(1, d.border), r.width);
-    const dy = @min(@max(1, d.border), r.height);
+    // drawbound skips the first two pixels. At three pixels the full
+    // border strips already overlap and project beyond the sweep.
+    if (r.width <= 2 or r.height <= 2 or r.width > 65535 or r.height > 65535) return d.erase(w);
+    const thickness = @max(1, d.border);
     const strips = [_]Rect{
-        .{ .x = r.x, .y = r.y, .width = dx, .height = r.height },
-        .{ .x = r.x + r.width - dx, .y = r.y, .width = dx, .height = r.height },
-        .{ .x = r.x, .y = r.y, .width = r.width, .height = dy },
-        .{ .x = r.x, .y = r.y + r.height - dy, .width = r.width, .height = dy },
+        .{ .x = r.x, .y = r.y, .width = thickness, .height = r.height },
+        .{ .x = r.x + r.width - thickness, .y = r.y, .width = thickness, .height = r.height },
+        .{ .x = r.x, .y = r.y, .width = r.width, .height = thickness },
+        .{ .x = r.x, .y = r.y + r.height - thickness, .width = r.width, .height = thickness },
     };
     for (strips, 0..) |strip, i| {
         const id = w.id + 8 + @as(u32, @intCast(i));

@@ -139,6 +139,11 @@ reference was plan9port at `5eb5c9fa`.
   maximum size 330×240. The reference produced 280×195, 330×240 and
   100×60. The previous port gave 288×203, 418×271 and 106×64. The
   updated port follows the reference for all three gestures.
+* The `LineTerm` case sweeps across both axes during New. C hid the
+  outline until both dimensions exceeded two pixels. Zig drew even
+  one-pixel strips. At three pixels both now draw overlapping four-pixel
+  borders covering five pixels. The probe also checks all four edges
+  of a reversed 310×190 sweep and its 302×182 client at (244,214).
 * The `aspect`, `ChordTerm` and `AbortTerm` cases in `tests/rio-hints.py`
   exercise sweep cancellation. Both managers already ignored a fixed
   4:3 aspect hint and applied the resize grid and limits, producing
