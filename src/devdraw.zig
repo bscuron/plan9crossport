@@ -87,6 +87,60 @@ fn coord(r: *Io.Reader, previous: i32) !i32 {
     return @as(i23, @bitCast((@as(u23, high) << 7) | (low & 127)));
 }
 
+// devdraw.c checks each fixed header before resolving IDs. A truncated
+// command must not report an unknown image or modify the draw state.
+fn drawHeader(cmd: u8) usize {
+    return switch (cmd) {
+        'b' => 51,
+        'A' => 14,
+        'c' => 22,
+        'd', 'e', 'E', 'L' => 45,
+        'i' => 10,
+        'l' => 37,
+        'o', 'r', 'y', 'Y' => 21,
+        'p', 'P' => 31,
+        's' => 47,
+        'x' => 59,
+        else => 1,
+    };
+}
+
+fn drawError(err: anyerror) Str {
+    return switch (err) {
+        error.EndOfStream, error.EmptyName => "short draw message",
+        error.BadDrawCommand => "bad draw command",
+        error.BadArgument => "bad argument in draw message",
+        error.BadQuery => "unknown query",
+        error.UnknownImage => "unknown id for draw image",
+        error.UnknownScreen => "unknown id for draw screen",
+        error.ImageExists => "image id in use",
+        error.ScreenExists => "screen id in use",
+        error.BadChannel => "inconsistent chan",
+        error.BadWindow => "image parameters incompatibile with screen",
+        error.UnknownRefreshMethod => "unknown refresh method",
+        error.UnknownWindow => "images are not windows",
+        error.MixedScreens => "images not on same screen",
+        error.SharedImage => "can't change repl/clipr of shared image",
+        error.NamedImage => "image already has name",
+        error.NameInUse => "image name in use",
+        error.UnknownName => "no image with that name",
+        error.WrongImage => "wrong name for image",
+        error.ReadOutside => "readimage outside image",
+        error.WriteOutside => "writeimage outside image",
+        error.BadWriteImage => "bad writeimage call",
+        error.DisplayFont => "can't use display as font",
+        error.WindowFont => "can't use window as font",
+        error.BadFontSize => "bad font size (4096 chars max)",
+        error.BadFont => "image not a font",
+        error.BadCharacter => "character index out of range",
+        error.NegativeLineWidth => "negative line width",
+        error.NegativePolygonWidth => "negative polygon line width",
+        error.NegativeAxis => "invalid ellipse semidiameter",
+        error.NegativeThickness => "negative ellipse thickness",
+        else => @errorName(err),
+    };
+}
+
 pub const Device = struct {
     a: Alloc,
     images: std.AutoHashMapUnmanaged(StorageId, Image) = .empty,
@@ -127,7 +181,9 @@ pub const Device = struct {
         const id = try number(r);
         _ = try d.image(id);
         const n = try number(r);
-        if (id == 0 or d.views.contains(try d.resolve(id)) or n == 0 or n > 4096) return error.BadFont;
+        if (id == 0) return error.DisplayFont;
+        if (d.views.contains(try d.resolve(id))) return error.WindowFont;
+        if (n == 0 or n > 4096) return error.BadFontSize;
         const ascent = try r.takeByte();
         const chars = try d.a.alloc(Char, n);
         errdefer d.a.free(chars);
@@ -156,13 +212,15 @@ pub const Device = struct {
         defer d.syncScreen(target, .capture);
         const src = try d.drawable(try number(r));
         const id = try number(r);
-        const font = d.fonts.get(id) orelse return error.BadFont;
         const stencil = try d.drawable(id);
+        const font = d.fonts.get(id) orelse return error.BadFont;
         var p = try point(r);
         p.y -= font.ascent;
         dst.clipr = try clipRect(r);
         var sp = try point(r);
         const count = try r.takeInt(u16, .little);
+        const extra: usize = if (background) 12 else 0;
+        if (r.bufferedLen() < extra + 2 * @as(usize, count)) return error.EndOfStream;
         const op = d.op;
         d.op = .SoverD;
         if (background) {
@@ -408,10 +466,13 @@ pub const Device = struct {
         const front = try r.takeByte() != 0;
         const n = try r.takeInt(u16, .little);
         if (n == 0) return;
+        if (r.bufferedLen() < @as(usize, n) * 4) return error.EndOfStream;
         const list = try d.a.alloc(View, n);
         defer d.a.free(list);
         for (list) |*v| {
-            v.* = d.views.get(try d.resolve(try number(r))) orelse return error.UnknownWindow;
+            const id = try d.resolve(try number(r));
+            _ = try d.storage(id);
+            v.* = d.views.get(id) orelse return error.UnknownWindow;
             if (v.screen != list[0].screen) return error.MixedScreens;
         }
         const stack = &d.screens.getPtr(list[0].screen).?.state;
@@ -436,7 +497,7 @@ pub const Device = struct {
             d.info_id = id;
             return;
         }
-        if (d.aliases.contains(id)) return error.SharedImage;
+        if (d.aliases.contains(id)) return error.NamedImage;
         _ = try d.storage(id);
         if (publish) {
             if (d.names.contains(name)) return error.NameInUse;
@@ -536,17 +597,15 @@ pub const Device = struct {
         const im = try d.drawable(id);
         const area = try rectangle(r);
         try imageRect(area);
-        if (!draw.rectinrect(area, im.r)) return error.BadRectangle;
+        if (!draw.rectinrect(area, im.r)) return if (op == 'r') error.ReadOutside else error.WriteOutside;
         if (op == 'r') {
             const n = draw.bytesperline(area, im.depth) * @as(usize, @intCast(draw.Dy(area)));
             const bytes = try d.newReply(n);
             errdefer d.discardReply();
             _ = try mem.unloadmemimage(im.*, area, bytes);
         } else {
-            const consumed = if (op == 'y')
-                try mem.loadmemimage(im.*, area, r.buffered())
-            else
-                try mem.cloadmemimage(im.*, area, r.buffered());
+            const load = if (op == 'y') mem.loadmemimage(im.*, area, r.buffered()) else mem.cloadmemimage(im.*, area, r.buffered());
+            const consumed = load catch return error.BadWriteImage;
             r.toss(consumed);
             d.syncScreen(id, .capture);
         }
@@ -555,6 +614,7 @@ pub const Device = struct {
         var r = Io.Reader.fixed(bytes);
         while (r.bufferedLen() != 0) {
             const cmd = try r.takeByte();
+            if (r.bufferedLen() < drawHeader(cmd) - 1) return error.EndOfStream;
             switch (cmd) {
                 'i' => try d.initFont(&r),
                 'l' => try d.loadChar(&r),
@@ -589,6 +649,8 @@ pub const Device = struct {
                 },
                 'A' => {
                     const screen = try number(&r);
+                    if (screen == 0) return error.BadArgument;
+                    if (d.screens.contains(screen)) return error.ScreenExists;
                     const base_id = try number(&r);
                     const base = try d.resolve(base_id);
                     const output = try d.storage(base);
@@ -596,7 +658,7 @@ pub const Device = struct {
                     const fill = try d.resolve(fill_id);
                     _ = try d.storage(fill);
                     _ = try r.takeByte();
-                    if (screen == 0 or d.screens.contains(screen) or d.screenForBase(base) != null) return error.ScreenExists;
+                    if (d.screenForBase(base) != null) return error.ScreenExists;
                     var stack = try layer.Screen.init(d.a, output.*);
                     errdefer stack.deinit();
                     try d.screens.put(d.a, screen, .{
@@ -613,6 +675,7 @@ pub const Device = struct {
                     // if the screen was not published to other clients.
                     const id = try number(&r);
                     const chan = try number(&r);
+                    if (id == 0) return error.BadArgument;
                     const stack = d.screens.getPtr(id) orelse return error.UnknownScreen;
                     if (stack.state.image.chan != chan) return error.BadChannel;
                     stack.attachments = try std.math.add(usize, stack.attachments, 1);
@@ -687,6 +750,7 @@ pub const Device = struct {
                     const left = try number(&r);
                     const right = try number(&r);
                     const radius = try r.takeInt(i32, .little);
+                    if (radius < 0) return error.NegativeLineWidth;
                     const src = try d.drawable(try number(&r));
                     const sp = try point(&r);
                     const op = d.op;
@@ -701,6 +765,7 @@ pub const Device = struct {
                     const left = try number(&r);
                     const right = try number(&r);
                     const radius = try r.takeInt(i32, .little);
+                    if (cmd == 'p' and radius < 0) return error.NegativePolygonWidth;
                     const src = try d.drawable(try number(&r));
                     const sp = try point(&r);
                     const vertices = try d.a.alloc(Point, n);
@@ -723,7 +788,8 @@ pub const Device = struct {
                     const a = try r.takeInt(i32, .little);
                     const b = try r.takeInt(i32, .little);
                     const t = try r.takeInt(i32, .little);
-                    if (t < 0) return error.InvalidEllipse;
+                    if (a < 0 or b < 0) return error.NegativeAxis;
+                    if (t < 0) return error.NegativeThickness;
                     const sp = try point(&r);
                     const alpha = try number(&r);
                     const sweep = try r.takeInt(i32, .little);
@@ -976,7 +1042,7 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
             }
             code = 1;
             reply.writer.end = 0;
-            try putString(&reply.writer, switch (err) {
+            try putString(&reply.writer, if (kind == 22) drawError(err) else switch (err) {
                 error.NoDrawData => "no draw data",
                 error.ShortRead => "short read",
                 else => @errorName(err),
@@ -1235,7 +1301,8 @@ test "named image metadata, alias invalidation and owner ID reuse" {
     try std.testing.expectEqual(144, d.pending.?.len);
     try std.testing.expectEqualStrings("          1           2          k8           0          -5          -3          11           7 ", d.pending.?[0..96]);
     try std.testing.expectError(error.UnknownImage, d.write("I"));
-    try std.testing.expectError(error.SharedImage, d.write("c\x02\x00\x00\x00"));
+    try std.testing.expectError(error.EndOfStream, d.write("c\x02\x00\x00\x00"));
+    try std.testing.expectError(error.SharedImage, d.write("c\x02\x00\x00\x00" ++ @as([17]u8, @splat(0))));
     try d.write("n\x03\x00\x00\x00\x01y");
     try d.write(remove ++ publish);
     try std.testing.expectError(error.UnknownImage, d.image(2));
