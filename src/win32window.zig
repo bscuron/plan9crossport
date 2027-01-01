@@ -309,10 +309,16 @@ fn procedure(hwnd: HWND, id: u32, w: usize, l: isize) callconv(.winapi) isize {
     };
     switch (id) {
         0x21, 0x20 => { // WM_MOUSEACTIVATE, WM_SETCURSOR
-            if (self.rio_pointers) {
+            // A framebuffer adopted after startup may not know about rio
+            // yet. grabPointer sends WM_SETCURSOR with HTCLIENT and no
+            // mouse message when the grab changes over a stationary client.
+            if (self.rio_pointers or (id == 0x20 and l == 1)) {
                 const wide = std.unicode.utf8ToUtf16LeStringLiteral;
                 if (api.FindWindowW(wide("Plan9Rio"), wide("rio"))) |manager| {
-                    if (@import("rioui.zig").clientPointer(manager)) return if (id == 0x21) 3 else 1;
+                    if (@import("rioui.zig").clientPointer(manager)) {
+                        self.rio_pointers = true;
+                        return if (id == 0x21) 3 else 1;
+                    }
                 }
             }
             if (id == 0x21 or (l & 0xffff) != 1) return api.DefWindowProcW(hwnd, id, w, l);
