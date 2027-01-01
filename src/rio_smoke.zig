@@ -530,8 +530,9 @@ fn controls() !void {
         const top = CreateWindowExW(0x40000, wide("STATIC"), title, 0x90000100, x, 150, 400, 400, null, null, instance, null) orelse return error.CreateWindow;
         survivor = top;
         _ = CreateWindowExW(0, wide("BUTTON"), title, 0x50000000, 20, 20, 330, 320, top, null, instance, null) orelse return error.CreateControl;
+        _ = CreateWindowExW(0, wide("EDIT"), title, 0x50000000, 360, 20, 36, 130, top, null, instance, null) orelse return error.CreateControl;
     }
-    const timer = SetTimer(null, 0, 45000, null);
+    const timer = SetTimer(null, 0, 60000, null);
     if (timer == 0) return error.HelperTimer;
     var msg: Message = undefined;
     while (GetMessageW(&msg, null, 0, 0) > 0) {
@@ -881,6 +882,12 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8) !void {
         mouse_event(16, 0, 0, 0, 0);
         {
             defer mouse_event(4, 0, 0, 0, 0);
+            if (start == .border) {
+                // Wheel input follows the foreground queue even when
+                // native capture owns the remaining button release.
+                if (PostMessageW(top[1], activate_helper, manager_pid, 0) == 0) return error.HelperActivation;
+                try expectFocus(top[1], "foreign foreground during Move chord");
+            }
             try moveTo(buttons[1], 920, 420);
             mouse_event(0x800, 0, 0, @bitCast(@as(i32, -120)), 0);
             Sleep(100);
@@ -910,8 +917,30 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8) !void {
     try expectBox(top[0], moved);
     try expectBox(top[1], before[1]);
 
-    // Delete and Hide require the same client at both endpoints.
+    // selectwin compares top-level windows. A release over a sibling
+    // control is valid unless another button interrupted the pick.
+    const sibling = FindWindowExW(top[0], null, wide("EDIT"), null) orelse return error.MissingControl;
     for ([_]i32{ 3, 4 }) |action| {
+        try beginPick(manager_pid, host, top[1], buttons[0], action);
+        {
+            mouse_event(8, 0, 0, 0, 0);
+            {
+                errdefer mouse_event(16, 0, 0, 0, 0);
+                try moveTo(sibling, 500, 300);
+            }
+            mouse_event(2, 0, 0, 0, 0);
+            // Match the two release orders in rio-lifecycle.py. Scroll
+            // over a different control while the last button stays down.
+            mouse_event(if (action == 3) 4 else 16, 0, 0, 0, 0);
+            defer mouse_event(if (action == 3) 16 else 4, 0, 0, 0, 0);
+            try moveTo(buttons[0], 220, 350);
+            mouse_event(0x800, 0, 0, 120, 0);
+            Sleep(100);
+        }
+        Sleep(150);
+        if (GetPropW(top[1], leaked_button) != null) return error.PickChordLeaked;
+        if (IsWindowVisible(top[0]) == 0) return error.PickChordCommitted;
+        // A release on an unrelated top-level window also cancels.
         try beginPick(manager_pid, host, top[1], buttons[0], action);
         {
             mouse_event(8, 0, 0, 0, 0);
@@ -923,8 +952,12 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8) !void {
         if (GetPropW(top[1], leaked_button) != null) return error.PickReachedControl;
     }
     try beginPick(manager_pid, host, top[1], buttons[0], 4);
-    mouse_event(8, 0, 0, 0, 0);
-    mouse_event(16, 0, 0, 0, 0);
+    {
+        mouse_event(8, 0, 0, 0, 0);
+        defer mouse_event(16, 0, 0, 0, 0);
+        try moveTo(sibling, 500, 300);
+        if (IsWindowVisible(top[0]) == 0) return error.HideBeforeRelease;
+    }
     try expectFrames(manager_pid, 4);
     if (IsWindow(top[0]) == 0 or IsWindowVisible(top[0]) != 0) return error.WrongClientHidden;
     try chooseAction(manager_pid, host, 5, 6);
@@ -935,11 +968,16 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8) !void {
     // Shift on release must never kill an adopted process and its
     // other windows, even when Delete is selected through a grab.
     try beginPick(manager_pid, host, top[1], buttons[0], 3);
-    mouse_event(8, 0, 0, 0, 0);
-    keybd_event(0x10, 0x2a, 0, 0);
-    Sleep(50);
-    mouse_event(16, 0, 0, 0, 0);
-    keybd_event(0x10, 0x2a, 2, 0);
+    {
+        mouse_event(8, 0, 0, 0, 0);
+        errdefer mouse_event(16, 0, 0, 0, 0);
+        try moveTo(sibling, 500, 300);
+        if (IsWindowVisible(top[0]) == 0) return error.DeleteBeforeRelease;
+        keybd_event(0x10, 0x2a, 0, 0);
+        Sleep(50);
+        mouse_event(16, 0, 0, 0, 0);
+        keybd_event(0x10, 0x2a, 2, 0);
+    }
     for (0..50) |_| {
         if (IsWindow(top[0]) == 0) break;
         Sleep(50);

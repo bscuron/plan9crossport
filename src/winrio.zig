@@ -102,7 +102,7 @@ fn tabHook(code: i32, message: usize, data: isize) callconv(.winapi) isize {
 fn pickButton(code: i32, message: usize, data: isize) callconv(.winapi) isize {
     if (code == 0 and message >= 0x201 and message <= 0x20e) {
         if (active) |m| if (m.host) |host| {
-            if (m.grabbingPick()) {
+            if (m.grabbingPick() and (!m.wheel_only or message == 0x20a or message == 0x20e)) {
                 const Mouse = extern struct { point: Point, data: u32 };
                 const event: *const Mouse = @ptrFromInt(@as(usize, @bitCast(data)));
                 const mask: usize = switch (message) {
@@ -583,6 +583,7 @@ const Manager = struct {
     picked: ?HWND = null,
     pick_hook: ?Handle = null,
     pick_buttons: usize = 0,
+    wheel_only: bool = false,
     adopt_pid: ?u32 = null,
     debug: bool = false,
     last_report: ?HWND = null,
@@ -983,6 +984,7 @@ const Manager = struct {
         const hook = m.pick_hook orelse return;
         m.pick_hook = null;
         m.pick_buttons = 0;
+        m.wheel_only = false;
         _ = UnhookWindowsHookEx(hook);
     }
     fn selectTarget(m: *Manager, host: HWND, id: usize) void {
@@ -1074,7 +1076,16 @@ const Manager = struct {
             captureForeground(host);
             _ = SetCapture(host);
         }
-        _ = SetTimer(host, 2, 16, null);
+        // A border Move starts with a native press. Leave its button
+        // releases to capture, but keep wheel ticks from being routed
+        // to the foreground client during the drag or a cancelled chord.
+        if (!resize and m.pick_hook == null) {
+            m.grabPick(host);
+            if (m.pick_hook != null) {
+                m.wheel_only = true;
+                m.pick_buttons = 2;
+            }
+        } else _ = SetTimer(host, 2, 16, null);
         if (!resize) ui.grabPointer(host, .box) else m.drag.?.pointer();
         ui.preview(m.host.?, b.x, b.y, b.w, b.h);
     }
@@ -1082,6 +1093,13 @@ const Manager = struct {
     // over its own windows. Follow the gesture across client windows until
     // its button comes up, including after Move changes selection to drag.
     fn checkSelection(m: *Manager, host: HWND) void {
+        // Background capture can miss the final native release too.
+        if (m.wheel_only and ui.draining()) {
+            for ([_]i32{ 1, 2, 4, 5, 6 }) |key| if (GetAsyncKeyState(key) < 0) return;
+            ui.cancel(host);
+            _ = KillTimer(host, 2);
+            return;
+        }
         // During a menu pick, keep the outline tracking the desktop cursor
         // even if Windows granted only a background grab.
         if ((m.pick_hook == null and GetCapture() != host) or
@@ -1096,7 +1114,7 @@ const Manager = struct {
             // Crossing a foreign client can restore its class cursor.
             // Keep rio's original grab cursor until the button comes up.
             d.pointer();
-            const pressed = m.pick_hook != null or GetAsyncKeyState(d.key()) < 0;
+            const pressed = (m.pick_hook != null and !m.wheel_only) or GetAsyncKeyState(d.key()) < 0;
             _ = m.motion(host, if (pressed) 0x200 else d.down + 1, p, false);
             return;
         }
