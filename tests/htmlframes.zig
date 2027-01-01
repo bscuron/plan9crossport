@@ -22,11 +22,19 @@ fn frames(out: *std.Io.Writer, head: ?*html.items.Kidinfo, depth: usize) !void {
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    var doc = try html.parsehtml(init.gpa, args[1], "source", .utf8);
-    defer doc.deinit();
     var buf: [4096]u8 = undefined;
     var stdout: std.Io.File.Writer = .initStreaming(.stdout(), init.io, &buf);
-    const out = &stdout.interface;
+    var targets = html.TargetMap.init(init.gpa);
+    defer targets.deinit();
+    for (args[1..]) |input| {
+        var doc = try html.parsehtmlWithTargets(init.gpa, input, "source", .utf8, &targets);
+        defer doc.deinit();
+        try document(&stdout.interface, &doc);
+    }
+    try stdout.interface.flush();
+}
+
+fn document(out: *std.Io.Writer, doc: *const html.Docinfo) !void {
     try out.print("doc {s} {s} {s} {d} {d} {d} {d} {d} {s}\n", .{
         doc.base,                     show(doc.doctitle), show(doc.refresh), @backingInt(doc.mediatype), @backingInt(doc.scripttype),
         @intFromBool(doc.hasscripts), doc.frameid,        doc.target,        doc.targetname(doc.target),
@@ -43,5 +51,4 @@ pub fn main(init: std.process.Init) !void {
         if (item.data == .text) try out.print("text {d} [{s}]\n", .{ item.state, item.data.text.s });
     }
     try frames(out, doc.kidinfo, 0);
-    try out.flush();
 }

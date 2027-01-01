@@ -31,15 +31,14 @@ frames(Kidinfo *k, int depth)
     }
 }
 
-void
-main(int argc, char **argv)
+static void
+document(char *input)
 {
     Docinfo *d;
     Item *i;
     Iimage *img;
     Anchor *a;
-    USED(argc);
-    i = parsehtml((uchar*)argv[1], strlen(argv[1]), toStr((uchar*)"source", 6, UTF_8),
+    i = parsehtml((uchar*)input, strlen(input), toStr((uchar*)"source", 6, UTF_8),
         TextHtml, UTF_8, &d);
     print("doc %S %S %S %d %d %d %d %d %S\n", d->base, d->doctitle, d->refresh,
         d->mediatype, d->scripttype, d->hasscripts, d->frameid, d->target, targetname(d->target));
@@ -53,6 +52,14 @@ main(int argc, char **argv)
         if(i->tag == Itexttag)
             print("text %ud [%S]\n", i->state, ((Itext*)i)->s);
     frames(d->kidinfo, 0);
+}
+
+void
+main(int argc, char **argv)
+{
+    int i;
+    for(i=1; i<argc; i++)
+        document(argv[i]);
     exits(nil);
 }
 PROBE
@@ -60,8 +67,8 @@ cc -I"$plan9/include" "$tmp/probe.c" -L"$plan9/lib" -lhtml -l9 -lm -o "$tmp/orig
 zig build-exe -lc --dep html -Mroot=tests/htmlframes.zig -Mhtml=src/html.zig -femit-bin="$tmp/port"
 
 check() {
-    "$tmp/original" "$1" >"$tmp/expected"
-    "$tmp/port" "$1" >"$tmp/actual"
+    "$tmp/original" "$@" >"$tmp/expected"
+    "$tmp/port" "$@" >"$tmp/actual"
     diff -u "$tmp/expected" "$tmp/actual"
 }
 
@@ -78,3 +85,11 @@ check '<meta http-equiv=content-script-type content=JScript1.1><frame src=w>out'
 check '<noframes>x</noframes>y<noscript>z</noscript><iframe src=foo>text</iframe><nobr>abcd</nobr>'
 check '<noframes><meta http-equiv=refresh content=x><a href=x target=t>hidden</a><img src=foo><title>hidden</title></noframes>after'
 check '<noframes><body>body fallback</body></noframes>end'
+
+# One process per group, preserving named frame targets across parses.
+check '<base target=Panel><a href=a target=left>x</a><a href=b target=right>y</a>' \
+      '<base target=right><a href=c target=Panel>z</a><a href=d target=panel>q</a>' \
+      '<base target=panel><a href=e target=_self>t</a><a href=f target=left>u</a>'
+check '<base target=a><a href=x target=b><a href=x target=c><a href=x target=d>' \
+      '<base target=e><a href=x target=f><a href=x target=g><a href=x target=h>' \
+      '<base target=h><a href=x target=a>reused</a>'

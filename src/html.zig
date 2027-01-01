@@ -160,6 +160,8 @@ test "HTML tags, quoted attributes, comments and raw script text" {
 /// Structured items are distinct from the scanner's borrowed tokens.
 pub const items = @import("htmlitems.zig");
 pub const parsehtml = items.parsehtml;
+pub const parsehtmlWithTargets = items.parsehtmlWithTargets;
+pub const TargetMap = items.TargetMap;
 pub const Docinfo = items.Docinfo;
 pub const Dimen = items.Dimen;
 pub const dimenkind = items.dimenkind;

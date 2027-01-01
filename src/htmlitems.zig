@@ -328,7 +328,38 @@ pub const Kidinfo = struct {
 pub const MediaType = enum(u8) { unknown = 8, html = 27, javascript = 28, plain = 29 };
 const standard_targets = [_]Str{ "_top", "_self", "_parent", "_blank" };
 
-/// Owns all strings and linked lists, including images shared by floating items.
+/// Frame targets for a group of related documents. Names are copied into
+/// the map so their IDs remain valid after any one document is released.
+pub const TargetMap = struct {
+    arena: std.heap.ArenaAllocator,
+    names: std.ArrayList(Str) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) TargetMap {
+        return .{ .arena = .init(allocator) };
+    }
+
+    pub fn deinit(map: *TargetMap) void {
+        map.arena.deinit();
+        map.* = undefined;
+    }
+
+    pub fn targetid(map: *TargetMap, name: Str) !usize {
+        if (name.len == 0) return 1;
+        for (standard_targets, 0..) |key, i| if (std.mem.eql(u8, name, key)) return i;
+        for (map.names.items, standard_targets.len..) |key, i| if (std.mem.eql(u8, name, key)) return i;
+        const a = map.arena.allocator();
+        try map.names.append(a, try a.dupe(u8, name));
+        return standard_targets.len + map.names.items.len - 1;
+    }
+
+    pub fn targetname(map: *const TargetMap, id: usize) Str {
+        if (id < standard_targets.len) return standard_targets[id];
+        const i = id - standard_targets.len;
+        return if (i < map.names.items.len) map.names.items[i] else "?";
+    }
+};
+
+/// Owns item strings and linked lists. Shared target names belong to their map.
 pub const Docinfo = struct {
     arena: std.heap.ArenaAllocator,
     src: Str,
@@ -336,7 +367,8 @@ pub const Docinfo = struct {
     doctitle: ?Str = null,
     chset: html.Encoding,
     target: usize = 1,
-    targets: std.ArrayList(Str) = .empty,
+    targets: TargetMap,
+    shared_targets: ?*TargetMap,
     mediatype: MediaType = .html,
     scripttype: MediaType = .javascript,
     hasscripts: bool = false,
@@ -357,23 +389,18 @@ pub const Docinfo = struct {
     tables: ?*Table = null,
     background: Background = .{},
 
-    /// Named targets are interned for the lifetime of this document.
     pub fn targetid(doc: *Docinfo, name: Str) !usize {
-        if (name.len == 0) return 1;
-        for (standard_targets, 0..) |key, i| if (std.mem.eql(u8, name, key)) return i;
-        for (doc.targets.items, standard_targets.len..) |key, i| if (std.mem.eql(u8, name, key)) return i;
-        const a = doc.arena.allocator();
-        try doc.targets.append(a, try a.dupe(u8, name));
-        return standard_targets.len + doc.targets.items.len - 1;
+        const map = doc.shared_targets orelse &doc.targets;
+        return map.targetid(name);
     }
 
     pub fn targetname(doc: *const Docinfo, id: usize) Str {
-        if (id < standard_targets.len) return standard_targets[id];
-        const i = id - standard_targets.len;
-        return if (i < doc.targets.items.len) doc.targets.items[i] else "?";
+        const map = doc.shared_targets orelse &doc.targets;
+        return map.targetname(id);
     }
 
     pub fn deinit(doc: *Docinfo) void {
+        doc.targets.deinit();
         doc.arena.deinit();
         doc.* = undefined;
     }
@@ -1247,7 +1274,14 @@ const TableContext = struct {
 };
 
 pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: html.Encoding) !Docinfo {
-    var doc = Docinfo{ .arena = .init(allocator), .src = undefined, .base = undefined, .chset = encoding };
+    return parsehtmlWithTargets(allocator, data, src, encoding, null);
+}
+
+/// Pass the same map to each parse to preserve libhtml target IDs across
+/// documents. The caller must keep a supplied map alive until all documents
+/// using it have been released. Null selects a private map.
+pub fn parsehtmlWithTargets(allocator: std.mem.Allocator, data: Str, src: Str, encoding: html.Encoding, targets: ?*TargetMap) !Docinfo {
+    var doc = Docinfo{ .arena = .init(allocator), .src = undefined, .base = undefined, .chset = encoding, .targets = .init(allocator), .shared_targets = targets };
     errdefer doc.deinit();
     const a = doc.arena.allocator();
     doc.src = try a.dupe(u8, src);
@@ -1743,4 +1777,29 @@ test "libhtml document metadata, background images and target names" {
     try t.expectEqual(5, try doc.targetid("panel"));
     try t.expectEqual(6, try doc.targetid("next"));
     try t.expectEqualStrings("?", doc.targetname(7));
+}
+
+test "libhtml shared target map owns names across document lifetimes" {
+    const t = std.testing;
+    var targets = TargetMap.init(t.allocator);
+    defer targets.deinit();
+    {
+        var doc = try parsehtmlWithTargets(t.allocator, "<base target=Panel><a href=x target=right>right</a>", "", .utf8, &targets);
+        defer doc.deinit();
+        try t.expectEqual(4, doc.target);
+        try t.expectEqual(5, doc.anchors.?.target);
+    }
+    var next = try parsehtmlWithTargets(t.allocator, "<base target=right><form target=Panel></form><a href=x target=panel>x</a>", "", .utf8, &targets);
+    defer next.deinit();
+    try t.expectEqual(5, next.target);
+    try t.expectEqual(4, next.forms.?.target);
+    try t.expectEqual(6, next.anchors.?.target);
+    try t.expectEqualStrings("Panel", next.targetname(4));
+    try t.expectEqualStrings("right", targets.targetname(5));
+    try t.expectEqual(1, try targets.targetid(""));
+    try t.expectEqual(7, try targets.targetid("new"));
+    try t.expectEqualStrings("new", next.targetname(7));
+    var independent = try parsehtml(t.allocator, "<base target=new>", "", .utf8);
+    defer independent.deinit();
+    try t.expectEqual(4, independent.target);
 }
