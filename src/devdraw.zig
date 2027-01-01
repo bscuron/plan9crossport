@@ -790,6 +790,7 @@ const Events = struct {
     delivered: Window.Mouse = .{ .x = 0, .y = 0, .buttons = 0, .time = 0 },
     resize_pending: bool = false,
     mouse_stalled: bool = false,
+    compose: @import("compose.zig") = .{},
     fn read(e: *Events, tag: u8, kind: u8, out: *Io.Writer) !void {
         const mouse = kind == 2;
         if (if (mouse) e.reads.full() else e.keyboard.full()) {
@@ -894,15 +895,21 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
     while (true) {
         if (active and try window.ready(in.bufferedLen() != 0)) {
             switch (try window.event()) {
-                .key => |k| events.key(k),
-                .mouse => |m| events.track(m, (try device.displayImage()).r),
+                .key => |k| for (events.compose.feed(k)) |rune| events.key(rune),
+                .mouse => |m| {
+                    if (@hasField(Window.Mouse, "abort_compose") and m.abort_compose) events.compose = .{};
+                    events.track(m, (try device.displayImage()).r);
+                },
                 .expose => try window.present(try device.displayImage()),
                 .close => return,
-                .ignored => if (window.takeResize()) |size| {
-                    if (try device.resize(size.w, size.h)) {
-                        const frame = try device.displayImage();
-                        events.resized(frame.r);
-                        try window.present(frame);
+                .ignored => {
+                    if (window.lostFocus()) events.compose = .{};
+                    if (window.takeResize()) |size| {
+                        if (try device.resize(size.w, size.h)) {
+                            const frame = try device.displayImage();
+                            events.resized(frame.r);
+                            try window.present(frame);
+                        }
                     }
                 },
             }
@@ -943,8 +950,9 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
                 const title = try string(&fields);
                 const r = (try device.image(0)).r;
                 try window.openResizable(display.?.io, a, display.?.env, title, @intCast(r.max.x), @intCast(r.max.y));
-                device.snarf.attach(display.?.io, display.?.env, &window);
                 active = true;
+                try window.enableEditorKeys();
+                device.snarf.attach(display.?.io, display.?.env, &window);
             }
             if (@hasDecl(Window, "setCursor") and active and (kind == 6 or kind == 28)) {
                 window.setCursor(try @import("cursor.zig").decode(body)) catch |err| {

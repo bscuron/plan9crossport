@@ -1,4 +1,5 @@
 """Exercise pending read limits and reply ordering on isolated X11 servers."""
+import ctypes as C
 import os
 from pathlib import Path
 import runpy
@@ -48,6 +49,25 @@ def exercise(server, plan9):
             expect(0, 15, b"")
             proc.stdin.write(packet(0, 24))
             expect(0, 25, b"")
+            # An Alt tap starts Compose. Test a mnemonic, supplementary
+            # Unicode, invalid input replay and a second tap cancelling.
+            alt = "\uffe9"  # XK_Alt_L
+            keys = "↔🚀Xgq"
+            proc.stdin.write(b"".join(packet(i, 32) for i in range(len(keys))))
+            screen.type(f"{alt}ab{alt}XX1F680{alt}Xg{alt}X{alt}q")
+            for i, key in enumerate(keys):
+                expect(i, 33, struct.pack(">I", ord(key)))
+
+            # FocusOut discards the incomplete mnemonic without replay.
+            screen.type(alt + "a")
+            focus, revert = C.c_ulong(), C.c_int()
+            screen.x.XGetInputFocus(screen.display, C.byref(focus), C.byref(revert))
+            screen.x.XSetInputFocus(screen.display, 1, 0, 0)  # PointerRoot
+            screen.x.XSetInputFocus(screen.display, focus, revert, 0)
+            screen.type("b")
+            proc.stdin.write(packet(0, 32))
+            expect(0, 33, struct.pack(">I", ord("b")))
+
             # The 16-bit and 32-bit keyboard requests use a single ring.
             proc.stdin.write(b"".join(packet(i, 10 if i % 2 else 32) for i in range(1, 256)))
             proc.stdin.write(packet(0, 32))

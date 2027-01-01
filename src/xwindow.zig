@@ -31,6 +31,7 @@ num_lock: u16,
 editor_keys: bool,
 editor_buttons: @import("editorbuttons.zig").Buttons(Mouse),
 alt_down: bool,
+focus_lost: bool,
 width: u16,
 height: u16,
 pending_size: ?Size,
@@ -362,9 +363,13 @@ pub fn waitEvent(w: *Window, ms: i32) !bool {
     var fds = [_]std.posix.pollfd{.{ .fd = w.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
     return try std.posix.poll(&fds, ms) != 0;
 }
+pub fn lostFocus(w: *Window) bool {
+    return w.focus_lost;
+}
 pub fn event(w: *Window) !Event {
     const msg = try w.input.interface.take(32);
     const op = msg[0] & 127;
+    w.focus_lost = op == 10;
     const state = u16le(msg[28..]);
     switch (op) {
         // A window manager may defer mapping. In that case the focus
