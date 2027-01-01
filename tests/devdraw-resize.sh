@@ -961,6 +961,30 @@ void namedsubfonts(void) {
     ref=lookupsubfont(display,key);
     freefont(built);
     if(!ref || ref->info['A'].width!=9)sysfatal("retain file subfont");
+    char *twice="2*src/font/lucm/latin1.9";
+    installsubfont(twice,ref);
+    built=openfont(display,"2*src/font/lucm/latin1.9.font");
+    if(!built || stringwidth(built,"A")!=9)sysfatal("installed scale: %r");
+    freefont(built);
+    freesubfont(ref);
+    built=openfont(display,"02*src/font/lucm/latin1.9.font");
+    if(!built || stringwidth(built,"A")!=18 || lookupsubfont(display,key) ||
+       lookupsubfont(display,"02*src/font/lucm/latin1.9"))
+        sysfatal("scaled name: %r");
+    ref=lookupsubfont(display,twice);
+    freefont(built);
+    if(!ref || ref->height!=30 || ref->ascent!=26 || ref->info['A'].width!=18)
+        sysfatal("scaled lookup: %r");
+    char *file=smprint("%s.scaled",getenv("P9_TEST_CURVES"));
+    fd=create(file,OWRITE,0600);
+    free(file);
+    int n=bytesperline(ref->bits->r,ref->bits->depth)*Dy(ref->bits->r);
+    uchar *pixels=malloc(n);
+    if(fd<0 || !pixels || writesubfont(fd,ref)<0 ||
+       unloadimage(ref->bits,ref->bits->r,pixels,n)!=n || write(fd,pixels,n)!=n)
+        sysfatal("scaled subfont dump: %r");
+    free(pixels);
+    close(fd);
     freesubfont(ref);
 }
 void displayformats(void) {
@@ -1472,6 +1496,7 @@ check_subfont_reads env PATH="$PLAN9/bin:$PATH" P9_TEST_CURVES="$tmp/ref.pixels"
 check_subfont_reads env PATH="$PLAN9/bin:$PATH" P9_TEST_CURVES="$tmp/port.pixels" PLAN9_DISPLAY=x11 DEVDRAW="$bin/devdraw" timeout 10s "$tmp/client" >"$tmp/port"
 diff -u "$tmp/ref" "$tmp/port"
 cmp "$tmp/ref.pixels" "$tmp/port.pixels"
+cmp "$tmp/ref.pixels.scaled" "$tmp/port.pixels.scaled"
 # Compare startup and layer operations from both clients against
 # both the original and ported servers on this same private display.
 zig test src/drawclient_test.zig -lc --test-filter 'libdraw named attachment' --test-filter 'libdraw initdraw' --test-no-exec -femit-bin="$tmp/layers"

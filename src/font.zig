@@ -7,6 +7,7 @@ const Str = []const u8;
 const Alloc = std.mem.Allocator;
 pub const Subfont = struct {
     bits: mem.Image,
+    height: ?i32 = null,
     ascent: i32,
     table: Str,
     pub fn load(a: Alloc, bytes: Str) !Subfont {
@@ -17,7 +18,7 @@ pub const Subfont = struct {
         const n = try std.fmt.parseInt(usize, std.mem.trim(u8, header[0..12], " "), 10);
         if (n > 65536) return error.BadSubfont;
         const ascent = try std.fmt.parseInt(i32, std.mem.trim(u8, header[24..36], " "), 10);
-        return .{ .bits = bits, .ascent = ascent, .table = try r.take((n + 1) * 6) };
+        return .{ .bits = bits, .height = @import("strtol.zig").atoi(header[12..24]), .ascent = ascent, .table = try r.take((n + 1) * 6) };
     }
 };
 
@@ -419,8 +420,12 @@ pub const Font = struct {
             break :blk range.resolved.?;
         };
         const c = cache orelse return f.readFile(f.arena.allocator(), file);
+        // subfontname includes the canonical scale prefix in the cache
+        // key, even when openfont received leading zeroes.
+        var key_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
+        const key = if (f.scale == 1) file else try std.fmt.bufPrint(&key_buf, "{d}*{s}", .{ f.scale, file });
         if (c.last) |last| {
-            if (last.scale == f.scale and std.mem.eql(u8, last.path, file)) {
+            if (std.mem.eql(u8, last.path, key)) {
                 last.refs += 1;
                 range.shared = last;
                 return last.sub;
@@ -430,7 +435,7 @@ pub const Font = struct {
         errdefer c.a.destroy(next);
         next.* = .{ .arena = .init(c.a), .path = undefined, .sub = undefined, .scale = f.scale, .cache = c };
         errdefer next.arena.deinit();
-        next.path = try next.arena.allocator().dupe(u8, file);
+        next.path = try next.arena.allocator().dupe(u8, key);
         next.sub = f.readFile(next.arena.allocator(), file) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             else => {
@@ -556,8 +561,10 @@ pub const Font = struct {
             const ch = sf.table[6 * index ..];
             const rect = draw.Rect(std.mem.readInt(u16, ch[0..2], .little), ch[2], std.mem.readInt(u16, ch[6..8], .little), ch[3]);
             if (!draw.rectinrect(rect, sf.bits.r)) return error.BadSubfont;
-            const baseline = std.math.cast(i32, f.ascent - @as(i64, sf.ascent) * f.scale) orelse return error.BadSubfont;
-            return .{ .image = sf.bits, .rect = rect, .bearing = @as(i32, @as(i8, @bitCast(ch[4]))) * f.scale, .advance = @as(i32, ch[5]) * f.scale, .baseline = baseline, .scale = f.scale };
+            // A manually installed subfont already contains its final pixels.
+            const scale = if (r.shared) |shared| shared.scale else f.scale;
+            const baseline = std.math.cast(i32, f.ascent - @as(i64, sf.ascent) * scale) orelse return error.BadSubfont;
+            return .{ .image = sf.bits, .rect = rect, .bearing = @as(i32, @as(i8, @bitCast(ch[4]))) * scale, .advance = @as(i32, ch[5]) * scale, .baseline = baseline, .scale = scale };
         }
         if (fallback and rune != 0) return f.lookup(0, false, cache, age);
         return null;
