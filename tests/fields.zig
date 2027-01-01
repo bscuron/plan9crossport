@@ -1005,3 +1005,24 @@ test "lib9 fmtstrtod value bits and end pointers" {
         try compareDecimal(buf[0..text.len :0]);
     }
 }
+
+extern var _p9usepwlibrary: c_int;
+extern fn dirfstat(c_int) ?*Dir;
+
+test "lib9 numeric file owners when libthread disables account lookup" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "entry", .{ .read = true });
+    defer file.close(t.io);
+    const saved = _p9usepwlibrary;
+    defer _p9usepwlibrary = saved;
+    _p9usepwlibrary = 0;
+    const expected = dirfstat(file.handle) orelse return error.StatFailed;
+    defer std.c.free(expected);
+    var actual = try p9.fileio.dirfstatWithOptions(t.io, t.allocator, file, .{ .numeric_ids = true });
+    defer actual.deinit();
+    try t.expectEqualStrings(std.mem.span(expected.uid), actual.entry.uid);
+    try t.expectEqualStrings(std.mem.span(expected.gid), actual.entry.gid);
+    try t.expectEqualStrings(std.mem.span(expected.name), actual.entry.name);
+    try t.expectEqual(expected.qid.path, actual.entry.qid.path);
+}
