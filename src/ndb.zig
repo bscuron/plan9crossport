@@ -17,6 +17,16 @@ pub const Tuple = struct {
 pub const Entry = struct {
     fields: []const Tuple,
     offset: usize,
+    // A nested lookup can reopen the file that supplied this entry.
+    // Preserve both the tuple strings and their original line bindings.
+    fn clone(e: Entry, a: Alloc) !Entry {
+        const fields = try a.alloc(Tuple, e.fields.len);
+        for (fields, e.fields) |*dst, src| {
+            dst.* = try ndbnew(a, src.attr, src.value);
+            dst.line = src.line;
+        }
+        return .{ .fields = fields, .offset = e.offset };
+    }
     pub fn match(e: Entry, key: Str, value: Str) ?usize {
         for (e.fields, 0..) |t, i| if (eq(t.attr, key) and eq(t.value, value)) return i;
         return null;
@@ -164,16 +174,21 @@ pub fn ndbdiscard(a: Alloc, e: Entry, index: usize) !Entry {
 /// Numeric addresses bypass the database. For names, retain every IP in
 /// the first entry with an address, in entry order including duplicates.
 pub fn ndbgetipaddr(a: Alloc, db: []const Entry, name: Str) !?Entry {
+    return ipAddresses(.{ .a = a, .entries = db }, name);
+}
+
+fn ipAddresses(db: Lookup, name: Str) !?Entry {
+    const a = db.a;
     const attr = ipattr(name);
     if (eq(attr, "ip")) {
         const fields = try a.alloc(Tuple, 1);
         fields[0] = try ndbnew(a, "ip", name);
         return .{ .fields = fields, .offset = 0 };
     }
-    var entry: ?Entry = null;
-    _ = ndbgetvalue(db, null, attr, name, "ip", &entry) orelse return null;
+    const matches = try db.find(attr, name, true);
+    if (matches.len == 0) return null;
     var fields: std.ArrayList(Tuple) = .empty;
-    const hit = entry orelse return null;
+    const hit = matches[0];
     for (hit.fields) |t| {
         // C ends the line after each address, even for adjacent IPs.
         if (eq(t.attr, "ip")) try fields.append(a, .{ .attr = t.attr, .value = t.value, .line = fields.items.len });
@@ -353,6 +368,17 @@ pub const Ndb = struct {
     /// remain valid until their source file is reopened or closed.
     pub fn search(db: *Ndb, key: Str, value: Str, log: *Io.Writer) FileSearch {
         return .{ .file = db, .key = key, .value = value, .log = log };
+    }
+
+    /// Look up addresses in configured file order. The returned fields
+    /// belong to the supplied arena and survive reopening the database.
+    pub fn getIpAddr(db: *Ndb, arena: Alloc, name: Str, log: *Io.Writer) !?Entry {
+        return ipAddresses(.{ .a = arena, .indexed = .{ .db = db, .log = log } }, name);
+    }
+
+    /// Apply host, @name and inherited subnet lookups to this file chain.
+    pub fn ipInfo(db: *Ndb, arena: Alloc, key: Str, value: Str, requested: []const Str, log: *Io.Writer) !?Entry {
+        return collectIpInfo(.{ .a = arena, .indexed = .{ .db = db, .log = log } }, key, value, requested);
     }
 
     fn flushCache(db: *Ndb) void {
@@ -625,22 +651,17 @@ pub fn run(io: Io, gpa: Alloc, root: ?Str, argv: Args, out: *Io.Writer, ip: bool
         const prefix = root orelse std.fs.path.dirname(try std.process.executableDirPathAlloc(io, a)) orelse ".";
         path = try std.fs.path.join(a, &.{ prefix, "ndb", "local" });
     }
+    const db = ndbopen(io, gpa, path.?, out) catch {
+        std.debug.print("no db files\n", .{});
+        return 1;
+    };
+    defer ndbclose(db);
     if (ip) {
-        const files = sources(io, a, path.?, out) catch {
-            std.debug.print("no db files\n", .{});
-            return 1;
-        };
-        const db = Lookup{ .a = a, .indexed = .{ .io = io, .files = files, .log = out } };
-        if (try ipInfo(db, args[0], args[1], args[2..])) |entry| {
+        if (try db.ipInfo(a, args[0], args[1], args[2..], out)) |entry| {
             for (entry.fields) |field| try field.print(out);
         }
         try out.writeByte('\n');
     } else {
-        const db = ndbopen(io, gpa, path.?, out) catch {
-            std.debug.print("no db files\n", .{});
-            return 1;
-        };
-        defer ndbclose(db);
         const count = if (args.len == 4) @max(0, @import("strtol.zig").atoi(args[3])) else 1;
         for (0..count) |_| {
             var matches = db.search(args[0], args[1], out);
@@ -687,21 +708,23 @@ pub fn ipattr(name: Str) Str {
 const Lookup = struct {
     a: Alloc,
     entries: []const Entry = &.{},
-    indexed: ?struct { io: Io, files: []Source, log: *Io.Writer } = null,
+    indexed: ?struct { db: *Ndb, log: *Io.Writer } = null,
 
     fn find(db: Lookup, key: Str, value: Str, first_ip: bool) ![]const Entry {
         var matches: std.ArrayList(Entry) = .empty;
-        const count = if (db.indexed) |src| src.files.len else 1;
-        for (0..count) |n| {
-            const entries = if (db.indexed) |src|
-                try src.files[n].candidates(src.io, db.a, key, value, src.log)
-            else
-                db.entries;
-            for (entries) |e| {
+        if (db.indexed) |src| {
+            var search = src.db.search(key, value, src.log);
+            while (try search.next()) |e| {
+                if (first_ip and e.lookup(search.index.?, "ip") == null) continue;
+                try matches.append(db.a, try e.clone(db.a));
+                if (first_ip) break;
+            }
+        } else {
+            for (db.entries) |e| {
                 const i = e.match(key, value) orelse continue;
                 if (first_ip and e.lookup(i, "ip") == null) continue;
                 try matches.append(db.a, e);
-                if (first_ip) return matches.items;
+                if (first_ip) break;
             }
         }
         return matches.items;
@@ -734,9 +757,9 @@ const Selection = struct {
                     prev = t.line;
                 }
                 s.found[i] = true;
-                if (std.mem.startsWith(u8, request, "@") and !eq(ipattr(t.value), "ip")) {
-                    for (try s.db.find(ipattr(t.value), t.value, true)) |e| {
-                        for (e.fields) |field| if (eq(field.attr, "ip")) try s.append(t.attr, field.value);
+                if (std.mem.startsWith(u8, request, "@")) {
+                    if (try ipAddresses(s.db, t.value)) |e| {
+                        for (e.fields) |field| try s.append(t.attr, field.value);
                     }
                 } else try s.append(t.attr, t.value);
                 break;
@@ -754,10 +777,10 @@ const Selection = struct {
 /// Prefix a requested attribute with @ to expand names to their IP addresses.
 /// Allocate in an arena and retain the database and input strings for the result.
 pub fn ndbipinfo(a: Alloc, entries: []const Entry, key: Str, val: Str, requested: []const Str) !?Entry {
-    return ipInfo(.{ .a = a, .entries = entries }, key, val, requested);
+    return collectIpInfo(.{ .a = a, .entries = entries }, key, val, requested);
 }
 
-fn ipInfo(db: Lookup, key: Str, val: Str, requested: []const Str) !?Entry {
+fn collectIpInfo(db: Lookup, key: Str, val: Str, requested: []const Str) !?Entry {
     const a = db.a;
     const found = try a.alloc(bool, requested.len);
     @memset(found, false);
@@ -771,7 +794,7 @@ fn ipInfo(db: Lookup, key: Str, val: Str, requested: []const Str) !?Entry {
     }
     if (ip == null and eq(key, "ip")) {
         ip = val;
-        try sel.filter(&.{.{ .attr = "ip", .value = val, .line = 0 }}, ignore);
+        try sel.filter(&.{try ndbnew(a, "ip", val)}, ignore);
     }
     if (ip) |value| {
         const address = net.parseip(value) catch return sel.result();
@@ -1232,4 +1255,30 @@ test "file searches cache first hits, resume across files and reread changed sou
     try t.expectEqual(1, db.cache.items.len);
     try t.expectError(error.DatabaseReopened, cached.next());
     try t.expectEqualStrings("third", (try fresh.nextValue("tag")).?);
+}
+
+test "open database address and subnet results outlive the original files" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "main" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "main", .data = "database file=addresses\nsys=one ip=192.0.2.13 dns=some.test dns=some.test\ndom=some.test\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "addresses", .data = "dom=some.test ip=192.0.2.21 ip=192.0.2.22\ndom=some.test ip=192.0.2.23\nipnet=site ip=192.0.2.0 ipmask=255.255.255.0\n" });
+    var log = Io.Writer.Discarding.init(&.{});
+    const addresses, const info = blk: {
+        const db = try ndbopen(t.io, t.allocator, path, &log.writer);
+        defer ndbclose(db);
+        const addresses = (try db.getIpAddr(a, "some.test", &log.writer)).?;
+        const info = (try db.ipInfo(a, "sys", "one", &.{ "ip", "@dns", "ipnet" }, &log.writer)).?;
+        break :blk .{ addresses, info };
+    };
+    try t.expectEqual(2, addresses.fields.len);
+    try t.expectEqualStrings("192.0.2.21", addresses.fields[0].value);
+    try t.expectEqualStrings("192.0.2.22", addresses.fields[1].value);
+    const values = [_]Str{ "192.0.2.13", "192.0.2.21", "192.0.2.22", "192.0.2.21", "192.0.2.22", "site" };
+    for (info.fields, values) |field, value| try t.expectEqualStrings(value, field.value);
+    try t.expectEqualStrings("ipnet", info.fields[5].attr);
 }

@@ -148,3 +148,20 @@ with tempfile.TemporaryDirectory() as d:
             expected = run(False, *params)
             actual = run(True, *params)
             assert actual == expected, (stage, params, expected, actual)
+
+    # Expansion through a second file preserves repetitions. Once the
+    # child is too large to scan, misses are cached by attribute and value.
+    db.write_text("database file=addresses\nsys=one ip=192.0.2.13 "
+                  "dns=some.test dns=some.test dns=other.test\n")
+    addresses = Path(d) / "addresses"
+    addresses.write_text("dom=some.test ip=192.0.2.21 ip=192.0.2.22\n")
+    params = ("ndbipquery", "-f", db, "sys", "one", "ip", "@dns")
+    for stage in range(3):
+        if stage == 1:
+            with addresses.open("ab") as f:
+                f.write(b"# comment\n" * 14000)
+        if stage == 2:
+            mkhash(addresses, "dom")
+        expected = run(False, *params)
+        actual = run(True, *params)
+        assert actual == expected, (stage, params, expected, actual)
