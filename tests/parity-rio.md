@@ -401,6 +401,11 @@ hidden-window restoration passed on both managers.
   menu 458 pixels wide. Zig truncated at 30 bytes and 278 pixels.
   Shift-Control and button 2 displayed a 647×20 version popup in the
   reference and a 35×36 desktop menu in the port. The probes now agree.
+  The `multirestore` case restores the middle of three hidden clients,
+  hides it again and renames the client that took its place. Reopening
+  the menu on the other X screen started on New in Zig. Both managers
+  now remember the same row across screens and restore the renamed
+  client, then the oldest one as the list shrinks.
   The `duplicates` case fills the hidden list with 128 titles whose
   suffixes differ after the first colon. C showed all 133 rows including
   the five commands. Zig previously omitted the five oldest clients.

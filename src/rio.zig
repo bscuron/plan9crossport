@@ -643,9 +643,9 @@ const Manager = struct {
                 try peer.show(c, c.desktop == desktop);
             }
             peer.desktop = desktop;
-            peer.menu.last[0] = desktop;
             try peer.property(peer.atoms.current, 6, desktop);
         }
+        m.menu.last[0] = desktop;
         try m.fallback(saved);
     }
     fn hide(m: *Manager, i: usize) !void {
@@ -1369,6 +1369,8 @@ fn runManager(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, self: S
     defer for (signals, &old) |sig, *saved| std.posix.sigaction(sig, saved, null);
     {
         var history: History = .{};
+        // b2menu and b3menu each remember one row across all X screens.
+        var last_rows = [2]usize{ 0, 0 };
         var keyboard: Focus = .{};
         var placement_state: Placement = .{};
         var started: usize = 0;
@@ -1379,7 +1381,7 @@ fn runManager(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, self: S
             errdefer screen.events.close();
             try screen.queries.openScreen(io, a, env, n);
             errdefer screen.queries.close();
-            screen.manager = .{ .placement_state = &placement_state, .history = &history, .keyboard = &keyboard, .screens = screens, .a = a, .w = &screen.events, .q = .{ .w = &screen.queries, .a = arena.allocator() }, .atoms = atoms, .count = count, .grey = grey, .scrolling = scrolling, .term = term, .env = env, .screen = n, .menu = try Menu.init(&screen.events, arena.allocator(), &font) };
+            screen.manager = .{ .placement_state = &placement_state, .history = &history, .keyboard = &keyboard, .screens = screens, .a = a, .w = &screen.events, .q = .{ .w = &screen.queries, .a = arena.allocator() }, .atoms = atoms, .count = count, .grey = grey, .scrolling = scrolling, .term = term, .env = env, .screen = n, .menu = try Menu.init(&screen.events, arena.allocator(), &font, &last_rows) };
             screen.manager.debug = debug;
             if (nostalgia) screen.manager.frame.thickness = 3;
             try screen.manager.start(conn.root);
