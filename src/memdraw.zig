@@ -847,6 +847,13 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
         byteChannels(dst.chan) and missingRgb(dst.chan) != 0;
     const layout = if (shared_byte) dst.chan else if (src_layout == rgbaLayout(dst)) src_layout else 0;
     const use_alpha = if (stencil) |m| alphaChannel(m.chan) else false;
+    // For an expanded grey+alpha mask, readbyte writes both bytes
+    // despite alphaonly, then reports a one-byte step. Direct finite
+    // byte-aligned reads instead follow the actual alpha component.
+    const grey_alpha = if (stencil) |m|
+        use_alpha and hasChannel(m.chan, 3) and (m.repl or !byteChannels(m.chan))
+    else
+        false;
     // GREY1 aligned copies read the mask in byte traversal order.
     // readbyte also uses a finite alpha mask directly when the source
     // does not share the destination storage.
@@ -856,6 +863,8 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
         const y = if (reverse) r.max.y - 1 - (iy - r.min.y) else iy;
         var palette: PaletteRow = .{};
         var mask_palette: PaletteRow = .{};
+        var mask_x: ?i32 = null;
+        var grey_byte = false;
         var ix = r.min.x;
         while (ix < r.max.x) : (ix += 1) {
             const x = if (aligned and reverse) r.max.x - 1 - (ix - r.min.x) else ix;
@@ -865,6 +874,14 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
             const coverage: u8 = if (stencil) |m| blk: {
                 const at = samplePoint(m, wrappedAdd(mp, delta)) orelse continue;
                 const input = if (live_mask or (mask_alias and at.y != y)) mask.? else m;
+                if (grey_alpha) {
+                    const mx = mask_x orelse at.x;
+                    const color = input.rgba(draw.Pt(mx, at.y));
+                    mask_x = if (!grey_byte) mx else if (mx + 1 == m.r.max.x) m.r.min.x else mx + 1;
+                    const sample = if (grey_byte) color >> 8 else color;
+                    grey_byte = !grey_byte;
+                    break :blk @truncate(sample);
+                }
                 const v = if (palette_mask) mask_palette.next(input, at, false) else input.rgba(at);
                 break :blk @truncate(if (use_alpha) v else encode(draw.GREY8, v));
             } else 255;
@@ -1179,6 +1196,42 @@ test "indexed alpha scanlines and solid tile draws match libmemdraw" {
         try std.testing.expectEqual(alpha, dst.pixel(draw.ZP));
         try memimagedraw(dst, r, src, draw.ZP, null, draw.ZP, .SoverD);
         try std.testing.expectEqual(alpha, dst.pixel(draw.Pt(1, 0)));
+    }
+}
+
+test "negative tiled pattern origins follow clipped source and mask rows" {
+    const a = std.testing.allocator;
+    const r = draw.Rect(-13, -5, 12, 4);
+    var dst = try Image.init(a, r, draw.RGB16);
+    defer dst.deinit();
+    dst.clipr = draw.Rect(-11, -4, 10, 4);
+    var src = try Image.init(a, draw.Rect(-4, -1, 3, 2), draw.RGB16);
+    defer src.deinit();
+    for (src.data, 0..) |*b, i| b.* = @truncate(37 + 71 * i);
+    src.repl = true;
+    src.clipr = draw.Rect(-10, -7, 12, 6);
+
+    // C unloadmemimage CRCs include finite and repeated masks. Moving
+    // the origins independently changes which input clips the first pixel.
+    const names = [_][]const u8{ "k1", "k2", "k4", "k8", "k8a8", "a8k8", "k4a4", "a4k4", "r8g8b8a8" };
+    const checksums = [_]u32{ 0xe9982542, 0xf5e4631a, 0x7fa4916f, 0x9eeec939, 0x4ebfd9c4, 0x64adef3e, 0xbf41f229, 0xa8997a64, 0xc4d60ee6 };
+    for (names, checksums) |name, expected| {
+        var crc = std.hash.Crc32.init();
+        for ([_]bool{ false, true }) |repl| {
+            var m = try Image.init(a, if (repl) draw.Rect(-3, -2, 2, 1) else draw.Rect(-12, -9, 14, 5), draw.strtochan(name));
+            defer m.deinit();
+            for (m.data, 0..) |*b, i| b.* = @truncate(51 + 37 * i);
+            m.repl = repl;
+            m.clipr = draw.Rect(-9, -5, 14, 4);
+            for ([_]i32{ 0, 1, 2, 3 }) |q| {
+                for (0..12) |op| {
+                    for (dst.data, 0..) |*b, i| b.* = @truncate(13 + 45 * i);
+                    try memimagedraw(dst, draw.Rect(-14, -6, 13, 5), src, draw.Pt(-14 + q, -6 - q), m, draw.Pt(-11 - q, -8 + q), @fromBackingInt(@intCast(op)));
+                    crc.update(dst.data);
+                }
+            }
+        }
+        try std.testing.expectEqual(expected, crc.final());
     }
 }
 
