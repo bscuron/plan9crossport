@@ -229,6 +229,26 @@ test "libdraw named attachment, public screen, stacking and window origins" {
         try mix.free();
     }
     try checkFontDpi(&d);
+    if (env.get("P9_TEST_FONT")) |spec| try checkDisplayFormats(&d, spec);
+}
+
+fn checkDisplayFormats(d: *Display, spec: []const u8) !void {
+    const Font = @import("font.zig").Font;
+    for ([_]u8{ 0, 1, 2, 4, 8, 32 }, [_]i32{ 4, 5, 6, 7, 8, 8 }) |limit, width| {
+        var local = try Font.openLocal(t.io, t.allocator, spec);
+        defer local.deinit();
+        local.subfont_depth = limit;
+        try t.expectEqual(width, try local.runeWidth('A'));
+        try t.expectEqual(9, try local.runeWidth('B'));
+    }
+    const f = try d.openFont(spec);
+    defer f.deinit();
+    try t.expectEqual(draw.Pt(17, 20), try f.measure(.{ .utf8 = "AB" }, 2));
+    const base = try d.allocImage(draw.Rect(0, 0, 8, 8), draw.GREY8, false, 0x000000ff);
+    const stack = try d.allocScreen(base, try d.constant(false), false);
+    try t.expectError(error.ServerError, stack.allocWindow(base.r, .backup, 0xffffffff));
+    try stack.free();
+    try base.free();
 }
 
 fn checkFontDpi(d: *Display) !void {

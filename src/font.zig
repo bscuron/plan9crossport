@@ -68,6 +68,7 @@ pub const Font = struct {
     height: i32,
     ascent: i32,
     ranges: []Range,
+    subfont_depth: u8 = 8,
     scale: i32 = 1,
     pcf: ?@import("pcf.zig") = null,
     outline: ?*const @import("ttf.zig") = null,
@@ -194,7 +195,11 @@ pub const Font = struct {
             const low = try std.fmt.parseInt(u21, first, 0);
             const high = try std.fmt.parseInt(u21, second, 0);
             if (high < low) return error.BadFont;
-            try ranges.append(a, .{ .low = low, .high = high, .offset = if (fourth == null) 0 else try std.fmt.parseInt(u16, third, 0), .path = if (std.fs.path.isAbsolute(filename)) filename else try std.fs.path.join(a, &.{ std.fs.path.dirname(path) orelse ".", filename }) });
+            const subpath = if (std.mem.eql(u8, filename, "*default*") or std.fs.path.isAbsolute(filename))
+                filename
+            else
+                try std.fs.path.join(a, &.{ std.fs.path.dirname(path) orelse ".", filename });
+            try ranges.append(a, .{ .low = low, .high = high, .offset = if (fourth == null) 0 else try std.fmt.parseInt(u16, third, 0), .path = subpath });
         }
         if (ranges.items.len == 0) return error.BadFont;
         return .{ .arena = arena, .io = io, .height = height, .ascent = ascent, .ranges = ranges.items };
@@ -227,10 +232,17 @@ pub const Font = struct {
     }
     fn read(f: *Font, path: Str) !Subfont {
         const a = f.arena.allocator();
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        for ([_]Str{ "", ".3", ".2", ".1", ".0" }) |suffix| {
+        if (std.mem.eql(u8, path, "*default*")) return Subfont.load(a, @embedFile("font/lucm/latin1.9"));
+        // libdraw/subfontname.c tries the highest usable log-depth
+        // suffix first. An unsuffixed subfont is the final fallback.
+        var buf: [std.fs.max_path_bytes + 2]u8 = undefined;
+        for ([_]Str{ ".3", ".2", ".1", ".0", "" }, [_]u8{ 8, 4, 2, 1, 0 }) |suffix, depth| {
+            if (depth > f.subfont_depth) continue;
             const file = try std.fmt.bufPrint(&buf, "{s}{s}", .{ path, suffix });
-            const bytes = Io.Dir.cwd().readFileAlloc(f.io, file, a, .limited(1 << 25)) catch |err| if (err == error.FileNotFound) continue else return err;
+            const bytes = Io.Dir.cwd().readFileAlloc(f.io, file, a, .limited(1 << 25)) catch |err| switch (err) {
+                error.FileNotFound, error.AccessDenied => continue,
+                else => return err,
+            };
             return Subfont.load(a, bytes);
         }
         return error.FileNotFound;

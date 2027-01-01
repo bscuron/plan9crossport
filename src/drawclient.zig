@@ -1107,6 +1107,9 @@ pub const TextFont = struct {
     // cachechars leaves the next rune pending if it would displace
     // a glyph already referenced by this batch.
     fn cacheChars(f: *TextFont, input: *Text, indexes: []u16) !usize {
+        if (f.pair != null) {
+            f.font.subfont_depth = if (f.display.window) |w| draw.chantodepth(w.image.chan) else 0;
+        }
         var n: usize = 0;
         while (n < indexes.len) {
             const rune = input.peek() orelse break;
@@ -1197,7 +1200,10 @@ pub const Screen = struct {
     chan: u32,
 
     pub fn allocWindow(s: Screen, r: draw.Rectangle, refresh: Refresh, color: u32) !Image {
-        return s.display.allocate(s.id, r, s.chan, false, refresh, color);
+        // _allocwindow requests the display's channel even when the
+        // target stack has a different base. The server checks compatibility.
+        const chan = if (s.display.window) |w| w.image.chan else s.chan;
+        return s.display.allocate(s.id, r, chan, false, refresh, color);
     }
     pub fn free(s: Screen) !void {
         try s.display.release('F', s.id, true);
