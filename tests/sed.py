@@ -84,3 +84,36 @@ with tempfile.TemporaryDirectory() as tmp:
                    "w out\n?", "w out\ns/a/\\1/", "w out\nr out", "r out\nw out"):
         check(script, existing=b"old")
         check("-l", script, existing=b"old")
+
+    # y processes \n specially, but other backslashes occupy a position
+    # of their own in both alphabets. Duplicate source runes use the last
+    # mapping, and all runes are translated simultaneously.
+    for script in (
+        "y", "y/", "y//", "y///", "y/aa/12/", "y/abc/bca/", "yλabλβγλ",
+        r"y/ab/\t/", r"y/a/\t/", r"y/\t/ab/", r"y/\t/a/", r"y/ab/\\/",
+        r"y/ab/\nZ/", r"y/ab/\n/", r"y/a/\n/", r"N;y/\n/!/", r"y/ab/\//",
+        "y/β🐈/🐈β/;p",
+    ):
+        check(script, data="abc\\tn\nβ🐈\n".encode())
+
+    # Branches and definitions share one table across script fragments.
+    # Allocation happens on the first reference, including forward jumps.
+    for script in (
+        ":x p", ":x #note", ":x#note", ":x\t", ":\tx", ": x;p",
+        "b\tx\n:x", "b    x\n:x", "b x\n:x;p", ":x;:x", ":\n:",
+        "b λλλλλλλ\n:λλλλλλλ", "t λλλλλλλλ", "t x\nb y\n:y",
+    ):
+        check(script)
+    for count in (48, 49):
+        definitions = "\n".join(":x" + str(i) for i in reversed(range(count)))
+        for op in ("t", "b"):
+            refs = "\n".join(op + " x" + str(i) for i in range(count))
+            check(refs)
+            check("-e", refs, "-e", definitions)
+        check("-e", "t x0\n" * 60, "-e", definitions)
+
+    # The regular expression buffer counts bytes, including escapes.
+    for pattern_text in ("a" * 511, "a" * 513, "β" * 255, "β" * 257,
+                         r"\n" * 255, r"\n" * 257):
+        check("/" + pattern_text + "/p")
+        check("sλ" + pattern_text + "λXλ")

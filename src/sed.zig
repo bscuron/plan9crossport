@@ -71,7 +71,7 @@ const Program = struct {
     code: std.ArrayList(Command) = .empty,
     regexes: std.ArrayList(*regexp.EditorMatcher) = .empty,
     files: std.StringHashMapUnmanaged(*Io.File.Writer) = .empty,
-    labels: std.StringHashMapUnmanaged(usize) = .empty,
+    labels: std.StringHashMapUnmanaged(?usize) = .empty,
     blocks: std.ArrayList(usize) = .empty,
     text_left: usize = 10000,
     rest: Str = "",
@@ -129,7 +129,11 @@ const Program = struct {
     }
 
     fn expression(p: *Program, delim: Str) !*regexp.EditorMatcher {
+        const before = p.rest.len;
         const pattern = p.string(delim, true) catch |err| return if (err == error.Syntax) error.TooMuchText else err;
+        // compile uses a 512-byte UTF-8 buffer. It retains the backslash
+        // of a newline escape, so count the original pattern bytes.
+        if (before - p.rest.len - delim.len > 512) return error.TooMuchText;
         if (pattern.len == 0) return p.regexes.getLastOrNull() orelse error.NoPreviousExpression;
         const re = try p.a.create(regexp.EditorMatcher);
         re.* = try regexp.EditorMatcher.init(p.gpa, pattern, .{});
@@ -151,12 +155,59 @@ const Program = struct {
     }
 
     fn label(p: *Program, definition: bool) !Str {
-        p.space();
+        p.rest = std.mem.trimStart(u8, p.rest, " ");
         const n = if (definition) std.mem.findAny(u8, p.rest, "; \t#") orelse p.rest.len else p.rest.len;
         const name = p.rest[0..n];
         if (runeCount(name) > 7) return error.LabelTooLong;
         p.rest = p.rest[n..];
+        // Branches reserve entries before their definitions. Slot zero
+        // belongs to the implicit end-of-script target.
+        if (name.len == 0 and !definition) return name;
+        const entry = try p.labels.getOrPut(p.a, name);
+        if (!entry.found_existing) {
+            if (p.labels.count() > 48 + @as(usize, @intFromBool(p.labels.contains("")))) return error.TooManyLabels;
+            entry.value_ptr.* = null;
+        }
+        if (definition) {
+            if (entry.value_ptr.* != null) return error.DuplicateLabel;
+            entry.value_ptr.* = p.code.items.len;
+            if (p.rest.len != 0 and p.rest[0] != ';' and p.rest[0] != '#') return error.Syntax;
+        }
         return name;
+    }
+
+    fn yRune(source: *Str) !u21 {
+        const r = utf.decode(source.*) orelse return error.Syntax;
+        source.* = source.*[r.width..];
+        if (r.value == '\\' and source.len != 0 and source.*[0] == 'n') {
+            source.* = source.*[1..];
+            return '\n';
+        }
+        return r.value;
+    }
+
+    fn transliteration(p: *Program, cmd: *Command) !void {
+        if (p.rest.len == 0) return;
+        const delim = try p.delimiter();
+        var left = p.rest;
+        // ycomp skips quoted runes when locating the second alphabet.
+        // During translation only \n is special. Other backslashes
+        // occupy a position of their own in either alphabet.
+        while (!std.mem.startsWith(u8, p.rest, delim)) {
+            _ = p.take('\\');
+            const r = utf.decode(p.rest) orelse return error.Syntax;
+            if (r.value == '\n') return error.Syntax;
+            p.rest = p.rest[r.width..];
+        }
+        p.rest = p.rest[delim.len..];
+        while (!std.mem.startsWith(u8, left, delim)) {
+            if (std.mem.startsWith(u8, p.rest, delim)) return error.Syntax;
+            const from = try yRune(&left);
+            const to = try yRune(&p.rest);
+            try cmd.map.put(p.a, from, to);
+        }
+        if (!std.mem.startsWith(u8, p.rest, delim)) return error.Syntax;
+        p.rest = p.rest[delim.len..];
     }
 
     // fcomp shares addspace across all -e and -f scripts. Each compiled
@@ -243,10 +294,7 @@ const Program = struct {
                     continue;
                 },
                 ':' => {
-                    const name = try p.label(true);
-                    if (p.labels.contains(name)) return error.DuplicateLabel;
-                    if (p.labels.count() >= 48) return error.TooManyLabels;
-                    try p.labels.put(p.a, name, p.code.items.len);
+                    _ = try p.label(true);
                     continue;
                 },
                 'b', 't' => cmd.value = try p.label(false),
@@ -269,18 +317,7 @@ const Program = struct {
                     if (p.take('P')) cmd.print = 'P';
                     if (p.take('w')) try p.outputFile(&cmd);
                 },
-                'y' => {
-                    const delim = try p.delimiter();
-                    var left = try p.string(delim, false);
-                    var right = try p.string(delim, false);
-                    while (utf.decode(left)) |r| {
-                        const s = utf.decode(right) orelse return error.Syntax;
-                        try cmd.map.put(p.a, r.value, s.value);
-                        left = left[r.width..];
-                        right = right[s.width..];
-                    }
-                    if (right.len != 0) return error.Syntax;
-                },
+                'y' => try p.transliteration(&cmd),
                 '=', 'd', 'D', 'g', 'G', 'h', 'H', 'l', 'n', 'N', 'p', 'P', 'q', 'x' => {},
                 else => return error.UnrecognizedCommand,
             }
@@ -324,7 +361,7 @@ const Program = struct {
     fn resolve(p: *Program) !void {
         if (p.blocks.items.len != 0) return error.ExtraOpeningBrace;
         for (p.code.items) |*c| {
-            if (c.op == 'b' or c.op == 't') c.target = if (c.value.len == 0) p.code.items.len else p.labels.get(c.value) orelse {
+            if (c.op == 'b' or c.op == 't') c.target = if (c.value.len == 0) p.code.items.len else p.labels.get(c.value).? orelse {
                 p.line = c.value;
                 return error.UndefinedLabel;
             };
