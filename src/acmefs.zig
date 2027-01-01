@@ -3095,13 +3095,13 @@ const View = struct {
             // getarg uses the full source range for $acmeaddr. The
             // argument itself omits the address of a resolved file.
             const point = arg.dot.start == arg.dot.end;
-            var r = if (point) lookupRange(text, arg.dot.start, true) else arg.dot;
+            var r = trimUrl(text, if (point) lookupRange(text, arg.dot.start, true) else arg.dot);
             const token = text[r.start..r.end];
             const include = r.start > 0 and r.end < text.len and text[r.start - 1] == '<' and text[r.end] == '>';
             const end = addressSeparator(token) orelse token.len;
             const path = try v.resolvedPath(owner, token[0..end], include);
             errdefer if (path) |resolved| h.a.free(resolved);
-            if (point and path == null and end != 0) r = lookupRange(text, arg.dot.start, false);
+            if (point and path == null and (end != 0 or token.len == 0)) r = lookupRange(text, arg.dot.start, false);
             const value = text[r.start..r.end];
             const q0 = runes(text[0..r.start]);
             const q1 = q0 + runes(value);
@@ -4345,30 +4345,51 @@ const View = struct {
         const c: u8 = @intCast(rune);
         return word(c) or (file and std.mem.findScalar(u8, ".-+/:@\\", c) != null);
     }
+    fn isUrl(text: Str) bool {
+        return std.mem.startsWith(u8, text, "http://") or std.mem.startsWith(u8, text, "https://");
+    }
+    fn trimUrl(text: Str, r: Range) Range {
+        // expandfile removes a single end-of-sentence period, including
+        // from explicit selections. Keep the source coordinates in bytes.
+        if (isUrl(text[r.start..r.end]) and text[r.end - 1] == '.') return .{ .start = r.start, .end = r.end - 1 };
+        return r;
+    }
     fn lookupRange(text: Str, at: usize, file: bool) Range {
         var lo = at;
         var hi = at;
+        // expandfile accepts address and regexp syntax to the left of
+        // the click, then validates the filename before the first colon.
+        const extra = "^*?#,;[]()$";
         while (lo != 0) {
             const prev = previous(text, lo);
-            if (!lookupRune(text[prev..], file)) break;
+            if (!lookupRune(text[prev..], file) and !(file and std.mem.findScalar(u8, extra, text[prev]) != null)) break;
             lo = prev;
         }
         while (hi < text.len and lookupRune(text[hi..], file)) hi = advance(text, hi, 1);
         if (!file) return .{ .start = lo, .end = hi };
-        // Keep a native drive prefix, then consume only the Acme address.
-        // A diagnostic's second colon starts the column number or message.
         const token = text[lo..hi];
-        const prefix: usize = if (token.len >= 3 and std.ascii.isAlphabetic(token[0]) and token[1] == ':' and
-            (token[2] == '/' or token[2] == '\\')) 3 else 0;
-        if (std.mem.findScalar(u8, token[prefix..], ':')) |offset| {
-            const sep = lo + prefix + offset;
+        const url = isUrl(token);
+        const colon = std.mem.findScalar(u8, token, ':') orelse token.len;
+        if (!url and std.mem.findAny(u8, token[0..colon], extra) != null)
+            return .{ .start = at, .end = at };
+
+        // Skip the URL scheme or a native drive prefix. For a URL, C
+        // takes the next colon or the nearest one behind the click.
+        const drive = token.len >= 3 and std.ascii.isAlphabetic(token[0]) and token[1] == ':' and
+            (token[2] == '/' or token[2] == '\\');
+        const start = if (url) lo + colon + 1 else if (drive) lo + 3 else lo;
+        var separator = std.mem.findScalarPos(u8, text[0..hi], if (url) @max(start, at) else start, ':');
+        if (url and separator == null and at > start) {
+            if (std.mem.findScalarLast(u8, text[start..at], ':')) |i| separator = start + i;
+        }
+        if (separator) |sep| {
             hi = sep;
             if (sep + 1 < text.len and std.mem.findScalar(u8, address_chars, text[sep + 1]) != null) {
                 hi += 1;
                 while (hi < text.len and std.mem.findScalar(u8, address_chars, text[hi]) != null) {
                     const c = text[hi];
                     hi += 1;
-                    if (c == '/' or c == '?') {
+                    if (!url and (c == '/' or c == '?')) {
                         while (hi < text.len and text[hi] > ' ') {
                             const ch = text[hi];
                             hi += 1;
@@ -4400,6 +4421,7 @@ const View = struct {
         return true;
     }
     fn addressSeparator(raw: Str) ?usize {
+        if (isUrl(raw)) return null;
         // Do not interpret the drive prefix of C:\file or C:/file as
         // an address. A second colon can still introduce a sam address.
         const drive = raw.len >= 3 and std.ascii.isAlphabetic(raw[0]) and raw[1] == ':' and (raw[2] == '\\' or raw[2] == '/');
@@ -4515,11 +4537,18 @@ const View = struct {
     fn resolvedPath(v: *View, w: ?*Window, name: Str, include: bool) !?Str {
         const a = v.host.a;
         if (name.len == 0) return null;
+        if (isUrl(name)) return try a.dupe(u8, name);
         if (std.mem.findAny(u8, name, "\x00\n\r") != null) return null;
-        const inc = if (include and w != null) try v.includePath(w.?, name) else null;
-        const path = inc orelse try v.editPath(w, a, name);
+        if (include) {
+            if (w) |owner| if (try v.includePath(owner, name)) |path| return path;
+            // includename falls back to the spelling between the brackets,
+            // relative to Acme's working directory, not the source file.
+            if (try v.lookupExists(name)) return try a.dupe(u8, name);
+            return null;
+        }
+        const path = try v.editPath(w, a, name);
         errdefer a.free(path);
-        if (inc != null or try v.lookupExists(path)) return path;
+        if (try v.lookupExists(path)) return path;
         a.free(path);
         return null;
     }
@@ -4638,6 +4667,7 @@ const View = struct {
             }
         }
         if (hi == lo) return;
+        if (lookup and (!w.isdir or in_tag)) hi = trimUrl(text, .{ .start = lo, .end = hi }).end;
         const needle = text[lo..hi];
         const bracketed = !w.isdir and lo > 0 and hi < text.len and text[lo - 1] == '<' and text[hi] == '>';
         const source = if (argument) |arg| try arg.resolve(v) else null;
@@ -4705,6 +4735,7 @@ const View = struct {
         // A click inside a selected tag expression leaves the pointer
         // there so repeated clicks can step through the body matches.
         const jump = !(in_tag and selected_click);
+        if (isUrl(needle) and (!w.isdir or in_tag)) return v.openUrl(w, needle, jump);
         if (bracketed) {
             if (try v.includePath(w, needle)) |path| {
                 defer v.host.a.free(path);
@@ -4726,7 +4757,7 @@ const View = struct {
                 try v.openReference(address, dir, false);
                 return v.placeLook(jump);
             }
-            if (v.openReference(needle, dir, w.isdir and !in_tag)) |_| return v.placeLook(jump) else |err| {
+            if (v.openReference(needle, if (bracketed) cwd else dir, w.isdir and !in_tag)) |_| return v.placeLook(jump) else |err| {
                 if ((w.isdir and !in_tag) or (err != error.FileNotFound and err != error.NotDir)) return err;
             }
         }
@@ -4742,6 +4773,24 @@ const View = struct {
             w.origin = old_origin;
         }
         try v.placeLook(jump);
+    }
+    fn openUrl(v: *View, source: *Window, url: Str, jump: bool) !void {
+        // Without an event reader or accepting plumber, openfile creates
+        // a named, empty window. A URL has no local file to load.
+        const h = v.host;
+        const name = try v.editPath(null, h.a, url);
+        defer h.a.free(name);
+        if (v.existingPath(url) orelse v.existingPath(name)) |other| {
+            v.activate(other.id);
+            return v.placeLook(jump);
+        }
+        const opened = try h.create(name);
+        try opened.copyIncludes(h.a, source);
+        opened.indent = source.indent;
+        opened.tabstop = source.tabstop;
+        v.placeFile(opened, v.selected, source);
+        try v.placeLook(jump);
+        try h.warn("can't open <nil>: Bad address\n", .{});
     }
     fn placeLook(v: *View, jump: bool) !void {
         const target = try v.current();
@@ -10931,6 +10980,79 @@ test "Acme final Del and Delcol leave no replacement files and row Newcol create
     try v.paint();
     try t.expectEqual(next.id, v.focus);
     try t.expectEqual(1, v.ncol);
+}
+
+test "Acme B2 and B3 apply different word boundaries to URLs and delimiters" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("one");
+    const cases = [_]struct { Str, usize, u8, Str, u8 }{
+        .{ "https://example.invalid/a-b.", 3, 'L', "https://example.invalid/a-b", 5 },
+        .{ "<https://example.invalid/a>", 3, 'L', "https://example.invalid/a", 5 },
+        .{ "(https://example.invalid/a)", 3, 'L', "https", 0 },
+        .{ "(./src/acmefs.zig)", 8, 'L', "acmefs", 0 },
+        .{ "<./src/acmefs.zig>", 8, 'L', "./src/acmefs.zig", 5 },
+        .{ "http://ab.invalid:8080/path", 5, 'L', "http://ab.invalid:8080/", 5 },
+        .{ "http://ab.invalid/p?q=z", 5, 'L', "http://ab.invalid/p", 5 },
+        .{ "https://example.invalid/a..", 6, 'R', "https://example.invalid/a.", 5 },
+        .{ "http://two.invalid/a.", 1, 'X', "http", 0 },
+        .{ "abc|λ/foo:bar", 3, 'X', "abc|λ/foo", 0 },
+        .{ "<./two>", 2, 'X', "<./two>", 0 },
+        .{ "(./two)", 2, 'X', "./two", 0 },
+        .{ "x\u{a0}two", 3, 'X', "two", 0 },
+    };
+    for (cases) |case| {
+        const line, const pos, const op, const expected, const flags = case;
+        w.readers = 0;
+        const text = try std.mem.concat(a, u8, &.{ "λ ", line });
+        defer a.free(text);
+        try w.replace(&h, .{ .start = 0, .end = w.doc.body.items.len }, text);
+        w.dot = .{ .start = 0, .end = "λ".len };
+        w.events.clearRetainingCapacity();
+        w.readers = 1;
+        const at = advance(text, 0, pos + 2);
+        try v.action(w, op, .{ .start = at, .end = at }, false);
+        var input = Io.Reader.fixed(w.events.items);
+        const e = (try @import("acme.zig").Event.read(&input)).?;
+        try t.expectEqualStrings(expected, e.expanded.text.bytes());
+        try t.expectEqual(flags | 2, e.original.flag);
+        try t.expectEqual(flags, e.expanded.flag);
+        const start = std.mem.find(u8, text, expected).?;
+        try t.expectEqual(runes(text[0..start]), e.expanded.q0);
+        try t.expectEqual(runes(text[0..start]) + runes(expected), e.expanded.q1);
+    }
+}
+
+test "Acme expands selected URL arguments and reuses unplumbed URL windows" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    const url = "https://example.invalid/x?q=foo";
+    try w.replace(&h, zero, url ++ ".");
+    w.dot = .{ .start = 0, .end = url.len + 1 };
+    v.selection_owner = w.id;
+    const arg = try View.Argument.capture(&v, w).?.resolve(&v);
+    defer arg.deinit(a);
+    try t.expectEqualStrings(url, arg.text);
+    try t.expectEqualStrings(url, arg.path.?);
+    try v.look(w, w.dot.end);
+    const opened = try v.current();
+    try t.expect(opened.id != w.id);
+    try t.expectEqualStrings("", opened.doc.body.items);
+    try t.expectEqualStrings("can't open <nil>: Bad address\n", h.get(h.error_window.?).?.doc.body.items);
+    v.activate(w.id);
+    try v.look(w, 1);
+    try t.expectEqual(opened.id, v.focus);
+    try t.expectEqual(3, h.windows.items.len);
 }
 
 test "Acme B2 expands execution characters, respects selection endpoints and recognizes builtin arguments" {
