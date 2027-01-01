@@ -63,14 +63,21 @@ pub const Multiplexer = struct {
 
     transport: Transport,
     dispatcher: Dispatcher,
+    fid_lock: Io.Mutex,
+    free_fids: std.ArrayList(u32),
+    next_fid: u32,
 
     pub fn init(m: *Multiplexer, io: Io, allocator: std.mem.Allocator, base: *Client) !void {
         if (base.shared != null) return error.Busy;
+        m.fid_lock = .init;
+        m.free_fids = .empty;
+        m.next_fid = 0;
         m.transport = .{ .base = base, .allocator = allocator };
         m.dispatcher = try Dispatcher.init(io, allocator, &m.transport, 0, 256);
     }
-    /// Join all callers first. The original session retains the connection.
+    /// Close managed files and join all callers first. The original session retains the connection.
     pub fn deinit(m: *Multiplexer) void {
+        m.free_fids.deinit(m.transport.allocator);
         m.dispatcher.deinit(m.transport.allocator);
         m.* = undefined;
     }
@@ -83,11 +90,65 @@ pub const Multiplexer = struct {
             .limit = base.limit,
             .unit = base.unit,
             .root_fid = base.root_fid,
+            .root_qid = base.root_qid,
             .fid = fid,
             .debug = base.debug,
             .quiet = base.quiet,
             .shared = m,
         };
+    }
+
+    // _fsgetfid hands out ascending numbers in chunks of 32. Reserve enough
+    // space for every live fid so returning a number never needs to allocate.
+    fn getFid(m: *Multiplexer) !u32 {
+        const io = m.dispatcher.io;
+        try m.fid_lock.lock(io);
+        defer m.fid_lock.unlock(io);
+        if (m.free_fids.pop()) |id| return id;
+        if (m.next_fid == p.nofid) return error.NoFids;
+        const end = m.next_fid +| 32;
+        try m.free_fids.ensureTotalCapacity(m.transport.allocator, end);
+        var id = end;
+        while (id > m.next_fid) {
+            id -= 1;
+            if (id != m.transport.base.root_fid) m.free_fids.appendAssumeCapacity(id);
+        }
+        m.next_fid = end;
+        return m.free_fids.pop().?;
+    }
+    fn putFid(m: *Multiplexer, id: u32) void {
+        const io = m.dispatcher.io;
+        m.fid_lock.lockUncancelable(io);
+        defer m.fid_lock.unlock(io);
+        m.free_fids.appendAssumeCapacity(id);
+    }
+    /// Use managed file operations on a session with only its root attached.
+    /// Each returned File owns a fid until close or remove, including on
+    /// remove failure. Do not interleave manually numbered clients.
+    pub fn walk(m: *Multiplexer, path: Str) !File {
+        const a = m.transport.allocator;
+        const c = try a.create(Client);
+        errdefer a.destroy(c);
+        c.* = m.client(try m.getFid());
+        errdefer m.putFid(c.fid);
+        const qid = try c.walkQid(path);
+        return .{ .client = c, .fid = c.fid, .managed = true, .qid = qid };
+    }
+    pub fn open(m: *Multiplexer, path: Str, mode: u8) !File {
+        var f = try m.walk(path);
+        errdefer f.close();
+        try f.open(mode);
+        return f;
+    }
+    pub fn create(m: *Multiplexer, path: Str, mode: u8, perm: u32) !File {
+        const parts = std.mem.cutScalarLast(u8, path, '/') orelse .{ "", path };
+        var f = try m.walk(parts[0]);
+        errdefer f.close();
+        try f.create(parts[1], mode, perm);
+        return f;
+    }
+    pub fn remove(m: *Multiplexer, path: Str) !void {
+        try (try m.walk(path)).remove();
     }
 
     fn exchange(m: *Multiplexer, c: *Client, request: Msg) !Msg {
@@ -114,6 +175,7 @@ pub const Client = struct {
     unit: u32 = 4096,
     tag: u16 = 0,
     root_fid: u32 = 1,
+    root_qid: p.Qid = .{},
     fid: u32 = 2,
     debug: bool = false,
     quiet: bool = false,
@@ -170,9 +232,12 @@ pub const Client = struct {
         if (!eq(r.version, "9P2000") or r.msize <= 24 or r.msize > capacity) return error.BadVersion;
         c.limit = r.msize;
         c.unit = @min(4096, c.limit - 24);
-        _ = try c.call(.{ .kind = .Tattach, .fid = c.root_fid, .uname = user, .aname = aname });
+        c.root_qid = (try c.call(.{ .kind = .Tattach, .fid = c.root_fid, .uname = user, .aname = aname })).qid;
     }
     pub fn walk(c: *Client, path: Str) !void {
+        _ = try c.walkQid(path);
+    }
+    fn walkQid(c: *Client, path: Str) !p.Qid {
         var it = std.mem.tokenizeScalar(u8, path, '/');
         var t = Msg{ .kind = .Twalk, .fid = c.root_fid, .newfid = c.fid };
         errdefer if (t.fid != c.root_fid) c.file().close();
@@ -186,7 +251,9 @@ pub const Client = struct {
             t.names[t.nwalk] = part;
             t.nwalk += 1;
         }
-        if ((try c.call(t)).nwalk != t.nwalk) return error.PartialWalk;
+        const reply = try c.call(t);
+        if (reply.nwalk != t.nwalk) return error.PartialWalk;
+        return if (reply.nwalk == 0) c.root_qid else reply.qids[reply.nwalk - 1];
     }
     /// Path operations walk from root_fid and require c.fid to be unused.
     /// The returned strings borrow storage and survive further RPCs.
@@ -249,16 +316,43 @@ pub const Client = struct {
     }
 };
 
-/// A cursor for an already-open fid. The caller owns the fid and serializes
-/// access to the client. Positioned operations leave the cursor unchanged.
+/// A cursor for one fid. A File returned by Multiplexer owns its client
+/// and must be closed or removed exactly once. Client.file borrows its
+/// client. Positioned operations leave the cursor unchanged.
 pub const File = struct {
     client: *Client,
     fid: u32,
     offset: i64 = 0,
 
+    managed: bool = false,
+    qid: p.Qid = .{},
+    mode: ?u8 = null,
+
+    fn release(f: File) void {
+        if (!f.managed) return;
+        const m = f.client.shared.?;
+        m.putFid(f.fid);
+        m.transport.allocator.destroy(f.client);
+    }
+    /// Like fsfopen and fsfcreate, retain the qid obtained by walking.
+    pub fn open(f: *File, mode: u8) !void {
+        _ = try f.client.call(.{ .kind = .Topen, .fid = f.fid, .mode = mode });
+        f.mode = mode;
+    }
+    pub fn create(f: *File, name: Str, mode: u8, perm: u32) !void {
+        _ = try f.client.call(.{ .kind = .Tcreate, .fid = f.fid, .name = name, .mode = mode, .perm = perm });
+        f.mode = mode;
+    }
+    /// Tremove implicitly clunks the fid even when the server refuses.
+    pub fn remove(f: File) !void {
+        defer f.release();
+        _ = try f.client.call(.{ .kind = .Tremove, .fid = f.fid });
+    }
+
     /// fsclose ignores clunk errors. Use a separate frame to preserve the
     /// caller's Rerror text when cleaning up a failed path operation.
     pub fn close(f: File) void {
+        defer f.release();
         const c = f.client;
         var cleanup = Client{ .reader = c.reader, .writer = c.writer, .limit = c.limit, .debug = c.debug, .quiet = true, .shared = c.shared };
         _ = cleanup.call(.{ .kind = .Tclunk, .fid = f.fid }) catch {};
@@ -815,6 +909,24 @@ test "9P client and ramfs interoperate over a loopback stream" {
     try c.access("file", 4);
     try std.testing.expectEqualStrings("file", info.name);
     try std.testing.expectEqual(5, info.length);
+
+    var shared: Multiplexer = undefined;
+    try shared.init(io, std.testing.allocator, &c);
+    defer shared.deinit();
+    const clone = try shared.walk(".");
+    try std.testing.expectEqual(c.root_qid, clone.qid);
+    clone.close();
+    var created = try shared.create("new", 2, 0o666);
+    const id = created.fid;
+    try std.testing.expectEqual(3, try created.write("xyz"));
+    created.close();
+    var opened = try shared.open("new", 0);
+    try std.testing.expectEqual(id, opened.fid);
+    try std.testing.expectEqual(0, opened.offset);
+    try std.testing.expectEqual(3, try opened.read(&tail));
+    try std.testing.expectEqualStrings("xyz", &tail);
+    opened.close();
+    try shared.remove("new");
 }
 
 // Keep the parent fid for Tcreate. Only an explicit missing leaf permits
@@ -1260,6 +1372,94 @@ test "lib9pclient mux isolates remote and reply type errors while reusing the ta
         const request = try receive(&wire, &frame);
         try t.expectEqual(0, request.tag);
         try t.expectEqual(fid, request.fid);
+    }
+    try t.expectEqual(0, wire.bufferedLen());
+}
+
+test "lib9pclient allocates fid chunks in order and reuses the most recent return" {
+    const t = std.testing;
+    var base = Client{ .reader = undefined, .writer = undefined, .root_fid = 0 };
+    var shared: Multiplexer = undefined;
+    try shared.init(t.io, t.allocator, &base);
+    defer shared.deinit();
+    for (1..35) |n| try t.expectEqual(n, try shared.getFid());
+    shared.putFid(33);
+    shared.putFid(2);
+    try t.expectEqual(2, try shared.getFid());
+    try t.expectEqual(33, try shared.getFid());
+    try t.expectEqual(64, shared.next_fid);
+}
+
+test "lib9pclient returns managed fids after failed walks opens creates and removes" {
+    const t = std.testing;
+    var replies: [512]u8 = undefined;
+    var len: usize = 0;
+    var walked = Msg{ .kind = .Rwalk, .nwalk = 1 };
+    walked.qids[0].path = 55;
+    const denied = Msg{ .kind = .Rerror, .ename = "permission denied" };
+    for ([_]Msg{
+        denied,
+        walked,
+        denied,
+        .{ .kind = .Rclunk },
+        walked,
+        denied,
+        .{ .kind = .Rclunk },
+        walked,
+        denied,
+        walked,
+        .{ .kind = .Ropen, .qid = .{ .path = 77 } },
+        .{ .kind = .Rerror, .ename = "clunk failed" },
+        .{ .kind = .Rwalk },
+        .{ .kind = .Rclunk },
+    }) |msg| len += (try msg.encode(replies[len..])).len;
+    var input = Io.Reader.fixed(replies[0..len]);
+    var requests = Io.Writer.Allocating.init(t.allocator);
+    defer requests.deinit();
+    var base = Client{ .reader = &input, .writer = &requests.writer, .root_fid = 0, .quiet = true };
+    var shared: Multiplexer = undefined;
+    try shared.init(t.io, t.allocator, &base);
+    defer shared.deinit();
+    try t.expectError(error.Remote, shared.walk("missing"));
+    try t.expectError(error.Remote, shared.open("file", 2));
+    try t.expectError(error.Remote, shared.create("dir/new", 1, 0o644));
+    try t.expectError(error.Remote, shared.remove("file"));
+    var opened = try shared.open("file", 2);
+    try t.expectEqual(55, opened.qid.path);
+    try t.expectEqual(2, opened.mode.?);
+    _ = try opened.seek(88, .start);
+    opened.close();
+    const clone = try shared.walk(".");
+    try t.expectEqual(0, clone.qid.path);
+    try t.expectEqual(null, clone.mode);
+    try t.expectEqual(0, clone.offset);
+    clone.close();
+
+    var wire = Io.Reader.fixed(requests.written());
+    var frame: [128]u8 = undefined;
+    for ([_]p.Kind{
+        .Twalk,
+        .Twalk,
+        .Topen,
+        .Tclunk,
+        .Twalk,
+        .Tcreate,
+        .Tclunk,
+        .Twalk,
+        .Tremove,
+        .Twalk,
+        .Topen,
+        .Tclunk,
+        .Twalk,
+        .Tclunk,
+    }) |kind| {
+        const msg = try receive(&wire, &frame);
+        try t.expectEqual(kind, msg.kind);
+        try t.expectEqual(1, if (kind == .Twalk) msg.newfid else msg.fid);
+        if (kind == .Tcreate) {
+            try t.expectEqualStrings("new", msg.name);
+            try t.expectEqual(0o644, msg.perm);
+        }
     }
     try t.expectEqual(0, wire.bufferedLen());
 }

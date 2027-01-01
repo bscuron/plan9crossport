@@ -664,3 +664,16 @@ The Zig loopback test uses a `Multiplexer` after version negotiation
 and checks both reply buffers after both readers finish. A second
 fixture checks tag reuse, unrelated replies, per-client error text and
 a reply type mismatch.
+
+### lib9pclient fid lifetime
+
+With a private C `CFsys` initialized with one reference and no attached
+fids, call `_fsgetfid` 35 times. The IDs are 0 through 34 and
+`nextfid` is 64. Set fid 2's offset to 88, mode to 2 and qid path to
+55. Return fid 33, then fid 2 using `_fsputfid`. The next two IDs are
+2 and 33. Reused fid 2 has offset 0, mode −1 and qid path 0.
+
+The Zig tests reserve ID 0 for the root. The first walk failure needs
+no clunk. Failed opens and creates clunk the walked fid. Tremove consumes
+the fid even if it fails. Every path returns the number to the free list.
+The loopback ramfs test also creates, writes, reopens and removes a file.
