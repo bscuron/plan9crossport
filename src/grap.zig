@@ -211,7 +211,9 @@ const Fault = struct {
         return .{ .line = at, .rest = rest };
     }
 };
+const Debug = @import("grapdebug.zig");
 const Graph = struct {
+    debug: ?*Debug = null,
     fault: *Fault,
     alloc: Alloc,
     expr: pic.Layout,
@@ -295,6 +297,14 @@ const Graph = struct {
         return if (negative) -v else v;
     }
     fn row(graph: *Graph, s: Str) !void {
+        if (graph.debug) |d| {
+            var found = false;
+            for (graph.coords.items) |coord| if (eq(coord.name, graph.current)) {
+                found = true;
+                break;
+            };
+            try d.lookup(graph.current, true, found);
+        }
         const c = try graph.named(graph.current);
         var values = Lexer{ .rest = s };
         const first = try column(&values) orelse return;
@@ -358,19 +368,28 @@ const Graph = struct {
     fn render(graph: *Graph, out: *Writer, text: Str) !void {
         if (!graph.code) return;
         const vars = graph.expr.vars.map;
+        try out.print("{s}: [\n", .{graph.name});
+        if (graph.debug) |d| {
+            try d.lookup("margin", false, vars.contains("margin"));
+            if (graph.height < 0) try d.lookup("frameht", false, true);
+            if (graph.width < 0) try d.lookup("framewid", false, true);
+        }
         if (graph.width < 0) graph.width = vars.get("framewid") orelse 3;
         if (graph.height < 0) graph.height = vars.get("frameht") orelse 2;
         const margin = vars.get("margin") orelse graph.margin;
         const lograt = vars.get("lograt") orelse 5;
-        try out.print("{s}: [\n", .{graph.name});
         var automatic_coord: ?*Coordinate = null;
         var index = graph.coords.items.len;
         while (index > 0) {
             index -= 1;
             const c = graph.coords.items[index];
             const coord = c.name;
+            if (graph.debug) |d| try d.symbol(coord, .coord);
             if (eq(coord, graph.default)) automatic_coord = c;
             try out.print("\t# {s} {f} .. {f}, {f} .. {f}\n", .{ coord, g(c.x.low), g(c.x.high), g(c.y.low), g(c.y.high) });
+            if (graph.debug) |d| {
+                if (graph.auto != 0 and eq(coord, graph.default)) try d.lookup("lograt", false, vars.contains("lograt"));
+            }
             try c.x.calculate(margin, lograt);
             try c.y.calculate(margin, lograt);
             try out.print("define xy_{s} @ \t", .{coord});
@@ -383,6 +402,7 @@ const Graph = struct {
             try c.y.macro(out, "$1", graph.height);
             try out.writeAll(" @\n");
         }
+        if (graph.debug) |d| try d.printSymbols();
         try out.print("\tframeht = {f}\n\tframewid = {f}\nFrame:\tbox ht frameht wid framewid with .sw at 0,0 ", .{ g(graph.height), g(graph.width) });
         if (graph.frame[0] == null and graph.frame[1] == null and graph.frame[2] == null and graph.frame[3] == null) try out.writeByte('\n') else {
             try out.writeAll("invis\n");
@@ -658,6 +678,13 @@ const Graph = struct {
             const start = l.rest;
             while (l.peek().len != 0 and !eq(l.peek(), ";")) _ = l.take();
             if (depth == 0) graph.fault.mark(std.mem.trimStart(u8, l.rest, " \t\r"));
+            if (graph.debug) |d| {
+                if (depth == 0) {
+                    var copy = l.*;
+                    _ = copy.accept(";");
+                    try d.through(copy.rest.len);
+                }
+            }
             try graph.statement(trim(start[0 .. start.len - l.rest.len]));
         }
     }
@@ -807,6 +834,7 @@ const Graph = struct {
     }
 };
 const Context = struct {
+    debug: ?*Debug = null,
     program: Str = "grap",
     fault: Fault = .{},
     trace: @import("pic/trace.zig").Trace = .{},
@@ -825,12 +853,13 @@ const Context = struct {
         inline for (.{ .{ "frameht", 2.0 }, .{ "framewid", 3.0 }, .{ "ticklen", 0.1 }, .{ "slop", 1.001 } }) |default| {
             if (!c.vars.map.contains(default[0])) try c.vars.map.put(a, default[0], default[1]);
         }
-        const template = Graph{ .fault = &c.fault, .previous_quantum = &c.quantum, .alloc = a, .body = &body.writer, .expr = .{ .a = a, .vars = &c.vars, .io = c.io, .grap = true } };
+        const template = Graph{ .debug = c.debug, .fault = &c.fault, .previous_quantum = &c.quantum, .alloc = a, .body = if (c.debug != null) c.out else &body.writer, .expr = .{ .a = a, .vars = &c.vars, .io = c.io, .grap = true } };
         var graph = template;
         c.trace = .{};
         c.defs.trace = &c.trace;
         defer c.defs.trace = null;
         const data = try c.defs.expand(c.io, a, source, 0);
+        if (c.debug) |d| d.rest = data;
         c.fault = .{ .source = data };
         var input = Lexer{ .rest = data };
         while (input.peek().len != 0) {
@@ -860,9 +889,11 @@ const Context = struct {
             c.fault.message = try std.fmt.allocPrint(a, "can't open file {s}???: {s}\n", .{ failure.path, @import("metadata.zig").errorText(failure.err) });
             return error.CopyFailed;
         }
+        if (c.debug) |d| try d.finish();
         if (complete) try graph.render(c.out, body.written());
     }
     fn process(c: *Context, data: Str, path_name: Str) !void {
+        if (c.debug) |d| try d.push("file", path_name);
         var name = path_name;
         try c.out.print(".lf 1 {s}\n", .{name});
         var rest = data;
@@ -881,6 +912,7 @@ const Context = struct {
                 c.history.add(source[0 .. source.len - rest.len]);
                 // At EOF only statements terminated by a newline have been parsed.
                 const size = if (!eof) source.len - before.len else if (std.mem.findScalarLast(u8, source, '\n')) |idx| idx + 1 else 0;
+                if (c.debug) |d| d.terminator = line;
                 c.picture(source[0..size], !eof) catch |err| switch (err) {
                     error.CopyFailed, error.InvalidLogarithm, error.DivisionByZero, error.ModuloByZero, error.UndefinedVariable, error.AxisAsNumber, error.UnknownStatement, error.Syntax, error.InvalidCoordinate, error.InvalidTicks, error.MissingLabel, error.InvalidStyle, error.UnknownFunction => {
                         try c.trace.emit(c.out, c.fault.offset);
@@ -926,26 +958,42 @@ const Context = struct {
                 try c.out.print(".PE\n.lf {d}\n", .{n + 1});
                 drawing = null;
             } else if (std.mem.startsWith(u8, line, ".G1")) {
-                try c.out.print(".PS{s}scale = 1\n.lf {d}\n", .{ before[3 .. before.len - rest.len], n + 1 });
-                if (c.lib) |lib| {
-                    const source = Io.Dir.cwd().readFileAlloc(c.io, lib, c.alloc, .unlimited) catch @embedFile("data/grap.defines");
-                    c.history.add(try std.fmt.allocPrint(c.alloc, "copy \"{s}\"\n", .{lib}));
-                    c.history.add(source);
-                    _ = try c.defs.expand(c.io, c.alloc, source, 0);
-                    try c.out.print(".lf 1 {s}\n.lf {d} {s}\n", .{ lib, n, name });
-                    c.lib = null;
-                }
-                if (!c.initialized) {
+                const definition = if (!c.initialized) blk: {
                     const pid = switch (@import("builtin").os.tag) {
                         .windows => std.os.windows.GetCurrentProcessId(),
                         .linux => std.os.linux.getpid(),
                         else => std.c.getpid(),
                     };
-                    const definition = try std.fmt.allocPrint(c.alloc, "define pid /{d}/\n", .{pid});
-                    c.history.add(definition);
-                    _ = try c.defs.expand(c.io, c.alloc, definition, 0);
-                    c.initialized = true;
+                    break :blk try std.fmt.allocPrint(c.alloc, "define pid /{d}/\n", .{pid});
+                } else null;
+                const copy = if (c.lib) |lib| try std.fmt.allocPrint(c.alloc, "copy \"{s}\"\n", .{lib}) else null;
+                if (c.debug) |d| {
+                    try d.lookup("ticklen", false, true);
+                    if (definition) |def| try d.push("string", def);
+                    if (copy) |request| try d.push("string", request);
                 }
+                try c.out.print(".PS{s}scale = 1\n.lf {d}\n", .{ before[3 .. before.len - rest.len], n + 1 });
+                if (c.lib) |lib| {
+                    const source = Io.Dir.cwd().readFileAlloc(c.io, lib, c.alloc, .unlimited) catch @embedFile("data/grap.defines");
+                    c.history.add(copy.?);
+                    c.history.add(source);
+                    _ = try c.defs.expand(c.io, c.alloc, source, 0);
+                    if (c.debug) |d| try d.string(copy.?);
+                    try c.out.print(".lf 1 {s}\n", .{lib});
+                    if (c.debug) |d| {
+                        try d.push("file", lib);
+                        try d.scan(source);
+                    }
+                    try c.out.print(".lf {d} {s}\n", .{ n, name });
+                    if (c.debug) |d| try d.pop("file");
+                    c.lib = null;
+                }
+                if (definition) |def| {
+                    if (c.debug) |d| try d.string(def);
+                    c.history.add(def);
+                    _ = try c.defs.expand(c.io, c.alloc, def, 0);
+                    c.initialized = true;
+                } else if (c.debug) |d| try d.resumeGraph();
                 c.defs.source = .{ .out = c.out, .file = name, .line = n + 1 };
                 first = n + 1;
                 drawing = rest;
@@ -958,10 +1006,16 @@ pub fn run(io: Io, gpa: Alloc, root: ?Str, program: Str, args: []const [:0]const
     defer arena.deinit();
     const a = arena.allocator();
     var c = Context{ .program = program, .io = io, .alloc = a, .out = out, .lib = try std.fs.path.join(a, &.{ root orelse ".", "lib", "grap.defines" }) };
+    var debug = Debug{ .out = out, .alloc = a };
     var files = args;
     while (files.len != 0 and std.mem.startsWith(u8, files[0], "-")) : (files = files[1..]) {
+        if (std.mem.startsWith(u8, files[0], "-d")) {
+            c.debug = &debug;
+            std.debug.print("version Dec 30, 1995\n", .{});
+        }
         if (std.mem.startsWith(u8, files[0], "-l")) c.lib = null;
     }
+    if (c.debug) |d| try d.initDefaults();
     if (files.len != 0) {
         for (files) |path| {
             const source = Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch |err| switch (err) {
