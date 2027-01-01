@@ -5865,7 +5865,11 @@ const View = struct {
         if (v.prompt == .edit) {
             if (!try v.beginEdit(v.entry.items)) return;
             var target = w;
-            var script = std.mem.trimStart(u8, v.entry.items, " \t");
+            // Count the entire selection before removing the Windows
+            // line ending. A sweep to the right margin can include just
+            // the CR. Keep whitespace inside the command intact.
+            const selected = std.mem.trimEnd(u8, v.entry.items, "\r\n");
+            var script = std.mem.trimStart(u8, selected, " \t");
             // b changes curtext for the remaining lines of this Edit.
             // Consume only leading selections before resolving addresses.
             while (eq(commandWord(script), "b")) {
@@ -12107,6 +12111,23 @@ test "Acme Look checks each Windows filename component in UTF-16 units" {
     const full = std.mem.asBytes(&pairs) ++ "λ";
     try std.testing.expect(!View.oversizedComponent("C:\\dir\\" ++ full ++ "/" ++ full));
     try std.testing.expect(View.oversizedComponent("C:/dir/" ++ full ++ "λ\\child"));
+}
+
+test "Acme Edit applies a selected CRLF command to the addressed Unicode line" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 500), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    defer v.entry.deinit(a);
+    const script = "Edit 2s/a/A/\r\n";
+    try w.doc.body.appendSlice(a, script ++ "λalpha\r\n");
+    try v.selectedCommand(w, script);
+    try t.expectEqualStrings(script ++ "λAlpha\r\n", w.doc.body.items);
 }
 
 test "Acme Edit counts the complete script in runes before processing commands" {
