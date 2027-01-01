@@ -382,6 +382,22 @@ with tempfile.TemporaryDirectory() as home:
         compare("eqn", data=f".EQ\n{expression}\n.EN\n".encode(), normalize_program=True)
     compare("eqn", data=b".EQ\ndefine bad !x sub! bad\n.EN\ncontext\nfollowing\n",
             normalize_program=True)
+    # getstr treats EOF as data once a word has started. At a word
+    # boundary it is a warning and eqn inserts a safety .EN instead.
+    (root / "partial.eq").write_text("abc")
+    for expression in (
+        b".EN", b"x\n.EN", b"x .EN", b"x sub\n.EN", b"x\n.EN\\", b"x\n.EN\r\n",
+        b"include partial.eq\n.EN", b"define a /x/\na\n.EN",
+        b"x", b"x + y", b"x sub\n", b"{ x\n", b"sqrt\n",
+        b"gsize 12", b"gfont B", b"space 4m", b"define a", b"define a ",
+        b"include absent", b"delim $$", b"define ", b"include ", b"delim ",
+        b"gsize ", b"gfont ", b"x + space ", b'"abc', b'"a\\"b',
+        b'x + "abc\n.EN\nfollowing\n', b'"abc\ncontext\nfollowing\n', b'"abc\n',
+        b"x sub\n.EN tag\nfollowing\n",
+        b"x\n.EN\n.EQ\nx sub\n", b"x over y\n.EN\n.EQ\nsqrt\n.EN\n",
+        b"x\n.EN\n.EQ\n.EN\n.EQ\nx sub\n",
+    ):
+        compare("eqn", data=b".EQ\n" + expression, normalize_program=True)
     tables = [
         ("c s l, l l l", "header\tend\na\tb\tc"),
         ("c s s, l n l", "wide heading\nb\t2.3\tc"),
