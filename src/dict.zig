@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const Str = []const u8;
 const utf = @import("utf.zig");
 const data = @import("dictdata.zig");
+const world = @import("dictworld.zig");
 const Matcher = @import("regexp.zig").Matcher;
 
 fn eq(a: Str, b: Str) bool {
@@ -27,6 +28,7 @@ fn folded(buf: []u8, s: Str) !Str {
 }
 fn nextEntry(format: data.Format, book: Str, start: usize) usize {
     if (start >= book.len) return book.len;
+    if (format == .world) return start + world.size(book[start..]);
     if (format == .pgw) {
         var rest = book[start + 1 ..];
         while (std.mem.find(u8, rest, "<p>")) |pos| {
@@ -42,6 +44,7 @@ fn nextEntry(format: data.Format, book: Str, start: usize) usize {
         const line = book[pos..][0 .. std.mem.findScalar(u8, book[pos..], '\n') orelse (book.len - pos)];
         if (switch (format) {
             .simple => true,
+            .thesaurus => starts(line, "*L") and pos + line.len < book.len,
             .slang => starts(line, "me "),
             .movie => starts(line, "$$"),
             .roget => line.len > 0 and std.ascii.isDigit(line[0]) and std.mem.find(u8, line, " -- ") != null,
@@ -55,7 +58,21 @@ const Printer = struct {
     out: *Io.Writer,
     col: usize = 0,
     limit: usize = 60,
-    fn put(p: *Printer, s: Str) !void {
+    // outchar counts every byte of raw records. outrune counts a single
+    // column for each translated character, including non-ASCII runes.
+    pub fn byte(p: *Printer, c: u8) !void {
+        p.col += 1;
+        if (c == ' ' and p.col > p.limit) {
+            try p.out.writeByte('\n');
+            p.col = 0;
+        } else try p.out.writeByte(c);
+    }
+    pub fn rune(p: *Printer, c: u21) !void {
+        if (c < 128) return p.byte(@intCast(c));
+        try utf.write(p.out, c);
+        p.col += 1;
+    }
+    pub fn put(p: *Printer, s: Str) !void {
         for (s) |c| {
             if (c & 0xc0 != 0x80) p.col += 1;
             if (c == ' ' and p.col > p.limit) {
@@ -64,7 +81,7 @@ const Printer = struct {
             } else try p.out.writeByte(c);
         }
     }
-    fn nl(p: *Printer, indent: u2) !void {
+    pub fn nl(p: *Printer, indent: u2) !void {
         if (indent == 0) {
             if (p.col != 0) try p.out.writeByte('\n');
             p.col = 0;
@@ -208,6 +225,53 @@ const Printer = struct {
         }
         try p.nl(0);
     }
+    fn thesaurus(p: *Printer, entry: Str, cmd: u8) !void {
+        var text = entry;
+        while (text.len != 0) {
+            const c = text[0];
+            text = text[1..];
+            if (cmd == 'r') {
+                try p.byte(c);
+                continue;
+            }
+            switch (c) {
+                '*' => {
+                    if (text.len == 0) break;
+                    const tag = text[0];
+                    text = text[1..];
+                    if (cmd == 'h' and tag != 'L') break;
+                    if (tag == 'L' and cmd != 'h') try p.nl(0);
+                    if (tag == 'S' and text.len != 0) {
+                        try p.put(&.{ '(', text[0], ')' });
+                        text = text[1..];
+                    }
+                },
+                '#' => {
+                    if (text.len < 2) break;
+                    const letter = text[0];
+                    const digit = text[1];
+                    text = text[2..];
+                    if (digit < '1' or digit > '5') continue;
+                    const accents: [5]u21 = switch (letter) {
+                        'a' => .{ 'á', 'à', 'â', 'ä', 'a' },
+                        'e' => .{ 'é', 'è', 'ê', 'ë', 'e' },
+                        'o' => .{ 'ó', 'ò', 'ô', 'ö', 'o' },
+                        'c' => .{ 'c', 'c', 'c', 'c', 'ç' },
+                        else => {
+                            try p.byte(letter);
+                            continue;
+                        },
+                    };
+                    try p.rune(accents[digit - '1']);
+                },
+                '+', '<' => {},
+                ' ' => if (cmd == 'h' and starts(text, "*")) break else try p.byte(c),
+                else => try p.byte(c),
+            }
+        }
+        try p.nl(0);
+    }
+
     fn print(p: *Printer, format: data.Format, entry: Str, cmd: u8) !void {
         switch (format) {
             .simple => {
@@ -218,6 +282,8 @@ const Printer = struct {
                 try p.nl(0);
             },
             .pgw => try p.pgw(entry, cmd),
+            .world => try world.print(p, entry, cmd),
+            .thesaurus => try p.thesaurus(entry, cmd),
             .roget => try p.roget(entry, cmd),
             .slang, .movie => try p.tagged(entry, cmd, format == .movie),
             .other => return error.UnsupportedDictionary,
@@ -269,6 +335,15 @@ const Session = struct {
             if (i == 0 or hits.items[i - 1] != pos) try s.offsets.append(s.a, pos);
         }
     }
+    fn entryEnd(s: *Session, pos: usize) ?usize {
+        if (pos >= s.book.len) return null;
+        const end = nextEntry(s.format, s.book, pos);
+        // thesnextoff requires a following *L line. Only mkindex falls
+        // back to EOF when the marker is missing.
+        if (s.format == .thesaurus and end == s.book.len) return null;
+        if (s.format == .world and end - pos < 6) return null;
+        return end;
+    }
     fn command(s: *Session, input: Str) !void {
         var text = input;
         if (text.len > 0) {
@@ -292,7 +367,9 @@ const Session = struct {
             if (s.current >= s.offsets.items.len) return;
             const pos = s.offsets.items[s.current];
             if (text[0] == '+') {
-                try s.reset(nextEntry(s.format, s.book, pos));
+                if (s.entryEnd(pos)) |end| {
+                    try s.reset(end);
+                } else std.debug.print("dict: couldn't find a next entry\n", .{});
             } else {
                 var prev: usize = 0;
                 while (prev < pos) {
@@ -300,7 +377,11 @@ const Session = struct {
                     if (after >= pos or after <= prev) break;
                     prev = after;
                 }
-                try s.reset(prev);
+                // setdotprev uses zero as its "not found" sentinel,
+                // even if a record actually starts at byte zero.
+                if (prev == 0) {
+                    std.debug.print("dict: can't find a previous entry\n", .{});
+                } else try s.reset(prev);
             }
         }
         const command_char = if (text.len > 0) text[0] else switch (s.last) {
@@ -321,9 +402,14 @@ const Session = struct {
             const pos = s.offsets.items[s.current];
             s.current += 1;
             if (all) try s.out.print("{d}\t", .{s.current});
-            if (cmd == 'a') try s.out.print("#{d}\n", .{pos}) else if (pos < s.book.len) {
+            if (cmd == 'a') try s.out.print("#{d}\n", .{pos}) else {
                 var p = Printer{ .out = s.out, .col = if (all) 4 + @as(usize, @intFromBool(s.current > 10)) else 0 };
-                try p.print(s.format, s.book[pos..nextEntry(s.format, s.book, pos)], cmd);
+                if (s.entryEnd(pos)) |end| {
+                    try p.print(s.format, s.book[pos..end], cmd);
+                } else {
+                    std.debug.print("dict: couldn't seek to entry\n", .{});
+                    try p.nl(0);
+                }
                 if (all and cmd != 'h') try s.out.writeByte('\n');
             }
             if (!all) break;
@@ -389,7 +475,7 @@ pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
     if (key) {
         try out.writeAll(switch (info.format) {
             .pgw => @embedFile("pgw-key.txt"),
-            .slang, .movie => "No key\n",
+            .slang, .movie, .thesaurus => "No key\n",
             .other => return error.UnsupportedDictionary,
             else => "No pronunciation key.\n",
         });
@@ -445,4 +531,20 @@ test "dictionary address deduplication, folded lookup, relative motion" {
     try s.command(".+p");
     try s.command("!Dog!A");
     try std.testing.expectEqualStrings("1\tCat\nDog canine\n1\t#11\n", out.buffered());
+}
+
+test "Collins and World headwords and record boundaries" {
+    var buf: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var printer = Printer{ .out = &out };
+    const tagged = "*Lcaf#e1 *S1 tea\n*Lend\n";
+    const end = nextEntry(.thesaurus, tagged, 0);
+    try std.testing.expectEqualStrings("*Lend\n", tagged[end..]);
+    try printer.print(.thesaurus, tagged[0..end], 'h');
+    try printer.print(.thesaurus, tagged[0..end], 'p');
+    const binary = "\x00\x05\x00\x01\x00\x03\xfe\x82\xa0\xff\xff \xff\x81\x43";
+    try std.testing.expectEqual(binary.len, nextEntry(.world, binary ++ "tail", 0));
+    try printer.print(.world, binary, 'h');
+    try printer.print(.world, binary, 'p');
+    try std.testing.expectEqualStrings("café\ncafé (1) tea\n\nあ\nあ ․\n", out.buffered());
 }
