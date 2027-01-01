@@ -79,3 +79,17 @@ check("", "-l0")
 check("", "-u")
 check("", "-X")
 check("", "/absent-test-case-831.html")
+
+# These are strings for the formatter only. The original accepts a fixed
+# scheme list, strips the last path component and does no URL normalization.
+links = ('<a href="x">x</a> <a href="custom://other">c</a> '
+         '<a href="ftp://h">ftp</a> <a href="mailto:b@a">m</a> '
+         '<img src="/absolute"> <img src="file:///local">')
+for base in ("https://host/dir//file", "http://host?x=y", "custom://host/dir/file",
+             "http://user@host:8080", "https://[::1]/path", "HTTP://host/name",
+             "ftp://a-b.c_d:90/dir/page", "gopher://host..part", "news://host"):
+    check(links, "-u", base, "-w1000")
+
+for length in ("010", "0x8", "09", "2147483648", "4294967304", "-5", "+8x"):
+    check("1234 5678 abc", "-w" + length)
+    check("1234 5678 abc", "-l", length)
