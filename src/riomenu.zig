@@ -7,8 +7,10 @@ const desktops = [_]Str{ "One", "Two", "Three", "Four", "Five", "Six", "Seven", 
 const hidden = @import("riohidden.zig");
 const operations = [_]Str{ "New", "Reshape", "Move", "Delete", "Hide" };
 pub const Action = enum { new, reshape, move, delete, hide, restore, desktop, version };
-const label_limit = 400;
-const Item = struct { label: [label_limit]u8 = undefined, len: u16, action: Action, id: u32 };
+// WM_CLASS instances may use the entire XGetClassHint response.
+pub const label_limit = 4096;
+const text_limit = label_limit + 2 * ((label_limit + 253) / 254);
+const Item = struct { label: Str, action: Action, id: u32 };
 const defaults = [_]Str{ "lucm.latin1.9", "blit", "*-lucidatypewriter-bold-*-14-*-75-*", "*-lucidatypewriter-medium-*-12-*-75-*", "9x15bold", "fixed", "*" };
 
 fn choose(q: X.Query, preferred: *?Str) !Str {
@@ -95,16 +97,15 @@ pub const Menu = struct {
     }
     fn measure(menu: *Menu, item: *const Item) u32 {
         var total: u32 = 0;
-        for (item.label[0..item.len]) |ch| total += menu.widths[ch];
+        for (item.label) |ch| total += menu.widths[ch];
         return total;
     }
     pub fn add(menu: *Menu, label: Str, action: Action, id: u32) void {
         if (menu.n == menu.items.len or (menu.n + 1) * menu.row > 65535) return;
         const item = &menu.items[menu.n];
-        // XGetWindowProperty in manage.c reads up to 400 bytes.
-        const len = @min(label.len, item.label.len);
-        item.* = .{ .action = action, .id = id, .len = @intCast(len) };
-        @memcpy(item.label[0..len], label[0..len]);
+        // Labels are literals or snapshots kept until the menu closes.
+        std.debug.assert(label.len <= label_limit);
+        item.* = .{ .action = action, .id = id, .label = label };
         const width = menu.measure(item) + 4;
         if (width > 65535) return;
         menu.width = @max(menu.width, width);
@@ -161,8 +162,8 @@ pub const Menu = struct {
         try w.request(56, 0, &.{ w.id + 1, 4, fg }, "");
         try w.request(70, 0, &.{ w.id, w.id + 1, y << 16, menu.width | (menu.row << 16) }, "");
         try w.request(56, 0, &.{ w.id + 1, 12, bg, fg }, "");
-        var text: [label_limit + 4]u8 = undefined;
-        const data = polyText(&text, item.label[0..item.len]);
+        var text: [text_limit]u8 = undefined;
+        const data = polyText(&text, item.label);
         if (data.len > 0) try w.request(74, 0, &.{ w.id, w.id + 1, (menu.width - menu.measure(item)) / 2 | ((y + menu.ascent + 1) << 16) }, data);
     }
     fn polyText(text: []u8, bytes: Str) Str {
@@ -257,13 +258,13 @@ test "desktop menu retains every row on a short screen" {
 }
 
 test "PolyText8 splits a full label before the reserved font marker" {
-    var text: [label_limit + 4]u8 = undefined;
+    var text: [text_limit]u8 = undefined;
     const label: [label_limit]u8 = @splat('x');
     const data = Menu.polyText(&text, &label);
-    try std.testing.expectEqual(404, data.len);
+    try std.testing.expectEqual(text_limit, data.len);
     try std.testing.expectEqualSlices(u8, &.{ 254, 0 }, data[0..2]);
-    try std.testing.expectEqualSlices(u8, &.{ 146, 0 }, data[256..258]);
-    try std.testing.expectEqualSlices(u8, label[254..], data[258..]);
+    try std.testing.expectEqualSlices(u8, &.{ 32, 0 }, data[4096..4098]);
+    try std.testing.expectEqualSlices(u8, label[4064..], data[4098..]);
 }
 
 test "font metrics distinguish absent glyphs from zero-width ink" {

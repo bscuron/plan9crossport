@@ -526,6 +526,10 @@ hidden-window restoration passed on both managers.
   3604 pixels wide in C and 2299 in Zig. Both now read 400 bytes,
   and the probe checks visible glyphs after 255 leading spaces.
   The Zig renderer uses PolyText8 runs like XDrawString.
+  Removing the title exposes a 450-byte WM_CLASS instance. C displayed
+  a 4054-pixel menu and Zig clipped the instance to the 400-byte title
+  limit. Both now show the full instance and retain its visible tail
+  after 430 leading spaces, even after WM_CLASS changes while hidden.
   The `menu-rename` case renames a hidden client while its row is
   highlighted and forces an Expose. Zig left the cleared menu blank.
   Both managers now repaint the original label and highlight, show

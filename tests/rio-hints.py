@@ -21,6 +21,13 @@ int main(int argc, char **argv) {
     Window w = XCreateSimpleWindow(d, DefaultRootWindow(d), x, y, 240, 150, 1, 0, 0xeeeeee);
     XStoreName(d, w, argv[1]);
     XClassHint class = {.res_name = "probe", .res_class = argv[1]};
+    char long_name[451];
+    if (!strcmp(argv[1], "hidden-window")) {
+        memset(long_name, ' ', 430);
+        memset(long_name+430, 'W', 20);
+        long_name[450] = 0;
+        class.res_name = long_name;
+    }
     XSetClassHint(d, w, &class);
     XSizeHints sz = {.flags=PSize, .width=240, .height=150, .x=x, .y=y};
     if (!strcmp(argv[1], "position") || !strcmp(argv[1], "PlacedTerm")) sz.flags |= USPosition;
@@ -854,9 +861,9 @@ def exercise(manager, kind=None):
                     assert child and s.x.XGetGeometry(s.display, C.c_ulong(child), C.byref(root),
                                                       *(C.byref(v) for v in geom))
                     assert geom[2].value == width, (prop, atom, geom[2].value, width)
-                    if data and data.startswith(b" "):
+                    if (data and data.startswith(b" ")) or width == 4054:
                         shot = s.snapshot("tail")
-                        # The first 255 bytes are spaces. Only the tail has ink.
+                        # Only the tail after the leading spaces has ink.
                         assert any(shot.color(x, y) == "000000" for y in range(390, 406)
                                    for x in range(1100, 1279))
                     s.move(1000, 500)
@@ -871,8 +878,10 @@ def exercise(manager, kind=None):
                 label(37, None, 148)
                 label(39, b" "*255 + b"W"*20, 2479)
                 label(39, b"n"*450, 3604)
-                label(39, None, 67)
-                label(67, b"changed-instance\0changed-class\0", 67)
+                # The original 450-byte WM_CLASS instance is longer
+                # than the title limit, including after a class change.
+                label(39, None, 4054)
+                label(67, b"changed-instance\0changed-class\0", 4054)
                 return
             if kind == "labels":
                 probe("a"*50, 250, 300)
