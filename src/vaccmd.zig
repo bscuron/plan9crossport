@@ -194,6 +194,7 @@ pub fn unvac(io: Io, a: Alloc, env: *const Env, argv: Args, out: *Io.Writer) !u8
 }
 
 const metadata = @import("metadata.zig");
+const Names = @import("ls.zig").Names;
 const Rules = @import("vacglob.zig").Rules;
 const Prior = struct {
     data: vt.Entry,
@@ -223,8 +224,11 @@ const Create = struct {
     a: Alloc,
     io: Io,
     user: Str,
-    passwd: Str,
-    groups: Str,
+    // vac explicitly re-enables lib9 account lookups after thread startup.
+    // Cache names for the archive, including accounts supplied by libc.
+    names: Alloc,
+    passwd: Names,
+    groups: Names,
     qid: u64 = 0,
     verbose: bool = false,
     nfile: u64 = 0,
@@ -328,9 +332,9 @@ const Create = struct {
         var d = vac.Dir{ .name = base, .index = 0, .qid = x.qid, .mode = mode, .uid = x.user, .gid = x.user, .mtime = stamp, .ctime = stamp, .atime = metadata.seconds(info, true) };
         var scratch = std.heap.ArenaAllocator.init(x.a);
         defer scratch.deinit();
-        if (metadata.owner(path)) |owner| {
-            d.uid = try @import("ls.zig").account(scratch.allocator(), x.passwd, owner.uid);
-            d.gid = try @import("ls.zig").account(scratch.allocator(), x.groups, owner.gid);
+        if (metadata.owner(path) orelse metadata.ownerAt(path, false)) |owner| {
+            d.uid = try x.passwd.resolve(x.names, owner.uid, false);
+            d.gid = try x.groups.resolve(x.names, owner.gid, true);
         }
         const prev = prior.get(base);
         if (directory) {
@@ -537,7 +541,19 @@ pub fn create(io: Io, a: Alloc, user: Str, env: *const Env, argv: Args, out: *Io
     const scratch = arena.allocator();
     const prev: vt.Score = if (diff) |path| try archiveScore(io, path) else @splat(0);
     const prior = try previous(scratch, root.client, if (series) |*s| s.prior else if (diff != null) try vac.Pair.open(root.client, prev) else null);
-    var x = Create{ .qid = if (series) |*s| s.qid else 0, .merge = merge, .quick = quick, .rules = &rules, .a = a, .io = io, .user = user, .verbose = verbose, .passwd = Io.Dir.cwd().readFileAlloc(io, "/etc/passwd", scratch, .limited(4 * 1024 * 1024)) catch "", .groups = Io.Dir.cwd().readFileAlloc(io, "/etc/group", scratch, .limited(4 * 1024 * 1024)) catch "" };
+    var x = Create{
+        .qid = if (series) |*s| s.qid else 0,
+        .merge = merge,
+        .quick = quick,
+        .rules = &rules,
+        .a = a,
+        .io = io,
+        .user = user,
+        .verbose = verbose,
+        .names = scratch,
+        .passwd = Names.init(io, scratch, false),
+        .groups = Names.init(io, scratch, true),
+    };
     if (input) |name| {
         if (!vac.validName(name)) return error.BadName;
         var reader = Io.File.stdin().readerStreaming(io, &.{});
