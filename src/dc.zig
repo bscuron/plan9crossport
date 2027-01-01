@@ -66,28 +66,82 @@ fn numericBlock(text: Str) bool {
     return true;
 }
 
-// P emits the raw little-endian base-100 digits up to the first NUL.
-// Negative numbers use a radix complement and a non-printable sign byte.
-fn writeBlock(a: Allocator, out: *Io.Writer, n: Number) !void {
-    if (!n.mantissa.eqlZero()) {
-        const digits = try n.mantissa.toConst().abs().toStringAlloc(a, 10, .lower);
-        var i = digits.len;
-        while (i != 0) {
-            const end = i;
-            i -|= 2;
-            var d: u8 = digits[end - 1] - '0';
-            if (end - i == 2) d += (digits[i] - '0') * 10;
-            if (!n.mantissa.isPositive()) {
-                d = @as(u8, if (end == digits.len) 100 else 99) - d;
-                if (d == 100 or (d == 99 and i == 0)) return;
-            }
-            if (d == 0) return;
-            try out.writeByte(d);
+// P and Y view numbers as little-endian base-100 digits followed by
+// the scale. chsign in dc.c uses radix complement with a -1 sign byte.
+fn numberBlock(a: Allocator, n: Number) !Str {
+    if (n.mantissa.eqlZero()) return a.dupe(u8, &.{@truncate(n.scale)});
+    const digits = try n.mantissa.toConst().abs().toStringAlloc(a, 10, .lower);
+    const bytes = try a.alloc(u8, (digits.len + 1) / 2 + 2);
+    var len: usize = 0;
+    var carry: u8 = 0;
+    var i = digits.len;
+    while (i != 0) {
+        const end = i;
+        i -|= 2;
+        var d: u8 = digits[end - 1] - '0';
+        if (end - i == 2) d += (digits[i] - '0') * 10;
+        if (!n.mantissa.isPositive()) {
+            d = 100 - d - carry;
+            carry = @intFromBool(d != 100);
+            if (d == 100) d = 0;
+            if (d == 99 and i == 0) break;
         }
-        if (!n.mantissa.isPositive()) return;
+        bytes[len] = d;
+        len += 1;
     }
-    if (n.scale != 0) try out.writeByte(@intCast(n.scale));
+    if (!n.mantissa.isPositive()) {
+        bytes[len] = 0xff;
+        len += 1;
+    }
+    bytes[len] = @truncate(n.scale);
+    return bytes[0 .. len + 1];
 }
+
+fn valueBlock(a: Allocator, v: Value) !Str {
+    return switch (v) {
+        .text => |s| s,
+        .number => |n| numberBlock(a, n),
+        .array => error.ExpectedNumber,
+    };
+}
+
+// Track persistent value blocks, excluding per-command scratch space.
+// Storage sizes describe Zig's limbs, strings and array entries.
+const Stats = struct {
+    all: usize = 0,
+    rel: usize = 0,
+    headers: usize = 0,
+    bytes: usize = 0,
+    longest: usize = 0,
+    active: usize = 0,
+    maxsize: usize = 0,
+    recent: struct { all: usize = 0, rel: usize = 0, copy: usize = 0, more: usize = 0, bytes: usize = 0 } = .{},
+
+    fn account(stats: *Stats, v: Value, adding: bool) void {
+        const size = switch (v) {
+            .text => |s| s.len,
+            .number => |n| std.mem.sliceAsBytes(n.mantissa.limbs).len,
+            .array => |items| blk: {
+                var it = items.valueIterator();
+                while (it.next()) |item| stats.account(item.*, adding);
+                break :blk @sizeOf(@TypeOf(items));
+            },
+        };
+        if (adding) {
+            stats.all += 1;
+            stats.recent.all += 1;
+            stats.bytes += size;
+            stats.recent.bytes += size;
+            stats.longest = @max(stats.longest, size);
+            stats.active = @max(stats.active, stats.all - stats.rel);
+            stats.maxsize = @max(stats.maxsize, stats.bytes);
+        } else {
+            stats.rel += 1;
+            stats.recent.rel += 1;
+            stats.bytes -= size;
+        }
+    }
+};
 
 // dc's readc pops exhausted macro blocks while scanning a token. Only
 // the outer command loop stops at the end of the current block.
@@ -123,9 +177,36 @@ pub const Machine = struct {
     output_base: i32 = 10,
     scale: usize = 0,
     quit: usize = 0,
+    stats: Stats = .{},
+
+    fn dump(m: *Machine, a: Allocator) !void {
+        const block = try valueBlock(a, try m.top());
+        // The block is reconstructed, so print its stack index and relative
+        // cursors instead of exposing addresses of transient storage.
+        try m.out.print("stk {x} rd 0 wt {x} beg 0 last {x}\n", .{ m.stack.items.len - 1, block.len, block.len });
+        for (block) |byte| try m.out.print("{d} ", .{@as(i8, @bitCast(byte))});
+        const s = &m.stats;
+        try m.out.print("\nall {d} rel {d} headmor {d}\nnbytes {d}\n", .{ s.all, s.rel, s.headers, s.bytes });
+        try m.out.print("longest {d} active {d} maxsize {d}\n", .{ s.longest, s.active, s.maxsize });
+        try m.out.print("new all {d} rel {d} copy {d} more {d} lbytes {d}\n", .{ s.recent.all, s.recent.rel, s.recent.copy, s.recent.more, s.recent.bytes });
+        s.recent = .{};
+    }
+
+    fn release(m: *Machine, v: *Value) void {
+        m.stats.account(v.*, false);
+        v.dispose(m.gpa);
+    }
+
+    fn reserve(m: *Machine, stack: *Stack) !void {
+        if (stack.items.len == stack.capacity) {
+            try stack.ensureUnusedCapacity(m.gpa, 1);
+            m.stats.headers += 1;
+            m.stats.recent.more += 1;
+        }
+    }
 
     fn clear(m: *Machine, stack: *Stack) void {
-        for (stack.items) |*v| v.dispose(m.gpa);
+        for (stack.items) |*v| m.release(v);
         stack.clearRetainingCapacity();
     }
 
@@ -139,8 +220,14 @@ pub const Machine = struct {
     }
 
     fn push(m: *Machine, v: Value) !void {
-        try m.stack.ensureUnusedCapacity(m.gpa, 1);
-        m.stack.appendAssumeCapacity(try v.clone(m.gpa));
+        try m.reserve(&m.stack);
+        const copy = try v.clone(m.gpa);
+        m.stats.account(copy, true);
+        m.stack.appendAssumeCapacity(copy);
+    }
+    fn duplicate(m: *Machine, v: Value) !void {
+        try m.push(v);
+        m.stats.recent.copy += 1;
     }
     fn integer(m: *Machine, a: Allocator, n: anytype) !void {
         try m.push(.{ .number = try Number.integer(a, n) });
@@ -150,7 +237,7 @@ pub const Machine = struct {
     }
     fn pop(m: *Machine, a: Allocator) !Value {
         var v = m.stack.pop() orelse return error.Empty;
-        defer v.dispose(m.gpa);
+        defer m.release(&v);
         return v.clone(a);
     }
     fn popInt(m: *Machine, a: Allocator) !i64 {
@@ -220,34 +307,39 @@ pub const Machine = struct {
             's', 'S' => {
                 if (cmd == 's') if (r.pop()) |v| {
                     var old = v;
-                    old.dispose(m.gpa);
+                    m.release(&old);
                 };
-                try r.ensureUnusedCapacity(m.gpa, 1);
+                try m.reserve(r);
                 r.appendAssumeCapacity(m.stack.pop().?);
             },
             'l' => {
-                if (r.getLastOrNull()) |v| try m.push(v) else try m.integer(a, 0);
+                if (r.getLastOrNull()) |v| try m.duplicate(v) else try m.integer(a, 0);
             },
             'L' => {
-                try m.stack.ensureUnusedCapacity(m.gpa, 1);
+                try m.reserve(&m.stack);
                 m.stack.appendAssumeCapacity(r.pop() orelse return m.out.writeAll("L?\n"));
             },
             ':', ';' => {
                 if (cmd == ';') {
                     if (r.getLastOrNull()) |v| {
-                        if (v == .array) if (v.array.get(slot)) |item| return m.push(item);
+                        if (v == .array) if (v.array.get(slot)) |item| return m.duplicate(item);
                     }
                     return m.integer(a, 0);
                 }
                 if (try m.top() == .array) return error.ExpectedNumber;
-                if (r.items.len == 0) try r.append(m.gpa, .{ .array = .empty });
+                if (r.items.len == 0) {
+                    try m.reserve(r);
+                    r.appendAssumeCapacity(.{ .array = .empty });
+                    m.stats.account(r.items[0], true);
+                }
                 const v = &r.items[r.items.len - 1];
                 if (v.* != .array) {
-                    v.dispose(m.gpa);
+                    m.release(v);
                     v.* = .{ .array = .empty };
+                    m.stats.account(v.*, true);
                 }
                 const entry = try v.array.getOrPut(m.gpa, slot);
-                if (entry.found_existing) entry.value_ptr.dispose(m.gpa);
+                if (entry.found_existing) m.release(entry.value_ptr);
                 entry.value_ptr.* = m.stack.pop().?;
             },
             else => unreachable,
@@ -398,7 +490,7 @@ pub const Machine = struct {
             'c' => m.clear(&m.stack),
             'd', 'f', 'p' => {
                 const v = m.top() catch return m.out.writeAll("empty stack\n");
-                if (cmd == 'd') return m.push(v);
+                if (cmd == 'd') return m.duplicate(v);
                 if (cmd == 'p') return m.print(a, v);
                 var i = m.stack.items.len;
                 while (i > 0) {
@@ -406,9 +498,12 @@ pub const Machine = struct {
                     try m.print(a, m.stack.items[i]);
                 }
             },
+            'Y' => try m.dump(a),
             'P' => {
                 const v = try m.pop(a);
-                if (v == .text) try m.out.writeAll(std.mem.sliceTo(v.text, 0)) else try writeBlock(a, m.out, try v.num(a));
+                const block = try valueBlock(a, v);
+                const end = if (v == .number and !v.number.mantissa.isPositive() and !v.number.mantissa.eqlZero()) block.len - 2 else block.len;
+                try m.out.writeAll(std.mem.sliceTo(block[0..end], 0));
             },
             's', 'S', 'l', 'L', ':', ';' => try m.register(a, cmd, in),
             '[' => try m.string(a, in),
@@ -591,4 +686,22 @@ test "dc scans numbers and register names across nested macro and prompt boundar
     defer m.deinit();
     try m.execute(&in, null);
     try std.testing.expectEqualStrings("123\n123\n13\n1.34\n4\n3\n3\n3\n1234\n", out.written());
+}
+
+test "dc Y preserves the stack and resets only interval statistics" {
+    const gpa = std.testing.allocator;
+    var in = Io.Reader.fixed("Y _101.00YYpc [é]dYc 7sa 1 0:a 2 0:a lac Lac");
+    var out = Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var m = Machine{ .io = std.testing.io, .env = &std.process.Environ.Map.init(gpa), .gpa = gpa, .stdin = &in, .out = &out.writer };
+    defer m.deinit();
+    try m.execute(&in, null);
+    const output = out.written();
+    try std.testing.expect(std.mem.startsWith(u8, output, "stack empty\nstk "));
+    try std.testing.expectEqual(2, std.mem.count(u8, output, "\n0 99 98 -1 2 \nall 1 rel 0 "));
+    try std.testing.expect(std.mem.indexOf(u8, output, "new all 0 rel 0 copy 0 more 0 lbytes 0\n-101.00\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "\n-61 -87 \n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "new all 2 rel 1 copy 1 ") != null);
+    try std.testing.expectEqual(m.stats.all, m.stats.rel);
+    try std.testing.expectEqual(0, m.stats.bytes);
 }
