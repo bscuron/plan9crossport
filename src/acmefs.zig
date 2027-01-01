@@ -9262,6 +9262,31 @@ test "Acme Edit cross-file move accepts numerically overlapping rune addresses" 
     try t.expectEqualStrings("Ω!\n", two.doc.body.items);
 }
 
+test "Acme Edit out of order cross-window transfers track the destination selection" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const source = try h.create("source");
+    const target = try h.create("target");
+    try source.doc.body.appendSlice(h.a, "αβ");
+    try target.doc.body.appendSlice(h.a, "abcd");
+    target.dot = .{ .start = 1, .end = 2 };
+    try v.editCommand(source, ",{#0,#1t\"target\"#4\n#1,#2m\"target\"#0\n}");
+    try t.expectEqualStrings("warning: changes out of sequence\n", h.get(h.error_window.?).?.doc.body.items);
+    try t.expectEqualStrings("α", source.doc.body.items);
+    try t.expectEqualStrings("βabcαd", target.doc.body.items);
+    try t.expectEqualStrings("b", target.doc.body.items[target.dot.start..target.dot.end]);
+    try target.history(&h, false);
+    try t.expectEqualStrings("αβ", source.doc.body.items);
+    try t.expectEqualStrings("abcd", target.doc.body.items);
+    // Deleting the destination first constrains the insertion to zero,
+    // but its requested address was #4, so the empty dot stays empty.
+    try v.editCommand(source, ",{#0,#1t\"target\"#4\n\"target\"1d\n}");
+    try t.expectEqualStrings("α", target.doc.body.items);
+    try t.expectEqual(zero, target.dot);
+}
+
 test "Acme Edit file loops bind grouped substitutions once across windows" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
