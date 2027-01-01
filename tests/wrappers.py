@@ -231,6 +231,22 @@ with tempfile.TemporaryDirectory() as home:
         data = "".join(f".EQ\ndefine Subbase !{amount}! define Supshift !{amount}! {x}\n.EN\n"
                        for x in scripts).encode()
         compare("eqn", data=data)
+    (root / "eqdefs").write_text(".EQ\ndefine frac /{ $1 } over { $2 }/\n.EN\n")
+    (root / "eq defs").write_text("define fun !y!\n")
+    (root / "nested.eq").write_text('include eqdefs\ninclude "eq defs"\n')
+    (root / "term.eq").write_text("x sub i\n")
+    (root / "size.eq").write_text("gsize 14\nx\n")
+    (root / "expressions.eq").write_text(
+        '.EQ\ninclude nested.eq\nfrac(fun,b)\n.EN\n.EQ\nfrac(c,d)\n.EN\n')
+    compare("eqn", "expressions.eq")
+    for expression in ('include "eqdefs" frac(a,b)', 'include term.eq', 'a + include term.eq',
+                       'include term.eq + y', 'include size.eq', 'define F !include "term.eq"! F'):
+        compare("eqn", data=f".EQ\n{expression}\n.EN\n".encode())
+    compare("eqn", "-d$$", data=b'here $include "eqdefs" frac(A,B)$.\n')
+    compare("eqn", data=b".lf 42 example\n.EQ\ninclude term.eq\n.EN\n")
+    compare("eqn", "absent.eq", normalize_program=True)
+    for expression in ('include absent.eq', 'include "missing name"', 'x include absent.eq y'):
+        compare("eqn", data=f".EQ\n{expression}\n.EN\n".encode(), normalize_program=True)
     tables = [
         ("c s l, l l l", "header\tend\na\tb\tc"),
         ("c s s, l n l", "wide heading\nb\t2.3\tc"),

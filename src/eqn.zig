@@ -360,11 +360,38 @@ fn fontCode(a: Allocator, face: Str) !Str {
     return std.mem.concat(a, u8, &.{ "(", face });
 }
 
+// The C lexer writes .lf as soon as it switches files. Keep those
+// requests in the token stream so they appear between box operations.
+const Token = union(enum) {
+    word: Str,
+    request: Str,
+    failed,
+};
+
+const Source = struct {
+    file: Str = "-",
+    line: usize = 0,
+    tail: Str = "",
+    nested: u8 = 0,
+    macro: bool = false,
+
+    fn advance(src: *Source, consumed: Str) void {
+        if (!src.macro) src.line += std.mem.countScalar(u8, consumed, '\n');
+    }
+
+    fn expansion(src: Source, consumed: Str) Source {
+        var copy = src;
+        copy.advance(consumed);
+        copy.macro = true;
+        return copy;
+    }
+};
+
 const Parser = struct {
     absolute: bool,
     size_depth: u8 = 0,
     ctx: *Context,
-    tokens: []const Str,
+    tokens: []const Token,
     // Each active subexpression owns a two-digit troff string. A limit
     // expression needs a fourth string before releasing its operands.
     used: [100]bool = @splat(false),
@@ -427,14 +454,14 @@ const Parser = struct {
         fn parse(p: *Parser, word: Str, level: u8, font: Str, scale: f64) anyerror!Column {
             if (!isColumn(word)) return error.ExpectedColumn;
             var gap: f64 = if (eq(word, "pile") or eq(word, "col")) 0 else 0.4;
-            if (!eq(p.peek(), "{")) {
+            if (!eq(try p.peek(), "{")) {
                 const n = try std.fmt.parseInt(i32, try p.take(), 10);
                 gap = @as(f64, @floatFromInt(n)) / 100;
             }
             if (!eq(try p.take(), "{")) return error.MissingBrace;
             var cells: std.ArrayList(Box) = .empty;
             while (true) {
-                if (eq(p.peek(), "}") or eq(p.peek(), "above")) return error.ExpectedExpression;
+                if (eq(try p.peek(), "}") or eq(try p.peek(), "above")) return error.ExpectedExpression;
                 try cells.append(p.ctx.a, try p.sequence(try p.reserve(), level + 1, font, scale));
                 const sep = try p.take();
                 if (eq(sep, "}")) break;
@@ -494,7 +521,7 @@ const Parser = struct {
     fn matrix(p: *Parser, level: u8, font: Str, scale: f64) anyerror!Box {
         if (!eq(try p.take(), "{")) return error.MissingBrace;
         var cols: std.ArrayList(Column) = .empty;
-        while (!eq(p.peek(), "}")) {
+        while (!eq(try p.peek(), "}")) {
             const col = try Column.parse(p, try p.take(), level, font, scale);
             if (cols.items.len != 0 and col.cells.len != cols.items[0].cells.len) return error.UnequalRows;
             try cols.append(p.ctx.a, col);
@@ -561,12 +588,20 @@ const Parser = struct {
         try w.writeByte('\n');
         return result;
     }
-    fn peek(p: *Parser) Str {
-        return if (p.tokens.len == 0) "" else p.tokens[0];
+    fn peek(p: *Parser) !Str {
+        while (p.tokens.len > 0) {
+            switch (p.tokens[0]) {
+                .word => |word| return word,
+                .request => |text_request| try p.ctx.out.writeAll(text_request),
+                .failed => return error.IncludeFailed,
+            }
+            p.tokens = p.tokens[1..];
+        }
+        return "";
     }
     fn take(p: *Parser) !Str {
+        const word = try p.peek();
         if (p.tokens.len == 0) return error.ExpectedExpression;
-        const word = p.tokens[0];
         p.tokens = p.tokens[1..];
         return word;
     }
@@ -601,7 +636,7 @@ const Parser = struct {
     fn enclosed(p: *Parser, id: usize, level: u8, font: Str, scale: f64) !Box {
         const left = (try p.take())[0];
         var b = try p.sequence(id, level + 1, font, scale);
-        const right = if (eq(p.peek(), "right")) blk: {
+        const right = if (eq(try p.peek(), "right")) blk: {
             _ = try p.take();
             break :blk (try p.take())[0];
         } else @as(u8, 0);
@@ -686,7 +721,7 @@ const Parser = struct {
             b = try p.unit(id, level + 1, code, 4, scale);
         } else try text(p, &b, word, font);
         while (p.tokens.len > 0) {
-            const op = p.peek();
+            const op = try p.peek();
             if (std.meta.stringToEnum(Box.Accent, op)) |mark| {
                 _ = try p.take();
                 try b.accent(mark, scale, p);
@@ -694,7 +729,7 @@ const Parser = struct {
                 _ = try p.take();
                 const small = p.smaller(scale);
                 const lower = if (eq(op, "from")) try p.unit(try p.reserve(), level + 1, font, 1, small) else null;
-                const more = lower != null and eq(p.peek(), "to");
+                const more = lower != null and eq(try p.peek(), "to");
                 if (more) _ = try p.take();
                 const upper = if (lower == null or more) try p.unit(try p.reserve(), level + 1, font, 1, small) else null;
                 b = try p.limits(b, lower, upper, scale, small);
@@ -710,7 +745,7 @@ const Parser = struct {
                 const small = p.smaller(scale);
                 const sup = eq(op, "sup");
                 const right = try p.unit(try p.reserve(), level + 1, font, if (sup) 2 else 3, small);
-                const upper = if (!sup and eq(p.peek(), "sup")) blk: {
+                const upper = if (!sup and eq(try p.peek(), "sup")) blk: {
                     _ = try p.take();
                     break :blk try p.unit(try p.reserve(), level + 1, font, 2, small);
                 } else null;
@@ -729,8 +764,8 @@ const Parser = struct {
     }
     fn sequence(p: *Parser, id: usize, level: u8, font: Str, scale: f64) anyerror!Box {
         var b = try p.unit(id, level, font, 0, scale);
-        while (p.tokens.len > 0 and !eq(p.peek(), "}") and !eq(p.peek(), "above") and !eq(p.peek(), "right")) {
-            const lineup = eq(p.peek(), "lineup");
+        while (p.tokens.len > 0 and !eq(try p.peek(), "}") and !eq(try p.peek(), "above") and !eq(try p.peek(), "right")) {
+            const lineup = eq(try p.peek(), "lineup");
             if (lineup) _ = try p.take();
             const right = try p.unit(try p.reserve(), level, font, 0, scale);
             if (lineup) {
@@ -744,6 +779,9 @@ const Parser = struct {
     }
 };
 const Context = struct {
+    io: Io,
+    program: Str = "eqn",
+    source: Source = .{},
     registers: [100]Box = @splat(.{ .id = 0, .height = 0 }),
     markline: u8 = 0,
     space: ?Str = null,
@@ -817,20 +855,58 @@ const Context = struct {
         }
         return expanded.items;
     }
-    fn lex(ctx: *Context, input: Str, depth: u8, tokens: *std.ArrayList(Str)) anyerror!void {
+    fn include(ctx: *Context, source: Source, input: Str, rest: *Str, depth: u8, tokens: *std.ArrayList(Token)) !void {
+        var parent = source;
+        const argument = rest.*;
+        const name_start = std.mem.trimStart(u8, argument, " \t");
+        const quoted = starts(name_start, "\"");
+        const start = @as(usize, @intFromBool(quoted));
+        const end = if (quoted)
+            1 + (std.mem.findScalar(u8, name_start[1..], '"') orelse return error.BadDefinition)
+        else
+            std.mem.findAny(u8, name_start, " \t\n") orelse name_start.len;
+        const name = name_start[start..end];
+        // cstr consumes the closing quote or a single whitespace byte.
+        rest.* = name_start[@min(end + 1, name_start.len)..];
+        parent.advance(argument[0 .. argument.len - rest.len]);
+        if (parent.nested >= 9) return error.IncludeTooDeep;
+        const contents = Io.Dir.cwd().readFileAlloc(ctx.io, name, ctx.a, .limited(ctx.expansion_left)) catch |err| {
+            if (err == error.FileTooBig) return error.DefinitionTooDeep;
+            if (err == error.OutOfMemory) return err;
+            std.debug.print("{s}: can't open file {s}???: {s}\n near {s}:{d}\n", .{
+                ctx.program, name, @import("metadata.zig").errorText(err), parent.file, parent.line + 1,
+            });
+            const consumed = input[0 .. input.len - rest.len];
+            const before = std.mem.trimEnd(u8, consumed, "\n");
+            const first = if (std.mem.findScalarLast(u8, before, '\n')) |pos| pos + 1 else 0;
+            const line = consumed[first..];
+            const mark = std.mem.findLastAny(u8, line, " \t\n") orelse 0;
+            const after = if (rest.len != 0) std.mem.sliceTo(rest.*, '\n') else source.tail;
+            std.debug.print(" context is\n\t{s} >>> {s} <<< {s}\n", .{ line[0..mark], line[mark..], after });
+            return error.IncludeFailed;
+        };
+        try tokens.append(ctx.a, .{ .request = try std.fmt.allocPrint(ctx.a, ".lf 1 {s}\n", .{name}) });
+        try ctx.lex(contents, depth + 1, tokens, .{ .file = name, .nested = parent.nested + 1 });
+        try tokens.append(ctx.a, .{ .request = try std.fmt.allocPrint(ctx.a, ".lf {d} {s}\n", .{ parent.line, parent.file }) });
+    }
+
+    fn lex(ctx: *Context, input: Str, depth: u8, tokens: *std.ArrayList(Token), origin: Source) anyerror!void {
         if (depth > 24 or tokens.items.len > 100000) return error.DefinitionTooDeep;
         if (depth > 0) {
             if (input.len >= ctx.expansion_left) return error.DefinitionTooDeep;
             ctx.expansion_left -= input.len + 1;
         }
+        var source = origin;
         var s = input;
         while (s.len > 0) {
+            const start = s;
+            defer source.advance(start[0 .. start.len - s.len]);
             if (has(" \n\r", s[0])) {
                 s = s[1..];
                 continue;
             }
             if (has("{}~^\t", s[0])) {
-                try tokens.append(ctx.a, s[0..1]);
+                try tokens.append(ctx.a, .{ .word = s[0..1] });
                 s = s[1..];
                 continue;
             }
@@ -839,7 +915,7 @@ const Context = struct {
                 while (i < s.len and s[i] != '"') : (i += 1) if (s[i] == '\\' and i + 1 < s.len) {
                     i += 1;
                 };
-                try tokens.append(ctx.a, s[0..i]);
+                try tokens.append(ctx.a, .{ .word = s[0..i] });
                 s = s[@min(i + 1, s.len)..];
                 continue;
             }
@@ -848,13 +924,17 @@ const Context = struct {
                 if (ctx.defs.get(s[0..open])) |body| {
                     s = s[open..];
                     const expanded = try ctx.expand(body, &s);
-                    try ctx.lex(expanded, depth + 1, tokens);
+                    try ctx.lex(expanded, depth + 1, tokens, source.expansion(start[0 .. start.len - s.len]));
                     continue;
                 }
             }
             const token = s[0..end];
             s = s[end..];
-            if (eq(token, "gsize") or eq(token, "gfont") or eq(token, "space")) {
+            if (eq(token, "include") and !ctx.defs.contains(token)) {
+                try ctx.include(source, input, &s, depth, tokens);
+            } else if (eq(token, ".EQ") or (source.nested != 0 and eq(token, ".EN"))) {
+                continue;
+            } else if (eq(token, "gsize") or eq(token, "gfont") or eq(token, "space")) {
                 s = std.mem.trimStart(u8, s, " \t\n");
                 const n = std.mem.findAny(u8, s, " \t\n") orelse s.len;
                 if (n == 0) return error.BadDefinition;
@@ -869,7 +949,7 @@ const Context = struct {
                     const size = try pointSize(arg, ctx.base_points);
                     if (!has("+-", arg[0])) {
                         ctx.absolute = true;
-                        try ctx.out.writeAll(".nr 99 \\n(.s\n");
+                        try tokens.append(ctx.a, .{ .request = ".nr 99 \\n(.s\n" });
                     }
                     ctx.base_points = size;
                     const divisor: i32 = if (size < 12 and !ctx.delta_set) 3 else if (size < 20) 4 else 5;
@@ -893,18 +973,20 @@ const Context = struct {
                 const stop = std.mem.findScalar(u8, s[1..], s[0]) orelse return error.BadDefinition;
                 const body = s[1 .. stop + 1];
                 if (eq(token, "ifdef")) {
-                    if (ctx.defs.contains(key) or eq(key, ctx.device)) try ctx.lex(body, depth + 1, tokens);
+                    if (ctx.defs.contains(key) or eq(key, ctx.device)) try ctx.lex(body, depth + 1, tokens, source.expansion(start[0 .. start.len - s.len + stop + 2]));
                 } else if (!eq(token, "ndefine")) try ctx.define(key, body);
                 s = s[stop + 2 ..];
             } else if (ctx.defs.get(token)) |definition| {
-                try ctx.lex(definition, depth + 1, tokens);
+                // getstr has already read the delimiter before pushing
+                // a macro expansion back onto the input stack.
+                try ctx.lex(definition, depth + 1, tokens, source.expansion(if (starts(s, "\n")) "\n" else ""));
             } else if (eq(token, ctx.device)) {
-                try tokens.append(ctx.a, try std.mem.concat(ctx.a, u8, &.{ "\"", ctx.device }));
-            } else try tokens.append(ctx.a, token);
+                try tokens.append(ctx.a, .{ .word = try std.mem.concat(ctx.a, u8, &.{ "\"", ctx.device }) });
+            } else try tokens.append(ctx.a, .{ .word = token });
         }
     }
     fn emit(ctx: *Context, input: Str, id: usize) !?usize {
-        var tokens: std.ArrayList(Str) = .empty;
+        var tokens: std.ArrayList(Token) = .empty;
         if (id == 11 and ctx.markline != 0) {
             ctx.markline = 0;
             try ctx.out.writeAll(".nr MK 0\n");
@@ -914,9 +996,13 @@ const Context = struct {
             for (glyphs) |entry| try ctx.defs.put(ctx.a, entry[0], entry[1]);
         }
         ctx.expansion_left = 1024 * 1024;
-        try ctx.lex(input, 0, &tokens);
-        if (tokens.items.len == 0) return null;
+        ctx.lex(input, 0, &tokens, ctx.source) catch |err| switch (err) {
+            error.IncludeFailed => try tokens.append(ctx.a, .failed),
+            else => return err,
+        };
         var parser = Parser{ .absolute = ctx.absolute, .ctx = ctx, .tokens = tokens.items };
+        _ = try parser.peek();
+        if (parser.tokens.len == 0) return null;
         @memset(parser.used[0 .. id + 1], true);
         const b = try parser.sequence(id, 0, ctx.global_font, 1);
         if (parser.tokens.len > 0) return error.UnbalancedBraces;
@@ -956,6 +1042,7 @@ const Context = struct {
     fn process(ctx: *Context, file: Str, input: Str) !void {
         const w = ctx.out;
         try w.print(".lf 1 {s}\n", .{file});
+        ctx.source = .{ .file = file };
         var lines = std.mem.splitScalar(u8, input, '\n');
         var n: usize = 0;
         while (lines.next()) |line| {
@@ -963,10 +1050,12 @@ const Context = struct {
             n += 1;
             if (starts(line, ".EQ")) {
                 try w.print("{s}\n", .{line});
+                ctx.source.line = n;
                 var expression = Io.Writer.Allocating.init(ctx.a);
                 while (lines.next()) |part| {
                     n += 1;
                     if (starts(part, ".EN")) {
+                        ctx.source.tail = part;
                         _ = try ctx.emit(expression.written(), 11);
                         try w.print("{s}\n.lf {d}\n", .{ part, n + 1 });
                         break;
@@ -982,6 +1071,8 @@ const Context = struct {
                     if (i != 0) try w.print(".as {d} \"{s}\n", .{ str, rest[0..i] });
                     rest = rest[i + 1 ..];
                     const stop = try inlineEnd(rest, ctx.delim[1]);
+                    ctx.source.line = n - 1;
+                    ctx.source.tail = rest[stop..];
                     if (try ctx.emit(rest[0..stop], str + 1)) |box| try w.print(".as {d} \\*({d}\n.lf {d}\n", .{ str, box, n });
                     rest = rest[stop + 1 ..];
                     if (ctx.delim.len != 2) break;
@@ -993,25 +1084,26 @@ const Context = struct {
                 if (starts(line, ".lf ")) {
                     var fields = std.mem.tokenizeAny(u8, line[4..], " \t");
                     if (fields.next()) |num| n = std.fmt.parseInt(usize, num, 10) catch n;
+                    if (fields.next()) |name| ctx.source.file = name;
                 }
                 try w.print("{s}\n", .{line});
             }
         }
     }
 };
-pub fn manual(a: Allocator, input: Str) !Str {
+pub fn manual(io: Io, a: Allocator, input: Str) !Str {
     if (!starts(input, ".EQ") and std.mem.find(u8, input, "\n.EQ") == null) return input;
     var generated = Io.Writer.Allocating.init(a);
-    var ctx = Context{ .a = a, .out = &generated.writer };
+    var ctx = Context{ .io = io, .a = a, .out = &generated.writer };
     try ctx.process("-", input);
     return generated.written();
 }
 
-pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+pub fn run(io: Io, alloc: Allocator, program: Str, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var ctx = Context{ .a = a, .out = out };
+    var ctx = Context{ .io = io, .program = program, .a = a, .out = out };
     var args = argv;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const arg = args[0];
@@ -1047,8 +1139,11 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
             var buf: [8192]u8 = undefined;
             var reader = Io.File.stdin().readerStreaming(io, &buf);
             break :blk try reader.interface.allocRemaining(a, .unlimited);
-        } else try Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited);
-        try ctx.process(path, input);
+        } else Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch |err| {
+            std.debug.print("{s}: can't open file {s}???: {s}\n\n", .{ program, path, @import("metadata.zig").errorText(err) });
+            return 1;
+        };
+        ctx.process(path, input) catch |err| if (err == error.IncludeFailed) return 1 else return err;
     }
     return 0;
 }
@@ -1057,7 +1152,7 @@ test "equation operators, definitions and recursion limit" {
     defer arena.deinit();
     const a = arena.allocator();
     var w = Io.Writer.Allocating.init(a);
-    var ctx = Context{ .a = a, .out = &w.writer };
+    var ctx = Context{ .io = std.testing.io, .a = a, .out = &w.writer };
     try ctx.process("-", ".EQ\ndefine halfx / x over 2 /\nhalfx + y sup 3\n.EN\n");
     try std.testing.expect(std.mem.find(u8, w.written(), ".nr 13 \\n(11") != null);
     try std.testing.expectError(error.DefinitionTooDeep, ctx.emit("define xx /xx/ xx", 11));
@@ -1067,7 +1162,7 @@ test "inline delimiters inside quoted font text" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const source = ".EQ\ndelim $$\n.EN\n$font L \"$$\" )$.\n";
-    const result = try manual(arena.allocator(), source);
+    const result = try manual(std.testing.io, arena.allocator(), source);
     try std.testing.expect(std.mem.find(u8, result, ".ds 12 \"\\fL$$\\fP\n") != null);
 }
 test "matrix columns require equal row counts and bounded registers" {
@@ -1075,7 +1170,7 @@ test "matrix columns require equal row counts and bounded registers" {
     defer arena.deinit();
     const a = arena.allocator();
     var w = Io.Writer.Allocating.init(a);
-    var ctx = Context{ .a = a, .out = &w.writer };
+    var ctx = Context{ .io = std.testing.io, .a = a, .out = &w.writer };
     try std.testing.expectError(error.UnequalRows, ctx.emit("matrix { col { x above y } col { z } }", 11));
     var data = Io.Writer.Allocating.init(a);
     try data.writer.writeAll("pile {x");
@@ -1089,7 +1184,7 @@ test "macro arguments require closing parentheses and bounded expansion" {
     defer arena.deinit();
     const a = arena.allocator();
     var w = Io.Writer.Allocating.init(a);
-    var ctx = Context{ .a = a, .out = &w.writer };
+    var ctx = Context{ .io = std.testing.io, .a = a, .out = &w.writer };
     try std.testing.expectError(error.UnclosedArguments, ctx.emit("define f /$1/ f(x", 11));
     try std.testing.expectError(error.DefinitionTooDeep, ctx.emit("define f /f($1)/ f(x)", 11));
     try std.testing.expectError(error.BadSize, ctx.emit("size -10 x", 11));
@@ -1113,9 +1208,26 @@ test "eqn tuning persists across equations and numeric knobs are not macros" {
         \\.EN
         \\
     ;
-    const output = try manual(arena.allocator(), src);
+    const output = try manual(std.testing.io, arena.allocator(), src);
     try std.testing.expect(std.mem.find(u8, output, ".ds 11 custom\n") != null);
     try std.testing.expect(std.mem.find(u8, output, "wrong") == null);
     try std.testing.expect(std.mem.find(u8, output, ".as 11 \\v'0.5m'") != null);
     try std.testing.expect(std.mem.find(u8, output, ".as 11 \\v'-0.6m'") != null);
+}
+
+test "included equations update manual definitions and bound recursive files" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "local defs" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "local defs", .data = ".EQ\ndefine key !word!\n.EN\n" });
+    const include_line = try std.fmt.allocPrint(a, "include \"{s}\"\n", .{path});
+    const input = try std.mem.concat(a, u8, &.{ ".EQ\n", include_line, "key\n.EN\n" });
+    const result = try manual(t.io, a, input);
+    try t.expect(std.mem.find(u8, result, ".lf 1 -\n.ds 11 \"\\f2word\\fP\n") != null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "local defs", .data = include_line });
+    try t.expectError(error.IncludeTooDeep, manual(t.io, a, input));
 }
