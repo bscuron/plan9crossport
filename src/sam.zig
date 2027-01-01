@@ -222,7 +222,7 @@ const Editor = struct {
     close_warned: bool = false,
     io: ?Io = null,
     name: Str = "",
-    const Snapshot = struct { text: Str, name: Str, dot: Range, mark: Range, serial: usize, revision: usize, modified: bool };
+    const Snapshot = struct { text: Str, name: Str, dot: Range, mark: Range, serial: usize, revision: usize, modified: bool, mark_log: []const MarkEdit = &.{} };
     fn snapshot(e: *Editor, dot: Range, serial: usize) Snapshot {
         return .{ .text = e.text, .name = e.name, .dot = dot, .mark = e.mark, .serial = serial, .revision = e.revision, .modified = e.modified };
     }
@@ -247,6 +247,12 @@ const Editor = struct {
         const dest = if (forward) &e.history else &e.redo;
         try dest.append(e.a, e.snapshot(e.dot, serial));
         const target = src.pop().?;
+        const saved = &dest.items[dest.items.len - 1];
+        saved.mark_log = target.mark_log;
+        // fileundo saves the redo mark after undoing the text edits, just
+        // before restoring the original mark. Reapply the edits to that
+        // intermediate position, clipping only after the full replay.
+        if (!forward) saved.mark = e.editedMark(target.mark_log, e.text, true);
         e.text = target.text;
         e.name = target.name;
         e.dot = target.dot;
@@ -673,40 +679,62 @@ const Editor = struct {
         try result.writer.writeAll(e.text[pos..]);
         return result.written();
     }
-    // sam/file.c merges nearby log entries into one deletion followed
-    // by an insertion at the old end. rasp.c shifts the entire mark only
-    // for deletions ending at or before it and insertions strictly before
-    // it. Overlaps retain the original rune width until clipped at EOF.
-    fn editedMark(e: *Editor, output: Str) Range {
-        if (e.mark.end == 0) return e.mark;
+    const MarkEdit = struct { start: usize, end: usize, inserted: usize };
+
+    // sam/file.c merges nearby changes into one deletion followed by
+    // an insertion at the old end. Keep only the rune counts for replay.
+    fn markLog(e: *Editor) ![]const MarkEdit {
+        if (e.acme_edit or !e.allow_marks) return &.{};
+        var log: std.ArrayList(MarkEdit) = .empty;
+        var pos: usize = 0;
+        var runes: usize = 0;
+        for (e.changes.items) |edit| {
+            const gap = runeCount(e.text[pos..edit.range.start]);
+            const start = runes + gap;
+            runes = start + runeCount(e.text[edit.range.start..edit.range.end]);
+            pos = edit.range.end;
+            const inserted = runeCount(edit.text);
+            if (log.items.len != 0) {
+                const prev = &log.items[log.items.len - 1];
+                if (gap <= 50 and prev.inserted + gap + inserted < 2048) {
+                    prev.end = runes;
+                    prev.inserted += gap + inserted;
+                    continue;
+                }
+            }
+            try log.append(e.a, .{ .start = start, .end = runes, .inserted = inserted });
+        }
+        return log.items;
+    }
+
+    // rasp.c shifts the whole mark for a deletion ending at or before
+    // it, and for an insertion strictly before it. Undo runs in ascending
+    // order, while both the first edit and redo apply the log backwards.
+    fn editedMark(e: *Editor, log: []const MarkEdit, output: Str, replay: bool) Range {
+        if (e.mark.end == 0 or log.len == 0) return e.mark;
         var start = runeCount(e.text[0..e.mark.start]);
         const width = runeCount(e.text[e.mark.start..e.mark.end]);
-        var i: usize = 0;
-        const edits = e.changes.items;
-        while (i < edits.len and edits[i].range.start < e.mark.start) {
-            const first = edits[i].range.start;
-            var end = edits[i].range.end;
-            var inserted = runeCount(edits[i].text);
-            i += 1;
-            while (i < edits.len) : (i += 1) {
-                const edit = edits[i];
-                const gap = runeCount(e.text[end..edit.range.start]);
-                const n = runeCount(edit.text);
-                if (gap > 50 or inserted + gap + n >= 2048) break;
-                inserted += gap + n;
-                end = edit.range.end;
+        if (replay) {
+            for (log) |edit| {
+                if (edit.start < start) start += edit.end - edit.start;
+                if (edit.end + edit.inserted <= start) start -= edit.inserted;
             }
-            if (end > e.mark.start) break;
-            start -= runeCount(e.text[first..end]);
-            if (end < e.mark.start) start += inserted;
+        }
+        var i = log.len;
+        while (i != 0) {
+            i -= 1;
+            const edit = log[i];
+            if (edit.end < start) start += edit.inserted;
+            if (edit.end <= start) start -= edit.end - edit.start;
         }
         const lo = offset(output, start);
         return span(lo, lo + offset(output[lo..], width));
     }
 
-    fn apply(e: *Editor, old: Range, output: Str) void {
+    fn apply(e: *Editor, old: Range, output: Str, log: []const MarkEdit) void {
         e.checkpointReserved(old);
-        if (!e.acme_edit) e.mark = e.editedMark(output);
+        e.history.items[e.history.items.len - 1].mark_log = log;
+        e.mark = e.editedMark(log, output, false);
         e.text = output;
         if (e.transfer_dot) |dot| e.selectTransferred(dot.at, dot.runes);
         e.mark = span(@min(e.text.len, e.mark.start), @min(e.text.len, e.mark.end));
@@ -1084,7 +1112,7 @@ const ChangeGroup = struct {
     a: Alloc,
     file_loop: bool = false,
     text_loop: bool = false,
-    entries: std.ArrayList(struct { editor: *Editor, old: Range, original: Str, output: ?Str = null }) = .empty,
+    entries: std.ArrayList(struct { editor: *Editor, old: Range, original: Str, output: ?Str = null, mark_log: []const Editor.MarkEdit = &.{} }) = .empty,
     fn deinit(g: *ChangeGroup) void {
         for (g.entries.items) |entry| {
             // A direct reload or undo may have replaced the buffer.
@@ -1106,10 +1134,13 @@ const ChangeGroup = struct {
         // Build each result and reserve every history slot before changing
         // any file. On error deinit restores the pre-command selections.
         for (g.entries.items) |*entry| {
-            if (entry.editor.changes.items.len != 0) entry.output = try entry.editor.prepare();
+            if (entry.editor.changes.items.len != 0) {
+                entry.output = try entry.editor.prepare();
+                entry.mark_log = try entry.editor.markLog();
+            }
         }
         for (g.entries.items) |entry| {
-            if (entry.output) |output| entry.editor.apply(entry.old, output);
+            if (entry.output) |output| entry.editor.apply(entry.old, output, entry.mark_log);
         }
         g.entries.clearRetainingCapacity();
     }
@@ -2977,5 +3008,32 @@ test "sam marks observe the 50 rune merge gap across a move" {
         try e.command("#2,#3k");
         try e.command("0,#1m$");
         try t.expectEqual(if (gap == 50) span(6, 9) else span(3, 6), e.mark);
+    }
+}
+
+test "sam redo replays the move over the intermediate undo mark before clipping" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    for ([_]Str{ "abc\nxyz\n123\n", "a二é\nλβδ\n🎵Z涼\n" }) |text| {
+        for ([_]Str{ "1m$", "3m0" }) |cmd| {
+            var e = Editor{ .a = a, .out = &out.writer, .text = text, .dot = span(0, 0) };
+            try e.command("2k");
+            const original = e.mark;
+            try e.command(cmd);
+            const moved = e.text;
+            try t.expectEqual(4, runeCount(moved[0..e.mark.start]));
+            try t.expectEqual(8, runeCount(moved[0..e.mark.end]));
+            for ([_]usize{ moved.len, 0 }) |at| {
+                try e.command("u");
+                try t.expectEqualStrings(text, e.text);
+                try t.expectEqual(original, e.mark);
+                try e.command("u-1");
+                try t.expectEqualStrings(moved, e.text);
+                try t.expectEqual(span(at, at), e.mark);
+            }
+        }
     }
 }
