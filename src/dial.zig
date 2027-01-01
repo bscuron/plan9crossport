@@ -41,8 +41,13 @@ fn exchange(io: Io, input: *Io.Reader, output: *Io.Writer, remote_in: *Io.Reader
 const dial = @import("dialparse.zig");
 
 pub fn connect(io: Io, endpoint: dial.Address) !Io.net.Stream {
+    return connectFrom(io, endpoint, null);
+}
+
+pub fn connectFrom(io: Io, endpoint: dial.Address, local: ?Str) !Io.net.Stream {
     switch (endpoint) {
         .unix => |path| {
+            if (local != null) return error.InvalidLocalAddress;
             const socket = try Io.net.UnixAddress.init(path);
             return socket.connect(io);
         },
@@ -51,9 +56,88 @@ pub fn connect(io: Io, endpoint: dial.Address) !Io.net.Stream {
                 inline else => |value| std.mem.allEqual(u8, &value.bytes, 0),
             };
             if (wildcard) return error.InvalidDialAddress;
-            return ip.connect(io, .{ .mode = if (endpoint == .udp) .dgram else .stream });
+            const mode: Io.net.Socket.Mode = if (endpoint == .udp) .dgram else .stream;
+            const source = local orelse {
+                const stream = try ip.connect(io, .{ .mode = mode });
+                errdefer stream.close(io);
+                if (mode == .stream) try noDelay(io, stream.socket);
+                return stream;
+            };
+            const bind_ip = switch (try dial.parse(io, source)) {
+                .unix => return error.InvalidLocalAddress,
+                .tcp, .udp => |addr| addr,
+            };
+            if (std.meta.activeTag(ip) != std.meta.activeTag(bind_ip)) return error.AddressFamilyUnsupported;
+            const socket = try bind_ip.bind(io, .{ .mode = mode, .allow_broadcast = mode == .dgram });
+            errdefer socket.close(io);
+            try connectBound(io, socket, ip);
+            if (mode == .stream) try noDelay(io, socket);
+            return .{ .socket = socket };
         },
     }
+}
+
+// lib9 enables TCP_NODELAY on both locally bound and ordinary dials.
+// A rejected socket option does not invalidate a successful connection.
+fn noDelay(io: Io, socket: Io.net.Socket) Io.Cancelable!void {
+    var one: i32 = 1;
+    const posix = std.posix;
+    if (@import("builtin").os.tag == .windows) {
+        const win = std.os.windows;
+        const option = win.AFD.SOCKOPT_INFO{
+            .mode = .set,
+            .level = posix.IPPROTO.TCP,
+            .optname = posix.TCP.NODELAY,
+            .optval = @ptrCast(&one),
+            .optlen = @sizeOf(i32),
+        };
+        _ = try io.operate(.{ .device_io_control = .{
+            .file = .{ .handle = socket.handle, .flags = .{ .nonblocking = true } },
+            .code = win.IOCTL.AFD.SOCKOPT,
+            .in = std.mem.asBytes(&option),
+        } });
+    } else {
+        posix.setsockopt(socket.handle, posix.IPPROTO.TCP, posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
+    }
+}
+
+// Io.net.connect always creates its own socket. Connect the one already
+// bound above using the same backend as Io.Threaded.
+fn connectBound(io: Io, socket: Io.net.Socket, ip: Io.net.IpAddress) !void {
+    const T = Io.Threaded;
+    if (@import("builtin").os.tag == .windows) {
+        const win = std.os.windows;
+        const Request = extern struct { reserved: [3]usize = @splat(0), address: T.PosixAddress };
+        var req = Request{ .address = undefined };
+        const len = T.addressToPosix(&ip, &req.address);
+        const response = try io.operate(.{ .device_io_control = .{
+            .file = .{ .handle = socket.handle, .flags = .{ .nonblocking = true } },
+            .code = win.IOCTL.AFD.CONNECT,
+            .in = std.mem.asBytes(&req)[0 .. @offsetOf(Request, "address") + len],
+        } });
+        switch (response.device_io_control.u.Status) {
+            .SUCCESS => return,
+            .CONNECTION_REFUSED => return error.ConnectionRefused,
+            .INSUFFICIENT_RESOURCES => return error.SystemResources,
+            .CANCELLED => return error.Canceled,
+            else => |status| return win.unexpectedStatus(status),
+        }
+    }
+    const posix = std.posix;
+    var address: T.PosixAddress = undefined;
+    const len = T.addressToPosix(&ip, &address);
+    while (true) switch (posix.errno(posix.system.connect(socket.handle, &address.any, len))) {
+        .SUCCESS, .ISCONN => return,
+        .INTR => try io.checkCancel(),
+        .ACCES, .PERM => return error.AccessDenied,
+        .ADDRNOTAVAIL => return error.AddressUnavailable,
+        .CONNREFUSED => return error.ConnectionRefused,
+        .CONNRESET => return error.ConnectionResetByPeer,
+        .HOSTUNREACH => return error.HostUnreachable,
+        .NETUNREACH => return error.NetworkUnreachable,
+        .TIMEDOUT => return error.Timeout,
+        else => |err| return posix.unexpectedErrno(err),
+    };
 }
 
 fn usage() u8 {

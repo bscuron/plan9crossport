@@ -13,6 +13,7 @@ threadmain(int argc, char **argv)
 {
     Ioproc *io;
     int fd;
+    NetConnInfo *meta;
     char buf[16], packets[] = "\005\0\0\0a\006\0\0\0bc";
 
     io = ioproc();
@@ -39,11 +40,38 @@ threadmain(int argc, char **argv)
     assert(memcmp(buf, packets+5, 6) == 0);
     assert(ioread9pmsg(io, fd, buf, 16) == 16);
     ioclose(io, fd);
+    assert(iodial(io, "unix!data", "tcp!127.0.0.1!0", nil, nil) < 0);
+    assert(iodial(io, argv[1], "unix!data", nil, nil) < 0);
+    assert(iodial(io, "tcp!*!1", "invalid", nil, nil) < 0);
+    fd = iodial(io, argv[1], "udp!127.0.0.1!0", nil, nil);
+    assert(fd >= 0);
+    meta = getnetconninfo(nil, fd);
+    assert(meta != nil && atoi(meta->lserv) != 0);
+    assert(strcmp(meta->raddr, argv[1]) == 0);
+    freenetconninfo(meta);
+    ioclose(io, fd);
+    assert(iodial(io, argv[2], argv[2], nil, nil) < 0);
+    fd = iodial(io, argv[2], "udp!127.0.0.1!0", nil, nil);
+    assert(fd >= 0);
+    assert(iowrite(io, fd, "ok", 2) == 2);
+    ioclose(io, fd);
     closeioproc(io);
     threadexitsall(nil);
 }
 C
 cc -I"$PLAN9/include" "$tmp/ref.c" -L"$PLAN9/lib" -lthread -l9 -lm -lpthread -o "$tmp/ref"
-(cd "$tmp" && timeout 10 ./ref)
+(cd "$tmp" && python3 - <<'PYTHON'
+import socket
+import subprocess
+with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
+    tcp.bind(('127.0.0.1', 0))
+    tcp.listen()
+    udp.bind(('127.0.0.1', 0))
+    udp.settimeout(3)
+    subprocess.run(['./ref', f'tcp!127.0.0.1!{tcp.getsockname()[1]}',
+                    f'udp!127.0.0.1!{udp.getsockname()[1]}'], check=True, timeout=10)
+    assert udp.recv(16) == b'ok'
+PYTHON
+)
 zig test src/thread.zig -lc --test-filter ioproc --test-no-exec -femit-bin="$tmp/port"
 timeout 20 "$tmp/port"

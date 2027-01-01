@@ -148,18 +148,23 @@ test "ioproc cancellation withdraws a queued operation without losing the active
 const openfd = @import("openfd.zig");
 pub const Connection = union(enum) { file: Io.File, stream: Io.net.Stream };
 
-fn connect(io: Io, address: []const u8) !Connection {
+fn connect(io: Io, address: []const u8, local: ?[]const u8) !Connection {
     const endpoint = try @import("dialparse.zig").parse(io, address);
     if (endpoint == .unix) {
+        if (local != null) return error.InvalidLocalAddress;
         if (Io.Dir.cwd().openFile(io, endpoint.unix, .{ .mode = .read_write })) |file| {
             return .{ .file = file };
         } else |err| if (err == error.Canceled) return err;
     }
-    return .{ .stream = try @import("dial.zig").connect(io, endpoint) };
+    return .{ .stream = try @import("dial.zig").connectFrom(io, endpoint, local) };
 }
 
 pub fn dial(p: *Ioproc, address: []const u8) !Connection {
-    return p.call(connect, .{ p.io, address });
+    return p.dialFrom(address, null);
+}
+
+pub fn dialFrom(p: *Ioproc, address: []const u8, local: ?[]const u8) !Connection {
+    return p.call(connect, .{ p.io, address, local });
 }
 
 fn sendDescriptor(io: Io, socket: Io.net.Stream, file: Io.File) !void {
@@ -230,4 +235,40 @@ test "ioproc sends a file through a private Unix socket pair" {
     var buf: [4]u8 = undefined;
     try t.expectEqual(4, try p.readn(received, &buf));
     try t.expectEqualStrings("file", &buf);
+}
+
+test "ioproc dialFrom binds local TCP and UDP sockets and rejects Unix addresses" {
+    const t = std.testing;
+    var p: Ioproc = undefined;
+    try p.init(t.io);
+    defer p.deinit();
+    try t.expectError(error.InvalidLocalAddress, p.dialFrom("unix!unopened", "tcp!127.0.0.1!0"));
+    try t.expectError(error.InvalidLocalAddress, p.dialFrom("tcp!127.0.0.1!1", "unix!invalid"));
+    try t.expectError(error.InvalidDialAddress, p.dialFrom("tcp!*!1", "invalid"));
+    const ip = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try ip.listen(t.io, .{});
+    defer server.deinit(t.io);
+    var buf: [64]u8 = undefined;
+    const target = try std.fmt.bufPrint(&buf, "tcp!127.0.0.1!{d}", .{server.socket.address.getPort()});
+    // The remote endpoint selects the transport, even if the local
+    // service was resolved using another protocol.
+    const client = (try p.dialFrom(target, "udp!127.0.0.1!0")).stream;
+    defer client.close(t.io);
+    const peer = try server.accept(t.io);
+    defer peer.close(t.io);
+    try t.expect(client.socket.address.getPort() != 0);
+    try t.expectEqual(client.socket.address.getPort(), peer.socket.address.getPort());
+    const udp = try ip.bind(t.io, .{ .mode = .dgram });
+    defer udp.close(t.io);
+    const remote = try std.fmt.bufPrint(&buf, "udp!127.0.0.1!{d}", .{udp.address.getPort()});
+    try t.expectError(error.AddressInUse, p.dialFrom(remote, remote));
+    const sender = (try p.dialFrom(remote, "udp!127.0.0.1!0")).stream;
+    defer sender.close(t.io);
+    try t.expect(sender.socket.address.getPort() != 0);
+    var writer = sender.writer(t.io, &.{});
+    try writer.interface.writeAll("ok");
+    try writer.interface.flush();
+    const packet = try udp.receive(t.io, &buf);
+    try t.expectEqualStrings("ok", packet.data);
+    try t.expectEqual(sender.socket.address.getPort(), packet.from.getPort());
 }
