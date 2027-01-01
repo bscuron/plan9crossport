@@ -136,7 +136,8 @@ fn nameChar(c: u8) bool {
 /// Run the diagnostic pass before building items. _gettoks reports all
 /// tokens, even those beyond a closing frameset or consumed by getpcdata.
 pub const LexTrace = struct {
-    out: *std.Io.Writer,
+    out: ?*std.Io.Writer,
+    warnings: ?*std.Io.Writer = null,
     verbose: bool,
     normalized: Str = "",
     offsets: std.ArrayList(usize) = .empty,
@@ -157,18 +158,28 @@ pub const LexTrace = struct {
         return l.offsets.items[@intFromPtr(tok.text.ptr) - @intFromPtr(l.normalized.ptr) - prefix];
     }
 
+    fn warn(l: *LexTrace, comptime fmt: Str, args: anytype) void {
+        const out = l.warnings orelse return;
+        out.print("warning: " ++ fmt ++ "\n", args) catch {
+            l.failed = true;
+        };
+    }
+
     fn backup(l: *LexTrace, now: Str, saved: Str) void {
         if (l.failed) return;
-        l.out.print("lex: backup; i={d}, savei={d}\n", .{ l.offset(now), l.offset(saved) }) catch {
+        const out = l.out orelse return;
+        out.print("lex: backup; i={d}, savei={d}\n", .{ l.offset(now), l.offset(saved) }) catch {
             l.failed = true;
         };
     }
 
     fn incomplete(l: *LexTrace, saved: Str) void {
+        l.warn("incomplete tag at end of page", .{});
+        const out = l.out orelse return;
         l.backup(saved[saved.len..], saved);
         // gettag rolls back without increasing the token count. _gettoks
         // prints the preceding token again, if one exists.
-        if (!l.failed) l.out.writeAll(l.previous) catch {
+        if (!l.failed) out.writeAll(l.previous) catch {
             l.failed = true;
         };
     }
@@ -205,8 +216,8 @@ pub const LexTrace = struct {
     }
 
     pub fn run(l: *LexTrace, a: std.mem.Allocator, data: Str, encoding: Encoding, markup: bool) !Str {
-        l.normalized = try source(a, data, encoding, markup, &l.offsets);
-        try l.out.print("_gettoks starts, ts.i=0, ts.edata={d}\n", .{data.len});
+        l.normalized = try source(a, data, encoding, markup, if (l.out != null) &l.offsets else null);
+        if (l.out) |out| try out.print("_gettoks starts, ts.i=0, ts.edata={d}\n", .{data.len});
         var count: usize = 0;
         if (markup) {
             var scan = Scanner{ .rest = l.normalized, .trace = l };
@@ -214,26 +225,26 @@ pub const LexTrace = struct {
             defer l.previous = "";
             while (scan.next()) |raw| {
                 count += 1;
-                if (raw.kind == .text and !raw.raw) l.ampersands(raw.text, scan.rest.len != 0);
+                if (raw.kind == .text and !raw.raw and l.out != null) l.ampersands(raw.text, scan.rest.len != 0);
                 // getscriptdata runs before the per-token print in _gettoks.
                 if (raw.kind == .start and raw.is("script")) continue;
                 const tok = try scan.joinScript(a, raw);
                 if (tok.raw) scan.script = null;
-                if (l.verbose) {
+                if (l.verbose and l.out != null) {
                     var line = std.Io.Writer.fixed(&buffer);
                     try @import("htmlinspect.zig").traceToken(&line, null, l.tokenOffset(raw, scan), a, try tok.decodeAttributes(a), scan.rest.len != 0);
                     l.previous = line.buffered();
-                    try l.out.writeAll(l.previous);
+                    try l.out.?.writeAll(l.previous);
                 }
             }
         } else {
             count = std.mem.countScalar(u8, l.normalized, '\n');
             if (l.normalized.len != 0 and l.normalized[l.normalized.len - 1] != '\n') count += 1;
             // The plain-text loop prints the next (zeroed) slot.
-            if (l.verbose) for (0..count) |_| try l.out.writeAll("lex: got token [0]<?>\n");
+            if (l.verbose and l.out != null) for (0..count) |_| try l.out.?.writeAll("lex: got token [0]<?>\n");
         }
         if (l.failed) return error.WriteFailed;
-        try l.out.print("lex: returning {d} tokens\n", .{count});
+        if (l.out) |out| try out.print("lex: returning {d} tokens\n", .{count});
         return l.normalized;
     }
 };
@@ -340,6 +351,9 @@ pub const Scanner = struct {
         var nonempty = false;
         while (i < input.len and input[i] != '<') {
             const byte = input[i];
+            if (byte < ' ' and !std.ascii.isWhitespace(byte)) {
+                if (s.trace) |l| l.warn("non-whitespace control character {d} ignored", .{byte});
+            }
             if (byte == '&' and std.mem.startsWith(u8, input[i + 1 ..], "#")) {
                 if (entity(input[i + 1 ..], false)) |e| {
                     // ampersand returns a signed int. A negative result
@@ -413,8 +427,14 @@ pub const Scanner = struct {
         var size: usize = 1;
         while (size < inside.len and nameChar(inside[size])) size += 1;
         var attrs = Attributes{ .rest = inside[size..] };
+        var before = attrs.rest;
         while (attrs.next()) |entry| {
             if (trace) |l| {
+                const skipped = before[0 .. @intFromPtr(entry.key.ptr) - @intFromPtr(before.ptr)];
+                if (std.mem.trim(u8, skipped, whitespace).len != 0) l.warn("expected attribute name", .{});
+                if (l.warnings != null and @import("htmlinspect.zig").attributeName(entry.key) == null)
+                    l.warn("unknown attribute name {s}", .{entry.key[0..@min(entry.key.len, 1999)]});
+                before = attrs.rest;
                 l.ampersands(entry.value, true);
                 var remaining = entry.value;
                 if (attrs.rest.len != 0) {
@@ -434,6 +454,10 @@ pub const Scanner = struct {
                     value = value[e.size..];
                 }
             }
+        }
+        if (trace) |l| {
+            if (std.mem.trim(u8, before[0 .. before.len - attrs.rest.len], whitespace).len != 0) l.warn("expected attribute name", .{});
+            if (attrs.rest.len != 0 and attrs.rest[0] == '<') l.warn("unclosed tag", .{});
         }
         if (attrs.rest.len == 0) return null;
         const tail = inside[size .. inside.len - attrs.rest.len];
@@ -1302,4 +1326,44 @@ test "libhtml layout tags and per-item form control data match html.h" {
         current = item.next;
     }
     try t.expect(current == null);
+}
+
+test "libhtml warnings report lexer issues before ignored markup and skipped items" {
+    const t = std.testing;
+    var output = std.Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    var doc = try parseDocument(t.allocator, "<script>x</script><SPAN data-name=n>Hi</SPAN><p id=foo>z<IMG usemap=foo>", "", .utf8, .{ .warnings = &output.writer });
+    defer doc.deinit();
+    try t.expectEqualStrings("warning: unknown attribute name data-name\n" ++
+        "warning: <SCRIPT> ignored\nwarning: skipping item:  nowrap Text 'x', fnt=2, fg=0 w=0, h=0, a=0, anchor=0\n\n" ++
+        "warning: unimplemented HTML tag: span\nwarning: unimplemented HTML tag: span\n" ++
+        "warning: can't handle non-local map foo\nwarning: <img> has no src attribute\n", output.writer.buffered());
+    try t.expectEqualStrings("Hi", doc.items.?.data.text.s);
+    var short = std.Io.Writer.fixed(&.{});
+    try t.expectError(error.WriteFailed, parseDocument(t.allocator, "<p bad=x>", "", .utf8, .{ .warnings = &short }));
+    try t.expectError(error.WriteFailed, parseDocument(t.allocator, "<img>", "", .utf8, .{ .warnings = &short }));
+}
+
+test "libhtml warnings preserve form defaults and invalid field IDs" {
+    const t = std.testing;
+    var output = std.Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    var doc = try parseDocument(t.allocator, "<FORM enctype=multipart><input type=bad><input type=checkbox>" ++
+        "<input type=radio><input type=image></form><textarea>hi</textarea>", "", .utf8, .{ .warnings = &output.writer });
+    defer doc.deinit();
+    try t.expectEqualStrings("form enctype multipart not handled\nwarning: name not found in table lookup: bad\n" ++
+        "warning: checkbox form field missing name\nwarning: radio form field missing name or value\n" ++
+        "warning: image form field missing src\n<TEXTAREA> not inside <FORM>\n", output.writer.buffered());
+    try t.expectEqual(4, doc.forms.?.nfields);
+    try t.expectEqual(.text, doc.forms.?.fields.?.ftype);
+}
+
+test "libhtml skipped text still updates whitespace and nonbreaking state" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "a<noframes>&nbsp;</noframes>b<p><script>hi</script>  y  <b>z</b>", "", .utf8);
+    defer doc.deinit();
+    const second = doc.items.?.next.?;
+    try t.expectEqual(items.IFwrap | items.IFnobrk, second.state);
+    try t.expectEqualStrings("b", second.data.text.s);
+    try t.expectEqualStrings("y ", second.next.?.data.text.s);
 }

@@ -92,7 +92,7 @@ const attribute_names = "abbr accept-charset access-key action align alink alt a
     "rows rowspan rules scheme scope scrolling selected shape size span src standby start style summary " ++
     "tabindex target text title type usemap valign value valuetype version vlink vspace width";
 
-fn attributeName(key: Str) ?Str {
+pub fn attributeName(key: Str) ?Str {
     var names = std.mem.tokenizeScalar(u8, attribute_names, ' ');
     while (names.next()) |name| if (std.ascii.eqlIgnoreCase(key, name)) return name;
     return null;
@@ -130,7 +130,7 @@ pub fn traceToken(out: *Writer, state: ?u32, offset: ?usize, arena: std.mem.Allo
     try out.print("{s}\n", .{bounded.buffered()});
 }
 
-fn printItem(out: *Writer, item: *const h.Item) Writer.Error!void {
+pub fn printItem(out: *Writer, item: *const h.Item) Writer.Error!void {
     // The original %I formatter leaves two bytes free in its 2000-byte buffer.
     var buf: [1998]u8 = undefined;
     var bounded = Writer.fixed(&buf);
