@@ -160,7 +160,7 @@ pub const Scanner = struct {
                 if (entity(input[i + 1 ..], false)) |e| {
                     // ampersand returns a signed int. A negative result
                     // ends getdata after consuming the reference.
-                    if (e.negative) {
+                    if (e.rune < 0) {
                         s.rest = input[i + 1 + e.size ..];
                         break;
                     }
@@ -182,7 +182,7 @@ pub const Scanner = struct {
 
     pub fn next(s: *Scanner) ?Item {
         if (s.script) return s.scriptText();
-        while (s.rest.len > 0) {
+        tags: while (s.rest.len > 0) {
             const input = s.rest;
             if (input[0] != '<') return s.dataText();
 
@@ -208,7 +208,18 @@ pub const Scanner = struct {
             var size: usize = 1;
             while (size < inside.len and nameChar(inside[size])) size += 1;
             var attrs = Attributes{ .rest = inside[size..] };
-            while (attrs.next() != null) {}
+            while (attrs.next()) |entry| {
+                // gettag treats exactly -1 from ampersand as end of
+                // input. Back up to after '<', even for unknown keys.
+                var value = entry.value;
+                while (std.mem.find(u8, value, "&#")) |start| {
+                    value = value[start + 1 ..];
+                    if (entity(value, true)) |e| {
+                        if (e.rune == -1) continue :tags;
+                        value = value[e.size..];
+                    }
+                }
+            }
             if (attrs.rest.len == 0) continue;
             // A second '<' implicitly closes the tag and starts the next.
             s.rest = attrs.rest[@intFromBool(attrs.rest[0] == '>')..];
@@ -452,13 +463,14 @@ const entities = std.StaticStringMap(u21).initComptime(.{
     .{ "zeta", 950 },
 });
 
-const Entity = struct { rune: u21, size: usize, negative: bool = false };
+// Keep ampersand's signed result until getdata or gettag has handled
+// its distinct end-of-input sentinel. Rune conversion comes afterwards.
+const Entity = struct { rune: i32, size: usize };
 
 fn entity(input: Str, terminated: bool) ?Entity {
     if (input.len == 0) return null;
     var end: usize = 0;
-    var rune: u21 = undefined;
-    var negative = false;
+    var rune: i32 = undefined;
     if (input[0] == '#') {
         const hex = std.mem.startsWith(u8, input, "#x");
         end = if (hex) 2 else 1;
@@ -468,8 +480,7 @@ fn entity(input: Str, terminated: bool) ?Entity {
             const digit = std.fmt.charToDigit(input[end], base) catch break;
             value = value *% base +% digit;
         }
-        negative = value > std.math.maxInt(i32);
-        rune = if (value >= 127 and value <= 159) winchars[value - 127] else if (value > utf.max) 0xfffd else @intCast(value);
+        rune = if (value >= 127 and value <= 159) winchars[value - 127] else @bitCast(value);
     } else {
         if (!std.ascii.isAlphabetic(input[0])) return null;
         var key: [10]u8 = undefined; // longest name is varepsilon
@@ -495,7 +506,7 @@ fn entity(input: Str, terminated: bool) ?Entity {
         ';', '\r', '\n' => end += 1,
         else => {},
     };
-    return .{ .rune = rune, .size = end, .negative = negative };
+    return .{ .rune = rune, .size = end };
 }
 
 pub fn decodeEntities(a: std.mem.Allocator, s: Str) !Str {
@@ -526,7 +537,11 @@ fn decodeToken(a: std.mem.Allocator, s: Str, kind: enum { data, final_data, attr
         if (c == '&') {
             if (entity(input, kind != .final_data)) |e| {
                 if (attr and e.rune == 0) return result.toOwnedSlice();
-                if (e.rune != 0 and (attr or !e.negative)) try utf.write(&result.writer, e.rune);
+                if (e.rune != 0 and (attr or e.rune > 0)) {
+                    var buf: [utf.UTFmax]u8 = undefined;
+                    const n = utf.runetochar(&buf, @bitCast(e.rune));
+                    try result.writer.writeAll(buf[0..n]);
+                }
                 input = input[e.size..];
             } else try result.writer.writeByte('&');
         } else if (attr) {
@@ -866,4 +881,38 @@ test "libhtml long entity names replay only the suffix held by the lexer" {
     const unknown = try decodeEntities(t.allocator, "&unknown" ++ suffix);
     defer t.allocator.free(unknown);
     try t.expectEqualStrings("&unknown" ++ suffix, unknown);
+}
+
+test "libhtml gettag abandons a tag only for the signed minus-one entity sentinel" {
+    const t = std.testing;
+    for ([_][3]Str{
+        .{ "<img src='a&#4294967295;b'>tail", "img src='a", "b'>tail" },
+        .{ "<img src=a&#xffffffff;b>tail", "img src=a", "b>tail" },
+        .{ "<img custom='a&#xFFFFFFFF;'>tail", "img custom='a", "'>tail" },
+        .{ "<img alt=a&#xFFFFFFFF>tail", "img alt=a", ">tail" },
+        .{ "<img alt='a&#8589934591;b'>tail", "img alt='a", "b'>tail" },
+    }) |case| {
+        var scan = Scanner{ .rest = case[0] };
+        for (case[1..]) |expected| {
+            const tok = scan.next().?;
+            try t.expectEqual(.text, tok.kind);
+            try t.expectEqualStrings(expected, tok.text);
+        }
+        try t.expect(scan.next() == null);
+    }
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    for ([_][2]Str{
+        .{ "<img alt='a&#4294967294;b'>tail", "a�b" },
+        .{ "<img alt=a&#x80000000;b>tail", "a�b" },
+        .{ "<img alt=a&#x100000041;b>tail", "aAb" },
+        .{ "<img alt=a&#x100000000;b>tail", "a" },
+        .{ "<img alt=a&#x110000;b>tail", "a�b" },
+    }) |case| {
+        var scan = Scanner{ .rest = case[0] };
+        const tag = try scan.next().?.decodeAttributes(arena.allocator());
+        try t.expect(tag.is("img"));
+        try t.expectEqualStrings(case[1], tag.attribute("alt").?);
+        try t.expectEqualStrings("tail", scan.next().?.text);
+    }
 }
