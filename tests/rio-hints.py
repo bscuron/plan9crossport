@@ -412,6 +412,58 @@ def exercise(manager, kind=None):
                 s.move(1000, 500)
                 s.button(3, False)
                 return
+            if kind == "reshape":
+                a = probe("limited", 250, 180)
+                parent = int(a, 0)
+                for dx in (10, 100):
+                    child = s.x.XCreateSimpleWindow(s.display, parent, dx, 10, 70, 30, 0, 0, 0x88cc88)
+                    s.x.XSelectInput(s.display, child, 4 | 8)
+                    s.x.XMapWindow(s.display, child)
+                s.x.XSync(s.display, 0)
+                b = probe("other", 910, 480)
+                def pick(first=False):
+                    s.move(850, 120)
+                    s.button(3, True)
+                    if first:
+                        s.move(850, 136)
+                    s.button(3, False)
+                    (x, y, _, _), _ = dimensions(a)
+                    s.move(x+30, y+20)
+                    s.button(3, True)
+                    # Cross another top-level window, then release on a
+                    # different child control of the original client.
+                    s.move(930, 520)
+                    s.move(x+120, y+20)
+                    s.button(3, False)
+                pick(True)
+                assert focus() == b and dimensions(a) == ([250, 180, 240, 150], True)
+                s.drag(3, 330, 200, 285, 194)
+                assert focus() == a and dimensions(a) == ([334, 204, 260, 180], True)
+                pick()
+                # A hint change during selection applies to the next sweep.
+                hints = (C.c_ulong * 18)(16 | 32 | 64, 0, 0, 0, 0, 100, 60, 260, 160, 50, 40)
+                def update():
+                    s.x.XChangeProperty(s.display, parent, 40, 41, 32, 0, hints, 18)
+                    s.x.XSync(s.display, 0)
+                    time.sleep(.3)
+                update()
+                s.drag(3, 750, 440, -363, -269)
+                assert dimensions(a) == ([416, 196, 330, 240], True), dimensions(a)
+                pick()
+                s.drag(3, 300, 250, 363, 269)
+                assert dimensions(a) == ([304, 254, 260, 160], True), dimensions(a)
+                pick()
+                hints[7] = 180
+                update()
+                s.click(1, 600, 300)
+                assert dimensions(a) == ([304, 254, 260, 160], True), dimensions(a)
+                pick()
+                s.drag(3, 300, 250, 363, 269)
+                assert dimensions(a) == ([304, 254, 180, 160], True), dimensions(a)
+                pick()
+                s.drag(3, 440, 370, -3, -5)
+                assert dimensions(a) == ([336, 306, 100, 60], True), dimensions(a)
+                return
             if kind == "edges":
                 # Offset a screen-sized window to leave room for the menu.
                 a = probe("a", 200, 120)
@@ -572,5 +624,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
+    for kind in sys.argv[2:] or ("reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)

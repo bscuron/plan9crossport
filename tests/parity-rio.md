@@ -126,6 +126,14 @@ reference was plan9port at `5eb5c9fa`.
   maximum size 330×240. The reference produced 280×195, 330×240 and
   100×60. The previous port gave 288×203, 418×271 and 106×64. The
   updated port follows the reference for all three gestures.
+* The `reshape` probe in `tests/rio-hints.py` picks a client by
+  pressing on one child control, crossing another window and releasing
+  on a second control of the original client. Both managers already
+  waited for a separate sweep before changing focus or geometry.
+  Changing WM_NORMAL_HINTS after the pick gave a 330×240 reverse
+  sweep in C and 260×160 in Zig. Both now apply the updated limits
+  on the next gesture. Canceling a pick also releases the queued
+  updates. A three-by-five reverse sweep snaps to the minimum 100×60.
 * The `edges` probe in `tests/rio-hints.py` sweeps backward from
   (1279,799) to (929,558) after a client requests a screen-sized
   rectangle. Zig kept the client borderless at 350×241. Both managers

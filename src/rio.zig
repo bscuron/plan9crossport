@@ -21,6 +21,7 @@ const Client = struct {
     desktop: u8,
     border: u16,
     hints: Drag.Hints = .{},
+    pending_hints: ?Drag.Hints = null,
     outer: ?X.Rect = null,
     activation: u64 = 0,
     hold: bool = false,
@@ -817,6 +818,15 @@ const Manager = struct {
         }
     }
     fn event(m: *Manager, msg: Str) !?Result {
+        const grabbed = m.menu.n != 0 or m.pending != null;
+        // menuhit, selectwin and sweepdrag leave PropertyNotify queued
+        // until the whole gesture finishes, including canceled picks.
+        defer if (grabbed and m.menu.n == 0 and m.pending == null) {
+            for (m.clients.items) |*c| {
+                c.hints = c.pending_hints orelse continue;
+                c.pending_hints = null;
+            }
+        };
         m.keyboard.timestamp = switch (msg[0] & 127) {
             2, 4, 5, 7 => X.word(msg, 4),
             else => 0,
@@ -833,7 +843,7 @@ const Manager = struct {
                 const reverse = X.half(msg, 28) & 1 != 0;
                 // C's pointer grabs wait for mouse events, leaving key
                 // presses queued until the gesture finishes.
-                if (m.menu.n != 0 or m.pending != null) {
+                if (grabbed) {
                     try m.queued_tabs.append(m.a, .{ .reverse = reverse, .timestamp = m.keyboard.timestamp });
                 } else try m.shuffle(reverse);
             },
@@ -892,9 +902,11 @@ const Manager = struct {
                 if (m.find(window)) |i| {
                     // event.c refreshes size flags but leaves the grid origin
                     // (min_dx, min_dy) established by manage.c unchanged.
-                    const next = Drag.Hints.parse(try m.hint(window, 40, 41, 18));
-                    m.clients.items[i].hints.step = next.step;
-                    m.clients.items[i].hints.max = next.max;
+                    const c = &m.clients.items[i];
+                    var next = Drag.Hints.parse(try m.hint(window, 40, 41, 18));
+                    next.min = c.hints.min;
+                    next.terminal = c.hints.terminal;
+                    if (grabbed) c.pending_hints = next else c.hints = next;
                 }
             } else if (id == 37 or id == 39) {
                 if (m.find(X.word(msg, 4))) |i| {
