@@ -392,6 +392,52 @@ void packedloads(int compressed) {
         freeimage(base);
     }
 }
+void packededges(int compressed) {
+    ulong chan[]={GREY1,GREY2,GREY4};
+    for(int c=0;c<3;c++)for(int mode=0;mode<5;mode++){
+        Image *base=allocimage(display,Rect(0,0,16,4),chan[c],0,DWhite);
+        Screen *s=allocscreen(base,display->black,0);
+        Image *win=_allocimage(nil,display,Rect(1,0,7,4),chan[c],0,DBlack,s->id,Refbackup);
+        if(!win)sysfatal("edge window: %r");
+        if(mode==1 && originwindow(win,win->r.min,Pt(9,0))<0)sysfatal("edge origin: %r");
+        Image *cover=mode==2?_allocimage(nil,display,Rect(4,2,5,4),chan[c],0,DBlack,s->id,Refbackup):nil;
+        if(mode==2 && !cover)sysfatal("edge cover: %r");
+        Image *adjacent=mode==3?_allocimage(nil,display,Rect(0,0,1,4),chan[c],0,DWhite,s->id,Refbackup):nil;
+        Screen *nested=mode==4?allocscreen(win,display->black,0):nil;
+        Image *child=nested?_allocimage(nil,display,win->r,chan[c],0,DBlack,nested->id,Refbackup):win;
+        if((mode==3 && !adjacent)||(mode==4 && !nested)||!child)sysfatal("edge peer: %r");
+        Rectangle r=Rect(1,1,7,2);
+        uchar block[29],row[8];
+        int n=bytesperline(r,win->depth);
+        print("edge %d %d %d",compressed,c,mode);
+        if(unloadimage(child,r,row,n)!=n)sysfatal("edge initial: %r");
+        for(int x=0;x<n;x++)print(" %.2ux",row[x]);
+        snprint((char*)block,sizeof block,"%11d %11d ",r.max.y,n+1);
+        block[24]=128+n-1;
+        memset(block+25,0x55,n);
+        if(compressed){
+            if(cloadimage(child,r,block,n+25)!=n+25)sysfatal("edge compressed: %r");
+        }else if(loadimage(child,r,block+25,n)!=n)sysfatal("edge load: %r");
+        if(unloadimage(child,r,row,n)!=n)sysfatal("edge read: %r");
+        for(int x=0;x<n;x++)print(" %.2ux",row[x]);
+        n=unloadimage(base,Rect(0,1,16,2),row,sizeof row);
+        if(n!=2*win->depth)sysfatal("edge base: %r");
+        for(int x=0;x<n;x++)print(" %.2ux",row[x]);
+        print("\n");
+        if(cover)freeimage(cover);
+        if(mode==0 && !compressed){
+            if(originwindow(win,Pt(-15,0),Pt(1,0))<0)sysfatal("negative edge: %r");
+            int len=unloadimage(win,Rect(-15,1,-9,2),row,sizeof row);
+            if(len<=0)sysfatal("negative unload: %r");
+            print("negative aligned %d %d\n",len,row[0]);
+        }
+        if(adjacent)freeimage(adjacent);
+        if(nested){freeimage(child); freescreen(nested);}
+        freeimage(win);
+        freescreen(s);
+        freeimage(base);
+    }
+}
 void clippedbase(void) {
     Image *base,*a,*b;
     Screen *first,*second;
@@ -796,6 +842,8 @@ void main(int argc, char **argv) {
   loadclip(1);
   packedloads(0);
   packedloads(1);
+  packededges(0);
+  packededges(1);
   hiddenwrites(0);
   hiddenwrites(1);
   freescreenbase();
