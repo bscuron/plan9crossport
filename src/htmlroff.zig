@@ -9,7 +9,10 @@ fn eq(a: Str, b: Str) bool {
 fn inches(n: i64) f64 {
     return @as(f64, @floatFromInt(n)) / 720.0;
 }
-fn special(s: Str) u21 {
+const default_map = @embedFile("troff/font/devutf/utfmap");
+
+fn special(map: Str, s: Str) u21 {
+    if (s.len != 2 or !std.ascii.isAscii(s[0]) or !std.ascii.isAscii(s[1])) return 0xfffd;
     // htmlroff/char.c installs these before reading devutf. In
     // particular mi is the minus sign, not the map's micro sign.
     if (eq(s, "em")) return '—';
@@ -18,21 +21,47 @@ fn special(s: Str) u21 {
     if (eq(s, "mi")) return '−';
     if (eq(s, "pl")) return '+';
     if (eq(s, "eq")) return '=';
-    var fields = std.mem.tokenizeAny(u8, @embedFile("troff/font/devutf/utfmap"), "\n\t");
-    while (fields.next()) |glyph| {
-        const name = fields.next() orelse break;
-        if (eq(s, name)) return utf.decode(glyph).?.value;
+    // char.c uses Brdline and a 200-entry table (including six
+    // built-ins). An unterminated final record is ignored.
+    var lines = std.mem.splitScalar(u8, map, '\n');
+    var count: usize = 6;
+    while (lines.next()) |line| {
+        if (lines.index == null) break;
+        var fields = std.mem.splitScalar(u8, line, '\t');
+        for (0..5) |_| {
+            const glyph = fields.next() orelse break;
+            const name = fields.next() orelse break;
+            if (count == 200) return 0xfffd;
+            count += 1;
+            if (std.mem.startsWith(u8, name, s)) return if (utf.decode(glyph)) |c| c.value else 0;
+        }
     }
     return 0xfffd;
 }
 pub const Renderer = struct {
     out: *Io.Writer,
     unicode: bool = false,
+    map: ?Str = null,
+    source: struct { path: Str = "stdin", line: i64 = 1, depth: u8 = 0 } = .{},
+
     paragraph: bool = false,
     span: bool = false,
     styled: bool = false,
     face: usize = 1,
     size: i64 = 10,
+    fn lookup(r: *Renderer, f: anytype, name: Str) !u21 {
+        if (r.map == null) {
+            const path = try std.fs.path.join(f.d.a, &.{ f.root, "troff/font/devutf/utfmap" });
+            r.map = Io.Dir.cwd().readFileAlloc(f.io, path, f.d.a, .unlimited) catch |err| switch (err) {
+                error.FileNotFound => default_map,
+                else => return err,
+            };
+        }
+        const rune = special(r.map.?, name);
+        if (rune == 0xfffd) std.debug.print("htmlroff: {s}:{d}: unknown char \\({s}\n", .{ r.source.path, r.source.line, name });
+        return rune;
+    }
+
     fn closeSpan(r: *Renderer) !void {
         if (!r.span) return;
         switch (r.face) {
@@ -137,14 +166,21 @@ pub const Renderer = struct {
                     '&', '%' => continue,
                     'c' => return,
                     '(' => {
-                        const n = @min(2, s.len);
+                        var n: usize = 0;
+                        for (0..2) |_| {
+                            const rune = utf.decode(s[n..]) orelse {
+                                std.debug.print("htmlroff: {s}:{d}: malformed \\(xx\n", .{ r.source.path, r.source.line +| 1 });
+                                return;
+                            };
+                            n += rune.width;
+                        }
                         try r.style(f);
                         const name = s[0..n];
                         const roman = eq(name, "pl") or eq(name, "eq") or eq(name, "mi");
                         // inroman always emits both font changes, even if
                         // the current font is already Roman.
                         if (roman) try r.changeFont(1, r.size);
-                        try r.put(special(name));
+                        try r.put(try r.lookup(f, name));
                         if (roman) try r.changeFont(f.style.face, f.style.size);
                         s = s[n..];
                     },
@@ -176,9 +212,9 @@ pub const Renderer = struct {
 
 test "htmlroff devutf symbols and built-in overrides" {
     const t = std.testing;
-    try t.expectEqual('−', special("mi"));
-    try t.expectEqual('≦', special("<="));
-    try t.expectEqual('Δ', special("*D"));
-    try t.expectEqual('⋯', special("el"));
-    try t.expectEqual(0xfffd, special("aa"));
+    try t.expectEqual('−', special(default_map, "mi"));
+    try t.expectEqual('≦', special(default_map, "<="));
+    try t.expectEqual('Δ', special(default_map, "*D"));
+    try t.expectEqual('⋯', special(default_map, "el"));
+    try t.expectEqual(0xfffd, special(default_map, "aa"));
 }

@@ -1156,6 +1156,16 @@ const Formatter = struct {
         }
         if (eq(cmd, "tl")) return f.title(line_text);
         const arg = takeWord(&line_text);
+        if (f.html) |*html| {
+            if (eq(cmd, "lf") and arg.len != 0) {
+                const path = takeWord(&line_text);
+                if (line_text.len == 0) {
+                    html.source.line = f.value(arg, 'u') -| 1;
+                    if (path.len != 0) html.source.path = path;
+                }
+                return;
+            }
+        }
         if (eq(cmd, "lt")) {
             f.title_length = std.math.clamp(f.relative(arg, 'm', f.title_length), 1, 1000000);
             return;
@@ -1410,8 +1420,20 @@ const Formatter = struct {
     }
     fn process(f: *Formatter, input: Str, depth: u8) anyerror!void {
         if (depth > 64) return error.MacroRecursion;
+        // String and macro input is already past the calling line. Only
+        // physical files advance their source line for every record.
+        const source = if (f.html) |*html| &html.source else null;
+        const physical = if (source) |src| src.depth == depth else false;
+        const first_expansion = if (source) |src| depth == src.depth + 1 else false;
+        if (first_expansion) source.?.line +|= 1;
+        defer if (first_expansion) {
+            source.?.line -|= 1;
+        };
         var lines = std.mem.splitScalar(u8, input, '\n');
         while (lines.next()) |raw| {
+            defer if (physical) {
+                source.?.line +|= 1;
+            };
             if (f.stopped or (raw.len == 0 and lines.index == null)) break;
             if (f.fuel == 0) return error.ExpansionTooLarge;
             f.fuel -= 1;
@@ -1424,6 +1446,7 @@ const Formatter = struct {
                 var body = Io.Writer.Allocating.init(f.d.a);
                 if (starts(raw, ".am")) try body.writer.writeAll(f.macros.get(key) orelse "");
                 while (lines.next()) |part| {
+                    if (physical) source.?.line +|= 1;
                     if (eq(part, stop)) break;
                     if (!ignore) try body.writer.print("{s}\n", .{try f.expand(part, 0, true)});
                 }
@@ -1453,6 +1476,11 @@ const Formatter = struct {
         }
     }
     fn file(f: *Formatter, path: Str, depth: u8) !void {
+        const saved = if (f.html) |html| html.source else null;
+        if (f.html) |*html| html.source = .{ .path = if (eq(path, "-")) "stdin" else path, .depth = depth };
+        defer if (saved) |source| {
+            f.html.?.source = source;
+        };
         const input = if (eq(path, "-")) blk: {
             var buf: [8192]u8 = undefined;
             var r = Io.File.stdin().readerStreaming(f.io, &buf);
