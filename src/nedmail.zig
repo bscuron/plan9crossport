@@ -197,10 +197,8 @@ const Part = struct {
         if (eq(m.mime, "message/rfc822") and parts.len != 0)
             return (try part.child(a, 1)).display(a, &parts[0], out, last);
         if (eq(m.mime, "multipart/alternative")) {
-            for (parts, 1..) |*p, i| if (eq(extension(p), "txt"))
-                return (try part.child(a, i)).display(a, p, out, last);
-            for (parts, 1..) |*p, i| if (displayable(p))
-                return (try part.child(a, i)).display(a, p, out, last);
+            if (alternative(parts)) |i|
+                return (try part.child(a, i + 1)).display(a, &parts[i], out, last);
         } else if (std.mem.startsWith(u8, m.mime, "multipart/") and parts.len != 0) {
             for (parts, 1..) |*p, i| {
                 const sub = try part.child(a, i);
@@ -451,27 +449,39 @@ fn summary(r: *Reader, out: *Io.Writer, label: Str, m: *const Message) !void {
 fn displayable(m: *const Message) bool {
     return std.mem.startsWith(u8, m.mime, "text/") or eq(m.mime, "text") or eq(m.mime, "message/delivery-status");
 }
+fn alternative(parts: []const Message) ?usize {
+    for (parts, 0..) |*p, i| if (eq(extension(p), "txt")) return i;
+    for (parts, 0..) |*p, i| if (displayable(p)) return i;
+    return null;
+}
+
 fn quoted(a: Alloc, out: *Io.Writer, m: *const Message) anyerror!void {
     try out.writeByte('\n');
-    var envelope = std.mem.tokenizeAny(u8, m.unixheader, " \t\r\n");
-    _ = envelope.next();
-    const fallback = envelope.next() orelse "";
-    const from = try mailbox.addresses(a, m.field("from"), ", ");
-    defer a.free(from);
-    const sender = if (from.len > 0) from else fallback;
-    const date = if (m.unixheader.len > 0) std.mem.trim(u8, envelope.rest(), " \t\r\n") else m.field("date");
-    if (sender.len > 0) try out.print("On {s}, {s} wrote:\n", .{ date, sender });
+    const sender = try Sender.read(a, m);
+    if (sender.from.len > 0) try out.print("On {s}, {s} wrote:\n", .{ sender.date, sender.from });
     if (displayable(m)) {
+        // printpartindented uses Brdline: an incomplete line stops
+        // quoting, and %s stops at an embedded NUL. upas/fs includes
+        // the MIME separator newline before transfer decoding.
+        const encoding = m.field("content-transfer-encoding");
+        const limit = @import("bio.zig").buffer_size;
+        const boundary = m.boundary_newline and !std.ascii.eqlIgnoreCase(encoding, "base64");
+        const qp = std.ascii.eqlIgnoreCase(encoding, "quoted-printable");
+        const final_lf = boundary or (qp and !std.mem.endsWith(u8, m.body, "\n"));
         var body = m.body;
-        while (body.len != 0) {
-            const end = std.mem.findScalar(u8, body, '\n') orelse body.len;
-            try out.print("> {s}\n", .{body[0..end]});
-            body = body[@min(end + 1, body.len)..];
+        while (true) {
+            const chunk = body[0..@min(body.len, limit)];
+            const end = std.mem.findScalar(u8, chunk, '\n') orelse {
+                if (final_lf and body.len < limit)
+                    try out.print("> {s}\n", .{std.mem.sliceTo(body, 0)});
+                break;
+            };
+            try out.print("> {s}\n", .{std.mem.sliceTo(body[0..end], 0)});
+            body = body[end + 1 ..];
         }
         try out.writeByte('\n');
     } else if (eq(m.mime, "multipart/alternative")) {
-        for (m.parts.items) |*part| if (eq(part.mime, "text/plain")) return quoted(a, out, part);
-        for (m.parts.items) |*part| if (displayable(part)) return quoted(a, out, part);
+        if (alternative(m.parts.items)) |i| try quoted(a, out, &m.parts.items[i]);
     } else if (std.mem.startsWith(u8, m.mime, "multipart/") and m.parts.items.len != 0) {
         try quoted(a, out, &m.parts.items[0]);
     }
@@ -1591,6 +1601,30 @@ test "nedmail p formats HTML at 40 columns while P preserves the MIME source" {
     out.writer.end = 0;
     try t.expect(try reader.command("1P"));
     try t.expectEqualStrings(raw, out.written());
+}
+
+test "nedmail quotes txt alternatives and complete Brdline records" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    // quotecmd and printpartindented output from the original reader.
+    const multi = try Message.parse(a, "From: Alice <alice>, Bob <bob>\nDate: Wed\nContent-Type: multipart/alternative; boundary=b\n\n" ++
+        "--b\nContent-Type: text/html\n\nHTML\n" ++
+        "--b\nContent-Type: text/markdown\n\nMarkdown\n\n--b--\n", 0);
+    try quoted(a, &out.writer, &multi);
+    const plain = try Message.parse(a, "\nkeep\x00skip\n\npartial", 0);
+    try quoted(a, &out.writer, &plain);
+    const long = try Message.parse(a, "\nbegin\n" ++ @as([8192]u8, @splat('x')) ++ "\nend\n", 0);
+    try quoted(a, &out.writer, &long);
+    try t.expectEqualStrings("\nOn Wed, alice bob wrote:\n\n> Markdown\n> \n\n\n> keep\n> \n\n\n> begin\n\n", out.written());
+
+    out.writer.end = 0;
+    const encoded = try Message.parse(a, "Content-Type: multipart/mixed; boundary=b\n\n" ++
+        "--b\nContent-Type: text/plain\nContent-Transfer-Encoding: base64\n\nYWJj\n--b--\n", 0);
+    try quoted(a, &out.writer, &encoded);
+    try t.expectEqualStrings("\n\n\n", out.written());
 }
 
 test "nedmail prefers plain alternatives and renders a selected HTML part" {
