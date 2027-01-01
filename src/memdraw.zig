@@ -744,6 +744,21 @@ fn ignoreMap(channel: u32, narrow_only: bool) u32 {
     return chan;
 }
 
+// Packed grey scanlines expand the whole sample as one intensity.
+// At byte depth and above readbyte and writebyte use grey and alpha,
+// ignoring any separately declared RGB components.
+fn greyDestinationChannel(dst: Image) u32 {
+    if (dst.depth < 8) return scanlineChannel(dst);
+    var chan = dst.chan;
+    inline for (.{ 0, 8, 16, 24 }) |shift| {
+        const field = (chan >> shift) & 255;
+        if (field != 0 and field >> 4 < 3) {
+            chan = (chan & ~(@as(u32, 0xf0) << shift)) | (0x60 << shift);
+        }
+    }
+    return chan;
+}
+
 fn indexedDestinationChannel(dst: Image) u32 {
     const chan = scanlineChannel(dst);
     if (dst.depth != 16 or !hasChannel(chan, 5) or !alphaChannel(chan)) return chan;
@@ -818,8 +833,10 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
         (rect.min.x & 7) == (sp.x & 7) and (rect.min.x & 7) == (mp.x & 7);
     const op: Op = if (aligned) .SoverD else requested;
     const indexed = dst.chan != draw.CMAP8 and hasChannel(dst.chan, 5);
+    const grey_dst = !indexed and hasChannel(dst.chan, 3);
+    const grey_chan = if (grey_dst) greyDestinationChannel(dst) else dst.chan;
     var r = rect;
-    if ((op == .D and !hasPadding(dst.chan) and !indexed) or !draw.rectclip(&r, dst.clipr) or !draw.rectclip(&r, dst.r)) return;
+    if ((op == .D and !hasPadding(dst.chan) and !indexed and grey_chan == dst.chan) or !draw.rectclip(&r, dst.clipr) or !draw.rectclip(&r, dst.r)) return;
     var src = source;
     var stencil = mask;
     const source_alias = source.data.ptr == dst.data.ptr;
@@ -869,8 +886,8 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
     // its high bits. Only plain CMAP8 uses writecmap. Solid fills
     // instead use _rgbatoimg, which populates the palette field.
     const packed_index = indexed and !solid and dst.depth < 8;
-    const write_chan = if (!indexed or solid) dst.chan else if (packed_index) scanlineChannel(dst) else ignoreMap(dst.chan, false);
-    const dst_chan = if (indexed and !solid) indexedDestinationChannel(dst) else dst.chan;
+    const dst_chan = if (solid) dst.chan else if (indexed) indexedDestinationChannel(dst) else grey_chan;
+    const write_chan = if (indexed and !solid and !packed_index) ignoreMap(dst.chan, false) else dst_chan;
     // Only memoptdraw and chardraw use the single-pixel source value.
     const packed_tile = if (src.depth < 8 and (solid_masked or (full_mask and (op == .S or op == .SoverD))))
         tilePixel(src)
@@ -884,7 +901,7 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
     // Unlike an opaque memmove, boolcopy reads left to right from
     // live storage even when its source overlaps the output.
     const live_copy = source_alias and boolean_copy and !full_mask;
-    const convert_grey = hasChannel(dst.chan, 3) and (palette_source or !hasChannel(read_chan, 3));
+    const convert_grey = !solid and hasChannel(dst.chan, 3) and (palette_source or !hasChannel(read_chan, 3));
     // _imgtorgba initializes absent colors to 0xaa for solid tiles.
     // When readbyte points directly into a finite byte-aligned image,
     // missing channel shifts are zero, so they select the first byte.
@@ -1248,7 +1265,7 @@ test "indexed alpha scanlines and solid tile draws match libmemdraw" {
     }
 }
 
-test "grey scanlines convert to indexed destinations according to destination depth" {
+test "grey and indexed destinations follow packed and expanded scanline writes" {
     const a = std.testing.allocator;
     const r = draw.Rect(0, 0, 16, 2);
     var mask = try Image.init(a, r, draw.GREY8);
@@ -1257,29 +1274,19 @@ test "grey scanlines convert to indexed destinations according to destination de
 
     // C unloadmemimage CRCs for clipped solid, tiled and finite sources.
     const names = [_][]const u8{
-        "m1",     "m2",     "m4",   "m8",   "m8a8",   "a8m8",   "m4a4",   "a4m4",
-        "m4x4",   "x4m4",   "m4k4", "k4m4", "m8a4x4", "x4a4m8", "m8x4a4", "a4x4m8",
-        "x4m8a4", "a4m8x4",
+        "m1",     "m2",     "m4",     "m8",     "m8a8",   "a8m8",   "m4a4",   "a4m4",
+        "m4x4",   "x4m4",   "m4k4",   "k4m4",   "m8a4x4", "x4a4m8", "m8x4a4", "a4x4m8",
+        "x4m8a4", "a4m8x4", "k1a1",   "a1k1",   "k2a2",   "a2k2",   "k1a3",   "a1k3",
+        "k4a4",   "a4k4",   "k8a8",   "a8k8",   "k8a8r8", "a8g8k8", "b8k8a8", "k4r2a2",
+        "a2k4r2", "r2a2k4", "k8a8x8", "x2a2k4",
     };
     const checksums = [_]u32{
-        0x8836a216,
-        0x956bca4a,
-        0xc325f1cf,
-        0x70a256ca,
-        0xab7cfe54,
-        0xef3e76db,
-        0xde2fd966,
-        0x4e83176d,
-        0x6a9aad7c,
-        0xc0721402,
-        0x1015c856,
-        0x406a0074,
-        0x540dff6b,
-        0x11b99795,
-        0xdd20c209,
-        0x06777558,
-        0x6f9da9f3,
-        0xdb8a000f,
+        0x8836a216, 0x956bca4a, 0xc325f1cf, 0x70a256ca, 0xab7cfe54, 0xef3e76db,
+        0xde2fd966, 0x4e83176d, 0x6a9aad7c, 0xc0721402, 0x1015c856, 0x406a0074,
+        0x540dff6b, 0x11b99795, 0xdd20c209, 0x06777558, 0x6f9da9f3, 0xdb8a000f,
+        0x60595aa1, 0x1e71ca82, 0x0ced0e70, 0xd572e9fc, 0xcb4c3550, 0x13a55951,
+        0x5cf757f0, 0x5b7c8aff, 0x5447fc55, 0x28cce599, 0x4f5fdb34, 0x056ce52c,
+        0x96f60635, 0x0a50c683, 0x4fb523c3, 0x7bedf4b7, 0x6ed56680, 0x3abbeb39,
     };
     for (names, checksums) |name, expected| {
         var crc = std.hash.Crc32.init();
