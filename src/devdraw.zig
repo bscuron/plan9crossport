@@ -729,20 +729,30 @@ pub const Device = struct {
         }
         return null;
     }
-    const PackedTransfer = struct { stack: *Stack, area: Rect };
+    const PackedTransfer = struct { stack: *Stack, backed: ?*layer.Layer = null, image: Image, area: Rect };
     // Aligned clear layers share the screen's edge bytes. Unloads read
     // those whole bytes and compressed loads replace them, including
     // neighboring pixels outside the window.
-    fn packedScreen(d: *Device, id: StorageId, area: Rect) ?PackedTransfer {
+    fn packedTransfer(d: *Device, id: StorageId, area: Rect) ?PackedTransfer {
         var view = d.views.get(id) orelse return null;
         var physical = area;
-        while (view.window.clear and view.window.byteAligned()) {
+        while (view.window.byteAligned()) {
+            if (!view.window.clear) {
+                // memlhide updates only the requested pixels. Other bits
+                // in a boundary byte still come from the saved image.
+                if (view.window.refresh != null) return null;
+                const saved = view.window.saved orelse return null;
+                const stack = d.screens.getPtr(view.screen).?;
+                d.syncStack(stack, .expose);
+                stack.state.packedEdges(view.window, physical, false);
+                return .{ .stack = stack, .backed = view.window, .image = saved, .area = physical };
+            }
             const stack = d.screens.getPtr(view.screen).?;
             physical = draw.rectaddpt(physical, view.window.delta());
             if (!draw.rectinrect(physical, stack.state.image.r)) return null;
             view = stack.parent orelse {
                 d.syncStack(stack, .expose);
-                return .{ .stack = stack, .area = physical };
+                return .{ .stack = stack, .image = stack.state.image, .area = physical };
             };
         }
         return null;
@@ -754,9 +764,9 @@ pub const Device = struct {
         try imageRect(area);
         if (!draw.rectinrect(area, im.r)) return if (op == 'r') error.ReadOutside else error.WriteOutside;
         const resolved = try d.resolve(id);
-        const screen = if (im.depth < 8) d.packedScreen(resolved, area) else null;
-        const storage_image = if (screen) |s| s.stack.state.image else im;
-        const region = if (screen) |s| s.area else area;
+        const transfer_area = if (im.depth < 8) d.packedTransfer(resolved, area) else null;
+        const storage_image = if (transfer_area) |t| t.image else im;
+        const region = if (transfer_area) |t| t.area else area;
         if (op == 'r') {
             // The client bounds its reply by the logical stride, but
             // memunload returns the physical length after translation.
@@ -768,10 +778,10 @@ pub const Device = struct {
             const n = stride * @as(usize, @intCast(draw.Dy(area)));
             const bytes = try d.newReply(n);
             errdefer d.discardReply();
-            _ = try mem.unloadmemimage(storage_image, region, bytes);
-            if (screen == null) {
+            if (transfer_area == null or transfer_area.?.backed != null) {
                 if (d.views.get(resolved)) |v| d.saveSource(v, area, true);
             }
+            _ = try mem.unloadmemimage(storage_image, region, bytes);
         } else {
             const clip = d.loadClip(resolved);
             var temp: ?Image = if (clip != null) try Image.init(d.a, area, im.chan) else null;
@@ -780,16 +790,25 @@ pub const Device = struct {
             const load = if (op == 'y') mem.loadmemimage(target, region, r.buffered()) else mem.cloadmemimage(target, region, r.buffered());
             const consumed = load catch return error.BadWriteImage;
             r.toss(consumed);
-            if (screen) |s| {
-                d.syncStack(s.stack, .capture);
-                d.syncPeers(s.stack);
-                if (d.x11) d.windowChanged(d.views.get(resolved).?.screen);
-                return;
+            if (transfer_area) |t| {
+                if (t.backed) |window| {
+                    if (op == 'Y') {
+                        t.stack.state.packedEdges(window, region, true);
+                        d.syncStack(t.stack, .capture);
+                    }
+                } else {
+                    d.syncStack(t.stack, .capture);
+                    d.syncPeers(t.stack);
+                    if (d.x11) d.windowChanged(d.views.get(resolved).?.screen);
+                    return;
+                }
             }
-            if (clip) |bounds| {
+            if (clip != null or transfer_area != null) {
+                // A compressed transfer can replace whole saved bytes,
+                // but only pixels in the requested area are exposed.
                 var dst = im;
-                dst.clipr = bounds;
-                try mem.memimagedraw(dst, area, target, area.min, null, area.min, .S);
+                dst.clipr = clip orelse dst.r;
+                try mem.memimagedraw(dst, area, target, region.min, null, region.min, .S);
             }
             var view = d.views.get(resolved);
             var loaded = area;
@@ -1474,6 +1493,8 @@ test "logical parent moves rebind a child screen across packed row alignments" {
     const inner = try child.state.create(draw.Rect(1, 0, 4, 2), 0x000000ff);
     try d.moveWindow(2, d.views.get(2).?, draw.Pt(1, 0), draw.Pt(2, 0));
     try std.testing.expectEqual(2, child.state.background.stride);
+    try std.testing.expectEqual(2, outer.saved.?.stride);
+    try std.testing.expectEqual(outer.image.r, outer.saved.?.r);
     try std.testing.expectEqual(outer.image.data.ptr, child.state.image.data.ptr);
     try std.testing.expectEqual(1, inner.image.pixel(draw.Pt(1, 1)));
     inner.image.fill(0xffffffff);
@@ -1488,6 +1509,8 @@ test "logical parent moves rebind a child screen across packed row alignments" {
     try d.write(&packet);
     try std.testing.expectError(error.ScreenExists, d.write(&packet));
     try d.moveWindow(2, d.views.get(2).?, draw.ZP, draw.ZP);
+    try std.testing.expectEqual(1, outer.saved.?.stride);
+    try std.testing.expectEqual(outer.image.r, outer.saved.?.r);
     for ([_]u32{ 2, 3 }) |id| {
         const state = d.screens.getPtr(id).?.state;
         try std.testing.expectEqual(1, state.background.stride);
