@@ -61,6 +61,11 @@ fn string(r: *Io.Reader) !Str {
     const n = try r.takeInt(u32, .big);
     return r.take(n);
 }
+// drawfcall GETSTRING consumes the entire field, then xattach and
+// rpc_setlabel only see the prefix before the first NUL.
+fn windowString(r: *Io.Reader) !Str {
+    return std.mem.sliceTo(try string(r), 0);
+}
 fn putString(out: *Io.Writer, s: Str) !void {
     try out.writeInt(u32, @intCast(s.len), .big);
     try out.writeAll(s);
@@ -753,8 +758,8 @@ pub const Device = struct {
         var r = Io.Reader.fixed(body);
         switch (kind) {
             14 => {
-                const size = try string(&r);
-                try d.initLabeledScreen(size, try string(&r));
+                const size = try windowString(&r);
+                try d.initLabeledScreen(size, try windowString(&r));
             },
             16 => try putString(out, try d.snarf.read(d.a)),
             18 => try d.snarf.write(d.a, try string(&r)),
@@ -964,7 +969,7 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
         result catch |err| {
             if (err == error.BadWindowSize and display != null and std.mem.eql(u8, display.?.env.get("PLAN9_DISPLAY") orelse "", "x11")) {
                 var fields = Io.Reader.fixed(body);
-                std.debug.print("devdraw: bad syntax in window size '{s}'\n", .{try string(&fields)});
+                std.debug.print("devdraw: bad syntax in window size '{s}'\n", .{try windowString(&fields)});
                 return err;
             }
             code = 1;
@@ -974,8 +979,8 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
         if (code != 1) {
             if (kind == 14 and display != null) {
                 var fields = Io.Reader.fixed(body);
-                _ = try string(&fields);
-                const title = try string(&fields);
+                _ = try windowString(&fields);
+                const title = try windowString(&fields);
                 const r = (try device.image(0)).r;
                 if (@hasDecl(Window, "openDevdraw")) {
                     try window.openDevdraw(display.?.io, a, display.?.env, title, @intCast(r.max.x), @intCast(r.max.y), device.placement);
@@ -994,7 +999,7 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
             }
             if (active and kind == 12) {
                 var fields = Io.Reader.fixed(body);
-                try window.label(try string(&fields));
+                try window.label(try windowString(&fields));
             }
             if (active and device.flush) {
                 try window.present(try device.displayImage());
