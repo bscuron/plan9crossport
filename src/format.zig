@@ -82,6 +82,168 @@ const Grouping = struct {
     }
 };
 
+pub const FmtWidth: c_ulong = 1;
+pub const FmtLeft = FmtWidth << 1;
+pub const FmtPrec = FmtLeft << 1;
+pub const FmtSharp = FmtPrec << 1;
+pub const FmtSpace = FmtSharp << 1;
+pub const FmtSign = FmtSpace << 1;
+pub const FmtApost = FmtSign << 1;
+pub const FmtZero = FmtApost << 1;
+pub const FmtUnsigned = FmtZero << 1;
+pub const FmtShort = FmtUnsigned << 1;
+pub const FmtLong = FmtShort << 1;
+pub const FmtVLong = FmtLong << 1;
+pub const FmtComma = FmtVLong << 1;
+pub const FmtByte = FmtComma << 1;
+pub const FmtLDouble = FmtByte << 1;
+pub const FmtFlag = FmtLDouble << 1;
+
+/// Mutable state for one lib9 conversion. Handlers can consume arguments,
+/// emit text and return a positive result to continue reading flags.
+pub const Fmt = struct {
+    pub const Handler = *const fn (*Fmt) anyerror!c_int;
+    out: *Writer,
+    args: *[]const Arg,
+    registry: ?*const Registry,
+    r: u21 = 0,
+    width: usize = 0,
+    prec: usize = 0,
+    flags: c_ulong = 0,
+
+    pub fn nextArg(f: *Fmt) !Arg {
+        return next(f.args);
+    }
+
+    pub fn fmtrune(f: *Fmt, rune: u32) !void {
+        try utf.fmtrune(f.out, rune);
+    }
+
+    pub fn fmtstrcpy(f: *Fmt, value: ?Str) !void {
+        try f.spec().field.fmtstrcpy(f.out, value);
+    }
+
+    pub fn fmtrunestrcpy(f: *Fmt, value: ?[]const u32) !void {
+        try f.spec().field.fmtrunestrcpy(f.out, value);
+    }
+
+    pub fn nfmt(f: *const Fmt) usize {
+        return outputCount(f.out);
+    }
+
+    pub fn runes(f: *const Fmt) bool {
+        return RuneWriter.fromWriter(f.out) != null;
+    }
+
+    pub fn spec(f: *const Fmt) Spec {
+        return .{
+            .rune = f.r,
+            .verb = if (f.r < 128) @intCast(f.r) else 0,
+            .field = .{
+                .left = f.flags & FmtLeft != 0,
+                .width = if (f.flags & FmtWidth != 0) f.width else 0,
+                .precision = if (f.flags & FmtPrec != 0) f.prec else null,
+            },
+            .zero = f.flags & FmtZero != 0,
+            .sharp = f.flags & FmtSharp != 0,
+            .unsigned = f.flags & FmtUnsigned != 0,
+            .comma = f.flags & FmtComma != 0,
+            .apost = f.flags & FmtApost != 0,
+            .sign = if (f.flags & FmtSign != 0) '+' else if (f.flags & FmtSpace != 0) ' ' else null,
+            .short = if (f.flags & FmtByte != 0) 2 else @intFromBool(f.flags & FmtShort != 0),
+            .long = if (f.flags & FmtVLong != 0) 2 else @intFromBool(f.flags & FmtLong != 0),
+            .doquote = if (f.registry) |reg| reg.doquote else null,
+        };
+    }
+
+    /// Nested fmtprint uses the same conversions and locale but fresh
+    /// arguments. As in lib9 it clears the outer width, precision and flags.
+    pub fn fmtprint(f: *Fmt, format: Str, args: []const Arg) anyerror!void {
+        f.flags = 0;
+        f.width = 0;
+        f.prec = 0;
+        try render(f.out, format, args, f.registry);
+    }
+
+    pub const fmtvprint = Fmt.fmtprint;
+
+    fn parse(f: *Fmt, comptime T: type, fmt: *[]const T) !?Spec {
+        while (fmt.len > 0) {
+            if (T == u8 and fmt.*[0] >= 128) {
+                const r = utf.decode(fmt.*).?;
+                fmt.* = fmt.*[r.width..];
+                f.r = r.value;
+            } else {
+                f.r = std.math.cast(u21, fmt.*[0]) orelse utf.Runeerror;
+                fmt.* = fmt.*[1..];
+            }
+
+            // The numeric fields, dot and star are handled before fmtinstall.
+            switch (f.r) {
+                '.' => f.flags |= FmtWidth | FmtPrec,
+                '0'...'9', '*' => {
+                    if (f.r == '0' and f.flags & FmtWidth == 0) {
+                        f.flags |= FmtZero;
+                        continue;
+                    }
+                    var value: usize = 0;
+                    if (f.r == '*') {
+                        const n: i32 = @bitCast(@as(u32, @truncate(try (try next(f.args)).bits())));
+                        if (n < 0 and f.flags & FmtPrec != 0) {
+                            f.flags &= ~FmtPrec;
+                            f.prec = 0;
+                            continue;
+                        }
+                        if (n < 0) f.flags |= FmtLeft;
+                        value = @abs(n);
+                    } else {
+                        value = f.r - '0';
+                        while (fmt.len > 0 and fmt.*[0] >= '0' and fmt.*[0] <= '9') {
+                            value = try std.math.mul(usize, value, 10);
+                            value = try std.math.add(usize, value, fmt.*[0] - '0');
+                            fmt.* = fmt.*[1..];
+                        }
+                    }
+                    if (f.flags & FmtWidth != 0) {
+                        f.flags |= FmtPrec;
+                        f.prec = value;
+                    } else {
+                        f.flags |= FmtWidth;
+                        f.width = value;
+                    }
+                },
+                else => {
+                    if (f.registry) |reg| {
+                        if (reg.find(f.r)) |entry| {
+                            if (entry.handler) |handler| {
+                                const status = try handler(f);
+                                if (status < 0) return error.InvalidFormat;
+                                if (status > 0) continue;
+                            } else if (entry.convert) |convert| {
+                                try convert(f.out, f.spec(), f.args);
+                            } else try badVerb(f.out, f.spec());
+                            return null;
+                        }
+                    }
+                    f.flags |= switch (f.r) {
+                        '-' => FmtLeft,
+                        '+' => FmtSign,
+                        ' ' => FmtSpace,
+                        'u' => FmtUnsigned,
+                        '#' => FmtSharp,
+                        ',' => FmtComma,
+                        '\'' => FmtApost,
+                        'h' => if (f.flags & FmtShort != 0) FmtByte else FmtShort,
+                        'l' => if (f.flags & FmtLong != 0) FmtVLong else FmtLong,
+                        else => return f.spec(),
+                    };
+                },
+            }
+        }
+        return error.InvalidFormat;
+    }
+};
+
 pub const Spec = struct {
     field: utf.StringFormat = .{},
     verb: u8 = 0,
@@ -105,85 +267,6 @@ pub const Spec = struct {
         else
             std.math.maxInt(usize);
         return .{ .extra = s.doquote, .field = s.field, .sharp = s.sharp, .runes = runes != null, .capacity = capacity };
-    }
-
-    fn parse(comptime T: type, fmt: *[]const T, args: *[]const Arg, reg: ?*const Registry) !Spec {
-        var spec: Spec = .{ .doquote = if (reg) |r| r.doquote else null };
-        var width = false;
-        while (fmt.len > 0) {
-            if (fmt.*[0] >= 128) {
-                if (T == u8) {
-                    const r = utf.decode(fmt.*).?;
-                    fmt.* = fmt.*[r.width..];
-                    spec.rune = r.value;
-                } else {
-                    spec.rune = std.math.cast(u21, fmt.*[0]) orelse utf.Runeerror;
-                    fmt.* = fmt.*[1..];
-                }
-                return spec;
-            }
-            const ch: u8 = @intCast(fmt.*[0]);
-            fmt.* = fmt.*[1..];
-            // __fmtdispatch handles numbers, dots and stars directly.
-            // fmtinstall can replace any other flag with a conversion.
-            if (reg) |registry| {
-                if (ch != '.' and ch != '*' and !std.ascii.isDigit(ch) and registry.find(ch) != null) {
-                    spec.verb = ch;
-                    spec.rune = ch;
-                    return spec;
-                }
-            }
-            switch (ch) {
-                '-' => spec.field.left = true,
-                '+' => spec.sign = '+',
-                ' ' => if (spec.sign == null) {
-                    spec.sign = ' ';
-                },
-                'u' => spec.unsigned = true,
-                '#' => spec.sharp = true,
-                ',' => spec.comma = true,
-                '\'' => spec.apost = true,
-                'h' => spec.short +|= 1,
-                'l' => spec.long +|= 1,
-                '.' => {
-                    width = true;
-                    if (spec.field.precision == null) spec.field.precision = 0;
-                },
-                '0'...'9', '*' => {
-                    if (ch == '0' and !width) {
-                        spec.zero = true;
-                        continue;
-                    }
-                    var value: usize = 0;
-                    if (ch == '*') {
-                        const n: i32 = @bitCast(@as(u32, @truncate(try (try next(args)).bits())));
-                        // A second field can follow the width without
-                        // a dot. Only FmtPrec cancels a negative star.
-                        if (n < 0 and spec.field.precision != null) {
-                            spec.field.precision = null;
-                            continue;
-                        }
-                        if (n < 0) spec.field.left = true;
-                        value = @abs(n);
-                    } else {
-                        value = ch - '0';
-                        while (fmt.len > 0 and fmt.*[0] >= '0' and fmt.*[0] <= '9') {
-                            value = try std.math.mul(usize, value, 10);
-                            value = try std.math.add(usize, value, fmt.*[0] - '0');
-                            fmt.* = fmt.*[1..];
-                        }
-                    }
-                    if (width) spec.field.precision = value else spec.field.width = value;
-                    width = true;
-                },
-                else => {
-                    spec.verb = ch;
-                    spec.rune = ch;
-                    return spec;
-                },
-            }
-        }
-        return error.InvalidFormat;
     }
 
     fn integer(s: Spec, w: *Writer, a: Arg, locale: Locale) !void {
@@ -263,7 +346,8 @@ fn hostError(comptime reading: bool) Str {
 /// reserves 27 out of 128 slots for the built-in verbs and flags.
 pub const Registry = struct {
     pub const Conversion = *const fn (*Writer, Spec, *[]const Arg) anyerror!void;
-    const Entry = struct { rune: u21, convert: ?Conversion };
+    const Entry = struct { rune: u21, convert: ?Conversion = null, handler: ?Fmt.Handler = null };
+    stateful: bool = false,
     entries: [128 - 27]Entry = undefined,
     len: usize = 0,
     system_error: ?Str = null,
@@ -316,9 +400,18 @@ pub const Registry = struct {
     }
 
     pub fn fmtinstall(reg: *Registry, rune: u21, convert: ?Conversion) !void {
-        if (rune == 0 or rune >= 65536) return error.InvalidVerb;
+        return reg.install(.{ .rune = rune, .convert = convert });
+    }
+
+    pub fn installHandler(reg: *Registry, rune: u21, handler: ?Fmt.Handler) !void {
+        try reg.install(.{ .rune = rune, .handler = handler });
+        reg.stateful = true;
+    }
+
+    fn install(reg: *Registry, entry: Entry) !void {
+        if (entry.rune == 0 or entry.rune >= 65536) return error.InvalidVerb;
         if (reg.len == reg.entries.len) return error.TableFull;
-        reg.entries[reg.len] = .{ .rune = rune, .convert = convert };
+        reg.entries[reg.len] = entry;
         reg.len += 1;
     }
 
@@ -399,6 +492,10 @@ fn outputCount(out: *Writer) usize {
     return out.end;
 }
 
+/// The lib9 entry point accepts a mutable Fmt and a continuation status.
+/// Registry.fmtinstall retains the simpler single-conversion callback API.
+pub const fmtinstall = Registry.installHandler;
+pub const fmtlocaleinit = Registry.fmtlocaleinit;
 pub const quotefmtinstall = Registry.quotefmtinstall;
 
 pub fn quotestrfmt(out: *Writer, s: Spec, args: *[]const Arg) !void {
@@ -446,7 +543,7 @@ fn renderTyped(comptime T: type, dest: *Writer, format: []const T, values: []con
     var out = dest;
     const drain = dest.vtable.drain;
     if (runes == null and drain != boundedDrain and drain != Counter.drain and drain != FileFormat.drain and drain != StringFormat.drain) {
-        if (report) {
+        if (report or (reg != null and reg.?.stateful)) {
             out = &counter.out;
         } else {
             for (values) |value| if (value == .count) {
@@ -462,13 +559,8 @@ fn renderTyped(comptime T: type, dest: *Writer, format: []const T, values: []con
     while (std.mem.cutScalar(T, fmt, '%')) |parts| {
         try literal(T, out, parts[0]);
         fmt = parts[1];
-        const s = try Spec.parse(T, &fmt, &args, reg);
-        if (reg) |registry| {
-            if (registry.find(s.rune)) |entry| {
-                if (entry.convert) |convert| try convert(out, s, &args) else try badVerb(out, s);
-                continue;
-            }
-        }
+        var state: Fmt = .{ .out = out, .args = &args, .registry = reg };
+        const s = try state.parse(T, &fmt) orelse continue;
         switch (s.verb) {
             'd', 'x', 'X', 'b', 'o', 'p' => try s.integer(out, try next(&args), locale),
             'r' => {
@@ -973,4 +1065,41 @@ test "extended floating precision streams zeros before the suffix and respects r
     try t.expectEqual(buf.len - 1, truncated);
     try t.expect(std.mem.startsWith(u8, &buf, "-12.5"));
     try t.expect(std.mem.allEqual(u8, buf[5..truncated], '0'));
+}
+
+test "stateful flag conversions consume arguments and continue into builtins or handlers" {
+    const t = std.testing;
+    const Callbacks = struct {
+        fn base(f: *Fmt) !c_int {
+            f.flags |= FmtUnsigned | FmtSharp | FmtFlag | FmtWidth | FmtZero;
+            f.width = @intCast((try f.nextArg()).uint);
+            return 1;
+        }
+        fn display(f: *Fmt) !c_int {
+            try t.expect(f.flags & FmtFlag != 0);
+            try t.expectEqual(4, f.width);
+            try t.expectEqual(if (f.runes()) @as(usize, 1) else 2, f.nfmt());
+            try f.fmtstrcpy((try f.nextArg()).str);
+            return 0;
+        }
+        fn flags(f: *Fmt) !c_int {
+            try t.expectEqual(FmtWidth | FmtPrec | FmtSign | FmtSpace | FmtLeft | FmtApost | FmtShort | FmtByte | FmtLong | FmtVLong | FmtUnsigned | FmtZero | FmtComma | FmtSharp, f.flags);
+            try t.expectEqual(8, f.width);
+            try t.expectEqual(2, f.prec);
+            try f.fmtrunestrcpy(&.{ 'x', 'y', 'z' });
+            return 0;
+        }
+    };
+    var reg: Registry = .{};
+    try fmtinstall(&reg, '!', Callbacks.base);
+    try fmtinstall(&reg, 'w', Callbacks.display);
+    try fmtinstall(&reg, 'v', Callbacks.flags);
+    var buf: [64]u8 = undefined;
+    const args = [_]Arg{ .{ .uint = 4 }, .{ .str = "ok" }, .{ .uint = 8 }, .{ .int = 42 } };
+    const pattern = "λ%!w/%!x";
+    try t.expectEqualStrings("λ  ok/0x00002a", buf[0..try reg.printBounded(&buf, pattern, &args)]);
+    var runes: [12]u32 = undefined;
+    const m = try reg.printRunes(&runes, "λ%!w", args[0..2]);
+    try t.expectEqualSlices(u32, &.{ 'λ', ' ', ' ', 'o', 'k' }, runes[0..m]);
+    try t.expectEqualStrings("xy      ", buf[0..try reg.printBounded(&buf, "%#-+ ',08.2hhlluv", &.{})]);
 }

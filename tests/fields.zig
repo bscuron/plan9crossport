@@ -1208,3 +1208,48 @@ test "lib9 quote converters installed under alternate rune verbs" {
         try t.expectEqualSlices(u32, &c, &d);
     }
 }
+
+test "lib9 positive custom handlers continue the field and nested fmtprint resets flags" {
+    const Custom = struct {
+        fn markC(f: *anyopaque) callconv(.c) c_int {
+            if (fmtrune(f, 'λ') < 0) return -1;
+            return 1;
+        }
+        fn mark(f: *p9.format.Fmt) !c_int {
+            try f.fmtrune('λ');
+            return 1;
+        }
+        fn nestedC(f: *anyopaque) callconv(.c) c_int {
+            if (fmtprint(f, "[%ξd]", @as(c_int, 12)) < 0) return -1;
+            return 1;
+        }
+        fn nested(f: *p9.format.Fmt) !c_int {
+            try f.fmtprint("[%ξd]", &.{.{ .int = 12 }});
+            return 1;
+        }
+        fn failC(_: *anyopaque) callconv(.c) c_int {
+            return -1;
+        }
+        fn fail(_: *p9.format.Fmt) !c_int {
+            return -1;
+        }
+    };
+    var reg = p9.format.Registry{};
+    try t.expectEqual(0, fmtinstall('ξ', Custom.markC));
+    try t.expectEqual(0, fmtinstall('β', Custom.nestedC));
+    try t.expectEqual(0, fmtinstall('ψ', Custom.failC));
+    try p9.format.fmtinstall(&reg, 'ξ', Custom.mark);
+    try p9.format.fmtinstall(&reg, 'β', Custom.nested);
+    try p9.format.fmtinstall(&reg, 'ψ', Custom.fail);
+    for ([_][:0]const u8{ "%6ξd", "π%ξ03d", "%ξξ+5d", "%8.3βd", "%βξ5d", "prefix%ψd" }) |pattern| {
+        const args = [_]p9.format.Arg{.{ .int = 7 }};
+        var a: [48]u8 = undefined;
+        var b: [48]u8 = undefined;
+        const n: usize = @intCast(snprint(&a, a.len, pattern, @as(c_int, 7)));
+        try t.expectEqualStrings(a[0..n], b[0..try reg.printBounded(&b, pattern, &args)]);
+        var c: [48]u32 = undefined;
+        var d: [48]u32 = undefined;
+        const m: usize = @intCast(runesnprint(&c, c.len, pattern, @as(c_int, 7)));
+        try t.expectEqualSlices(u32, c[0..m], d[0..try reg.printRunes(&d, pattern, &args)]);
+    }
+}
