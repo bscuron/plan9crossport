@@ -5206,9 +5206,13 @@ const View = struct {
             if (reverse) {
                 const body = w.doc.body.items;
                 const stop = if (in_tag) w.dot.start else lo;
-                const pos = std.mem.findLast(u8, body[0..stop], needle) orelse std.mem.findLast(u8, body, needle) orelse return error.NotFound;
+                const pos = std.mem.findLast(u8, body[0..stop], needle) orelse std.mem.findLast(u8, body, needle) orelse return;
                 w.dot = .{ .start = pos, .end = pos + needle.len };
-            } else try search(w, needle, if (in_tag) w.dot.end else hi);
+            } else search(w, needle, if (in_tag) w.dot.end else hi) catch |err| switch (err) {
+                // A miss ends look3 without aborting later event replies.
+                error.NotFound => return,
+                else => return err,
+            };
             // Keep an already visible match at its current screen location.
             w.origin = old_origin;
         }
@@ -10591,6 +10595,19 @@ test "Acme tag lookups use tag coordinates and can be returned by a 9P client" {
     try w.write(&h, .event, reply.buffered());
     try v.replay();
     try t.expectEqualStrings("λκ", w.doc.body.items[w.dot.start..w.dot.end]);
+
+    // xfideventwrite processes every lookup in the same write. A tag
+    // search that misses leaves the following body lookup intact.
+    const start = runes(w.tag.items) + 1;
+    try w.write(&h, .tag, " absent");
+    w.events.clearRetainingCapacity();
+    for ([_]u8{ 'l', 'r' }, [_]Str{ "ML0 1", "ML2 4" }, [_]Str{ "a", "λκ" }) |op, body_event, expected| {
+        const group = try std.fmt.bufPrint(&buffer, "M{c}{d} {d}\n{s}\n", .{ op, start, start + 6, body_event });
+        try w.write(&h, .event, group);
+        try v.replay();
+        try t.expectEqualStrings(expected, w.doc.body.items[w.dot.start..w.dot.end]);
+        try t.expectEqual(0, w.events.items.len);
+    }
 }
 
 test "Acme streams UTF-8 across frames without exposing partial runes in events" {
