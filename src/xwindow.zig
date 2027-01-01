@@ -224,10 +224,10 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
     try w.request(55, 0, &.{ w.id + 1, w.id, 0 }, "");
     // devdraw uses the initial label as argv[0] and both parts of
     // WM_CLASS. Later title changes leave these properties untouched.
-    const name = std.mem.sliceTo(title[0..@min(title.len, 1024)], 0);
+    const name = if (placement != null) title else std.mem.sliceTo(title[0..@min(title.len, 1024)], 0);
     const class = try std.mem.concat(a, u8, &.{ name, "\x00", name, "\x00" });
-    try w.request(18, 0, &.{ w.id, 34, 31, 8, @intCast(name.len + 1) }, class[0 .. name.len + 1]);
-    try w.request(18, 0, &.{ w.id, 67, 31, 8, @intCast(class.len) }, class);
+    try w.stringProperty(34, class[0 .. name.len + 1]);
+    try w.stringProperty(67, class);
     try w.label(title);
     if (placement) |p| {
         // xattach only sets USPosition for a complete geometry resource.
@@ -340,12 +340,22 @@ pub fn setHold(w: *Window, enabled: bool) !void {
     try w.request(18, 0, &.{ w.id, w.hold_atom, 19, 32, 1, @intFromBool(enabled) }, "");
     try w.output.interface.flush();
 }
-pub fn label(w: *Window, title: Str) !void {
-    const text = title[0..@min(title.len, 1024)];
-    // WM_NAME and WM_ICON_NAME change together in rpc_setlabel.
-    for ([_]u32{ 39, 37 }) |atom| {
-        try w.request(18, 0, &.{ w.id, atom, 31, 8, @intCast(text.len) }, text);
+// XChangeProperty has a 24-byte header. Replace the old value even
+// for an empty string and append any remaining chunks in wire order.
+fn stringProperty(w: *Window, atom: u32, data: Str) !void {
+    var offset: usize = 0;
+    while (true) {
+        const len = @min(w.limit - 24, data.len - offset);
+        try w.request(18, if (offset == 0) 0 else 2, &.{ w.id, atom, 31, 8, @intCast(len) }, data[offset..][0..len]);
+        offset += len;
+        if (offset == data.len) return;
     }
+}
+pub fn label(w: *Window, title: Str) !void {
+    const text = if (w.locale_atom != 0) title else title[0..@min(title.len, 1024)];
+    // WM_NAME and WM_ICON_NAME change together in rpc_setlabel.
+    try w.stringProperty(39, text);
+    try w.stringProperty(37, text);
     if (w.locale_atom != 0) {
         // XSetWMProperties refreshes both fields on rpc_setlabel as well
         // as xattach. devdraw leaves the C runtime in its initial locale.
