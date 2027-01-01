@@ -18,6 +18,29 @@ const Options = struct {
 
 const reason = @import("metadata.zig").errorText;
 
+// zerotrunc.c makes a single write per read, so a pipe consumer sees
+// each block immediately. It ignores short writes and all I/O errors.
+pub fn zerotrunc(io: Io) u8 {
+    // Threaded installs a no-op SIGPIPE handler at process startup.
+    // Restore the inherited disposition, including an explicit SIG_IGN.
+    if (comptime std.posix.Sigaction != void and @hasField(std.posix.SIG, "PIPE")) {
+        if (io.vtable == Io.Threaded.global_single_threaded.io().vtable) {
+            const threaded: *Io.Threaded = @ptrCast(@alignCast(io.userdata.?));
+            if (threaded.have_signal_handler) std.posix.sigaction(.PIPE, &threaded.old_sig_pipe, null);
+        }
+    }
+
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = Io.File.stdin().readStreaming(io, &.{&buf}) catch break;
+        if (n == 0) break;
+        const prefix = std.mem.sliceTo(buf[0..n], 0);
+        if (prefix.len != 0) _ = Io.File.stdout().writeStreaming(io, &.{}, &.{prefix}, 1) catch {};
+        if (prefix.len != n) break;
+    }
+    return 0;
+}
+
 pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, invoked: []const u8, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var opts: Options = .{};
