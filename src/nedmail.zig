@@ -724,11 +724,30 @@ const Reader = struct {
         }
     }
 
+    fn mark(r: *Reader, root: usize) !void {
+        const save = r.save orelse return error.InvalidMailbox;
+        const raw = r.messages[root - 1].raw;
+        if (raw.len == 0) return error.InvalidMailbox;
+        try r.deleted.put(save.permanent, raw.ptr, {});
+    }
+
+    const help_op = 0;
+
+    fn help(r: *Reader) !void {
+        try r.out.writeAll("/re/     search forward in summaries\n?re?     search backward in summaries\n%re%     search raw messages\ng/re/    run a command on each match\nb        print the next 10 headers\nd        mark for deletion\ndp       mark for deletion and print next message\nu        remove deletion mark\nf        file message by from address\nh        print elided message summary (,h for all)\nH        print message's MIME structure\ni        incorporate new mail\ny        synchronize with mail box\np        print the processed message\nP        print the raw message\ns [file] append message to mailbox (default stored)\nw [file] write decoded body (default attachment filename)\n=        print current message number\nq        exit and remove all deleted mail\nx        exit without flushing deleted messages\n");
+    }
+
     // The C dispatcher calls the command on &top for address zero and
     // empty global selections. Header commands leave the current dot alone.
-    fn atTop(r: *Reader, op: u8) !void {
+    fn atTop(r: *Reader, op: u8) !bool {
         const top = Location{ .items = r.messages, .natural = r.cur.natural };
         switch (op) {
+            help_op => try r.help(),
+            'x' => return false,
+            'q' => {
+                try r.flushDeleted();
+                return false;
+            },
             '=' => try r.out.writeAll("0\n"),
             'h', 'H', 'u' => {},
             'b' => try r.browse(top),
@@ -737,6 +756,8 @@ const Reader = struct {
             'w', 's', 'f', 'd' => return error.Address,
             else => return error.IllegalCommand,
         }
+        if (op == 'y') try r.flushDeleted();
+        return true;
     }
 
     fn command(r: *Reader, input: Str) !bool {
@@ -766,51 +787,50 @@ const Reader = struct {
             if (to < from) return error.NullRange;
         }
         s = std.mem.trimStart(u8, s, " \t");
-        const cmd = if (s.len == 0) "p" else s[0 .. std.mem.findAny(u8, s, " \t\r") orelse s.len];
-        if (cmd.len != 1 and !eq(cmd, "help")) return error.IllegalCommand;
-        const op = cmd[0];
-        if (s.len > cmd.len and std.mem.findScalar(u8, "bdfhHiuyP\"qx", op) != null) {
+        const token = if (s.len == 0) "p" else s[0 .. std.mem.findAny(u8, s, " \t\r") orelse s.len];
+        const prefix = token.len > 1 and token[0] == 'd';
+        const cmd = token[@intFromBool(prefix)..];
+        const op: u8 = if (eq(cmd, "help")) help_op else if (cmd.len == 1 and std.mem.findScalar(u8, "bdfhHiupPy\"qx=sw", cmd[0]) != null) cmd[0] else return error.IllegalCommand;
+        if (s.len > token.len and std.mem.findScalar(u8, "=sw", op) == null) {
             try r.out.print("!{s} doesn't take an argument\n", .{cmd});
             return true;
         }
-        if (op == 'q') try r.flushDeleted();
-        if (op == 'x' or op == 'q') return false;
-        if (eq(cmd, "help")) {
-            try r.out.writeAll("/re/     search forward in summaries\n?re?     search backward in summaries\n%re%     search raw messages\ng/re/    run a command on each match\nb        print the next 10 headers\nd        mark for deletion\nu        remove deletion mark\nf        file message by from address\nh        print elided message summary (,h for all)\nH        print message's MIME structure\ni        incorporate new mail\ny        synchronize with mail box\np        print the processed message\nP        print the raw message\ns [file] append message to mailbox (default stored)\nw [file] write decoded body (default attachment filename)\n=        print current message number\nq        exit and remove all deleted mail\nx        exit without flushing deleted messages\n");
-            return true;
-        }
-        if ((from == 0 and to == 0) or (global and last == 0)) {
-            try r.atTop(op);
-            if (op == 'y') try r.flushDeleted();
-            return true;
-        }
+        if (r.singleton and op == 'i') return error.IllegalCommand;
+        if ((from == 0 and to == 0) or (global and last == 0)) return r.atTop(op);
         if (from == 0 or to < from or to > last) return error.Address;
         var any = false;
         for (from..to + 1) |id| {
             loc.id = id;
             if (search) |*pattern| if (!try pattern.matches(r, &loc)) continue;
             any = true;
-            const m = &loc.items[id - 1];
+            const root_id = if (loc.depth == 0) id else loc.parents[0];
+            const saving = op == 's' or op == 'w' or op == 'f';
+            // Delay a combined save/delete until the destination succeeds.
+            if (prefix and !saving) try r.mark(root_id);
+            if (prefix and op == 'p') {
+                // dp advances within this sibling list, never up to a parent.
+                if (id == last) {
+                    r.cur = loc;
+                    return error.Address;
+                }
+                loc.id += 1;
+            }
+            const m = &loc.items[loc.id - 1];
             const label = try loc.label(r.a);
             switch (op) {
+                help_op => try r.help(),
+                'x' => return false,
+                'q' => {
+                    try r.flushDeleted();
+                    return false;
+                },
                 '=' => try r.out.print("{d}\n", .{loc.visible(id, loc.depth)}),
                 'H' => try header(r.a, m, label, r.out),
                 'b' => try r.browse(loc),
                 'i', 'y' => {},
                 'd', 'u' => {
-                    const root = if (loc.depth == 0) id else loc.parents[0];
-                    const key = r.messages[root - 1].raw.ptr;
-                    if (op == 'd') {
-                        const save = r.save orelse return error.InvalidMailbox;
-                        if (r.messages[root - 1].raw.len == 0) return error.InvalidMailbox;
-                        try r.deleted.put(save.permanent, key, {});
-                    } else _ = r.deleted.remove(key);
-                    r.cur = .{ .items = r.messages, .id = root, .natural = loc.natural };
-                    if (op == 'd' and r.singleton) {
-                        try r.flushDeleted();
-                        return false;
-                    }
-                    continue;
+                    if (op == 'd') try r.mark(root_id) else _ = r.deleted.remove(r.messages[root_id - 1].raw.ptr);
+                    r.cur = .{ .items = r.messages, .id = root_id, .natural = loc.natural };
                 },
                 'h' => {
                     try summary(r.a, r.out, label, m, r.stored.contains(m), r.deleted.contains(m.raw.ptr));
@@ -819,7 +839,7 @@ const Reader = struct {
                 'p' => try r.print(&loc, label, true),
                 'P' => try r.out.writeAll(m.raw),
                 's', 'w', 'f' => {
-                    const path = std.mem.trimStart(u8, s[1..], " \t");
+                    const path = std.mem.trimStart(u8, s[token.len..], " \t");
                     const root = if (loc.depth == 0) m else &r.messages[loc.parents[0] - 1];
                     const save = r.save orelse return error.MissingFilename;
                     const result = if (op == 'f')
@@ -836,13 +856,19 @@ const Reader = struct {
                         continue;
                     };
                     try r.stored.put(save.permanent, m, {});
+                    if (prefix) try r.mark(root_id);
                 },
                 '"' => try quoted(r.a, r.out, m),
                 else => return error.IllegalCommand,
             }
-            if (op != 'H' and op != 'h' and op != '=' and op != 'b') r.cur = loc;
+            if (saving or op == 'p' or op == 'P' or op == '"' or op == 'i' or op == 'y') r.cur = loc;
+            if ((prefix or op == 'd') and r.singleton) {
+                try r.flushDeleted();
+                return false;
+            }
         }
-        if (!any) try r.atTop(op) else if (op == 'i' or op == 'y') try r.incorporate(r.cur);
+        if (!any) return r.atTop(op);
+        if (op == 'i' or op == 'y') try r.incorporate(r.cur);
         if (op == 'y') try r.flushDeleted();
         return true;
     }
