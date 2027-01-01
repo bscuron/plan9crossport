@@ -285,7 +285,10 @@ const Server = struct {
     }
     fn walk(s: *Server, t: *const Msg, r: *Msg, f: *Fid, now: u32) !?Str {
         const iso = s.image != null and s.image.?.iso9660;
-        if (f.mode != null and !iso) return opened;
+        // ramfs checks open state in xclone. An in-place rwalk skips
+        // that check, including on the open fid returned by rcreate.
+        const in_place = s.image == null and s.backend == null and t.fid == t.newfid;
+        if (f.mode != null and !iso and !in_place) return opened;
         if (t.newfid != t.fid and s.lookup(t.newfid) != null) return badfid;
         var index = f.index;
         for (t.names[0..t.nwalk]) |name| {
@@ -868,4 +871,39 @@ test "ramfs control can dial immediately and a failing console unposts the servi
     var host = Host{ .owner = &owner, .io = t.io, .debug = false };
     try t.expectError(error.ConsoleStopped, control.serve(t.io, t.allocator, "u", &env, "testfs", &host, Host.session, null));
     try t.expectError(error.FileNotFound, @import("post9p.zig").socketInode(t.io, path));
+}
+
+test "ramfs only rejects open fids when walking to a new fid" {
+    const t = std.testing;
+    var s = try Server.init(t.allocator, "u", 1);
+    defer s.deinit();
+    try t.expectEqual(.Rattach, (try s.respond(&.{ .kind = .Tattach, .fid = 1, .uname = "u" }, 1)).kind);
+    var walk = Msg{ .kind = .Twalk, .fid = 1, .newfid = 2, .nwalk = 1 };
+    walk.names[0] = "file";
+    try t.expectEqual(.Rwalk, (try s.respond(&walk, 1)).kind);
+    try t.expectEqual(.Ropen, (try s.respond(&.{ .kind = .Topen, .fid = 2 }, 1)).kind);
+    walk.fid = 2;
+    walk.nwalk = 0;
+    try t.expectEqual(.Rwalk, (try s.respond(&walk, 1)).kind);
+    walk.nwalk = 1;
+    walk.names[0] = ".";
+    try t.expectEqualStrings("not a directory", (try s.respond(&walk, 1)).ename);
+    walk.nwalk = 0;
+    walk.newfid = 3;
+    try t.expectEqualStrings(opened, (try s.respond(&walk, 1)).ename);
+    try t.expect(s.lookup(3) == null);
+
+    const create = try s.respond(&.{ .kind = .Tcreate, .fid = 1, .name = "tmp", .perm = dir | 0o755 }, 2);
+    try t.expectEqual(.Rcreate, create.kind);
+    walk = .{ .kind = .Twalk, .fid = 1, .newfid = 1, .nwalk = 1 };
+    walk.names[0] = ".";
+    try t.expectEqual(create.qid, (try s.respond(&walk, 2)).qids[0]);
+    walk.names[0] = "..";
+    const parent = try s.respond(&walk, 2);
+    try t.expectEqual(.Rwalk, parent.kind);
+    try t.expectEqual(s.nodes[0].?.stat.qid, parent.qids[0]);
+    try t.expectEqualStrings(opened, (try s.respond(&.{ .kind = .Topen, .fid = 1 }, 2)).ename);
+    try t.expectEqual(.Rclunk, (try s.respond(&.{ .kind = .Tclunk, .fid = 1 }, 2)).kind);
+    try t.expectEqual(0, s.nodes[0].?.opens);
+    try t.expectEqual(0, s.nodes[2].?.opens);
 }
