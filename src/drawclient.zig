@@ -22,13 +22,13 @@ constants: [2]?Image = .{ null, null },
 quarter_mask: ?Image = null,
 dpi: i32 = 100,
 fonts: std.DoublyLinkedList = .{},
-subfont_cache: TextFont.LocalFont.SubfontCache = .{},
+subfont_cache: TextFont.LocalFont.SubfontCache,
 default_font: ?*TextFont = null,
 clicks: ?VisibleClicks = null,
 window: ?struct { base: Image, stack: Screen, image: Image } = null,
 
 pub fn open(io: Io, a: Alloc, argv: []const Str, env: ?*const std.process.Environ.Map, size: Str, title: Str) !Display {
-    var d = Display{ .io = io, .a = a, .child = try std.process.spawn(io, .{ .argv = argv, .environ_map = env, .stdin = .pipe, .stdout = .pipe }) };
+    var d = Display{ .io = io, .a = a, .subfont_cache = .{ .a = a }, .child = try std.process.spawn(io, .{ .argv = argv, .environ_map = env, .stdin = .pipe, .stdout = .pipe }) };
     errdefer d.close();
     var buf = Io.Writer.Allocating.init(a);
     defer buf.deinit();
@@ -66,6 +66,7 @@ pub fn initDraw(d: *Display, io: Io, a: Alloc, argv: []const Str, env: *const st
 }
 
 pub fn close(d: *Display) void {
+    d.subfont_cache.clear();
     while (d.fonts.first) |node| {
         const pair: *FontPair = @fieldParentPtr("node", node);
         pair.destroy(true);
@@ -1037,7 +1038,6 @@ pub const TextFont = struct {
     }
 
     fn releaseCache(f: *TextFont, closing: bool) void {
-        f.display.subfont_cache.forget(f.font);
         if (f.cache) |*c| {
             // Closing the connection drops all server images at once.
             if (closing) f.display.a.free(c.widths) else c.deinit();
@@ -1121,7 +1121,7 @@ pub const TextFont = struct {
 
     // cachechars leaves the next rune pending if it would displace
     // a glyph already referenced by this batch.
-    fn cacheChars(f: *TextFont, input: *Text, indexes: []u16) !usize {
+    fn cacheChars(f: *TextFont, input: *Text, indexes: []u16, purpose: enum { measure, paint }) !usize {
         if (f.pair != null) {
             f.font.subfont_depth = if (f.display.window) |w| draw.chantodepth(w.image.chan) else 0;
         }
@@ -1152,7 +1152,10 @@ pub const TextFont = struct {
                 // C cachechars returns the current batch before loading
                 // a new subfont. The foreground restarts on the next draw.
                 const found = try f.font.cachedGlyph(rune.value, &f.display.subfont_cache);
-                if (n != 0 and f.display.subfont_cache.loaded) break;
+                if (f.display.subfont_cache.loaded) {
+                    if (purpose == .paint) f.display.subfont_cache.retainLast();
+                    if (n != 0) break;
+                }
                 const glyph = found orelse {
                     input.advance(rune.width);
                     continue;
@@ -1186,7 +1189,7 @@ pub const TextFont = struct {
         var width: i32 = 0;
         var indexes: [64]u16 = undefined;
         while (remaining != 0) {
-            const n = try f.cacheChars(&input, indexes[0..@min(remaining, indexes.len)]);
+            const n = try f.cacheChars(&input, indexes[0..@min(remaining, indexes.len)], .measure);
             if (n == 0) break;
             for (indexes[0..n]) |slot| width += f.cache.?.widths[slot];
             f.nextAge();
@@ -1205,7 +1208,7 @@ pub const TextFont = struct {
         var remaining = limit;
         var indexes: [100]u16 = undefined;
         while (remaining != 0) {
-            const n = try f.cacheChars(&input, indexes[0..@min(remaining, indexes.len)]);
+            const n = try f.cacheChars(&input, indexes[0..@min(remaining, indexes.len)], .paint);
             if (n == 0) break;
             defer f.nextAge();
             remaining -= n;

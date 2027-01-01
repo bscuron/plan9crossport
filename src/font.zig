@@ -60,6 +60,7 @@ const Range = struct {
     offset: u16,
     path: Str,
     sub: ?Subfont = null,
+    shared: ?*Font.Shared = null,
 };
 pub const Font = struct {
     arena: std.heap.ArenaAllocator,
@@ -204,6 +205,7 @@ pub const Font = struct {
         return .{ .arena = arena, .io = io, .height = height, .ascent = ascent, .ranges = ranges.items };
     }
     pub fn deinit(f: *Font) void {
+        for (f.ranges) |r| if (r.shared) |shared| shared.release();
         if (f.catalogue_arena) |backing| backing.deinit();
         f.arena.deinit();
         f.* = undefined;
@@ -213,7 +215,9 @@ pub const Font = struct {
     pub fn openSubfont(io: Io, gpa: Alloc, path: Str) !Font {
         var font = Font{ .io = io, .arena = std.heap.ArenaAllocator.init(gpa), .height = 0, .ascent = 0, .ranges = &.{} };
         errdefer font.deinit();
-        try font.initSubfont(try font.read(path));
+        var buf: [std.fs.max_path_bytes + 2]u8 = undefined;
+        const file = try font.resolve(path, &buf);
+        try font.initSubfont(try font.readFile(font.arena.allocator(), file));
         return font;
     }
     pub fn embedded(io: Io, gpa: Alloc, comptime bytes: Str) !Font {
@@ -229,34 +233,97 @@ pub const Font = struct {
         font.ascent = sub.ascent;
         font.ranges[0] = .{ .low = 0, .high = @intCast(sub.table.len / 6 - 2), .offset = 0, .path = "", .sub = sub };
     }
-    fn read(f: *Font, path: Str) !Subfont {
-        const a = f.arena.allocator();
-        if (std.mem.eql(u8, path, "*default*")) return Subfont.load(a, @embedFile("font/lucm/latin1.9"));
+    fn resolve(f: *Font, path: Str, buf: []u8) !Str {
+        if (std.mem.eql(u8, path, "*default*")) return path;
         // libdraw/subfontname.c tries the highest usable log-depth
         // suffix first. An unsuffixed subfont is the final fallback.
-        var buf: [std.fs.max_path_bytes + 2]u8 = undefined;
         for ([_]Str{ ".3", ".2", ".1", ".0", "" }, [_]u8{ 8, 4, 2, 1, 0 }) |suffix, depth| {
             if (depth > f.subfont_depth) continue;
-            const file = try std.fmt.bufPrint(&buf, "{s}{s}", .{ path, suffix });
-            const bytes = Io.Dir.cwd().readFileAlloc(f.io, file, a, .limited(1 << 25)) catch |err| switch (err) {
+            const file = try std.fmt.bufPrint(buf, "{s}{s}", .{ path, suffix });
+            Io.Dir.cwd().access(f.io, file, .{ .read = true }) catch |err| switch (err) {
                 error.FileNotFound, error.AccessDenied => continue,
                 else => return err,
             };
-            return Subfont.load(a, bytes);
+            return file;
         }
         return error.FileNotFound;
     }
-    /// libdraw's named subfont cache remembers one file per display.
-    /// Each font owns its glyphs, so only the name is borrowed here.
-    pub const SubfontCache = struct {
-        owner: ?*const Font = null,
-        path: Str = "",
-        loaded: bool = false,
 
-        pub fn forget(cache: *SubfontCache, f: *const Font) void {
-            if (cache.owner == f) cache.* = .{};
+    fn readFile(f: *Font, a: Alloc, file: Str) !Subfont {
+        const bytes = if (std.mem.eql(u8, file, "*default*"))
+            @embedFile("font/lucm/latin1.9")
+        else
+            try Io.Dir.cwd().readFileAlloc(f.io, file, a, .limited(1 << 25));
+        return Subfont.load(a, bytes);
+    }
+
+    // Each loaded range owns a reference. Replacing the display's last
+    // cached name preserves the bitmap while any range still uses it.
+    const Shared = struct {
+        arena: std.heap.ArenaAllocator,
+        refs: usize = 1,
+        path: Str,
+        scale: i32,
+        sub: Subfont,
+        cache: ?*SubfontCache,
+
+        fn release(shared: *Shared) void {
+            shared.refs -= 1;
+            if (shared.refs != 0) return;
+            if (shared.cache) |cache| cache.clear();
+            const a = shared.arena.child_allocator;
+            shared.arena.deinit();
+            a.destroy(shared);
         }
     };
+
+    pub const SubfontCache = struct {
+        a: Alloc,
+        last: ?*Shared = null,
+        loaded: bool = false,
+        retained: bool = false,
+
+        // _string keeps the last _getsubfont reference. _stringnwidth
+        // drops it after measuring. Only the current file can be reused.
+        pub fn retainLast(cache: *SubfontCache) void {
+            const last = cache.last orelse return;
+            if (cache.retained) return;
+            last.refs += 1;
+            cache.retained = true;
+        }
+
+        pub fn clear(cache: *SubfontCache) void {
+            const last = cache.last orelse return;
+            last.cache = null;
+            cache.last = null;
+            if (cache.retained) last.release();
+            cache.retained = false;
+        }
+    };
+
+    fn read(f: *Font, range: *Range, cache: ?*SubfontCache) !Subfont {
+        var buf: [std.fs.max_path_bytes + 2]u8 = undefined;
+        const file = try f.resolve(range.path, &buf);
+        const c = cache orelse return f.readFile(f.arena.allocator(), file);
+        if (c.last) |last| {
+            if (last.scale == f.scale and std.mem.eql(u8, last.path, file)) {
+                last.refs += 1;
+                range.shared = last;
+                return last.sub;
+            }
+        }
+        const next = try c.a.create(Shared);
+        errdefer c.a.destroy(next);
+        next.* = .{ .arena = .init(c.a), .path = undefined, .sub = undefined, .scale = f.scale, .cache = c };
+        errdefer next.arena.deinit();
+        next.path = try next.arena.allocator().dupe(u8, file);
+        next.sub = try f.readFile(next.arena.allocator(), file);
+        c.clear();
+        c.last = next;
+        c.loaded = true;
+        range.shared = next;
+        return next.sub;
+    }
 
     pub fn cachedGlyph(f: *Font, rune: u21, cache: *SubfontCache) !?Glyph {
         cache.loaded = false;
@@ -283,16 +350,15 @@ pub const Font = struct {
                 else if (f.pcf) |pcf|
                     try pcf.block(a, r.low)
                 else
-                    f.read(r.path) catch |err| switch (err) {
+                    f.read(r, cache) catch |err| switch (err) {
                         error.FileNotFound => break,
                         else => return err,
                     };
                 if (cache) |c| {
-                    const named = r.path.len != 0 and f.pcf == null;
-                    if (!named or c.owner == null or c.owner.?.scale != f.scale or !std.mem.eql(u8, c.path, r.path))
+                    if (r.shared == null) {
+                        c.clear();
                         c.loaded = true;
-                    c.owner = f;
-                    c.path = if (named) r.path else "";
+                    }
                 }
             }
             const sf = &r.sub.?;
@@ -324,6 +390,27 @@ pub const Font = struct {
         return width;
     }
 };
+
+test "shared named subfont survives either font closing first" {
+    const t = std.testing;
+    const path = "src/font/lucm/latin1.9.font";
+    var cache = Font.SubfontCache{ .a = t.allocator };
+    defer cache.clear();
+    for ([_]usize{ 0, 1 }) |first| {
+        var fonts: [2]Font = undefined;
+        for (&fonts) |*font| font.* = try Font.openLocal(t.io, t.allocator, path);
+        const a = (try fonts[0].cachedGlyph('A', &cache)).?;
+        try t.expect(cache.loaded);
+        const b = (try fonts[1].cachedGlyph('B', &cache)).?;
+        try t.expect(!cache.loaded);
+        try t.expect(a.image.data.ptr == b.image.data.ptr);
+        fonts[first].deinit();
+        try t.expect(cache.last != null);
+        try t.expectEqual(9, try fonts[1 - first].runeWidth('B'));
+        fonts[1 - first].deinit();
+        try t.expect(cache.last == null);
+    }
+}
 
 test "first matching range controls fallback even when rune zero is missing" {
     const t = std.testing;

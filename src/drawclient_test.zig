@@ -709,8 +709,11 @@ fn checkCurves(d: *Display, reference: ?[]const u8, font_spec: ?[]const u8) !voi
         try t.expectEqual(pt(110, 14), try lowered.string(dst, pt(74, 14), dst.r, "'Agj", tile_ink, null, .SoverD));
         raised.loadHiDpi();
         try t.expectEqual(pt(75, 40), try raised.string(dst, pt(3, 40), dst.r, "'Agj", tile_ink, null, .SoverD));
-        const mixed = try d.openFont(try std.fmt.bufPrint(&path, "{s}.depth", .{spec}));
-        defer mixed.deinit();
+        const name = try std.fmt.bufPrint(&path, "{s}.depth", .{spec});
+        const observer = try d.openFont(name);
+        defer observer.deinit();
+        try t.expectEqual(pt(6, 4), try observer.measure(.{ .utf8 = "AD" }, 2));
+        const mixed = try d.openFont(name);
         const runs = [_][]const u8{ "AAA", "ABA", "ACA", "ADA", "DBA", "AEA", "AEA", "AFA", "AGA" };
         for (runs, [_]u8{ 1, 2, 4, 8, 8, 8, 8, 8, 8 }, 0..) |run, depth, i| {
             const y = 1 + 4 * @as(i32, @intCast(i));
@@ -718,11 +721,20 @@ fn checkCurves(d: *Display, reference: ?[]const u8, font_spec: ?[]const u8) !voi
             try t.expectEqual(depth, draw.chantodepth(mixed.cache.?.image.chan));
             try t.expectEqual(3, mixed.cache.?.cell);
         }
-        const peer = try d.openFont(try std.fmt.bufPrint(&path, "{s}.depth", .{spec}));
-        defer peer.deinit();
+        const peer = try d.openFont(name);
         try t.expectEqual(pt(3, 4), try peer.measure(.{ .utf8 = "E" }, 1));
         _ = try mixed.string(dst, pt(98, 37), dst.r, "AHA", tile_ink, null, .SoverD);
         _ = try mixed.string(dst, pt(98, 41), dst.r, "AIA", tile_ink, null, .SoverD);
+        _ = try mixed.string(dst, pt(98, 45), dst.r, "AJA", tile_ink, null, .SoverD);
+        try t.expectEqual(pt(3, 4), try peer.measure(.{ .utf8 = "J" }, 1));
+        peer.deinit();
+        _ = try mixed.string(dst, pt(98, 49), dst.r, "AKA", tile_ink, null, .SoverD);
+        mixed.deinit();
+        _ = try observer.string(dst, pt(98, 53), dst.r, "AJA", tile_ink, null, .SoverD);
+        const measured = try d.openFont(name);
+        try t.expectEqual(pt(3, 4), try measured.measure(.{ .utf8 = "E" }, 1));
+        measured.deinit();
+        _ = try observer.string(dst, pt(98, 57), dst.r, "AEA", tile_ink, null, .SoverD);
     }
     var pixels = try mem.Image.init(t.allocator, dst.r, dst.chan);
     defer pixels.deinit();

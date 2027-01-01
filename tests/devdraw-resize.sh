@@ -1042,6 +1042,8 @@ void curves(void) {
     free(top);
     free(bottom);
     char *name=smprint("%s.depth",getenv("P9_TEST_FONT"));
+    Font *observer=openfont(display,name);
+    if(!observer || stringwidth(observer,"AD")!=6)sysfatal("observer: %r");
     Font *mixed=openfont(display,name);
     // E starts another file of the same depth. Its second use and F
     // hit the cache. G reopens the file used by D.
@@ -1058,8 +1060,21 @@ void curves(void) {
         sysfatal("peer subfont: %r");
     string(dst,Pt(98,37),ink,ZP,mixed,"AHA");
     string(dst,Pt(98,41),ink,ZP,mixed,"AIA");
+    // I and J resolve to mask8.3. Releasing either font leaves the
+    // shared subfont installed until the final reference disappears.
+    string(dst,Pt(98,45),ink,ZP,mixed,"AJA");
+    if(stringwidth(peer,"J")!=3)sysfatal("shared subfont: %r");
     freefont(peer);
+    string(dst,Pt(98,49),ink,ZP,mixed,"AKA");
     freefont(mixed);
+    // A final string load stays installed. A width-only load is
+    // released when the font that measured it goes away.
+    string(dst,Pt(98,53),ink,ZP,observer,"AJA");
+    peer=openfont(display,name);
+    if(!peer || stringwidth(peer,"E")!=3)sysfatal("measure peer: %r");
+    freefont(peer);
+    string(dst,Pt(98,57),ink,ZP,observer,"AEA");
+    freefont(observer);
     free(name);
     if(unloadimage(dst,dst->r,pixels,sizeof pixels)!=sizeof pixels)
         sysfatal("read pixels: %r");
@@ -1233,7 +1248,7 @@ cp src/font/lucm/latin1.9 "$tmp/high"
 cp src/font/lucm/latin1.9 "$tmp/low"
 # A narrower glyph in a deeper subfont forces a cache change without
 # increasing cell width. A patterned foreground exposes batch boundaries.
-printf '4 3\n65 65 mask1\n66 66 mask2\n67 67 mask4\n68 68 mask8\n69 69 mask8b\n70 70 mask8b\n71 71 mask8\n72 72 mask8b\n73 73 mask8\n' >"$P9_TEST_FONT.depth"
+printf '4 3\n65 65 mask1\n66 66 mask2\n67 67 mask4\n68 68 mask8\n69 69 mask8b\n70 70 mask8b\n71 71 mask8\n72 72 mask8b\n73 73 mask8\n74 74 mask8.3\n75 75 mask8.3\n' >"$P9_TEST_FONT.depth"
 for depth in 1 2 4 8; do
     {
         printf '%11s %11d %11d %11d %11d ' "k$depth" 0 0 3 3
@@ -1250,6 +1265,7 @@ for depth in 1 2 4 8; do
     } >"$tmp/mask$depth"
 done
 cp "$tmp/mask8" "$tmp/mask8b"
+mv "$tmp/mask8" "$tmp/mask8.3"
 cp src/font/fixed/4x6.0000 "$tmp/choices"
 cp src/font/fixed/5x7.0000 "$tmp/choices.0"
 cp src/font/fixed/6x10.0000 "$tmp/choices.1"
