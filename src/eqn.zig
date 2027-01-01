@@ -316,6 +316,7 @@ fn setFont(w: *Io.Writer, prev: *Str, font: Str) !void {
     try w.print("\\f{s}", .{font});
     prev.* = font;
 }
+const conversion_check = 32;
 fn text(p: *Parser, b: *Box, token: Str, font: Str) !void {
     const w = p.ctx.out;
     const scale = b.height;
@@ -336,12 +337,12 @@ fn text(p: *Parser, b: *Box, token: Str, font: Str) !void {
     // Translations such as a vertical bar can expand a single input
     // byte into dozens of troff bytes. The original cs buffer is checked
     // before appending the final font restoration and newline.
-    if (p.ctx.debug or token.len >= 32) {
+    if (p.ctx.debug or token.len >= conversion_check) {
         var buf = Io.Writer.Allocating.init(p.ctx.a);
         try renderText(p, b, token, font, &buf.writer);
         const value = buf.written();
         if (token[0] != '"' and value.len > 1000 + 4)
-            return p.fatalWord(token, try std.fmt.allocPrint(p.ctx.a, "converted token {s}... too long", .{token[0..@min(25, token.len)]}));
+            return p.fatalWord(try std.fmt.allocPrint(p.ctx.a, "converted token {s}... too long", .{token[0..@min(25, token.len)]}));
         const number: usize = switch (token[0]) {
             '"' => 57347,
             '~' => 57348,
@@ -421,7 +422,7 @@ fn fontCode(a: Allocator, face: Str) !Str {
 // The C lexer writes .lf as soon as it switches files. Keep those
 // requests in the token stream so they appear between box operations.
 const Token = union(enum) {
-    word: Str,
+    word: struct { text: Str, cursor: ?*const Cursor = null },
     request: Str,
     tune: struct { name: Str, value: Str },
     font: Str,
@@ -528,7 +529,7 @@ const Source = struct {
 
     // getstr reads one byte ahead. A bare definition pushes a space
     // above that byte, even inside another expansion.
-    fn bare(src: Source, rest: Str) !Source {
+    fn lookahead(src: Source, rest: Str) !Source {
         var copy = src.expansion("", rest);
         if (copy.count + 2 > copy.pushed.len) return error.DefinitionTooDeep;
         if (copy.caller_byte) |ch| {
@@ -544,6 +545,11 @@ const Source = struct {
                 if (file[0] == '\n') copy.line += 1;
             }
         }
+        return copy;
+    }
+
+    fn bare(src: Source, rest: Str) !Source {
+        var copy = try src.lookahead(rest);
         copy.push(' ');
         return copy;
     }
@@ -575,6 +581,30 @@ const Source = struct {
     }
 };
 
+// A token may outlive the macro or file that supplied it. Capture
+// getstr's position before the parser starts consuming the token array.
+const Cursor = struct {
+    history: History,
+    source: Source,
+
+    fn capture(history: History, source: Source, rest: Str) !Cursor {
+        var cursor = Cursor{ .history = history, .source = try source.lookahead(rest) };
+        // unput backs up the history cursor but does not erase the
+        // lookahead byte. It remains visible if fgets hits file EOF.
+        if (cursor.source.count != 0) {
+            const pos = history.pos % history.data.len;
+            cursor.history.data[pos] = cursor.source.pushed[cursor.source.count - 1];
+        }
+        return cursor;
+    }
+
+    fn report(cursor: Cursor, program: Str, message: Str) void {
+        var at = cursor;
+        std.debug.print("{s}: {s} near {s}:{d}\n", .{ program, message, at.source.file, at.source.line + 1 });
+        at.source.report(&at.history, "");
+    }
+};
+
 const Parser = struct {
     absolute: bool,
     // gsize can reset the current point size even while reducing a
@@ -582,33 +612,15 @@ const Parser = struct {
     ps: i32,
     size_depth: u8 = 0,
     font_depth: usize = 0,
-    input: Str,
-    before: History,
+    cursor: ?*const Cursor = null,
     ctx: *Context,
     tokens: []const Token,
     // Each active subexpression owns a two-digit troff string. A limit
     // expression needs a fourth string before releasing its operands.
     used: [100]bool = @splat(false),
-    // The parser runs after lexing. For a failure on an ordinary input
-    // token, restore the cursor just after getstr's one-byte lookahead.
-    fn fatalWord(p: *Parser, word: Str, message: Str) error{EquationFailed} {
-        const first = @intFromPtr(p.input.ptr);
-        const end = @intFromPtr(word.ptr) + word.len;
-        var source = p.ctx.source;
-        var rest: Str = "";
-        if (@intFromPtr(word.ptr) >= first and end <= first + p.input.len) {
-            const consumed = p.input[0 .. end - first];
-            rest = p.input[consumed.len..];
-            p.ctx.history = p.before;
-            p.ctx.history.add(consumed);
-            source.advance(consumed);
-        }
-        // unput restores the delimiter for eprint but leaves the
-        // physical line number advanced.
-        const newline = starts(rest, "\n");
-        std.debug.print("{s}: {s} near {s}:{d}\n", .{ p.ctx.program, message, source.file, source.line + 1 + @as(usize, @intFromBool(newline)) });
-        if (newline) source.push('\n');
-        source.report(&p.ctx.history, rest[@intFromBool(newline)..]);
+    fn fatalWord(p: *Parser, message: Str) error{EquationFailed} {
+        const at = if (p.cursor) |cursor| cursor.* else Cursor{ .history = p.ctx.history, .source = p.ctx.source };
+        at.report(p.ctx.program, message);
         return error.EquationFailed;
     }
 
@@ -841,7 +853,7 @@ const Parser = struct {
     fn peek(p: *Parser) !Str {
         while (p.tokens.len > 0) {
             switch (p.tokens[0]) {
-                .word => |word| return word,
+                .word => |word| return word.text,
                 .request => |text_request| try p.ctx.out.writeAll(text_request),
                 .tune => |param| try p.ctx.tune(param.name, param.value),
                 .font => |face| {
@@ -860,7 +872,11 @@ const Parser = struct {
                     const divisor: i32 = if (size < 12 and !p.ctx.delta_set) 3 else if (size < 20) 4 else 5;
                     p.ctx.delta = @divTrunc(size, divisor);
                 },
-                .failed => return error.EquationFailed,
+                .failed => {
+                    const failure = p.ctx.failure.?;
+                    failure.cursor.report(p.ctx.program, failure.message);
+                    return error.EquationFailed;
+                },
             }
             p.tokens = p.tokens[1..];
         }
@@ -868,7 +884,8 @@ const Parser = struct {
     }
     fn take(p: *Parser) !Str {
         const word = try p.peek();
-        if (p.tokens.len == 0) return error.ExpectedExpression;
+        if (p.tokens.len == 0) return if (p.ctx.source.closing != null) error.MissingOperand else error.ExpectedExpression;
+        p.cursor = p.tokens[0].word.cursor;
         p.tokens = p.tokens[1..];
         return word;
     }
@@ -990,7 +1007,7 @@ const Parser = struct {
             const face = if (eq(word, "font")) try p.take() else word;
             p.font_depth += 1;
             defer p.font_depth -= 1;
-            if (p.font_depth >= 10) return p.fatalWord(face, "font stack overflow (10)");
+            if (p.font_depth >= 10) return p.fatalWord("font stack overflow (10)");
             const code = try fontCode(p.ctx.a, face);
             try p.ctx.trace("setfont {s} {c}", .{ std.mem.trimStart(u8, code, "("), if (code.len == 1 and has("123", code[0])) code[0] else @as(u8, '1') });
             const saved = p.ctx.quoted_font;
@@ -1081,6 +1098,8 @@ const Context = struct {
     delim: Str = "",
     suppress: bool = false,
     debug: bool = false,
+    font_arg: bool = false,
+    failure: ?struct { cursor: Cursor, message: Str } = null,
     defs: std.StringHashMapUnmanaged(Str) = .empty,
     // Macro expansion proceeds during lexing. Drawing uses the glyph
     // value current when the parser reaches each definition.
@@ -1148,7 +1167,15 @@ const Context = struct {
         }
         return expanded.items;
     }
-    fn fatalInput(ctx: *Context, source: Source, pending: *Str, start: Str, rest: Str, end: enum { token, field, eof }, comptime fmt: Str, args: anytype) error{EquationFailed} {
+    // Keep lexer errors in token order. An earlier parser failure
+    // prevents later diagnostics from reaching the output.
+    fn deferFailure(ctx: *Context, source: Source, rest: Str, message: Str) error{EquationFailed} {
+        var at = source;
+        if (at.physical == null) at.physical = rest;
+        ctx.failure = .{ .cursor = .{ .history = ctx.history, .source = at }, .message = message };
+        return error.EquationFailed;
+    }
+    fn fatalInput(ctx: *Context, source: Source, pending: *Str, start: Str, rest: Str, end: enum { token, field, eof }, comptime fmt: Str, args: anytype) error{ EquationFailed, OutOfMemory } {
         var at = source;
         at.advance(start[0 .. start.len - rest.len]);
         ctx.history.consume(pending, rest);
@@ -1157,14 +1184,10 @@ const Context = struct {
             .field => at.finishField(&ctx.history),
             .eof => ctx.history.add("\xff"),
         }
-        std.debug.print("{s}: ", .{ctx.program});
-        std.debug.print(fmt, args);
-        std.debug.print(" near {s}:{d}\n", .{ at.file, at.line + 1 });
-        at.report(&ctx.history, rest);
-        return error.EquationFailed;
+        return ctx.deferFailure(at, rest, try std.fmt.allocPrint(ctx.a, fmt, args));
     }
 
-    fn unexpectedEnd(ctx: *Context, source: Source, pending: *Str, start: Str, value: Str) error{EquationFailed} {
+    fn unexpectedEnd(ctx: *Context, source: Source, pending: *Str, start: Str, value: Str) error{ EquationFailed, OutOfMemory } {
         return ctx.fatalInput(source, pending, start, "", .eof, "Unexpected end of input at {s}", .{value[0..@min(20, value.len)]});
     }
 
@@ -1188,11 +1211,8 @@ const Context = struct {
             if (err == error.FileTooBig) return error.DefinitionTooDeep;
             if (err == error.OutOfMemory) return err;
             if (!quoted and end == name_start.len) parent.finishField(&ctx.history);
-            std.debug.print("{s}: can't open file {s}???: {s}\n near {s}:{d}\n", .{
-                ctx.program, name, @import("metadata.zig").errorText(err), parent.file, parent.line + 1,
-            });
-            parent.report(&ctx.history, rest.*);
-            return error.EquationFailed;
+            const message = try std.fmt.allocPrint(ctx.a, "can't open file {s}???: {s}\n", .{ name, @import("metadata.zig").errorText(err) });
+            return ctx.deferFailure(parent, rest.*, message);
         };
         try tokens.append(ctx.a, .{ .request = try std.fmt.allocPrint(ctx.a, ".lf 1 {s}\n", .{name}) });
         var fragment: Str = "";
@@ -1269,7 +1289,7 @@ const Context = struct {
                 continue;
             }
             if (has("{}~^", first)) {
-                try tokens.append(ctx.a, .{ .word = s[0..1] });
+                try tokens.append(ctx.a, .{ .word = .{ .text = s[0..1] } });
                 s = s[1..];
                 continue;
             }
@@ -1296,7 +1316,7 @@ const Context = struct {
                     break;
                 }
                 if (chunk != 0) try value.writer.writeAll(raw[chunk..i]);
-                try tokens.append(ctx.a, .{ .word = if (chunk == 0) raw[0..i] else value.written() });
+                try tokens.append(ctx.a, .{ .word = .{ .text = if (chunk == 0) raw[0..i] else value.written() } });
                 s = s[@min(i + 1, raw.len) - prefix.len ..];
                 continue;
             }
@@ -1416,8 +1436,20 @@ const Context = struct {
                 ctx.history.add(" ");
             } else if (eq(token, ctx.device)) {
                 try ctx.lexTrace(tokens, ".\tfound {s}|=\"{s}\"|", .{ token, token });
-                try tokens.append(ctx.a, .{ .word = try std.mem.concat(ctx.a, u8, &.{ "\"", ctx.device }) });
-            } else try tokens.append(ctx.a, .{ .word = token });
+                try tokens.append(ctx.a, .{ .word = .{ .text = try std.mem.concat(ctx.a, u8, &.{ "\"", ctx.device }) } });
+            } else {
+                // Both errors are detected after lexing. Ordinary short
+                // words need no additional history or source storage.
+                var cursor: ?*Cursor = null;
+                if (ctx.font_arg or eq(token, "bold") or eq(token, "roman") or eq(token, "italic") or token.len >= conversion_check) {
+                    ctx.history.consume(&pending, s);
+                    const at = try ctx.a.create(Cursor);
+                    at.* = try Cursor.capture(ctx.history, source, s);
+                    cursor = at;
+                }
+                ctx.font_arg = eq(token, "font");
+                try tokens.append(ctx.a, .{ .word = .{ .text = token, .cursor = cursor } });
+            }
         }
         ctx.history.add(pending);
     }
@@ -1434,13 +1466,14 @@ const Context = struct {
                 try ctx.glyph_defs.put(ctx.a, entry[0], entry[1]);
             }
         }
-        const before = ctx.history;
+        ctx.font_arg = false;
+        ctx.failure = null;
         ctx.expansion_left = 1024 * 1024;
         ctx.lex(input, 0, &tokens, ctx.source) catch |err| switch (err) {
             error.EquationFailed => try tokens.append(ctx.a, .failed),
             else => return err,
         };
-        var parser = Parser{ .input = input, .before = before, .ps = ctx.base_points, .absolute = ctx.absolute, .ctx = ctx, .tokens = tokens.items };
+        var parser = Parser{ .ps = ctx.base_points, .absolute = ctx.absolute, .ctx = ctx, .tokens = tokens.items };
         _ = try parser.peek();
         if (parser.tokens.len == 0) return null;
         @memset(parser.used[0 .. id + 1], true);
@@ -1503,7 +1536,26 @@ const Context = struct {
                 ctx.source.tail = "";
                 ctx.source.closing = &closing;
                 defer ctx.source.closing = null;
-                _ = try ctx.emit(body, 11);
+                _ = ctx.emit(body, 11) catch |err| {
+                    if (err != error.MissingOperand or closing == null) return err;
+                    const end = closing.?;
+                    var at = ctx.source;
+                    at.advance(body[0..end]);
+                    const cursor = try Cursor.capture(ctx.history, at, body[end..]);
+                    cursor.report(ctx.program, "syntax error");
+                    // eprint reads one more physical line for context,
+                    // then pushes a newline and .EN without advancing
+                    // the logical line counter.
+                    const unread = cursor.source.physical.?;
+                    const len = @min(unread.len, ctx.history.data.len - 1);
+                    const used = if (std.mem.findScalar(u8, unread[0..len], '\n')) |i| i + 1 else len;
+                    lines.index = input.len - unread.len + used;
+                    n = cursor.source.line;
+                    ctx.history.pos = 0;
+                    ctx.history.add("\n.EN\n");
+                    try w.print(".EN\n.lf {d}\n.EN\n", .{n + 1});
+                    continue;
+                };
                 if (closing) |end| {
                     const tail = std.mem.sliceTo(body[end..], '\n');
                     const next = @min(end + tail.len + 1, body.len);

@@ -361,6 +361,27 @@ with tempfile.TemporaryDirectory() as home:
                        'define bad !include "$1"! bad(absent)', 'define bad !delim x! bad + y'):
         compare("eqn", "-d$$", data=b"before $" + expression.encode() + b"$ after\n",
                 normalize_program=True)
+    # Parser diagnostics follow the expanded word and its lookahead.
+    deep = "bold " * 10 + "x"
+    wide = "|" * 64
+    (root / "bad.eq").write_text(deep + "\n")
+    (root / "expr.eq").write_text(f"define bad !{deep}!\nbad + z\n")
+    (root / "outer.eq").write_text("include expr.eq\n")
+    (root / "long.eq").write_text(wide + "\n")
+    for expression in (
+        f"define bad !{deep}!\nx + bad + y", f"define bad !{deep}!\nbad(x) + y",
+        f"define bad !{deep}! define nest !bad($1)!\nnest(x)",
+        "define b !bold! " + "b " * 10 + "x",
+        "define b !bold! " + "b " * 9 + "font B z",
+        f"ifdef post !{deep}! y", "include bad.eq", "include outer.eq", "include long.eq",
+        f"define bad !{wide}!\nbad", f"define bad !$1!\nbad({wide}) + y",
+        f"define bad !{deep}!\nbad + include absent",
+        f"define bad !{wide}!\nbad + delim x",
+        "define bad !x over! bad", "define bad !$1 sub! bad(x)", "sqrt", "{ x",
+    ):
+        compare("eqn", data=f".EQ\n{expression}\n.EN\n".encode(), normalize_program=True)
+    compare("eqn", data=b".EQ\ndefine bad !x sub! bad\n.EN\ncontext\nfollowing\n",
+            normalize_program=True)
     tables = [
         ("c s l, l l l", "header\tend\na\tb\tc"),
         ("c s s, l n l", "wide heading\nb\t2.3\tc"),
