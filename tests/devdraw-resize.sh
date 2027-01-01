@@ -487,6 +487,46 @@ void packedcopy(void) {
         freeimage(base);
     }
 }
+void clearmask(int nested) {
+    for(int mode=0;mode<12;mode++){
+        Image *base=allocimage(display,Rect(0,0,16,4),GREY1,0,DBlack);
+        Screen *s=allocscreen(base,display->black,0);
+        Image *win=_allocimage(nil,display,Rect(1,0,9,4),GREY1,0,DBlack,s->id,Refbackup);
+        if(!win)sysfatal("mask window: %r");
+        if((mode&1) && originwindow(win,win->r.min,Pt(2,0))<0)sysfatal("mask offset: %r");
+        Image *parent=win;
+        Screen *sub=nil;
+        if(nested){
+            sub=allocscreen(parent,display->black,0);
+            if(!sub)sysfatal("mask child screen: %r");
+            win=_allocimage(nil,display,win->r,GREY1,0,DBlack,sub->id,Refbackup);
+            if(!win)sysfatal("mask child: %r");
+            replclipr(parent,0,Rect(3,0,8,4));
+        }
+        Image *dst=allocimage(display,base->r,GREY1,0,DBlack);
+        Image *mask=allocimage(display,Rect(0,0,4,1),GREY1,1,DWhite);
+        draw(win,Rect(1,0,6,4),display->white,nil,ZP);
+        replclipr(win,0,Rect(2,0,8,4));
+        replclipr(base,0,Rect(4,0,8,4));
+        replclipr(mask,1,Rect(mode&2?5:0,0,12,1));
+        if(mode<4)
+            gendraw(dst,Rect(2,1,10,2),win,Pt(1,1),mask,Pt(5,0));
+        else{
+            if(mode<8)gendraw(win,Rect(1,1,9,2),display->black,ZP,mask,Pt(5,0));
+            else gendraw(win,Rect(2,1,9,2),win,Pt(1,1),mask,Pt(5,0));
+            draw(dst,dst->r,base,nil,ZP);
+        }
+        uchar row[2];
+        if(unloadimage(dst,Rect(0,1,16,2),row,sizeof row)!=2)sysfatal("mask read: %r");
+        print("clear mask %d %.2ux %.2ux\n",mode,row[0],row[1]);
+        freeimage(mask);
+        freeimage(dst);
+        freeimage(win);
+        if(nested){ freescreen(sub); freeimage(parent); }
+        freescreen(s);
+        freeimage(base);
+    }
+}
 void clippedbase(void) {
     Image *base,*a,*b;
     Screen *first,*second;
@@ -884,6 +924,8 @@ void main(int argc, char **argv) {
   sharedbase();
   clippedbase();
   packedcopy();
+  clearmask(0);
+  clearmask(1);
   moveclip(0);
   moveclip(1);
   unloadclip(0);
