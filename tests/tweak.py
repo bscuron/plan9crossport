@@ -96,6 +96,17 @@ def exercise(exe, data, extra, sweep):
                     frames["busy"] = screen.pointer("busy")
                     screen.type("7\n")
                     capture("advance")
+                    for x, y, value, stage in [
+                        (20, 8, "21", "bad-mag"),
+                        (20, 74, "9", "bad-depth"),
+                        (20, 74, "3", "bad-channel"),
+                        (316, 89, "99", "bad-ascent"),
+                        (330, 184, "4", "read-only"),
+                        (20, 8, "5px", "decimal-prefix"),
+                    ]:
+                        screen.click(1, x, y)
+                        screen.type(value + "\n")
+                        capture(stage)
                 screen.move(300, 180)
                 screen.button(3, True)
                 screen.move(300, 216)  # Select write, then point at the parent.
