@@ -953,3 +953,13 @@ the opened fid with file x still visible. Successful removal destroys
 x before the fid, and the fid no longer points to a file. Failed
 removal of the root also clears its file pointer. Each request is
 released after its fid, including the immediate flush response.
+
+### lib9p integer map and pools
+
+Call allocmap with a logging retain hook. Insert a at key 129 with
+caninsertkey and check a second attempt fails. Insert c, d and e at
+keys 1, 128 and 257. Replace 129 by f and check the returned value
+is a. Look up 129, delete 1 and look up 1 again. Insert g under the
+maximum unsigned long. Only the successful lookup retains f. Freemap
+calls the destroy hook on d, e, f and g in that order. The Zig pool
+test also injects allocation failures when adding colliding entries.
