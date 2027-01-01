@@ -60,7 +60,7 @@ fn splitPoint(s: Str, delim: Str) ?usize {
     }
     return decimal orelse pos;
 }
-const Format = struct { size: Str = "", leading: Str = "", alignment: u8 = 0, minimum: Str = "", even: bool = false, kind: u8 = 'l', font: Str = "", gap: ?usize = null, bar: bool = false };
+const Format = struct { zero_width: bool = false, half_up: bool = false, size: Str = "", leading: Str = "", alignment: u8 = 0, minimum: Str = "", even: bool = false, kind: u8 = 'l', font: Str = "", gap: ?usize = null, bar: bool = false };
 const diversions = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWYXZ0123456789";
 const untext = ".35\n.nf\n.ll \\n(34u\n";
 const Cell = struct {
@@ -96,18 +96,24 @@ const Cell = struct {
         if (cell.fmt.font.len > 0) try out.writeAll(if (measuring) "\\fP" else "\\f\\n(31");
         if (cell.fmt.size.len != 0) try out.writeAll("\\s0");
     }
-    fn measure(cell: Cell, out: *Io.Writer, part: Str, reg: Str) !void {
+    fn measure(cell: Cell, t: *const Table, part: Str, reg: Str) !void {
         if (part.len == 0) return;
-        try out.writeAll(".nr 38 \\w\x02");
-        try cell.decorated(out, part, true);
-        try out.print("\x02\n.if \\n({s}<\\n(38 .nr {s} \\n(38\n", .{ reg, reg });
+        const out = t.out;
+        try out.print(".nr 38 \\w{c}", .{t.field_char});
+        // tbl measures the right half of a numeric field as plain text.
+        if (eq(reg, "32")) try out.writeAll(part) else try cell.decorated(out, part, true);
+        try out.print("{c}\n.if \\n({s}<\\n(38 .nr {s} \\n(38\n", .{ t.field_char, reg, reg });
     }
-    fn field(cell: Cell, out: *Io.Writer, part: Str, justify: u8) !void {
-        try out.writeByte(2);
-        if (justify != 'l') try out.writeByte(3);
+    fn field(cell: Cell, t: *const Table, part: Str, justify: u8) !void {
+        const out = t.out;
+        try out.writeByte(t.field_char);
+        if (justify != 'l') try out.writeByte(t.pad_char);
+        const raise = cell.fmt.half_up and !cell.top and !t.whole_lines;
+        if (raise) try out.writeAll("\\u");
         try cell.decorated(out, part, false);
-        if (justify != 'r') try out.writeByte(3);
-        try out.writeByte(2);
+        if (raise) try out.writeAll("\\d");
+        if (justify != 'r') try out.writeByte(t.pad_char);
+        try out.writeByte(t.field_char);
     }
 };
 const Row = struct {
@@ -140,6 +146,9 @@ const Table = struct {
     a: Allocator,
     out: *Io.Writer,
     delim: Str = "",
+    field_char: u8 = 2,
+    pad_char: u8 = 3,
+    whole_lines: bool = false,
     linesize: Str = "",
     doublebox: bool = false,
     stride: usize = 0,
@@ -209,6 +218,8 @@ const Table = struct {
             const f = &cols.items[cols.items.len - 1];
             if (c == 't' or c == 'd') f.alignment = c;
             if (c == 'e') f.even = true;
+            if (c == 'z') f.zero_width = true;
+            if (c == 'u') f.half_up = true;
             if (c == 'p' or c == 'v') {
                 const start = i + 1;
                 if (start < s.len and any("+-", s[start])) i += 1;
@@ -363,9 +374,11 @@ const Table = struct {
                 for (t.rows.items[start .. end + 1], start..) |row, k| {
                     if (row.cells.len == 0) continue;
                     var dst = &row.cells[j];
-                    const position = dst.fmt.alignment;
+                    const position = dst.fmt;
                     dst.* = if (k == target) value else .{ .fmt = value.fmt, .text = "", .reserve = value.block };
-                    dst.fmt.alignment = position;
+                    dst.fmt.alignment = position.alignment;
+                    dst.fmt.zero_width = position.zero_width;
+                    dst.fmt.half_up = position.half_up;
                     dst.top = k == start;
                     dst.continued = k != start;
                 }
@@ -412,6 +425,7 @@ const Table = struct {
         @memset(columns, .{});
         for (t.rows.items) |row| {
             for (row.cells, 0..) |cell, i| {
+                if (cell.fmt.zero_width) continue;
                 const col = &columns[i];
                 if (cell.after) |after| {
                     col.left = @max(col.left, width(cell.text));
@@ -461,7 +475,7 @@ const Table = struct {
                 const size = columns[last].start + columns[last].size - col.start;
                 const text = width(cell.text);
                 const pad = if (cell.after != null)
-                    (size -| (col.left + col.right)) / 2 + col.left - text
+                    (size -| (col.left + col.right)) / 2 + col.left -| text
                 else switch (cell.fmt.kind) {
                     'c', 'n', 'a' => (size -| text) / 2,
                     'r' => size -| text,
@@ -534,6 +548,30 @@ const Table = struct {
         }
         try out.writeAll(".sp |\\n(31u\n");
     }
+    // tc.c chooses two different field control characters absent from
+    // the ordinary cells. Text diversions and raw roff lines don't count.
+    fn chooseFields(t: *Table) !void {
+        var used: [256]bool = @splat(false);
+        for (t.rows.items) |row| {
+            for (row.cells) |cell| {
+                if (cell.block != 0 or any("_-=", cell.fmt.kind)) continue;
+                for (cell.text) |c| used[c] = true;
+                for (cell.after orelse "") |c| used[c] = true;
+            }
+        }
+        for ("\x02\x03\x05\x06\x07!%&#/?,:;<=>@`^~_{}+-*ABCDEFGHIJKMNOPQRSTUVWXYZabcdefgjkoqrstwxyz") |c| {
+            if (used[c]) continue;
+            t.field_char = c;
+            used[c] = true;
+            break;
+        } else return error.NoFieldCharacters;
+        for ("\x02\x03\x05\x06\x07:_~^`@;,<=>#%&!/?{}+-*ABCDEFGHIJKMNOPQRSTUVWXZabcdefgjkoqrstuwxyz") |c| {
+            if (used[c]) continue;
+            t.pad_char = c;
+            break;
+        } else return error.NoFieldCharacters;
+    }
+
     fn widths(t: *Table) !void {
         const out = t.out;
         try out.writeAll(prologue);
@@ -544,29 +582,40 @@ const Table = struct {
         try out.writeByte('\n');
         if (t.blocks > 0) try t.capture();
         try t.spans(false);
+        try t.chooseFields();
         var sep: usize = 0;
         var even = false;
         for (t.cols, 0..) |*col, i| {
             try out.print(".nr {s} 0\n", .{col.right});
+            var alpha = false;
             for (t.rows.items) |row| {
                 if (row.cells.len == 0 or row.continues(i)) continue;
                 const cell = row.cells[i];
+                if (cell.fmt.zero_width) continue;
+                alpha = alpha or cell.fmt.kind == 'a';
                 if (cell.block != 0 or starts(cell.text, "\\R") or any("_-=", cell.fmt.kind)) continue;
                 if (cell.after) |right| {
                     if (!col.doubled) {
                         try out.writeAll(".nr 31 0\n.nr 32 0\n");
                         col.doubled = true;
                     }
-                    try cell.measure(out, cell.text, "31");
-                    try cell.measure(out, right, "32");
-                } else try cell.measure(out, cell.text, col.right);
+                    try cell.measure(t, cell.text, "31");
+                    try cell.measure(t, right, "32");
+                } else try cell.measure(t, cell.text, col.right);
             }
             try out.print(".{s}\n.rm {s}\n", .{ col.right, col.right });
             if (t.blocks > 0) for (t.rows.items) |row| {
                 if (row.cells.len == 0 or row.continues(i)) continue;
                 const cell = row.cells[i];
-                if (cell.block != 0) try out.print(".nr 38 \\n({c}-\n.if \\n({s}<\\n(38 .nr {s} \\n(38\n", .{ cell.block, col.right, col.right });
+                if (cell.block == 0 or cell.fmt.zero_width) continue;
+                if (cell.fmt.kind == 'a') {
+                    if (!col.doubled) try out.writeAll(".nr 31 0\n.nr 32 0\n");
+                    col.doubled = true;
+                    try out.print(".if \\n({c}->\\n(32 .nr 32 \\n({c}-\n", .{ cell.block, cell.block });
+                }
+                try out.print(".nr 38 \\n({c}-\n.if \\n({s}<\\n(38 .nr {s} \\n(38\n", .{ cell.block, col.right, col.right });
             };
+            if (alpha) try out.print(".if \\n(32>=\\n({s} .nr {s} \\n(32u+2n\n", .{ col.right, col.right });
             if (col.doubled) try out.print(".nr {s} \\n(31\n.nr 38 \\n({s}+\\n(32\n.if \\n(38>\\n({s} .nr {s} \\n(38\n.if \\n(38<\\n({s} .nr {s} +(\\n({s}-\\n(38)/2\n", .{ col.mid, col.mid, col.right, col.right, col.right, col.mid, col.right });
             if (col.minimum.len != 0) try out.print(".nr 38 {s}n\n.if \\n({s}<\\n(38 .nr {s} \\n(38\n", .{ col.minimum, col.right, col.right });
             // tbl allocates a spanning field's excess to the continuation columns.
@@ -575,9 +624,9 @@ const Table = struct {
                 const cell = row.cells[start];
                 if (cell.text.len == 0 or eq(cell.text, "_") or eq(cell.text, "=") or eq(cell.text, "\\^")) continue;
                 if (cell.block != 0) try out.print(".nr 38 \\n({c}-", .{cell.block}) else {
-                    try out.writeAll(".nr 38 \\w\x02");
+                    try out.print(".nr 38 \\w{c}", .{t.field_char});
                     try cell.decorated(out, cell.text, true);
-                    try out.writeByte(2);
+                    try out.writeByte(t.field_char);
                 }
                 for (t.cols[start .. i + 1], start..) |part, j| {
                     try out.print("-\\n({s}", .{part.right});
@@ -706,7 +755,7 @@ const Table = struct {
             };
             try out.print(".ne {d}v+{d}p\n", .{ count, t.rules * 2 });
         }
-        try out.writeAll(".fc \x02 \x03\n.nr #T 0-1\n.nr #a 0-1\n");
+        try out.print(".fc {c} {c}\n.nr #T 0-1\n.nr #a 0-1\n", .{ t.field_char, t.pad_char });
         var mark: u8 = if (t.box) 'a' else 0;
         if (mark == 0) for (t.cols) |col| {
             if (col.bar) {
@@ -765,7 +814,7 @@ const Table = struct {
             try out.writeAll("\\&");
             for (row.cells, t.cols, 0..) |cell, col, j| {
                 if (cell.fmt.kind == 's') continue;
-                try out.print("\\h'|\\n({s}u'", .{if (cell.after != null and !col.left_used) col.mid else col.left});
+                try out.print("\\h'|\\n({s}u'", .{if ((cell.after != null or cell.fmt.kind == 'a') and !col.left_used) col.mid else col.left});
                 if (cell.stroke() != 0) {
                     try t.partial(row, j, full);
                     continue;
@@ -776,9 +825,9 @@ const Table = struct {
                 }
                 try cell.offset(out, j, true, cell.after != null and col.left_used);
                 if (cell.after) |right| {
-                    if (col.left_used) try cell.field(out, cell.text, 'r');
-                    if (col.right_used) try cell.field(out, right, 'l');
-                } else if (col.used or cell.top or cell.continued) try cell.field(out, if (cell.block != 0) "" else cell.text, if (cell.fmt.kind == 'n') 'c' else cell.fmt.kind);
+                    if (col.left_used) try cell.field(t, cell.text, 'r');
+                    if (col.right_used) try cell.field(t, right, 'l');
+                } else if (col.used or cell.top or cell.continued) try cell.field(t, if (cell.block != 0) "" else cell.text, if (cell.fmt.kind == 'n') 'c' else cell.fmt.kind);
                 try cell.offset(out, j, false, false);
             }
             try out.writeByte('\n');
@@ -797,25 +846,35 @@ const Table = struct {
     }
 };
 pub fn process(a: Allocator, input: Str, file: Str, out: *Io.Writer) !void {
-    return format(a, input, file, out, false);
+    return format(a, input, file, out, .{});
 }
 
 pub fn terminalManual(a: Allocator, input: Str) !Str {
     if (std.mem.find(u8, input, ".TS") == null) return input;
     var buffer = Io.Writer.Allocating.init(a);
-    try format(a, input, "-", &buffer.writer, true);
+    try format(a, input, "-", &buffer.writer, .{ .terminal = true });
     return buffer.written();
 }
-fn format(a: Allocator, input: Str, file: Str, out: *Io.Writer, terminal: bool) !void {
+const Config = struct {
+    terminal: bool = false,
+    whole_lines: bool = false,
+    error_line: ?*usize = null,
+};
+
+fn format(a: Allocator, input: Str, file: Str, out: *Io.Writer, config: Config) !void {
+    const terminal = config.terminal;
     var lines = std.mem.splitScalar(u8, input, '\n');
     var line: usize = 0;
+    errdefer if (config.error_line) |n| {
+        n.* = line;
+    };
     while (lines.next()) |s| {
         if (s.len == 0 and lines.index == null) break;
         line += 1;
         if (!terminal or !starts(s, ".TS")) try out.print("{s}\n", .{s});
         if (!starts(s, ".TS")) continue;
         const start = line;
-        var t = Table{ .a = a, .out = out };
+        var t = Table{ .a = a, .out = out, .whole_lines = config.whole_lines };
         var specs = true;
         var row: usize = 0;
         while (lines.next()) |raw| {
@@ -851,7 +910,10 @@ fn format(a: Allocator, input: Str, file: Str, out: *Io.Writer, terminal: bool) 
 }
 pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
     const paths: []const [:0]const u8 = if (argv.len == 0) &.{"-"} else argv;
-    for (paths) |path| {
+    var whole_lines = false;
+    for (paths) |arg| {
+        const path: Str = if (eq(arg, "-ms")) "/usr/lib/tmac.s" else if (eq(arg, "-mm")) "/usr/lib/tmac.m" else arg;
+        if (eq(path, "-TX")) whole_lines = true;
         if (path.len > 1 and path[0] == '-') continue;
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
@@ -861,8 +923,23 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
             var buf: [8192]u8 = undefined;
             var reader = Io.File.stdin().readerStreaming(io, &buf);
             break :blk try reader.interface.allocRemaining(a, .unlimited);
-        } else try Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited);
-        try process(a, input, if (argv.len == 0) "Input" else path, out);
+        } else Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch |err| switch (err) {
+            error.IsDir => continue,
+            error.OutOfMemory => return err,
+            else => {
+                std.debug.print("\n{s}:1: Can't open file\ntbl quits\n", .{path});
+                return 1;
+            },
+        };
+        const file = if (argv.len == 0) "Input" else path;
+        var line: usize = 0;
+        format(a, input, file, out, .{ .whole_lines = whole_lines, .error_line = &line }) catch |err| switch (err) {
+            error.NoFieldCharacters => {
+                std.debug.print("\n{s}:{d}: couldn't find characters to use for delimiters\ntbl quits\n", .{ file, line + 1 });
+                return 1;
+            },
+            else => return err,
+        };
     }
     return 0;
 }
@@ -898,4 +975,11 @@ test "center vertically spanned terminal fields" {
     const a = arena.allocator();
     try std.testing.expectEqualStrings(".nf\n\\&    B\n\\&A   C\n\\&    D\n.fi\n", try terminalManual(a, ".TS\nl l, ^ l.\nA\tB\n\tC\n\tD\n.TE\n"));
     try std.testing.expectError(error.BadFormat, terminalManual(a, ".TS\n^ l.\n\tbad\n.TE\n"));
+}
+
+test "zero-width numeric headings do not shift later terminal columns" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try terminalManual(arena.allocator(), ".TS\nnz l, l l.\n123456.7\tend\nx\ty\n.TE\n");
+    try std.testing.expectEqualStrings(".nf\n\\&123456.7end\n\\&x   y\n.fi\n", result);
 }
