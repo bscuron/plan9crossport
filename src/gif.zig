@@ -56,9 +56,9 @@ pub const Animation = struct {
     out: *std.Io.Writer,
     delays: std.ArrayList(i32) = .empty,
     loops: u16 = 1,
-    // gif.c bases the viewer window and frame positions on image zero.
-    // Other users can still render the entire logical GIF screen.
-    first_frame_bounds: bool = false,
+    // gif.c draws each frame directly into the window. Other callers
+    // receive the composited logical GIF screen with disposal applied.
+    viewer_frames: bool = false,
     fn frame(anim: *Animation, a: Alloc, canvas: mem.Image, image: mem.Image, origin: d.Point, disposal: u3, delay: i32, background: u32) !void {
         const area = d.rectaddpt(image.r, origin);
         var snapshot: ?mem.Image = null;
@@ -103,7 +103,7 @@ fn parse(a: Alloc, bytes: Str, opt: ppm.Options, name: ?Str, animation: ?*Animat
     const background: u32 = if (bg + 3 <= global.len) std.mem.readInt(u24, global[bg..][0..3], .big) else 0xffffff;
     var screen: ?mem.Image = null;
     defer if (screen) |*im| im.deinit();
-    if (animation != null and !animation.?.first_frame_bounds) {
+    if (animation != null and !animation.?.viewer_frames) {
         const width = std.mem.readInt(u16, hdr[6..8], .little);
         const height = std.mem.readInt(u16, hdr[8..10], .little);
         if (@as(usize, width) * height > 64 * 1024 * 1024) return error.ImageTooLarge;
@@ -153,11 +153,6 @@ fn parse(a: Alloc, bytes: Str, opt: ppm.Options, name: ?Str, animation: ?*Animat
                 const height = std.mem.readInt(u16, desc[6..8], .little);
                 if (width == 0 or height == 0) return error.BadDimensions;
                 const origin = d.Pt(std.mem.readInt(u16, desc[0..2], .little), std.mem.readInt(u16, desc[2..4], .little));
-                if (animation != null and screen == null) {
-                    if (@as(usize, width) * height > 64 * 1024 * 1024) return error.ImageTooLarge;
-                    screen = try mem.Image.init(a, d.rectaddpt(d.Rect(0, 0, width, height), origin), d.XRGB32);
-                    screen.?.fill((background << 8) | 255);
-                }
                 const local = try c.table(desc[8]);
                 const table = if (local.len != 0) local else global;
                 const min = c.byte() catch return error.ShortData;
@@ -166,6 +161,7 @@ fn parse(a: Alloc, bytes: Str, opt: ppm.Options, name: ?Str, animation: ?*Animat
                     try c.blocks(a, null);
                     continue;
                 }
+                if (animation != null and @as(usize, width) * height > 64 * 1024 * 1024) return error.ImageTooLarge;
                 var packed_bytes: std.ArrayList(u8) = .empty;
                 defer packed_bytes.deinit(a);
                 try c.blocks(a, &packed_bytes);
@@ -194,18 +190,24 @@ fn parse(a: Alloc, bytes: Str, opt: ppm.Options, name: ?Str, animation: ?*Animat
                     }
                     result = alpha;
                 } else result = im;
+                if (screen == null) {
+                    // Output channels are byte aligned, so moving the frame
+                    // rectangle preserves its row layout and pixel storage.
+                    result.?.r = d.rectaddpt(result.?.r, origin);
+                    result.?.clipr = result.?.r;
+                }
                 if (animation) |anim| {
-                    try anim.frame(a, screen.?, result.?, origin, disposal, delay, background);
+                    if (screen) |canvas| {
+                        try anim.frame(a, canvas, result.?, origin, disposal, delay, background);
+                    } else {
+                        try mem.writememimage(result.?, anim.out);
+                        try anim.delays.append(a, delay);
+                    }
                     result.?.deinit();
                     result = null;
                     delay = 50;
                     disposal = 0;
                     transparent = null;
-                } else {
-                    // Output channels are byte aligned, so moving the frame
-                    // rectangle preserves its row layout and pixel storage.
-                    result.?.r = d.rectaddpt(result.?.r, origin);
-                    result.?.clipr = result.?.r;
                 }
             },
             else => {
