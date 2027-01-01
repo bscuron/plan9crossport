@@ -16,7 +16,7 @@ client = r"""
 int main(void) {
     Display *d = XOpenDisplay(NULL);
     if (!d) return 1;
-    Window root = DefaultRootWindow(d), w[3];
+    Window root = DefaultRootWindow(d), w[4] = {0};
     long masks[] = {KeyPressMask, ExposureMask, ButtonPressMask};
     Atom protocols = XInternAtom(d,"WM_PROTOCOLS",False);
     Atom state = XInternAtom(d,"_NET_WM_STATE",False);
@@ -35,6 +35,13 @@ int main(void) {
     fflush(stdout);
     char line[20];
     while (fgets(line,sizeof line,stdin)) {
+        if (line[0] == 'd') {
+            w[3] = XCreateSimpleWindow(d,root,145,90,280,150,1,0,0xeeeeee);
+            XSelectInput(d,w[3],ExposureMask);
+            XSetWMProtocols(d,w[3],proto,2);
+            XMapWindow(d,w[3]);
+        }
+        if (line[0] == 'x') XDestroyWindow(d,w[3]);
         if (line[0] == 'h') XIconifyWindow(d,w[1],DefaultScreen(d));
         if (line[0] == 'm') XMapWindow(d,w[1]);
         if (line[0] == 'r') XDeleteProperty(d,w[1],protocols);
@@ -64,14 +71,14 @@ int main(void) {
         long wmstate = type == state && n == 2 && format == 32 ? *(long *)data : -1;
         if (data) XFree(data);
         XTranslateCoordinates(d,w[1],root,0,0,&x,&y,&child);
-        printf("%c%d%ld/%d/%d",focus==w[0]?'A':focus==w[1]?'B':focus==w[2]?'C':'-',a.map_state,wmstate,x,y);
+        printf("%c%d%ld/%d/%d",focus==w[0]?'A':focus==w[1]?'B':focus==w[2]?'C':w[3]&&focus==w[3]?'D':'-',a.map_state,wmstate,x,y);
         while (XPending(d)) {
             XEvent e;
             XNextEvent(d,&e);
             if (e.type != ClientMessage || e.xclient.message_type != protocols) continue;
             if (e.xclient.format != 32 ||
                 (e.xclient.data.l[0] != proto[0] && e.xclient.data.l[0] != proto[1])) return 2;
-            for (int i = 0; i < 3; i++)
+            for (int i = 0; i < 4; i++)
                 if (e.xclient.window == w[i])
                     printf(" %c%c:%u",'A'+i,e.xclient.data.l[0]==proto[0]?'+':'-',
                            (unsigned int)e.xclient.data.l[1]);
@@ -194,6 +201,24 @@ with fixture["private_display"](Path(os.environ["PLAN9"])) as (s, env, cwd):
             check("4", "A03/449/179 B- A+")
             check("w", "A00/450/180")
             assert log.read_text().splitlines().count(expected) == 2, log.read_text()
+            # B withdrew while desktop 1 was current. Switching back
+            # restores B logically, without a take message on remap.
+            check("5", "-00/450/180 A-")
+            check("m", "-21/449/179")
+            check("B", "-21/449/179")
+            check("d", "D21/449/179 B- D+")
+            check("x", "B21/449/179 B+")
+            check("4", "A03/449/179 B- A+")
+            # Remap B before switching this time. A reverts through
+            # nofocus, which sends two losses. Destroying D must again
+            # give B exactly one WM_TAKE_FOCUS.
+            check("w", "A00/450/180")
+            check("m", "A21/449/179")
+            check("5", "B21/449/179 A- A- B+")
+            check("d", "D21/449/179 B- D+")
+            check("x", "B21/449/179 B+")
+            check("4", "A03/449/179 B- A+")
+            check("5", "B21/449/179 A- B+")
         for fmt, data in [(32, 1), (8, 3)]:
             expected = f"rio: WM_CHANGE_STATE: format {fmt} data {data} w {window}"
             assert expected in log.read_text().splitlines(), log.read_text()

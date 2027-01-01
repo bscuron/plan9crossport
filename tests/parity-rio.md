@@ -72,6 +72,12 @@ reference was plan9port at `5eb5c9fa`.
   client's desktop on remap, and focus messages when switching between
   desktops. Add `--ewmh` after the port's path to verify that winwatch
   can still bring a client to the current desktop with _NET_ACTIVE_WINDOW.
+* RIO-17. The same probe withdraws desktop two's saved client B
+  while desktop one is visible. Returning before B remaps restores
+  the logical current without sending WM_TAKE_FOCUS. When B remaps
+  first, A receives two loss messages during the switch. Zig lost
+  B from the revert chain in this order. Both managers now send B
+  exactly one WM_TAKE_FOCUS when a new current client D is destroyed.
 * Windows desktop ownership. Wine initially let an off-desktop client
   show itself on the current desktop. The controller now checks that
   rio hides it again, while a client explicitly hidden through Hide

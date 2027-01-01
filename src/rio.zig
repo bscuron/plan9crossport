@@ -98,6 +98,7 @@ const History = @import("riohidden.zig").History(u32);
 const Focus = struct {
     owner: ?*Manager = null,
     sequence: u64 = 0,
+    currents: [12]u32 = @splat(0),
     timestamp: u32 = 0,
     // client.c keeps a single list across roots. Store the oldest
     // entry first and reserve zero for rio's own unmapped windows.
@@ -621,9 +622,13 @@ const Manager = struct {
         }
         // nofocus deactivates current before calling active, which
         // deactivates it again when there is a client to revert to.
-        if (!switching and previous != 0 and m.focused != 0) try m.focusProtocol(m.focused, false);
+        if ((!switching or saved == 0) and previous != 0) {
+            if (m.keyboard.owner) |current| {
+                if (current.focused != previous) try current.focusProtocol(current.focused, false);
+            }
+        }
         try owner.focus(previous, .restore);
-        if (saved == 0 and previous != 0) {
+        if (saved == 0 and previous != 0 and m.keyboard.currents[m.desktop] != previous) {
             // The X focus survives, but this is not a saved current.
             owner.clients.items[owner.find(previous).?].activation = 0;
         }
@@ -657,13 +662,19 @@ const Manager = struct {
     }
     fn changeDesktop(m: *Manager, desktop: u8) !void {
         if (desktop >= m.count or desktop == m.desktop) return;
+        // menu.c saves the current client even if it withdraws while
+        // another desktop is visible. Only destruction drops the entry.
+        m.keyboard.currents[m.desktop] = if (m.keyboard.owner) |owner| owner.focused else 0;
+        const current = m.keyboard.currents[desktop];
         var saved: u32 = 0;
+        var withdrawn: ?*Manager = null;
         // Update every root before choosing the one client to reactivate.
         for (m.screens) |*screen| {
             const peer = &screen.manager;
             for (peer.clients.items) |*c| {
                 switch (c.state) {
                     .hidden, .withdrawn => {
+                        if (c.state == .withdrawn and c.id == current) withdrawn = peer;
                         // switch_to saves only the current client.
                         // An inactive owner remapped after a round trip
                         // must not regain its old place in the chain.
@@ -686,6 +697,13 @@ const Manager = struct {
         }
         m.menu.last[0] = desktop;
         try m.fallback(saved);
+        // switch_to restores the logical current without calling
+        // active() on a withdrawn client. Its later map does not get
+        // WM_TAKE_FOCUS, but switching away still sends a loss.
+        if (withdrawn) |peer| {
+            m.keyboard.owner = peer;
+            peer.focused = current;
+        }
     }
     fn hide(m: *Manager, i: usize) !void {
         const c = &m.clients.items[i];
@@ -881,6 +899,9 @@ const Manager = struct {
         if (!unmap) {
             _ = m.registered.remove(id);
             _ = m.keyboard.remove(id);
+            for (&m.keyboard.currents) |*saved| {
+                if (saved.* == id) saved.* = 0;
+            }
         }
         if (m.target == id and m.pending == .new) return m.cancel();
         const i = m.findAny(id) orelse return;
