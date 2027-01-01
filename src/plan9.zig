@@ -22,6 +22,7 @@ pub const quote = @import("quote.zig");
 pub const fields = @import("fields.zig");
 pub const encoding = @import("encoding.zig");
 pub const bio = @import("bio.zig");
+pub const memory = @import("memory.zig");
 pub const diagnostics = @import("diagnostics.zig");
 pub const format = @import("format.zig");
 pub const string = @import("string.zig");
@@ -127,6 +128,7 @@ test {
     _ = @import("path.zig");
     _ = encoding;
     _ = bio;
+    _ = memory;
     _ = diagnostics;
     _ = format;
     _ = string;
