@@ -1516,3 +1516,23 @@ test "grap loops step from a reassigned index and bound active for frames" {
     try t.expectEqualStrings("for loop nested too deep", c.fault.message);
     try t.expectEqualStrings("for j=1 to 1 do {plot 1 at 1,1}", c.fault.loop_context.?);
 }
+
+test "grap evaluates bare string conditions left to right across macro and loop bodies" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var out = Writer.Allocating.init(arena.allocator());
+    var c = Context{ .io = t.io, .alloc = arena.allocator(), .out = &out.writer, .lib = null };
+    try c.process(
+        \\.G1
+        \\define cond @"a"=="a" || "b"=="c" && "d"!="d"@
+        \\for i=1 to 2 do {for j=1 to 2 do {if cond then {plot 1 at i,j} else {plot 0 at i,j}}}
+        \\if 1 || 0 && 0 then {plot 1 at 1,3} else {plot 0 at 1,3}
+        \\if ("a"=="a") || ("b"=="c") && ("d"!="d") then {plot 1 at 1,4} else {plot 0 at 1,4}
+        \\.G2
+        \\
+    , "-");
+    const text = out.written();
+    try t.expectEqual(4, std.mem.count(u8, text, "\"0\" at xy_gg("));
+    try t.expect(std.mem.find(u8, text, "\"1\" at xy_gg(1,3)\n\"1\" at xy_gg(1,4)\n") != null);
+}
