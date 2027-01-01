@@ -114,7 +114,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .wintext => return @import("wintext.zig").run(io, alloc, user, env, out),
         .acme => return @import("acmefs.zig").run(io, alloc, user, env, args),
         .devdraw => return @import("devdraw.zig").run(io, alloc, env, args, out),
-        .auxclog => return @import("console.zig").clog(io, env.get("timezone"), args),
+        .auxclog => return @import("console.zig").clog(io, env.get("timezone"), if (direct != null) self else argv[0], args),
         .readcons => return @import("console.zig").readcons(io, alloc, args, out),
         .adict => return @import("adict.zig").run(io, alloc, user, env, args),
         .dhcpleases => return @import("dhcpleases.zig").run(io, alloc, env.get("PLAN9"), env.get("timezone"), out),

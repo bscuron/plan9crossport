@@ -2,6 +2,8 @@ const std = @import("std");
 const Io = std.Io;
 const Alloc = std.mem.Allocator;
 const Str = []const u8;
+const utf = @import("utf.zig");
+const metadata = @import("metadata.zig");
 const Args = []const [:0]const u8;
 const windows = @import("builtin").os.tag == .windows;
 const Mode = if (windows) u32 else std.posix.termios;
@@ -99,44 +101,59 @@ pub fn readcons(io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
     try out.print("{s}\n", .{if (text.items.len == 0) default orelse "" else text.items});
     return 0;
 }
-fn append(io: Io, path: Str) !Io.File {
-    const file = try Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
-    errdefer file.close(io);
-    try io.vtable.fileSeekTo(io.userdata, file, try file.length(io));
+
+fn openFailure(io: Io, name: Str, path: Str, err: anyerror) void {
+    std.debug.print("{f}: can't open {f}: {s}\n", .{
+        utf.fmtString(name), utf.fmtString(path), metadata.errorText(metadata.pathError(io, path, err)),
+    });
+}
+
+fn openLog(io: Io, name: Str, path: Str) ?Io.File {
+    const file = Io.Dir.cwd().createFile(io, path, .{ .truncate = false }) catch |err| {
+        openFailure(io, name, path, err);
+        return null;
+    };
+    // auxclog also accepts unseekable logs such as pipes.
+    if (file.length(io)) |end| io.vtable.fileSeekTo(io.userdata, file, end) catch {} else |_| {}
     return file;
 }
-pub fn clog(io: Io, zone: ?Str, args: Args) !u8 {
+
+pub fn clog(io: Io, zone: ?Str, name: Str, args: Args) !u8 {
     if (args.len != 2) {
-        std.debug.print("usage: auxclog console logfile \n", .{});
+        std.debug.print("usage: {f} console logfile \n", .{utf.fmtString(name)});
         return 1;
     }
     const stdin = std.mem.eql(u8, args[0], "-");
-    const input = if (stdin) Io.File.stdin() else try Io.Dir.cwd().openFile(io, args[0], .{});
+    const input = if (stdin) Io.File.stdin() else Io.Dir.cwd().openFile(io, args[0], .{}) catch |err| {
+        openFailure(io, name, args[0], err);
+        return 1;
+    };
     defer if (!stdin) input.close(io);
-    var log = try append(io, args[1]);
-    defer log.close(io);
+    var log = openLog(io, name, args[1]);
+    defer if (log) |file| file.close(io);
     var buffer: [8192]u8 = undefined;
     var r = input.readerStreaming(io, &buffer);
     while (true) {
         const line = r.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
-            error.EndOfStream => break,
+            error.EndOfStream, error.ReadFailed => break,
             error.StreamTooLong => {
                 r.interface.toss(r.interface.bufferedLen());
                 continue;
             },
-            else => return err,
         };
         var stamp: [128]u8 = undefined;
         var d = Io.Writer.fixed(&stamp);
         try @import("calendar.zig").writeDate(io, zone, Io.Timestamp.now(io, .real).toSeconds(), &d);
-        var bytes: [8224]u8 = undefined;
-        const msg = try std.fmt.bufPrint(&bytes, "{s}: {s}\n", .{ stamp[0..19], std.mem.sliceTo(line[0 .. line.len - 1], 0) });
-        log.writeStreamingAll(io, msg) catch {
-            const reopened = try append(io, args[1]);
-            log.close(io);
-            log = reopened;
-            try log.writeStreamingAll(io, msg);
-        };
+        // lib9 %s may expand each malformed byte to a three-byte Runeerror.
+        var bytes: [buffer.len * 3 + 22]u8 = undefined;
+        const msg = try std.fmt.bufPrint(&bytes, "{s}: {f}\n", .{ stamp[0..19], utf.fmtString(line[0 .. line.len - 1]) });
+        // An initial open failure behaves like a failed write. Reopen
+        // once per complete record and ignore failure of the retry.
+        if (log) |file| {
+            if (file.writeStreamingAll(io, msg)) |_| continue else |_| file.close(io);
+        }
+        log = openLog(io, name, args[1]);
+        if (log) |file| file.writeStreamingAll(io, msg) catch {};
     }
     return 0;
 }
