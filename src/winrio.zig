@@ -756,6 +756,21 @@ const Manager = struct {
         m.hidden.deinit(m.a);
         _ = CloseHandle(m.job);
     }
+    fn noFocus(m: *Manager) void {
+        m.update(null);
+        // Windows may have activated another client automatically.
+        // Use rio's input window like client.c's nofocus sink, leaving
+        // an unrelated foreground application alone.
+        const sink = input_window orelse return;
+        if (GetForegroundWindow()) |h| {
+            if (h == sink) return;
+            if (h != m.host) {
+                const c = m.client(h) orelse return;
+                if (c.window() != h) return;
+            }
+        }
+        _ = SetForegroundWindow(sink);
+    }
     fn fallback(m: *Manager) void {
         var latest: u64 = 0;
         var previous: ?HWND = null;
@@ -764,7 +779,7 @@ const Manager = struct {
             previous = c.window() orelse continue;
             latest = c.activation;
         }
-        if (previous) |h| m.focus(h) else m.update(null);
+        if (previous) |h| m.focus(h) else m.noFocus();
     }
     fn shuffle(m: *Manager, lower: bool) void {
         // Win32 can activate a window without raising it. Keep rio's
@@ -814,6 +829,9 @@ const Manager = struct {
         m.last_focus[m.desktop] = m.current;
         for (m.clients.items) |*c| {
             if (c.visible(m.desktop) == c.visible(desktop)) continue;
+            // switch_to saves only the current client. Once unmapped,
+            // older clients leave the revert chain but keep their stack order.
+            if (c.visible(m.desktop) and c.hwnd != m.current) c.activation = 0;
             c.show(c.visible(desktop));
         }
         m.desktop = desktop;
@@ -824,7 +842,7 @@ const Manager = struct {
                 if (c.visible(desktop) and c.window() == h) return m.focus(h);
             }
         }
-        m.next();
+        m.noFocus();
     }
     fn tile(m: *Manager, host: HWND) void {
         tileClients(host, m.clients.items, m.desktop, m.areas.items);

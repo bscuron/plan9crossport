@@ -449,6 +449,27 @@ pub fn main(init: std.process.Init) !void {
         Sleep(50);
     } else return error.DeleteFailed;
     std.debug.print("delete passed\n", .{});
+    // Crossing desktops discarded the earlier activation of first.
+    // Closing second now returns focus to rio's input window.
+    const sink = try waitForWindow(manager_pid, wide("STATIC"));
+    try expectFocus(sink, "Delete after desktop round trip");
+
+    // If the saved client closes on the inactive desktop, switching
+    // back must leave its visible sibling inactive as well.
+    const away = try newClient(w, title, null);
+    Sleep(450);
+    try expectFocus(away, "client before desktop switch");
+    try send(w, 102);
+    try visible(first, away, 0);
+    if (PostMessageW(away, 0x10, 0, 0) == 0) return error.PostFailed;
+    for (0..100) |_| {
+        if (IsWindow(away) == 0) break;
+        Sleep(50);
+    } else return error.DeleteFailed;
+    try send(w, 101);
+    try visible(first, away, 1);
+    try expectFocus(sink, "saved client closed while away");
+    std.debug.print("desktop focus history passed\n", .{});
     const third = try newClient(w, title, null);
     Sleep(450);
     var pid: u32 = 0;
