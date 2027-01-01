@@ -393,12 +393,65 @@ pub fn filter(io: Io, gpa: Alloc, env: *const Env, user: Str, argv: []const [:0]
     }
     try data.writer.writeAll(raw);
     try data.writer.writeByte('\n');
-    const f = try Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .lock = .exclusive, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
-    defer f.close(io);
-    try io.vtable.fileSeekTo(io.userdata, f, try f.length(io));
-    try f.writeStreamingAll(io, data.written());
+    const root = env.get("PLAN9") orelse try std.fs.path.resolve(a, &.{ try std.process.executableDirPathAlloc(io, a), ".." });
+    var cache: @import("environment.zig").Cache = .{};
+    var log = @import("diagnostics.zig").Syslog{ .host = cache.sysname(env), .root = root };
+    defer log.deinit(io);
+    const reg: @import("format.zig").Registry = .{};
+    const unescape = @import("aliasmail.zig").unescapeSpecial;
+    const recipient = if (std.mem.findScalarLast(u8, args[0], '!')) |i| args[0][i + 1 ..] else args[0];
+    const local = unescape(try a.dupe(u8, recipient));
+    const sender = unescape(try a.dupe(u8, message.sender));
+    {
+        // send/filter.c always locks beside the default mailbox, even
+        // when a rule chooses a destination in a different directory.
+        const lockpath = try std.fs.path.join(a, &.{ std.fs.path.dirname(args[1]) orelse "", "L.mbox" });
+        const lock: ?Io.File = @import("upasdeliver.zig").lockMailbox(io, lockpath) catch |err| fallback: {
+            if (err == error.Canceled) return err;
+            if (err == error.LockTimeout) {
+                std.debug.print("can't lock mail file {s}\n", .{args[1]});
+                return 1;
+            }
+            log.syslog(io, &reg, false, "mail", "lock error: %s: %s", &.{ .{ .str = lockpath }, .{ .str = @import("metadata.zig").errorText(err) } });
+            break :fallback null;
+        };
+        defer if (lock) |f| f.close(io);
+        const f = openMailbox(io, path) catch |err| fallback: {
+            if (err == error.Canceled) return err;
+            const tmp = try std.mem.concat(a, u8, &.{ path, ".tmp" });
+            const file = openMailbox(io, tmp) catch |why| {
+                if (why == error.Canceled) return why;
+                std.debug.print("can't open mail file {s}\n", .{path});
+                return 1;
+            };
+            log.syslog(io, &reg, false, "mail", "error: used %s", &.{.{ .str = tmp }});
+            break :fallback file;
+        };
+        defer f.close(io);
+        appendMailbox(io, f, data.written()) catch |err| {
+            if (err == error.Canceled) return err;
+            std.debug.print("can't write mail file {s}\n", .{path});
+            return 1;
+        };
+    }
+    log.syslog(io, &reg, false, "mail", "delivered %s From %.256s %.256s %d", &.{
+        .{ .str = local }, .{ .str = sender }, .{ .str = date }, .{ .int = @intCast(message.raw.len) },
+    });
     return 0;
 }
+
+fn openMailbox(io: Io, path: Str) !Io.File {
+    return Io.Dir.cwd().createFile(io, path, .{
+        .truncate = false,
+        .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o662),
+    });
+}
+
+fn appendMailbox(io: Io, file: Io.File, bytes: Str) !void {
+    try io.vtable.fileSeekTo(io.userdata, file, try file.length(io));
+    try file.writeStreamingAll(io, bytes);
+}
+
 test "sender and header matches precede body rules in the delivery filter" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

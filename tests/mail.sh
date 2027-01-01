@@ -311,23 +311,40 @@ test -s "$tmp/faces.png"
     printf 'one\ntwo@example.invalid\nlocal!self\nlocal!other!user\n' >"$tmp/expected"
     cmp "$tmp/expected" "$tmp/got"
 )
-"$nine" upas/filter -h user "$tmp/default" '^Subject:' "$tmp/headers" < "$tmp/msg/rawunix"
-"$nine" upas/filter -b user "$tmp/default" 'One=20message' "$tmp/headers" < "$tmp/msg/rawunix"
-test "$(grep -c '^From local' "$tmp/headers")" = 2
-test ! -f "$tmp/default"
-printf 'From first Mon remote from outer\n>From user Tue remote from inner\nFrom next Wed\nFrom unfinished' |
-    "$nine" upas/filter -- user "$tmp/default" '^inner!(.*)$' "$tmp/route-\\1"
-printf 'From inner!user Tue\nFrom: inner!user\n From next Wed\nFrom unfinished\n' | cmp - "$tmp/route-user"
-printf 'From: other\n\nBody\n' |
-    upasname=local!owner "$nine" upas/filter user "$tmp/default" '^owner$' "$tmp/owner"
-grep -q '^From owner ' "$tmp/owner"
-test ! -f "$tmp/default"
-mkdir -p "$tmp/filter/mail/lib"
-printf 'outer,inner\n' >"$tmp/filter/mail/lib/equivlist"
-printf 'From user@example.invalid Fri\nFrom: outer!inner!friend\n\nouter!body\n' |
-    PLAN9="$tmp/filter" "$nine" upas/filter -h user "$tmp/default" '^From: friend$' "$tmp/equiv"
-printf 'From user@example.invalid Fri\nFrom: friend\n\nouter!body\n\n' | cmp - "$tmp/equiv"
-test ! -f "$tmp/default"
+(
+    export PLAN9="$tmp/filter"
+    mkdir -p "$PLAN9/log" "$PLAN9/mail/lib"
+    : >"$PLAN9/log/mail"
+    "$nine" upas/filter -h user "$tmp/default" '^Subject:' "$tmp/headers" < "$tmp/msg/rawunix"
+    "$nine" upas/filter -b user "$tmp/default" 'One=20message' "$tmp/headers" < "$tmp/msg/rawunix"
+    test "$(grep -c '^From local' "$tmp/headers")" = 2
+    test ! -f "$tmp/default"
+    printf 'From first Mon remote from outer\n>From user Tue remote from inner\nFrom next Wed\nFrom unfinished' |
+        "$nine" upas/filter -- user "$tmp/default" '^inner!(.*)$' "$tmp/route-\\1"
+    printf 'From inner!user Tue\nFrom: inner!user\n From next Wed\nFrom unfinished\n' | cmp - "$tmp/route-user"
+    printf 'From: other\n\nBody\n' |
+        upasname=local!owner "$nine" upas/filter user "$tmp/default" '^owner$' "$tmp/owner"
+    grep -q '^From owner ' "$tmp/owner"
+    test ! -f "$tmp/default"
+    printf 'outer,inner\n' >"$tmp/filter/mail/lib/equivlist"
+    printf 'From user@example.invalid Fri\nFrom: outer!inner!friend\n\nouter!body\n' |
+        "$nine" upas/filter -h user "$tmp/default" '^From: friend$' "$tmp/equiv"
+    printf 'From user@example.invalid Fri\nFrom: friend\n\nouter!body\n\n' | cmp - "$tmp/equiv"
+    test ! -f "$tmp/default"
+    # Redirecting a message still locks the default mailbox directory.
+    mkdir -p "$tmp/normal" "$tmp/route/folder"
+    printf 'From sender@example.invalid Wed\nSubject: hello\n\nbody\n' >"$tmp/input"
+    printf 'older\n' >"$tmp/route/folder.tmp"
+    "$nine" upas/filter host!reader "$tmp/normal/main" '^sender' "$tmp/route/folder" <"$tmp/input"
+    test -f "$tmp/normal/L.mbox"n    test ! -f "$tmp/route/L.mbox"
+    test ! -f "$tmp/normal/main"
+    printf 'older\nFrom sender@example.invalid Wed\nFrom: sender@example.invalid\nSubject: hello\n\nbody\n\n' |
+        cmp - "$tmp/route/folder.tmp"
+    grep -F "error: used $tmp/route/folder.tmp" "$PLAN9/log/mail" >/dev/null
+    grep -q ' delivered reader From sender@example.invalid Wed 21$' "$PLAN9/log/mail"
+    if "$nine" upas/filter reader "$tmp/normal/main" '^sender' "$tmp/absent/box" <"$tmp/input" 2>"$tmp/trace"; then exit 1; fi
+    printf "can't open mail file %s\\n" "$tmp/absent/box" | cmp - "$tmp/trace"
+)
 printf '\000\001\002' >"$tmp/bytes"
 printf 'A café\n' | "$nine" upas/marshal -o "$tmp/draft" -s 'Offline' -C cc@example.invalid -t application/octet-stream -a "$tmp/bytes" recipient@example.invalid
 grep -q '^Subject: Offline$' "$tmp/draft"
