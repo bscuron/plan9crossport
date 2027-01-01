@@ -74,12 +74,25 @@ pub const Screen = struct {
         }
         l.refresh = refresh;
     }
+    fn refreshVisible(s: *Screen, l: *Layer, area: R, above: []const *Layer) void {
+        s.visitVisible(l, area, above, l.refresh orelse return);
+    }
+    /// Direct writes to the screen affect visible pixels, including the
+    /// foreground windows, but never the saved portions hidden behind them.
+    pub fn capture(s: *Screen) void {
+        s.visitVisible(null, s.image.r, s.layers.items, .{});
+        for (s.layers.items, 0..) |l, i| {
+            s.visitVisible(l, l.screenr, s.layers.items[i + 1 ..], .{});
+        }
+    }
     // Split into horizontal bands at obscuring edges. In each band, skip
     // covered runs and visit the remaining spans once, without allocation.
-    fn refreshVisible(s: *Screen, l: *Layer, area: R, above: []const *Layer) void {
-        const refresh = l.refresh orelse return;
+    fn visitVisible(s: *Screen, layer: ?*Layer, area: R, above: []const *Layer, refresh: Refresh) void {
         var r = area;
-        if (!draw.rectclip(&r, l.screenr) or !draw.rectclip(&r, s.image.r) or !draw.rectclip(&r, s.image.clipr)) return;
+        if (layer) |l| {
+            if (!draw.rectclip(&r, l.screenr)) return;
+        }
+        if (!draw.rectclip(&r, s.image.r) or !draw.rectclip(&r, s.image.clipr)) return;
         var y = r.min.y;
         while (y < r.max.y) {
             var bottom = r.max.y;
@@ -101,11 +114,16 @@ pub const Screen = struct {
                     x = skip;
                     continue;
                 }
-                const logical = draw.rectsubpt(draw.Rect(x, y, right, bottom), l.delta());
-                if (refresh.call) |redraw| {
-                    redraw(l, logical, refresh.context);
+                const run = draw.Rect(x, y, right, bottom);
+                if (layer) |l| {
+                    const logical = draw.rectsubpt(run, l.delta());
+                    if (refresh.call) |redraw| {
+                        redraw(l, logical, refresh.context);
+                    } else {
+                        copy(l.image, logical, s.image, run.min);
+                    }
                 } else {
-                    copy(l.image, logical, s.image, draw.Pt(x, y));
+                    copy(s.background, run, s.image, run.min);
                 }
                 x = right;
             }
@@ -347,4 +365,24 @@ test "unbacked windows keep exposed pixels until redrawn at their logical origin
     lower.image.put(draw.Pt(-1, -1), 73);
     screen.update(lower, lower.image.r);
     try std.testing.expectEqual(73, image.pixel(p));
+}
+
+test "capture routes screen writes to visible layers without modifying obscured pixels" {
+    const a = std.testing.allocator;
+    var im = try Image.init(a, draw.Rect(0, 0, 8, 8), draw.GREY8);
+    defer im.deinit();
+    var s = try Screen.init(a, im);
+    defer s.deinit();
+    const rear = try s.create(draw.Rect(1, 1, 7, 7), 0x111111ff);
+    const front = try s.create(draw.Rect(3, 3, 8, 8), 0x222222ff);
+    _ = try s.origin(front, draw.Pt(-4, -2), draw.Pt(3, 3));
+    im.fill(0x666666ff);
+    s.capture();
+    try std.testing.expectEqual(0x66, front.image.pixel(draw.Pt(-3, -1)));
+    try std.testing.expectEqual(0x11, rear.image.pixel(draw.Pt(4, 4)));
+    try std.testing.expectEqual(0x66, rear.image.pixel(draw.Pt(2, 4)));
+    try std.testing.expectEqual(0, s.background.pixel(draw.Pt(2, 4)));
+    try std.testing.expectEqual(0x66, s.background.pixel(draw.Pt(0, 4)));
+    s.toRear(front);
+    try std.testing.expectEqual(0x11, im.pixel(draw.Pt(4, 4)));
 }
