@@ -12,6 +12,15 @@ reference = r"""
 void threadmain(int argc, char **argv){
     VtConn *z = vtconn(0,1);
     Packet *p;
+    if(argc>1){
+        if(argc>2)
+            z->uid = vtstrdup(argv[2]);
+        if(vtconnect(z)<0 || vtping(z)<0 || vtsync(z)<0)
+            threadexitsall("client");
+        fprint(2, "%s", z->sid);
+        vtgoodbye(z);
+        threadexitsall(nil);
+    }
     if(vtversion(z)<0 || vtsrvhello(z)<0)
         threadexitsall("handshake");
     if((p=vtrecv(z))==nil || vtsend(z,p)<0)
@@ -29,6 +38,16 @@ pub fn main(init: std.process.Init) !void {
     var in = std.Io.File.stdin().readerStreaming(init.io,&rb);
     var out = std.Io.File.stdout().writerStreaming(init.io,&wb);
     var conn = vt.vtconn(&in.interface,&out.interface);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len>1) {
+        if (args.len>2) try conn.setUid(args[2]);
+        try vt.vtconnect(&conn,init.gpa);
+        try vt.vtping(&conn,init.gpa);
+        try vt.vtsync(&conn,init.gpa);
+        try std.Io.File.stderr().writeStreamingAll(init.io,conn.sid[0..conn.sid_len]);
+        vt.vtgoodbye(&conn,init.gpa);
+        return;
+    }
     try vt.vtversion(&conn);
     try vt.vtsrvhello(&conn,init.gpa);
     var data = try vt.vtrecv(&conn,init.gpa,1024*1024);
@@ -79,4 +98,24 @@ with tempfile.TemporaryDirectory() as name:
             results.append((result.returncode == 0, result.stdout))
         assert results[0][0] == (i in (0, 1, 2, 3, 4, 7)), i
         assert results[0] == results[1], (i, [(ok, len(out), out[:64]) for ok, out in results])
-    print("Venti packet and handshake fixtures match")
+    for version in (b"02", b"04"):
+        for uid, reply, ok in [
+            (None, b"\x05\0\0\x03sid\x03\x04", True),
+            ("", b"\x05\0\0\x03sid\0\0", True),
+            ("tester", b"\x05\0\0\x03sid\0\0", True),
+            ("tester", b"\x01\0\0\x04oops", False),
+            (None, b"\x05\0\0\x03sid\0", False),
+            (None, b"\x03\0", False),
+        ]:
+            data = b"venti-" + version + b"-fixture\n"
+            data += b"".join(frame(version, msg) for msg in (reply, b"\x03\0", b"\x11\0"))
+            args = ["client"] + ([] if uid is None else [uid])
+            results = []
+            for exe in ("check", "probe"):
+                result = sp.run([tmp / exe, *args], cwd=tmp, input=data, capture_output=True, timeout=5)
+                assert result.returncode >= 0 and (result.returncode == 0) == ok, (exe, reply, result.stderr)
+                if ok:
+                    assert result.stderr == b"sid", (exe, result.stderr)
+                results.append(result.stdout)
+            assert results[0] == results[1], (args, results)
+    print("Venti packet and client/server handshake fixtures match")

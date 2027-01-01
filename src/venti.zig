@@ -509,11 +509,37 @@ pub const VtConn = struct {
     version: Version = .v04,
     uid: [1024]u8 = undefined,
     uid_len: usize = 0,
+    uid_set: bool = false,
+    sid: [1024]u8 = undefined,
+    sid_len: usize = 0,
+    reason: [1024]u8 = undefined,
+    reason_len: usize = 0,
     debug: bool = false,
+
+    pub fn setUid(z: *VtConn, uid: ?Str) !void {
+        const name = mem.sliceTo(uid orelse "", 0);
+        if (name.len > z.uid.len) return error.StringTooLong;
+        @memmove(z.uid[0..name.len], name);
+        z.uid_len = name.len;
+        z.uid_set = uid != null;
+    }
 };
 
 pub fn vtconn(in: *Io.Reader, out: *Io.Writer) VtConn {
     return .{ .in = in, .out = out };
+}
+
+/// Detach from the borrowed transport while retaining the local identity.
+pub fn vthangup(z: *VtConn) void {
+    z.state = .closed;
+}
+
+pub fn vtreconn(z: *VtConn, in: *Io.Reader, out: *Io.Writer) void {
+    z.in = in;
+    z.out = out;
+    z.state = .alloc;
+    z.reason_len = 0;
+    z.sid_len = 0;
 }
 
 pub fn vtversion(z: *VtConn) !void {
@@ -559,11 +585,87 @@ pub fn vtsrvhello(z: *VtConn, a: Alloc) !void {
     if (z.debug) std.debug.print("venti: request {d} tag {d}, {d} bytes\n", .{ @backingInt(call.msgtype), call.tag, n - 2 });
     if (call.msgtype != .Thello or call.tag != 0) return error.InvalidHello;
     if (!mem.eql(u8, call.version.?, if (z.version == .v02) "02" else "04")) return error.InvalidVersion;
-    z.uid_len = call.uid.?.len;
-    @memcpy(z.uid[0..z.uid_len], call.uid.?);
+    try z.setUid(call.uid);
     var reply = try vtfcallpack(a, &.{ .msgtype = .Rhello, .sid = "anonymous" });
     defer reply.deinit();
     try vtsend(z, &reply);
+}
+
+/// Single-outstanding RPCs always receive the first free tag (zero).
+/// Replace the header rather than writing into shared packet fragments.
+pub fn vtrpc(z: *VtConn, a: Alloc, p: *Packet, max_reply: usize) !Packet {
+    defer p.trim(0, 0) catch unreachable;
+    var scratch: [2]u8 = undefined;
+    const header = try p.peek(0, &scratch);
+    if (header.ptr == &scratch) return error.SplitHeader;
+    if (header[1] != 0) {
+        const kind = header[0];
+        try p.trim(2, p.len - 2);
+        try p.prefix(&.{ kind, 0 });
+    }
+    try vtsend(z, p);
+    while (true) {
+        var response = try vtrecv(z, a, max_reply);
+        if (response.len < 2) {
+            response.deinit();
+            continue;
+        }
+        errdefer response.deinit();
+        const reply = try response.peek(0, &scratch);
+        if (reply[1] != 0) return error.InvalidTag;
+        return response;
+    }
+}
+
+fn fcallrpc(z: *VtConn, a: Alloc, request: VtFcall, limit: usize) !VtFcall {
+    var tx = try vtfcallpack(a, &request);
+    defer tx.deinit();
+    // Always allow room for a maximum-length Rerror.
+    var rx = try vtrpc(z, a, &tx, @max(limit, 2 + 2 + 1024));
+    defer rx.deinit();
+    var reply = try vtfcallunpack(&rx);
+    errdefer vtfcallclear(&reply);
+    if (reply.msgtype == .Rerror) {
+        const reason = reply.@"error".?;
+        @memcpy(z.reason[0..reason.len], reason);
+        z.reason_len = reason.len;
+        return error.Remote;
+    }
+    if (@backingInt(reply.msgtype) != @backingInt(request.msgtype) + 1) return error.InvalidReply;
+    return reply;
+}
+
+pub fn vthello(z: *VtConn, a: Alloc) !void {
+    var reply = try fcallrpc(z, a, .{
+        .msgtype = .Thello,
+        .version = if (z.version == .v02) "02" else "04",
+        .uid = if (z.uid_set) z.uid[0..z.uid_len] else "anonymous",
+    }, 2 + 2 + 1024 + 2);
+    defer vtfcallclear(&reply);
+    const sid = reply.sid.?;
+    @memcpy(z.sid[0..sid.len], sid);
+    z.sid_len = sid.len;
+}
+
+pub fn vtconnect(z: *VtConn, a: Alloc) !void {
+    try vtversion(z);
+    try vthello(z, a);
+}
+
+pub fn vtping(z: *VtConn, a: Alloc) !void {
+    var reply = try fcallrpc(z, a, .{ .msgtype = .Tping }, 2);
+    vtfcallclear(&reply);
+}
+
+pub fn vtsync(z: *VtConn, a: Alloc) !void {
+    var reply = try fcallrpc(z, a, .{ .msgtype = .Tsync }, 2);
+    vtfcallclear(&reply);
+}
+
+/// Venti has no Rgoodbye. A peer closing its stream is the expected reply.
+pub fn vtgoodbye(z: *VtConn, a: Alloc) void {
+    var reply = fcallrpc(z, a, .{ .msgtype = .Tgoodbye }, 2) catch return;
+    vtfcallclear(&reply);
 }
 
 /// One outstanding request per connection. Reads fill a caller-supplied
@@ -589,7 +691,8 @@ pub const Client = struct {
         const len = try c.in.takeInt(u16, .big);
         if (len != n - 4) return error.InvalidHello;
         try c.in.discardAll(len);
-        if (try c.in.takeInt(u16, .big) != 0) return error.UnsupportedEncoding;
+        // vthello accepts the server selection bytes without interpreting them.
+        try c.in.discardAll(2);
     }
     fn start(c: *Client, kind: u8, n: usize) !void {
         if (c.debug) std.debug.print("venti: send {d} tag {d}, {d} bytes\n", .{ kind, c.tag, n });
@@ -1290,4 +1393,50 @@ test "Venti transport discards oversize 02 sends and incomplete 04 receives" {
     try vtversion(&conn);
     try t.expectError(error.EndOfStream, vtrecv(&conn, t.allocator, 65537));
     try t.expect(conn.state == .closed);
+}
+
+test "Venti client reconnect preserves user and clears remote errors" {
+    const t = std.testing;
+    var first = Io.Reader.fixed("venti-02\n\x00\x08\x01\x00\x00\x04oops");
+    var second = Io.Reader.fixed("venti-04\n\x00\x00\x00\x09\x05\x00\x00\x03sid\x03\x04");
+    var bytes: [256]u8 = undefined;
+    var out = Io.Writer.fixed(&bytes);
+    var conn = vtconn(&first, &out);
+    try conn.setUid("user");
+    try t.expectError(error.Remote, vtconnect(&conn, t.allocator));
+    try t.expectEqualStrings("oops", conn.reason[0..conn.reason_len]);
+    vthangup(&conn);
+    try t.expectError(error.NotConnected, vtping(&conn, t.allocator));
+    vtreconn(&conn, &second, &out);
+    try vtconnect(&conn, t.allocator);
+    try t.expectEqual(0, conn.reason_len);
+    try t.expectEqualStrings("sid", conn.sid[0..conn.sid_len]);
+    try t.expect(mem.endsWith(u8, out.buffered(), "\x00\x00\x00\x0f\x04\x00\x00\x0204\x00\x04user\x00\x00\x00"));
+    vtgoodbye(&conn, t.allocator);
+    try t.expect(conn.state == .closed);
+}
+
+test "Venti client rewrites only its own request tag and skips short replies" {
+    const t = std.testing;
+    var in = Io.Reader.fixed("venti-02\n\x00\x01x\x00\x02\x03\x00\x00\x02\x03\x01");
+    var bytes: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&bytes);
+    var conn = vtconn(&in, &out);
+    try vtversion(&conn);
+    var request = try vtfcallpack(t.allocator, &.{ .msgtype = .Tping, .tag = 32 });
+    defer request.deinit();
+    var copy = try request.dup(0, 2);
+    defer copy.deinit();
+    var result = try vtrpc(&conn, t.allocator, &request, 2);
+    defer result.deinit();
+    try t.expectEqual(0, request.len);
+    try t.expectEqual(2, result.len);
+    var buf: [2]u8 = undefined;
+    try t.expectEqualStrings("\x02\x20", try copy.peek(0, &buf));
+    try t.expect(mem.endsWith(u8, out.buffered(), "\x00\x02\x02\x00"));
+    try t.expectError(error.InvalidTag, vtping(&conn, t.allocator));
+    try request.append("\x02");
+    try request.append("\x00");
+    try t.expectError(error.SplitHeader, vtrpc(&conn, t.allocator, &request, 2));
+    try t.expectEqual(0, request.len);
 }
