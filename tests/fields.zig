@@ -549,3 +549,49 @@ test "lib9 buffered file boundaries, cumulative counts and fprint" {
         try t.expectEqualStrings(a[0..try original.readPositionalAll(t.io, &a, 0)], b[0..try port.readPositionalAll(t.io, &b, 0)]);
     }
 }
+
+extern fn fmtstrinit(*anyopaque) c_int;
+extern fn fmtstrflush(*anyopaque) [*:0]u8;
+extern fn runefmtstrinit(*anyopaque) c_int;
+extern fn runefmtstrflush(*anyopaque) [*:0]u32;
+extern fn fmtrune(*anyopaque, c_int) c_int;
+
+test "lib9 reusable byte and rune strings grow and rewind after each flush" {
+    const fmt = p9.format;
+    var cf: [512]u8 align(16) = undefined;
+    var cr: [512]u8 align(16) = undefined;
+    try t.expectEqual(0, fmtstrinit(&cf));
+    defer std.c.free(fmtstrflush(&cf));
+    try t.expectEqual(0, runefmtstrinit(&cr));
+    defer std.c.free(runefmtstrflush(&cr));
+    var f = try fmt.fmtstrinit(t.allocator);
+    defer f.deinit();
+    var r = try fmt.runefmtstrinit(t.allocator);
+    defer r.deinit();
+    quotefmtinstall();
+    for ([_]usize{ 0, 1, 3, 8, 12, 100, 1, 0 }) |n| {
+        for (0..n) |_| {
+            const pattern = "%8q";
+            for ([_]*[512]u8{ &cf, &cr }) |c| {
+                try t.expectEqual(0, fmtprint(c, pattern, "a λ".ptr));
+                try t.expectEqual(0, fmtrune(c, '🐈'));
+            }
+            for ([_]*std.Io.Writer{ &f.writer, &r.out }) |w| {
+                try fmt.fmtvprint(w, pattern, &.{.{ .str = "a λ" }});
+                try fmt.fmtrune(w, '🐈');
+            }
+        }
+        try t.expectEqualStrings(std.mem.span(fmtstrflush(&cf)), try fmt.fmtstrflush(&f));
+        try t.expectEqualSlices(u32, std.mem.span(runefmtstrflush(&cr)), try fmt.runefmtstrflush(&r));
+    }
+}
+
+test "lib9 rune destinations preserve numeric rune values directly" {
+    for ([_]c_int{ 0, 0xd800, 0x110000, -1 }) |r| {
+        var a: [4]u32 = @splat(0xcc);
+        var b = a;
+        const n = runesnprint(&a, a.len, "%C!", r);
+        try t.expectEqual(@as(usize, @intCast(n)), try p9.format.runesnprint(&b, "%C!", &.{.{ .int = r }}));
+        try t.expectEqualSlices(u32, &a, &b);
+    }
+}

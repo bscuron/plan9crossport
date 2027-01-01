@@ -197,7 +197,7 @@ pub const Registry = struct {
     }
 
     pub fn print(reg: *const Registry, out: *Writer, format: Str, args: []const Arg) !void {
-        try render(out, format, args, null, reg);
+        try render(out, format, args, reg);
     }
 
     pub fn printRunes(reg: *const Registry, buf: []u32, format: Str, args: []const Arg) !usize {
@@ -212,10 +212,11 @@ fn badVerb(out: *Writer, rune: u21) !void {
 }
 
 pub fn fmtprint(out: *Writer, format: Str, values: []const Arg) !void {
-    return render(out, format, values, null, null);
+    return render(out, format, values, null);
 }
 
-fn render(out: *Writer, format: Str, values: []const Arg, runes: ?*RuneWriter, reg: ?*const Registry) !void {
+fn render(out: *Writer, format: Str, values: []const Arg, reg: ?*const Registry) !void {
+    const runes = RuneWriter.fromWriter(out);
     var args = values;
     var fmt = std.mem.sliceTo(format, 0);
     while (std.mem.cutScalar(u8, fmt, '%')) |parts| {
@@ -276,8 +277,7 @@ fn render(out: *Writer, format: Str, values: []const Arg, runes: ?*RuneWriter, r
                 if (!s.field.left) try out.splatByteAll(' ', pad);
                 if (emit) {
                     if (s.verb == 'C') {
-                        var buf: [utf.UTFmax]u8 = undefined;
-                        try out.writeAll(buf[0..utf.runetochar(&buf, value)]);
+                        try fmtrune(out, value);
                     } else {
                         const c: u8 = @truncate(value);
                         if (c < 128) try out.writeByte(c) else try utf.writeFmtString(out, &.{c});
@@ -383,10 +383,28 @@ test "bounded and allocated formats include 9P modes and tags" {
 
 /// The format is UTF-8 in both families of lib9 printers. Rune destinations
 /// count output slots and quote padding in runes, including embedded NULs.
-const RuneWriter = struct {
+pub const RuneWriter = struct {
+    pub fn deinit(self: *RuneWriter) void {
+        if (self.allocator) |a| self.list.deinit(a);
+        self.* = undefined;
+    }
+
     out: Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
     list: std.ArrayList(u32),
     allocator: ?std.mem.Allocator = null,
+
+    fn fromWriter(out: *Writer) ?*RuneWriter {
+        return if (out.vtable.drain == drain) @fieldParentPtr("out", out) else null;
+    }
+
+    fn append(self: *RuneWriter, value: u32) Writer.Error!void {
+        if (self.allocator) |a| {
+            self.list.append(a, value) catch return error.WriteFailed;
+        } else {
+            if (self.remaining() == 0) return error.WriteFailed;
+            self.list.appendAssumeCapacity(value);
+        }
+    }
 
     fn remaining(self: *const RuneWriter) usize {
         return if (self.allocator == null) self.list.capacity - self.list.items.len else std.math.maxInt(usize);
@@ -400,12 +418,7 @@ const RuneWriter = struct {
             for (0..if (i + 1 == data.len) splat else 1) |_| {
                 var input = bytes;
                 while (utf.decode(input)) |r| {
-                    if (self.allocator) |a| {
-                        self.list.append(a, r.value) catch return error.WriteFailed;
-                    } else {
-                        if (self.remaining() == 0) return error.WriteFailed;
-                        self.list.appendAssumeCapacity(r.value);
-                    }
+                    try self.append(r.value);
                     input = input[r.width..];
                 }
                 n += bytes.len;
@@ -415,6 +428,40 @@ const RuneWriter = struct {
     }
 };
 
+pub const fmtvprint = fmtprint;
+
+pub fn fmtrune(out: *Writer, rune: u32) !void {
+    if (RuneWriter.fromWriter(out)) |rw| return rw.append(rune);
+    var buf: [utf.UTFmax]u8 = undefined;
+    try out.writeAll(buf[0..utf.runetochar(&buf, rune)]);
+}
+
+pub fn fmtstrinit(a: std.mem.Allocator) !Writer.Allocating {
+    return .initCapacity(a, 32);
+}
+
+/// The terminated result borrows the formatter's storage until the next write.
+pub fn fmtstrflush(f: *Writer.Allocating) ![:0]u8 {
+    try f.ensureUnusedCapacity(1);
+    const n = f.writer.end;
+    f.writer.buffer[n] = 0;
+    f.clearRetainingCapacity();
+    return f.writer.buffer[0..n :0];
+}
+
+pub fn runefmtstrinit(a: std.mem.Allocator) !RuneWriter {
+    return .{ .allocator = a, .list = try .initCapacity(a, 32) };
+}
+
+/// Like fmtstrflush, rewind the destination without freeing its storage.
+pub fn runefmtstrflush(f: *RuneWriter) ![:0]u32 {
+    const a = f.allocator orelse return error.InvalidArgument;
+    try f.list.append(a, 0);
+    const result = f.list.items[0 .. f.list.items.len - 1 :0];
+    f.list.items.len = 0;
+    return result;
+}
+
 pub fn runesnprint(buf: []u32, format: Str, args: []const Arg) !usize {
     return runesBounded(buf, format, args, null);
 }
@@ -422,7 +469,7 @@ pub fn runesnprint(buf: []u32, format: Str, args: []const Arg) !usize {
 fn runesBounded(buf: []u32, format: Str, args: []const Arg, reg: ?*const Registry) !usize {
     if (buf.len == 0) return error.ShortBuffer;
     var rw = RuneWriter{ .list = .initBuffer(buf[0 .. buf.len - 1]) };
-    render(&rw.out, format, args, &rw, reg) catch |err| switch (err) {
+    render(&rw.out, format, args, reg) catch |err| switch (err) {
         error.WriteFailed => {},
         else => return err,
     };
@@ -441,7 +488,7 @@ pub const runevseprint = runeseprint;
 pub fn runesmprint(a: std.mem.Allocator, format: Str, args: []const Arg) ![:0]u32 {
     var rw = RuneWriter{ .list = .empty, .allocator = a };
     defer rw.list.deinit(a);
-    render(&rw.out, format, args, &rw, null) catch |err| switch (err) {
+    render(&rw.out, format, args, null) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
         else => return err,
     };
