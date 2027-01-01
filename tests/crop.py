@@ -91,3 +91,27 @@ for channel, depth in (("k1", 1), ("k2", 2), ("k4", 4), ("k8", 8),
         data = header.encode() + bytes(range(1, stride * 3 + 1))
         for tx in (0, -6, 20):
             check(data, "-i0", "-b", 10, 20, 30, "-t", tx, 0)
+
+if os.name == "posix":
+    import resource
+    import signal
+    import tempfile
+
+    def limited(cmd, limit):
+        def restrict_output():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
+        with tempfile.TemporaryFile() as dest:
+            p = subprocess.run([*cmd, "-i0"], input=raw, stdout=dest,
+                               stderr=subprocess.PIPE, timeout=10,
+                               preexec_fn=restrict_output)
+            dest.seek(0)
+            return (p.returncode, dest.read(),
+                    p.stderr.removeprefix(os.fsencode(cmd[-1]) + b": "))
+
+    for limit in (0, 1, 70, 71, 72, 95, 100):
+        expected = limited((reference,), limit)
+        for cmd in ((nine, "crop"), (nine.with_name("crop"),)):
+            actual = limited(cmd, limit)
+            assert expected == actual, (cmd, limit, expected, actual)

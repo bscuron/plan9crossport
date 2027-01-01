@@ -98,6 +98,21 @@ pub fn run(io: Io, a: std.mem.Allocator, name: []const u8, argv: Args, out: *Io.
                 "\twhere rgb is a color red green blue\n", .{});
             return 1;
         },
+        error.WriteFailed => {
+            // writememimage checks the 71-byte header, but ignores failures
+            // writing subsequent compressed blocks.
+            if (out.vtable.drain != Io.File.Writer.drain) return err;
+            const file: *Io.File.Writer = @alignCast(@fieldParentPtr("interface", out));
+            out.end = 0;
+            if (file.pos >= 71) return 0;
+            const reason = switch (@as(anyerror, file.err orelse return err)) {
+                error.NotOpenForWriting => "Bad file descriptor",
+                error.FileTooBig => "File too large",
+                else => |cause| metadata.errorText(cause),
+            };
+            std.debug.print("{s}: write error on output: {s}\n", .{ name, reason });
+            return 1;
+        },
         else => return err,
     };
 }
@@ -189,6 +204,7 @@ fn execute(io: Io, a: std.mem.Allocator, name: []const u8, argv: Args, out: *Io.
         }
     }
     try writeTranslated(dest, translated, delta.x, padding, out);
+    try out.flush();
     return 0;
 }
 
