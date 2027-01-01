@@ -123,9 +123,15 @@ const Context = struct {
                     var offset = consumed -| 1;
                     if (directives) try trace.emit(c.out, offset);
                     const change = trace.locate(&offset);
-                    const active = body[@min(drawing.part_offset, body.len)..];
-                    const origin = if (change) |event| event.origin else mapping.Origin{ .file = name, .first = c.macros.source.?.line, .input = active };
-                    offset = @min(offset + @as(usize, @intFromBool(consumed > 0)), origin.input.len);
+                    const pushed = drawing.pushed_offset != null and (change == null or change.?.origin.resume_at == null);
+                    const active = if (pushed) body else body[@min(drawing.part_offset, body.len)..];
+                    const origin = if (pushed)
+                        mapping.Origin{ .file = name, .first = first, .input = active }
+                    else if (change) |event|
+                        event.origin
+                    else
+                        mapping.Origin{ .file = name, .first = c.macros.source.?.line, .input = active };
+                    offset = @min(if (pushed) drawing.pushed_offset.? else offset + @as(usize, @intFromBool(consumed > 0)), origin.input.len);
                     const prefix = origin.input[0..offset];
                     const at = origin.first + std.mem.countScalar(u8, prefix, '\n');
                     const tail = if (origin.resume_at != null) origin.input[offset..] else active[@min(offset, active.len)..];
@@ -134,14 +140,14 @@ const Context = struct {
                     if (origin.resume_at) |pos| c.history.add(active[0..@min(active.len, pos)]);
                     if (tail.len == 0 and change != null and change.?.thru != null) {
                         c.history = trace.thruHistory(change.?.thru.?, expanded, consumed);
-                    } else if (change != null and change.?.replacement_end != null) {
+                    } else if (pushed or (change != null and change.?.replacement_end != null)) {
                         // The scanner remembers both a macro invocation and
                         // its replacement. A thru row contributes just the
                         // expanded template. Recovery still uses the file.
                         const newline = consumed > 0 and expanded[consumed - 1] == '\n';
                         const end_of_line = consumed - @as(usize, @intFromBool(newline));
                         const physical = std.mem.trimEnd(u8, prefix, "\n");
-                        if (std.mem.findScalarLast(u8, physical, '\n')) |i| c.history.add(prefix[0 .. i + 1]);
+                        if (pushed) c.history.add("\n") else if (std.mem.findScalarLast(u8, physical, '\n')) |i| c.history.add(prefix[0 .. i + 1]);
                         c.history.add(try trace.context(c.a, expanded, end_of_line));
                         if (newline and !pushed_newline) c.history.add("\n");
                     } else c.history.add(prefix[0..prefix.len -| @as(usize, @intFromBool(pushed_newline))]);
@@ -180,6 +186,13 @@ const Context = struct {
             expanded = drawing.expanded;
             c.previous = drawing.previous;
             if (directives) try trace.emit(c.out, expanded.len);
+            if (drawing.copied_warning) |warning| {
+                c.history.add("\n");
+                c.history.add(warning.context);
+                if (!warning.newline) c.history.add("\n");
+                try c.report(warning.newline, warning.file, warning.line, warning.rest, null, "{s}", .{drawing.warning.?});
+                c.warnings +|= 1;
+            }
             if (trace.failure) |failure| {
                 var offset = expanded.len;
                 const change = trace.locate(&offset) orelse return failure.err;

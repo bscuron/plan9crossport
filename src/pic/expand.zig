@@ -202,6 +202,18 @@ fn mentions(defs: *const Definitions, text: Str, keywords: []const Str) bool {
     return false;
 }
 
+// Preserve the row mapping used for error recovery in ordinary inline
+// "copy thru" data. A nested file, however, may itself contain controls.
+fn picStream(defs: *const Definitions, text: Str) bool {
+    if (mentions(defs, text, &.{ "if", "for" })) return true;
+    var scan = Lexer{ .rest = text };
+    while (true) {
+        const word = scan.take();
+        if (word.len == 0) return false;
+        if ((std.mem.eql(u8, word, "copy") or std.mem.eql(u8, word, "include")) and at(scan.peek()) == '"') return true;
+    }
+}
+
 // Look ahead without consuming the source. Leave malformed delimiters
 // to the normal parser, which may still be waiting on a macro expansion.
 fn deferredTail(defs: *const Definitions, input: Lexer, word: Str) ?Str {
@@ -210,6 +222,9 @@ fn deferredTail(defs: *const Definitions, input: Lexer, word: Str) ?Str {
     var end = input;
     const first = body(&end) catch return null;
     const second = if (conditional and end.accept("else")) body(&end) catch return null else "";
+    // Braced pic arms are pushed scanner inputs, even when they only
+    // print or draw. Other uses of "then" include line directions.
+    if (defs.pic_controls and at(space(input.rest)) == '{') return end.rest;
     const actions = &[_]Str{ "define", "undef", "copy", "include" };
     return if (mentions(defs, first, actions) or mentions(defs, second, actions)) end.rest else null;
 }
@@ -437,7 +452,10 @@ pub const Definitions = struct {
                     }
                 }
                 const debug_stream = frame.can_pause and parent != null and self.events != null;
-                const defer_stream = debug_stream or (self.grap and frame.can_pause and parent != null and mentions(self, template orelse data, &.{ "then", "do", "copy", "include" }));
+                const defer_stream = debug_stream or (frame.can_pause and parent != null and if (self.grap)
+                    mentions(self, template orelse data, &.{ "then", "do", "copy", "include" })
+                else
+                    picStream(self, template orelse data));
                 var stop_args: []const Str = &.{};
                 var rows: std.ArrayList(ThruRow) = .empty;
                 var row_line: usize = if (file != null) 1 else if (parent) |loc| loc.line + std.mem.countScalar(u8, input[0..resume_at], '\n') else 1;
@@ -467,7 +485,7 @@ pub const Definitions = struct {
                         var events: Events = .empty;
                         const sub = try substitute(a, text, args[0..n], if (debug_stream) &events else null);
                         if (defer_stream) {
-                            // Substitute fields now, but let grap evaluate each
+                            // Substitute fields now, but evaluate each
                             // row's branches before expanding the following row.
                             total += sub.len + 1;
                             if (total > 64 * 1024 * 1024) return error.ExpansionLimit;
@@ -495,7 +513,7 @@ pub const Definitions = struct {
                 }
                 if (defer_stream) {
                     // After "until", resume scanning the rest of a copied
-                    // file as grap statements. Inline data resumes the caller.
+                    // file as statements. Inline data resumes the caller.
                     var stream = child.?;
                     stream.first = row_line;
                     stream.input = if (file != null) data else "";
@@ -505,7 +523,10 @@ pub const Definitions = struct {
                         .tail = l.rest,
                         .stream = .{
                             .origin = stream,
-                            .return_line = if (file != null) parent.?.line + std.mem.countScalar(u8, input[0 .. input.len - before.len], '\n') else null,
+                            .return_line = if (file == null) null else if (self.grap)
+                                parent.?.line + std.mem.countScalar(u8, input[0 .. input.len - before.len], '\n')
+                            else
+                                parent.?.line + std.mem.countScalar(u8, input[0..resume_at], '\n') -| 1,
                             .rows = rows.items,
                             .row_source = child.?,
                             .header = header,
