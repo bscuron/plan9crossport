@@ -1,5 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
+const bio = @import("bio.zig");
 const Args = []const [:0]const u8;
 const errorText = @import("metadata.zig").errorText;
 
@@ -100,19 +101,20 @@ const Options = struct {
         return rest[@min(rest.len, o.letters)..];
     }
 
-    fn emit(o: Options, out: *Io.Writer, line: []const u8, count: usize) !void {
+    fn emit(o: Options, out: *bio.Writer, line: []const u8, count: usize) void {
+        // pline ignores Bprint failures. Continue scanning so that a later
+        // overlong line still affects the status and diagnostic.
         switch (o.mode) {
-            'c' => try out.print("{d:4} ", .{count}),
+            'c' => _ = out.print("%4d ", &.{.{ .uint = count }}) catch return,
             'd' => if (count == 1) return,
             'u' => if (count != 1) return,
             else => {},
         }
-        try @import("utf.zig").writeFmtString(out, line);
-        try out.writeByte('\n');
+        _ = out.print("%s\n", &.{.{ .str = line }}) catch return;
     }
 };
 
-pub fn uniq(io: Io, argv: Args, out: *Io.Writer) !u8 {
+pub fn uniq(io: Io, argv: Args) !u8 {
     var args = argv;
     var opts: Options = .{};
     while (args.len > 0) : (args = args[1..]) {
@@ -138,11 +140,13 @@ pub fn uniq(io: Io, argv: Args, out: *Io.Writer) !u8 {
     }
     var buf: [8192]u8 = undefined;
     var input = file.readerStreaming(io, &buf);
-    return groups(&input.interface, out, opts);
+    var out = bio.Writer{ .io = io, .file = .stdout() };
+    defer out.term() catch {};
+    return groups(&input.interface, &out, opts);
 }
 
-fn groups(in: *Io.Reader, out: *Io.Writer, opts: Options) !u8 {
-    var input = @import("bio.zig").Biobuf{ .reader = in };
+fn groups(in: *Io.Reader, out: *bio.Writer, opts: Options) u8 {
+    var input = bio.Biobuf{ .reader = in };
     var saved: [8000]u8 = undefined;
     var first: []const u8 = "";
     var count: usize = 0;
@@ -159,13 +163,13 @@ fn groups(in: *Io.Reader, out: *Io.Writer, opts: Options) !u8 {
                 count += 1;
                 continue;
             }
-            try opts.emit(out, first, count);
+            opts.emit(out, first, count);
         }
         @memcpy(saved[0..line.len], line);
         first = saved[0..line.len];
         count = 1;
     }
-    if (count != 0) try opts.emit(out, first, count);
+    if (count != 0) opts.emit(out, first, count);
     return 0;
 }
 
@@ -182,10 +186,12 @@ test "lib9 counts accept numeric prefixes and narrow to signed int" {
 
 test "uniq retains first spelling and ignores incomplete records" {
     var input = Io.Reader.fixed("a x\nb x\nc y\nlast");
-    var buf: [64]u8 = undefined;
-    var out = Io.Writer.fixed(&buf);
-    try std.testing.expectEqual(0, try groups(&input, &out, .{ .fields = 1, .mode = 'c' }));
-    try std.testing.expectEqualStrings("   2 a x\n   1 c y\n", out.buffered());
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var out = try bio.Writer.open(std.testing.io, tmp.dir, "groups");
+    defer out.term() catch unreachable;
+    try std.testing.expectEqual(0, groups(&input, &out, .{ .fields = 1, .mode = 'c' }));
+    try std.testing.expectEqualStrings("   2 a x\n   1 c y\n", out.buffer[0..out.buffered()]);
 }
 
 test "read leaves following lines available and reports EOF on an empty read" {

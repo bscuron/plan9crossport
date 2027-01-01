@@ -265,7 +265,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .@"test" => return @import("testcmd.zig").run(io, args),
         .mkdir, .touch, .mtime, .fsize => return fs.run(io, cmd, args, out),
         .read => return @import("lines.zig").read(io, alloc, args, out),
-        .uniq => return @import("lines.zig").uniq(io, args, out),
+        .uniq => return @import("lines.zig").uniq(io, args),
         .tr => return @import("tr.zig").run(io, alloc, args, out),
         .zerotrunc => return @import("streams.zig").zerotrunc(io),
         .cmp, .comm => return @import("compare.zig").run(io, cmd, args, out),
