@@ -57,7 +57,7 @@ pub const Glyph = struct {
 const Range = struct {
     low: u21,
     high: u21,
-    offset: u16,
+    offset: i32,
     path: Str,
     sub: ?Subfont = null,
     shared: ?*Font.Shared = null,
@@ -174,35 +174,63 @@ pub const Font = struct {
             return .{ .io = io, .arena = arena, .pcf = pcf, .ranges = ranges.items, .height = pcf.height, .ascent = pcf.ascent };
         }
         const descriptor = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20));
-        var lines = std.mem.splitScalar(u8, descriptor, '\n');
-        var height: i32 = 0;
-        var ascent: i32 = 0;
+        return parseDescriptor(io, &arena, descriptor, path);
+    }
+
+    /// Build a bitmap font from a descriptor in memory. Relative subfont
+    /// names are resolved against the directory of path, as in openfont.
+    pub fn buildFont(io: Io, gpa: Alloc, descriptor: Str, path: Str) !Font {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        return parseDescriptor(io, &arena, try arena.allocator().dupe(u8, descriptor), path);
+    }
+
+    const separators = " \t\n";
+
+    fn nextNumber(rest: *Str) u64 {
+        const field = @import("strtol.zig").number(rest.*, true);
+        rest.* = std.mem.trimStart(u8, field.rest, separators);
+        return field.value;
+    }
+
+    fn endpoint(rest: *Str) !u21 {
+        if (rest.len == 0 or !std.ascii.isDigit(rest.*[0])) return error.BadFont;
+        const value = nextNumber(rest);
+        if (value > @import("utf.zig").Runemax) return error.BadFont;
+        return @intCast(value);
+    }
+
+    fn parseDescriptor(io: Io, arena: *std.heap.ArenaAllocator, descriptor: Str, path: Str) !Font {
+        const a = arena.allocator();
+        var rest = std.mem.sliceTo(descriptor, 0);
+        // buildfont assigns the header to signed shorts before validating it.
+        const height: i16 = @bitCast(@as(u16, @truncate(nextNumber(&rest))));
+        const ascent: i16 = @bitCast(@as(u16, @truncate(nextNumber(&rest))));
+        if (height <= 0 or ascent <= 0) return error.BadFont;
         var ranges: std.ArrayList(Range) = .empty;
-        while (lines.next()) |line| {
-            var cols = std.mem.tokenizeAny(u8, line, " \t\r");
-            const first = cols.next() orelse continue;
-            if (first[0] == '#') continue;
-            const second = cols.next() orelse return error.BadFont;
-            if (height == 0) {
-                height = try std.fmt.parseInt(u16, first, 10);
-                ascent = try std.fmt.parseInt(u16, second, 10);
-                if (height <= 0 or ascent > height) return error.BadFont;
-                continue;
+        while (rest.len != 0) {
+            const low = try endpoint(&rest);
+            const high = try endpoint(&rest);
+            if (high < low or rest.len == 0) return error.BadFont;
+
+            // A numeric prefix of a filename (e.g. 9x15.0000) is not an offset.
+            const field = @import("strtol.zig").number(rest, true);
+            var offset: i32 = 0;
+            if (field.rest.len < rest.len and field.rest.len != 0 and std.mem.findScalar(u8, separators, field.rest[0]) != null) {
+                offset = @bitCast(@as(u32, @truncate(field.value)));
+                rest = std.mem.trimStart(u8, field.rest, separators);
             }
-            const third = cols.next() orelse return error.BadFont;
-            const fourth = cols.next();
-            const filename = fourth orelse third;
-            const low = try std.fmt.parseInt(u21, first, 0);
-            const high = try std.fmt.parseInt(u21, second, 0);
-            if (high < low) return error.BadFont;
+            const end = std.mem.findAny(u8, rest, separators) orelse rest.len;
+            const filename = rest[0..end];
+            rest = std.mem.trimStart(u8, rest[end..], separators);
             const subpath = if (std.mem.eql(u8, filename, "*default*") or std.fs.path.isAbsolute(filename))
                 filename
             else
                 try std.fs.path.join(a, &.{ std.fs.path.dirname(path) orelse ".", filename });
-            try ranges.append(a, .{ .low = low, .high = high, .offset = if (fourth == null) 0 else try std.fmt.parseInt(u16, third, 0), .path = subpath });
+            try ranges.append(a, .{ .low = low, .high = high, .offset = offset, .path = subpath });
         }
         if (ranges.items.len == 0) return error.BadFont;
-        return .{ .arena = arena, .io = io, .height = height, .ascent = ascent, .ranges = ranges.items };
+        return .{ .arena = arena.*, .io = io, .height = height, .ascent = ascent, .ranges = ranges.items };
     }
     pub fn deinit(f: *Font) void {
         for (f.ranges) |r| if (r.shared) |shared| shared.release();
@@ -368,7 +396,7 @@ pub const Font = struct {
                 }
             }
             const sf = &r.sub.?;
-            const index = @as(usize, rune - r.low) + r.offset;
+            const index = std.math.cast(usize, @as(i64, rune - r.low) + r.offset) orelse break;
             if (index + 1 >= sf.table.len / 6 or sf.table[6 * index + 5] == 0) {
                 // TryPJW tests the translated index here. Index zero
                 // already denotes the missing-character slot.
@@ -396,6 +424,25 @@ pub const Font = struct {
         return width;
     }
 };
+
+test "buildfont reads base-zero fields across lines and bounds rune ranges" {
+    const t = std.testing;
+    var f = try Font.buildFont(t.io, t.allocator, "010\n0x9\t0101 0x42 -01\n9x15.0000 67 0x10ffff 123.1\n\x00ignored", "probe.font");
+    defer f.deinit();
+    try t.expectEqual(8, f.height);
+    try t.expectEqual(9, f.ascent);
+    try t.expectEqual(2, f.ranges.len);
+    try t.expectEqual(65, f.ranges[0].low);
+    try t.expectEqual(66, f.ranges[0].high);
+    try t.expectEqual(-1, f.ranges[0].offset);
+    try t.expectEqualStrings("9x15.0000", std.fs.path.basename(f.ranges[0].path));
+    try t.expectEqual(0x10ffff, f.ranges[1].high);
+    try t.expectEqual(0, f.ranges[1].offset);
+    try t.expectEqualStrings("123.1", std.fs.path.basename(f.ranges[1].path));
+
+    for ([_]Str{ "8 0 0 1 a", "32768 1 0 1 a", "8 7", "8 7 0 1\n", "8 7 1 0 a", "8 7 +1 2 a", "8 7 0 0x110000 a", "8 7 #comment\n0 1 a" }) |bad|
+        try t.expectError(error.BadFont, Font.buildFont(t.io, t.allocator, bad, "probe.font"));
+}
 
 test "shared named subfont survives either font closing first" {
     const t = std.testing;
@@ -435,6 +482,8 @@ test "first matching range controls fallback even when rune zero is missing" {
     ranges[0].high = 'A';
     ranges[1].offset = 'F';
     const replacement = (try f.glyph(0)).?;
+    try t.expectEqual(replacement.rect, (try f.glyph('A')).?.rect);
+    ranges[0].offset = -1;
     try t.expectEqual(replacement.rect, (try f.glyph('A')).?.rect);
 }
 
