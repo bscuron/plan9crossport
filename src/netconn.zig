@@ -368,7 +368,7 @@ test "Unix announce can reopen a stale socket and listen through its directory" 
     var dir: [NETPATHLEN]u8 = undefined;
     const first = try p9announce(t.io, name, &dir);
     first.close(t.io);
-    _ = try tmp.dir.statFile(t.io, "call", .{});
+    _ = try @import("post9p.zig").socketInode(t.io, path);
     const listener = try p9announce(t.io, name, &dir);
     defer listener.close(t.io);
     const endpoint = try net.UnixAddress.init(path);
