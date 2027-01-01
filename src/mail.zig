@@ -25,39 +25,71 @@ pub fn wmail(io: Io, a: Alloc, env: *const Env, args: Args) !u8 {
         else => 1,
     };
 }
+
+// putchar(getchar()) emits 0xff at EOF. In a hex pair, that byte
+// decodes to zero just like any other non-hex character.
+fn escapeByte(input: *Io.Reader) !u8 {
+    return input.takeByte() catch |err| switch (err) {
+        error.EndOfStream => 0xff,
+        else => return err,
+    };
+}
+
 // The original unesc filter ignores the charset and transfer encoding
 // names. Full MIME decoding is handled separately by the message reader.
-fn escapes(input: Str, out: *Io.Writer) !void {
-    var i: usize = 0;
-    while (i < input.len) {
-        const start = std.mem.findPos(u8, input, i, "=?") orelse return out.writeAll(input[i..]);
-        try out.writeAll(input[i..start]);
-        i = start + 2;
-        for (0..2) |_| i = (std.mem.findScalarPos(u8, input, i, '?') orelse return) + 1;
-        while (i < input.len and input[i] != '?') : (i += 1) {
-            if (input[i] == '=' and input.len - i >= 3) {
-                const high = std.fmt.charToDigit(input[i + 1], 16) catch 0;
-                const low = std.fmt.charToDigit(input[i + 2], 16) catch 0;
-                try out.writeByte((high << 4) | low);
-                i += 2;
-            } else try out.writeByte(input[i]);
+fn escapes(input: *Io.Reader, out: *Io.Writer) !void {
+    while (true) {
+        _ = try input.streamDelimiter(out, '=');
+        input.toss(1);
+        const next = try escapeByte(input);
+        if (next != '?') {
+            try out.writeAll(&.{ '=', next });
+            continue;
         }
-        i += 2;
+        for (0..2) |_| _ = try input.discardDelimiterInclusive('?');
+        while (true) {
+            const c = try input.takeByte();
+            if (c == '?') break;
+            if (c == '=') {
+                const high = std.fmt.charToDigit(try escapeByte(input), 16) catch 0;
+                const low = std.fmt.charToDigit(try escapeByte(input), 16) catch 0;
+                try out.writeByte((high << 4) | low);
+            } else try out.writeByte(c);
+        }
+        // C consumes the byte following '?' without checking for '='.
+        _ = try input.takeByte();
     }
 }
-pub fn unesc(io: Io, a: Alloc, out: *Io.Writer) !u8 {
+
+fn decodeEscapes(input: *Io.Reader, out: *Io.Writer) !void {
+    escapes(input, out) catch |err| if (err != error.EndOfStream) return err;
+}
+
+pub fn unesc(io: Io, _: Alloc, out: *Io.Writer) !u8 {
     var buf: [8192]u8 = undefined;
     var r = Io.File.stdin().readerStreaming(io, &buf);
-    const data = try r.interface.allocRemaining(a, .unlimited);
-    defer a.free(data);
-    try escapes(data, out);
+    try decodeEscapes(&r.interface, out);
     return 0;
 }
-test "upas/unesc decodes hex escapes and retains spacing" {
-    var buf: [128]u8 = undefined;
-    var w = Io.Writer.fixed(&buf);
-    try escapes("Subject: =?utf-8?Q?Caf=C3=A9_=23?= =?x?B?YQ?=\n", &w);
-    try std.testing.expectEqualStrings("Subject: Café_# YQ\n", w.buffered());
+
+test "upas/unesc consumes non-overlapping pairs and retains partial hex nibbles" {
+    const cases = [_]struct { Str, Str }{
+        .{ "Subject: =?utf-8?Q?Caf=C3=A9_=23?= =?x?B?YQ?=\n", "Subject: Café_# YQ\n" },
+        .{ "trailing=", "trailing=\xff" },
+        .{ "==?x?q?=41?=.", "==?x?q?=41?=." },
+        .{ "x=?unfinished", "x" },
+        .{ "=?x?q?=", "\x00" },
+        .{ "=?x?q?=A", "\xa0" },
+        .{ "=?x?q?=gF=Fg?Xtail", "\x0f\xf0tail" },
+        .{ "=?x?q?abc?", "abc" },
+    };
+    for (cases) |case| {
+        var input = Io.Reader.fixed(case[0]);
+        var buf: [128]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        try decodeEscapes(&input, &w);
+        try std.testing.expectEqualStrings(case[1], w.buffered());
+    }
 }
 
 const mailbox = @import("mailbox.zig");
