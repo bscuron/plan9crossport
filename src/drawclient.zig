@@ -452,7 +452,12 @@ pub const Subfont = struct {
     // writesubfont emits only the metrics. Call bits.writeImage first
     // when producing a complete subfont file.
     pub fn writeMetrics(f: Subfont, out: *Io.Writer) !void {
-        try out.print("{d:>11} {d:>11} {d:>11} ", .{ f.count(), f.height, f.ascent });
+        try out.print("{d:>11} ", .{f.count()});
+        for ([_]i32{ f.height, f.ascent }) |metric| {
+            var buf: [12]u8 = undefined;
+            const decimal = std.fmt.bufPrint(&buf, "{d}", .{metric}) catch unreachable;
+            try out.print("{s:>11} ", .{decimal});
+        }
         try out.writeAll(f.table);
     }
 
@@ -516,8 +521,28 @@ pub fn allocSubfont(d: *Display, name: ?Str, height: i32, ascent: i32, table: []
 
 fn findSubfont(d: *Display, name: Str) ?*TextFont.LocalFont.Shared {
     const last = d.subfont_cache.last orelse return null;
-    if (last.scale != 1 or !std.mem.eql(u8, last.path, name)) return null;
+    if (!std.mem.eql(u8, last.path, name)) return null;
     return last;
+}
+
+fn scaledSubfontBits(d: *Display, source: mem.Image, scale: i32) !mem.Image {
+    const r = source.r;
+    const scaled = draw.Rect(
+        try std.math.mul(i32, r.min.x, scale),
+        try std.math.mul(i32, r.min.y, scale),
+        try std.math.mul(i32, r.max.x, scale),
+        try std.math.mul(i32, r.max.y, scale),
+    );
+    if (draw.bytesperline(scaled, source.depth) > draw_buffer_size - 64) return error.InvalidStride;
+    const out = try mem.Image.init(d.a, scaled, source.chan);
+    var y = scaled.min.y;
+    while (y < scaled.max.y) : (y += 1) {
+        var x = scaled.min.x;
+        while (x < scaled.max.x) : (x += 1) {
+            out.put(draw.Pt(x, y), source.pixel(draw.Pt(@divFloor(x, scale), @divFloor(y, scale))));
+        }
+    }
+    return out;
 }
 
 /// Return an additional reference. A glyph lookup may have cached a local
@@ -526,16 +551,31 @@ pub fn lookupSubfont(d: *Display, name: Str) !?Subfont {
     const shared = d.findSubfont(name) orelse return null;
     if (shared.remote == null) {
         const sub = shared.sub;
-        const bits = try d.allocImage(sub.bits.r, sub.bits.chan, false, 0);
+        const scale = shared.scale;
+        var pixels = if (scale == 1) sub.bits else try d.scaledSubfontBits(sub.bits, scale);
+        defer if (scale != 1) pixels.deinit();
+        const bits = try d.allocImage(pixels.r, pixels.chan, false, 0);
         errdefer bits.free() catch {};
-        try d.loadImage(bits.id, sub.bits);
+        try d.loadImage(bits.id, pixels);
         const table = try d.a.dupe(u8, sub.table);
         errdefer d.a.free(table);
+        // scalesubfont multiplies every Fontchar including the sentinel.
+        if (scale != 1) {
+            const factor: u16 = @intCast(scale);
+            var i: usize = 0;
+            while (i < table.len) : (i += 6) {
+                const ch = table[i..][0..6];
+                const x = std.mem.readInt(u16, ch[0..2], .little);
+                std.mem.writeInt(u16, ch[0..2], x *% factor, .little);
+                for (ch[2..6]) |*v| v.* *%= @truncate(factor);
+            }
+        }
+        const height: u32 = @bitCast((sub.height orelse draw.Dy(sub.bits.r)) *% scale);
         const stored = try shared.arena.allocator().create(Subfont);
         stored.* = .{
             .bits = bits,
-            .height = draw.Dy(bits.r),
-            .ascent = sub.ascent,
+            .height = @as(u8, @truncate(height)),
+            .ascent = @as(i8, @truncate(sub.ascent *% scale)),
             .table = table,
             .name = try d.a.dupe(u8, name),
             .shared = shared,

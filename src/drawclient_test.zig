@@ -244,10 +244,13 @@ test "libdraw named attachment, public screen, stacking and window origins" {
         try t.expectEqual(draw.Pt(14, 24), try mixed.measure(.{ .utf8 = "A" }, 1));
         try t.expectEqual(cache_id, mixed.cache.?.image.id);
     }
-    if (env.get("P9_TEST_FONT")) |spec| try checkDisplayFormats(&d, spec);
+    if (env.get("P9_TEST_FONT")) |spec| {
+        try checkNamedSubfonts(&d, env.get("P9_TEST_CURVES"));
+        try checkDisplayFormats(&d, spec);
+    }
 }
 
-fn checkNamedSubfonts(d: *Display) !void {
+fn checkNamedSubfonts(d: *Display, reference: ?[]const u8) !void {
     const key = "src/font/lucm/latin1.9";
     var input = std.Io.Reader.fixed(@embedFile("font/fixed/4x6.0000"));
     var first = try d.readNamedSubfont(key, &input, null);
@@ -278,12 +281,40 @@ fn checkNamedSubfonts(d: *Display) !void {
     try t.expectEqual(9, (try regular.measure(.{ .utf8 = "A" }, 1)).x);
     var retained = (try d.lookupSubfont(key)).?;
     regular.deinit();
-    defer retained.deinit();
     try t.expectEqual(9, retained.stringSize("A").x);
+    const twice = "2*" ++ key;
+    try d.installSubfont(twice, &retained);
+    const installed = try d.openFont(twice ++ ".font");
+    try t.expectEqual(9, (try installed.measure(.{ .utf8 = "A" }, 1)).x);
+    installed.deinit();
+    retained.deinit();
+
+    const scaled = try d.openFont("02*" ++ key ++ ".font");
+    try t.expectEqual(18, (try scaled.measure(.{ .utf8 = "A" }, 1)).x);
+    try t.expect(try d.lookupSubfont(key) == null);
+    try t.expect(try d.lookupSubfont("02*" ++ key) == null);
+    var large = (try d.lookupSubfont(twice)).?;
+    defer large.deinit();
+    scaled.deinit();
+    try t.expectEqual(26, large.ascent);
+    try t.expectEqual(draw.Pt(18, 30), large.stringSize("A"));
+    if (reference) |path| {
+        const file = try std.fmt.allocPrint(t.allocator, "{s}.scaled", .{path});
+        defer t.allocator.free(file);
+        const expected = try std.Io.Dir.cwd().readFileAlloc(t.io, file, t.allocator, .limited(1 << 20));
+        defer t.allocator.free(expected);
+        var dump = std.Io.Writer.Allocating.init(t.allocator);
+        defer dump.deinit();
+        try large.writeMetrics(&dump.writer);
+        var pixels = try mem.Image.init(t.allocator, large.bits.r, large.bits.chan);
+        defer pixels.deinit();
+        try d.unloadImage(large.bits.id, pixels);
+        try dump.writer.writeAll(pixels.data);
+        try t.expectEqualSlices(u8, expected, dump.written());
+    }
 }
 
 fn checkDisplayFormats(d: *Display, spec: []const u8) !void {
-    try checkNamedSubfonts(d);
     const Font = @import("font.zig").Font;
     for ([_]u8{ 0, 1, 2, 4, 8, 32 }, [_]i32{ 4, 5, 6, 7, 8, 8 }) |limit, width| {
         var local = try Font.openLocal(t.io, t.allocator, spec);
