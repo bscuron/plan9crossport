@@ -19,11 +19,15 @@ const Cursor = struct {
         if (flags & 128 == 0) return "";
         return c.take(@as(usize, 6) << @intCast(flags & 7)) catch return error.ShortColorMap;
     }
+    fn subblock(c: *Cursor) !Str {
+        const n = c.byte() catch return error.ShortData;
+        if (n > c.bytes.len) std.debug.print("ReadGIF: short data subblock\n", .{});
+        return c.take(@min(n, c.bytes.len));
+    }
     fn blocks(c: *Cursor, a: Alloc, dst: ?*std.ArrayList(u8)) !void {
         while (true) {
-            const n = try c.byte();
-            if (n == 0) return;
-            const b = try c.take(n);
+            const b = try c.subblock();
+            if (b.len == 0) return;
             if (dst) |list| try list.appendSlice(a, b);
         }
     }
@@ -82,10 +86,10 @@ pub const Animation = struct {
 pub fn animate(a: Alloc, bytes: Str, opt: ppm.Options, anim: *Animation) !void {
     _ = try parse(a, bytes, opt, "", anim);
 }
-pub fn read(a: Alloc, bytes: Str, opt: ppm.Options, name: Str) !mem.Image {
+pub fn read(a: Alloc, bytes: Str, opt: ppm.Options, name: ?Str) !mem.Image {
     return (try parse(a, bytes, opt, name, null)) orelse error.NoImage;
 }
-fn parse(a: Alloc, bytes: Str, opt: ppm.Options, name: Str, animation: ?*Animation) !?mem.Image {
+fn parse(a: Alloc, bytes: Str, opt: ppm.Options, name: ?Str, animation: ?*Animation) !?mem.Image {
     var c = Cursor{ .bytes = bytes };
     const hdr = try c.take(13);
     if (!std.mem.eql(u8, hdr[0..6], "GIF87a") and !std.mem.eql(u8, hdr[0..6], "GIF89a")) return error.BadSignature;
@@ -108,24 +112,36 @@ fn parse(a: Alloc, bytes: Str, opt: ppm.Options, name: Str, animation: ?*Animati
     var result: ?mem.Image = null;
     errdefer if (result) |*im| im.deinit();
     while (c.bytes.len != 0) {
-        switch (try c.byte()) {
+        const tag = try c.byte();
+        switch (tag) {
             0x3b => break,
             0x21 => {
-                const id = try c.byte();
-                if (id == 0xf9) {
-                    const ctl = try c.take(try c.byte());
-                    if (ctl.len != 4) return error.BadControl;
-                    delay = @max(50, @as(i32, std.mem.readInt(u16, ctl[1..3], .little)) * 10);
-                    disposal = @truncate(ctl[0] >> 2);
-                    transparent = if (ctl[0] & 1 != 0) ctl[3] else null;
-                }
-                if (id == 0xff and animation != null) {
-                    const app = try c.take(try c.byte());
-                    if (std.mem.eql(u8, app, "NETSCAPE2.0") or std.mem.eql(u8, app, "ANIMEXTS1.0")) {
-                        const loop = try c.take(try c.byte());
-                        if (loop.len != 3 or loop[0] != 1) return error.BadControl;
-                        animation.?.loops = std.mem.readInt(u16, loop[1..3], .little);
-                    }
+                const id = c.byte() catch return error.ShortExtension;
+                switch (id) {
+                    0xf9 => {
+                        // graphiccontrol reads a fixed six bytes, including
+                        // the byte count and terminator, regardless of count.
+                        const ctl = c.take(6) catch return error.ShortControl;
+                        delay = @max(50, @as(i32, std.mem.readInt(u16, ctl[2..4], .little)) * 10);
+                        disposal = @truncate(ctl[1] >> 2);
+                        transparent = if (ctl[1] & 1 != 0) ctl[4] else null;
+                        continue;
+                    },
+                    0x01 => _ = c.take(13) catch return error.ShortExtension,
+                    0xfe => {},
+                    0xff => {
+                        const size = c.byte() catch return error.ShortData;
+                        const app = c.take(size) catch return error.ShortExtension;
+                        if (std.mem.eql(u8, app, "NETSCAPE2.0") or std.mem.eql(u8, app, "ANIMEXTS1.0")) {
+                            const loop = try c.subblock();
+                            if (loop.len == 0) continue;
+                            // gif.c takes the loop count from the first image.
+                            if (count == 0 and loop.len == 3 and loop[0] == 1) {
+                                if (animation) |anim| anim.loops = std.mem.readInt(u16, loop[1..3], .little);
+                            }
+                        }
+                    },
+                    else => return error.UnknownExtension,
                 }
                 try c.blocks(a, null);
             },
@@ -136,7 +152,7 @@ fn parse(a: Alloc, bytes: Str, opt: ppm.Options, name: Str, animation: ?*Animati
                 if (width == 0 or height == 0) return error.BadDimensions;
                 const local = try c.table(desc[8]);
                 const table = if (local.len != 0) local else global;
-                const min = try c.byte();
+                const min = c.byte() catch return error.ShortData;
                 count += 1;
                 if (count > 1 and animation == null) {
                     try c.blocks(a, null);
@@ -179,12 +195,15 @@ fn parse(a: Alloc, bytes: Str, opt: ppm.Options, name: Str, animation: ?*Animati
                     transparent = null;
                 }
             },
-            else => return error.BadBlock,
+            else => {
+                std.debug.print("ReadGIF: unknown block type: 0x{x:0>2}\n", .{tag});
+                break;
+            },
         }
     }
     if (count == 0) return error.NoImage;
     if (animation != null) return null;
-    if (count > 1) std.debug.print("gif: warning: only writing first image in {d}-image GIF {s}\n", .{ count, name });
+    if (count > 1 and name != null) std.debug.print("gif: warning: only writing first image in {d}-image GIF {s}\n", .{ count, name.? });
     return result orelse error.NoImage;
 }
 test "GIF clear and repeated pattern codes" {
@@ -214,4 +233,19 @@ test "GIF transparent partial frames restore the prior canvas and reset control 
         try std.testing.expectEqual(@as(u32, if (i == 0) 0xff0000 else 0xffffff), im.pixel(d.ZP));
         try std.testing.expectEqual(@as(u32, if (i != 0) 0xff0000 else 0xffffff), im.pixel(d.Pt(1, 0)));
     }
+}
+
+test "GIF skips malformed loop payloads and freezes the first image's loop count" {
+    const a = std.testing.allocator;
+    const header = "GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\xff\x00\x00";
+    const app = "\x21\xff\x0bNETSCAPE2.0";
+    const tile = "\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00";
+    const data = header ++ app ++ "\x00" ++ app ++ "\x02\x00\x01\x00" ++ tile ++ app ++ "\x03\x01\x04\x00\x00" ++ tile ++ "\x3b";
+    var out = std.Io.Writer.Allocating.init(a);
+    defer out.deinit();
+    var anim = Animation{ .out = &out.writer };
+    defer anim.delays.deinit(a);
+    try animate(a, data, .{ .chan = d.RGB24 }, &anim);
+    try std.testing.expectEqual(1, anim.loops);
+    try std.testing.expectEqual(2, anim.delays.items.len);
 }

@@ -328,6 +328,7 @@ const Input = struct {
     a: Alloc,
     format: Format,
     command: Str,
+    output: bool,
     opt: Options,
     args: Args,
     fields: bool,
@@ -367,6 +368,10 @@ const Input = struct {
             error.Truncated => if (data.len < 13) "ReadGIF: can't read header: " else return err,
             error.BadSignature => try std.fmt.bufPrint(&buf, "ReadGIF: can't recognize format {s}", .{std.mem.sliceTo(data[0..6], 0)}),
             error.NoImage => "ReadGIF: no picture in file",
+            error.ShortData => "ReadGIF: can't read data: ",
+            error.ShortControl => "ReadGIF: read error: ",
+            error.ShortExtension => "ReadGIF: can't read extension: ",
+            error.UnknownExtension => "ReadGIF: unknown extension",
             error.ShortColorMap => "ReadGIF: short read on color map",
             error.ShortDescriptor => "ReadGIF: can't read image descriptor: ",
             else => return err,
@@ -415,7 +420,7 @@ const Input = struct {
                 return null;
             },
             .bmp => try @import("bmp.zig").read(self.a, data, self.opt),
-            .gif => @import("gif.zig").read(self.a, data, self.opt, self.path()) catch |err| {
+            .gif => @import("gif.zig").read(self.a, data, self.opt, if (self.output) self.path() else null) catch |err| {
                 try self.gifFailure(data, err);
                 return null;
             },
@@ -504,7 +509,7 @@ fn show(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, n
     }
     const display = !raw and !compressed and !quiet and !decode_only;
     if (display and !selected) opt.chan = d.RGB24;
-    var input = Input{ .io = io, .a = a, .format = format, .command = name, .opt = opt, .args = args, .fields = fields, .direct = direct };
+    var input = Input{ .io = io, .a = a, .format = format, .command = name, .output = raw or compressed, .opt = opt, .args = args, .fields = fields, .direct = direct };
     if (display and !movie and format != .gif) {
         if (try viewer.browse(io, a, env, @tagName(format), size, &input)) return 0;
         return input.status;
