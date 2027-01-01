@@ -44,6 +44,7 @@ fn connectionFd(directory: Str) !Handle {
 }
 
 pub const NETPATHLEN = 40;
+pub const p9dialparse = @import("dialparse.zig").p9dialparse;
 
 fn putfd(dir: *[NETPATHLEN]u8, fd: Handle) void {
     _ = std.fmt.bufPrint(dir, "/dev/fd/{d}\x00", .{if (windows) @intFromPtr(fd) else fd}) catch unreachable;

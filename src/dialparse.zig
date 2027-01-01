@@ -8,7 +8,7 @@ fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
 
-const Service = struct { port: u16, udp: bool = false };
+const Service = struct { port: i32, udp: bool = false };
 
 fn findService(reader: *Io.Reader, network: Str, name: Str) !?Service {
     var fallback: ?Service = null;
@@ -82,7 +82,7 @@ fn service(io: Io, network: Str, name: Str) ?Service {
     }
     if (net) return null;
     const number = @import("strtol.zig").number(name, true);
-    if (number.rest.len == 0) return .{ .port = @truncate(number.value), .udp = udp };
+    if (number.rest.len == 0) return .{ .port = @bitCast(@as(u32, @truncate(number.value))), .udp = udp };
     return systemService(io, network, name);
 }
 
@@ -90,6 +90,16 @@ fn resolve(io: Io, host: Str) !Io.net.IpAddress {
     if (eq(host, "*")) return .{ .ip6 = .unspecified(0) };
     if (std.ascii.eqlIgnoreCase(host, "localhost")) return .{ .ip4 = .loopback(0) };
     if (Io.net.IpAddress.parse(host, 0)) |ip| return ip else |_| {}
+    // getaddrinfo accepts numeric IPv6 scope IDs even when the interface
+    // does not exist. They are decimal, independently of service syntax.
+    if (std.mem.cutScalar(u8, host, '%')) |scoped| {
+        var ip = try Io.net.Ip6Address.parse(scoped[0], 0);
+        const digits = std.mem.trimStart(u8, scoped[1], " \t\r\n");
+        const index = if (std.mem.startsWith(u8, digits, "+")) digits[1..] else digits;
+        if (index.len == 0 or std.mem.findNone(u8, index, "0123456789") != null) return error.UnknownHost;
+        ip.interface.index = try std.fmt.parseInt(u32, index, 10);
+        return .{ .ip6 = ip };
+    }
     const name = try Io.net.HostName.init(host);
     var buf: [16]Io.net.HostName.LookupResult = undefined;
     var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&buf);
@@ -107,16 +117,25 @@ fn resolve(io: Io, host: Str) !Io.net.IpAddress {
     }
 }
 
-fn local(path: Str) !Address {
+/// lib9 returns both the parsed signed int and the sockaddr, whose port
+/// field is truncated by htons. Unix paths borrow the caller's input.
+pub const Parsed = struct { address: Address, port: i32 };
+
+fn local(path: Str) !Parsed {
     const limit: usize = switch (@import("builtin").os.tag) {
         .macos, .freebsd, .openbsd, .netbsd, .dragonfly => 104,
         else => 108,
     };
     if (path.len >= limit) return error.NameTooLong;
-    return .{ .unix = path };
+    return .{ .address = .{ .unix = path }, .port = 0 };
 }
 
 pub fn parse(io: Io, addr: Str) !Address {
+    return (try p9dialparse(io, addr)).address;
+}
+
+pub fn p9dialparse(io: Io, input: Str) !Parsed {
+    const addr = std.mem.sliceTo(input, 0);
     const pair = std.mem.cutScalar(u8, addr, '!') orelse return error.Malformed;
     const net = pair[0];
     const parts = std.mem.cutScalar(u8, pair[1], '!') orelse {
@@ -129,9 +148,11 @@ pub fn parse(io: Io, addr: Str) !Address {
     if (!eq(net, "tcp") and !eq(net, "udp") and !eq(net, "net")) return error.BadNetwork;
     var ip = resolve(io, parts[0]) catch return error.UnknownHost;
     const svc = service(io, net, parts[1]) orelse return error.UnknownService;
-    ip.setPort(svc.port);
-    if (svc.udp) return .{ .udp = ip };
-    return .{ .tcp = ip };
+    ip.setPort(@truncate(@as(u32, @bitCast(svc.port))));
+    return .{
+        .address = if (svc.udp) .{ .udp = ip } else .{ .tcp = ip },
+        .port = svc.port,
+    };
 }
 
 pub fn report(addr: Str, err: anyerror) void {
@@ -185,4 +206,34 @@ test "system services match aliases and prefer TCP for net" {
     try t.expectEqual(null, try findService(&reader, "tcp", "three"));
     reader = Io.Reader.fixed(data);
     try t.expectEqual(null, try findService(&reader, "net", "hidden"));
+}
+
+test "p9dialparse returns the signed service before narrowing the socket port" {
+    const t = std.testing;
+    const negative = try p9dialparse(t.io, "udp!127.0.0.1!-1");
+    try t.expectEqual(-1, negative.port);
+    try t.expectEqual(65535, negative.address.udp.getPort());
+    const wrapped = try p9dialparse(t.io, "tcp!127.0.0.1!65536\x00ignored");
+    try t.expectEqual(65536, wrapped.port);
+    try t.expectEqual(0, wrapped.address.tcp.getPort());
+    const overflow = try p9dialparse(t.io, "tcp!127.0.0.1!2147483648");
+    try t.expectEqual(std.math.minInt(i32), overflow.port);
+    try t.expectEqual(0, overflow.address.tcp.getPort());
+    const file = try p9dialparse(t.io, "unix!socket!discard");
+    try t.expectEqual(0, file.port);
+    try t.expectEqualStrings("socket", file.address.unix);
+}
+
+test "numeric IPv6 scope is decimal and service is base zero" {
+    const t = std.testing;
+    const parsed = try p9dialparse(t.io, "tcp!::1%012!0x10001");
+    try t.expectEqual(65537, parsed.port);
+    try t.expectEqual(1, parsed.address.tcp.getPort());
+    try t.expectEqual(12, parsed.address.tcp.ip6.interface.index);
+    try t.expectEqual(2, (try parse(t.io, "udp!::1%+2!0")).udp.ip6.interface.index);
+    for ([_]Str{ "", "0x1", "1_2", "4294967296" }) |scope| {
+        var buf: [64]u8 = undefined;
+        const addr = try std.fmt.bufPrint(&buf, "tcp!::1%{s}!80", .{scope});
+        try t.expectError(error.UnknownHost, parse(t.io, addr));
+    }
 }
