@@ -1235,6 +1235,10 @@ const Header = struct {
     fn contents(header: *const Header, index: usize) Str {
         return if (header.text) |t| t.items else if (index == 0) View.row_text else View.col_text;
     }
+    fn dumpLine(header: *const Header, index: usize) Str {
+        const text = header.contents(index);
+        return text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
+    }
     fn init(header: *Header, a: Alloc, text: Str) !void {
         const bytes = try a.dupe(u8, text);
         for (bytes) |*c| if (c.* == 0xff) {
@@ -3182,6 +3186,18 @@ const View = struct {
     fn percent(pos: i32, total: i32) f64 {
         return 100 * @as(f64, @floatFromInt(pos)) / @as(f64, @floatFromInt(@max(1, total)));
     }
+    fn dumpBody(v: *View, w: *Window) bool {
+        if (w.isdir) return false;
+        if (w.doc.dirty or w.doc.stamp == null or v.hasTyping(w)) return true;
+        // The first serialized view may have been marked clean through
+        // ctl while another view still has unacknowledged modifications.
+        for (w.doc.views.items) |peer| if (!peer.deleted and peer.dirty) return true;
+        // An old stamp does not mean Load can still reopen this file.
+        const name = w.tag.items[0..w.name_len];
+        if (v.host.selfMount(name)) return true;
+        const info = Io.Dir.cwd().statFile(v.host.io, name, .{}) catch return true;
+        return info.kind != .file;
+    }
     fn writeDump(v: *View, out: *Io.Writer) !void {
         const h = v.host;
         const cwd = try std.process.currentPathAlloc(h.io, h.a);
@@ -3193,21 +3209,25 @@ const View = struct {
             const x = boundary(v.widths[0..v.ncol], i, @max(width, @as(i32, @intCast(v.ncol)) * 50), column_base);
             try out.print("{d:>11.7}{c}", .{ percent(x, @max(width, @as(i32, @intCast(v.ncol)) * 50)), if (i + 1 == v.ncol) @as(u8, '\n') else ' ' });
         }
-        try out.print("w {s}\n", .{h.headers[0].contents(0)});
-        for (0..v.ncol) |i| try out.print("c{d:>11} {s}\n", .{ i, h.headers[i + 1].contents(i + 1) });
+        try out.print("w {s}\n", .{h.headers[0].dumpLine(0)});
+        for (0..v.ncol) |i| try out.print("c{d:>11} {s}\n", .{ i, h.headers[i + 1].dumpLine(i + 1) });
         var seen = std.AutoHashMapUnmanaged(*Document, u32).empty;
         defer seen.deinit(h.a);
         for (0..v.ncol) |i| {
             var ordinal: usize = 0;
-            for (h.order.items) |w| {
+            windows: for (h.order.items) |w| {
                 if (w.deleted or w.column != i) continue;
-                // Only an active event client may substitute an e record for
-                // its own window. Explicit Load restarts the saved command.
+                defer ordinal += 1;
+                // rows.c omits Zerox views of external programs. Their
+                // owner alone can supply the command to recreate them.
                 const external = w.readers != 0;
                 if (external and w.dump_command == null) continue;
+                for (w.doc.views.items) |peer| {
+                    if (peer != w and !peer.deleted and peer.readers != 0) continue :windows;
+                }
                 const source = if (external) null else seen.get(w.doc);
                 if (source == null and !external) try seen.put(h.a, w.doc, w.id);
-                const stored = source == null and !external and (w.doc.dirty or (!w.isdir and w.doc.stamp == null));
+                const stored = source == null and !external and v.dumpBody(w);
                 const kind: u8 = if (external) 'e' else if (source != null) 'x' else if (stored) 'F' else 'f';
                 const position = if (i < v.visible() and v.columnAt(i) == i) percent(v.slot(i, w).min.y - v.headerHeight(0), height) else 0;
                 const body = w.doc.body.items;
@@ -3220,11 +3240,11 @@ const View = struct {
                 try out.writeByte('\n');
                 if (stored) try out.writeAll(body);
                 if (external) try out.print("{s}\n{s}\n", .{ w.dump_dir orelse "", w.dump_command.? });
-                ordinal += 1;
             }
         }
     }
     fn saveDump(v: *View, path: Str) !void {
+        if (v.ncol == 0) return;
         if (path.len == 0) return error.BadName;
         const io = v.host.io;
         var dest = try Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
@@ -8237,6 +8257,77 @@ test "Acme Zerox keeps views independent while sharing edits, history and cleanl
     try copy.control(&h, "del");
     const dir = try h.create("dir/");
     try t.expectError(error.IsDir, h.zerox(dir));
+}
+
+test "Acme Dump retains missing files and dirty Zerox peers while excluding external views" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path });
+    defer a.free(root);
+    const file = try std.fs.path.join(a, &.{ root, "file" });
+    defer a.free(file);
+    const session = try std.fs.path.join(a, &.{ root, "session" });
+    defer a.free(session);
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, 800, 500), draw.XRGB32) };
+    defer v.target.deinit();
+    try h.headers[0].init(a, "Dump Exit\nsecond line");
+    try h.headers[1].init(a, "New\nsecond line");
+    const client = try h.create("+client");
+    try client.write(&h, .body, "external");
+    const owner = try h.zerox(client);
+    owner.readers = 1;
+    try owner.control(&h, "dump restart");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "abcλ" });
+    const first = try h.create(file);
+    try first.getFile(&h);
+    const peer = try h.zerox(first);
+    try peer.write(&h, .body, "!");
+    try first.control(&h, "clean");
+    try t.expect(!first.doc.dirty and peer.dirty);
+    var buf = Io.Writer.Allocating.init(a);
+    defer buf.deinit();
+    try v.writeDump(&buf.writer);
+    var state = try Dump.parse(buf.written());
+    try t.expectEqualStrings("restart", (try state.next()).?.program.?.command);
+    const stored = (try state.next()).?;
+    try t.expectEqual(2, stored.id);
+    try t.expectEqualStrings("abcλ!", stored.body.?);
+    const link = (try state.next()).?;
+    try t.expect(link.clone and link.id == stored.window_id);
+    try t.expect(try state.next() == null);
+
+    try t.expectError(error.Dirty, peer.getFile(&h));
+    try peer.getFile(&h);
+    try tmp.dir.deleteFile(t.io, "file");
+    first.dot = .{ .start = 0, .end = 2 };
+    peer.dot = .{ .start = 3, .end = 5 };
+    try v.saveDump(session);
+    // Closing the last column must not replace a usable session.
+    v.ncol = 0;
+    try v.saveDump(session);
+    const data = try tmp.dir.readFileAlloc(t.io, "session", a, .unlimited);
+    defer a.free(data);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "recreated" });
+    var restored = Host{ .io = t.io, .a = a, .user = "test" };
+    defer restored.deinit();
+    try restored.load(data);
+    try t.expectEqualStrings("Dump Exit", restored.headers[0].contents(0));
+    try t.expectEqualStrings("New", restored.headers[1].contents(1));
+    const left = restored.get(1).?;
+    const right = restored.get(2).?;
+    try t.expect(left.doc == right.doc and left.dirty and right.dirty);
+    try t.expectEqualStrings("abcλ", left.doc.body.items);
+    try t.expectEqual(first.dot, left.dot);
+    try t.expectEqual(peer.dot, right.dot);
+    try t.expectError(error.PathAlreadyExists, right.putFile(&restored));
+    var bytes: [64]u8 = undefined;
+    try t.expectEqualStrings("recreated", try tmp.dir.readFile(t.io, "file", &bytes));
 }
 
 test "Acme restores a Zerox as a second view of a single unsaved document" {
