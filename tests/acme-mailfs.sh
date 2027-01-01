@@ -27,6 +27,13 @@ printf 'To: test@example.invalid\nSubject: Re: first\n\nreply\n' |
 grep -q '^In-Reply-To: <one@example.invalid>$' draft
 grep -q '^Content-Type: message/rfc822$' draft
 grep -q '^Subject: first$' draft
+# Empty input exits without creating a draft unless a part was supplied.
+"$bin/upas/marshal" -o empty-draft -s unused test@example.invalid </dev/null
+test ! -e empty-draft
+"$bin/upas/marshal" -o attached -t text/plain -a one test@example.invalid </dev/null
+grep -q '^Content-Disposition: attachment; filename=one$' attached
+if "$bin/upas/marshal" -o no-address -8 </dev/null 2>/dev/null; then exit 1; fi
+test ! -e no-address
 # printinreplyto reads at most 255 bytes and ignores unavailable reply IDs.
 "$bin/upas/marshal" -n -o long -R Mail/mbox/2 test@example.invalid
 grep '^In-Reply-To:' long >actual-id
