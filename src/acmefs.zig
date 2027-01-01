@@ -4675,6 +4675,19 @@ const View = struct {
         };
         return s.windows[s.active];
     }
+    // rowwhich and colwhich exclude borders between panes and partial
+    // body rows. The scrollbar remains live over the bottom fringe.
+    fn fileAt(v: *View, i: usize, point: draw.Point) ?*Window {
+        if (point.y < v.bodyTop(i)) return null;
+        const w = v.paneWindow(i, point.y) orelse return null;
+        const r = v.slot(i, w);
+        if (!draw.ptinrect(point, r)) return null;
+        if (point.x >= r.min.x + v.scroll_width and point.y >= r.min.y + v.fileHeight(w) - 1) {
+            const body = v.bodyArea(i, w);
+            if (point.y >= body.max.y - @mod(draw.Dy(body), v.bodyFont(w).height)) return null;
+        }
+        return w;
+    }
     fn showWarning(v: *View) !void {
         const code = v.warning;
         v.warning = "";
@@ -6512,10 +6525,9 @@ const View = struct {
         // redirects keyboard input nor creates a window in an empty column.
         if (v.ncol == 0) return;
         const col = v.hitColumn(m.x);
-        if (m.y < v.bodyTop(col)) return;
-        const w = v.paneWindow(col, m.y) orelse return;
+        const w = v.fileAt(col, draw.Pt(m.x, m.y)) orelse return;
         const rect = v.bodyArea(col, w);
-        if (m.y < rect.min.y) {
+        if (m.y < v.slot(col, w).min.y + v.fileHeight(w) - 1) {
             if (w.tag_expanded != down) w.keep_tag_height = false;
             w.tag_expanded = down;
             return;
@@ -6592,19 +6604,10 @@ const View = struct {
                 if (point.y >= v.bodyTop(i) - v.divider) return;
                 v.focusHeader(1 + v.columnAt(i));
             } else {
-                const w = v.paneWindow(i, point.y) orelse return;
+                const w = v.fileAt(i, point) orelse return;
                 const r = v.slot(i, w);
-                if (!draw.ptinrect(point, r)) return;
-                // rowtype excludes only the file tag's button. colwhich
-                // gives the line below the tag to the body and excludes
-                // incomplete rows outside the scrollbar.
                 const tag_hit = point.y < r.min.y + v.fileHeight(w) - 1;
-                const over_scroll = point.x < r.min.x + v.scroll_width;
-                if (tag_hit and over_scroll) return;
-                if (!tag_hit and !over_scroll) {
-                    const body = v.bodyArea(i, w);
-                    if (point.y >= body.max.y - @mod(draw.Dy(body), v.bodyFont(w).height)) return;
-                }
+                if (tag_hit and point.x < r.min.x + v.scroll_width) return;
                 if (v.focus != w.id) v.activate(w.id);
                 if (tag_hit and (!v.tagging or v.header != null)) {
                     v.cursor = w.tag_dot.end;
@@ -7763,8 +7766,7 @@ const View = struct {
             const entered = blk: {
                 if (v.ncol == 0 or !draw.ptinrect(v.pointer.?, v.target.r)) break :blk null;
                 const col = v.hitColumn(event.x);
-                if (event.y < v.bodyTop(col)) break :blk null;
-                break :blk v.paneWindow(col, event.y);
+                break :blk v.fileAt(col, v.pointer.?);
             };
             if (entered) |w| {
                 if (v.pointer_window != w.id) v.host.logWindow(w, "focus");
@@ -7863,25 +7865,32 @@ const View = struct {
         if (pressed & ~@as(u32, 7) != 0) v.last_click = null;
         if (pressed & 6 != 0) v.sweep_press = m;
         if (m.y < v.headerHeight(0) and v.anchor == null) {
-            if (pressed & 7 != 0) try v.tag(0, .row, v.activeWindow(), draw.Pt(m.x, m.y));
+            if (pressed & 7 != 0) {
+                if (m.y >= v.headerHeight(0) - v.divider) {
+                    v.empty_press = true;
+                    return;
+                }
+                try v.tag(0, .row, v.activeWindow(), draw.Pt(m.x, m.y));
+            }
             return;
         }
         if (v.ncol == 0) return;
         const i = v.hitColumn(m.x);
+        // A press on a border can enter a Text later. A drag that
+        // already started in a Text still belongs to the original frame.
+        if (pressed != 0 and (!draw.ptinrect(draw.Pt(m.x, m.y), v.pane(i)) or
+            (m.y >= v.bodyTop(i) - v.divider and m.y < v.bodyTop(i))))
+        {
+            v.empty_press = true;
+            return;
+        }
         if (pressed != 0 and v.beginDrag(i, m)) {
             v.client_column = v.columnAt(i);
             return;
         }
         if (pressed != 0 and m.y >= v.headerHeight(0)) {
-            if (v.paneWindow(i, m.y)) |pane_window| {
-                // colwhich excludes the partial row below the frame,
-                // except in the scrollbar. A held press can enter later.
-                const body = v.bodyArea(i, pane_window);
-                const bottom = body.max.y - @mod(draw.Dy(body), v.bodyFont(pane_window).height);
-                if (m.x >= v.pane(i).min.x + v.scroll_width and m.y >= bottom) {
-                    v.empty_press = true;
-                    return;
-                }
+            const hit = if (m.y < v.bodyTop(i)) v.paneWindow(i, m.y) else v.fileAt(i, draw.Pt(m.x, m.y));
+            if (hit) |pane_window| {
                 // Selecting a collapsed window restores its previous height.
                 // Keep this click relative to the tag that was hit.
                 const old_top = v.slot(i, pane_window).min.y;
@@ -8381,6 +8390,41 @@ test "Acme button three opens a directory entry, refreshes Get and wraps literal
     try v.look(dir, file.len + 1);
     try t.expect((try v.current()).isdir);
     try t.expect((try v.current()).doc.body.items.len == 0);
+}
+
+test "Acme waits for a held border press to enter text before starting selection" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", "*default*");
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    defer v.clip.deinit(a);
+    try w.doc.body.appendSlice(a, "first\nsecond\nthird\n");
+    const next = try v.newWindow();
+    try v.split();
+    const focus = v.focus;
+    const border = v.pane(0).max.x;
+    const gap = v.slot(0, next).min.y - 1;
+    for ([_]draw.Point{ draw.Pt(30, 15), draw.Pt(3, 32), draw.Pt(30, gap), draw.Pt(border, 53) }) |pt| {
+        for ([_]u32{ 1, 2, 4 }) |button| {
+            try v.mouse(.{ .buttons = button, .x = pt.x, .y = pt.y, .time = 1 });
+            try t.expect(v.empty_press and v.anchor == null and v.sweep == null and v.drag == null);
+            try v.mouse(.{ .buttons = 0, .x = pt.x, .y = pt.y, .time = 2 });
+            try t.expectEqual(focus, v.focus);
+        }
+        try v.wheel(.{ .buttons = 16, .x = pt.x, .y = pt.y, .time = 3 }, true);
+        try t.expectEqual(0, w.origin);
+    }
+    try v.mouse(.{ .buttons = 1, .x = border, .y = 53, .time = 10 });
+    try v.mouse(.{ .buttons = 1, .x = 17, .y = 68, .time = 11 });
+    for ([_]u32{ 1, 3, 1, 0 }, 0..) |buttons, i|
+        try v.mouse(.{ .buttons = buttons, .x = 98, .y = 68, .time = @intCast(12 + i) });
+    try t.expectEqualStrings("second", try v.clip.read(a));
+    try t.expectEqualStrings("first\n\nthird\n", w.doc.body.items);
 }
 
 test "Acme B2 and B3 sweep from the divider and enter from the partial bottom row" {
