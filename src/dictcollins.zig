@@ -1,6 +1,7 @@
 // Paperback Collins formats from plan9port src/cmd/dict/pcollins{,g}.c.
 const std = @import("std");
 const utf = @import("utf.zig");
+const markup = @import("dictmarkup.zig");
 const Str = []const u8;
 const none: u21 = 0xe800;
 
@@ -46,8 +47,8 @@ const State = struct {
     }
 };
 
-fn tag(text: *Str, delim: u8, max: usize) Str {
-    const prefix = text.*[0..@min(max, text.len)];
+fn germanTag(text: *Str, delim: u8) Str {
+    const prefix = text.*[0..@min(31, text.len)];
     if (std.mem.findScalar(u8, prefix, delim)) |n| {
         text.* = text.*[n + 1 ..];
         return std.mem.sliceTo(prefix[0..n], 0);
@@ -78,7 +79,7 @@ const commands = std.StaticStringMap(enum { head, end, hide, restore, double, fo
 });
 
 fn paperback(p: anytype, entry: Str, head: bool) !void {
-    var state = State{ .hidden = head };
+    var state = State{ .hidden = head or p.state.collins_hidden };
     var saved = false;
     var text = entry;
     while (text.len != 0) {
@@ -88,7 +89,7 @@ fn paperback(p: anytype, entry: Str, head: bool) !void {
             if (b == '\n') try state.push(p, ' ') else if (b != '<' and std.ascii.isPrint(b)) try state.push(p, b);
             continue;
         }
-        const name = tag(&text, '<', 999);
+        const name = markup.takeName(&text, '<');
         if (accents.get(name)) |mark| {
             if (accent(mark, state.prev)) |r| state.prev = r else try state.flush(p);
         } else if (literals.get(name)) |r| {
@@ -111,12 +112,15 @@ fn paperback(p: anytype, entry: Str, head: bool) !void {
                 .font => {},
             }
         } else if (!state.hidden) {
-            if (p.debug_offset) |offset| std.debug.print("{s}: tag {d} {d} {f}\n", .{ p.program, offset, entry.len, utf.fmtString(name) });
+            markup.report(p.program, p.debug_offset, entry.len, "tag", name);
         }
     }
     // pcollprintentry leaves the final pending rune (usually a line
     // terminator translated to a space) unprinted.
-    if (head or !state.hidden) try p.nl(0);
+    // Only a headword command unconditionally resets outinhibit. An
+    // unclosed pronunciation can hide output in subsequent records.
+    p.state.collins_hidden = !head and state.hidden;
+    if (!p.state.collins_hidden) try p.nl(0);
 }
 
 fn germanChar(b: u8) u21 {
@@ -174,18 +178,21 @@ fn german(p: anytype, entry: Str, head: bool) !void {
         const r = switch (b) {
             5 => {
                 try state.flush(p);
-                const font = tag(&text, 6, 31);
+                const font = germanTag(&text, 6);
                 if (head) state.hidden = !std.mem.startsWith(u8, font, "h");
                 continue;
             },
             6 => continue,
             0xba => blk: {
-                const name = tag(&text, 0xba, 31);
+                const name = germanTag(&text, 0xba);
                 if (special(name)) |r| break :blk r;
                 try state.flush(p);
                 if (!state.hidden) {
                     try p.put("\\N'");
-                    for (name) |c| try p.byte(c);
+                    // sprint formats the unknown name with lib9 %s.
+                    var buf: [31 * 3]u8 = undefined;
+                    const text_name = try std.fmt.bufPrint(&buf, "{f}", .{utf.fmtString(name)});
+                    for (text_name) |c| try p.byte(c);
                     try p.byte('\'');
                 }
                 continue;
@@ -214,6 +221,7 @@ fn german(p: anytype, entry: Str, head: bool) !void {
 
 pub fn print(p: anytype, entry: Str, cmd: u8, is_german: bool) !void {
     if (cmd == 'r') {
+        if (p.state.collins_hidden) return;
         for (entry) |b| try p.byte(b);
         try p.nl(0);
     } else if (is_german) try german(p, entry, cmd == 'h') else try paperback(p, entry, cmd == 'h');

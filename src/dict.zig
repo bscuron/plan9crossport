@@ -69,9 +69,16 @@ fn nextEntry(format: data.Format, book: Str, start: usize) usize {
     return @min(recordEnd(format, book, start) orelse book.len, book.len);
 }
 
+// These C formatter globals persist between records and commands, but
+// each invocation of dict or mkindex starts with a clean state.
+const PrintState = struct {
+    oed_values: markup.OedValues = @splat(""),
+    collins_hidden: bool = false,
+};
+
 const Printer = struct {
     program: Str = "dict",
-    oed_values: ?*markup.OedValues = null,
+    state: PrintState = .{},
     out: *Io.Writer,
     robert_files: ?*robert.Files = null,
     col: usize = 0,
@@ -194,7 +201,7 @@ const Session = struct {
     offsets: std.ArrayList(usize) = .empty,
     current: usize = 0,
     last: u8 = 0,
-    oed_values: markup.OedValues = @splat(""),
+    print_state: PrintState = .{},
     fn reset(s: *Session, pos: usize) !void {
         s.offsets.clearRetainingCapacity();
         s.current = 0;
@@ -296,7 +303,8 @@ const Session = struct {
         if (s.debug and all and cmd == 'a') try s.out.print("{d} entries, cur=1\n", .{s.offsets.items.len});
         // execcmd keeps one line length for the entire command. A
         // missing movie title leaves the numbered prefix on this line.
-        var p = Printer{ .out = s.out, .oed_values = &s.oed_values, .robert_files = s.robert_files };
+        var p = Printer{ .out = s.out, .state = s.print_state, .robert_files = s.robert_files };
+        defer s.print_state = p.state;
         while (s.current < s.offsets.items.len) {
             const pos = s.offsets.items[s.current];
             s.current += 1;
@@ -309,7 +317,7 @@ const Session = struct {
                     try p.print(s.format, entry, cmd);
                 } else {
                     std.debug.print("dict: couldn't seek to entry\n", .{});
-                    try p.nl(0);
+                    if (s.format == .collins) try p.print(.collins, "", cmd) else try p.nl(0);
                 }
                 if (all and cmd != 'h') {
                     try s.out.writeByte('\n');
@@ -421,20 +429,18 @@ fn runImpl(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
         return 1;
     };
     if (mkindex) {
-        var oed_values: markup.OedValues = @splat("");
+        var p = Printer{
+            .out = out,
+            .program = "mkindex",
+            .robert_files = &files,
+            .limit = 2000,
+        };
         var pos: usize = 0;
         while (pos < book.len) {
             const end = nextEntry(info.format, book, pos);
             try out.print("{d}\t", .{pos});
-            var p = Printer{
-                .out = out,
-                .program = "mkindex",
-                .oed_values = &oed_values,
-                .offset = pos,
-                .robert_files = &files,
-                .col = 4,
-                .limit = 2000,
-            };
+            p.offset = pos;
+            p.col = 4;
             if (debug != 0) p.debug_offset = pos;
             try p.print(info.format, book[pos..end], 'h');
             if (info.format != .roget and info.format != .movie) try p.nl(0);
@@ -508,6 +514,21 @@ test "Paperback Collins headwords, accents, pronunciation tags and German symbol
     try printer.print(.german, german, 'h');
     try printer.print(.german, german, 'p');
     try std.testing.expectEqualStrings("café\ncafé.  coffee\ngrüß\ngrüß ♦ \\N'333' \n", out.buffered());
+}
+
+test "Collins pronunciation state persists until a closing tag or headword" {
+    var buf: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var p = Printer{ .out = &out };
+    try p.print(.collins, ">H<one>X< >[<hidden\n", 'p');
+    try p.print(.collins, ">H<not printed>X<\n", 'r');
+    try p.print(.collins, ">H<two>X<hidden>]<visible\n", 'p');
+    try std.testing.expectEqualStrings("one.   visible\n", out.buffered());
+    out.end = 0;
+    try p.print(.collins, ">[<hidden\n", 'p');
+    try p.print(.collins, ">H<word>X<\n", 'h');
+    try p.print(.collins, "raw", 'r');
+    try std.testing.expectEqualStrings("word\nraw\n", out.buffered());
 }
 
 test "binary dictionary addresses use declared offsets but reads stop at EOF" {
