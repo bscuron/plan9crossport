@@ -153,6 +153,21 @@ test "libdraw named attachment, public screen, stacking and window origins" {
     try owner.nameImage("other", false);
     try t.expectError(error.ServerError, d.namedImage("other"));
     try owner.free();
+    const target = try d.allocImage(draw.Rect(0, 0, 8, 4), draw.GREY8, false, 0x000000ff);
+    const sub = draw.Rect(2, 1, 6, 3);
+    const blocks = "          2           5 \x83abcd" ++ "          3           5 \x83efgh";
+    try t.expectError(error.BadRectangle, target.cloadImage(screen.r, blocks));
+    try t.expectError(error.InvalidBlock, target.cloadImage(sub, "          1           5 abcde"));
+    try t.expectError(error.InvalidBlock, target.cloadImage(sub, blocks[0 .. blocks.len - 1]));
+    try t.expectEqual(blocks.len, try target.cloadImage(sub, blocks ++ "next"));
+    var rows = try mem.Image.init(t.allocator, target.r, target.chan);
+    defer rows.deinit();
+    try d.unloadImage(target.id, rows);
+    var want: [32]u8 = @splat(0);
+    @memcpy(want[10..14], "abcd");
+    @memcpy(want[18..22], "efgh");
+    try t.expectEqualSlices(u8, &want, rows.data);
+    try target.free();
     try checkPrimitives(&d);
     for ([_]u32{ draw.XRGB32, draw.GREY8, draw.RGB24 }) |chan| {
         const mix = try d.allocImageMix(chan, 0x000000ff, 0xffffffff);

@@ -199,6 +199,37 @@ pub const Image = struct {
     pub fn free(im: Image) !void {
         try im.display.release('f', im.id, im.window);
     }
+    // Consume complete compressed scanline blocks, leaving any following
+    // image in the caller's buffer. The server decodes each Y payload.
+    pub fn cloadImage(im: Image, r: draw.Rectangle, data: Str) !usize {
+        if (!draw.rectinrect(r, im.r) or r.min.x > r.max.x or r.min.y > r.max.y) return error.BadRectangle;
+        const number = @import("strtol.zig").atoi;
+        const limit = @max(6000, 2 * draw.bytesperline(r, draw.chantodepth(im.chan)));
+        var y = r.min.y;
+        var rest = data;
+        var buf = Io.Writer.Allocating.init(im.display.a);
+        defer buf.deinit();
+        while (y < r.max.y) {
+            if (rest.len < 24) return error.InvalidBlock;
+            const end = number(rest[0..12]);
+            const count = number(rest[12..24]);
+            rest = rest[24..];
+            if (end <= y or end > r.max.y or count <= 0 or count > limit or count > rest.len) return error.InvalidBlock;
+            const n: usize = @intCast(count);
+            const w = &buf.writer;
+            w.end = 0;
+            try w.writeByte('Y');
+            try w.writeInt(u32, im.id, .little);
+            try writePoint(w, draw.Pt(r.min.x, y));
+            try writePoint(w, draw.Pt(r.max.x, end));
+            try w.writeAll(rest[0..n]);
+            try im.display.writeDraw(buf.written());
+            rest = rest[n..];
+            y = end;
+        }
+        return data.len - rest.len;
+    }
+
     pub fn replClipr(im: *Image, repl: bool, clipr: draw.Rectangle) !void {
         var buf: [22]u8 = undefined;
         var w = Io.Writer.fixed(&buf);
