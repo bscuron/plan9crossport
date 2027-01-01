@@ -64,6 +64,12 @@ pub const Renderer = struct {
     source: struct { path: Str = "stdin", line: i64 = 1, depth: u8 = 0 } = .{},
 
     paragraph: bool = false,
+    paragraphs: i64 = 1,
+    margins: i64 = 1,
+    adjust: i64 = 1,
+    prior_spacing: i64 = 120,
+    prior_offset: i64 = 720,
+    prior_length: i64 = 0,
     line_started: bool = false,
     tags: std.ArrayList(Tag) = .empty,
     blocks: std.ArrayList(Tag) = .empty,
@@ -210,11 +216,95 @@ pub const Renderer = struct {
             else => {},
         }
     }
+    pub fn register(r: *Renderer, key: Str) ?*i64 {
+        if (eq(key, ".paragraph")) return &r.paragraphs;
+        if (eq(key, ".margin")) return &r.margins;
+        if (eq(key, ".j")) return &r.adjust;
+        return null;
+    }
+    fn warn(r: *Renderer, msg: Str, cmd: Str) void {
+        std.debug.print("htmlroff: {s}:{d}: {s} .{s}\n", .{ r.source.path, r.source.line +| 1, msg, cmd });
+    }
+    // htmlroff/t3.c through t6.c use different default units and
+    // break rules from the typesetter, including signed indents.
+    pub fn layout(r: *Renderer, f: anytype, cmd: Str, arg: Str, rest: Str) !bool {
+        if (eq(cmd, "margin") or eq(cmd, "ti")) {
+            if (arg.len == 0) {
+                r.warn("not enough arguments for", cmd);
+                return true;
+            }
+            if (rest.len != 0) r.warn("too many arguments for", cmd);
+            if (eq(cmd, "margin")) {
+                r.margins = f.value(arg, 'u');
+            } else {
+                try r.close();
+                f.temp = f.value(arg, 'm');
+            }
+        } else if (eq(cmd, "in")) {
+            try r.close();
+            const old = f.indent;
+            f.indent = if (arg.len == 0) f.prior_indent else f.relative(arg, 'm', old);
+            f.prior_indent = old;
+            f.temp = null;
+            if (std.mem.findAny(u8, rest, " \t") != null) r.warn("extra arguments to", cmd);
+        } else if (eq(cmd, "ll")) {
+            const old = f.length;
+            const n = if (arg.len > 0 and (arg[0] == '+' or arg[0] == '-')) f.relative(arg, 'v', old) else f.value(arg, 'm');
+            f.length = if (n == 0) r.prior_length else n;
+            r.prior_length = old;
+            if (rest.len != 0) r.warn("extra arguments to", cmd);
+        } else if (eq(cmd, "po")) {
+            const old = f.d.offset;
+            f.d.offset = if (arg.len == 0) r.prior_offset else f.relative(arg, 'v', old);
+            r.prior_offset = old;
+        } else if (eq(cmd, "vs")) {
+            const old = f.spacing;
+            const n = if (arg.len == 0) 120 else f.relative(arg, 'p', old);
+            f.spacing = if (n == 0) r.prior_spacing else n;
+            r.prior_spacing = old;
+        } else if (eq(cmd, "ls")) {
+            const old = f.line_spacing;
+            const n = f.value(arg, 'u');
+            f.line_spacing = if (n == 0) f.prior_line_spacing else n;
+            f.prior_line_spacing = old;
+        } else if (eq(cmd, "sp") or eq(cmd, "sv")) {
+            if (f.no_space or (arg.len != 0 and arg[0] == '|')) return true;
+            const n = if (arg.len == 0) f.spacing else f.value(arg, 'v');
+            try r.space(if (n > 5 * 720) f.spacing else n);
+        } else if (eq(cmd, "ad")) {
+            r.adjust |= 1;
+            if (arg.len != 0) r.adjust = switch (arg[0]) {
+                'r' => 5,
+                'c' => 3,
+                'b', 'n' => 1,
+                'l' => 0,
+                '0'...'5' => arg[0] - '0',
+                else => blk: {
+                    const first = utf.decode(arg).?;
+                    std.debug.print("{s}:{d}: bad adjust {s}\n", .{ r.source.path, r.source.line +| 1, arg[0..first.width] });
+                    break :blk r.adjust;
+                },
+            };
+        } else if (eq(cmd, "pl") or eq(cmd, "pn") or eq(cmd, "rt")) {
+            r.warn("ignoring", cmd);
+        } else if (eq(cmd, "bp") or eq(cmd, "ne") or eq(cmd, "mk") or eq(cmd, "os")) {
+            return true;
+        } else if (eq(cmd, "ce")) {
+            f.center = if (arg.len == 0) 1 else f.value(arg, 'u');
+        } else if (eq(cmd, "na") or eq(cmd, "fi") or eq(cmd, "nf") or eq(cmd, "br") or eq(cmd, "ns") or eq(cmd, "rs")) {
+            if (arg.len != 0) r.warn("too many arguments for", cmd);
+            if (eq(cmd, "na")) r.adjust &= ~@as(i64, 1);
+            if (eq(cmd, "fi") or eq(cmd, "nf")) f.fill = eq(cmd, "fi");
+            if (eq(cmd, "ns") or eq(cmd, "rs")) f.no_space = eq(cmd, "ns");
+            if (eq(cmd, "br")) try r.close();
+        } else return false;
+        return true;
+    }
     pub fn close(r: *Renderer) !void {
         if (!r.paragraph) return;
         try r.setOffset(0);
         try r.hide(0);
-        try r.out.writeAll("</p>");
+        if (r.paragraphs != 0) try r.out.writeAll("</p>");
         r.paragraph = false;
     }
     pub fn space(r: *Renderer, n: i64) !void {
@@ -225,13 +315,20 @@ pub const Renderer = struct {
         r.line_started = true;
         if (r.paragraph) return;
         r.paragraph = true;
-        const alignment: Str = if (f.center > 0) "center" else switch (f.adjust) {
-            .both => "justify",
-            .center => "center",
-            .left => "left",
-            .right => "right",
+        if (r.paragraphs == 0) return r.show(0);
+        f.no_space = false;
+        const alignment: Str = if (f.center != 0) "center" else switch (r.adjust) {
+            1 => "justify",
+            3 => "center",
+            5 => "right",
+            else => "left",
         };
-        try r.out.print("<p style=\"line-height: {d:.1}em; margin-left: {d:.2}in; text-indent: {d:.2}in; margin-right: {d:.2}in; margin-top: 0; margin-bottom: 0; text-align: {s};\">\n", .{ @as(f64, @floatFromInt(f.spacing)) / 100.0, inches(f.d.offset + f.indent), inches(f.temp orelse 0), inches(@max(0, 5760 - f.length - f.d.offset)), alignment });
+        const height = f.spacing *| f.line_spacing;
+        try r.out.print("<p style=\"line-height: {d:.1}em; ", .{@as(f64, @floatFromInt(if (height == 0) 120 else height)) / 100.0});
+        if (r.margins != 0) try r.out.print("margin-left: {d:.2}in; ", .{inches(f.d.offset +| f.indent)});
+        try r.out.print("text-indent: {d:.2}in; ", .{inches(f.temp orelse 0)});
+        if (r.margins != 0) try r.out.print("margin-right: {d:.2}in; ", .{inches(@max(0, 5760 -| f.length -| f.d.offset))});
+        try r.out.print("margin-top: 0; margin-bottom: 0; text-align: {s};\">\n", .{alignment});
         try r.show(0);
         f.temp = null;
     }
@@ -336,6 +433,10 @@ pub const Renderer = struct {
                     },
                     '&', '%' => try r.open(f),
                     '|', '^' => continue,
+                    ' ' => {
+                        try r.style(f);
+                        try r.put(160);
+                    },
                     '0' => {
                         try r.style(f);
                         try r.literal(' ', f.fill);
@@ -409,10 +510,8 @@ pub const Renderer = struct {
         }
         if (!r.line_started) {
             try r.space(f.spacing);
-        } else if (!f.fill or f.center > 0) {
-            try r.close();
-            if (f.center > 0) f.center -= 1;
-        }
+        } else if (!f.fill or f.center > 0) try r.close();
+        if (f.center > 0) f.center -= 1;
         try r.out.writeByte('\n');
     }
 };

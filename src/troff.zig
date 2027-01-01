@@ -434,7 +434,7 @@ const Formatter = struct {
         }
         return f.relative(arg, 'm', f.indent);
     }
-    fn relative(f: *Formatter, arg: Str, units: u8, initial: i64) i64 {
+    pub fn relative(f: *Formatter, arg: Str, units: u8, initial: i64) i64 {
         const n = f.value(arg, units);
         return if (starts(arg, "+") or starts(arg, "-")) initial +| n else n;
     }
@@ -444,6 +444,9 @@ const Formatter = struct {
         return result.value_ptr;
     }
     fn builtin(f: *Formatter, key: Str) ?i64 {
+        if (f.html) |*html| {
+            if (html.register(key)) |reg| return reg.*;
+        }
         if (eq(key, ".L")) return f.line_spacing;
         if (eq(key, ".d")) if (f.diversion) |div| return div.height * (if (f.terminal()) @as(i64, 40) else 1);
         const keys = [_]Str{ ".s", ".f", ".v", ".l", ".i", ".o", ".p", ".u", ".j", ".T", "%", "nl", ".d", ".$" };
@@ -1186,6 +1189,7 @@ const Formatter = struct {
         const arg = takeWord(&line_text);
         if (f.html) |*html| {
             if (eq(cmd, "html") or eq(cmd, "ihtml")) return html.request(cmd[0] == 'i', arg, line_text);
+            if (try html.layout(f, cmd, arg, line_text)) return;
             if (eq(cmd, "lf") and arg.len != 0) {
                 const path = takeWord(&line_text);
                 if (line_text.len == 0) {
@@ -1281,13 +1285,21 @@ const Formatter = struct {
             const val = takeWord(&line_text);
             if (val.len == 0) return;
             reg.value = f.relative(val, 'u', f.builtin(arg) orelse reg.value);
+            if (f.html) |*html| {
+                if (html.register(arg)) |value_ptr| value_ptr.* = reg.value;
+            }
             const step = takeWord(&line_text);
             if (step.len != 0) reg.increment = f.value(step, 'u');
             return;
         }
         if (eq(cmd, "rr")) {
             var key = arg;
-            while (key.len != 0) : (key = takeWord(&line_text)) _ = f.regs.remove(key);
+            while (key.len != 0) : (key = takeWord(&line_text)) {
+                _ = f.regs.remove(key);
+                if (f.html) |*html| {
+                    if (html.register(key)) |value_ptr| value_ptr.* = 0;
+                }
+            }
             return;
         }
         if (eq(cmd, "rm")) {
@@ -1398,12 +1410,6 @@ const Formatter = struct {
         for (breaking) |key| {
             if (eq(cmd, key)) break;
         } else return;
-        if (f.html) |*html| {
-            if (eq(cmd, "sp")) return html.space(if (arg.len == 0) f.spacing else f.value(arg, 'v'));
-            if (eq(cmd, "bp")) return html.space(360);
-            if (eq(cmd, "ne")) return;
-            if (!eq(cmd, "ce")) try html.close();
-        }
         if (line_input[0] == '.') {
             try f.pageStart();
             try f.appendWord();
