@@ -118,6 +118,14 @@ grep -q '^hello$' "$tmp/related"
     printf 'q\n' | "$nine" upas/nedmail -S upasfs -s archive/1/2 -f mbox >"$tmp/direct"
     printf 'Archive message.1.2: ' | cmp - "$tmp/direct"
     cmp "$tmp/msg/saved" "$tmp/msg/copy"
+    printf '1.2d\nh\nu\n1d\nx\n' | "$nine" upas/nedmail -nSupasfs >"$tmp/discard"
+    grep -q '1: 1   Hd ' "$tmp/discard"
+    cat "$tmp/msg/rawunix" "$tmp/msg/third" | cmp - "$tmp/msg/inbox"
+    printf '1.2d\ny\n=\nq\n' | "$nine" upas/nedmail -nSupasfs >"$tmp/commit"
+    printf '2 messages\n: 1: !1 message deleted\n3: 3\n3: ' | cmp - "$tmp/commit"
+    cmp "$tmp/msg/third" "$tmp/msg/inbox"
+    printf '1d\n' | "$nine" upas/nedmail -Supasfs -farchive >"$tmp/direct"
+    test ! -s "$tmp/msg/saved"
 )
 printf 'q\n' | "$nine" upas/nedmail -s "$tmp/msg/rawunix" >"$tmp/local-single"
 grep -q '^One message.$' "$tmp/local-single"
@@ -214,6 +222,11 @@ Subject: Another
 
 Second message.
 MESSAGE
+cp "$tmp/mbox" "$tmp/delete"
+printf '1d' | "$nine" upas/nedmail -f "$tmp/delete" >"$tmp/partial"
+cmp "$tmp/mbox" "$tmp/delete"
+printf '1,2d\n2u\nq\n' | "$nine" upas/nedmail -f "$tmp/delete" >"$tmp/remove"
+cmp "$tmp/msg/rawunix" "$tmp/delete"
 # Relative and regexp addresses, global selection, repeated expressions,
 # and unsuccessful searches should not terminate the reader.
 "$nine" upas/nedmail -r -f "$tmp/mbox" >"$tmp/search" <<'COMMANDS'
