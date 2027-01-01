@@ -2,6 +2,7 @@
 // may participate in a single alt, even if their element types differ.
 const std = @import("std");
 const Io = std.Io;
+pub const Ioproc = @import("ioproc.zig");
 
 pub const Ref = struct {
     count: std.atomic.Value(isize) = .init(0),
@@ -192,4 +193,7 @@ test "blocking rendezvous chooses once and cancellation unlinks the waiter" {
     var blocked = try t.io.concurrent(Channel(u8).recv, .{&other});
     try t.expectError(error.Canceled, blocked.cancel(t.io));
     try t.expect(d.first == null and d.last == null);
+}
+test {
+    _ = Ioproc;
 }
