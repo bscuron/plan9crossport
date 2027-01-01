@@ -67,9 +67,7 @@ fn shift(p: draw.Point, d: draw.Point) !draw.Point {
 fn writeTranslated(im: mem.Image, translated: draw.Rectangle, dx: i32, padding: u8, out: *Io.Writer) !void {
     var view = im;
     view.r = translated;
-    if (im.depth >= 8) return mem.writememimage(view, out);
-
-    const per_byte: i32 = @divExact(8, @as(i32, im.depth));
+    const per_byte: i32 = if (im.depth >= 8) 1 else @divExact(8, @as(i32, im.depth));
     const skip: usize = @intFromBool(@mod(im.r.min.x, per_byte) + @mod(dx, per_byte) >= per_byte);
     view.stride = draw.bytesperline(translated, im.depth);
     if (skip == 0 and view.stride == im.stride) return mem.writememimage(view, out);
@@ -173,10 +171,9 @@ fn execute(io: Io, a: std.mem.Allocator, name: []const u8, argv: Args, out: *Io.
         return 1;
     };
     defer dest.deinit();
-    var padding: u8 = 0;
+    var padding: u8 = @truncate(mem.encode(dest.chan, bg orelse 255));
     if (dest.depth < 8) {
         // memfillcolor fills entire words, including unused edge bits.
-        padding = @intCast(mem.encode(dest.chan, bg orelse 255));
         var bits = dest.depth;
         while (bits < 8) : (bits *= 2) padding |= padding << @intCast(bits);
         @memset(dest.data, padding);

@@ -92,7 +92,9 @@ pub fn drawrepl(r: Rectangle, p: Point) Point {
 }
 fn stride(r: Rectangle, d: u8, bits: i64) usize {
     std.debug.assert(d > 0 and d <= 32 and r.max.x >= r.min.x);
-    return @intCast(-@divFloor(-@as(i64, r.max.x) * d, bits) - @divFloor(@as(i64, r.min.x) * d, bits));
+    // libdraw adds bits-1 before a C division. When max.x is negative
+    // this rounds toward zero and can include one extra unit.
+    return @intCast(@divTrunc(@as(i64, r.max.x) * d + bits - 1, bits) - @divFloor(@as(i64, r.min.x) * d, bits));
 }
 pub fn bytesperline(r: Rectangle, d: u8) usize {
     return stride(r, d, 8);

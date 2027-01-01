@@ -23,7 +23,9 @@ pub const Image = struct {
         const w = @as(i64, r.max.x) - r.min.x;
         const h = @as(i64, r.max.y) - r.min.y;
         if (w <= 0 or h <= 0 or w > std.math.maxInt(i32) or h > std.math.maxInt(i32)) return error.InvalidRectangle;
-        const stride = draw.bytesperline(r, depth);
+        // Internal rows contain only bytes intersecting the rectangle.
+        // Plan 9 file rows may include a trailing byte left of x=0.
+        const stride: usize = @intCast(-@divFloor(-@as(i64, r.max.x) * depth, 8) - @divFloor(@as(i64, r.min.x) * depth, 8));
         const size = try std.math.mul(usize, stride, @intCast(h));
         const data = try a.alloc(u8, size);
         @memset(data, 0);
@@ -196,6 +198,30 @@ pub fn readWithDiagnostic(a: Alloc, in: *Io.Reader, d: *ReadDiagnostic) !Image {
         return err;
     };
     errdefer im.deinit();
+    const stride = draw.bytesperline(r, im.depth);
+    if (stride == im.stride) {
+        try readPixels(a, in, d, im, compressed, legacy);
+    } else {
+        var wire = try paddedRows(im, stride);
+        defer wire.deinit();
+        try readPixels(a, in, d, wire, compressed, legacy);
+        for (0..@intCast(draw.Dy(r))) |y| {
+            @memcpy(im.data[y * im.stride ..][0..im.stride], wire.data[y * stride ..][0..im.stride]);
+        }
+    }
+    return im;
+}
+
+fn paddedRows(im: Image, stride: usize) !Image {
+    var wire = im;
+    wire.stride = stride;
+    wire.data = try im.a.alloc(u8, try std.math.mul(usize, stride, @intCast(draw.Dy(im.r))));
+    @memset(wire.data, 0);
+    return wire;
+}
+
+fn readPixels(a: Alloc, in: *Io.Reader, d: *ReadDiagnostic, im: Image, compressed: bool, legacy: bool) !void {
+    const r = im.r;
     if (!compressed) {
         const n = try in.readSliceShort(im.data);
         if (n != im.data.len) {
@@ -212,7 +238,7 @@ pub fn readWithDiagnostic(a: Alloc, in: *Io.Reader, d: *ReadDiagnostic) !Image {
         if (legacy) for (im.data) |*p| {
             p.* = ~p.*;
         };
-        return im;
+        return;
     }
     var y = r.min.y;
     while (y < r.max.y) {
@@ -242,7 +268,6 @@ pub fn readWithDiagnostic(a: Alloc, in: *Io.Reader, d: *ReadDiagnostic) !Image {
         _ = try unpack(im.data[offset..][0..len], im.stride, data, legacy);
         y = end;
     }
-    return im;
 }
 
 pub fn unpack(dest: []u8, stride: usize, src: []const u8, legacy: bool) !usize {
@@ -349,6 +374,17 @@ fn coordinate(out: *Io.Writer, n: i32) !void {
 }
 
 pub fn writememimage(im: Image, out: *Io.Writer) !void {
+    const stride = draw.bytesperline(im.r, im.depth);
+    if (im.stride == stride) return writePixels(im, out);
+    var wire = try paddedRows(im, stride);
+    defer wire.deinit();
+    for (0..@intCast(draw.Dy(im.r))) |y| {
+        @memcpy(wire.data[y * stride ..][0..im.stride], im.data[y * im.stride ..][0..im.stride]);
+    }
+    try writePixels(wire, out);
+}
+
+fn writePixels(im: Image, out: *Io.Writer) !void {
     var buf: [8]u8 = undefined;
     const desc = draw.chantostr(&buf, im.chan) orelse return error.InvalidChannel;
     try out.print("compressed\n{s:>11} ", .{desc});
@@ -819,4 +855,22 @@ test "paint strokes match libmemdraw scanlines" {
         try memellipse(im, stroke.to, stroke.radius, stroke.radius, -1, ink, draw.ZP, .SoverD);
         for (stroke.rows, 0..) |row, y| try std.testing.expectEqual(row, std.mem.readInt(u16, im.data[2 * y ..][0..2], .big));
     }
+}
+
+test "negative file rows retain libdraw stride without padding the pixel buffer" {
+    const t = std.testing;
+    const r = draw.Rect(-5, 0, -1, 2);
+    try t.expectEqual(5, draw.bytesperline(r, 8));
+    try t.expectEqual(2, draw.wordsperline(r, 8));
+    var raw = Io.Reader.fixed("         k8          -5           0          -1           2 " ++ "ABCDxEFGHy");
+    var im = try readmemimage(t.allocator, &raw);
+    defer im.deinit();
+    try t.expectEqualStrings("ABCDEFGH", im.data);
+    var compressed = Io.Writer.Allocating.init(t.allocator);
+    defer compressed.deinit();
+    try writememimage(im, &compressed.writer);
+    var input = Io.Reader.fixed(compressed.written());
+    var decoded = try readmemimage(t.allocator, &input);
+    defer decoded.deinit();
+    try t.expectEqualStrings(im.data, decoded.data);
 }

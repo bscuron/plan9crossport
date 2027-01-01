@@ -79,3 +79,15 @@ for end, count in ((0, 12), (5, 3), (4, -1), (4, 7000), (4, 4)):
 failure(raw[:-3], "-x0")
 failure(raw, "-r", 1, 0, 1, 3)
 failure(header + bytes(36), "-c0", 0, 0)
+
+# C rounds the right edge toward zero after adding seven bits. Fully
+# negative rows can therefore contain one extra byte. Exercise translations
+# that keep the final scanned byte inside the reference allocation.
+for channel, depth in (("k1", 1), ("k2", 2), ("k4", 4), ("k8", 8),
+                       ("r5g6b5", 16), ("r8g8b8a8", 32)):
+    for left, right in ((-5, -1), (-9, -3), (-10, -6), (-25, -10)):
+        stride = int((right * depth + 7) / 8) - left * depth // 8
+        header = f"{channel:>11} {left:11} {0:11} {right:11} {3:11} "
+        data = header.encode() + bytes(range(1, stride * 3 + 1))
+        for tx in (0, -6, 20):
+            check(data, "-i0", "-b", 10, 20, 30, "-t", tx, 0)
