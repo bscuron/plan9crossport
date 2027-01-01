@@ -160,6 +160,61 @@ fn menuChords(host: HWND, pid: u32) !void {
     std.debug.print("menu chords passed\n", .{});
 }
 
+fn actionRow(host: HWND, pid: u32, index: i32, count: i32) !void {
+    try mouse(host, 0x204, 210, 220);
+    const menu = try waitForWindow(pid, wide("Plan9RioMenu"));
+    var popup: Rect = undefined;
+    var area: Rect = undefined;
+    if (GetWindowRect(host, &area) == 0 or GetWindowRect(menu, &popup) == 0) return error.MenuMissing;
+    const height = popup.bottom - popup.top - 4;
+    if (@mod(height, count) != 0) return error.WrongMenuRows;
+    const row = @divExact(height, count);
+    try mouse(host, 0x205, 210, popup.top - area.top + 2 + index * row + @divTrunc(row, 2));
+    for (0..100) |_| {
+        if (IsWindow(menu) == 0) return;
+        Sleep(50);
+    }
+    return error.MenuStuck;
+}
+
+fn inactiveActions(host: HWND, pid: u32, first: HWND, title: Wide) !void {
+    const second = try newClient(host, title, null);
+    Sleep(450);
+    try tile(host, first, second);
+    try expectFocus(second, "before inactive picks");
+    var a: Rect = undefined;
+    var b: Rect = undefined;
+    var area: Rect = undefined;
+    if (GetWindowRect(host, &area) == 0 or GetWindowRect(first, &a) == 0 or GetWindowRect(second, &b) == 0) return error.LostClient;
+    const x = a.left - area.left + 30;
+    const y = a.top - area.top + 30;
+    const bx = b.left - area.left + 30;
+    const by = b.top - area.top + 30;
+    // Release over a different client. Neither should receive Delete.
+    try actionRow(host, pid, 3, 5);
+    try mouse(host, 0x204, x, y);
+    try mouse(host, 0x205, bx, by);
+    try expectFocus(second, "cancelled Delete");
+    try visible(first, second, 2);
+    try actionRow(host, pid, 4, 5);
+    try mouse(host, 0x204, x, y);
+    try mouse(host, 0x205, x, y);
+    try visible(first, second, 1);
+    try expectFocus(second, "Hide inactive");
+    try actionRow(host, pid, 5, 6);
+    try visible(first, second, 2);
+    try expectFocus(first, "Restore from menu");
+    try actionRow(host, pid, 3, 5);
+    try mouse(host, 0x204, bx, by);
+    try mouse(host, 0x205, bx, by);
+    for (0..100) |_| {
+        if (IsWindow(second) == 0) break;
+        Sleep(50);
+    } else return error.DeleteFailed;
+    try expectFocus(first, "Delete inactive");
+    std.debug.print("inactive Hide, menu Restore and Delete passed\n", .{});
+}
+
 fn mouse(w: HWND, msg: u32, x: i32, y: i32) !void {
     const xy = @as(isize, @intCast(y)) << 16 | x;
     if (PostMessageW(w, msg, if (msg == 0x205) 0 else 2, xy) == 0) return error.PostFailed;
@@ -504,6 +559,7 @@ pub fn main(init: std.process.Init) !void {
     const sink = try waitForWindow(manager_pid, wide("STATIC"));
     try expectFocus(sink, "Delete after desktop round trip");
 
+    try inactiveActions(w, manager_pid, first, title);
     // If the saved client closes on the inactive desktop, switching
     // back must leave its visible sibling inactive as well.
     const away = try newClient(w, title, null);
