@@ -115,3 +115,18 @@ with tempfile.TemporaryDirectory() as tmp:
     ):
         check(b"a\naaba\n.\n" + command + b"\n,n\nw dest\nQ\n")
     check("a\n日月星\n.\ns/^(.)/\\1\\\n/g\n,n\nw dest\nQ\n".encode())
+
+    # Plain global deletion uses gdelete. A single removal preserves
+    # dot unless it would be past the end. A suffix uses ordinary d.
+    src.write_bytes(b"a\nb\nc\nd\n")
+    for cmd in ("1p\ng/c/d", "4p\ng/b/d", "2p\ng/a|c/d", "1p\ng/a|d/d",
+                "3p\ng/b/dp", "3p\nv/a|b|d/d", "2,3g/./d", "g/no/d",
+                "1ka\n3kb\ng/b/d\n'ap\n'bp", "g/./d", "v/no/d"):
+        check((cmd + "\n.=\n,p\nw dest\nQ\n").encode(), "src")
+
+    # Searches, global selections and substitutions share libregexp
+    # class syntax, fixed parser limits and equal-length capture order.
+    for cmd in ("/[a-b-d]/p", "g/[a-b-d]/n", "v/[^-a]/p",
+                ",s/[a-b-d]+/X/g", r"1s/(a*)(a*)/[\1][\2]/",
+                "g/[" + "x" * 32 + "]/p", "/" + "(" * 20 + "x" + ")" * 20 + "/p"):
+        check((cmd + "\n.=\n,p\nw dest\nQ\n").encode(), "src")
