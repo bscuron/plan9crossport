@@ -1317,6 +1317,15 @@ test "ndbipinfo keeps host lines ahead of inherited network attributes" {
     try t.expectEqualStrings("/104", fallback.lookup(0, "ipmask").?);
 }
 
+// Zig's Windows backend supports timestamps on files but panics on
+// Dir.setTimestamps. Close the writer before rechecking the open database.
+fn changeFixtureTime(dir: Io.Dir) !void {
+    const io = std.testing.io;
+    const file = try dir.openFile(io, "main", .{ .mode = .read_write });
+    defer file.close(io);
+    try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .fromNanoseconds(std.time.ns_per_s) } });
+}
+
 test "ndbopen orders files and ndbreopen only rewinds one cursor" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -1341,7 +1350,7 @@ test "ndbopen orders files and ndbreopen only rewinds one cursor" {
     try ndbreopen(db);
     try t.expectEqualStrings("updated", ndbparse(db).?.fields[0].value);
     try t.expectEqualStrings("parent", ndbparse(parent).?.fields[0].value);
-    try tmp.dir.setTimestamps(t.io, "main", .{ .modify_timestamp = .{ .new = .fromNanoseconds(1000000000) } });
+    try changeFixtureTime(tmp.dir);
     try t.expect(ndbchanged(parent));
     try ndbreopen(parent);
     try t.expect(!ndbchanged(parent));
@@ -1418,7 +1427,7 @@ test "file searches cache first hits, resume across files and reread changed sou
     try t.expectEqualStrings("2", db.cache.items[127].value);
     try t.expectEqualStrings("second", (try cached.nextValue("tag")).?);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "main", .data = "sys=a tag=updated\n" });
-    try tmp.dir.setTimestamps(t.io, "main", .{ .modify_timestamp = .{ .new = .fromNanoseconds(1000000000) } });
+    try changeFixtureTime(tmp.dir);
     var fresh = db.search("sys", "a", &log.writer);
     try t.expectEqualStrings("updated", (try fresh.nextValue("tag")).?);
     try t.expectEqual(1, db.cache.items.len);
