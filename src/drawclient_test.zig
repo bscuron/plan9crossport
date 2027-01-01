@@ -154,6 +154,21 @@ test "libdraw named attachment, public screen, stacking and window origins" {
     try t.expectError(error.ServerError, d.namedImage("other"));
     try owner.free();
     try checkPrimitives(&d);
+    for ([_]u32{ draw.XRGB32, draw.GREY8, draw.RGB24 }) |chan| {
+        const mix = try d.allocImageMix(chan, 0x000000ff, 0xffffffff);
+        try t.expect(mix.repl);
+        var sample = try mem.Image.init(t.allocator, mix.r, chan);
+        defer sample.deinit();
+        try d.unloadImage(mix.id, sample);
+        if (chan == draw.GREY8) {
+            try t.expectEqual(draw.Rect(0, 0, 2, 2), mix.r);
+            try t.expectEqualSlices(u8, &.{ 0, 255, 255, 255 }, sample.data);
+        } else {
+            try t.expectEqual(draw.Rect(0, 0, 1, 1), mix.r);
+            try t.expectEqual(@as(u32, 0xc0c0c0ff), sample.rgba(draw.ZP));
+        }
+        try mix.free();
+    }
 }
 
 fn checkPrimitives(d: *Display) !void {

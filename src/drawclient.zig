@@ -16,6 +16,7 @@ tag: u8 = 0,
 image_id: u32 = 0,
 screen_id: u32 = 0,
 constants: [2]?Image = .{ null, null },
+quarter_mask: ?Image = null,
 
 pub fn open(io: Io, a: Alloc, argv: []const Str, env: ?*const std.process.Environ.Map, size: Str, title: Str) !Display {
     var d = Display{ .io = io, .a = a, .child = try std.process.spawn(io, .{ .argv = argv, .environ_map = env, .stdin = .pipe, .stdout = .pipe }) };
@@ -367,6 +368,20 @@ fn constant(d: *Display, white: bool) !Image {
 }
 pub fn allocImage(d: *Display, r: draw.Rectangle, chan: u32, repl: bool, color: u32) !Image {
     return d.allocate(0, r, chan, repl, .backup, color);
+}
+// Pass the target screen channel explicitly, including for public screens.
+// Indexed and grayscale displays use one foreground pixel per 2x2 tile.
+pub fn allocImageMix(d: *Display, chan: u32, color1: u32, color3: u32) !Image {
+    const one = draw.Rect(0, 0, 1, 1);
+    const textured = draw.chantodepth(chan) <= 8;
+    if (!textured and d.quarter_mask == null)
+        d.quarter_mask = try d.allocImage(one, draw.GREY8, true, 0x3f3f3fff);
+    const fg = try d.allocImage(one, chan, !textured, color1);
+    defer fg.free() catch {};
+    const tile = try d.allocImage(if (textured) draw.Rect(0, 0, 2, 2) else one, chan, true, color3);
+    errdefer tile.free() catch {};
+    try tile.genDraw(one, fg, draw.ZP, if (textured) null else d.quarter_mask, draw.ZP, .SoverD);
+    return tile;
 }
 fn allocate(d: *Display, screen: u32, r: draw.Rectangle, chan: u32, repl: bool, refresh: Refresh, color: u32) !Image {
     if (draw.chantodepth(chan) == 0) return error.BadChannel;
