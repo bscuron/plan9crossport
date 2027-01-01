@@ -808,15 +808,60 @@ const Reader = struct {
         try r.deleted.put(save.permanent, raw.ptr, {});
     }
 
+    const raw_pipe = 1;
+
+    fn shell(r: *Reader, args: Str, input: ?Str) !void {
+        const save = r.save orelse return error.IllegalCommand;
+        const exe = if (@import("builtin").os.tag == .windows) "rc.exe" else "rc";
+        const root = save.env.get("PLAN9") orelse "";
+        const program = if (std.fs.path.isAbsolute(root))
+            try std.fs.path.join(r.a, &.{ root, "bin", exe })
+        else blk: {
+            const bin = try std.process.executableDirPathAlloc(r.io, r.a);
+            const dir = if (eq(std.fs.path.basename(bin), "upas")) std.fs.path.dirname(bin) orelse bin else bin;
+            break :blk try std.fs.path.join(r.a, &.{ dir, exe });
+        };
+        // bangcmd and xpipecmd rejoin the command arguments with a
+        // trailing space. Only reader input enters rc's command string.
+        var words = std.mem.tokenizeAny(u8, args, " \t\r\n");
+        var cmd = Io.Writer.Allocating.init(r.a);
+        while (words.next()) |word| {
+            try cmd.writer.writeAll(word);
+            try cmd.writer.writeByte(' ');
+        }
+        try r.out.flush();
+        var child = std.process.spawn(r.io, .{
+            .argv = &.{ program, "-c", cmd.written() },
+            .environ_map = save.env,
+            .stdin = if (input == null) .inherit else .pipe,
+        }) catch |err| {
+            if (err == error.Canceled or err == error.OutOfMemory) return err;
+            std.debug.print("!couldn't exec {s}\n", .{program});
+            return r.out.writeAll("!\n");
+        };
+        defer child.kill(r.io);
+        if (input) |bytes| {
+            const pipe = child.stdin.?;
+            defer pipe.close(r.io);
+            child.stdin = null;
+            pipe.writeStreamingAll(r.io, bytes) catch |err| switch (err) {
+                error.BrokenPipe => {}, // A command can exit before consuming the body.
+                else => return err,
+            };
+        }
+        _ = try child.wait(r.io);
+        try r.out.writeAll("!\n");
+    }
+
     const help_op = 0;
 
     fn help(r: *Reader) !void {
-        try r.out.writeAll("/re/     search forward in summaries\n?re?     search backward in summaries\n%re%     search raw messages\ng/re/    run a command on each match\nb        print the next 10 headers\nd        mark for deletion\ndp       mark for deletion and print next message\nu        remove deletion mark\nf        file message by from address\nh        print elided message summary (,h for all)\nH        print message's MIME structure\ni        incorporate new mail\ny        synchronize with mail box\np        print the processed message\nP        print the raw message\ns [file] append message to mailbox (default stored)\nw [file] write decoded body (default attachment filename)\n=        print current message number\nq        exit and remove all deleted mail\nx        exit without flushing deleted messages\n");
+        try r.out.writeAll("/re/     search forward in summaries\n?re?     search backward in summaries\n%re%     search raw messages\ng/re/    run a command on each match\nb        print the next 10 headers\nd        mark for deletion\ndp       mark for deletion and print next message\nu        remove deletion mark\nf        file message by from address\nh        print elided message summary (,h for all)\nH        print message's MIME structure\ni        incorporate new mail\ny        synchronize with mail box\np        print the processed message\nP        print the raw message\ns [file] append message to mailbox (default stored)\nw [file] write decoded body (default attachment filename)\n|cmd     pipe message body to a command\n||cmd    pipe raw message to a command\n!cmd     run a command\n=        print current message number\nq        exit and remove all deleted mail\nx        exit without flushing deleted messages\n");
     }
 
     // The C dispatcher calls the command on &top for address zero and
     // empty global selections. Header commands leave the current dot alone.
-    fn atTop(r: *Reader, op: u8) !bool {
+    fn atTop(r: *Reader, op: u8, args: Str) !bool {
         const top = Location{ .items = r.messages, .natural = r.cur.natural };
         switch (op) {
             help_op => try r.help(),
@@ -830,6 +875,11 @@ const Reader = struct {
             'b' => try r.browse(top),
             'i', 'y' => try r.incorporate(top),
             'p', 'P', '"' => r.cur = top,
+            '!' => {
+                try r.shell(args, null);
+                r.cur = top;
+            },
+            '|', raw_pipe => return error.Address,
             'w', 's', 'f', 'd' => return error.Address,
             else => return error.IllegalCommand,
         }
@@ -864,16 +914,23 @@ const Reader = struct {
             if (to < from) return error.NullRange;
         }
         s = std.mem.trimStart(u8, s, " \t");
-        const token = if (s.len == 0) "p" else s[0 .. std.mem.findAny(u8, s, " \t\r") orelse s.len];
+        // parsecmd inserts a separator after an initial run of ! and |.
+        const attached = std.mem.findNone(u8, s, "!|") orelse s.len;
+        const token = if (s.len == 0) "p" else if (attached != 0) s[0..attached] else s[0 .. std.mem.findAny(u8, s, " \t\r") orelse s.len];
+        const args = if (s.len == 0) "" else std.mem.trimStart(u8, s[token.len..], " \t\r");
         const prefix = token.len > 1 and token[0] == 'd';
         const cmd = token[@intFromBool(prefix)..];
-        const op: u8 = if (eq(cmd, "help")) help_op else if (cmd.len == 1 and std.mem.findScalar(u8, "bdfhHiupPy\"qx=sw", cmd[0]) != null) cmd[0] else return error.IllegalCommand;
-        if (s.len > token.len and std.mem.findScalar(u8, "=sw", op) == null) {
+        const op: u8 = if (eq(cmd, "help")) help_op else if (eq(cmd, "||")) raw_pipe else if (cmd.len == 1 and std.mem.findScalar(u8, "bdfhHiupPy\"qx=sw|!", cmd[0]) != null) cmd[0] else return error.IllegalCommand;
+        if (args.len != 0 and op != raw_pipe and std.mem.findScalar(u8, "=sw!|", op) == null) {
             try r.out.print("!{s} doesn't take an argument\n", .{cmd});
             return true;
         }
+        if ((op == '|' or op == raw_pipe) and args.len == 0) {
+            try r.out.writeAll("!usage: | cmd\n");
+            return true;
+        }
         if (r.singleton and op == 'i') return error.IllegalCommand;
-        if ((from == 0 and to == 0) or (global and last == 0)) return r.atTop(op);
+        if ((from == 0 and to == 0) or (global and last == 0)) return r.atTop(op, args);
         if (from == 0 or to < from or to > last) return error.Address;
         var any = false;
         for (from..to + 1) |id| {
@@ -913,10 +970,13 @@ const Reader = struct {
                     try summary(r, r.out, label, m);
                     try r.out.writeByte('\n');
                 },
+                '!' => try r.shell(args, null),
+                '|' => try r.shell(args, m.body),
+                raw_pipe => try r.shell(args, m.raw),
                 'p' => try r.print(&loc, label, true),
                 'P' => try r.out.writeAll(m.raw),
                 's', 'w', 'f' => {
-                    const path = std.mem.trimStart(u8, s[token.len..], " \t");
+                    const path = args;
                     const root = if (loc.depth == 0) m else &r.messages[loc.parents[0] - 1];
                     const save = r.save orelse return error.MissingFilename;
                     const result = if (op == 'f')
@@ -938,13 +998,13 @@ const Reader = struct {
                 '"' => try quoted(r.a, r.out, m),
                 else => return error.IllegalCommand,
             }
-            if (saving or op == 'p' or op == 'P' or op == '"' or op == 'i' or op == 'y') r.cur = loc;
+            if (saving or op == '!' or op == '|' or op == raw_pipe or op == 'p' or op == 'P' or op == '"' or op == 'i' or op == 'y') r.cur = loc;
             if ((prefix or op == 'd') and r.singleton) {
                 try r.flushDeleted();
                 return false;
             }
         }
-        if (!any) return r.atTop(op);
+        if (!any) return r.atTop(op, args);
         if (op == 'i' or op == 'y') try r.incorporate(r.cur);
         if (op == 'y') try r.flushDeleted();
         return true;
@@ -1117,7 +1177,8 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
         // Direct server display copies the body up to its last byte.
         try reader.print(&reader.cur, try reader.cur.label(a), selection == null);
     } else try out.print("{d} message{s}\n", .{ messages.len, if (messages.len == 1) "" else "s" });
-    var buf: [4096]u8 = undefined;
+    // ! commands share stdin. Keep the next line available to rc.
+    var buf: [1]u8 = undefined;
     var stdin = Io.File.stdin().readerStreaming(io, &buf);
     try reader.interact(gpa, &stdin.interface);
     return 0;
