@@ -345,7 +345,7 @@ const Window = struct {
         try w.doc.changes.ensureUnusedCapacity(h.a, 1);
         const was_modified = w.doc.dirty;
         const append = where.start == w.doc.body.items.len;
-        try w.editPair(h, where, new, remove, insert);
+        try w.editPair(h, where, new, remove, insert, false);
         if (!unmarked) return w.recordChange(h, where.start, old, new, false, was_modified);
 
         // With nomark, fileinsert and filedelete add a delta to the
@@ -440,7 +440,7 @@ const Window = struct {
                 w.doc.stamp = c.name_stamp;
                 w.doc.changes.items[index].name_stamp = previous_stamp;
             } else {
-                try w.editFrom(h, .{ .start = c.at, .end = c.at + from.len }, to, h.event_origin);
+                try w.editPair(h, .{ .start = c.at, .end = c.at + from.len }, to, h.event_origin, h.event_origin, true);
                 w.dot = .{ .start = c.at, .end = c.at + to.len };
             }
             w.doc.revision = if (redo) w.doc.revision + 1 else w.doc.revision - 1;
@@ -1228,9 +1228,9 @@ const Window = struct {
         try w.replacePair(h, where, text, source, source, unmarked);
     }
     fn editFrom(w: *Window, h: *Host, where: Range, text: Str, source: u8) !void {
-        return w.editPair(h, where, text, source, source);
+        return w.editPair(h, where, text, source, source, false);
     }
-    fn editPair(w: *Window, h: *Host, where: Range, text: Str, remove: u8, insert: u8) !void {
+    fn editPair(w: *Window, h: *Host, where: Range, text: Str, remove: u8, insert: u8, replay: bool) !void {
         // Reserve every destination before publishing any notifications.
         const doc = w.doc;
         try doc.body.ensureTotalCapacity(h.a, doc.body.items.len - (where.end - where.start) + text.len);
@@ -1249,7 +1249,9 @@ const Window = struct {
             if (view != w) view.join_next = false;
             view.menu_origin = if (text.len != 0) insert else remove;
             view.dirty = true;
-            view.rebase(where, text, view == w);
+            // winundo restores peer selections from the frame, where
+            // frinsert advances endpoints exactly at the insertion.
+            view.rebase(where, text, view == w or replay);
         }
         doc.dirty = true;
     }
@@ -1286,7 +1288,7 @@ const Window = struct {
         w.addr = where;
         w.addr_runes = null;
     }
-    fn rebase(w: *Window, where: Range, text: Str, writer: bool) void {
+    fn rebase(w: *Window, where: Range, text: Str, advance_endpoints: bool) void {
         // textdelete collapses endpoints in the removed range to its
         // start. textinsert leaves them there in other Zerox views.
         // QWdata advances only the writing view past the insertion.
@@ -1294,7 +1296,7 @@ const Window = struct {
             if (pos.* < where.start) continue;
             const offset = pos.* -| where.end;
             pos.* = where.start + offset;
-            if (writer or offset != 0) pos.* += text.len;
+            if (advance_endpoints or offset != 0) pos.* += text.len;
         }
         if (w.origin > where.start) w.origin = where.start;
         if (w.last_input > where.start) w.last_input = where.start + text.len + (w.last_input -| where.end);
@@ -1962,9 +1964,10 @@ const Fid = struct {
             return;
         }
         const at = Range{ .start = f.output.end, .end = f.output.end };
-        const continued = f.mode == null or (w.nomark and w.doc.pending_mark == .none);
-        if (continued and f.marked and w.doc.revision != 0 and w.doc.saved_revision != w.doc.revision) {
-            // Keep a single undo record even across many protocol frames.
+        // Keep each 9P write as a delta in the same sequence. Redo
+        // selects only the final insertion. Internal pipe chunks can
+        // still share a single record.
+        if (f.mode == null and f.marked and w.doc.revision != 0 and w.doc.saved_revision != w.doc.revision) {
             const replacement = &w.doc.changes.items[w.doc.revision - 1].after;
             try replacement.ensureUnusedCapacity(h.a, bytes.len);
             try w.editFrom(h, at, bytes, 'F');
@@ -9552,6 +9555,42 @@ test "Acme wrsel observes clean, mark and data clunk between writes and ends nom
             try w.history(&h, false);
             try t.expectEqualStrings(expected, w.doc.body.items);
         }
+    }
+}
+
+test "Acme Zerox Undo and Redo restore peer carets and select the last wrsel write" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |mark| {
+        var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+        defer h.deinit();
+        const w = try h.create("one");
+        try w.write(&h, .body, "abcλdef");
+        try w.control(&h, "clean");
+        w.dot = .{ .start = 1, .end = 5 };
+        const peer = try h.zerox(w);
+        var s = Session{ .h = &h };
+        defer s.reset();
+        try s.fids.put(h.a, 1, .{ .node = .{ .kind = .wrsel, .id = peer.id } });
+        try t.expectEqual(.Ropen, (try s.dispatch(&.{ .kind = .Topen, .fid = 1, .mode = 1 }, h.io)).kind);
+        for ([_]Str{ "Ω", "abc", "z" }, 0..) |part, i| {
+            if (i == 1) try w.control(&h, if (mark) "mark" else "nomark");
+            try t.expectEqual(.Rwrite, (try s.dispatch(&.{ .kind = .Twrite, .fid = 1, .data = part }, h.io)).kind);
+        }
+        _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
+        try w.history(&h, false);
+        if (mark) {
+            try t.expectEqualStrings("aΩdef", w.doc.body.items);
+            try t.expectEqual(Range{ .start = 1, .end = 3 }, peer.dot);
+            try w.history(&h, false);
+        }
+        try t.expectEqualStrings("abcλdef", w.doc.body.items);
+        try t.expectEqual(Range{ .start = 1, .end = 5 }, w.dot);
+        try t.expectEqual(Range{ .start = 5, .end = 5 }, peer.dot);
+        try w.history(&h, true);
+        if (mark) try w.history(&h, true);
+        try t.expectEqualStrings("aΩabczdef", w.doc.body.items);
+        try t.expectEqualStrings("z", w.doc.body.items[w.dot.start..w.dot.end]);
+        try t.expectEqual(Range{ .start = 7, .end = 7 }, peer.dot);
     }
 }
 

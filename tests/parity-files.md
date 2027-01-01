@@ -446,3 +446,17 @@ just `!` in all four cases. Further Undo commands give these last lines.
 | Send `mark` to ctl | aXc | abc | abc |
 | Send `nomark` to ctl | abc | abc | abc |
 | Open and clunk data | aXYc | aXc | abc |
+
+### Shared wrsel history in Zerox
+
+Open `Zerox\nUndo\nRedo\nabcλdef` and create a Zerox. Set both
+selections to `#17,#20`. In window 2 open `wrsel` and write `Ω`. In
+window 1 send `mark` to ctl. Write `abc` and `z` separately to the
+open handle, then close it. Window 2 selects `Ωabcz`.
+
+Execute Undo twice in window 1. The first leaves `Ω` selected in
+window 2. The second restores `bcλ` selected in window 1, with the
+window 2 caret at `#20`. Redo twice. Window 1 now selects just `z`
+and window 2 has its caret at `#22`. Using `nomark` instead reaches
+these same endpoints in one Undo and one Redo. With `clean`, the
+subsequent writes have no Undo record and the output stays intact.
