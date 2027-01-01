@@ -3,7 +3,8 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Str = []const u8;
 const fmtString = @import("utf.zig").fmtString;
-const bio_size = 8192;
+const bio = @import("bio.zig");
+const bio_size = bio.buffer_size;
 // Affix masks and ordered transformation tables from Plan 9 spell/code.h and sprog.c.
 const ED: u32 = (1 << 0);
 const ADJ: u32 = (1 << 1);
@@ -535,9 +536,9 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
     } else {
         var buf: [bio_size]u8 = undefined;
         var r = Io.File.stdin().readerStreaming(io, &buf);
-        while (true) {
-            const line = r.interface.takeSentinel('\n') catch break;
-            if (!try process(&checker, out, &misses, line)) break;
+        var input = bio.Biobuf{ .reader = &r.interface };
+        while (input.rdline('\n') catch null) |line| {
+            if (!try process(&checker, out, &misses, line[0 .. line.len - 1])) break;
             if (out.buffered().len > 0) try out.flush();
         }
     }
