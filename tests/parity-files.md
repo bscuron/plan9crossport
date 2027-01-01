@@ -481,3 +481,18 @@ With a fresh pair replace `#600,#610` in the second window via
 `wrsel` with `Ωxyz`. Clunk reveals the output. Set the second dot to
 `#6,#8` without sending show, then execute Undo in the first window.
 The second dot lands at its new frame origin, `#564`.
+
+### Addressed writes across the visible frame
+
+In one 800×600 column with lucsans/unicode.8, open 180 copies of
+`012345678\n`. Set dot to `#600,#604` and send show. The first visible
+line starts at rune 510. To sample the origin, click (18,55), send
+`addr=dot` and subtract the rune count of a full `data` read from
+the body length. Restore dot without sending show before each edit.
+
+Read `#10,#14`, `#1400,#1404` and `#650,#654` through `xdata`, then
+reset each address before writing through `data`. Each read returns
+`0123`. Replace the first two ranges with `Ω12x`. Neither scrolls.
+Replace the third with 50 copies of `Ω01234567\n`. The insertion starts
+in the visible frame, so Acme scrolls to rune 1060 to reveal its end.
+The original selection still reads `0123` after each write.
