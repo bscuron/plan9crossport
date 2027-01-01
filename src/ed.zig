@@ -240,7 +240,7 @@ const Editor = struct {
             if (e.re) |*old| old.deinit();
             e.re = null;
             if (pattern.len > 256 or escapedNewline(pattern)) return error.Syntax;
-            e.re = try regexp.EditorMatcher.init(e.gpa, pattern, .{});
+            e.re = try regexp.EditorMatcher.init(e.gpa, pattern, .{ .libregexp = true });
         }
         if (e.re == null) return error.NoPattern;
     }
@@ -433,6 +433,25 @@ const Editor = struct {
         return print_after;
     }
 
+    // gdelete in ed.c compacts the buffer starting at the first
+    // selected line. Only subsequent deletions move dot to the gap.
+    fn globalDelete(e: *Editor) void {
+        const lines = e.lines.items;
+        var dest: usize = 0;
+        for (lines, 0..) |line, i| {
+            if (line.selected) {
+                if (dest != i) e.dot = dest + 1;
+            } else {
+                if (dest != i) lines[dest] = line;
+                dest += 1;
+            }
+        }
+        if (dest == lines.len) return;
+        e.lines.items.len = dest;
+        e.dot = @min(e.dot, dest);
+        e.changed = true;
+    }
+
     fn command(e: *Editor, text: Str, input: *Io.Reader, global_cmd: bool) anyerror!void {
         var s = text;
         var addr = try e.address(&s);
@@ -557,6 +576,7 @@ const Editor = struct {
                 try e.compile(&s, delim);
                 const script = try e.globalScript(s, input);
                 for (e.lines.items, 1..) |*line, i| line.selected = i >= first and i <= last and ((try e.re.?.find(line.text, 0) != null) == (op == 'g'));
+                if (std.mem.eql(u8, script, "d\n")) return e.globalDelete();
                 while (!e.quitting) {
                     for (e.lines.items, 1..) |*line, i| {
                         if (!line.selected) continue;
