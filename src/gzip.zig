@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const flate = @import("flate.zig");
+const fmt = @import("format.zig");
 const meta = @import("metadata.zig");
 const Str = []const u8;
 const Args = []const [:0]const u8;
@@ -8,6 +9,7 @@ const Options = struct {
     decode: bool,
     stdout: bool = false,
     table: bool = false,
+    stdin: bool = false,
     verbose: bool = false,
     debug: usize = 0,
     times: bool = false,
@@ -63,8 +65,10 @@ fn decompress(io: Io, alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer,
         if (flags & 2 != 0) try in.discardAll(2);
         // Once a new header is accepted, failures belong to that member.
         diag.completed = 0;
-        if (opts.verbose and !opts.table) std.debug.print("extracting {s} to {s}\n", .{ name, dest });
-        const stats = flate.inflate(alloc, in, if (opts.table) null else out) catch |err| return switch (err) {
+        if (opts.verbose and !opts.table) _ = try fmt.fprint(io, .stderr(), "extracting %s to %s\n", &.{ .{ .str = name }, .{ .str = dest } });
+        // Only gunzipf disables the output fd for -t. The stdin path
+        // writes each decoded member to fd 1 before printing its name.
+        const stats = flate.inflate(alloc, in, if (opts.table and !opts.stdin) null else out) catch |err| return switch (err) {
             error.EndOfStream, error.ReadFailed => error.InflateInput,
             error.WriteFailed => error.InflateOutput,
             error.OutOfMemory => error.InflateMemory,
@@ -78,11 +82,11 @@ fn decompress(io: Io, alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer,
         if (diag.observed != count) return error.BadLength;
         if (opts.table) {
             if (opts.verbose) {
-                try out.print("{s:<32} {d:>10} ", .{ name, count });
+                try fmt.fmtprint(out, "%-32s %10ld ", &.{ .{ .str = name }, .{ .int = count } });
                 var seconds: [16]u8 = undefined;
                 const stamp = try std.fmt.bufPrintSentinel(&seconds, "{d}", .{mtime}, 0);
                 _ = try @import("calendar.zig").date(io, opts.zone, &.{stamp}, out);
-            } else try out.print("{s}\n", .{name});
+            } else try fmt.fmtprint(out, "%s\n", &.{.{ .str = name }});
         } else if (opts.times and mtime != 0) {
             if (file) |f| {
                 try out.flush();
@@ -218,13 +222,17 @@ fn process(io: Io, alloc: std.mem.Allocator, opts: Options, path: ?Str, out: *Io
 pub fn run(io: Io, alloc: std.mem.Allocator, zone: ?Str, decode: bool, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var opts: Options = .{ .decode = decode, .zone = zone };
+    var compression_only = false;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const arg = args[0];
         args = args[1..];
         if (std.mem.eql(u8, arg, "--")) break;
         for (arg[1..]) |c| {
-            if (std.mem.findScalar(u8, if (opts.decode) "ctvTD" else "vcDdftT123456789", c) == null) {
-                std.debug.print("{s}\n", .{if (opts.decode) "usage: gunzip [-ctvTD] [file ....]" else "usage: gzip [-vcD] [-1-9] [file ...]"});
+            // gzip -d execs gunzip with only the d flag removed. Earlier
+            // flags must be accepted by both parsers.
+            const allowed: Str = if (opts.decode) "ctvTD" else "vcDdf123456789";
+            if (std.mem.findScalar(u8, allowed, c) == null or (c == 'd' and compression_only)) {
+                std.debug.print("{s}\n", .{if (opts.decode or c == 'd') "usage: gunzip [-ctvTD] [file ....]" else "usage: gzip [-vcD] [-1-9] [file ...]"});
                 return 1;
             }
             switch (c) {
@@ -234,15 +242,16 @@ pub fn run(io: Io, alloc: std.mem.Allocator, zone: ?Str, decode: bool, argv: Arg
                 'D' => opts.debug += 1,
                 't' => opts.table = true,
                 'T' => opts.times = true,
-                '1'...'9' => opts.level = c - '0',
+                '1'...'9' => {
+                    compression_only = true;
+                    opts.level = c - '0';
+                },
+                'f' => compression_only = true,
                 else => {},
             }
         }
     }
-    if (!opts.decode and (opts.table or opts.times)) {
-        std.debug.print("usage: gzip [-vcD] [-1-9] [file ...]\n", .{});
-        return 1;
-    }
+    opts.stdin = args.len == 0;
     var status: u8 = 0;
     var stdout_closed = false;
     for (0..@max(args.len, 1)) |i| {
@@ -309,4 +318,22 @@ test "gunzip uses the Plan 9 single-byte extra field length before name and comm
     var diag = Diagnostic{};
     try decompress(std.testing.io, std.testing.allocator, &in, &out, .{ .decode = true, .table = true }, "", null, &diag);
     try std.testing.expectEqualStrings("name\n", out.buffered());
+}
+
+test "gunzip -t writes each payload before the name only on stdin" {
+    const t = std.testing;
+    var bytes: [256]u8 = undefined;
+    var encoded = Io.Writer.fixed(&bytes);
+    for ([_]Str{ "λ", "x\xc2" }) |name| {
+        var src = Io.Reader.fixed("abc");
+        try compress(t.allocator, &src, &encoded, name, 0, 6);
+    }
+    for ([_]bool{ false, true }) |stdin| {
+        var in = Io.Reader.fixed(encoded.buffered());
+        var buf: [64]u8 = undefined;
+        var out = Io.Writer.fixed(&buf);
+        var diag = Diagnostic{};
+        try decompress(t.io, t.allocator, &in, &out, .{ .decode = true, .table = true, .stdin = stdin }, "<stdout>", null, &diag);
+        try t.expectEqualStrings(if (stdin) "abcλ\nabcx\n" else "λ\nx\n", out.buffered());
+    }
 }

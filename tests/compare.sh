@@ -190,6 +190,17 @@ compare gzip -vc "$tmp/input" "$tmp/lines" "$tmp/input"
 compare gzip -c "$tmp/absent" "$tmp/input" "$tmp/lines"
 compare gunzip -c "$tmp/created" "$tmp/created"
 compare gunzip -t "$tmp/created"
+(
+    export PATH="$ref:$PATH"
+    compare gzip -td "$tmp/created"
+    compare gzip -c1d "$tmp/created"
+    compare gzip -dt "$tmp/created"
+)
+# On stdin, table mode emits each member's bytes before the name.
+cat "$tmp/created" "$tmp/created" > "$tmp/lines"
+"$ref/gunzip" -t < "$tmp/lines" > "$tmp/ref"
+"$nine" gunzip -t < "$tmp/lines" > "$tmp/got"
+cmp "$tmp/ref" "$tmp/got"
 compare gunzip -c "$tmp/created"
 "$nine" gzip -c "$tmp/input" > "$tmp/created"
 "$nine" gzip -DDDc "$tmp/input" > "$tmp/got" 2>"$tmp/err"
