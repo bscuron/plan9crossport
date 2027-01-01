@@ -1029,7 +1029,9 @@ const Editor = struct {
                     if (t.cursor < t.output.items.len) return;
                     if (!t.hold) try t.commitLines(session);
                 }
-                t.show = t.len();
+                // wpaste keeps the edited selection in place. Only Send
+                // explicitly shows the end of the transcript.
+                if (send) t.show = t.len();
             },
         }
     }
@@ -1601,6 +1603,44 @@ test "9term Look leaves long overlapping selections in place" {
     try t.expectEqual(4, text.end);
 }
 
+test "9term paste preserves the viewport after Look wraps through held input" {
+    const t = std.testing;
+    const a = t.allocator;
+    var text = Text{ .a = a, .hold = true };
+    defer text.deinit();
+    var grid = Grid{ .a = a, .rows = 5, .cols = 24, .tab = 8, .cw = 8, .lh = 12 };
+    defer grid.lines.deinit(a);
+    var env = Env.init(a);
+    defer env.deinit();
+    var editor = Editor{ .io = t.io, .env = &env };
+    defer editor.clip.deinit(a);
+    const fake = struct {
+        fn send(_: @This(), _: Str) !void {
+            unreachable;
+        }
+        fn cooked(_: @This()) bool {
+            return true;
+        }
+    }{};
+    for ("ab\nx\nx\nx\nx\nab\nx") |c| try text.insert(c);
+    text.anchor = 0;
+    text.end = 2;
+    try grid.layout(&text);
+    try editor.action(.look, &text, &grid, fake);
+    try t.expectEqual(11, text.anchor);
+    try t.expectEqual(1, grid.first);
+    try editor.action(.look, &text, &grid, fake);
+    try t.expectEqual(0, text.anchor);
+    try t.expectEqual(0, grid.first);
+    try editor.clip.write(a, "new");
+    try editor.action(.paste, &text, &grid, fake);
+    try grid.layout(&text);
+    try t.expectEqual(0, grid.first);
+    try t.expectEqual(0, text.anchor);
+    try t.expectEqual(3, text.end);
+    try t.expectEqualSlices(u21, &.{ 'n', 'e', 'w' }, text.input.items[0..3]);
+}
+
 test "terminal selection search, cut, paste, partial line submission and send" {
     const t = std.testing;
     const a = t.allocator;
@@ -1646,6 +1686,7 @@ test "terminal selection search, cut, paste, partial line submission and send" {
     text.end = 3;
     try editor.action(.send, &text, &grid, fake);
     try t.expectEqualStrings("one two\nthreeone\n", out.written());
+    try t.expectEqual(text.len(), text.show.?);
 }
 
 test "default terminal uses Lucida bitmap, white page, I-beam caret and rune scroll bar" {
