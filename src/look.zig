@@ -71,6 +71,36 @@ fn readWord(input: *Io.Reader, buf: []u21) !?Key {
     return null;
 }
 
+// Bio reads fresh 8192-byte blocks even when a rune straddles a block
+// boundary. Keep the lookahead bytes separate here because a failed
+// rewind discards everything through the end of the current block.
+fn probeStream(input: *Io.Reader) !bool {
+    var pending: [4]u8 = undefined;
+    var n: usize = 0;
+    var first = true;
+    var count: usize = 0;
+    while (count < 4000) {
+        while (n == 0 or n < utf.required(pending[0])) {
+            pending[n] = input.takeByte() catch |err| switch (err) {
+                error.EndOfStream => return false,
+                else => return err,
+            };
+            n += 1;
+        }
+        const r = utf.decode(pending[0..n]).?;
+        if (r.value == '\n') {
+            if (!first) return true;
+            first = false;
+        } else if (!first) count += 1;
+        std.mem.copyForwards(u8, &pending, pending[r.width..n]);
+        n -= r.width;
+    }
+    // Overlong probes leave Bio active, so the final scan can still
+    // produce a match and can report the same long word again.
+    std.debug.print("Look: word too long.  Bailing out.\n", .{});
+    return true;
+}
+
 const Dictionary = struct {
     file: ?*Io.File.Reader = null,
     reader: *Io.Reader,
@@ -80,7 +110,7 @@ const Dictionary = struct {
         if (d.file) |f| try f.seekTo(offset) else d.reader.seek = @intCast(offset);
     }
 
-    fn positionStream(d: Dictionary, entry: []u21) !bool {
+    fn positionStream(d: Dictionary) !bool {
         const f = d.file.?;
         // A failed Bseek sets the base offset to -1. locate() probes
         // the second line and rewinds to offset zero, one byte into the
@@ -90,13 +120,13 @@ const Dictionary = struct {
             std.debug.print("Bseek: unknown state 0\nBseek: unknown state 0\n", .{});
             return error.ReadFailed;
         }
-        if (f.pos != 0) return false;
-        while (try utf.read(d.reader)) |r| {
-            if (r.value == '\n') break;
-        } else return false;
-        _ = try readWord(d.reader, entry) orelse return false;
-        if (f.pos > d.reader.end) return false;
-        d.reader.seek = 1;
+        const base = f.pos;
+        d.reader.seek = 0;
+        d.reader.end = 0;
+        if (!try probeStream(d.reader)) return false;
+        // Outside the initial buffer Bseek drops unread bytes on a failed
+        // rewind. The final scan starts with the next read from the pipe.
+        d.reader.seek = if (f.pos - base > d.reader.end) d.reader.end else 1;
         return true;
     }
 
@@ -120,7 +150,7 @@ const Dictionary = struct {
         if (d.size != null) {
             try d.seek(lo);
         } else {
-            const ready = d.positionStream(&entry_buf) catch |err| switch (err) {
+            const ready = d.positionStream() catch |err| switch (err) {
                 error.ReadFailed => {
                     // Bgetrune left the Bio stream inactive. Both Boffset
                     // and the final Bseek report that state to stderr.
@@ -174,7 +204,9 @@ pub fn run(io: Io, alloc: std.mem.Allocator, root: ?[]const u8, argv: []const [:
                 break;
             },
             else => {
-                std.debug.print("look: bad option {c}\nusage: look -[dfinx] [-t c] [string] [file]\n", .{flag});
+                // ARGC returns a rune, but lib9's %c emits its low byte.
+                const byte: u8 = @truncate(utf.decode(arg[next - 1 ..]).?.value);
+                std.debug.print("look: bad option {s}\nusage: look -[dfinx] [-t c] [string] [file]\n", .{if (byte < 128) @as([]const u8, &.{byte}) else ""});
                 return 1;
             },
         };
@@ -212,7 +244,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, root: ?[]const u8, argv: []const [:
     const path: ?[]const u8 = if (args.len > 0) args[0] else custom;
     if (path) |name| {
         const file = Io.Dir.cwd().openFile(io, name, .{}) catch {
-            std.debug.print("look: can't open {s}\n", .{name});
+            std.debug.print("look: can't open {f}\n", .{utf.fmtString(name)});
             return 1;
         };
         file_reader = file.reader(io, &buf);
