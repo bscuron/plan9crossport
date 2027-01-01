@@ -115,7 +115,7 @@ fn labels(d: Device, o: Object) !void {
         try fixed(out, 0.2 - half * 0.6, 2);
         try out.writeAll("em\\hbox to 0pt{");
         if (t.just != .left) try out.writeAll("\\hss ");
-        try out.writeAll(t.value);
+        try out.writeAll(if (t.missing) "(null)" else t.value);
         if (t.just != .right) try out.writeAll("\\hss");
         try out.writeAll("}}}%\n");
     }

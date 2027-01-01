@@ -4,7 +4,27 @@ const Str = []const u8;
 const Alloc = std.mem.Allocator;
 pub const P = @import("../plot/canvas.zig").XY;
 pub const Kind = enum { box, circle, ellipse, arc, line, arrow, spline, move, text, block, troff };
-pub const Text = struct { value: Str, just: enum { left, center, right } = .center, offset: i32 = 0 };
+pub const Text = struct {
+    value: Str,
+    missing: bool = false,
+    just: enum { left, center, right } = .center,
+    offset: i32 = 0,
+
+    // Contiguous modifiers set independent flags. The original devices
+    // test above before below and left justification before right.
+    fn modify(t: *Text, word: Str) bool {
+        if (eq(word, "above")) {
+            t.offset = 1;
+        } else if (eq(word, "below")) {
+            if (t.offset == 0) t.offset = -1;
+        } else if (eq(word, "ljust")) {
+            t.just = .left;
+        } else if (eq(word, "rjust")) {
+            if (t.just == .center) t.just = .right;
+        } else if (!eq(word, "center") and !eq(word, "spread")) return false;
+        return true;
+    }
+};
 pub const Object = struct {
     kind: Kind,
     center: P = .{},
@@ -609,6 +629,22 @@ pub const Layout = struct {
         for (names) |name| try self.places.put(self.a, name, o);
         try self.objects.append(self.a, o);
     }
+    // Standalone text replaces the last string's modifiers. On shapes
+    // the same isolated modifier reserves a row without a label.
+    fn isolatedModifier(self: *Layout, labels: *std.ArrayList(Text), kind: Kind, word: Str) !bool {
+        var text = Text{ .value = "" };
+        if (!text.modify(word)) return false;
+        if (kind == .text) {
+            if (labels.items.len == 0) return error.MissingLabel;
+            const last = &labels.items[labels.items.len - 1];
+            text.value = last.value;
+            last.* = text;
+        } else {
+            text.missing = true;
+            try labels.append(self.a, text);
+        }
+        return true;
+    }
     fn primitive(self: *Layout, l: *Lexer, names: []const Str, kind: Kind, group: ?*Block) !void {
         var o = Object{ .kind = kind, .head_size = .{ .x = self.get("arrowwid"), .y = self.get("arrowht") }, .head_count = @intFromFloat(@max(2, @min(100, self.get("arrowhead")))) };
         const linear = kind == .line or kind == .arrow or kind == .spline or kind == .move;
@@ -629,6 +665,7 @@ pub const Layout = struct {
         var delta = P{};
         var has = false;
         var cw = false;
+        var height_set = false;
         // An unqualified length uses curdir() while collecting attributes,
         // before linegen applies any explicit directions on this primitive.
         const initial_dir = self.dir;
@@ -637,15 +674,18 @@ pub const Layout = struct {
             const w = l.take();
             if (quoted(w) or eq(w, "sprintf")) {
                 const label = if (quoted(w)) w[1 .. w.len - 1] else try self.sprintf(l, false);
-                try labels.append(self.a, .{ .value = label });
-            } else if (eq(w, "above") or eq(w, "below") or eq(w, "ljust") or eq(w, "rjust") or eq(w, "center")) {
-                if (labels.items.len == 0) return error.MissingLabel;
-                const t = &labels.items[labels.items.len - 1];
-                if (eq(w, "above")) t.offset = 1 else if (eq(w, "below")) t.offset = -1 else t.just = if (eq(w, "ljust")) .left else if (eq(w, "rjust")) .right else .center;
+                var text = Text{ .value = label };
+                while (text.modify(l.peek())) _ = l.take();
+                try labels.append(self.a, text);
+            } else if (try self.isolatedModifier(&labels, kind, w)) {
+                continue;
             } else if (eq(w, "ht") or eq(w, "height") or eq(w, "wid") or eq(w, "width")) {
                 const num = try self.optional(l, 0);
                 const size = if (linear or kind == .arc) &o.head_size else &o.size;
-                if (w[0] == 'h') size.y = num else if (kind == .circle) radius = num / 2 else size.x = num;
+                if (w[0] == 'h') {
+                    size.y = num;
+                    height_set = true;
+                } else if (kind == .circle) radius = num / 2 else size.x = num;
             } else if (eq(w, "rad") or eq(w, "radius") or eq(w, "diam") or eq(w, "diameter")) {
                 radius = try self.value(l, 1);
                 if (w[0] == 'd') radius /= 2;
@@ -687,7 +727,7 @@ pub const Layout = struct {
             } else if (eq(w, "fill")) {
                 o.fill = try self.optional(l, self.get("fillval"));
             } else if (eq(w, "invis") or eq(w, "invisible") or (!self.tex and eq(w, "noedge"))) {
-                o.invis = true;
+                if (!self.tex or kind != .text) o.invis = true;
                 _ = try self.optional(l, 0);
             } else if (eq(w, "->")) {
                 o.heads |= 2;
@@ -738,6 +778,7 @@ pub const Layout = struct {
             }
         }
         o.labels = labels.items;
+        if (kind == .text and !height_set) o.size.y *= @floatFromInt(o.labels.len);
         if (linear) {
             if (kind == .arrow and o.heads == 0) o.heads = 2;
             if (!has) {
