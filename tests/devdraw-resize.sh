@@ -101,6 +101,56 @@ void fillwindows(void) {
     freescreen(s);
     freeimage(base);
 }
+void drawbase(void) {
+    Image *base,*bottom,*top,*snapshot;
+    Screen *s;
+    uchar row[32];
+    base=allocimage(display,Rect(0,0,8,8),XRGB32,0,DBlack);
+    snapshot=allocimage(display,base->r,XRGB32,0,DBlack);
+    s=allocscreen(base,display->black,0);
+    draw(base,Rect(0,0,2,7),display->white,nil,ZP);
+    sample(base,"direct background");
+    bottom=allocwindow(s,Rect(1,1,7,6),Refbackup,DWhite);
+    top=allocwindow(s,Rect(2,1,5,6),Refbackup,DWhite);
+    if(!bottom || !top)sysfatal("base windows: %r");
+    draw(bottom,bottom->r,display->black,nil,ZP);
+    draw(top,top->r,display->black,nil,ZP);
+    draw(base,Rect(1,3,4,4),display->white,nil,ZP);
+    sample(base,"direct covering both");
+    bottomwindow(top);
+    sample(base,"direct uncovered");
+    topwindow(top);
+    sample(base,"direct raised");
+    if(originwindow(top,Pt(-2,1),Pt(4,1))<0)sysfatal("move: %r");
+    sample(base,"direct moved");
+    memset(row,255,sizeof row);
+    if(loadimage(base,Rect(0,3,8,4),row,sizeof row)!=sizeof row)sysfatal("load: %r");
+    sample(base,"direct load");
+    draw(top,top->r,display->black,nil,ZP);
+    draw(snapshot,snapshot->r,base,nil,ZP);
+    sample(snapshot,"base as source");
+    freeimage(top);
+    sample(base,"direct deleted");
+    freeimage(bottom);
+    sample(base,"direct background restored");
+    bottom=allocwindow(s,base->r,Refbackup,DBlack);
+    if(!bottom)sysfatal("new base: %r");
+    {
+        Screen *nested=allocscreen(bottom,display->black,0);
+        Image *inside=allocwindow(nested,Rect(2,2,6,6),Refbackup,DWhite);
+        if(!inside)sysfatal("nested window: %r");
+        line(base,Pt(0,3),Pt(4,3),Endsquare,Endsquare,0,display->white,ZP);
+        fillellipse(base,Pt(4,3),1,1,display->black,ZP);
+        sample(base,"nested shapes");
+        freeimage(inside);
+        sample(base,"nested freed");
+        freescreen(nested);
+    }
+    freeimage(bottom);
+    freescreen(s);
+    freeimage(base);
+    freeimage(snapshot);
+}
 void main(int argc, char **argv) {
   Mouse m;
   Rectangle r;
@@ -123,6 +173,7 @@ void main(int argc, char **argv) {
   }
   refreshwindows();
   fillwindows();
+  drawbase();
   closedisplay(display);
   exits(nil);
 }

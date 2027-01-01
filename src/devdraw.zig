@@ -121,9 +121,10 @@ pub const Device = struct {
     }
     fn loadChar(d: *Device, r: *Io.Reader) !void {
         const id = try number(r);
-        const dst = try d.image(id);
+        const dst = try d.drawable(id);
+        defer d.syncScreen(id, .capture);
         const font = d.fonts.get(id) orelse return error.BadFont;
-        const src = try d.image(try number(r));
+        const src = try d.drawable(try number(r));
         const ch = try font.get(try r.takeInt(u16, .little));
         const area = try rectangle(r);
         const sp = try point(r);
@@ -134,11 +135,13 @@ pub const Device = struct {
         ch.* = .{ .rect = area, .left = left, .width = width };
     }
     fn text(d: *Device, r: *Io.Reader, background: bool) !void {
-        var dst = (try d.image(try number(r))).*;
-        const src = try d.image(try number(r));
+        const target = try number(r);
+        var dst = (try d.drawable(target)).*;
+        defer d.syncScreen(target, .capture);
+        const src = try d.drawable(try number(r));
         const id = try number(r);
         const font = d.fonts.get(id) orelse return error.BadFont;
-        const stencil = try d.image(id);
+        const stencil = try d.drawable(id);
         var p = try point(r);
         p.y -= font.ascent;
         dst.clipr = try clipRect(r);
@@ -147,7 +150,7 @@ pub const Device = struct {
         const op = d.op;
         d.op = .SoverD;
         if (background) {
-            const bg = try d.image(try number(r));
+            const bg = try d.drawable(try number(r));
             const bp = try point(r);
             const indexes = try r.peek(@as(usize, count) * 2);
             var width: i32 = 0;
@@ -235,15 +238,22 @@ pub const Device = struct {
         if (d.views.get(id)) |v| return &v.window.image;
         return d.images.getPtr(id) orelse error.UnknownImage;
     }
-    fn refresh(d: *Device, id: u32) void {
+    fn drawable(d: *Device, id: u32) !*Image {
+        d.syncScreen(id, .expose);
+        return d.image(id);
+    }
+    // Read a composed base from the innermost windows outward. After a
+    // direct draw, propagate updated visible pixels in the reverse order.
+    fn syncScreen(d: *Device, id: u32, comptime direction: enum { expose, capture }) void {
         var it = d.screens.valueIterator();
         while (it.next()) |s| {
             if (s.base != id) continue;
+            if (direction == .capture) s.state.capture();
             var views = d.views.iterator();
             while (views.next()) |v| if (d.screens.get(v.value_ptr.screen).?.base == id) {
-                d.refresh(v.key_ptr.*);
+                d.syncScreen(v.key_ptr.*, direction);
             };
-            s.state.expose(s.state.image.r);
+            if (direction == .expose) s.state.expose(s.state.image.r);
         }
     }
     fn isBase(d: *Device, id: u32) bool {
@@ -325,23 +335,20 @@ pub const Device = struct {
         try d.pending.appendSlice(d.a, w.buffered());
     }
     fn transfer(d: *Device, r: *Io.Reader, op: u8) !void {
-        const im = try d.image(try number(r));
+        const id = try number(r);
+        const im = try d.drawable(id);
         const area = try rectangle(r);
         try imageRect(area);
         if (!draw.rectinrect(area, im.r)) return error.BadRectangle;
         var tmp = try Image.init(d.a, area, im.chan);
         defer tmp.deinit();
         if (op == 'r') {
-            var stacks = d.screens.valueIterator();
-            while (stacks.next()) |s| if (s.state.image.data.ptr == im.data.ptr) {
-                if (s.base) |base| d.refresh(base);
-                break;
-            };
             copyPixels(tmp, im.*, area);
             try d.pending.appendSlice(d.a, tmp.data);
         } else {
             if (op == 'y') try r.readSliceAll(tmp.data) else r.toss(try mem.unpack(tmp.data, tmp.stride, r.buffered(), false));
             copyPixels(im.*, tmp, area);
+            d.syncScreen(id, .capture);
         }
     }
     pub fn write(d: *Device, bytes: Str) !void {
@@ -354,7 +361,7 @@ pub const Device = struct {
                 's', 'x' => try d.text(&r, cmd == 'x'),
                 'J' => try d.attach(),
                 'v' => {
-                    d.refresh(0);
+                    d.syncScreen(0, .expose);
                     d.flush = true;
                 },
                 't' => try d.restack(&r),
@@ -457,25 +464,29 @@ pub const Device = struct {
                     d.op = @fromBackingInt(@intCast(n));
                 },
                 'L' => {
-                    const dst = try d.image(try number(&r));
+                    const target = try number(&r);
+                    const dst = try d.drawable(target);
+                    defer d.syncScreen(target, .capture);
                     const from = try point(&r);
                     const to = try point(&r);
                     const left = try number(&r);
                     const right = try number(&r);
                     const radius = try r.takeInt(i32, .little);
-                    const src = try d.image(try number(&r));
+                    const src = try d.drawable(try number(&r));
                     const sp = try point(&r);
                     const op = d.op;
                     d.op = .SoverD;
                     try mem.memline(dst.*, from, to, left, right, radius, src.*, sp, op);
                 },
                 'p', 'P' => {
-                    const dst = try d.image(try number(&r));
+                    const target = try number(&r);
+                    const dst = try d.drawable(target);
+                    defer d.syncScreen(target, .capture);
                     const n = @as(usize, try r.takeInt(u16, .little)) + 1;
                     const left = try number(&r);
                     const right = try number(&r);
                     const radius = try r.takeInt(i32, .little);
-                    const src = try d.image(try number(&r));
+                    const src = try d.drawable(try number(&r));
                     const sp = try point(&r);
                     const vertices = try d.a.alloc(Point, n);
                     defer d.a.free(vertices);
@@ -489,8 +500,10 @@ pub const Device = struct {
                     if (cmd == 'P') try mem.memfillpoly(dst.*, vertices, @bitCast(left), src.*, sp, op) else try mem.mempoly(dst.*, vertices, left, right, radius, src.*, sp, op);
                 },
                 'e', 'E' => {
-                    const dst = try d.image(try number(&r));
-                    const src = try d.image(try number(&r));
+                    const target = try number(&r);
+                    const dst = try d.drawable(target);
+                    defer d.syncScreen(target, .capture);
+                    const src = try d.drawable(try number(&r));
                     const center = try point(&r);
                     const a = try r.takeInt(i32, .little);
                     const b = try r.takeInt(i32, .little);
@@ -509,9 +522,11 @@ pub const Device = struct {
                     try mem.memellipse(dst.*, center, a, b, if (cmd == 'E') -1 else t, src.*, sp, op);
                 },
                 'd' => {
-                    const dst = try d.image(try number(&r));
-                    const src = try d.image(try number(&r));
-                    const mask = try d.image(try number(&r));
+                    const target = try number(&r);
+                    const dst = try d.drawable(target);
+                    defer d.syncScreen(target, .capture);
+                    const src = try d.drawable(try number(&r));
+                    const mask = try d.drawable(try number(&r));
                     const area = try rectangle(&r);
                     const sp = try point(&r);
                     const mp = try point(&r);
