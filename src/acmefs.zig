@@ -1420,6 +1420,14 @@ const Window = struct {
                 try w.edit(h, current, bytes, 'F');
                 const after = current.start + bytes.len;
                 w.setAddress(.{ .start = after, .end = after });
+                if (h.editor) |v| {
+                    if (w.column < v.visible() and w.origin <= current.start) {
+                        // The write is committed even if layout fails.
+                        v.revealAt(w, w.column, .{ .start = current.start, .end = after }) catch |err| {
+                            v.warning = @errorName(err);
+                        };
+                    }
+                }
             },
             .event => try w.reply(h, bytes),
             else => return error.PermissionDenied,
@@ -6564,25 +6572,34 @@ const View = struct {
         try v.revealIn(w, i);
     }
     fn revealIn(v: *View, w: *Window, i: usize) !void {
+        try v.revealAt(w, i, null);
+    }
+    fn revealAt(v: *View, w: *Window, i: usize, insertion: ?Range) !void {
         var frame = try v.bodyFrame(w, v.bodyArea(i, w));
         defer frame.deinit();
         const end = advance(w.doc.body.items, w.origin, frame.count());
-        if (w.dot.start < w.origin or w.dot.start > end or
-            (w.dot.start == end and end < w.doc.body.items.len) or
-            !draw.ptinrect(frame.pointOfChar(frame.p0), frame.r))
+        // QWdata calls textshow with doselect false when the start of
+        // the insertion is visible. Keep dot independent of the target.
+        const target = if (insertion) |r| blk: {
+            if (r.start < w.origin or r.start > end) return;
+            break :blk r.end;
+        } else w.dot.start;
+        if (target < w.origin or target > end or
+            (target == end and end < w.doc.body.items.len) or
+            !draw.ptinrect(frame.pointOfChar(if (insertion == null) frame.p0 else runes(w.doc.body.items[w.origin..target])), frame.r))
         {
             // textshow gives a program reading events more context above
             // the match. Avoid scrolling back when following a forward jump.
             const lines = if (w.readers != 0) 3 * frame.maxlines / 4 else frame.maxlines / 4;
-            const origin = backLines(w.doc.body.items, w.dot.start, lines);
-            if (w.dot.start <= w.origin or origin > w.origin) w.origin = origin;
+            const origin = backLines(w.doc.body.items, target, lines);
+            if (target <= w.origin or origin > w.origin) w.origin = origin;
             // For wrapped lines textshow advances one rune and then
             // rounds forward until the target is within the frame.
-            while (w.origin < w.dot.start) {
+            while (w.origin < target) {
                 var trial = try v.bodyFrame(w, frame.entire);
                 defer trial.deinit();
                 const text = w.doc.body.items;
-                if (w.dot.start <= advance(text, w.origin, trial.count())) break;
+                if (target <= advance(text, w.origin, trial.count())) break;
                 w.origin = approximateOrigin(text, advance(text, w.origin, 1));
             }
         }
@@ -9747,6 +9764,44 @@ test "Acme Zerox Undo and Redo restore peer carets and select the last wrsel wri
         try t.expectEqualStrings("aΩabczdef", w.doc.body.items);
         try t.expectEqualStrings("z", w.doc.body.items[w.dot.start..w.dot.end]);
         try t.expectEqual(Range{ .start = 7, .end = 7 }, peer.dot);
+    }
+}
+
+test "Acme 9P data follows a visible insertion past the frame without selecting it" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    h.editor = &v;
+    const w = try v.newWindow();
+    const lines: [180][10]u8 = @splat("012345678\n".*);
+    try w.write(&h, .body, std.mem.asBytes(&lines));
+    try w.write(&h, .addr, "#600,#604");
+    try w.control(&h, "dot=addr");
+    try v.reveal(w);
+    const origin = runes(w.doc.body.items[0..w.origin]);
+    var s = Session{ .h = &h };
+    defer s.reset();
+    var f = Fid{ .node = .{ .kind = .xdata, .id = w.id } };
+    for ([_]Str{ "#10,#14", "#1400,#1404", "#650,#654" }) |address| {
+        try w.write(&h, .addr, address);
+        try t.expectEqualStrings("0123", try s.read(&f, &.{ .kind = .Tread, .count = 32 }));
+        try t.expectEqual(origin, runes(w.doc.body.items[0..w.origin]));
+        try w.write(&h, .addr, address);
+        const output: [50][11]u8 = @splat("Ω01234567\n".*);
+        const visible = eq(address, "#650,#654");
+        try w.write(&h, .data, if (visible) std.mem.asBytes(&output) else "Ω12x");
+        try t.expectEqualStrings("0123", w.doc.body.items[w.dot.start..w.dot.end]);
+        if (visible) {
+            try t.expect(w.origin > w.dot.end and w.origin <= w.address().end);
+            var frame = try v.bodyFrame(w, v.bodyArea(0, w));
+            defer frame.deinit();
+            try t.expect(w.address().end < advance(w.doc.body.items, w.origin, frame.count()));
+        } else try t.expectEqual(origin, runes(w.doc.body.items[0..w.origin]));
     }
 }
 
