@@ -168,3 +168,48 @@ test "lib9 directory mode precedence and permissions" {
         }
     }
 }
+
+const Dir = extern struct {
+    kind: u16,
+    dev: c_uint,
+    qid: extern struct { path: u64, version: c_ulong, kind: u8 },
+    mode: c_ulong,
+    atime: c_ulong,
+    mtime: c_ulong,
+    length: i64,
+    name: Cstr,
+    uid: Cstr,
+    gid: Cstr,
+    muid: Cstr,
+    uidnum: c_uint,
+    gidnum: c_uint,
+    muidnum: c_uint,
+    ext: Cstr,
+};
+extern fn nulldir(*Dir) void;
+extern fn sizeD2M(*Dir) c_uint;
+extern fn convD2M(*Dir, [*]u8, c_uint) c_uint;
+extern fn statcheck([*]const u8, c_uint) c_int;
+
+test "lib9 null directory, stat sizing and short writes" {
+    var d: Dir = undefined;
+    nulldir(&d);
+    var stat = p9.ninep.Stat.nulldir();
+    for ([_][:0]const u8{ "", "α/file", "file\x00ignored" }) |name| {
+        d.name = name;
+        stat.name = name;
+        try t.expectEqual(sizeD2M(&d), stat.sizeD2M());
+        for (0..70) |size| {
+            var expected: [70]u8 = @splat(0xab);
+            var got = expected;
+            const n = convD2M(&d, &expected, @intCast(size));
+            try t.expectEqual(n, try stat.convD2M(got[0..size]));
+            try t.expectEqualSlices(u8, &expected, &got);
+            try t.expectEqual(statcheck(&expected, @intCast(size)) == 0, p9.ninep.Stat.statcheck(got[0..size]));
+        }
+        stat.mode = 0o755;
+        d.mode = stat.mode;
+        stat.uid = "user";
+        d.uid = "user";
+    }
+}

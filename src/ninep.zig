@@ -67,6 +67,49 @@ pub const Stat = struct {
     gid: Bytes = "",
     muid: Bytes = "",
 
+    /// A Twstat template leaves every field unchanged until explicitly set.
+    pub fn nulldir() Stat {
+        return .{
+            .kind = 0xffff,
+            .dev = 0xffffffff,
+            .qid = .{ .kind = 0xff, .version = 0xffffffff, .path = std.math.maxInt(u64) },
+            .mode = 0xffffffff,
+            .atime = 0xffffffff,
+            .mtime = 0xffffffff,
+            .length = std.math.maxInt(u64),
+        };
+    }
+
+    fn cStrings(self: Stat) Stat {
+        var result = self;
+        inline for (.{ "name", "uid", "gid", "muid" }) |key| {
+            @field(result, key) = std.mem.sliceTo(@field(self, key), 0);
+        }
+        return result;
+    }
+
+    pub fn sizeD2M(self: Stat) usize {
+        const d = self.cStrings();
+        return 49 + d.name.len + d.uid.len + d.gid.len + d.muid.len;
+    }
+
+    /// lib9 writes just the size word when the entire record will not fit.
+    /// Keep encode() strict for callers that need a complete wire record.
+    pub fn convD2M(self: Stat, buf: []u8) !usize {
+        if (buf.len < 2) return 0;
+        const size = self.sizeD2M();
+        if (size > buf.len) {
+            std.mem.writeInt(u16, buf[0..2], @truncate(size - 2), .little);
+            return 2;
+        }
+        return (try self.cStrings().encode(buf)).len;
+    }
+
+    pub fn statcheck(buf: Bytes) bool {
+        _ = decode(buf) catch return false;
+        return true;
+    }
+
     pub fn encode(self: Stat, buf: []u8) !Bytes {
         var c = Cursor{ .output = buf };
         var value = self;

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Link the field and quote probes against the installed original.
+# Link the lib9 parity probes against the installed original.
 set -eu
 lib=${PLAN9:-../plan9port}/lib
 # The installed archive contains a C main wrapper. Zig supplies its own.
