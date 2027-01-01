@@ -156,7 +156,7 @@ const ids = [_]usize{ 1, 11, 10, 4, 5 };
 threadlocal var row: i32 = 16;
 const Item = struct { label: [255:0]u16 = @splat(0), id: usize };
 const State = struct {
-    mode: enum { idle, menu, aim, drag } = .idle,
+    mode: enum { idle, menu, drain, aim, drag } = .idle,
     popup: ?HWND = null,
     command: usize = 1,
     button: u32 = 0,
@@ -192,6 +192,7 @@ const State = struct {
         return .{ .left = @min(s.start.x, s.end.x), .top = @min(s.start.y, s.end.y), .right = @max(s.start.x, s.end.x), .bottom = @max(s.start.y, s.end.y) };
     }
 };
+threadlocal var last_desktop: ?usize = null;
 threadlocal var last_action: usize = 0;
 threadlocal var state: State = .{};
 fn fill(dc: HDC, r: Rect, color: u32) void {
@@ -346,7 +347,7 @@ fn open(host: HWND, button: u32, p: Point, ui: Ui, version: bool) void {
     state.x = std.math.clamp(p.x - @divTrunc(state.width - 4, 2), area.left, @max(area.left, area.right - state.width));
     // Like rio/grab.c, place the last selection under the mouse, even
     // when the screen edge forces the popup away from its usual origin.
-    const index = @min(if (button == 0x207) @as(usize, ui.desktop) else last_action, state.n - 1);
+    const index = @min(if (button == 0x207) last_desktop orelse @as(usize, ui.desktop) else last_action, state.n - 1);
     const offset = @divTrunc(row, 2) + @as(i32, @intCast(index)) * row;
     state.y = std.math.clamp(p.y - offset, area.top, @max(area.top, area.bottom - state.height));
     state.sel = index;
@@ -470,11 +471,13 @@ pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
         open(host, msg, p, ui, version);
         return 0;
     }
-    // Secondary presses do not dismiss a held menu. Releasing its
-    // initiating button while another button remains down cancels it.
-    if (state.mode == .menu and msg >= 0x201 and msg <= 0x209 and msg != state.button + 1) return 0;
-    if (msg == 0x215 or msg == 0x1f or msg == 0x201 or msg == 0x207) {
+    if (msg == 0x215 or msg == 0x1f) {
         cancel(host);
+        return 0;
+    }
+    if (state.mode == .drain) {
+        if (msg < 0x200 or msg > 0x20e) return null;
+        if ((msg == 0x202 or msg == 0x205 or msg == 0x208 or msg == 0x20c) and w & 0x73 == 0) cancel(host);
         return 0;
     }
     if (state.mode == .menu) {
@@ -486,14 +489,28 @@ pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
             }
             return 0;
         }
-        if (msg != state.button + 1) return null;
-        const sel = if (w & 0x73 == 0) state.hit(p) else null;
-        if (sel != null and state.button == 0x204) last_action = sel.?;
+        // Consume secondary buttons and wheel events while grabbed.
+        if (msg < 0x201 or msg > 0x20e) return null;
+        if (msg != state.button + 1) return 0;
+        // grab.c records lasthit before cancelling a chord. Keep the menu
+        // mapped and capture held until the last button comes up.
+        const sel = state.hit(p);
         const id = if (sel) |index| state.items[index].id else 0;
+        if (sel) |index| {
+            if (state.button == 0x204) last_action = index else if (id != 0) last_desktop = index;
+        }
+        if (w & 0x73 != 0) {
+            state.mode = .drain;
+            return 0;
+        }
         cancel(host);
         if (id == 1 and ui.sweep_new) {
             sweep(host, id);
         } else if (id != 0) _ = SendMessageW(host, 0x111, id, -1);
+        return 0;
+    }
+    if (msg == 0x201 or msg == 0x207) {
+        cancel(host);
         return 0;
     }
     if (msg == 0x20) {
@@ -501,6 +518,12 @@ pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
         return 1;
     }
     return sweepMessage(host, msg, p);
+}
+pub fn menuOpen() bool {
+    return state.mode == .menu or state.mode == .drain;
+}
+pub fn desktopChanged() void {
+    last_desktop = null;
 }
 pub fn sweeping() bool {
     return state.mode == .aim or state.mode == .drag;

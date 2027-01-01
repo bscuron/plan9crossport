@@ -139,8 +139,13 @@ hidden-window restoration passed on both managers.
   Another mouse button cancels the drag, including with `-live`.
   Default behavior uses a red outline and commits on release.
 * RIO-W6. Windows now follows the X11 row threshold and button chord
-  rules described under RIO-10, 26 and 27. Hidden entries use up to
-  255 UTF-16 units, stop at a colon and fall back to class then no label.
+  rules described under RIO-10, 26 and 27. The Windows controller
+  reproduced premature dismissal under Wine when releasing button
+  3 before button 1. It now checks both action and desktop menus
+  stay mapped through the last release, remember the cancelled row,
+  ignore the wheel while grabbed and dismiss on an outside release.
+  Hidden entries use up to 255 UTF-16 units, stop at a colon and fall
+  back to class then no label.
   Native icon labels and X11 WM_ICON_NAME are not interchangeable.
 * RIO-W7. Like the App fixture on X11, a nonterminal Windows test
   client launched with a shell redirection should appear immediately

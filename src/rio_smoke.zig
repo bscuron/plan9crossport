@@ -122,6 +122,44 @@ fn shove(init: std.process.Init, h: HWND, name: []const u8) !void {
 }
 // Queue mouse messages directly to the test manager. Never move the user's
 // real cursor or inject input into any application on the desktop.
+extern "user32" fn SendMessageTimeoutW(HWND, u32, usize, isize, u32, u32, *usize) callconv(.winapi) isize;
+
+fn menuMouse(host: HWND, msg: u32, keys: usize, y: i32) !void {
+    var rc: usize = 0;
+    if (SendMessageTimeoutW(host, msg, keys, @as(isize, y) << 16 | 210, 2, 3000, &rc) == 0) return error.MenuTimeout;
+}
+
+fn menuChords(host: HWND, pid: u32) !void {
+    var row: i32 = 0;
+    for ([_]u32{ 0x204, 0x207 }) |button| {
+        const key: usize = if (button == 0x204) 2 else 16;
+        try menuMouse(host, button, key, 220);
+        const popup = try waitForWindow(pid, wide("Plan9RioMenu"));
+        var initial: Rect = undefined;
+        if (GetWindowRect(popup, &initial) == 0) return error.MenuMissing;
+        // The action menu has five entries and no hidden clients yet.
+        if (button == 0x204) row = @divExact(initial.bottom - initial.top - 4, 5);
+        try menuMouse(host, 0x201, key | 1, 220 + row);
+        try menuMouse(host, button + 1, 1, 220 + row);
+        if (IsWindow(popup) == 0) return error.ChordReleasedEarly;
+        try menuMouse(host, 0x202, 0, 220 + row);
+        if (IsWindow(popup) != 0) return error.MenuStuck;
+
+        // menuhit remembers the release row even when cancelling.
+        try menuMouse(host, button, key, 220);
+        const next = try waitForWindow(pid, wide("Plan9RioMenu"));
+        var moved: Rect = undefined;
+        if (GetWindowRect(next, &moved) == 0 or moved.top != initial.top - row) return error.WrongMenuRow;
+        try menuMouse(host, 0x201, key | 1, 220);
+        try menuMouse(host, 0x202, key, 220);
+        try menuMouse(host, 0x20a, 0xff880000 | key, 220);
+        if (IsWindow(next) == 0) return error.SecondaryRelease;
+        try menuMouse(host, button + 1, 0, 10);
+        if (IsWindow(next) != 0) return error.OutsideRelease;
+    }
+    std.debug.print("menu chords passed\n", .{});
+}
+
 fn mouse(w: HWND, msg: u32, x: i32, y: i32) !void {
     const xy = @as(isize, @intCast(y)) << 16 | x;
     if (PostMessageW(w, msg, if (msg == 0x205) 0 else 2, xy) == 0) return error.PostFailed;
@@ -254,6 +292,8 @@ pub fn main(init: std.process.Init) !void {
     try twoMonitors(init, w, first, second);
     try tile(w, first, second);
     std.debug.print("tile passed\n", .{});
+    try menuChords(w, GetProcessId(rio.id.?));
+    if (IsWindowVisible(first) == 0 or IsWindowVisible(second) == 0) return error.MenuSwitchedDesktop;
     var tiled: Rect = undefined;
     if (GetWindowRect(first, &tiled) == 0) return error.LostClient;
     try gestures(w, first);

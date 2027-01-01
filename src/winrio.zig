@@ -816,6 +816,7 @@ const Manager = struct {
             c.show(c.visible(desktop));
         }
         m.desktop = desktop;
+        ui.desktopChanged();
         m.update(null);
         if (m.last_focus[desktop]) |h| {
             if (m.client(h)) |c| {
@@ -1183,8 +1184,8 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
         return 0;
     }
     if (m.track(hwnd, msg, w, l)) return 0;
-    if ((msg == 0x204 or msg == 0x207) and !ui.sweeping()) captureForeground(hwnd);
-    if (msg == 0x204) {
+    if ((msg == 0x204 or msg == 0x207) and !ui.sweeping() and !ui.menuOpen()) captureForeground(hwnd);
+    if (msg == 0x204 and !ui.menuOpen()) {
         m.hidden.clearRetainingCapacity();
         // A client may exit while the button is held. Freeze the menu IDs.
         m.hidden.appendSlice(m.a, m.history.items()) catch {};
