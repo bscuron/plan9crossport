@@ -14,6 +14,14 @@ pub fn signedDecimal(s: Str) Number {
     return parseNumber(s, true, 10);
 }
 
+pub fn unsignedDecimal(s: Str) Number {
+    return parseNumber(s, false, 10);
+}
+
+pub fn unsignedOctal(s: Str) Number {
+    return parseNumber(s, false, 8);
+}
+
 /// strtoul(s, &end, 16) accepts a sign, whitespace and an optional 0x.
 pub fn unsignedHex(s: Str) Number {
     return parseNumber(s, false, 16);
@@ -24,7 +32,7 @@ fn parseNumber(s: Str, signed: bool, comptime radix: u8) Number {
     const neg = std.mem.startsWith(u8, digits, "-");
     if (neg or std.mem.startsWith(u8, digits, "+")) digits = digits[1..];
     var base: u8 = if (radix == 0) 10 else radix;
-    if (radix != 10 and digits.len != 0 and digits[0] == '0') {
+    if ((radix == 0 or radix == 16) and digits.len != 0 and digits[0] == '0') {
         if (radix == 0) base = 8;
         if (digits.len >= 3 and (digits[1] == 'x' or digits[1] == 'X') and std.ascii.isHex(digits[2])) {
             base = 16;

@@ -10,6 +10,7 @@ const is_windows = @import("builtin").os.tag == .windows;
 const directory: u32 = 0x80000000;
 
 const Options = struct {
+    name: Str = "mkext",
     source: Str = "/",
     dest: ?Str = null,
     archive: bool = false,
@@ -56,7 +57,10 @@ fn parse(extract: bool, argv: Args) !Options {
                 args = args[1..];
             }
             switch (flag) {
-                'd' => o.dest = value,
+                'd' => {
+                    if (extract and value.len >= 8192) return error.DestinationTooLong;
+                    o.dest = value;
+                },
                 's' => o.source = value,
                 'z' => {
                     const size = std.fmt.parseInt(u32, value, 10) catch return error.Usage;
@@ -103,7 +107,7 @@ const Header = struct {
         var i: usize = 0;
         for (&fields) |*field| {
             while (i < line.len and (line[i] == ' ' or line[i] == '\t')) i += 1;
-            if (i == line.len) return error.BadHeader;
+            if (i == line.len) return error.ShortHeader;
             const start = i;
             var end = i;
             var quote = false;
@@ -120,7 +124,7 @@ const Header = struct {
                 line[end] = c;
                 end += 1;
             }
-            if (quote) return error.BadHeader;
+            if (quote) return error.ShortHeader;
             field.* = line[start..end];
         }
         return .{ .path = fields[0], .mode = try std.fmt.parseInt(u32, fields[1], 8), .uid = fields[2], .gid = fields[3], .mtime = try std.fmt.parseInt(u32, fields[4], 10), .size = try std.fmt.parseInt(u64, fields[5], 10) };
@@ -168,8 +172,37 @@ fn metadata(io: Io, dest: *Destination, o: Options, h: Header) !void {
     if (dest.file == null and o.times) try dest.setExistingMtime(io, h.mtime);
 }
 
-fn unpack(io: Io, root: Io.Dir, o: Options, in: *Io.Reader, out: *Io.Writer) !u8 {
-    while (try in.takeDelimiter('\n')) |raw| {
+// gettokens retains quotes on the owner and group. C only unquotes
+// the path and reads numeric prefixes with strtoul/strtoull. Keep
+// permissive listing separate from member validation during extraction.
+fn listEntry(a: Allocator, o: Options, line: []u8, out: *Io.Writer) !u64 {
+    var fields: [6]Str = undefined;
+    if (@import("fields.zig").gettokens(line, &fields, " \t") != fields.len) return error.ShortHeader;
+    const path = try @import("quote.zig").unquotestrdup(a, fields[0]);
+    defer a.free(path);
+    const num = @import("strtol.zig");
+    const size = num.unsignedDecimal(fields[5]).value;
+    if (!selected(path, o.files)) return size;
+    var buf: [2 * 8192]u8 = undefined;
+    const display = try std.fmt.bufPrint(&buf, "{s}{s}", .{ o.dest orelse "", path });
+    try quoted(out, display);
+    try out.print(" {o} ", .{num.unsignedOctal(fields[1]).value});
+    try quoted(out, fields[2]);
+    try out.writeByte(' ');
+    try quoted(out, fields[3]);
+    try out.print(" {d} {d}\n", .{ num.unsignedDecimal(fields[4]).value, size });
+    return size;
+}
+
+fn unpack(io: Io, a: Allocator, root: Io.Dir, o: Options, in: *Io.Reader, out: *Io.Writer) !u8 {
+    while (true) {
+        // Brdline only yields records terminated by a newline.
+        const record = in.takeDelimiterInclusive('\n') catch |err| switch (err) {
+            error.EndOfStream, error.StreamTooLong => break,
+            else => return err,
+        };
+        const bytes = record[0 .. record.len - 1];
+        const raw = if (o.list) std.mem.sliceTo(bytes, 0) else bytes;
         if (std.mem.eql(u8, raw, "end of archive")) {
             std.debug.print("done\n", .{});
             return 0;
@@ -177,20 +210,31 @@ fn unpack(io: Io, root: Io.Dir, o: Options, in: *Io.Reader, out: *Io.Writer) !u8
         var line: [8192]u8 = undefined;
         if (raw.len > line.len) return error.BadHeader;
         @memcpy(line[0..raw.len], raw);
-        const h = try Header.read(line[0..raw.len]);
+        const member = line[0..raw.len];
+        if (o.list) {
+            const size = listEntry(a, o, member, out) catch |err| switch (err) {
+                error.ShortHeader => {
+                    try mkextNotice(io, o.name, "too few fields in file header", null);
+                    continue;
+                },
+                else => return err,
+            };
+            try in.discardAll64(size);
+            continue;
+        }
+        const h = Header.read(member) catch |err| switch (err) {
+            error.ShortHeader => {
+                try mkextNotice(io, o.name, "too few fields in file header", null);
+                continue;
+            },
+            else => return err,
+        };
         if (!selected(h.path, o.files)) {
             try in.discardAll64(h.size);
             continue;
         }
-        var pathbuf: [Io.Dir.max_path_bytes + 8192]u8 = undefined;
+        var pathbuf: [2 * 8192]u8 = undefined;
         const display = try std.fmt.bufPrint(&pathbuf, "{s}{s}", .{ o.dest orelse "", h.path });
-        if (o.list) {
-            var shown = h;
-            shown.path = display;
-            try shown.write(out);
-            try in.discardAll64(h.size);
-            continue;
-        }
         const dir = h.mode & directory != 0;
         var dest = try Destination.openAt(io, root, h.path, dir, perms(h.mode), false);
         defer dest.close(io);
@@ -207,7 +251,15 @@ fn unpack(io: Io, root: Io.Dir, o: Options, in: *Io.Reader, out: *Io.Writer) !u8
         const file = dest.file orelse return error.BadName;
         var buf: [8192]u8 = undefined;
         var writer = file.file.writerStreaming(io, &buf);
-        try in.streamExact64(&writer.interface, h.size);
+        in.streamExact64(&writer.interface, h.size) catch |err| switch (err) {
+            error.EndOfStream => {
+                // mkext error() exits successfully. Leave the incomplete
+                // atomic file unpublished when unwinding.
+                try mkextNotice(io, o.name, "premature eof reading ", display);
+                return 0;
+            },
+            else => return err,
+        };
         try writer.flush();
         try metadata(io, &dest, o, h);
         try dest.finish(io, if (o.times) h.mtime else null, false);
@@ -288,8 +340,26 @@ const Builder = struct {
     }
 };
 
-pub fn run(io: Io, a: Allocator, env: *const Env, extract: bool, args: Args, out: *Io.Writer) !u8 {
-    var opts = try parse(extract, args);
+fn mkextNotice(io: Io, name: Str, message: Str, path: ?Str) !void {
+    var stderr = Io.File.stderr().writerStreaming(io, &.{});
+    const w = &stderr.interface;
+    try quoted(w, name);
+    try w.print(": {s}", .{message});
+    if (path) |file| try quoted(w, file);
+    try w.writeByte('\n');
+}
+
+pub fn run(io: Io, a: Allocator, env: *const Env, name: Str, extract: bool, args: Args, out: *Io.Writer) !u8 {
+    var opts = parse(extract, args) catch |err| {
+        if (!extract) return err;
+        if (err == error.DestinationTooLong) {
+            try mkextNotice(io, name, "destination fs name too long\n", null);
+            return 0;
+        }
+        std.debug.print("usage: mkext [-h] [-u] [-v] [-d dest-fs] [file ...]\n", .{});
+        return 1;
+    };
+    opts.name = name;
     if (!extract and !opts.archive and opts.dest == null) {
         std.debug.print("mkfs: no kfs: use -a or -d\n", .{});
         return 1;
@@ -309,7 +379,7 @@ pub fn run(io: Io, a: Allocator, env: *const Env, extract: bool, args: Args, out
     if (extract) {
         var buf: [16384]u8 = undefined;
         var reader = Io.File.stdin().readerStreaming(io, &buf);
-        return unpack(io, root, opts, &reader.interface, out);
+        return unpack(io, a, root, opts, &reader.interface, out);
     }
     const buf = try a.alloc(u8, opts.block_size);
     defer a.free(buf);
@@ -356,7 +426,7 @@ test "mkfs restores nested directory times and updates existing files without re
     var buf: [128]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
     var in = Io.Reader.fixed("/a/dir 20000000755 u g 1234567890 0\n/a/file 644 u g 1234567891 3\nabcend of archive\n");
-    try t.expectEqual(0, try unpack(t.io, tmp.dir, .{ .times = true }, &in, &out));
+    try t.expectEqual(0, try unpack(t.io, t.allocator, tmp.dir, .{ .times = true }, &in, &out));
     try t.expectEqual(1234567890, (try tmp.dir.statFile(t.io, "a/dir", .{})).mtime.toSeconds());
 
     var scratch: [32]u8 = undefined;
@@ -365,4 +435,36 @@ test "mkfs restores nested directory times and updates existing files without re
     try builder.emit("/a/file", &entry);
     try t.expectEqual(entry.mtime, (try tmp.dir.statFile(t.io, "a/file", .{})).mtime.toSeconds());
     try t.expectEqualStrings("abc", try tmp.dir.readFile(t.io, "a/file", &scratch));
+}
+
+test "mkext listing continues after short headers and preserves quoted owner tokens" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    var input = Io.Reader.fixed("bad header\n'/a b' 0777x 'user a' 'group b' -1 2 bytes\nxyend of archive\n");
+    const opts = try parse(true, &.{ "-hTvdroot", "--" });
+    try t.expectEqual(0, try unpack(t.io, t.allocator, tmp.dir, opts, &input, &out.writer));
+    try t.expectEqualStrings("'root/a b' 777 '''user a''' '''group b''' 18446744073709551615 2\n", out.written());
+    var partial = Io.Reader.fixed("end of archive");
+    try t.expectEqual(1, try unpack(t.io, t.allocator, tmp.dir, opts, &partial, &out.writer));
+    const too_long: [8192:0]u8 = @splat('x');
+    try t.expectError(error.DestinationTooLong, parse(true, &.{ "-d", &too_long }));
+}
+
+test "mkext premature eof leaves the previous file intact and traversal is still rejected" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "small test", .data = "older" });
+    var input = Io.Reader.fixed("'/small test' 644 sys sys 1 5\nab");
+    var buf: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try t.expectEqual(0, try unpack(t.io, t.allocator, tmp.dir, .{ .verbose = true }, &input, &out));
+    try t.expectEqualStrings("x '/small test' 5 bytes\n", out.buffered());
+    var contents: [64]u8 = undefined;
+    try t.expectEqualStrings("older", try tmp.dir.readFile(t.io, "small test", &contents));
+    var traversal = Io.Reader.fixed("bad\n'/../bad path' 644 sys sys 1 0\nend of archive\n");
+    try t.expectError(error.UnsafeArchivePath, unpack(t.io, t.allocator, tmp.dir, .{}, &traversal, &out));
 }
