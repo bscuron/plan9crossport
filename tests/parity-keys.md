@@ -502,3 +502,27 @@ At the end of the named file tag, type Enter, three spaces, `one`,
 Enter and `second`. With autoindent enabled the second line of new
 text also starts with three spaces. With it disabled, `second` starts
 in column one.
+
+### Ctrl-F and Insert completion
+
+In a private Xvfb session, open a temporary file with `Undo`, `Redo`
+and several empty lines. Place `alpha βeta`, `café`, `cafè` and the
+empty directory `empty` alongside it. Check `body`, `rdsel`, `tag` and
+the new `+Errors` body through 9P. Both editors produced these results.
+
+- Type `al` and Ctrl-F. Escape selects `alpha βeta `, including the
+  trailing space. In a file tag, typing ` al`, Ctrl-F, Escape and `X`
+  replaces the entire new suffix with `X`.
+- On a fresh line, type `al`, Ctrl-F and immediately execute Undo.
+  It removes the whole insertion. Redo selects just `pha βeta `.
+  Typing `al`, Insert and `z` before Undo leaves `al`. Redo selects
+  `pha βeta z`. In the reference, completion commits the prefix and
+  caches the suffix under the same undo mark until another typing key.
+- Insert after `c` advances to `caf`. Completing `caf` lists `cafè`
+  and `café` in order. The port already matched those strings.
+  After opening `+Errors`, move back to the body and press Escape.
+  The selection is empty. Repeat with a fresh `caf` on another line.
+  Appending to the existing error window keeps `caf` selectable.
+- Completing `empty/` reports `error attempting completion: Undefined
+  error: 0` on OpenBSD. The reference prints the system message for a
+  successful directory read that returned no entries.

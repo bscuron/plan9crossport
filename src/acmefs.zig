@@ -259,6 +259,9 @@ const Window = struct {
         const d = w.doc;
         if (d.revision == 0 or d.revision != d.changes.items.len or d.saved_revision == d.revision) return;
         const i = d.revision - 1;
+        // Completing a newly typed prefix commits it and caches the
+        // suffix under one mark. A later key gives the suffix a new mark.
+        d.changes.items[i].continued = false;
         if (d.changes.items[i].before.len == 0 or d.changes.items[i].after.items.len == 0) return;
         try d.changes.ensureUnusedCapacity(a, 1);
         const cut = &d.changes.items[i];
@@ -5192,7 +5195,13 @@ const View = struct {
             return h.warn("error attempting completion: {s}\n", .{Host.reason(@errorName(err), &buf)});
         }) orelse {
             try v.applyCompletion(w, where, entry, "");
-            return h.output(0, "error attempting completion: empty directory\n");
+            // libcomplete returns nil without setting an error after
+            // a successful but empty directory read. Acme prints %r.
+            const reason = switch (@import("builtin").os.tag) {
+                .openbsd, .netbsd, .freebsd, .macos => "Undefined error: 0",
+                else => "Success",
+            };
+            return h.warn("error attempting completion: {s}\n", .{reason});
         };
         defer result.deinit();
         if (!result.advance) {
@@ -5679,7 +5688,9 @@ const View = struct {
         var start = if (v.tagging and dot.start == dot.end) v.cursor else dot.start;
         const caret = start;
         const keycode = if (v.literal_key) @as(u32, 32) else k;
-        const edits_text = switch (keycode) {
+        const completing = keycode == 6 or keycode == 0xf014;
+        const windows = v.host.windows.items.len;
+        const edits_text = completing or switch (keycode) {
             8, 9, 10, 21, 23, 32...126, 0xa0...0xefff, 0x10000...0x10ffff => true,
             else => false,
         };
@@ -5691,7 +5702,7 @@ const View = struct {
                 (t.anchor == text.len or text[t.anchor] & 0xc0 != 0x80))
             {
                 if (!v.tagging and t.cache_start < dot.start) switch (keycode) {
-                    6, 27, 0xf014, 0xf100 + 'x', 0xf100 + 'v' => try owner.?.markTyping(v.host.a),
+                    27, 0xf100 + 'x', 0xf100 + 'v' => try owner.?.markTyping(v.host.a),
                     else => if (edits_text) try owner.?.markTyping(v.host.a),
                 };
                 if (k == 27) {
@@ -5730,8 +5741,14 @@ const View = struct {
             // Otherwise the edit itself rebases the origin onto the caret
             // and loses the preceding lines of context.
             if (edits_text and dot.start < w.origin) try v.reveal(w);
-            try v.bodyKey(w, k, cache_start < dot.start);
-            if (w.doc.generation != generation) w.last_input = w.dot.end;
+            const pending = cache_start < dot.start;
+            try v.bodyKey(w, k, pending);
+            if (w.doc.generation != generation) {
+                w.last_input = w.dot.end;
+                if (completing and pending and dot.start > caret and w.doc.revision > 1 and
+                    w.doc.saved_revision != w.doc.revision - 1)
+                    w.doc.changes.items[w.doc.revision - 1].continued = true;
+            }
         }
         if (!edits_text) {
             if (!anchored) return;
@@ -5744,6 +5761,12 @@ const View = struct {
                 1, 5, 0xf011, 0xf012, 0xf00d, 0xf018 => cache_start = dot.start,
                 else => return,
             }
+        } else if (completing) {
+            // textcomplete commits the prefix without resetting eq0.
+            // Opening +Errors moves the pointer out of this Text, but
+            // appending another list to an existing window does not.
+            if (windows != v.host.windows.items.len) return;
+            cache_start = caret;
         } else if (commit_break) {
             cache_start = dot.start;
         }
@@ -10282,6 +10305,63 @@ test "Acme Ctrl-A E W U edit UTF-8 lines in the body and tags" {
     try t.expect(w.tag_expanded);
 }
 
+test "Acme completion keeps the Escape anchor and groups freshly typed prefixes" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.process.currentPathAlloc(t.io, a);
+    defer a.free(path);
+    const name = try std.fs.path.join(a, &.{ path, t.TmpDir.parent_dir_path, &tmp.sub_path, "source" });
+    defer a.free(name);
+    try tmp.dir.createDir(t.io, "work", .default_dir);
+    for ([_]Str{ "work/alpha βeta", "work/café", "work/cafè" }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "" });
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const w = try h.create(name);
+    for ("work/al") |ch| try v.typeKey(ch);
+    try v.typeKey(6);
+    try t.expectEqualStrings("work/alpha βeta ", w.doc.body.items);
+    try v.key(26);
+    try t.expectEqualStrings("", w.doc.body.items);
+    try v.key(25);
+    try t.expectEqualStrings("pha βeta ", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.key(26);
+    for ("work/al") |ch| try v.typeKey(ch);
+    try v.typeKey(0xf014);
+    try v.typeKey('z');
+    try v.key(26);
+    try t.expectEqualStrings("work/al", w.doc.body.items);
+    try v.key(25);
+    try t.expectEqualStrings("pha βeta z", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.key(26);
+    try v.key(26);
+    for ("work/c") |ch| try v.typeKey(ch);
+    try v.typeKey(6);
+    try v.typeKey(27);
+    try t.expectEqualStrings("work/caf", w.doc.body.items[w.dot.start..w.dot.end]);
+    for (0..2) |i| {
+        try w.replace(&h, .{ .start = 0, .end = w.doc.body.items.len }, "");
+        for ("work/caf") |ch| try v.typeKey(ch);
+        try v.typeKey(0xf014);
+        try v.typeKey(27);
+        try t.expectEqualStrings(if (i == 0) "" else "work/caf", w.doc.body.items[w.dot.start..w.dot.end]);
+    }
+    try t.expect(std.mem.endsWith(u8, h.get(h.error_window.?).?.doc.body.items, "caf*\n cafè\n café\n"));
+    try w.syncMenu(&h);
+    v.tagging = true;
+    v.cursor = w.tag.items.len;
+    for (" work/al") |ch| try v.typeKey(ch);
+    try v.typeKey(6);
+    try v.typeKey(27);
+    try t.expectEqualStrings(" work/alpha βeta ", w.tag.items[w.tag_dot.start..w.tag_dot.end]);
+}
+
 test "Acme Ctrl-F and Insert complete body and tag paths relative to the window" {
     const t = std.testing;
     const a = t.allocator;
@@ -10313,7 +10393,7 @@ test "Acme Ctrl-F and Insert complete body and tag paths relative to the window"
     try v.key(6);
     try t.expectEqualStrings("open work/café ", w.doc.body.items);
     try v.key(26);
-    try t.expectEqualStrings("open work/caf", w.doc.body.items);
+    try t.expectEqualStrings("open work/ca", w.doc.body.items);
     v.tagging = true;
     v.cursor = w.tag.items.len;
     for (" work/do") |ch| try v.key(ch);
@@ -10331,6 +10411,12 @@ test "Acme Ctrl-F and Insert complete body and tag paths relative to the window"
     try w.replace(&h, .{ .start = 0, .end = w.doc.body.items.len }, "absent/name");
     try v.key(0xf014);
     try t.expect(std.mem.endsWith(u8, h.get(h.error_window.?).?.doc.body.items, "error attempting completion: No such file or directory\n"));
+    try tmp.dir.createDir(t.io, "empty", .default_dir);
+    try w.replace(&h, .{ .start = 0, .end = w.doc.body.items.len }, "empty/");
+    try v.key(6);
+    const warning = h.get(h.error_window.?).?.doc.body.items;
+    try t.expect(std.mem.endsWith(u8, warning, "error attempting completion: Undefined error: 0\n") or
+        std.mem.endsWith(u8, warning, "error attempting completion: Success\n"));
 }
 
 test "Acme wrapped End follows the 256-rune origin scan" {
