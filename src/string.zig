@@ -8,11 +8,11 @@ const Storage = struct {
     refs: std.atomic.Value(usize) = .init(1),
     bytes: []u8,
     fixed: bool,
+    pos: usize = 0,
 };
 
 pub const String = struct {
     storage: *Storage,
-    pos: usize = 0,
 
     pub fn init(a: Alloc, capacity: usize) !String {
         const buffer = try a.alloc(u8, @max(capacity, 128));
@@ -30,9 +30,9 @@ pub const String = struct {
     }
     pub fn copy(a: Alloc, source: Str) !String {
         const value = std.mem.sliceTo(source, 0);
-        var result = try init(a, value.len + 1);
+        const result = try init(a, value.len + 1);
         @memcpy(result.storage.bytes[0..value.len], value);
-        result.pos = value.len;
+        result.storage.pos = value.len;
         return result;
     }
     pub fn deinit(s: *String) void {
@@ -43,21 +43,29 @@ pub const String = struct {
         }
         s.* = undefined;
     }
+    /// s_incref retains the complete string, including its parse cursor.
     pub fn retain(s: String) String {
         _ = s.storage.refs.fetchAdd(1, .monotonic);
         return s;
     }
+    /// s_clone copies the NUL-terminated text and positions the new
+    /// cursor at its end, independent of the source parse position.
+    pub fn clone(s: String) !String {
+        return copy(s.storage.alloc, s.text());
+    }
     pub fn unique(s: *String) !void {
         const b = s.storage;
         if (b.refs.load(.acquire) == 1) return;
-        // s_clone is s_copy(base). It stops at the first NUL and
-        // positions the new cursor at the end of that text.
-        const other = try copy(b.alloc, s.text());
+        const other = try s.clone();
         s.deinit();
         s.* = other;
     }
+    /// Like s_len, measure up to the current cursor.
+    pub fn len(s: String) usize {
+        return s.storage.pos;
+    }
     pub fn bytes(s: String) Str {
-        return s.storage.bytes[0..s.pos];
+        return s.storage.bytes[0..s.storage.pos];
     }
     pub fn text(s: String) Str {
         return std.mem.sliceTo(s.storage.bytes, 0);
@@ -68,7 +76,7 @@ pub const String = struct {
     }
     pub fn restart(s: *String) !void {
         try s.unique();
-        s.pos = 0;
+        s.storage.pos = 0;
     }
     pub fn grow(s: *String, incr: usize) !void {
         if (s.storage.fixed) return error.FixedBuffer;
@@ -80,17 +88,17 @@ pub const String = struct {
     }
     fn reserve(s: *String, count: usize) !void {
         if (s.storage.refs.load(.acquire) != 1) return error.SharedString;
-        const space = s.storage.bytes.len - s.pos;
+        const space = s.storage.bytes.len - s.storage.pos;
         if (count > space) try s.grow(count - space);
     }
     pub fn terminate(s: *String) !void {
         try s.reserve(1);
-        s.storage.bytes[s.pos] = 0;
+        s.storage.bytes[s.storage.pos] = 0;
     }
     pub fn put(s: *String, c: u8) !void {
         try s.reserve(1);
-        s.storage.bytes[s.pos] = c;
-        s.pos += 1;
+        s.storage.bytes[s.storage.pos] = c;
+        s.storage.pos += 1;
     }
     pub fn append(s: *String, source: Str) !void {
         try s.appendBytes(std.mem.sliceTo(source, 0));
@@ -104,18 +112,18 @@ pub const String = struct {
         const internal = offset < s.storage.bytes.len;
         try s.reserve(source.len + 1);
         const src = if (internal) s.storage.bytes[offset..][0..source.len] else source;
-        @memmove(s.storage.bytes[s.pos..][0..src.len], src);
-        s.pos += src.len;
+        @memmove(s.storage.bytes[s.storage.pos..][0..src.len], src);
+        s.storage.pos += src.len;
         try s.terminate();
     }
     /// s_tolower edits the remaining text in place, including aliases.
     pub fn lower(s: *String) !void {
-        for (std.mem.sliceTo(s.storage.bytes[s.pos..], 0)) |*c| c.* = std.ascii.toLower(c.*);
+        for (std.mem.sliceTo(s.storage.bytes[s.storage.pos..], 0)) |*c| c.* = std.ascii.toLower(c.*);
     }
     /// Like s_parse, consume trailing whitespace only. Leading whitespace
     /// therefore produces one empty field.
     pub fn parse(s: *String) ?Str {
-        const rest = std.mem.sliceTo(s.storage.bytes[s.pos..], 0);
+        const rest = std.mem.sliceTo(s.storage.bytes[s.storage.pos..], 0);
         if (rest.len == 0) return null;
         const quote = rest[0] == '\'' or rest[0] == '"';
         const start: usize = @intFromBool(quote);
@@ -125,7 +133,7 @@ pub const String = struct {
         }
         var next = end + @as(usize, @intFromBool(quote and end < rest.len));
         while (next < rest.len and whitespace(rest[next])) next += 1;
-        s.pos += next;
+        s.storage.pos += next;
         return rest[start..end];
     }
     /// s_parse appends the next field to an existing destination.
@@ -140,22 +148,27 @@ pub const String = struct {
     }
 
     pub fn read(s: *String, r: *Io.Reader, count: usize) !usize {
-        const start = s.pos;
-        while (s.pos - start < count) {
-            const take = @min(4096, count - (s.pos - start));
-            try s.reserve(take + 1);
-            const n = try r.readSliceShort(s.storage.bytes[s.pos..][0..take]);
-            s.pos += n;
-            if (n < take) break;
+        const b = s.storage;
+        if (b.refs.load(.acquire) != 1) return error.SharedString;
+        const start = b.pos;
+        while (b.pos - start < count) {
+            // s_read grows by Minread before limiting the request to
+            // the remaining byte count, even for a single-byte read.
+            if (b.bytes.len - b.pos < 256) try s.grow(256);
+            const take = @min(b.bytes.len - b.pos, count - (b.pos - start));
+            const n = try r.readSliceShort(b.bytes[b.pos..][0..take]);
+            if (n == 0) break;
+            b.pos += n;
         }
         try s.terminate();
-        return s.pos - start;
+        return b.pos - start;
     }
     pub fn readLine(s: *String, r: *Io.Reader) !?Str {
         try s.terminate();
         var bio = @import("bio.zig").Biobuf{ .reader = r };
         const line = try bio.rdline('\n') orelse return null;
-        const start = s.pos;
+        const start = s.storage.pos;
+        if (s.storage.bytes.len - start < line.len) try s.grow(line.len);
         try s.appendBytes(line);
         return s.bytes()[start..];
     }
@@ -164,7 +177,7 @@ pub const String = struct {
     }
     fn logicalLine(s: *String, r: *Io.Reader, mode: enum { plain, stack }) !?Str {
         try s.terminate();
-        const start = s.pos;
+        const start = s.storage.pos;
         // s_getline skips physical comments. s_rdinstack interprets directives
         // and comments only after assembling a logical line.
         while (true) {
@@ -181,7 +194,7 @@ pub const String = struct {
         while (true) {
             const c = r.takeByte() catch |err| if (err == error.EndOfStream) break else return err;
             if (c == '\n') {
-                if (mode == .stack and s.pos == start) continue;
+                if (mode == .stack and s.storage.pos == start) continue;
                 break;
             }
             if (c == '\r' and mode == .stack) continue;
@@ -236,7 +249,7 @@ pub const InputStack = struct {
                 continue;
             };
             if (line.len == 0 or line[0] != '#') return line;
-            dest.pos -= line.len;
+            dest.storage.pos -= line.len;
             if (std.mem.startsWith(u8, line, "#include ") or std.mem.startsWith(u8, line, "#include\t")) {
                 const path = std.mem.trimStart(u8, line[8..], " \t");
                 stack.push(path) catch |err| switch (err) {
@@ -367,4 +380,70 @@ test "s_unique clones text at the terminator and s_tolower changes aliases" {
     try text.unique();
     try t.expectEqualStrings("a", text.bytes());
     try t.expectEqualStrings("a\x00b", s.bytes());
+}
+
+test "s_incref shares the parse cursor while s_clone copies the full text" {
+    const t = std.testing;
+    const source = "one 'two words' THREE";
+    var s = try String.copy(t.allocator, source);
+    defer s.deinit();
+    try s.restart();
+    var alias = s.retain();
+    defer alias.deinit();
+    try t.expectEqualStrings("one", s.parse().?);
+    try t.expectEqual(4, alias.len());
+    try t.expectEqualStrings("two words", alias.parse().?);
+    try t.expectEqual(16, s.len());
+
+    var cloned = try alias.clone();
+    defer cloned.deinit();
+    try s.lower();
+    try t.expectEqualStrings("one 'two words' three", alias.text());
+    try t.expectEqualStrings(source, cloned.bytes());
+    try alias.restart();
+    try t.expectEqual(16, s.len());
+    try t.expectEqual(0, alias.len());
+    try t.expectEqualStrings("three", s.parse().?);
+    try t.expectEqualStrings("one", alias.parse().?);
+}
+
+test "s_read uses the reference Minread growth and terminates a full buffer" {
+    const t = std.testing;
+    var data: [1024]u8 = undefined;
+    for (&data, 0..) |*c, i| c.* = @truncate(i);
+    // Capacities measured with s_read on a new 128-byte String.
+    for ([_]usize{ 1, 128, 255, 256, 383, 384, 385, 700 }, [_]usize{ 384, 384, 384, 384, 384, 576, 640, 960 }) |count, capacity| {
+        var s = try String.init(t.allocator, 0);
+        defer s.deinit();
+        var r = Io.Reader.fixed(&data);
+        try t.expectEqual(count, try s.read(&r, count));
+        try t.expectEqual(capacity, s.storage.bytes.len);
+        try t.expectEqualSlices(u8, data[0..count], s.bytes());
+        try t.expectEqual(0, s.storage.bytes[count]);
+    }
+
+    var buffer: [256]u8 = undefined;
+    var fixed = try String.array(t.allocator, &buffer);
+    defer fixed.deinit();
+    var r = Io.Reader.fixed("ab");
+    try t.expectEqual(1, try fixed.read(&r, 1));
+    try t.expectError(error.FixedBuffer, fixed.read(&r, 1));
+    try t.expectEqualStrings("a", fixed.text());
+    try t.expectEqual('b', try r.takeByte());
+}
+
+test "s_read_line grows by the whole line and terminates at exact capacity" {
+    const t = std.testing;
+    var s = try String.copy(t.allocator, "prefix");
+    defer s.deinit();
+    const xs: [179]u8 = @splat('X');
+    const ys: [121]u8 = @splat('Y');
+    const first = &xs ++ "\n";
+    const second = &ys ++ "\n";
+    var r = Io.Reader.fixed(first ++ second);
+    try t.expectEqualStrings(first, (try s.readLine(&r)).?);
+    try t.expectEqual(308, s.storage.bytes.len);
+    try t.expectEqualStrings(second, (try s.readLine(&r)).?);
+    try t.expectEqual(462, s.storage.bytes.len);
+    try t.expectEqualStrings("prefix" ++ first ++ second, s.text());
 }
