@@ -412,6 +412,27 @@ fn screenSized(init: std.process.Init, host: HWND, pid: u32, client: HWND) !void
         if (SetWindowPos(client, null, primary.left + 200, primary.top, width, h, 0x14) == 0) return error.ScreenPlacement;
         try expectFrames(pid, if (h == height) 0 else 4);
     }
+    // Move starts one border outside the borderless client. The next
+    // Move must reuse that logical origin without accumulating offsets.
+    const px = primary.left - area.left;
+    const py = primary.top - area.top;
+    for ([_]i32{ -65, 65 }, [_]i32{ 131, 196 }) |dx, left| {
+        if (PostMessageW(host, 0x111, 10, -1) == 0) return error.PostFailed;
+        try mouse(host, 0x204, px + 400, py + 220);
+        try mouse(host, 0x200, px + 400 + dx, py + 220);
+        try mouse(host, 0x205, px + 400 + dx, py + 220);
+        try expectBox(client, .{ .left = primary.left + left, .top = primary.top - 4, .right = primary.right + left, .bottom = primary.bottom - 4 });
+        try expectFrames(pid, 0);
+    }
+    // Start outside the work area to deliver a screen-sized reverse
+    // sweep even on the private single-monitor desktop.
+    if (PostMessageW(host, 0x111, 11, -1) == 0) return error.PostFailed;
+    try mouse(host, 0x204, px + 400, py + 220);
+    try mouse(host, 0x205, px + 400, py + 220);
+    try mouse(host, 0x204, px + 310 + width + 8, py + 190 + height + 8);
+    try mouse(host, 0x205, px + 310, py + 190);
+    try expectBox(client, .{ .left = primary.left + 310, .top = primary.top + 190, .right = primary.right + 310, .bottom = primary.bottom + 190 });
+    try expectFrames(pid, 0);
     const x = @min(primary.right, area.right) - 1;
     const y = @min(primary.bottom, area.bottom) - 1;
     const right = x - area.left;
