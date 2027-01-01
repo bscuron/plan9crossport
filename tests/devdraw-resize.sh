@@ -151,6 +151,58 @@ void drawbase(void) {
     freeimage(base);
     freeimage(snapshot);
 }
+void clippedbase(void) {
+    Image *base,*a,*b;
+    Screen *first,*second;
+    base=allocimage(display,Rect(0,0,8,8),XRGB32,0,0x111111ff);
+    first=allocscreen(base,display->black,0);
+    second=allocscreen(base,display->white,0);
+    if(!first || !second)sysfatal("clip screens: %r");
+    a=allocwindow(first,base->r,Refbackup,0x414141ff);
+    draw(a,Rect(0,3,2,4),display->white,nil,ZP);
+    replclipr(base,0,Rect(2,0,6,8));
+    sample(base,"narrow");
+    draw(a,a->r,display->black,nil,ZP);
+    sample(base,"narrow draw");
+    sample(a,"narrow read");
+    {
+        Image *snapshot=allocimage(display,base->r,XRGB32,0,0x777777ff);
+        uchar data[32];
+        draw(snapshot,snapshot->r,a,nil,ZP);
+        sample(snapshot,"narrow copy");
+        freeimage(snapshot);
+        memset(data,0x66,sizeof data);
+        if(loadimage(a,Rect(0,3,8,4),data,sizeof data)!=sizeof data)sysfatal("clip load: %r");
+        sample(base,"narrow load");
+    }
+    b=allocwindow(second,base->r,Refbackup,0x515151ff);
+    sample(base,"narrow allocation");
+    sample(b,"narrow new read");
+    replclipr(base,0,base->r);
+    sample(base,"expanded");
+    sample(a,"expanded first");
+    sample(b,"expanded second");
+    replclipr(base,0,Rect(1,0,4,8));
+    freeimage(b);
+    sample(base,"narrow delete");
+    replclipr(base,0,base->r);
+    sample(base,"expanded after delete");
+    {
+        Screen *child=allocscreen(a,display->white,0);
+        Image *inner=allocwindow(child,a->r,Refbackup,0x414141ff);
+        uchar data[32];
+        replclipr(base,0,Rect(2,0,6,8));
+        memset(data,0x22,sizeof data);
+        if(loadimage(inner,Rect(0,3,8,4),data,sizeof data)!=sizeof data)sysfatal("nested clip load: %r");
+        sample(base,"narrow nested load");
+        freeimage(inner);
+        freescreen(child);
+    }
+    freeimage(a);
+    freescreen(first);
+    freescreen(second);
+    freeimage(base);
+}
 void sharedbase(void) {
     Image *base,*a,*b,*cover,*reuse;
     Screen *first,*second;
@@ -485,6 +537,7 @@ void main(int argc, char **argv) {
   fillwindows();
   drawbase();
   sharedbase();
+  clippedbase();
   freescreenbase();
   moveparent();
   attachscreen();

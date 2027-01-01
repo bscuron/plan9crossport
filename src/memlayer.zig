@@ -57,6 +57,7 @@ pub const Screen = struct {
             }
         } else l.image.fill(color);
         try s.layers.append(s.a, l);
+        s.updateClear();
         s.expose(r);
         return l;
     }
@@ -82,7 +83,9 @@ pub const Screen = struct {
     pub fn capture(s: *Screen) void {
         s.visitVisible(null, s.image.r, s.layers.items, .{});
         for (s.layers.items, 0..) |l, i| {
-            s.visitVisible(l, l.screenr, s.layers.items[i + 1 ..], .{});
+            if (l.clear and draw.rectinrect(l.screenr, s.image.r)) {
+                copy(l.image, l.image.r, s.image, l.screenr.min);
+            } else s.visitVisible(l, l.screenr, s.layers.items[i + 1 ..], .{});
         }
     }
     // Split into horizontal bands at obscuring edges. In each band, skip
@@ -156,6 +159,7 @@ pub const Screen = struct {
         const r = layer.screenr;
         s.beforeUncover(r);
         _ = s.layers.orderedRemove(i);
+        s.updateClear();
         layer.image.deinit();
         s.a.destroy(layer);
         s.uncovered(0, i, r);
@@ -180,10 +184,12 @@ pub const Screen = struct {
     }
     pub fn toFront(s: *Screen, l: *Layer) void {
         s.restack(l, true);
+        s.updateClear();
         s.expose(l.screenr);
     }
     pub fn toRear(s: *Screen, l: *Layer) void {
         s.restack(l, false);
+        s.updateClear();
         s.expose(l.screenr);
     }
     pub fn origin(s: *Screen, l: *Layer, logical: P, physical: P) !bool {
@@ -210,6 +216,7 @@ pub const Screen = struct {
                 s.refreshVisible(l, l.screenr, &.{});
             s.uncovered(0, s.layers.items.len - 1, old);
         }
+        s.updateClear();
         s.expose(old);
         s.expose(l.screenr);
         return true;
@@ -224,10 +231,9 @@ pub const Screen = struct {
         }
         return null;
     }
-    pub fn expose(s: *Screen, area: R) void {
-        var dirty = area;
-        const visible = draw.rectclip(&dirty, s.image.r) and draw.rectclip(&dirty, s.image.clipr);
-        if (visible) copy(s.image, dirty, s.background, dirty.min);
+    // _memlsetclear runs on changes to stacking or geometry. Changing
+    // the base clip alone keeps a clear window mapped to the screen.
+    pub fn updateClear(s: *Screen) void {
         for (s.layers.items, 0..) |l, i| {
             l.clear = draw.rectinrect(l.screenr, s.image.r) and draw.rectinrect(l.screenr, s.image.clipr);
             for (s.layers.items[i + 1 ..]) |above| {
@@ -236,6 +242,21 @@ pub const Screen = struct {
                     break;
                 }
             }
+        }
+    }
+    // memload on an aligned clear window bypasses drawing clips.
+    pub fn loaded(s: *Screen, l: *Layer, area: R) ?R {
+        if (!l.clear or !draw.rectinrect(l.screenr, s.image.r)) return null;
+        if (l.delta().x & @as(i32, 7 / l.image.depth) != 0) return null;
+        const physical = draw.rectaddpt(area, l.delta());
+        copy(s.image, physical, l.image, area.min);
+        return physical;
+    }
+    pub fn expose(s: *Screen, area: R) void {
+        var dirty = area;
+        const visible = draw.rectclip(&dirty, s.image.r) and draw.rectclip(&dirty, s.image.clipr);
+        if (visible) copy(s.image, dirty, s.background, dirty.min);
+        for (s.layers.items) |l| {
             var r = dirty;
             if (visible and draw.rectclip(&r, l.screenr)) copy(s.image, r, l.image, draw.subpt(r.min, l.delta()));
         }
