@@ -1003,13 +1003,18 @@ pub fn memfillpoly(dst: Image, points: []const P, wind: i32, src: Image, sp: P, 
     return fillScaled(dst, points, wind, src, wrappedSub(sp, points[0]), op, 1, .normal);
 }
 
-fn fillScaled(dst: Image, points: []const P, wind: i32, src: Image, offset: P, op: Op, comptime shift: u5, comptime mode: ScanMode) !void {
+fn fillScaled(dst: Image, points: []const P, wind: i32, source: Image, offset: P, op: Op, comptime shift: u5, comptime mode: ScanMode) !void {
     const unit = 1 << shift;
     const half = unit >> 1;
     const factor: i32 = if (shift == 1) 2 else 1;
     if (points.len < 3) return;
     const crossings = try dst.a.alloc(Crossing, points.len);
     defer dst.a.free(crossings);
+    // fillline and fillpoint pass the same origin for src and memopaque.
+    // Its finite clip rectangle applies before the source tile repeats.
+    const limit = 0x3ffffff;
+    var src = source;
+    if (!draw.rectclip(&src.clipr, draw.Rect(-limit, -limit, limit, limit))) return;
     var clip = dst.r;
     if (!draw.rectclip(&clip, dst.clipr)) return;
     if (mode == .vertical) {
@@ -1574,6 +1579,31 @@ test "arc direction, crossing zero, negative axes and full turns match libmemdra
     @memset(dst.data, 123);
     try memarc(dst, draw.Pt(-1000, 13), 1024, 14, -1, src, draw.Pt(1, 2), 0, 91, .SoverD);
     try std.testing.expectEqual(0x60bc299f, std.hash.Crc32.hash(dst.data));
+}
+
+test "polygon spans clip to memopaque before wrapping a tiled source" {
+    const a = std.testing.allocator;
+    var dst = try Image.init(a, draw.Rect(-2, -1, 6, 5), draw.GREY8);
+    defer dst.deinit();
+    var src = try Image.init(a, draw.Rect(0, 0, 4, 3), draw.GREY8);
+    defer src.deinit();
+    for (src.data, 1..) |*byte, i| byte.* = @intCast(i);
+    src.repl = true;
+    src.clipr = draw.Rect(-100000000, -100000000, 100000000, 100000000);
+    const box = [_]P{ draw.Pt(-2, -1), draw.Pt(6, -1), draw.Pt(6, 5), draw.Pt(-2, 5) };
+    // Each C memfillpoly fixture crosses one edge of the mask, leaving
+    // exactly half the destination untouched.
+    const cases = [_]struct { P, u32 }{
+        .{ draw.Pt(67108859, 0), 0x01646e40 },
+        .{ draw.Pt(-67108867, 0), 0xf3e267da },
+        .{ draw.Pt(0, 67108860), 0x5120f638 },
+        .{ draw.Pt(0, -67108866), 0xfd4d19da },
+    };
+    for (cases) |case| {
+        dst.fill(0);
+        try memfillpoly(dst, &box, -1, src, case[0], .SoverD);
+        try std.testing.expectEqual(case[1], std.hash.Crc32.hash(dst.data));
+    }
 }
 
 test "memfillpoly winding masks and clipped source origins match libmemdraw" {
