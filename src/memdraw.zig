@@ -2423,13 +2423,32 @@ pub fn memline(destination: Image, p0: P, p1: P, end0: u32, end1: u32, radius: i
             r.min.y -|= radius;
             r.max.y +|= radius + 1;
         }
-        return memimagedraw(dst, r, src, sp, null, draw.ZP, op);
+        // line.c passes the original sp for both src and memopaque.
+        return memimagedraw(dst, r, src, sp, null, sp, op);
     }
     const v = icossin2(b.x -% a.x, b.y -% a.y);
     const start = try lineEnd(dst, a, draw.mulpt(v, -1), if (reverse) end1 else end0, radius, src, d, null, op);
     const finish = try lineEnd(dst, b, v, if (reverse) end0 else end1, radius, src, d, start[0], op);
     try fillScaled(dst, &(start ++ finish), -1, src, pixels(fixed(d)), op, 10, .normal);
 }
+
+pub fn memlineendsize(end: u32) i32 {
+    // line.c tests six low bits for bounds, five when painting.
+    if (end & 0x3f != 2) return 0;
+    return if (end == 2) 3 else @intCast(end >> 23);
+}
+
+/// Conservative half-open bounds used by libmemdraw for line damage.
+pub fn memlinebbox(p0: P, p1: P, end0: u32, end1: u32, radius: i32) R {
+    const extra = @max(memlineendsize(end0), memlineendsize(end1));
+    const pad = radius +| extra;
+    const r = draw.canonrect(draw.Rpt(p0, p1));
+    const bounds = draw.canonrect(draw.Rect(r.min.x -| pad, r.min.y -| pad, r.max.x +| pad, r.max.y +| pad));
+    // C addbbox includes both corners and starts with these extrema.
+    const limit = 10000000;
+    return draw.Rect(@min(limit, bounds.min.x), @min(limit, bounds.min.y), @max(-limit, bounds.max.x +| 1), @max(-limit, bounds.max.y +| 1));
+}
+
 pub fn mempoly(dst: Image, points: []const P, end0: u32, end1: u32, radius: i32, src: Image, sp: P, op: Op) !void {
     if (points.len < 2) return;
     const d = wrappedSub(sp, points[0]);
@@ -3394,4 +3413,50 @@ test "clipped character draws fetch aliased mask bits a byte at a time" {
         }
         try std.testing.expectEqual(expected, crc.final());
     }
+}
+
+test "square-ended axis lines use the source origin for memopaque" {
+    const a = std.testing.allocator;
+    const h = 0x3ffffff;
+    var dst = try Image.init(a, draw.Rect(0, 0, 8, 4), draw.GREY8);
+    defer dst.deinit();
+    var src = try Image.init(a, draw.Rect(0, 0, 1, 1), draw.GREY8);
+    defer src.deinit();
+    src.fill(0x414141ff);
+    src.repl = true;
+    src.clipr = draw.Rect(-h - 100, -h - 100, h + 100, h + 100);
+    // C memimageline rectangles at all four implicit mask boundaries,
+    // including the original source point after endpoint reversal.
+    const cases = [_]struct { P, P, P, []const u8 }{
+        .{ draw.Pt(0, 1), draw.Pt(7, 1), draw.Pt(h - 3, 0), "AAA.....AAA.....AAA............." },
+        .{ draw.Pt(7, 1), draw.Pt(0, 1), draw.Pt(-h - 2, 0), "..AAAAA...AAAAA...AAAAA........." },
+        .{ draw.Pt(3, 0), draw.Pt(3, 3), draw.Pt(0, h - 2), "..AAA.....AAA..................." },
+        .{ draw.Pt(3, 3), draw.Pt(3, 0), draw.Pt(0, -h - 1), "..........AAA.....AAA..........." },
+        .{ draw.Pt(0, 1), draw.Pt(7, 1), draw.Pt(h, 0), "................................" },
+        .{ draw.Pt(3, 0), draw.Pt(3, 3), draw.Pt(0, -h - 4), "................................" },
+    };
+    for (cases) |case| {
+        @memset(dst.data, '.');
+        try memline(dst, case[0], case[1], 0, 0, 1, src, case[2], .SoverD);
+        try std.testing.expectEqualStrings(case[3], dst.data);
+    }
+}
+
+test "line bounds include both endpoints and match C custom arrow sizes" {
+    const t = std.testing;
+    // C Endsquare, Enddisc, Endarrow and three ARROW encodings.
+    const cases = [_]struct { u32, i32, R }{
+        .{ 0, 0, draw.Rect(-6, -3, 8, 9) },          .{ 1, 0, draw.Rect(-6, -3, 8, 9) },
+        .{ 2, 3, draw.Rect(-9, -6, 11, 12) },        .{ 0x06028102, 12, draw.Rect(-18, -15, 20, 21) },
+        .{ 0x078280e2, 0, draw.Rect(-6, -3, 8, 9) }, .{ 0xff820142, 511, draw.Rect(-517, -514, 519, 520) },
+    };
+    for (cases) |case| {
+        try t.expectEqual(case[1], memlineendsize(case[0]));
+        try t.expectEqual(case[2], memlinebbox(draw.Pt(5, 6), draw.Pt(-4, -1), case[0], 0, 2));
+        try t.expectEqual(case[2], memlinebbox(draw.Pt(-4, -1), draw.Pt(5, 6), 0, case[0], 2));
+    }
+    const pt = draw.Pt(4, 2);
+    try t.expectEqual(draw.Rect(4, 2, 5, 3), memlinebbox(pt, pt, 0, 1, 0));
+    try t.expectEqual(draw.Rect(2, 0, 7, 5), memlinebbox(pt, pt, 0, 1, -2));
+    try t.expectEqual(draw.Rect(10000000, -10000022, 10000043, -10000000), memlinebbox(draw.Pt(10000010, -10000020), draw.Pt(10000040, -10000010), 0, 1, 2));
 }
