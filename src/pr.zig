@@ -45,7 +45,7 @@ const Options = struct {
     compress_char: u8 = '\t',
 
     fn expands(o: *const Options, c: u21) bool {
-        return o.expand != 0 and o.expand_char == c;
+        return o.expand != 0 and o.expand_char < 128 and o.expand_char == c;
     }
 
     fn parse(o: *Options, a: Allocator, argv: Args) !void {
@@ -62,6 +62,7 @@ const Options = struct {
                 continue;
             }
             if (arg[0] == '-') arg = arg[1..];
+            var heading_args: usize = 0;
             while (arg.len > 0) {
                 const c = std.ascii.toLower(arg[0]);
                 if (std.ascii.isDigit(c)) {
@@ -81,9 +82,11 @@ const Options = struct {
                         o.compress = number(&arg, 8);
                     },
                     'h' => {
-                        if (args.len == 0) continue;
+                        // findopt decrements argc for each h, but does
+                        // not advance argv until the whole option ends.
+                        if (heading_args == args.len) continue;
+                        heading_args += 1;
                         o.heading = args[0];
-                        args = args[1..];
                     },
                     'f' => o.feed = true,
                     'l' => o.length = number(&arg, 66),
@@ -106,6 +109,7 @@ const Options = struct {
                     else => return error.BadOption,
                 }
             }
+            if (heading_args != 0) args = args[1 .. args.len - heading_args + 1];
         }
         if (o.files.items.len == 0) try o.files.append(a, "");
         if (o.mode == .merge) o.columns = o.files.items.len;
@@ -267,7 +271,7 @@ const Row = struct {
         try row.w.splatByteAll(' ', row.o.num -| s.len);
         try row.w.writeAll(s);
         row.pos += row.o.num;
-        try row.put(row.o.num_sep);
+        try row.separator(row.o.num_sep);
     }
 
     fn cell(row: *Row, text: []const u21) !void {
@@ -288,6 +292,16 @@ const Row = struct {
 
     // pr.c routes both separators through put before resetting the
     // column position. A full column can suppress either separator.
+    fn separator(row: *Row, c: u8) !void {
+        // Option characters are signed bytes in pr.c. A high byte
+        // reaches Bputrune as Runeerror but ISPRINT gives it zero width.
+        if (c < 128) return row.put(c);
+        if (row.col > row.o.width) return;
+        try row.flush();
+        try utf.write(row.w, 0xfffd);
+        row.printed = row.col;
+    }
+
     fn put(row: *Row, c: u21) !void {
         if (c == ' ') {
             row.pending +|= 1;
@@ -429,7 +443,7 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
             try out.writeAll("\n\n");
             var header = Row{ .w = out, .o = o, .pending = o.offset };
             try header.flush();
-            try out.print("{s} {s}  {s} Page {d}\n\n\n", .{ stamp[4..16], stamp[stamp.len - 5 .. stamp.len - 1], title, page });
+            try out.print("{s} {s}  {f} Page {d}\n\n\n", .{ stamp[4..16], stamp[stamp.len - 5 .. stamp.len - 1], utf.fmtString(title), page });
         }
         var printed: usize = o.margin / 2;
         var input_pos: usize = 0;
@@ -449,7 +463,7 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
                 if (data.end == .feed and data.text.len == 0) break;
                 if (!first) {
                     if (o.separator) |c| {
-                        try row.put(c);
+                        try row.separator(c);
                     } else row.pending = @max(1, row.pending +| o.width +| 1 -| row.col);
                 }
                 if (o.num != 0 and (first or o.mode == .across)) {
@@ -514,7 +528,7 @@ pub fn run(io: Io, alloc: Allocator, zone: ?Str, args: Args, out: *Io.Writer) !u
         for (o.files.items[start..][0..group], 0..) |name, index| {
             if (index == readers.len) return fatal(out, "too many files");
             const f = if (name.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, name, .{}) catch {
-                std.debug.print("pr: can't open {s}\n\n", .{name});
+                std.debug.print("pr: can't open {f}\n\n", .{utf.fmtString(name)});
                 status = 1;
                 continue;
             };
@@ -529,7 +543,7 @@ pub fn run(io: Io, alloc: Allocator, zone: ?Str, args: Args, out: *Io.Writer) !u
             else => return err,
         };
         if (!nonempty and o.mode != .merge) {
-            std.debug.print("pr: {s} -- empty file\n\n", .{readers[0].name});
+            std.debug.print("pr: {f} -- empty file\n\n", .{utf.fmtString(readers[0].name)});
             status = 1;
         }
     }
@@ -547,4 +561,19 @@ test "pr balances columns and expands custom tabs" {
     var row = Row{ .o = &o, .w = &w, .pending = 0 };
     try row.cell(&.{ 'a', ':', 'b' });
     try std.testing.expectEqualStrings("a   b", w.buffered());
+}
+
+test "pr grouped heading flags and signed byte separators" {
+    var o = Options{};
+    defer o.files.deinit(std.testing.allocator);
+    try o.parse(std.testing.allocator, &.{ "-hh", "title", "first", "last" });
+    try std.testing.expectEqualStrings("title", o.heading.?);
+    try std.testing.expectEqual(1, o.files.items.len);
+    try std.testing.expectEqualStrings("first", o.files.items[0]);
+    var buf: [8]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    var row = Row{ .o = &o, .w = &w, .pending = 0, .col = o.width };
+    try row.separator(0x80);
+    try std.testing.expectEqualStrings("�", w.buffered());
+    try std.testing.expectEqual(o.width, row.col);
 }

@@ -198,3 +198,31 @@ if os.name == "posix":
                 if child.poll() is None:
                     child.kill()
                     child.wait()
+
+# Grouped h flags each reduce the argument count while consulting
+# the same next word. Separate options each consume their own title.
+with tempfile.TemporaryDirectory() as directory:
+    paths = [Path(directory) / name for name in ("a", "b", "c")]
+    for path in paths:
+        path.write_text(path.name + "\n")
+        os.utime(path, (951782400, 951782400))
+    for args in (["-hh", "title"], ["-hHh", "title"], ["-thh", "title"],
+                 ["-h", "one", "-h", "two"], ["-hh", "title", "-l11"]):
+        check(b"", args, paths)
+    if os.name == "posix":
+        for title in (b"x\xffmore", b"cut\xe2\x82"):
+            check(b"", ["-h", title], paths[:1])
+            check(b"", "-t", [os.fsencode(directory) + b"/" + title])
+
+# Separator and input-tab options use one signed byte. Output tabs
+# pass through Bputc, while separators go through Bputrune.
+if os.name == "posix":
+    for arg in (b"-s\xff", b"-n\xff", b"-s\x80", b"-n\x80", b"-e\xc3", b"-i\xc3"):
+        check(b"a\xc3\x83       b\nx\n", ["-ta2", arg])
+        check(b"1234\nabcd\n", ["-ta2", "-w9", arg])
+
+# The pinned executable dereferences an unopened stream for -m without
+# operands. The port treats this as the normal implicit stdin case.
+for cmd in ((nine, "pr"), (nine.with_name("pr"),)):
+    result = subprocess.run([*cmd, "-tm"], input=b"one\ntwo\n", capture_output=True, timeout=10)
+    assert (result.returncode, result.stdout, result.stderr) == (0, b"one\ntwo\n", b"")
