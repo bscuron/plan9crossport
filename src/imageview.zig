@@ -81,7 +81,7 @@ pub const View = struct {
         v.offset = d.ZP;
     }
 };
-/// gif.c initializes draw once for the whole operand list. Retain only
+/// gif.c and jpg.c initialize draw once per operand list. Retain only
 /// the window between files, leaving frame storage with each caller.
 pub const Session = struct {
     window: Window = undefined,
@@ -94,6 +94,10 @@ pub const Session = struct {
 
     pub fn playGif(session: *Session, io: Io, a: Alloc, env: *const Env, data: Str, size: Winsize, delays: []const i32, loops: u16) !bool {
         return playInput(session, io, a, env, "gif", data, size, delays, loops, null, null);
+    }
+
+    pub fn follow(session: *Session, io: Io, a: Alloc, env: *const Env, title: Str, size: ?Winsize, source: anytype) !bool {
+        return playInput(session, io, a, env, title, "", size, &.{}, 1, source, null);
     }
 };
 
@@ -110,7 +114,7 @@ pub fn play(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Win
 pub fn follow(io: Io, a: Alloc, env: *const Env, title: Str, size: ?Winsize, source: anytype) !bool {
     var session = Session{};
     defer session.close();
-    return playInput(&session, io, a, env, title, "", size, &.{}, 1, source, null);
+    return session.follow(io, a, env, title, size, source);
 }
 /// Read the next file only when advancing beyond the last visited page.
 pub fn browse(io: Io, a: Alloc, env: *const Env, title: Str, size: Winsize, input: anytype) !bool {
