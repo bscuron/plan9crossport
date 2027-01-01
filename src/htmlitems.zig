@@ -119,12 +119,12 @@ fn signedDecimal(input: Str) i32 {
     return integer(input, 10) orelse 0;
 }
 
-fn inputType(tok: Token) FieldType {
+fn inputType(tok: Token) ?FieldType {
     const value = tok.attribute("type") orelse return .text;
     inline for (@typeInfo(FieldType).@"enum".field_names[0..10]) |name| {
         if (std.ascii.eqlIgnoreCase(value, name)) return @field(FieldType, name);
     }
-    return .text;
+    return null;
 }
 
 pub const Align = enum(u8) { none, left, center, right, justify, char, top, middle, bottom, baseline };
@@ -646,6 +646,7 @@ pub const ListState = struct {
 };
 
 const Shared = struct {
+    warnings: ?*std.Io.Writer = null,
     current_map: ?*Map = null,
     current_form: ?*Form = null,
     serial: usize = 0,
@@ -684,6 +685,10 @@ const Builder = struct {
     literal: bool = false,
     lines: CurrentStack(u8) = .{},
 
+    fn warn(b: *Builder, comptime fmt: Str, args: anytype) !void {
+        if (b.shared.warnings) |out| try out.print(fmt ++ "\n", args);
+    }
+
     fn add(b: *Builder, data: Item.Data) !*Item {
         const item = try b.a.create(Item);
         item.* = .{ .anchorid = b.anchor, .state = b.state, .data = data };
@@ -700,7 +705,22 @@ const Builder = struct {
             item.floating = floating;
             item.state |= IFwrap;
         }
-        if (b.skipping) return item;
+        if (b.skipping) {
+            // additem rejects skipped items before attaching the paragraph
+            // state or current anchor. The constructor's own flags remain.
+            item.anchorid = 0;
+            item.state = switch (data) {
+                .float, .float_table => IFwrap,
+                .image => |img| if (img.ismap) IFsmap else 0,
+                else => 0,
+            };
+            if (b.shared.warnings) |out| {
+                try out.writeAll("warning: skipping item: ");
+                try @import("htmlinspect.zig").printItem(out, item);
+                try out.writeByte('\n');
+            }
+            return item;
+        }
         if (b.last) |prev| prev.next = item else b.first = item;
         b.before_last = b.last;
         b.can_unlink_last = true;
@@ -777,14 +797,14 @@ const Builder = struct {
     fn listItem(b: *Builder, tok: Token) !void {
         b.block(false);
         if (tok.kind == .end) return;
-        const marker = try b.lists.next(b.a, tok) orelse return;
+        const marker = try b.lists.next(b.a, tok) orelse return b.warn("<LI> not in list", .{});
         b.hang(marker.hang);
         try b.textItem(marker.text);
         b.hang(-marker.hang);
         b.skip_white = true;
     }
 
-    fn definition(b: *Builder, tok: Token) void {
+    fn definition(b: *Builder, tok: Token) !void {
         b.block(tok.is("dl"));
         if (tok.is("dl")) {
             if (tok.kind == .start) {
@@ -794,9 +814,12 @@ const Builder = struct {
                 b.indent(-1);
                 if (hanging) b.hang(-10);
                 b.definitions.pop();
-            }
+            } else try b.warn("warning: unexpected </DL>", .{});
         } else if (tok.kind == .start) {
-            const hanging = b.definitions.top() orelse return;
+            const hanging = b.definitions.top() orelse {
+                if (tok.is("dt")) return b.warn("warning: <DT> not inside <DL>", .{});
+                return b.warn("warning: <DD> not inside <DL", .{});
+            };
             if (hanging) b.hang(-10);
             if (tok.is("dt")) {
                 b.definitions.pop();
@@ -1071,7 +1094,7 @@ const Builder = struct {
     }
 
     fn frameChild(b: *Builder, tok: Token) !void {
-        const set = b.shared.frameset orelse return;
+        const set = b.shared.frameset orelse return b.warn("warning: <FRAME> not in <FRAMESET>", .{});
         const kid = try set.insert(b.a);
         kid.src = try b.url(tok, "src");
         kid.name = tok.value("name");
@@ -1096,6 +1119,7 @@ const Builder = struct {
         } else if (eq(equiv, "content-script-type")) {
             const content = tok.value("content") orelse "";
             b.doc.scripttype = if (eq(content, "javascript") or eq(content, "jscript1.1") or eq(content, "jscript")) .javascript else .unknown;
+            if (b.doc.scripttype == .unknown) try b.warn("unimplemented script type {s}", .{tok.value("content") orelse "<nil>"});
         }
     }
 
@@ -1148,7 +1172,7 @@ const Builder = struct {
 
     fn area(b: *Builder, tok: Token) !void {
         // build.c prepends to the head map, even for a reopened older map.
-        const map = b.doc.maps orelse return;
+        const map = b.doc.maps orelse return b.warn("warning: <AREA> not inside <MAP>", .{});
         const shape = tok.value("shape") orelse "";
         const eq = std.ascii.eqlIgnoreCase;
         const entry = try b.a.create(Area);
@@ -1194,8 +1218,12 @@ const Builder = struct {
     }
 
     fn inputField(b: *Builder, tok: Token) !void {
-        const f = b.shared.current_form orelse return;
-        const field = try f.newField(b.a, inputType(tok), tok.value("name"));
+        const f = b.shared.current_form orelse return b.warn("<INPUT> not inside <FORM>", .{});
+        const kind = inputType(tok) orelse blk: {
+            try b.warn("warning: name not found in table lookup: {s}", .{tok.value("type") orelse "<nil>"});
+            break :blk FieldType.text;
+        };
+        const field = try f.newField(b.a, kind, tok.value("name"));
         field.value = tok.value("value");
         field.size = number(tok, "size", 0);
         field.maxlength = number(tok, "maxlength", 1000);
@@ -1207,16 +1235,16 @@ const Builder = struct {
                 field.size = 20;
             },
             .checkbox => {
-                if (field.name == null) return;
+                if (field.name == null) return b.warn("warning: checkbox form field missing name", .{});
                 if (field.value == null) field.value = "1";
             },
-            .radio => if (field.name == null or field.value == null) return,
+            .radio => if (field.name == null or field.value == null) return b.warn("warning: radio form field missing name or value", .{}),
             .submit => {
                 if (field.value == null) field.value = "Submit";
                 if (field.name == null) field.name = "_no_name_submit_";
             },
             .image => {
-                const src = try b.url(tok, "src") orelse return;
+                const src = try b.url(tok, "src") orelse return b.warn("warning: image form field missing src", .{});
                 const img = try b.a.create(Iimage);
                 img.* = .{
                     .imsrc = src,
@@ -1248,10 +1276,14 @@ const Builder = struct {
     }
 
     fn control(b: *Builder, tok: Token, scan: *html.Scanner) !void {
-        const f = b.shared.current_form orelse return;
         if (tok.is("option") or tok.kind == .end) {
-            const field = f.fields orelse return;
-            if (field.ftype != .select) return;
+            const head = if (b.shared.current_form) |f| f.fields else null;
+            if (head == null or head.?.ftype != .select) {
+                if (tok.is("option")) return b.warn("warning: <OPTION> not in <SELECT>", .{});
+                if (head == null) try b.warn("warning: unexpected </SELECT>", .{});
+                return;
+            }
+            const field = head.?;
             if (tok.kind == .end) {
                 if (tok.is("select")) reverseList(&field.options);
                 return;
@@ -1268,6 +1300,7 @@ const Builder = struct {
             return;
         }
         const select = tok.is("select");
+        const f = b.shared.current_form orelse return b.warn("<{s}> not inside <FORM>", .{if (select) "SELECT" else "TEXTAREA"});
         const field = try f.newField(b.a, if (select) .select else .textarea, tok.value("name"));
         if (select) {
             field.size = number(tok, "size", 0);
@@ -1289,9 +1322,9 @@ const Builder = struct {
             if (std.mem.startsWith(u8, value, "#")) {
                 map = try b.getMap(value[1..]);
                 if (old == 0) try b.link(null, null, b.doc.target);
-            }
+            } else try b.warn("warning: can't handle non-local map {s}", .{value});
         }
-        const src = try b.url(tok, "src") orelse return;
+        const src = try b.url(tok, "src") orelse return b.warn("warning: <img> has no src attribute", .{});
         const side = alignment(tok, .bottom);
         const floating = side == .left or side == .right;
         const img = try b.a.create(Iimage);
@@ -1436,8 +1469,11 @@ const TableContext = struct {
                 });
             } else if (ctx.rows.items.len != 0) {
                 const row = &ctx.rows.items[ctx.rows.items.len - 1];
-                if (row.cells == null) _ = ctx.rows.pop() else row.flags = 0;
-            }
+                if (row.cells == null) {
+                    try b.warn("warning: empty row", .{});
+                    _ = ctx.rows.pop();
+                } else row.flags = 0;
+            } else try b.warn("warning: unexpected </TR>", .{});
             return;
         }
         if (!open) return;
@@ -1537,6 +1573,8 @@ pub fn parseplain(allocator: std.mem.Allocator, data: Str, src: Str, encoding: h
 pub const ParseOptions = struct {
     media: MediaType = .html,
     targets: ?*TargetMap = null,
+    /// Collect libhtml lexer and builder warnings without enabling traces.
+    warnings: ?*std.Io.Writer = null,
     /// Send the level-one dbgbuild checks and item dump to this writer.
     debug_build: ?*std.Io.Writer = null,
     /// Send the lexer summary and backtracking diagnostics to this writer.
@@ -1567,9 +1605,13 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
     const a = doc.arena.allocator();
     doc.src = try a.dupe(u8, src);
     doc.base = doc.src;
-    var shared: Shared = .{};
+    var shared: Shared = .{ .warnings = options.warnings };
     var b = Builder{ .doc = &doc, .a = a, .shared = &shared };
-    var lex: ?html.LexTrace = if (options.debug_lex) |out| .{ .out = out, .verbose = options.trace_tokens } else null;
+    var lex: ?html.LexTrace = if (options.debug_lex != null or options.warnings != null) .{
+        .out = options.debug_lex,
+        .warnings = options.warnings,
+        .verbose = options.trace_tokens,
+    } else null;
     const normalized = if (lex) |*l| try l.run(a, data, encoding, media == .html) else if (media == .html) try html.sourceMarkup(a, data, encoding) else try html.sourceText(a, data, encoding);
     if (media != .html) {
         b.state = 0;
@@ -1580,7 +1622,7 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         while (rest.len != 0) {
             const end = if (std.mem.findScalar(u8, rest, '\n')) |i| i + 1 else rest.len;
             const line = rest[0..end];
-            if (trace) |out| try @import("htmlinspect.zig").traceToken(out, b.state, if (lex) |*l| l.offset(line) else null, a, .{ .kind = .text, .text = line, .raw = true }, false);
+            if (trace) |out| try @import("htmlinspect.zig").traceToken(out, b.state, if (options.debug_lex != null) lex.?.offset(line) else null, a, .{ .kind = .text, .text = line, .raw = true }, false);
             try b.literalText(line);
             rest = rest[end..];
         }
@@ -1590,23 +1632,26 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
     var scan = html.Scanner{ .rest = normalized };
     var previous: ?Token = null;
     while (scan.next()) |raw| {
-        const tok = try raw.decodeAttributes(a);
+        // C emits one script token, even across omitted declaration lines.
+        const tok = try scan.joinScript(a, try raw.decodeAttributes(a));
+        if (tok.raw) scan.script = null;
         if (trace) |out| {
-            // getscriptdata emits a single token across skipped declarations.
-            // The borrowed scanner can return several slices of that token.
-            if (!tok.raw or previous == null or !previous.?.raw) {
-                const shown = try scan.joinScript(a, tok);
-                const offset = if (lex) |*l| l.tokenOffset(raw, scan) else null;
-                try @import("htmlinspect.zig").traceToken(out, b.state, offset, a, shown, scan.rest.len != 0);
-            }
+            const offset = if (options.debug_lex != null) lex.?.tokenOffset(raw, scan) else null;
+            try @import("htmlinspect.zig").traceToken(out, b.state, offset, a, tok, scan.rest.len != 0);
         }
         defer previous = raw;
         const open = tok.kind == .start;
         if (tok.kind == .text) {
-            if (!b.skipping) try b.addData(tok, previous, scan);
+            // Skipping suppresses insertion, not the whitespace and
+            // nonbreaking-space transitions performed by addtext.
+            try b.addData(tok, previous, scan);
         } else if (open and tok.is("title")) {
             doc.doctitle = try b.pcdata(&scan);
         } else if (tok.is("script") or tok.is("style") or tok.is("noframes")) {
+            if (open) {
+                if (tok.is("script")) try b.warn("warning: <SCRIPT> ignored", .{});
+                if (tok.is("style")) try b.warn("warning: unimplemented <STYLE>", .{});
+            }
             b.skipping = open;
         } else if (!open and tok.is("head")) {
             b.skipping = false;
@@ -1621,7 +1666,7 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
                 // The outer closing tag terminates parsing and suppresses
                 // even items preceding the frameset (build.c return_ans).
                 if (shared.frameset == null) return doc;
-            }
+            } else try b.warn("warning: unexpected </FRAMESET>", .{});
         } else if (open and tok.is("frame")) {
             try b.frameChild(tok);
         } else if (tok.is("nobr")) {
@@ -1639,6 +1684,7 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
                 _ = b.lines.pop();
                 b.popColor();
             }
+            if (open and b.anchor != 0) try b.warn("warning: nested <A> or missing </A>", .{});
             b.anchor = 0;
             if (!open) continue;
             const name = tok.value("name");
@@ -1656,7 +1702,10 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         } else if (tok.is("table")) {
             if (open) {
                 try TableContext.start(&b, tok);
-            } else if (shared.table) |ctx| try ctx.close(&b, tok);
+            } else if (shared.table) |ctx| {
+                if (ctx.table.cells == null) try b.warn("warning: <TABLE> has no cells", .{});
+                try ctx.close(&b, tok);
+            } else try b.warn("warning: unexpected </TABLE>", .{});
         } else if (tok.is("caption") or tok.is("tr") or tok.is("th") or tok.is("td")) {
             if (shared.table) |ctx| try ctx.handle(&b, tok);
         } else if (tok.is("blockquote")) {
@@ -1667,15 +1716,23 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         } else if (tok.is("li")) {
             try b.listItem(tok);
         } else if (tok.is("dl") or tok.is("dt") or tok.is("dd")) {
-            b.definition(tok);
+            try b.definition(tok);
         } else if (tok.is("form")) {
             b.block(true);
             if (open) {
-                if (b.shared.current_form == null) b.shared.current_form = try b.newForm(tok);
+                if (b.shared.current_form != null) {
+                    try b.warn("warning: <FORM> nested inside another", .{});
+                    continue;
+                }
+                if (tok.value("enctype")) |enc| {
+                    if (!std.mem.eql(u8, enc, "application/x-www-form-urlencoded"))
+                        try b.warn("form enctype {s} not handled", .{enc});
+                }
+                b.shared.current_form = try b.newForm(tok);
             } else if (b.shared.current_form) |f| {
                 reverseList(&f.fields);
                 b.shared.current_form = null;
-            }
+            } else try b.warn("warning: unexpected </FORM>", .{});
         } else if (open and tok.is("isindex")) {
             b.block(true);
             b.skip_white = false;
@@ -1697,7 +1754,7 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         } else if (tok.is("map")) {
             if (open) {
                 if (tok.value("name")) |name| b.shared.current_map = try b.getMap(name);
-            } else if (b.shared.current_map) |map| reverseList(&map.areas);
+            } else if (b.shared.current_map) |map| reverseList(&map.areas) else try b.warn("warning: unexpected </MAP>", .{});
         } else if (open and tok.is("area")) {
             try b.area(tok);
         } else if (open and tok.is("img")) {
@@ -1748,7 +1805,10 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         } else if (open and tok.is("basefont")) {
             b.size_adjust = signedNumber(tok, "size", 3) -% 3;
         } else if (tok.is("font")) {
-            if (!open and b.colors.len == 0) continue;
+            if (!open and b.colors.len == 0) {
+                try b.warn("warning: unexpected </FONT>", .{});
+                continue;
+            }
             b.header_bold = false;
             if (open) {
                 var sz = b.sizes.top() orelse 2;
@@ -1781,9 +1841,23 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             if (open) b.fonts.push(style) else b.fonts.pop();
         } else if (tok.is("u") or tok.is("strike")) {
             if (open) b.lines.push(if (tok.is("u")) 1 else 2) else _ = b.lines.pop();
+        } else if (options.warnings != null) {
+            if (tok.is("applet")) {
+                if (open) try b.warn("warning: <APPLET> ignored", .{});
+            } else if (tagName(tok)) |name| {
+                for ([_]Str{ "bdo", "button", "del", "fieldset", "iframe", "ins", "label", "legend", "object", "optgroup", "span" }) |key| {
+                    if (tok.is(key)) try b.warn("warning: unimplemented HTML tag: {s}", .{name});
+                }
+                for ([_]Str{ "blink", "bq", "col", "colgroup", "q", "s", "tbody", "tfoot", "thead" }) |key| {
+                    if (tok.is(key)) try b.warn("warning: unknown HTML tag: <nil>", .{});
+                }
+            } else try b.warn("warning: unknown HTML tag: {s}", .{tok.text[0..@min(2000, tok.text.len)]});
         }
     }
-    while (shared.table) |ctx| try ctx.close(&b, null);
+    while (shared.table) |ctx| {
+        try b.warn("warning: <TABLE> not closed", .{});
+        try ctx.close(&b, null);
+    }
     doc.items = b.first;
     return doc;
 }
