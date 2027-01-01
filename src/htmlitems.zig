@@ -89,6 +89,8 @@ pub const IFnobrk = 0x20000000;
 pub const IFcleft = 0x10000000;
 pub const IFcright = 0x08000000;
 pub const IFwrap = 0x04000000;
+pub const IFrjust = 0x01000000;
+pub const IFcjust = 0x00800000;
 pub const IFsmap = 0x00400000;
 
 pub const Anchor = struct { next: ?*Anchor, index: usize, name: ?Str, href: ?Str, target: usize };
@@ -157,6 +159,10 @@ pub const Docinfo = struct {
     doctitle: ?Str = null,
     chset: html.Encoding,
     target: usize = 1,
+    text: u32 = 0,
+    link: u32 = 0xcc,
+    vlink: u32 = 0xcc,
+    alink: u32 = 0xcc,
     items: ?*Item = null,
     anchors: ?*Anchor = null,
     dests: ?*DestAnchor = null,
@@ -178,6 +184,13 @@ const Builder = struct {
     serial: usize = 0,
     state: u32 = IFwrap,
     fonts: std.ArrayList(u8) = .empty,
+    sizes: std.ArrayList(i64) = .empty,
+    colors: std.ArrayList(u32) = .empty,
+    offsets: std.ArrayList(u8) = .empty,
+    justify: std.ArrayList(Align) = .empty,
+    size_adjust: i64 = 0,
+    in_paragraph: bool = false,
+    literal: bool = false,
     lines: std.ArrayList(u8) = .empty,
     targets: std.ArrayList(Str) = .empty,
 
@@ -186,7 +199,7 @@ const Builder = struct {
         item.* = .{ .anchorid = b.anchor, .state = b.state, .data = data };
         if (b.last) |prev| prev.next = item else b.doc.items = item;
         b.last = item;
-        b.state = IFwrap;
+        b.state &= IFwrap | IFcjust | IFrjust;
         return item;
     }
 
@@ -194,27 +207,119 @@ const Builder = struct {
         b.state |= IFbrk;
         if (b.last) |item| {
             if (space) b.state |= IFbrksp;
-            if (item.data == .text) item.data.text.s = std.mem.trimEnd(u8, item.data.text.s, " ");
+            if (!b.literal and item.data == .text) item.data.text.s = std.mem.trimEnd(u8, item.data.text.s, " ");
         }
+    }
+
+    fn hardBreak(b: *Builder) !void {
+        if (b.last == null or b.last.?.data == .spacer or b.last.?.data == .float) {
+            const old = b.state & (IFbrk | IFbrksp);
+            const again = b.last != null and b.last.?.data == .spacer and b.last.?.data.spacer == .vline;
+            b.state = (b.state & ~@as(u32, IFbrk | IFbrksp)) | @as(u32, if (again) IFbrk else IFnobrk);
+            _ = try b.add(.{ .spacer = .vline });
+            b.state |= old;
+        }
+        b.lineBreak(false);
+    }
+
+    fn block(b: *Builder, space: bool) void {
+        b.lineBreak(space);
+        if (b.in_paragraph) {
+            _ = b.justify.pop();
+            b.in_paragraph = false;
+            b.updateJustification();
+        }
+    }
+
+    fn updateJustification(b: *Builder) void {
+        b.state &= ~@as(u32, IFcjust | IFrjust);
+        switch (b.justify.getLastOrNull() orelse .left) {
+            .center => b.state |= IFcjust,
+            .right => b.state |= IFrjust,
+            else => {},
+        }
+    }
+
+    fn formattedBlock(b: *Builder, tok: Token, level: ?u8) !void {
+        const open = tok.kind == .start;
+        b.block(tok.is("p") or level != null);
+        if (level) |h| {
+            b.state |= IFcleft | IFcright;
+            if (open) {
+                try b.sizes.append(b.a, 5 -| h);
+                try b.fonts.append(b.a, if (h == 1) 2 else b.fonts.getLastOrNull() orelse 0);
+            } else {
+                _ = b.sizes.pop();
+                _ = b.fonts.pop();
+            }
+        }
+        if (open) {
+            const inherited = b.justify.getLastOrNull() orelse .left;
+            try b.justify.append(b.a, if (tok.is("center")) .center else alignment(tok, inherited));
+            b.in_paragraph = tok.is("p");
+        } else if (!tok.is("p")) _ = b.justify.pop();
+        b.updateJustification();
     }
 
     fn textItem(b: *Builder, s: Str) !void {
         if (s.len == 0) return;
-        if (std.mem.eql(u8, s, " ")) {
+        if (!b.literal and std.mem.eql(u8, s, " ")) {
             if (b.last) |item| {
                 if (item.data == .text and std.mem.endsWith(u8, item.data.text.s, " ")) return;
             }
         }
         _ = try b.add(.{ .text = .{
             .s = s,
-            .fnt = b.fonts.getLastOrNull() orelse 2,
-            .fg = if (b.anchor != 0) 0xcc else 0,
+            .fnt = (b.fonts.getLastOrNull() orelse 0) * 5 + @as(u8, @intCast(std.math.clamp(b.sizes.getLastOrNull() orelse 2, 0, 4))),
+            .fg = b.colors.getLastOrNull() orelse b.doc.text,
+            .voff = b.offsets.getLastOrNull() orelse 128,
             .ul = b.lines.getLastOrNull() orelse 0,
         } });
     }
 
+    fn nbsp(b: *Builder) !void {
+        if (b.state & IFbrk == 0) b.state |= IFnobrk;
+        _ = try b.add(.{ .spacer = .hspace });
+        b.state |= IFnobrk;
+    }
+
+    fn literalText(b: *Builder, input: Str) !void {
+        var col: usize = 0;
+        var pos: usize = 0;
+        var start: usize = 0;
+        while (@import("utf.zig").decode(input[pos..])) |rune| : (pos += rune.width) {
+            switch (rune.value) {
+                '\n' => {
+                    try b.textItem(std.mem.trimEnd(u8, input[start..pos], " "));
+                    try b.hardBreak();
+                    col = 0;
+                },
+                '\t' => {
+                    const spaces = 8 - col % 8;
+                    const chunk = try b.a.alloc(u8, pos - start + spaces);
+                    @memcpy(chunk[0 .. pos - start], input[start..pos]);
+                    @memset(chunk[pos - start ..], ' ');
+                    try b.textItem(chunk);
+                    col += spaces;
+                },
+                0xa0 => {
+                    try b.textItem(input[start..pos]);
+                    try b.nbsp();
+                    col += 1;
+                },
+                else => {
+                    col += 1;
+                    continue;
+                },
+            }
+            start = pos + rune.width;
+        }
+        try b.textItem(input[start..]);
+    }
+
     fn text(b: *Builder, raw: Str) !void {
         const s = try html.decode(b.a, raw, b.doc.chset);
+        if (b.literal) return b.literalText(s);
         const buf = try b.a.alloc(u8, s.len);
         var i: usize = 0;
         var start: usize = 0;
@@ -227,9 +332,7 @@ const Builder = struct {
                 start = end;
                 runes = 0;
                 word = 0;
-                if (b.state & IFbrk == 0) b.state |= IFnobrk;
-                _ = try b.add(.{ .spacer = .hspace });
-                b.state |= IFnobrk;
+                try b.nbsp();
                 i += 2;
             } else if (std.ascii.isWhitespace(s[i])) {
                 if (end > start or (b.last != null and b.state & IFbrk == 0)) {
@@ -364,10 +467,28 @@ const Builder = struct {
     }
 };
 
+fn heading(tok: Token) ?u8 {
+    if (tok.text.len == 2 and std.ascii.toLower(tok.text[0]) == 'h' and tok.text[1] >= '1' and tok.text[1] <= '6') return tok.text[1] - '0';
+    return null;
+}
+
+fn color(tok: Token, key: Str, default: u32) u32 {
+    var value = tok.attribute(key) orelse return default;
+    const names = [_]struct { Str, u32 }{
+        .{ "aqua", 0x00ffff },   .{ "black", 0 },        .{ "blue", 0xcc },       .{ "fuchsia", 0xff00ff },
+        .{ "gray", 0x808080 },   .{ "green", 0x008000 }, .{ "lime", 0x00ff00 },   .{ "maroon", 0x800000 },
+        .{ "navy", 0x80 },       .{ "olive", 0x808000 }, .{ "purple", 0x800080 }, .{ "red", 0xff0000 },
+        .{ "silver", 0xc0c0c0 }, .{ "teal", 0x008080 },  .{ "white", 0xffffff },  .{ "yellow", 0xffff00 },
+    };
+    for (names) |entry| if (std.ascii.eqlIgnoreCase(value, entry[0])) return entry[1];
+    if (std.mem.startsWith(u8, value, "#")) value = value[1..];
+    return std.fmt.parseInt(u32, value, 16) catch default;
+}
+
 fn font(tok: Token) ?u8 {
-    if (tok.is("b") or tok.is("strong")) return 12;
-    if (tok.is("i") or tok.is("em") or tok.is("cite") or tok.is("var") or tok.is("dfn") or tok.is("address")) return 7;
-    if (tok.is("tt") or tok.is("code") or tok.is("kbd") or tok.is("samp")) return 17;
+    if (tok.is("b") or tok.is("strong")) return 2;
+    if (tok.is("i") or tok.is("em") or tok.is("cite") or tok.is("var") or tok.is("dfn") or tok.is("address")) return 1;
+    if (tok.is("tt") or tok.is("code") or tok.is("kbd") or tok.is("samp")) return 3;
     return null;
 }
 
@@ -398,13 +519,17 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             doc.base = try b.url(tok, "href") orelse doc.base;
             doc.target = try b.target(tok);
         } else if (tok.is("a")) {
-            if (b.anchor != 0) _ = b.lines.pop();
+            if (b.anchor != 0) {
+                _ = b.lines.pop();
+                _ = b.colors.pop();
+            }
             b.anchor = 0;
             if (!open) continue;
             const name = try b.attr(tok, "name");
             if (try b.url(tok, "href")) |href| {
                 try b.link(name, href, try b.target(tok));
                 try b.lines.append(a, 1);
+                try b.colors.append(a, doc.link);
             }
             if (name) |dest| {
                 const d = try a.create(DestAnchor);
@@ -421,7 +546,7 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         } else if (open and tok.is("img")) {
             try b.image(tok);
         } else if (open and tok.is("hr")) {
-            b.lineBreak(false);
+            b.block(false);
             const width = Dimen.parse(tok.attribute("width") orelse "");
             _ = try b.add(.{ .rule = .{
                 .alignment = alignment(tok, .center),
@@ -430,21 +555,53 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
                 .wspec = if (dimenkind(width) == .none) Dimen.make(.percent, 100) else width,
             } });
             b.lineBreak(false);
-        } else if (tok.is("p") or tok.is("div")) {
-            b.lineBreak(tok.is("p"));
-        } else if (open and tok.is("br")) {
-            if (b.last == null or b.last.?.data == .spacer or b.last.?.data == .float) {
-                const old = b.state & (IFbrk | IFbrksp);
-                const again = b.last != null and b.last.?.data == .spacer and b.last.?.data.spacer == .vline;
-                b.state = (b.state & ~@as(u32, IFbrk | IFbrksp)) | @as(u32, if (again) IFbrk else IFnobrk);
-                _ = try b.add(.{ .spacer = .vline });
-                b.state |= old;
+        } else if (tok.is("p") or tok.is("div") or tok.is("center") or heading(tok) != null) {
+            try b.formattedBlock(tok, heading(tok));
+        } else if (tok.is("pre")) {
+            b.block(true);
+            if (open) {
+                b.state &= ~@as(u32, IFwrap);
+                try b.fonts.append(a, 3);
+            } else {
+                b.state |= IFwrap;
+                if (b.literal) _ = b.fonts.pop();
             }
-            b.lineBreak(false);
+            b.literal = open;
+        } else if (open and tok.is("br")) {
+            try b.hardBreak();
             const clear = tok.attribute("clear") orelse "";
             if (std.ascii.eqlIgnoreCase(clear, "all") or std.ascii.eqlIgnoreCase(clear, "left")) b.state |= IFcleft;
             if (std.ascii.eqlIgnoreCase(clear, "all") or std.ascii.eqlIgnoreCase(clear, "right")) b.state |= IFcright;
+        } else if (open and tok.is("body")) {
+            doc.text = color(tok, "text", doc.text);
+            doc.link = color(tok, "link", doc.link);
+            doc.vlink = color(tok, "vlink", doc.vlink);
+            doc.alink = color(tok, "alink", doc.alink);
+            b.colors.clearRetainingCapacity();
+        } else if (open and tok.is("basefont")) {
+            b.size_adjust = @as(i64, number(tok, "size", 3)) - 3;
+        } else if (tok.is("font")) {
+            if (open) {
+                var sz = b.sizes.getLastOrNull() orelse 2;
+                if (tok.attribute("size")) |input| {
+                    if (input.len != 0) {
+                        const n = std.fmt.parseInt(i32, input, 10) catch 0;
+                        sz = if (input[0] == '+' or input[0] == '-') 2 + b.size_adjust + n else @as(i64, n) - 1;
+                    }
+                }
+                try b.sizes.append(a, sz);
+                try b.colors.append(a, color(tok, "color", b.colors.getLastOrNull() orelse doc.text));
+            } else if (b.colors.pop() != null) _ = b.sizes.pop();
+        } else if (tok.is("big") or tok.is("small")) {
+            if (open) try b.sizes.append(a, b.size_adjust + @as(i64, if (tok.is("big")) 3 else 1)) else _ = b.sizes.pop();
+        } else if (tok.is("sup") or tok.is("sub")) {
+            if (open) {
+                const offset = b.offsets.getLastOrNull() orelse 128;
+                try b.offsets.append(a, if (tok.is("sup")) offset -% 6 else offset +% 4);
+                try b.sizes.append(a, (b.sizes.getLastOrNull() orelse 2) - 1);
+            } else if (b.offsets.pop() != null) _ = b.sizes.pop();
         } else if (font(tok)) |style| {
+            if (tok.is("address")) b.block(true);
             if (open) try b.fonts.append(a, style) else _ = b.fonts.pop();
         } else if (tok.is("u") or tok.is("strike") or tok.is("s")) {
             if (open) try b.lines.append(a, if (tok.is("u")) 1 else 2) else _ = b.lines.pop();
@@ -597,4 +754,61 @@ test "libhtml area insertion when a map name is reused" {
     try std.testing.expectEqualStrings("three", second.areas.?.href.?);
     try std.testing.expectEqual(3, second.areas.?.next.?.coords.len);
     try std.testing.expectEqualStrings("one", second.next.?.areas.?.href.?);
+}
+
+test "libhtml heading, center, div and paragraph states" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<h1 align=center>Big</h1><h2>Two</h2><h6>Six</h6>" ++
+        "<center>X<div align=right>Y</div>Z</center><p align=center>par</p>tail", "", .utf8);
+    defer doc.deinit();
+    var it = doc.items;
+    const states = [_]u32{ 0x9c800000, 0xdc000000, 0xdc000000, 0xdc800000, 0x85000000, 0x84800000, 0xc4800000, 0xc4000000 };
+    for (states, [_]u8{ 14, 3, 0, 2, 2, 2, 2, 2 }) |state, fnt| {
+        try t.expectEqual(state, it.?.state);
+        try t.expectEqual(fnt, it.?.data.text.fnt);
+        it = it.?.next;
+    }
+    try t.expect(it == null);
+}
+
+test "libhtml nested sizes and vertical offsets" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<basefont size=4><big>X</big><small>s</small><font color=red size=+1>r<sup>2<sub>x</sub></sup></font>" ++
+        "<sub>3</sub><font color=#abc size=8>z</font>tail", "", .utf8);
+    defer doc.deinit();
+    var it = doc.items;
+    const colors = [_]u32{ 0, 0, 0xff0000, 0xff0000, 0xff0000, 0, 0xabc, 0 };
+    for (colors, [_]u8{ 4, 2, 4, 3, 2, 1, 4, 2 }, [_]u8{ 128, 128, 128, 122, 126, 132, 128, 128 }) |fg, fnt, voff| {
+        try t.expectEqual(fg, it.?.data.text.fg);
+        try t.expectEqual(fnt, it.?.data.text.fnt);
+        try t.expectEqual(voff, it.?.data.text.voff);
+        it = it.?.next;
+    }
+    try t.expect(it == null);
+}
+
+test "libhtml restores body and font colors around links" {
+    var doc = try parsehtml(std.testing.allocator, "<body text=#123456 link=green><font color=blue>X<a href=d>t</a>z</font>" ++
+        "<font color=bad>B</font><font color=orange>O</font>Q", "", .utf8);
+    defer doc.deinit();
+    var it = doc.items;
+    for ([_]u32{ 0xcc, 0x8000, 0xcc, 0xbad, 0x123456, 0x123456 }) |fg| {
+        try std.testing.expectEqual(fg, it.?.data.text.fg);
+        it = it.?.next;
+    }
+}
+
+test "libhtml preformatted tabs and breaks" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<pre>\nhello  \nabc\tdef\n\n123  </pre>text", "", .utf8);
+    defer doc.deinit();
+    try t.expectEqual(.vline, doc.items.?.data.spacer);
+    try t.expectEqual(IFnobrk, doc.items.?.state);
+    var it = doc.items.?.next;
+    for ([_]Str{ "hello", "abc     ", "def", "123  ", "text" }, [_]u32{ IFbrk, IFbrk, 0, IFbrk, 0xc4000000 }) |s, state| {
+        try t.expectEqualStrings(s, it.?.data.text.s);
+        try t.expectEqual(state, it.?.state);
+        try t.expectEqual(@as(u8, if (state & IFwrap == 0) 17 else 2), it.?.data.text.fnt);
+        it = it.?.next;
+    }
 }
