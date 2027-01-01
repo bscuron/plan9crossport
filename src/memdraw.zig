@@ -757,7 +757,9 @@ fn fillScaled(dst: Image, points: []const P, wind: i32, src: Image, offset: P, o
         std.mem.swap(i32, &clip.max.x, &clip.max.y);
     }
     var y: i32 = @intCast(@max((low + half) >> shift, clip.min.y));
-    const first_row = y;
+    // The C edge remainder starts at the logical clip boundary,
+    // even when only a smaller rectangle has backing storage.
+    const first_row = if (mode == .vertical) dst.clipr.min.x else dst.clipr.min.y;
     const end = @min((high + half) >> shift, clip.max.y);
     while (y < end) : (y += 1) {
         var n: usize = 0;
@@ -813,27 +815,32 @@ fn ray(angle: i32, radius: i32) P {
     return draw.Pt(x * radius, y * radius);
 }
 
-pub fn memarc(dst: Image, center: P, a: i32, b: i32, t: i32, src: Image, sp: P, alpha: i32, sweep: i32, op: Op) !void {
-    if (@abs(sweep) >= 360) return memellipse(dst, center, a, b, t, src, sp, op);
-    if (a < 0 or b < 0 or @max(a, b, t) > 500000) return error.InvalidEllipse;
+pub fn memarc(dst: Image, center: P, axis_x: i32, axis_y: i32, t: i32, src: Image, sp: P, alpha: i32, sweep: i32, op: Op) !void {
+    if (@abs(sweep) >= 360) return memellipse(dst, center, axis_x, axis_y, t, src, sp, op);
+    if (@max(@abs(axis_x), @abs(axis_y)) > 500000 or t > 500000) return error.InvalidEllipse;
+    const a: i32 = @intCast(@abs(axis_x));
+    const b: i32 = @intCast(@abs(axis_y));
     const pad = @max(t, 0);
-    var bounds = draw.Rect(center.x - a - pad, center.y - b - pad, center.x + a + pad + 1, center.y + b + pad + 1);
-    if (!draw.rectclip(&bounds, dst.r) or !draw.rectclip(&bounds, dst.clipr)) return;
+    // Keep the wedge centered at the origin, as in arc.c. Its rays can
+    // extend thousands of pixels past the edge of the actual image.
+    const full = draw.Rect(-a - pad, -b - pad, a + pad + 1, b + pad + 1);
+    var bounds = full;
+    if (!clipTranslated(&bounds, dst.r, center) or !clipTranslated(&bounds, dst.clipr, center)) return;
     const start = @mod(-@mod(alpha, 360) - @max(sweep, 0), 360);
     const finish = start + @as(i32, @intCast(@abs(sweep)));
     const radius = @divTrunc(@max(a, b) + pad + 1024, 1024);
     const m = radius * 1024;
     const corners = [_]P{ draw.Pt(m, m), draw.Pt(-m, m), draw.Pt(-m, -m), draw.Pt(m, -m) };
     var points: [8]P = undefined;
-    points[0] = center;
-    points[1] = draw.addpt(center, ray(start, radius));
+    points[0] = draw.ZP;
+    points[1] = ray(start, radius);
     var n: usize = 2;
     var q = @divTrunc(start, 90);
     while (q <= @divTrunc(finish, 90)) : (q += 1) {
-        points[n] = draw.addpt(center, corners[@intCast(q & 3)]);
+        points[n] = corners[@intCast(q & 3)];
         n += 1;
     }
-    points[n] = draw.addpt(center, ray(finish, radius));
+    points[n] = ray(finish, radius);
     var white = try Image.init(dst.a, draw.Rect(0, 0, 1, 1), draw.GREY1);
     defer white.deinit();
     white.repl = true;
@@ -841,11 +848,14 @@ pub fn memarc(dst: Image, center: P, a: i32, b: i32, t: i32, src: Image, sp: P, 
     white.fill(0xffffffff);
     var wedge = try Image.init(dst.a, bounds, draw.GREY1);
     defer wedge.deinit();
-    try memfillpoly(wedge, points[0 .. n + 1], -1, white, center, .S);
+    // Rasterize as if the full wedge existed, allocating only the
+    // visible region. Clipping earlier changes edge rounding.
+    wedge.clipr = full;
+    try memfillpoly(wedge, points[0 .. n + 1], -1, white, draw.ZP, .S);
     var mask = try Image.init(dst.a, bounds, draw.GREY1);
     defer mask.deinit();
-    try memellipse(mask, center, a, b, t, wedge, center, .S);
-    try memimagedraw(dst, bounds, src, draw.addpt(sp, draw.subpt(bounds.min, center)), mask, bounds.min, op);
+    try memellipse(mask, draw.ZP, a, b, t, wedge, draw.ZP, .S);
+    try memimagedraw(dst, draw.rectaddpt(bounds, center), src, wrappedAdd(sp, bounds.min), mask, bounds.min, op);
 }
 
 // libdraw interpolates between slopes spaced at hundredths. Use the same
@@ -905,7 +915,7 @@ fn lineEnd(dst: Image, p: P, v: P, style: u32, radius: i32, src: Image, d: P, an
     return .{ head[0], head[4] };
 }
 // A replicated image can have an effectively unbounded clip rectangle.
-fn clipLine(clip: *R, r: R, d: P) bool {
+fn clipTranslated(clip: *R, r: R, d: P) bool {
     return draw.rectclip(clip, draw.Rect(r.min.x -| d.x, r.min.y -| d.y, r.max.x -| d.x, r.max.y -| d.y));
 }
 
@@ -917,8 +927,8 @@ pub fn memline(destination: Image, p0: P, p1: P, end0: u32, end1: u32, radius: i
     // the endpoints, including for the axis-aligned rectangle path.
     const d = wrappedSub(sp, p0);
     var dst = destination;
-    if (!draw.rectclip(&dst.clipr, dst.r) or !clipLine(&dst.clipr, src.clipr, d)) return;
-    if (!src.repl and !clipLine(&dst.clipr, src.r, d)) return;
+    if (!draw.rectclip(&dst.clipr, dst.r) or !clipTranslated(&dst.clipr, src.clipr, d)) return;
+    if (!src.repl and !clipTranslated(&dst.clipr, src.r, d)) return;
     // In a self-draw the temporary destination clip also applies to
     // source reads until the complete line has been drawn.
     if (src.data.ptr == dst.data.ptr and std.meta.eql(source.clipr, destination.clipr)) src.clipr = dst.clipr;
@@ -1148,4 +1158,53 @@ test "mask coverage follows conversion to grey and boolean copies retain ignored
         try memimagedraw(dst, draw.Rect(4, 3, 30, 19), src, draw.Pt(1, 2), mask, draw.Pt(2, 3), op);
         try std.testing.expectEqual(expected, std.hash.Crc32.hash(dst.data));
     }
+}
+
+test "clipped arcs preserve the full wedge's first scanline" {
+    var src = try Image.init(std.testing.allocator, draw.Rect(0, 0, 8, 5), draw.GREY8);
+    defer src.deinit();
+    for (src.data, 1..) |*byte, i| byte.* = @intCast(i);
+    src.repl = true;
+    src.clipr = draw.Rect(-2000, -2000, 2000, 2000);
+    // A clipped left edge and a ray through the top clip boundary.
+    // Positive and negative sweeps partition the same boundary pixels.
+    for ([_]i32{ 0, -32, 1200000, std.math.maxInt(i32) - 40 }) |q| {
+        var dst = try Image.init(std.testing.allocator, draw.Rect(q, q, q + 40, q + 32), draw.GREY8);
+        defer dst.deinit();
+        dst.clipr = draw.Rect(q + 1, q + 2, q + 37, q + 29);
+        for ([_]i32{ 40, -320 }, [_]u32{ 0x4998e8ec, 0x1ab05eda }) |sweep, expected| {
+            @memset(dst.data, 123);
+            try memarc(dst, draw.Pt(q - 1, q + 7), 3, 21, 3, src, draw.Pt(2, 5), 0, sweep, .SoverD);
+            try std.testing.expectEqual(@as(u32, if (sweep > 0) 8 else 123), dst.pixel(draw.Pt(q + 4, q + 2)));
+            try std.testing.expectEqual(expected, std.hash.Crc32.hash(dst.data));
+        }
+    }
+}
+
+test "arc direction, crossing zero, negative axes and full turns match libmemdraw" {
+    var src = try Image.init(std.testing.allocator, draw.Rect(0, 0, 8, 5), draw.GREY8);
+    defer src.deinit();
+    for (src.data, 1..) |*byte, i| byte.* = @intCast(i);
+    src.repl = true;
+    src.clipr = draw.Rect(-2000, -2000, 2000, 2000);
+    var dst = try Image.init(std.testing.allocator, draw.Rect(0, 0, 40, 32), draw.GREY8);
+    defer dst.deinit();
+    dst.clipr = draw.Rect(1, 2, 37, 29);
+    const cases = [_]struct { i32, i32, i32, Op, u32 }{
+        .{ 0, 90, -1, .SoverD, 0x347bbbe6 },
+        .{ 0, -90, -1, .SoverD, 0x7a17b3fb },
+        .{ 350, 45, 0, .SoverD, 0x6ccce71e },
+        .{ -375, -270, 2, .SoverD, 0xa4ddab4b },
+        .{ 135, 0, -1, .S, 0xf9d46e98 },
+        .{ 21, -360, 0, .S, 0x6a7fdf8b },
+    };
+    for (cases) |case| {
+        const start, const sweep, const thickness, const op, const expected = case;
+        @memset(dst.data, 123);
+        try memarc(dst, draw.Pt(17, 13), -12, -8, thickness, src, draw.Pt(4, 2), start, sweep, op);
+        try std.testing.expectEqual(expected, std.hash.Crc32.hash(dst.data));
+    }
+    @memset(dst.data, 123);
+    try memarc(dst, draw.Pt(-1000, 13), 1024, 14, -1, src, draw.Pt(1, 2), 0, 91, .SoverD);
+    try std.testing.expectEqual(0x60bc299f, std.hash.Crc32.hash(dst.data));
 }
