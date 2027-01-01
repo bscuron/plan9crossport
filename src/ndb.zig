@@ -26,7 +26,22 @@ pub const Entry = struct {
     }
 };
 
+pub const Ndbalen = 32;
 pub const Ndbvlen = 64;
+
+/// Allocate independent tuple strings in the caller's arena.
+pub fn ndbnew(a: Alloc, attr: ?Str, val: ?Str) !Tuple {
+    const name = std.mem.sliceTo(attr orelse "", 0);
+    var tuple = Tuple{ .attr = try a.dupe(u8, name[0..@min(name.len, Ndbalen - 1)]), .value = "", .line = 0 };
+    if (val) |value| try ndbsetval(a, &tuple, value);
+    return tuple;
+}
+
+/// The slice length supplies ndbsetval's byte count. Ndbvlen limits
+/// bounded lookups only, not the tuple's stored value.
+pub fn ndbsetval(a: Alloc, tuple: *Tuple, value: Str) !void {
+    tuple.value = try a.dupe(u8, std.mem.sliceTo(value, 0));
+}
 
 /// Prefer the matching tuple's line, wrapping around to its beginning.
 /// A null index searches in entry order. The result borrows the entry.
@@ -152,7 +167,7 @@ pub fn ndbgetipaddr(a: Alloc, db: []const Entry, name: Str) !?Entry {
     const attr = ipattr(name);
     if (eq(attr, "ip")) {
         const fields = try a.alloc(Tuple, 1);
-        fields[0] = .{ .attr = "ip", .value = name, .line = 0 };
+        fields[0] = try ndbnew(a, "ip", name);
         return .{ .fields = fields, .offset = 0 };
     }
     var entry: ?Entry = null;
@@ -168,24 +183,31 @@ pub fn ndbgetipaddr(a: Alloc, db: []const Entry, name: Str) !?Entry {
 
 /// Tuples borrow the input bytes. Use an arena for the database lifetime.
 pub fn parse(a: Alloc, bytes: Str) ![]const Entry {
+    return parseBounded(a, bytes, @import("bio.zig").buffer_size, false);
+}
+
+// Brdline returns nil without consuming a line that exceeds its buffer.
+// Indexed searches can still seek to an entry beyond that line.
+fn parseBounded(a: Alloc, bytes: Str, line_limit: usize, first_only: bool) ![]const Entry {
     var db: std.ArrayList(Entry) = .empty;
     var fields: std.ArrayList(Tuple) = .empty;
     var pos: usize = 0;
     var start: usize = 0;
-    while (std.mem.indexOfScalar(u8, bytes[pos..], '\n')) |len| {
+    while (std.mem.indexOfScalar(u8, bytes[pos..@min(bytes.len, pos + line_limit)], '\n')) |len| {
         const line = pos;
         var s = bytes[pos..][0..len];
         pos += len + 1;
         if (s.len != 0 and s[0] == '#') continue;
         if (fields.items.len != 0 and (s.len == 0 or std.mem.indexOfScalar(u8, " \t\r", s[0]) == null)) {
             try db.append(a, .{ .fields = try fields.toOwnedSlice(a), .offset = start });
+            if (first_only) return db.items;
             start = line;
         }
         while (true) {
             s = std.mem.trimStart(u8, s, " \t\r");
             if (s.len == 0 or s[0] == '#') break;
             const stop = std.mem.indexOfAny(u8, s, "= \t\r") orelse s.len;
-            const attr = s[0..@min(stop, 31)];
+            const attr = std.mem.sliceTo(s[0..@min(stop, Ndbalen - 1)], 0);
             s = std.mem.trimStart(u8, s[stop..], " \t\r");
             var value: Str = "";
             if (s.len != 0 and s[0] == '=') {
@@ -201,7 +223,7 @@ pub fn parse(a: Alloc, bytes: Str) ![]const Entry {
                     s = s[end..];
                 }
             }
-            try fields.append(a, .{ .attr = attr, .value = value, .line = line });
+            try fields.append(a, .{ .attr = attr, .value = std.mem.sliceTo(value, 0), .line = line });
         }
     }
     if (fields.items.len != 0) try db.append(a, .{ .fields = fields.items, .offset = start });
@@ -210,7 +232,7 @@ pub fn parse(a: Alloc, bytes: Str) ![]const Entry {
 const Source = struct {
     path: Str,
     entries: []const Entry,
-    size: usize,
+    bytes: Str,
     mtime: u32,
     indexes: std.StringHashMapUnmanaged(?Index) = .empty,
 
@@ -218,16 +240,16 @@ const Source = struct {
         const cwd = Io.Dir.cwd();
         const info = try cwd.statFile(io, path, .{});
         const bytes = try cwd.readFileAlloc(io, path, a, .unlimited);
-        return .{ .path = path, .entries = try parse(a, bytes), .size = bytes.len, .mtime = @import("metadata.zig").seconds(info, false) };
+        return .{ .path = path, .entries = try parse(a, bytes), .bytes = bytes, .mtime = @import("metadata.zig").seconds(info, false) };
     }
 
     fn indexFor(src: Source, io: Io, a: Alloc, attr: Str) !?Index {
-        const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ src.path, attr[0..@min(attr.len, 31)] });
+        const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ src.path, attr[0..@min(attr.len, Ndbalen - 1)] });
         const bytes = Io.Dir.cwd().readFileAlloc(io, name, a, .limited(chain + 8)) catch return null;
         return Index.init(bytes, src.mtime);
     }
 
-    fn at(src: Source, off: usize) ?Entry {
+    fn at(src: Source, a: Alloc, off: usize) !?Entry {
         var entries = src.entries;
         while (entries.len != 0) {
             const mid = entries.len / 2;
@@ -235,7 +257,10 @@ const Source = struct {
             if (e.offset == off) return e;
             entries = if (e.offset < off) entries[mid + 1 ..] else entries[0..mid];
         }
-        return null;
+        if (off >= src.bytes.len or (off != 0 and src.bytes[off - 1] != '\n')) return null;
+        const hit = try parseBounded(a, src.bytes[off..], @import("bio.zig").buffer_size, true);
+        if (hit.len == 0) return null;
+        return .{ .offset = off, .fields = hit[0].fields };
     }
 
     fn candidates(src: *Source, io: Io, a: Alloc, key: Str, val: Str, out: *Io.Writer) ![]const Entry {
@@ -245,12 +270,12 @@ const Source = struct {
             var matches: std.ArrayList(Entry) = .empty;
             var offsets = index.lookup(val);
             while (offsets.next()) |off| {
-                const e = src.at(off) orelse break;
+                const e = try src.at(a, off) orelse break;
                 if (e.match(key, val) != null) try matches.append(a, e);
             }
             return matches.items;
         }
-        if (src.size <= 128 * 1024) return src.entries;
+        if (src.bytes.len <= 128 * 1024) return src.entries;
         try out.print("Missing or out of date hash file {s}.{s}.\n", .{ src.path, key });
         return &.{};
     }
@@ -379,7 +404,7 @@ pub fn ndbreopen(db: *Ndb) !void {
     db.file = null;
     db.cursor = 0;
     _ = db.arena.reset(.free_all);
-    db.source = .{ .path = db.path, .entries = &.{}, .size = 0, .mtime = 0 };
+    db.source = .{ .path = db.path, .entries = &.{}, .bytes = "", .mtime = 0 };
     const file = try Io.Dir.cwd().openFile(db.io, db.path, .{});
     errdefer file.close(db.io);
     const info = try file.stat(db.io);
@@ -387,7 +412,7 @@ pub fn ndbreopen(db: *Ndb) !void {
     const a = db.arena.allocator();
     const bytes = try reader.interface.allocRemaining(a, .unlimited);
     db.source.entries = try parse(a, bytes);
-    db.source.size = bytes.len;
+    db.source.bytes = bytes;
     db.source.mtime = @import("metadata.zig").seconds(info, false);
     db.inode = info.inode;
     db.version = Ndb.qidVersion(info);
@@ -561,7 +586,7 @@ const Selection = struct {
 
     fn attribute(request: Str) Str {
         const name = if (std.mem.startsWith(u8, request, "@")) request[1..] else request;
-        return name[0..@min(name.len, 31)];
+        return name[0..@min(name.len, Ndbalen - 1)];
     }
 
     fn filter(s: *Selection, fields: []const Tuple, ignore: []const bool) !void {
@@ -713,9 +738,10 @@ test "ndb index follows collisions and stops on stale or broken chains" {
     try t.expect(it.next() == null);
 }
 
+pub const ndbhash = hash;
 pub fn hash(value: Str, length: usize) usize {
     var h: u64 = 0;
-    for (value) |ch| h = h *% 13 +% ch -% 'a';
+    for (std.mem.sliceTo(value, 0)) |ch| h = h *% 13 +% ch -% 'a';
     return @intCast(h % length);
 }
 pub fn mkhash(io: Io, gpa: Alloc, args: Args) !u8 {
@@ -745,7 +771,15 @@ pub fn mkhashOutput(io: Io, gpa: Alloc, args: Args, out: *Io.Writer) !u8 {
         std.debug.print("mkhash: {s} changed underfoot\n", .{args[0]});
         return 1;
     }
-    const entries = files[0].entries;
+    // ndbmkhash uses Binits with a 16 KiB buffer, including unget space.
+    const bio = @import("bio.zig");
+    const entries = blk: {
+        var lines = std.mem.splitScalar(u8, files[0].bytes, '\n');
+        while (lines.next()) |line| {
+            if (line.len >= bio.buffer_size) break :blk try parseBounded(a, files[0].bytes, 16 * 1024 - bio.unget_size, false);
+        }
+        break :blk files[0].entries;
+    };
     var length: usize = 1;
     for (entries) |entry| for (entry.fields) |t| {
         if (eq(t.attr, args[1])) length += 2;
@@ -995,4 +1029,31 @@ pub const dnsquery = @import("ndbdns.zig").dnsquery;
 
 test {
     _ = @import("ndbdns.zig");
+}
+
+test "ndbnew and ndbsetval own the visible bytes and preserve long values" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var name = "abcdefghijklmnopqrstuvwxyz123456789".*;
+    var initial = "abc".*;
+    var tuple = try ndbnew(a, &name, &initial);
+    name[0] = 'Z';
+    initial[0] = 'z';
+    try t.expectEqualStrings("abcdefghijklmnopqrstuvwxyz12345", tuple.attr);
+    try t.expectEqualStrings("abc", tuple.value);
+    var long: [120]u8 = @splat('z');
+    try ndbsetval(a, &tuple, &long);
+    long[0] = 'a';
+    try t.expectEqual(120, tuple.value.len);
+    try t.expectEqual(65, ndbhash(tuple.value, 107));
+    try ndbsetval(a, &tuple, "a\x00b");
+    try t.expectEqualStrings("a", tuple.value);
+    try t.expectEqual(0, ndbhash("a\x00b", 107));
+    try t.expectEqual(106, ndbhash("α", 107));
+    try t.expectEqual(89, ndbhash("!tag", 107));
+    const blank = try ndbnew(a, null, null);
+    try t.expectEqualStrings("", blank.attr);
+    try t.expectEqualStrings("", blank.value);
 }

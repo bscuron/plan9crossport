@@ -76,6 +76,24 @@ with tempfile.TemporaryDirectory() as d:
     query(db, "sys", "a")
     query(db, "sys", "a", "n")
 
+    # strncpy ends the visible name or value at an embedded NUL, while
+    # the parser still advances past the remainder of the field.
+    binary = Path(d) / "binary"
+    binary.write_bytes(b"sys=a\0hidden tag=abc\0def x\0yz=check\n")
+    query(binary, "sys", "a")
+    query(binary, "x", "check")
+    mkhash(binary, "sys")
+    query(binary, "sys", "a", "tag")
+
+    # The normal reader stops at 8192 bytes, including the newline.
+    # mkhash has a larger buffer and can index a later entry directly.
+    for length in (8192, 8193, 16380, 16381):
+        longline = Path(d) / f"line{length}"
+        longline.write_bytes(b"sys=a\nsys=" + b"x" * (length - 5) + b"\nsys=two\n")
+        query(longline, "sys", "two")
+        mkhash(longline, "sys")
+        query(longline, "sys", "two")
+
     # Files above 128 KiB require a current index, even for database=.
     for size in (131072, 131073):
         large = Path(d) / str(size)
