@@ -201,7 +201,7 @@ fn validImage(img: *const h.Iimage) bool {
 fn validItem(out: *Writer, item: *const h.Item) Writer.Error!bool {
     if (item.width >= huge or item.height >= huge or item.ascent <= -huge or item.ascent >= huge) return false;
     return switch (item.data) {
-        .text => |text| text.fnt < 20 and text.ul <= 2,
+        .text => |text| text.fnt < h.NumFnt and text.ul <= h.ULmid,
         .rule => |rule| rule.size < huge,
         .image => |img| validImage(img),
         .float, .float_table => blk: {
