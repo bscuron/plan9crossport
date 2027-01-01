@@ -38,3 +38,44 @@ for depth in (1, 2, 4, 8):
 
 for depth in (1, 2, 4):
     check(image(depth, 0, 16 // depth), "-t", 1, 1, "-b", 255, 255, 255)
+
+# ARGF consumes the rest of an option as its first operand. getint strips
+# one sign before calling lib9 atoi, including its base-zero conversion.
+for options in (("-i0",), ("-x+01", "-y-1"), ("-x0x2",), ("-x--1",),
+                ("-ibad",), ("-y1tail",), ("-t-5", 2),
+                ("-r-2", 0, 8, 5, "-b0xff", "010", 0)):
+    check(image(8, 0, 12), *options)
+
+
+def failure(data, *args):
+    def run(*cmd):
+        p = subprocess.run([*cmd, *map(str, args)], input=data,
+                           capture_output=True, timeout=10)
+        # sysfatal uses argv[0], which differs between launcher and hard link.
+        prefix = os.fsencode(cmd[-1]) + b": "
+        return p.returncode, p.stdout, p.stderr.removeprefix(prefix)
+
+    expected = run(reference)
+    assert expected[0] == 1, (args, expected)
+    for cmd in ((nine, "crop"), (nine.with_name("crop"),)):
+        actual = run(*cmd)
+        assert actual == expected, (cmd, args, data[:90], expected, actual)
+
+
+for options in ((), ("-z",), ("-t", 0, 0), ("-x",), ("-b", 1, 2),
+                ("-c", 0, 0, 0, "-c", 0, 0, 0), ("-i1", "-x1"),
+                ("-r", 1, 2, 3), ("-i0", "a", "b"), ("-x0", "absent.crop")):
+    failure(b"", *options)
+
+raw = image(8, 0, 12)
+header = raw[:60]
+for prefix in (b"", b"compressed\n"):
+    for bad in (b"", b"x" * 11, b"x" * 60, b"        abc" + header[11:],
+                b"          7" + header[11:], image(8, 2, 2)[:60],
+                header[:36] + b"         -1 " + header[48:], header):
+        failure(prefix + bad, "-i0")
+for end, count in ((0, 12), (5, 3), (4, -1), (4, 7000), (4, 4)):
+    failure(b"compressed\n" + header + f"{end:11} {count:11} ".encode() + b"x", "-x0")
+failure(raw[:-3], "-x0")
+failure(raw, "-r", 1, 0, 1, 3)
+failure(header + bytes(36), "-c0", 0, 0)

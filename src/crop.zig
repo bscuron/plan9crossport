@@ -4,21 +4,42 @@ const draw = @import("draw.zig");
 const mem = @import("memdraw.zig");
 const Args = []const [:0]const u8;
 
-fn integer(args: *Args) !i32 {
-    if (args.len == 0) return error.Usage;
-    const s = args.*[0];
-    args.* = args.*[1..];
-    return std.fmt.parseInt(i32, s, 10) catch error.Usage;
-}
-fn pair(args: *Args) !draw.Point {
-    const x = try integer(args);
-    return draw.Pt(x, try integer(args));
-}
-fn color(args: *Args) !u32 {
-    var value: u32 = 0;
-    for (0..3) |_| value = (value << 8) | @as(u32, @intCast((try integer(args)) & 255));
-    return (value << 8) | 255;
-}
+const metadata = @import("metadata.zig");
+const atoi = @import("strtol.zig").atoi;
+
+const Operands = struct {
+    args: *Args,
+    attached: []const u8,
+
+    fn integer(o: *Operands) !i32 {
+        const s = if (o.attached.len != 0) blk: {
+            defer o.attached = "";
+            break :blk o.attached;
+        } else blk: {
+            if (o.args.len == 0) return error.Usage;
+            defer o.args.* = o.args.*[1..];
+            break :blk o.args.*[0];
+        };
+        if (s.len == 0) return 0;
+        return switch (s[0]) {
+            '+' => atoi(s[1..]),
+            '-' => -%atoi(s[1..]),
+            else => atoi(s),
+        };
+    }
+
+    fn pair(o: *Operands) !draw.Point {
+        const x = try o.integer();
+        return draw.Pt(x, try o.integer());
+    }
+
+    fn color(o: *Operands) !u32 {
+        var value: u32 = 0;
+        for (0..3) |_| value = (value << 8) | @as(u32, @intCast((try o.integer()) & 255));
+        return (value << 8) | 255;
+    }
+};
+
 pub fn bounds(im: mem.Image, blank: u32) !draw.Rectangle {
     var r = draw.Rpt(im.r.max, im.r.min);
     var y = im.r.min.y;
@@ -33,7 +54,6 @@ pub fn bounds(im: mem.Image, blank: u32) !draw.Rectangle {
             }
         }
     }
-    if (r.min.y > r.max.y) return error.EmptyImage;
     r.max = try shift(r.max, draw.Pt(1, 1));
     return r;
 }
@@ -72,7 +92,19 @@ fn writeTranslated(im: mem.Image, translated: draw.Rectangle, dx: i32, padding: 
     try mem.writememimage(view, out);
 }
 
-pub fn run(io: Io, a: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
+pub fn run(io: Io, a: std.mem.Allocator, name: []const u8, argv: Args, out: *Io.Writer) !u8 {
+    return execute(io, a, name, argv, out) catch |err| switch (err) {
+        error.Usage => {
+            std.debug.print("usage: crop [-c rgb] [-i ±inset | -r R | -x ±inset | -y ±inset] [-t tx ty] [-b rgb ] [imagefile]\n" ++
+                "\twhere R is a rectangle minx miny maxx maxy\n" ++
+                "\twhere rgb is a color red green blue\n", .{});
+            return 1;
+        },
+        else => return err,
+    };
+}
+
+fn execute(io: Io, a: std.mem.Allocator, name: []const u8, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var inset = draw.ZP;
     var delta = draw.ZP;
@@ -84,48 +116,62 @@ pub fn run(io: Io, a: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
         const flags = args[0];
         args = args[1..];
         if (std.mem.eql(u8, flags, "--")) break;
-        for (flags[1..]) |flag| switch (flag) {
+        const flag = flags[1];
+        var op = Operands{ .args = &args, .attached = flags[2..] };
+        switch (flag) {
             'b' => {
                 if (bg != null) return error.Usage;
-                bg = try color(&args);
+                bg = try op.color();
             },
             'c' => {
                 if (blank != null) return error.Usage;
-                blank = try color(&args);
+                blank = try op.color();
             },
-            't' => delta = try pair(&args),
+            't' => delta = try op.pair(),
             'i' => {
                 if (mode != .none) return error.Usage;
                 mode = .inset;
-                const n = try integer(&args);
+                const n = try op.integer();
                 inset = draw.Pt(n, n);
             },
             'x', 'y' => {
                 if (mode != .none and mode != .axes) return error.Usage;
                 mode = .axes;
-                if (flag == 'x') inset.x = try integer(&args) else inset.y = try integer(&args);
+                if (flag == 'x') inset.x = try op.integer() else inset.y = try op.integer();
             },
             'r' => {
                 if (mode != .none) return error.Usage;
                 mode = .absolute;
-                const min = try pair(&args);
-                rect = draw.Rpt(min, try pair(&args));
+                const min = try op.pair();
+                rect = draw.Rpt(min, try op.pair());
             },
             else => return error.Usage,
-        };
+        }
     }
     if (args.len > 1 or (mode == .none and blank == null and draw.eqpt(delta, draw.ZP))) return error.Usage;
-    const file = if (args.len == 0) Io.File.stdin() else try Io.Dir.cwd().openFile(io, args[0], .{});
+    const path = if (args.len == 0) "<stdin>" else args[0];
+    const file = if (args.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
+        std.debug.print("{s}: can't open {s}: {s}\n", .{ name, path, metadata.errorText(metadata.pathError(io, path, err)) });
+        return 1;
+    };
     defer if (args.len != 0) file.close(io);
     var buf: [8192]u8 = undefined;
     var input = file.readerStreaming(io, &buf);
-    var im = try mem.readmemimage(a, &input.interface);
+    var diagnostic: mem.ReadDiagnostic = .{};
+    var im = mem.readWithDiagnostic(a, &input.interface, &diagnostic) catch |err| {
+        std.debug.print("{s}: can't read {s}: {s}\n", .{ name, path, diagnostic.message(err) });
+        return 1;
+    };
     defer im.deinit();
     var source = if (blank) |v| try bounds(im, v) else im.r;
     const far = draw.Pt(try std.math.sub(i32, source.max.x, inset.x), try std.math.sub(i32, source.max.y, inset.y));
     const target = rect orelse draw.Rpt(try shift(source.min, inset), far);
     const translated = draw.Rpt(try shift(target.min, delta), try shift(target.max, delta));
-    var dest = try mem.Image.init(a, target, im.chan);
+    var dest = mem.Image.init(a, target, im.chan) catch |err| {
+        if (err == error.InvalidRectangle) diagnostic.rectangle(target);
+        std.debug.print("{s}: can't allocate new image: {s}\n", .{ name, diagnostic.message(err) });
+        return 1;
+    };
     defer dest.deinit();
     var padding: u8 = 0;
     if (dest.depth < 8) {
@@ -183,4 +229,18 @@ test "crop extends translated scanlines safely beyond the last word" {
     var got = try mem.readmemimage(a, &input);
     defer got.deinit();
     try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 5, 6, 7, 8, 0xaa }, got.data);
+}
+
+test "crop operands consume attached numbers before separate arguments" {
+    var args: Args = &.{ "-010", "255", "1tail" };
+    var op = Operands{ .args = &args, .attached = "0x20" };
+    try std.testing.expectEqual(draw.Pt(32, -8), try op.pair());
+    try std.testing.expectEqual(draw.Pt(255, 1), try op.pair());
+    try std.testing.expectError(error.Usage, op.integer());
+}
+
+test "crop retains the inverted rectangle after trimming an all-blank image" {
+    var im = try mem.Image.init(std.testing.allocator, draw.Rect(0, 1, 10, 4), draw.GREY8);
+    defer im.deinit();
+    try std.testing.expectEqual(draw.Rect(10, 4, 1, 2), try bounds(im, 255));
 }

@@ -126,26 +126,89 @@ pub fn encode(channel: u32, color: u32) u32 {
     return v;
 }
 
-fn number(field: []const u8) !i32 {
-    return std.fmt.parseInt(i32, std.mem.trim(u8, field, " "), 10);
-}
+const number = @import("strtol.zig").atoi;
+
+/// libmemdraw reports its read phase as part of the Plan 9 error string.
+pub const ReadDiagnostic = struct {
+    buf: [128]u8 = undefined,
+    len: usize = 0,
+
+    fn set(d: *ReadDiagnostic, comptime format: []const u8, args: anytype) void {
+        d.len = (std.fmt.bufPrint(&d.buf, format, args) catch return).len;
+    }
+
+    pub fn rectangle(d: *ReadDiagnostic, r: R) void {
+        d.set("bad rectangle [{d} {d}] [{d} {d}]", .{ r.min.x, r.min.y, r.max.x, r.max.y });
+    }
+
+    pub fn message(d: *const ReadDiagnostic, err: anyerror) []const u8 {
+        if (d.len != 0) return d.buf[0..d.len];
+        return switch (err) {
+            error.OutOfMemory, error.Overflow => "Cannot allocate memory",
+            else => @errorName(err),
+        };
+    }
+};
 
 pub fn readmemimage(a: Alloc, in: *Io.Reader) !Image {
+    var diagnostic: ReadDiagnostic = .{};
+    return readWithDiagnostic(a, in, &diagnostic);
+}
+
+pub fn readWithDiagnostic(a: Alloc, in: *Io.Reader, d: *ReadDiagnostic) !Image {
+    d.len = 0;
     var header: [60]u8 = undefined;
-    try in.readSliceAll(header[0..11]);
+    in.readSliceAll(header[0..11]) catch |err| {
+        d.set("readimage: short header", .{});
+        return err;
+    };
     const compressed = std.mem.eql(u8, header[0..11], "compressed\n");
-    try in.readSliceAll(header[if (compressed) @as(usize, 0) else 11..]);
-    if (header[11] != ' ') return error.InvalidHeader;
+    const prefix: []const u8 = if (compressed) "creadimage" else "readimage";
+    in.readSliceAll(header[if (compressed) @as(usize, 0) else 11..]) catch |err| {
+        d.set("{s}: short header (2)", .{if (compressed) "readmemimage" else "readimage"});
+        return err;
+    };
+    if (header[11] != ' ') {
+        d.set("{s}: bad format", .{prefix});
+        return error.InvalidHeader;
+    }
     const legacy = std.mem.trim(u8, header[0..10], " ").len == 0;
     const chan = if (legacy) blk: {
-        if (header[10] < '0' or header[10] > '3') return error.InvalidDepth;
+        if (header[10] < '0' or header[10] > '3') {
+            d.set("{s}: bad ldepth {d}", .{ prefix, @as(i32, header[10]) - '0' });
+            return error.InvalidDepth;
+        }
         break :blk draw.drawld2chan[header[10] - '0'];
     } else draw.strtochan(header[0..11]);
-    const r = draw.Rect(try number(header[12..24]), try number(header[24..36]), try number(header[36..48]), try number(header[48..60]));
-    var im = try Image.init(a, r, chan);
+    if (chan == 0) {
+        d.set("{s}: bad channel string {s}", .{ prefix, header[0..11] });
+        return error.InvalidChannel;
+    }
+    const r = draw.Rect(number(header[12..24]), number(header[24..36]), number(header[36..48]), number(header[48..60]));
+    var im = Image.init(a, r, chan) catch |err| {
+        if (r.min.x > r.max.x or r.min.y > r.max.y) {
+            d.set("{s}: bad rectangle", .{prefix});
+        } else if (err == error.InvalidRectangle) {
+            d.rectangle(r);
+        } else if (err == error.InvalidChannel) {
+            d.set("bad channel descriptor {x:0>8}", .{chan});
+        }
+        return err;
+    };
     errdefer im.deinit();
     if (!compressed) {
-        try in.readSliceAll(im.data);
+        const n = try in.readSliceShort(im.data);
+        if (n != im.data.len) {
+            // The original reads whole scanlines in chunks of at most 32 KiB,
+            // or one full line if it is wider.
+            const chunk = @max(1, 32768 / im.stride) * im.stride;
+            const reason = switch (@import("builtin").os.tag) {
+                .openbsd, .netbsd, .freebsd, .macos => "Undefined error: 0",
+                else => "Success",
+            };
+            d.set("readmemimage: read count {d} not {d}: {s}", .{ n % chunk, @min(chunk, im.data.len - n + n % chunk), reason });
+            return error.EndOfStream;
+        }
         if (legacy) for (im.data) |*p| {
             p.* = ~p.*;
         };
@@ -154,13 +217,26 @@ pub fn readmemimage(a: Alloc, in: *Io.Reader) !Image {
     var y = r.min.y;
     while (y < r.max.y) {
         var block: [24]u8 = undefined;
-        try in.readSliceAll(&block);
-        const end = try number(block[0..12]);
-        const count = try number(block[12..24]);
-        if (end <= y or end > r.max.y or count <= 0 or count > @max(6000, im.stride * 2)) return error.InvalidBlock;
+        in.readSliceAll(&block) catch |err| {
+            d.set("readmemimage: short read", .{});
+            return err;
+        };
+        const end = number(block[0..12]);
+        const count = number(block[12..24]);
+        if (end <= y or end > r.max.y) {
+            d.set("readimage: bad maxy {d}", .{end});
+            return error.InvalidBlock;
+        }
+        if (count <= 0 or count > @max(6000, im.stride * 2)) {
+            d.set("readimage: bad count {d}", .{count});
+            return error.InvalidBlock;
+        }
         const data = try a.alloc(u8, @intCast(count));
         defer a.free(data);
-        try in.readSliceAll(data);
+        in.readSliceAll(data) catch |err| {
+            d.set("readmemimage: short read", .{});
+            return err;
+        };
         const offset = @as(usize, @intCast(y - r.min.y)) * im.stride;
         const len = @as(usize, @intCast(end - y)) * im.stride;
         _ = try unpack(im.data[offset..][0..len], im.stride, data, legacy);
