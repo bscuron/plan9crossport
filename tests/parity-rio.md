@@ -337,6 +337,11 @@ hidden-window restoration passed on both managers.
   initial_state before waiting. Both managers now keep the initial
   visibility and give each client the same 407×267 body. Both already
   ignored iconic hints set after mapping or during withdrawal.
+  The `DialogTerm` probe adds PSize and changes WM_NORMAL_HINTS on a
+  transient while New waits for placement. Zig left the dialog inactive
+  and a corner pull produced 217×125. Both managers now focus the
+  407×267 dialog, snap the next pull to 200×120 using the original
+  minimum and new increments, and cap a larger pull at 350×190.
   The `PlacedTerm` and `IconTerm` cases skip the sweep with USPosition
   and an iconic PPosition respectively. Both managers now report the
   initial 240×150 geometry at (245,150) with a synthetic ConfigureNotify

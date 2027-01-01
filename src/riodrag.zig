@@ -39,6 +39,14 @@ pub const Hints = struct {
         if (flags & 64 != 0) h.step = pair(data, 36);
         return h;
     }
+    pub fn updated(h: Hints, normal: []const u8) Hints {
+        // event.c refreshes the increments and maximum, but manage.c
+        // sets the minimum and terminal mode once, even across remaps.
+        var next = parse(normal);
+        next.min = h.min;
+        next.terminal = h.terminal;
+        return next;
+    }
     fn snap(h: Hints, length: i32, min: i32, max: i32, step: i32, padding: i32) i32 {
         // Terminals allow a below-minimum outline. Round toward zero
         // on either side of the base and reject small sizes on release.
