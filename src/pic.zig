@@ -290,3 +290,41 @@ test "pic svgpic and tpic interpolate between named and numbered corners with op
         try std.testing.expect(std.mem.find(u8, out.written(), "2.5, 2\n5, 6\n2\n3, 3\nof the way\n") != null);
     }
 }
+
+test "picture macros preserve literal arguments and require adjacent parentheses" {
+    for (0..3) |mode| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var out = Io.Writer.Allocating.init(arena.allocator());
+        var c = Context{ .io = std.testing.io, .a = arena.allocator(), .out = &out.writer, .svg = mode == 1, .tex = mode == 2 };
+        try c.process(
+            \\.PS
+            \\define show @print "<$1>|<$2>|<$3>"@
+            \\show( leading , trailing  ,(1, 2))
+            \\show()
+            \\show
+            \\define twice @2*@
+            \\print twice (4+5)
+            \\define wrap @show([$1], <$2>)@
+            \\wrap( spaced ,(a,b))
+            \\define words @print $1; print $2@
+            \\words("ab,cd", "ef")
+            \\show(a\,b,c)
+            \\.PE
+            \\
+        , "-", 0);
+        try std.testing.expectEqual(0, c.warnings);
+        const expected =
+            \\< leading >|< trailing  >|<(1, 2)>
+            \\<>|<>|<>
+            \\<$1>|<$2>|<$3>
+            \\18
+            \\<[ spaced ]>|< <(a,b)>>|<>
+            \\ab,cd
+            \\ef
+            \\<a\>|<b>|<c>
+            \\
+        ;
+        try std.testing.expectEqualStrings(if (mode == 0) ".lf 1 -\n" ++ expected ++ ".lf 14\n" else expected, out.written());
+    }
+}
