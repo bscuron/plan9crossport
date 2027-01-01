@@ -71,20 +71,30 @@ fn number(s: *Str) !?usize {
     s.* = s.*[i..];
     return n;
 }
-fn headerFields(a: Alloc, m: *const Message, id: Str, out: *Io.Writer) !void {
-    const desc = try std.fmt.allocPrint(a, "{s}    {s}", .{ id, m.mime });
-    try out.print("{s:<32} {d:<6} ", .{ desc, m.raw.len - m.unixheader.len });
-    if (m.filename.len > 0) try out.print("(file,{s})", .{m.filename});
-    for ([_]Str{ "from", "subject" }, [_]Str{ "from", "subj" }) |field, key| {
-        const s = m.field(field);
-        if (s.len > 0) try out.print("({s},{s})", .{ key, s });
+fn headerFields(a: Alloc, m: *const Message, id: Str, depth: usize, buffer: []u8) !Str {
+    // snprintHeader builds typeid in 64 bytes, then writes either a
+    // 256-byte H line or a 128-byte inline attachment separator.
+    var typebuf: [64]u8 = undefined;
+    const full = std.fmt.bufPrint(&typebuf, "{s}    {s}", .{ id, m.mime }) catch &typebuf;
+    const desc = utf8Prefix(full, typebuf.len - 1);
+    const width: usize = if (depth < 6) 32 else 64;
+    const runes = std.unicode.utf8CountCodepoints(desc) catch desc.len;
+    var line = Io.Writer.fixed(buffer);
+    try line.writeAll(desc);
+    try line.splatByteAll(' ', width -| runes);
+    try line.print(" {d:<6} ", .{m.raw.len - m.unixheader.len});
+    const sender = try Sender.read(a, m);
+    for ([_]Str{ "file", "from", "subj" }, [_]Str{ m.filename, sender.from, m.field("subject") }) |key, value| {
+        if (value.len > 0) line.print("({s},{s})", .{ key, value }) catch break;
     }
+    return utf8Prefix(line.buffered(), buffer.len - 1);
 }
 
-fn header(a: Alloc, m: *const Message, id: Str, out: *Io.Writer) anyerror!void {
-    try headerFields(a, m, id, out);
+fn header(a: Alloc, m: *const Message, id: Str, depth: usize, out: *Io.Writer) anyerror!void {
+    var buffer: [256]u8 = undefined;
+    try out.writeAll(try headerFields(a, m, id, depth, &buffer));
     try out.writeByte('\n');
-    for (m.parts.items, 1..) |*part, i| try header(a, part, try std.fmt.allocPrint(a, "{s}.{d}", .{ id, i }), out);
+    for (m.parts.items, 1..) |*part, i| try header(a, part, try std.fmt.allocPrint(a, "{s}.{d}", .{ id, i }), depth + 1, out);
 }
 // findctype uses the first matching prefix. In particular, HTML uses
 // the first of the two extensions in nedmail's table.
@@ -158,16 +168,12 @@ const Part = struct {
     }
 
     fn separator(part: Part, a: Alloc, m: *const Message, out: *Io.Writer, is_inline: bool) !void {
-        var buffer: [127]u8 = undefined;
-        var line = Io.Writer.fixed(&buffer);
-        headerFields(a, m, part.id, &line) catch |err| switch (err) {
-            error.WriteFailed => {},
-            else => return err,
-        };
+        var buffer: [128]u8 = undefined;
+        const line = try headerFields(a, m, part.id, 0, &buffer);
         try out.writeAll(if (is_inline) "\n--- " else "\n!--- ");
         // compress() collapses repeated spaces, including those in filenames.
         var space = true;
-        for (line.buffered()) |c| {
+        for (line) |c| {
             if (c != ' ' or !space) try out.writeByte(c);
             space = c == ' ';
         }
@@ -1144,7 +1150,7 @@ const Reader = struct {
                     return false;
                 },
                 '=' => try r.out.print("{d}\n", .{loc.visible(id, loc.depth)}),
-                'H' => try header(r.a, m, label, r.out),
+                'H' => try header(r.a, m, label, 0, r.out),
                 'b' => try r.browse(loc),
                 'i', 'y' => {},
                 'd', 'u' => {
@@ -1601,6 +1607,40 @@ test "nedmail p formats HTML at 40 columns while P preserves the MIME source" {
     out.writer.end = 0;
     try t.expect(try reader.command("1P"));
     try t.expectEqualStrings(raw, out.written());
+}
+
+test "nedmail H bounds fields and widens the seventh level relative to its selection" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var nodes: [8]Message = undefined;
+    const bytes: [123]u8 = @splat('x');
+    const mime: [127]u8 = @splat('m');
+    const subject: [399]u8 = @splat('s');
+    for (&nodes, 0..) |*node, i| {
+        node.* = .{ .raw = bytes[0 .. 123 - i], .mime = if (i == 7) &mime else "message/rfc822" };
+        if (i != 0) nodes[i - 1].parts.items = nodes[i..][0..1];
+    }
+    nodes[0].filename = "message.eml";
+    try nodes[0].fields.put(a, "from", "Alice <alice>, Bob <bob>");
+    try nodes[0].fields.put(a, "subject", "demo");
+    try nodes[6].fields.put(a, "subject", &subject);
+    const messages = nodes[0..1];
+    var out = Io.Writer.Allocating.init(a);
+    var reader = Reader{ .io = t.io, .messages = messages, .cur = .{ .items = messages }, .out = &out.writer, .a = a };
+    try t.expect(try reader.command("1H"));
+    try t.expect(try reader.command("1.1.1.1.1.1.1H"));
+    try t.expectEqualStrings("1    message/rfc822              123    (file,message.eml)(from,alice bob)(subj,demo)\n" ++
+        "1.1    message/rfc822            122    \n" ++
+        "1.1.1    message/rfc822          121    \n" ++
+        "1.1.1.1    message/rfc822        120    \n" ++
+        "1.1.1.1.1    message/rfc822      119    \n" ++
+        "1.1.1.1.1.1    message/rfc822    118    \n" ++
+        "1.1.1.1.1.1.1    message/rfc822                                  117    (subj," ++ subject[0..177] ++ "\n" ++
+        "1.1.1.1.1.1.1.1    " ++ mime[0..44] ++ "  116    \n" ++
+        "1.1.1.1.1.1.1    message/rfc822  117    (subj," ++ subject[0..209] ++ "\n" ++
+        "1.1.1.1.1.1.1.1    " ++ mime[0..44] ++ " 116    \n", out.written());
 }
 
 test "nedmail quotes txt alternatives and complete Brdline records" {
