@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const Str = []const u8;
 const utf = @import("utf.zig");
 const data = @import("dictdata.zig");
+const oed = @import("dictoed.zig");
 const robert = @import("dictrobert.zig");
 const collins = @import("dictcollins.zig");
 const world = @import("dictworld.zig");
@@ -30,6 +31,7 @@ fn folded(buf: []u8, s: Str) !Str {
 }
 fn nextEntry(format: data.Format, book: Str, start: usize) usize {
     if (start >= book.len) return book.len;
+    if (format == .oed) return oed.next(book, start);
     if (format == .robert) return @min(book.len, ((start + 1) & ~@as(usize, 15)) + 16);
     if (format == .robertv) return robert.flexEnd(book, start) orelse book.len;
     if (format == .german) return collins.germanEnd(book, start) orelse book.len;
@@ -291,6 +293,7 @@ const Printer = struct {
             },
             .pgw => try p.pgw(entry, cmd),
             .collins, .german => try collins.print(p, entry, cmd, format == .german),
+            .oed => try oed.print(p, entry, cmd),
             .robert => try (p.robert_files orelse return error.MissingRobertFile).print(p, entry, cmd),
             .robertv => try robert.flex(p, entry, cmd),
             .world => try world.print(p, entry, cmd),
@@ -348,6 +351,9 @@ const Session = struct {
         }
     }
     fn entryEnd(s: *Session, pos: usize) ?usize {
+        // oednextoff returns the current seek position on EOF. A read
+        // past the last entry therefore yields an empty record.
+        if (s.format == .oed and pos >= s.book.len) return pos +| 1;
         if (pos >= s.book.len) return null;
         if (s.format == .robertv) return robert.flexEnd(s.book, pos);
         if (s.format == .german) return collins.germanEnd(s.book, pos);
@@ -421,7 +427,7 @@ const Session = struct {
                 var p = Printer{ .out = s.out, .robert_files = s.robert_files, .col = if (all) 4 + @as(usize, @intFromBool(s.current > 10)) else 0 };
                 if (s.debug) p.debug_offset = pos;
                 if (s.entryEnd(pos)) |end| {
-                    try p.print(s.format, s.book[pos..end], cmd);
+                    try p.print(s.format, if (pos < s.book.len) s.book[pos..end] else "", cmd);
                 } else {
                     std.debug.print("dict: couldn't seek to entry\n", .{});
                     try p.nl(0);
@@ -500,6 +506,7 @@ fn runImpl(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
             return 0;
         }
         try out.writeAll(switch (info.format) {
+            .oed => @embedFile("oed-key.txt"),
             .pgw => @embedFile("pgw-key.txt"),
             .slang, .movie, .thesaurus => "No key\n",
             .collins, .german => "No pronunciation key yet\n",
@@ -606,4 +613,17 @@ test "Robert pointer boundaries and second-line verb headwords" {
     try printer.print(.robertv, book[0..end], 'h');
     try printer.print(.robertv, book[end..], 'p');
     try std.testing.expectEqualStrings("\naimé2\nvoir\nrest\n", out.buffered());
+}
+
+test "OED entry boundaries, headword spaces and nested transliteration" {
+    const first = "<e st=obs><hw>cafe&acu.</hw><pr><gk>ab<in>2</in>g</gk></pr></e>";
+    const second = "<ve st=ali><hw>tea</hw></ve>";
+    try std.testing.expectEqual(first.len, nextEntry(.oed, first ++ second, 0));
+    var buf: [80]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var printer = Printer{ .out = &out };
+    try printer.print(.oed, first, 'h');
+    try printer.print(.oed, first, 'p');
+    try printer.print(.oed, second, 'r');
+    try std.testing.expectEqualStrings("café \n†café(αβ₂γ)\n" ++ second, out.buffered());
 }

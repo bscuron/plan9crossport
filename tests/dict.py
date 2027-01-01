@@ -129,3 +129,20 @@ with tempfile.TemporaryDirectory() as tmp:
     (folder / "flex.rob").write_bytes(bytes(range(256)).replace(b"$", b"") + b"$")
     compare("robertv", "-c", "#0p")
     compare("robertv", "-D", "-c", "#0p")
+
+    # OED entries are bounded by start tags, even without line breaks.
+    first = (b"<e st=obs><hw>cafe&acu.</hw><hm>2</hm> <pr><ph>k&f@:</ph></pr>"
+             b"<etym><gk>Abg<su>4</su>d</gk></etym><s1 num=A st=ali>coffee"
+             b"<s3 num=3>drink<s7a num=b>cup<sgk num=t>tea&par.&ffilig.&and.</e>")
+    second = (b"<ve st=xref><hw>tea</hw><hw>te&aacu.</hw><p>H<in>2</in>O"
+              b"<frac><nu>1</nu><dn>2</dn></frac><table cols=2><col>a<col>b</table></ve>")
+    (root / "oed2").write_bytes(first + second)
+    (root / "oed2index").write_text(f"cafe\t0\ntea\t{len(first)}\n")
+    exercise("oed", f"0\tcafé \n{len(first)}\ttea teá \n".encode())
+    (root / "oed2").write_bytes(b"<e st=bad><hw>abc</hw><s4 attr=x><other>&bogus.</gk></e>")
+    compare("oed", "-D", "-c", "#0p")
+    symbols = bytes(c for c in range(128) if c not in b"<&")
+    (root / "oed2").write_bytes(b"<e>" + b"".join(
+        b"<" + tag + b">" + symbols + b"</" + tag + b">"
+        for tag in (b"hw", b"ph", b"gk", b"in", b"su")) + b"</e>")
+    compare("oed", "-c", "#0p")
