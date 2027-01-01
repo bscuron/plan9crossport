@@ -317,6 +317,10 @@ hidden-window restoration passed on both managers.
   the contents inside the screen and moves the pointer to (126,24).
   Both now keep all eight desktop rows starting at y=-32 and position
   the 643-pixel version string at x=-483, with the pointer on screen.
+  The desktop menu's initial warp to y=0 selected two visible pixels
+  of the second row in Zig. Both managers now ignore the warp until
+  Expose and highlight the third row at y=2 through 17 when the
+  pointer moves to y=3.
 * RIO-10, 26 and 27. With the right menu opened at (850,300), the
   reference kept the first row selected at y=311 on the way down and
   the second at y=308 on the way back. One pixel beyond the rightmost

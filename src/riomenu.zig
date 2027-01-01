@@ -54,6 +54,7 @@ pub const Menu = struct {
     n: usize = 0,
     selected: ?usize = null,
     draining: bool = false,
+    drawn: bool = false,
     x: i32 = 0,
     y: i32 = 0,
     button: u8 = 0,
@@ -138,6 +139,7 @@ pub const Menu = struct {
         }
         try w.request(12, 0, &.{ w.id, 79, @bitCast(menu.x), @bitCast(menu.y), menu.width, @intCast(height), 0 }, "");
         menu.selected = index;
+        menu.drawn = false;
         try w.request(8, 0, &.{w.id}, "");
     }
     pub fn expose(menu: *Menu) !void {
@@ -145,6 +147,7 @@ pub const Menu = struct {
         // menuhit draws on Expose, including the first one after mapping.
         // Keep the captured labels until the current grab ends.
         for (0..menu.n) |i| try menu.paint(i, menu.selected == i);
+        menu.drawn = true;
     }
     fn paint(menu: *Menu, i: usize, highlight: bool) !void {
         const w = menu.w;
@@ -188,7 +191,8 @@ pub const Menu = struct {
         return if (i < menu.n) i else null;
     }
     pub fn motion(menu: *Menu, x: i32, y: i32) !void {
-        if (menu.draining) return;
+        // menuhit ignores motion from the opening warp until Expose.
+        if (!menu.drawn or menu.draining) return;
         const candidate = menu.hit(x, y);
         if (candidate == menu.selected) return;
         if (menu.selected) |i| try menu.paint(i, false);
