@@ -204,9 +204,11 @@ const Manager = struct {
             if (action == .new) try m.killClient(id);
             return;
         }
-        if (drag.stationary(p)) return m.focus(id, true);
         // Sweep dimensions include both edges of the four-pixel frame.
         var r = drag.rect(p);
+        if (drag.original) |original| {
+            if (std.meta.eql(original, r)) return m.focus(id, true);
+        }
         const border: i32 = if (action == .new) m.frame.thickness else X.half(&try m.q.dimensions(id), 20);
         r.width -= 2 * border;
         r.height -= 2 * border;
@@ -245,6 +247,7 @@ const Manager = struct {
                 .move => {
                     try m.w.request(30, 0, &.{ m.w.id + 14, 0, 0x200c }, "");
                     m.drag = Drag.begin(button, p, try m.q.dimensions(id));
+                    m.drag.?.hints = m.clients.items[i].hints;
                     try m.drag.?.motion(m.w, p);
                     m.target = id;
                 },

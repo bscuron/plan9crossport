@@ -95,7 +95,12 @@ pub fn rect(d: Drag, p: Point) Rect {
         d.hints.apply(&sweep, p.x < d.from.x, p.y < d.from.y, 2 * d.border);
         return sweep;
     };
-    if (d.stationary(p)) return r;
+    if (d.stationary(p)) {
+        // pullcalc compensates the press offset before enforcing hints.
+        // Off-grid clients still snap on a click, but moves keep their size.
+        if (d.button != 3) d.hints.apply(&r, d.left, d.top, 2 * d.border);
+        return r;
+    }
     const dx = p.x - d.from.x;
     const dy = p.y - d.from.y;
     if (d.button == 3) {
@@ -235,4 +240,17 @@ test "terminal sweeps snap toward the base even below the minimum" {
     h.terminal = false;
     h.apply(&r, true, true, 8);
     try std.testing.expectEqual(Rect{ .x = -17, .y = -3, .width = 82, .height = 53 }, r);
+}
+
+test "stationary pulls snap off-grid clients while moves retain their size" {
+    var d = Drag{
+        .button = 1,
+        .from = .{ .x = 398, .y = 350 },
+        .original = .{ .x = 396, .y = 296, .width = 248, .height = 158 },
+        .left = true,
+        .hints = .{ .min = .{ .x = 74, .y = 45 }, .step = .{ .x = 12, .y = 8 } },
+    };
+    try std.testing.expectEqual(Rect{ .x = 406, .y = 296, .width = 238, .height = 157 }, d.rect(d.from));
+    d.button = 3;
+    try std.testing.expectEqual(d.original.?, d.rect(d.from));
 }
