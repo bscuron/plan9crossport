@@ -332,6 +332,7 @@ const Formatter = struct {
     input_macro: Str = "",
     end_macro: Str = "",
     traps: std.ArrayList(PageTrap) = .empty,
+    before_first_page: bool = true,
     trap_floor: i64 = -1,
     mark: i64 = 0,
     trap_depth: u8 = 0,
@@ -742,16 +743,25 @@ const Formatter = struct {
         try f.invoke(body, "", 0);
     }
 
-    fn pageTraps(f: *Formatter, finish_page: bool) anyerror!void {
+    const TrapMode = enum { input, output, finish };
+
+    fn pageTraps(f: *Formatter, mode: TrapMode) anyerror!void {
         if (f.diversion != null or f.html != null) return;
         while (f.nextTrap()) |t| {
             if (f.trap_depth >= 32) return error.MacroRecursion;
             f.trap_depth += 1;
             defer f.trap_depth -= 1;
             const y = t.absolute(f.d.page_len);
-            if (y > f.d.y and !finish_page) break;
+            if (y > f.d.y and mode != .finish) break;
             if (y > f.d.y) try f.d.space(y - f.d.y, f.style.size);
             f.trap_floor = y;
+            f.trap_runs +%= 1;
+            // A trap encountered between input lines can continue filling
+            // the current paragraph until the macro itself requests a break.
+            if (mode == .input) {
+                try f.fire(t.key);
+                continue;
+            }
             // Traps can interrupt a line while its last word is still being
             // measured. Keep those buffers alive until the macro returns.
             const line = f.line;
@@ -765,7 +775,6 @@ const Formatter = struct {
             f.pending = 0;
             f.position = 0;
             f.temp = null;
-            f.trap_runs +%= 1;
             try f.fire(t.key);
             try f.appendWord();
             try f.flush(false);
@@ -779,13 +788,34 @@ const Formatter = struct {
         f.trap_floor = @max(f.trap_floor, f.d.y);
     }
 
-    fn pageStart(f: *Formatter) !void {
+    fn pageStart(f: *Formatter, mode: TrapMode) !void {
         if (f.diversion != null or f.html != null) return;
+        f.before_first_page = false;
         if (f.d.y >= f.d.page_len) {
             try f.d.pageEnd(false);
             f.trap_floor = -1;
         }
-        if (f.trap_floor < 0) try f.pageTraps(false);
+        if (f.trap_floor < 0) try f.pageTraps(mode);
+    }
+
+    fn needSpace(f: *Formatter, need: i64) !void {
+        if (f.diversion != null or f.html != null) return;
+        // As in casene, the initial newline only starts the first page.
+        if (f.before_first_page) return f.pageStart(.input);
+        try f.pageStart(.input);
+        const trap = f.nextTrap();
+        const limit = if (trap) |t| t.absolute(f.d.page_len) else f.d.page_len;
+        const remaining = limit - f.d.y;
+        if (need <= remaining) return;
+        f.no_space = false;
+        if (trap != null) {
+            try f.d.space(remaining, f.style.size);
+        } else {
+            try f.d.startPage(f.style);
+            try f.d.pageEnd(false);
+            f.trap_floor = -1;
+        }
+        try f.pageTraps(.input);
     }
 
     fn moveUp(f: *Formatter, target: i64) !void {
@@ -797,7 +827,7 @@ const Formatter = struct {
         // Traps below the new location become eligible again. The
         // page-top trap is special and fires on arrival at zero.
         f.trap_floor = if (target == 0) -1 else target;
-        if (target == 0) try f.pageTraps(false);
+        if (target == 0) try f.pageTraps(.output);
     }
 
     fn output(f: *Formatter, glyphs: []const Glyph, left: i64, spacing: i64) !void {
@@ -816,12 +846,12 @@ const Formatter = struct {
             f.manual_start = f.manual_left <= 0;
             if (f.manual_start) f.manual_left = 52;
         }
-        try f.pageStart();
+        try f.pageStart(.output);
         if (glyphs.len == 0) {
             const limit = if (f.nextTrap()) |t| t.absolute(f.d.page_len) else f.d.page_len;
             try f.d.space(@min(spacing, limit - f.d.y), f.style.size);
         } else try f.d.outputLine(glyphs, left, spacing);
-        try f.pageTraps(false);
+        try f.pageTraps(.output);
     }
 
     fn replay(f: *Formatter, lines: []const SavedLine) !void {
@@ -1552,12 +1582,13 @@ const Formatter = struct {
             }
             return;
         }
-        const breaking = [_]Str{ "br", "sp", "bp", "in", "ti", "ce", "fi", "nf", "ne" };
+        if (eq(cmd, "ne")) return f.needSpace(if (arg.len == 0) f.spacing else f.value(arg, 'v'));
+        const breaking = [_]Str{ "br", "sp", "bp", "in", "ti", "ce", "fi", "nf" };
         for (breaking) |key| {
             if (eq(cmd, key)) break;
         } else return;
         if (line_input[0] == '.') {
-            try f.pageStart();
+            try f.pageStart(.input);
             try f.appendWord();
             try f.flush(false);
         }
@@ -1568,21 +1599,12 @@ const Formatter = struct {
             if (amount < 0) try f.moveUp(@max(0, f.d.y + amount));
             return;
         }
-        if (eq(cmd, "ne")) {
-            const need = if (arg.len == 0) f.spacing else f.value(arg, 'v');
-            if (f.nextTrap()) |t| {
-                const remaining = t.absolute(f.d.page_len) - f.d.y;
-                if (need > remaining) try f.output(&.{}, 0, remaining);
-                return;
-            }
-            if (f.d.y + need <= f.d.page_len) return;
-        }
-        if (eq(cmd, "bp") or eq(cmd, "ne")) {
+        if (eq(cmd, "bp")) {
             try f.d.startPage(f.style);
-            try f.pageTraps(true);
+            try f.pageTraps(.finish);
             try f.d.pageEnd(false);
             f.trap_floor = -1;
-            if (eq(cmd, "bp") and arg.len != 0) f.d.page = f.value(arg, 'u');
+            if (arg.len != 0) f.d.page = f.value(arg, 'u');
             return;
         }
         if (eq(cmd, "in")) {
@@ -1659,7 +1681,7 @@ const Formatter = struct {
                 }
                 continue;
             }
-            if (control == 0) try f.pageStart();
+            if (control == 0) try f.pageStart(.input);
             // Expand only the test before selecting a conditional branch.
             // Register increments in a skipped body must have no effect.
             if ((f.html != null or (raw.len > 1 and raw[1] != ' ' and raw[1] != '\t')) and
@@ -1742,13 +1764,13 @@ const Formatter = struct {
         // An explicit break at the bottom has already advanced to the
         // next page. A line filled by the final flush does not advance.
         if (f.d.active and f.d.y >= f.d.page_len) {
-            try f.pageStart();
+            try f.pageStart(.output);
             try f.d.startPage(f.style);
         }
         if (f.end_macro.len > 0) try f.fire(f.end_macro);
         try f.appendWord();
         try f.flush(false);
-        if (f.d.active) try f.pageTraps(true);
+        if (f.d.active) try f.pageTraps(.finish);
         try f.d.pageEnd(true);
     }
 };
