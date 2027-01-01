@@ -394,19 +394,22 @@ void packedloads(int compressed) {
 }
 void packededges(int compressed) {
     ulong chan[]={GREY1,GREY2,GREY4};
-    for(int c=0;c<3;c++)for(int mode=0;mode<5;mode++){
+    for(int c=0;c<3;c++)for(int mode=0;mode<9;mode++){
         Image *base=allocimage(display,Rect(0,0,16,4),chan[c],0,DWhite);
         Screen *s=allocscreen(base,display->black,0);
         Image *win=_allocimage(nil,display,Rect(1,0,7,4),chan[c],0,DBlack,s->id,Refbackup);
         if(!win)sysfatal("edge window: %r");
         if(mode==1 && originwindow(win,win->r.min,Pt(9,0))<0)sysfatal("edge origin: %r");
-        Image *cover=mode==2?_allocimage(nil,display,Rect(4,2,5,4),chan[c],0,DBlack,s->id,Refbackup):nil;
-        if(mode==2 && !cover)sysfatal("edge cover: %r");
+        int covered=mode==2 || mode>=5;
+        Image *cover=covered?_allocimage(nil,display,mode>=7?Rect(1,1,2,2):Rect(4,2,5,4),chan[c],0,DBlack,s->id,Refbackup):nil;
+        if(covered && !cover)sysfatal("edge cover: %r");
         Image *adjacent=mode==3?_allocimage(nil,display,Rect(0,0,1,4),chan[c],0,DWhite,s->id,Refbackup):nil;
-        Screen *nested=mode==4?allocscreen(win,display->black,0):nil;
+        Screen *nested=(mode==4 || mode==6 || mode==8)?allocscreen(win,display->black,0):nil;
         Image *child=nested?_allocimage(nil,display,win->r,chan[c],0,DBlack,nested->id,Refbackup):win;
-        if((mode==3 && !adjacent)||(mode==4 && !nested)||!child)sysfatal("edge peer: %r");
-        Rectangle r=Rect(1,1,7,2);
+        if((mode==3 && !adjacent)||((mode==4 || mode==6 || mode==8) && !nested)||!child)sysfatal("edge peer: %r");
+        // A partial read of an obscured window retains saved edge bits.
+        Rectangle r=mode>=5?Rect(2,1,6,2):Rect(1,1,7,2);
+        if(mode>=5)draw(child,child->r,display->white,nil,ZP);
         uchar block[29],row[8];
         int n=bytesperline(r,win->depth);
         print("edge %d %d %d",compressed,c,mode);
@@ -414,7 +417,7 @@ void packededges(int compressed) {
         for(int x=0;x<n;x++)print(" %.2ux",row[x]);
         snprint((char*)block,sizeof block,"%11d %11d ",r.max.y,n+1);
         block[24]=128+n-1;
-        memset(block+25,0x55,n);
+        memset(block+25,mode>=7?0:0x55,n);
         if(compressed){
             if(cloadimage(child,r,block,n+25)!=n+25)sysfatal("edge compressed: %r");
         }else if(loadimage(child,r,block+25,n)!=n)sysfatal("edge load: %r");
@@ -425,6 +428,10 @@ void packededges(int compressed) {
         for(int x=0;x<n;x++)print(" %.2ux",row[x]);
         print("\n");
         if(cover)freeimage(cover);
+        if(mode>=7){
+            if(unloadimage(base,Rect(0,1,16,2),row,sizeof row)!=n)sysfatal("uncover: %r");
+            print("uncovered %d\n",row[0]);
+        }
         if(mode==0 && !compressed){
             if(originwindow(win,Pt(-15,0),Pt(1,0))<0)sysfatal("negative edge: %r");
             int len=unloadimage(win,Rect(-15,1,-9,2),row,sizeof row);

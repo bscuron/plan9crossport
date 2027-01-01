@@ -20,7 +20,7 @@ pub const Layer = struct {
     screenr: R,
     clear: bool = false,
     // The last saved pixels can differ from the current visible image.
-    // Keep the original coordinates across changes of logical origin.
+    // Packed images must also retain their logical byte alignment.
     saved: ?Image = null,
     refresh: ?Refresh = null,
     pub fn byteAligned(l: *const Layer) bool {
@@ -276,6 +276,11 @@ pub const Screen = struct {
             try Image.init(s.a, draw.Rpt(logical, draw.addpt(logical, size)), l.image.chan)
         else
             null;
+        errdefer if (replacement) |*moved| moved.deinit();
+        const saved_replacement = if (replacement != null and l.image.depth < 8 and l.saved != null)
+            try Image.init(s.a, replacement.?.r, l.image.chan)
+        else
+            null;
         s.restack(l, true, null);
         s.updateClear();
         s.beforeUncover(old);
@@ -290,6 +295,11 @@ pub const Screen = struct {
             copy(moved.*, moved.r, l.image, l.image.r.min);
             l.image.deinit();
             l.image = moved.*;
+            if (saved_replacement) |saved| {
+                copy(saved, saved.r, l.saved.?, l.saved.?.r.min);
+                l.saved.?.deinit();
+                l.saved = saved;
+            }
         }
         l.screenr = draw.Rpt(physical, draw.addpt(physical, size));
         if (!draw.eqpt(old.min, physical)) {
@@ -328,6 +338,29 @@ pub const Screen = struct {
                 if (draw.rectXrect(l.screenr, above.screenr)) {
                     l.clear = false;
                     break;
+                }
+            }
+        }
+    }
+    // Bits sharing the first and last transferred bytes can belong to
+    // hidden pixels, where the backing store is authoritative. Keep those
+    // bits synchronized without exposing them through a covering window.
+    pub fn packedEdges(s: *Screen, l: *Layer, area: R, restore: bool) void {
+        const saved = l.saved orelse return;
+        const mask: i32 = 7 / l.image.depth;
+        const left = @max(l.image.r.min.x, area.min.x & ~mask);
+        const right = @min(l.image.r.max.x, (area.max.x +| mask) & ~mask);
+        for ([_]R{
+            draw.Rect(left, area.min.y, area.min.x, area.max.y),
+            draw.Rect(area.max.x, area.min.y, right, area.max.y),
+        }) |edge| {
+            var x = edge.min.x;
+            while (x < edge.max.x) : (x += 1) {
+                var y = edge.min.y;
+                while (y < edge.max.y) : (y += 1) {
+                    const p = draw.Pt(x, y);
+                    if (s.at(draw.addpt(p, l.delta())) == l) continue;
+                    if (restore) l.image.put(p, saved.pixel(p)) else saved.put(p, l.image.pixel(p));
                 }
             }
         }
