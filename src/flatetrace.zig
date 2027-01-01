@@ -1,4 +1,4 @@
-// Inspect raw DEFLATE blocks emitted by the standard library. This runs
+// Inspect raw DEFLATE blocks emitted by the encoder. This runs
 // only with -D and never modifies the compressed bytes.
 const std = @import("std");
 const Trace = @This();
@@ -180,8 +180,8 @@ const Report = struct {
     }
 };
 
-// The current encoder collects at most 32K tokens per block. Even with
-// maximal Huffman widths and extra bits that fits in 256 KiB.
+// The writer uses stored blocks when compressed data would exceed the
+// input size. Leave room for several blocks before processing a batch.
 storage: [256 * 1024]u8 = undefined,
 used: usize = 0,
 skip: usize = 0,
