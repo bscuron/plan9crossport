@@ -112,6 +112,15 @@ reference was plan9port at `5eb5c9fa`.
   the eight- and nine-word layouts. Both already let a dialog change
   owners while withdrawn, and let owners, dialogs and window group
   members hide independently. Those paths needed no change.
+* RIO-14, 15 and 17. Run `python3 tests/rio-registration.py /path/to/rio`
+  on both managers. The reference registered clients on their creation
+  desktop and deferred initial hints on unmapped windows until their
+  first map. Zig originally placed them on the desktop where they
+  mapped, applied iconic hints too soon and diagnosed a valid iconify
+  request on a newly created client. The probe also changes hold mode
+  during withdrawal and reparents a withdrawn client into a container
+  and back to the root. Both managers now read the hold change and
+  register the returning client at its new coordinates.
 * RIO-07 and 13. The hints test also pulls the bottom right corner of
   a 240×150 client with minimum size 100×60, increments 20×15 and
   maximum size 330×240. The reference produced 280×195, 330×240 and
