@@ -400,7 +400,8 @@ const Manager = struct {
         return reply.data;
     }
     fn holdMode(m: *Manager, id: u32) !bool {
-        const value = try m.q.property(id, m.atoms.hold);
+        // manage.c:getiprop reads one XA_INTEGER from _9WM_HOLD_MODE.
+        const value = try m.hint(id, m.atoms.hold, 19, 1);
         return value.len == 4 and X.word(value, 0) != 0;
     }
     fn select(m: *Manager, id: u32, active: bool) !void {
@@ -557,7 +558,7 @@ const Manager = struct {
         if (attr[27] != 0 or X.half(&attr, 12) != 1) return;
         const prior = if (m.findAny(id)) |i| blk: {
             const c = m.clients.orderedRemove(i);
-            break :blk .{ .desktop = c.desktop, .protocols = c.protocols, .class_label = c.class_label };
+            break :blk .{ .desktop = c.desktop, .protocols = c.protocols, .class_label = c.class_label, .hold = c.hold };
         } else null;
         const net = m.atoms.net_state;
         const legacy = try m.q.ask(20, &.{ id, net, net, 0, 2 }, "");
@@ -580,12 +581,13 @@ const Manager = struct {
         const class = if (prior == null) try m.stringProperty(id, 67) else "";
         // New starts the command first. Only the next terminal-class
         // window waits for a sweep. Other programs map normally.
+        var is_terminal = placement != null;
         if (prior == null and !already and placement == null and m.placement_state.awaiting_class) {
             if (std.mem.cutScalar(u8, class, 0)) |pair| {
                 m.placement_state.awaiting_class = false;
                 const name = std.mem.sliceTo(pair[1], 0);
-                const term = std.mem.find(u8, name, "term") != null or std.mem.find(u8, name, "Term") != null or (eq(name, "Plan9") and eq(pair[0], "9term"));
-                if (term and place and m.pending == null) {
+                is_terminal = std.mem.find(u8, name, "term") != null or std.mem.find(u8, name, "Term") != null or (eq(name, "Plan9") and eq(pair[0], "9term"));
+                if (is_terminal and place and m.pending == null) {
                     m.terminal_hints = Drag.Hints.parse(normal);
                     m.terminal_hints.terminal = true;
                     if (flags & (16 | 256) == 0) m.terminal_hints.min = .{ .x = 100, .y = 50 };
@@ -631,7 +633,8 @@ const Manager = struct {
             .border = border,
             .hints = if (placement != null) m.terminal_hints else Drag.Hints.parse(normal),
             .outer = if (thickness != 0) outer else null,
-            .hold = try m.holdMode(id),
+            // Only a terminal started via New inherits hold at startup.
+            .hold = if (prior) |c| c.hold else is_terminal and try m.holdMode(id),
             .protocols = protocols,
             .remapped = prior != null,
             .class_label = if (prior) |c| c.class_label else Client.classLabel(class),
@@ -826,7 +829,8 @@ const Manager = struct {
                 const window = X.word(msg, 4);
                 if (m.find(window)) |i| {
                     m.clients.items[i].hold = try m.holdMode(window);
-                    try m.select(window, window == m.focused);
+                    // An inactive frame keeps its color until focus changes.
+                    if (window == m.focused) try m.select(window, true);
                 }
             },
             33 => {
