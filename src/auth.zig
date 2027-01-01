@@ -97,6 +97,18 @@ pub fn parseattr(arena: std.mem.Allocator, text: ?Str) ![]Attr {
 /// Render a %A field using the original bounded %q conversions. Its first
 /// space and final NUL occupy two bytes of the 8192-byte scratch buffer.
 pub fn attrfmt(out: *std.Io.Writer, field: utf.StringFormat, attrs: []const Attr) !void {
+    try formatAttrs(out, field, attrs, null);
+}
+
+/// Registry handler for libauth's %A. Keep nested %q conversions local to the caller.
+pub fn attrConversion(f: *fmt.Fmt) !c_int {
+    const arg = try f.nextArg();
+    if (arg != .attrs) return error.InvalidArgument;
+    try formatAttrs(f.out, f.spec().field, arg.attrs, f.registry);
+    return 0;
+}
+
+fn formatAttrs(out: *std.Io.Writer, field: utf.StringFormat, attrs: []const Attr, registry: ?*const fmt.Registry) !void {
     var buf: [8192]u8 = undefined;
     var used: usize = 0;
     for (attrs) |attr| {
@@ -106,7 +118,11 @@ pub fn attrfmt(out: *std.Io.Writer, field: utf.StringFormat, attrs: []const Attr
             .nameval => " %q=%q",
             .default => " %q:=%q",
         };
-        used += try fmt.snprint(buf[used..], pattern, &.{ .{ .str = name }, .{ .str = attr.val } });
+        const args = [_]fmt.Arg{ .{ .str = name }, .{ .str = attr.val } };
+        used += if (registry) |r|
+            try r.printBounded(buf[used..], pattern, &args)
+        else
+            try fmt.snprint(buf[used..], pattern, &args);
         if (used == buf.len - 1) break;
     }
     try field.fmtstrcpy(out, buf[@min(used, 1)..used]);

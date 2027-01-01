@@ -11,6 +11,17 @@ pub const dir_type = 8;
 pub const root_type = 16;
 pub const corrupt = 255;
 
+pub fn vtscorefmt(f: *@import("format.zig").Fmt) !c_int {
+    const arg = try f.nextArg();
+    if (arg != .score) return error.InvalidArgument;
+    if (arg.score) |bytes| {
+        for (bytes) |byte| try f.fmtprint("%2.2ux", &.{.{ .uint = byte }});
+    } else {
+        try f.fmtprint("*", &.{});
+    }
+    return 0;
+}
+
 pub fn score(bytes: Str) Score {
     var result: Score = undefined;
     std.crypto.hash.Sha1.hash(bytes, &result, .{});
