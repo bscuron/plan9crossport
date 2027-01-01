@@ -433,3 +433,28 @@ Escape to select it. Type just `a` and execute Undo. This restores and
 selects `xyz` in one step. If Escape follows `a` before Undo, restoring
 `xyz` takes two steps. In plan9port's `texttype`, Escape marks the file
 before committing the pending insertion.
+
+### Escape and keyboard scrolling
+
+The original KEY-07 and KEY-08 reports did not reproduce. In a single
+480×400 column with `start`, a newline and 5000 copies of `W`, the
+unmodified port and reference gave the same sequence of top rune offsets
+for Down, Page Down, Up, Page Up, End and Home. Those offsets were 216,
+741, 0, 0, 4366 and 0. To measure each offset, click at (18, 55), type a
+unique marker, read the body and erase the marker with Backspace.
+
+The narrower cases below did reproduce on the same private Xvfb display
+with the Lucida Sans Unicode 8 font.
+
+- At 350×400, End puts rune 4623 at the top. The old port used 4686.
+  In `textshow`, if the frame still misses the target, Acme advances a
+  rune and searches up to 256 more for the next newline.
+- At 480×400, start with `start` and 200 lines of `ab`. Insert `xy`
+  after `sta`, move Left then Right, and press Escape. The reference
+  selects `xy`. Moving three times to the left from the end of the
+  insertion instead selects `a`. Down or End before Escape leaves
+  `xy` selected, and Enter before Escape selects `xy` plus the newline.
+- Put `Undo` on its own line above `start`. Insert `x` before `start`,
+  press Down and type `y`. The first visible line is again `Undo`.
+  Middle-clicking it removes only `y`. Up at the top leaves the origin
+  unchanged, so the same test with Up removes both letters.
