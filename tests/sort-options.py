@@ -187,3 +187,54 @@ if os.name == "posix":
                 check_write(limit, data, "-o", "out")
         check_write(10, b"z\n" * 4097)
         assert not list(Path(tmp).iterdir())
+
+    # Force failures only in temporary runs. The final output is a pipe.
+    # Keep each invocation isolated because C exits without cleaning its
+    # files on Bwrite failure. The port still cleans up its own files.
+    def spill(cmd, data, limit):
+        def restrict_output():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = subprocess.run([*cmd, "-l1", "-T."], cwd=tmp, input=data,
+                               capture_output=True, preexec_fn=restrict_output, timeout=15)
+            if cmd != (reference,):
+                assert not list(Path(tmp).iterdir())
+            return p.returncode, p.stdout, p.stderr
+
+    ports = ((nine, "sort"), (nine.with_name("sort"),))
+    for size, limit, count in ((10, 4, 3), (10, 4, 12), (900, 1000, 11),
+                               (8200, 4, 2), (8192, 4, 2), (900, 5000, 10),
+                               (900, 8192, 11), (10, 0, 12)):
+        data = b"".join(bytes([97 + i]) * (size - 1) + b"\n" for i in range(count))
+        expected = spill((reference,), data, limit)
+        for cmd in ports:
+            assert spill(cmd, data, limit) == expected, (cmd, size, limit, count)
+
+    # Remove a closed run before the first ten-way merge starts.
+    import time
+
+    def lose_run(cmd):
+        with tempfile.TemporaryDirectory() as tmp:
+            with subprocess.Popen([*cmd, "-l1", "-T."], cwd=tmp, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+                try:
+                    p.stdin.write(b"x\n" * 11)
+                    p.stdin.flush()
+                    prefix = f"sort.{p.pid % 10000:04d}."
+                    deadline = time.monotonic() + 10
+                    while not Path(tmp, prefix + "0009").exists():
+                        assert p.poll() is None and time.monotonic() < deadline, cmd
+                        time.sleep(0.01)
+                    Path(tmp, prefix + "0004").unlink()
+                    out, err = p.communicate(timeout=10)
+                    assert not list(Path(tmp).iterdir())
+                    return p.returncode, out, err.replace(prefix.encode(), b"sort.PID.")
+                finally:
+                    p.kill()
+                    p.wait()
+
+    expected = lose_run((reference,))
+    for cmd in ports:
+        assert lose_run(cmd) == expected, cmd

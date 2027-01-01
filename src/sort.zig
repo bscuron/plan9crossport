@@ -525,10 +525,28 @@ fn sortLines(a: Allocator, lines: []Line) !void {
     }
 }
 
-const Extent = struct { start: u64, end: u64 };
+const Temp = struct {
+    path: Str,
+    inode: Io.File.INode,
+
+    fn check(t: Temp, info: Io.File.Stat) !void {
+        if (info.kind != .file or info.inode != t.inode) return error.FileNotFound;
+    }
+
+    fn verify(t: Temp, io: Io) !void {
+        try t.check(try Io.Dir.cwd().statFile(io, t.path, .{ .follow_symlinks = false }));
+    }
+
+    fn reopen(t: Temp, io: Io) !Io.File {
+        try t.verify(io);
+        const file = try Io.Dir.cwd().openFile(io, t.path, .{ .follow_symlinks = false });
+        errdefer file.close(io);
+        try t.check(try file.stat(io));
+        return file;
+    }
+};
 const merge_width = 10;
 const Run = struct {
-    end: u64,
     reader: Io.File.Reader = undefined,
     arena: std.heap.ArenaAllocator = undefined,
     head: ?Line = null,
@@ -539,34 +557,36 @@ const Run = struct {
 
     fn advance(r: *Run, o: *const Options) !void {
         _ = r.arena.reset(.retain_capacity);
-        r.head = if (r.reader.logicalPos() >= r.end) null else try Line.read(&r.reader.interface, r.arena.allocator(), o);
+        r.head = Line.read(&r.reader.interface, r.arena.allocator(), o) catch |err| switch (err) {
+            error.ReadFailed => null,
+            else => return err,
+        };
     }
 };
 
-// Write all sorted runs to one temporary file. Each merge cursor reads
-// positionally, keeping the number of descriptors independent of run count.
+// As in sort.c each spill or intermediate merge has its own file and
+// independent write limits. Only the current merge batch stays open.
 const Sorter = struct {
     io: Io,
     alloc: Allocator,
     o: *const Options,
     arena: std.heap.ArenaAllocator,
     lines: std.ArrayList(Line) = .empty,
-    runs: std.ArrayList(Extent) = .empty,
-    temp: ?Io.File = null,
-    path: Str = undefined,
+    runs: std.ArrayList(Temp) = .empty,
 
     fn deinit(s: *Sorter) void {
         s.arena.deinit();
         s.lines.deinit(s.alloc);
-        s.runs.deinit(s.alloc);
-        if (s.temp) |file| {
-            file.close(s.io);
-            Io.Dir.cwd().deleteFile(s.io, s.path) catch {};
-            s.alloc.free(s.path);
+        for (s.runs.items) |run_file| {
+            defer s.alloc.free(run_file.path);
+            run_file.verify(s.io) catch continue;
+            Io.Dir.cwd().deleteFile(s.io, run_file.path) catch {};
         }
+        s.runs.deinit(s.alloc);
     }
 
-    fn createTemp(s: *Sorter) !void {
+    fn createTemp(s: *Sorter) !Io.File {
+        try s.runs.ensureUnusedCapacity(s.alloc, 1);
         const dir = s.o.tmp;
         if (s.o.explicit_tmp and dir.len >= 80) {
             std.debug.print("temp file directory name is too long: {f}\n", .{utf.fmtString(dir)});
@@ -581,14 +601,13 @@ const Sorter = struct {
         // fresh name and never truncate or unlink another process's file.
         for (0..2) |attempt| {
             const path = if (attempt == 0)
-                try std.fmt.allocPrint(s.alloc, "{s}/sort.{d:0>4}.0000", .{ dir, @as(u32, @intCast(@mod(pid, 10000))) })
+                try std.fmt.allocPrint(s.alloc, "{s}/sort.{d:0>4}.{d:0>4}", .{ dir, @as(u32, @intCast(@mod(pid, 10000))), s.runs.items.len })
             else blk: {
                 var random: [16]u8 = undefined;
                 s.io.random(&random);
                 break :blk try std.fmt.allocPrint(s.alloc, "{s}/sort-{x}.tmp", .{ dir, random });
             };
-            s.temp = Io.Dir.cwd().createFile(s.io, path, .{
-                .read = true,
+            const file = Io.Dir.cwd().createFile(s.io, path, .{
                 .exclusive = true,
                 .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600),
             }) catch |err| {
@@ -596,8 +615,13 @@ const Sorter = struct {
                 if (err == error.PathAlreadyExists and attempt == 0) continue;
                 return reject("create {f}: {s}", .{ utf.fmtString(path), @import("metadata.zig").errorText(err) });
             };
-            s.path = path;
-            return;
+            errdefer {
+                file.close(s.io);
+                Io.Dir.cwd().deleteFile(s.io, path) catch {};
+                s.alloc.free(path);
+            }
+            s.runs.appendAssumeCapacity(.{ .path = path, .inode = (try file.stat(s.io)).inode });
+            return file;
         }
         unreachable;
     }
@@ -605,15 +629,15 @@ const Sorter = struct {
     fn spill(s: *Sorter) !void {
         // With -l0, sort.c spills an empty run before the first line.
         // Its position counts toward the ten-way merge boundary.
-        if (s.temp == null) try s.createTemp();
-        const start = if (s.runs.items.len == 0) 0 else s.runs.items[s.runs.items.len - 1].end;
-        var buf: [16384]u8 = undefined;
-        var writer = s.temp.?.writer(s.io, &buf);
-        try writer.seekTo(start);
+        const file = try s.createTemp();
+        defer file.close(s.io);
+        var buf: [8192]u8 = undefined;
+        var writer = file.writerStreaming(s.io, &buf);
         try sortLines(s.alloc, s.lines.items);
         for (s.lines.items) |line| try line.write(&writer.interface);
-        try writer.interface.flush();
-        try s.runs.append(s.alloc, .{ .start = start, .end = writer.logicalPos() });
+        // tempout ignores Bterm failure. A truncated last line will
+        // be diagnosed and terminated by newline when the run reopens.
+        writer.interface.flush() catch {};
         s.lines.clearRetainingCapacity();
         // Avoid retaining two whole runs while alternating arenas.
         _ = s.arena.reset(.{ .retain_with_limit = 64 * 1024 });
@@ -621,37 +645,39 @@ const Sorter = struct {
 
     // As in sort.c, merge the earliest ten runs and enqueue their
     // result at the end until all remaining runs fit in one pass. The
-    // queue holds only file extents, keeping cursor memory bounded.
+    // queue holds only names and identities, keeping cursor memory bounded.
     fn merge(s: *Sorter, out: *Io.Writer) !void {
         var first: usize = 0;
         while (s.runs.items.len - first > merge_width) : (first += merge_width) {
-            const start = s.runs.getLast().end;
-            var buf: [16384]u8 = undefined;
-            var writer = s.temp.?.writer(s.io, &buf);
-            try writer.seekTo(start);
+            const file = try s.createTemp();
+            defer file.close(s.io);
+            var buf: [8192]u8 = undefined;
+            var writer = file.writerStreaming(s.io, &buf);
             try s.mergeBatch(s.runs.items[first..][0..merge_width], &writer.interface);
-            try writer.interface.flush();
-            try s.runs.append(s.alloc, .{ .start = start, .end = writer.logicalPos() });
+            writer.interface.flush() catch {};
         }
         try s.mergeBatch(s.runs.items[first..], out);
     }
 
-    fn mergeBatch(s: *Sorter, ranges: []const Extent, out: *Io.Writer) !void {
-        var buffers: [merge_width][4096]u8 = undefined;
+    fn mergeBatch(s: *Sorter, files: []const Temp, out: *Io.Writer) !void {
+        var buffers: [merge_width][8192]u8 = undefined;
         var runs: [merge_width]Run = undefined;
         var order: [merge_width]*Run = undefined;
         var ready: usize = 0;
         var count: usize = 0;
-        defer for (runs[0..ready]) |*r| r.arena.deinit();
-        for (ranges, 0..) |range, i| {
+        defer for (runs[0..ready]) |*r| {
+            r.reader.file.close(s.io);
+            r.arena.deinit();
+        };
+        for (files, 0..) |temp, i| {
+            const file = temp.reopen(s.io) catch |err|
+                return reject("reopen {f}: {s}", .{ utf.fmtString(temp.path), @import("metadata.zig").errorText(err) });
             const r = &runs[i];
             r.* = .{
-                .end = range.end,
-                .reader = s.temp.?.reader(s.io, &buffers[i]),
+                .reader = file.readerStreaming(s.io, &buffers[i]),
                 .arena = std.heap.ArenaAllocator.init(s.alloc),
             };
             ready += 1;
-            try r.reader.seekTo(range.start);
             try r.advance(s.o);
             if (r.head != null) {
                 order[count] = r;
@@ -715,6 +741,7 @@ const Sorter = struct {
         // lineout exits silently on Bwrite failure. main ignores the
         // result of Bterm, including a short final block write.
         s.output(w) catch |err| {
+            if (err == error.Reported) return 1;
             if (err != error.WriteFailed) return err;
             w.end = 0;
             return 1;
@@ -726,7 +753,7 @@ const Sorter = struct {
     }
 
     fn output(s: *Sorter, w: *Io.Writer) !void {
-        if (s.temp != null) {
+        if (s.runs.items.len != 0) {
             try s.spill();
             return s.merge(w);
         }
@@ -763,7 +790,7 @@ pub fn run(io: Io, alloc: Allocator, tmp: Str, args: Args, out: *Io.Writer) !u8 
         defer if (!stdin) file.close(io);
         var reader = file.readerStreaming(io, &buf);
         const ordered = sorter.input(&reader.interface) catch |err| {
-            if (err == error.Reported) return 1;
+            if (err == error.Reported or err == error.WriteFailed) return 1;
             // Brdline sees an open directory as an empty input.
             if (err == error.ReadFailed and (reader.err orelse return err) == error.IsDir) continue;
             return err;
@@ -853,7 +880,7 @@ test "sort retains the initial empty run for a zero line limit" {
     var r = Io.Reader.fixed("only\n");
     try std.testing.expect(try s.input(&r));
     try std.testing.expectEqual(1, s.runs.items.len);
-    try std.testing.expectEqual(0, s.runs.items[0].end);
+    try std.testing.expectEqual(0, (try Io.Dir.cwd().statFile(s.io, s.runs.items[0].path, .{})).size);
     var buf: [32]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
     try s.output(&w);
