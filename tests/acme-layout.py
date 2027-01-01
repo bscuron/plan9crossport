@@ -57,7 +57,38 @@ def tags(image, count=600, x=0):
             if image.color(x+1, y) == "8888cc" and image.color(x+1, y-1) == "000000"]
 
 
+def scrollbar(screen, wait, x=0, y=0):
+    # Coordinates in the 800x600 client. The thumb measures a 500-line
+    # file of ten runes per line. Compare the pointer and thumb together.
+    def position(name, py, thumb):
+        wait(name, lambda im: screen.pointer_state()[:2] == (x+6, y+py)
+             and im.color(x+6, y+thumb) == "ffffea"
+             and (thumb == 50 or im.color(x+6, y+thumb-1) == "99994c"))
+
+    screen.move(x+2, y+110)
+    screen.button(1, True)
+    # With -r textscroll checks the swapped button when repeating.
+    time.sleep(.6)
+    position("reverse", 110, 54)
+    screen.button(1, False)
+    screen.move(x+3, y+50)
+    screen.button(2, True)
+    position("top", 51, 50)
+    for name, point, target, thumb in [
+        ("middle", 325, 325, 322),
+        ("below-client", 700, 599, 597),
+        ("same-endpoint", 650, 599, 597),
+        ("above-body", 2, 51, 50),
+    ]:
+        screen.move(x+260, y+point)
+        position(name, target, thumb)
+    screen.button(2, False)
+
+
 def main(prefix):
+    with acme(prefix, ["-W", "800x600", "-c1", "-r"], ["one"], "123456789\n" * 500) as (screen, wait, _):
+        scrollbar(screen, wait)
+
     def drag(button, x, y, end_x, end_y):
         screen.move(x, y)
         screen.button(button, True)

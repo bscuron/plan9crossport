@@ -64,6 +64,9 @@ const api = struct {
     extern "user32" fn IsIconic(HWND) callconv(.winapi) i32;
     extern "user32" fn ShowWindow(HWND, i32) callconv(.winapi) i32;
     extern "user32" fn SetForegroundWindow(HWND) callconv(.winapi) i32;
+    extern "user32" fn GetCapture() callconv(.winapi) ?HWND;
+    extern "user32" fn GetCursorPos(*Point) callconv(.winapi) i32;
+    extern "user32" fn GetAsyncKeyState(i32) callconv(.winapi) i16;
     extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
     extern "user32" fn ReleaseCapture() callconv(.winapi) i32;
     extern "user32" fn ClientToScreen(HWND, *Point) callconv(.winapi) i32;
@@ -92,6 +95,7 @@ closing: bool = false,
 capturing: bool = false,
 notify_capture_loss: bool = false,
 editor_keys: bool = false,
+capture_origin: ?Point = null,
 editor_buttons: @import("editorbuttons.zig").Buttons(Mouse) = .{},
 alt_down: bool = false,
 rio_pointers: bool = false,
@@ -167,7 +171,15 @@ fn replaceCursor(self: *W, next: ?Handle) void {
 pub fn warp(self: *W, p: @import("draw.zig").Point) void {
     if (p.x < 0 or p.y < 0 or p.x >= self.width or p.y >= self.height) return;
     var pt = Point{ .x = p.x, .y = p.y };
-    if (api.ClientToScreen(self.hwnd, &pt) != 0) _ = api.SetCursorPos(pt.x, pt.y);
+    if (api.ClientToScreen(self.hwnd, &pt) == 0) return;
+    // Wine skips the X11 warp if the requested client point matches
+    // the last delivered move, even after the cursor left the window.
+    if (self.capture_origin) |from| {
+        self.capture_origin = null;
+        if (self.capturing and from.x == p.x and from.y == p.y and p.x > 0)
+            _ = api.SetCursorPos(pt.x - 1, pt.y);
+    }
+    _ = api.SetCursorPos(pt.x, pt.y);
 }
 pub fn setCursor(self: *W, shape: ?@import("cursor.zig").Cursor2) !void {
     const c = shape orelse return self.replaceCursor(null);
@@ -348,6 +360,7 @@ fn procedure(hwnd: HWND, id: u32, w: usize, l: isize) callconv(.winapi) isize {
                 }
             }
             var m = Mouse{ .x = pt.x, .y = pt.y, .buttons = b, .time = @bitCast(api.GetMessageTime()), .shift = w & 4 != 0, .primary = if (w & 8 != 0) 2 else if (api.GetKeyState(0x12) < 0) 4 else 1 };
+            self.capture_origin = null;
             if (self.editor_keys) m = self.editor_buttons.track(m);
             self.push(.{ .mouse = m });
             if (id == 0x20a) {
@@ -371,11 +384,30 @@ fn pump(self: *W) bool {
     }
     return self.closing or self.count != 0;
 }
+// Wine can keep capture but omit WM_MOUSEMOVE outside the client.
+// Recover motion only while Acme owns a drag and no message is queued.
+fn capturedMotion(self: *W) bool {
+    if (!self.editor_keys or !self.capturing or api.GetCapture() != self.hwnd) return false;
+    var pt: Point = undefined;
+    if (api.GetCursorPos(&pt) == 0 or api.ScreenToClient(self.hwnd, &pt) == 0) return false;
+    var m = self.editor_buttons.last;
+    if (m.x == pt.x and m.y == pt.y) return false;
+    if (pt.x >= 0 and pt.x < self.width and pt.y >= 0 and pt.y < self.height) return false;
+    if (m.buttons == 0) return false;
+    for ([_]i32{ 1, 4, 2 }, [_]u32{ 1, 2, 4 }) |key, bit| {
+        if (m.buttons & bit != 0 and api.GetAsyncKeyState(key) >= 0) return false;
+    }
+    self.capture_origin = .{ .x = m.x, .y = m.y };
+    m.x = pt.x;
+    m.y = pt.y;
+    self.push(.{ .mouse = self.editor_buttons.track(m) });
+    return true;
+}
 pub fn waitEvent(self: *W, ms: i32) !bool {
     if (self.pump()) return true;
     const result = api.MsgWaitForMultipleObjectsEx(0, null, @bitCast(ms), 0x04ff, 4);
     if (result == 0xffffffff) return error.WaitFailed;
-    return self.pump();
+    return self.pump() or (ms > 0 and self.capturedMotion());
 }
 pub fn ready(self: *W, stdin_ready: bool) !bool {
     const h = Io.File.stdin().handle;
