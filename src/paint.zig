@@ -186,9 +186,15 @@ const Editor = struct {
         return Pt(@divFloor(rel.x, e.zoom), @divFloor(rel.y, e.zoom));
     }
     fn setZoom(e: *Editor, z: i32) void {
+        if (z < 1 or z > 4096 or z == e.zoom) return;
         const p = e.point(e.last);
-        e.zoom = std.math.clamp(z, 1, 4096);
+        e.zoom = z;
         e.origin = d.subpt(e.last, d.mulpt(p, e.zoom));
+    }
+    fn cancelDrag(e: *Editor) void {
+        e.drag = 0;
+        e.waiting_release = false;
+        e.segment = null;
     }
     fn mouse(e: *Editor, p: Point, buttons: u32) !bool {
         e.segment = null;
@@ -216,8 +222,9 @@ const Editor = struct {
         }
         if (down == 4) {
             e.drag = down;
-            if (!start) e.origin = d.addpt(e.origin, d.subpt(p, e.last));
-            return !start;
+            if (start or e.canvas == null or d.eqpt(p, e.last)) return false;
+            e.origin = d.addpt(e.origin, d.subpt(p, e.last));
+            return true;
         }
         if (down != 1 and down != 2) return false;
         const target = e.point(p);
@@ -248,6 +255,13 @@ const Editor = struct {
         }
         return true;
     }
+    // zoomdraw composites the saved, premultiplied pixels over the
+    // current background. The canvas itself keeps its alpha channel.
+    fn displayPixel(e: *const Editor, im: Image, p: Point) u32 {
+        const rgba = im.rgba(p);
+        if (rgba & 255 == 255) return rgba >> 8;
+        return mem.composite(rgba, (colors[e.back] << 8) | 255, 255, .SoverD) >> 8;
+    }
     // paint.c calls update(&r) during a drag. Keep mouse input responsive
     // by limiting pixel conversion to the part of the stroke above the bar.
     fn presentSegment(e: *const Editor, screen: Image, r: d.Rectangle) ?d.Rectangle {
@@ -259,7 +273,7 @@ const Editor = struct {
             var x = area.min.x;
             while (x < area.max.x) : (x += 1) {
                 const p = Pt(x, y);
-                screen.put(p, im.rgba(e.point(p)) >> 8);
+                screen.put(p, e.displayPixel(im, e.point(p)));
             }
         }
         return area;
@@ -274,7 +288,7 @@ const Editor = struct {
             if (row < top) {
                 if (e.canvas) |im| {
                     const q = e.point(p);
-                    if (d.ptinrect(q, im.r)) value = im.rgba(q) >> 8;
+                    if (d.ptinrect(q, im.r)) value = e.displayPixel(im, q);
                 }
             } else if (col < split) {
                 const index = ((col + 1) * colors.len - 1) / split;
@@ -505,6 +519,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const 
     var win: @import("window.zig").Window = undefined;
     try win.openResizable(io, a, env, "paint", width, height);
     defer win.close();
+    if (@import("builtin").os.tag == .windows) win.notify_capture_loss = true;
     var screen = try Image.init(a, d.Rect(0, 0, width, height), d.XRGB32);
     defer screen.deinit();
     const spec = env.get("font") orelse "*default*";
@@ -520,6 +535,13 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const 
             dirty = false;
         }
         const event = try win.event();
+        // WM_CAPTURECHANGED has no pointer coordinates. End the grab
+        // without moving the zoom anchor or connecting the next press.
+        if (@import("builtin").os.tag == .windows and event == .mouse and event.mouse.cancelled) {
+            editor.cancelDrag();
+            if (entry) |*e| e.down = false;
+            continue;
+        }
         if (entry) |*e| {
             const action: ?Entry.Action = switch (event) {
                 .key => |k| e.keypress(k),
@@ -583,8 +605,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, args: []const 
             },
             .key => |key| {
                 if (editor.drag != 0 or editor.waiting_release) {
-                    editor.drag = 0;
-                    editor.waiting_release = false;
+                    editor.cancelDrag();
                     continue;
                 }
                 switch (key) {
@@ -757,4 +778,130 @@ test "incremental drag frames match a full redraw across zoom, edges and palette
         _ = try e.mouse(e.last, 0);
         try t.expect(e.segment == null);
     }
+}
+
+test "sparse drags match paint.c at each zoom and stop before the release sample" {
+    const t = std.testing;
+    // Reference rows from libmemdraw using paint.c's Enddisc line and
+    // endpoint ellipse at the four canvas samples below.
+    const rows = [_]u32{
+        0x01800000, 0x03e00000, 0x03f80000, 0x00fe0006, 0x003f000f, 0x000fc01f,
+        0x0003f03c, 0x0000fcf8, 0x00003ff0, 0x00000fe0, 0x000007f0, 0x00001ffc,
+        0x00003ffc, 0x00007ff8, 0x0000ffe0, 0x0003ff00, 0x0003f800, 0x00018000,
+    };
+    for ([_]i32{ 1, 2, 8 }) |zoom| {
+        var e = Editor{ .a = t.allocator, .zoom = zoom, .ink = 3 };
+        defer e.deinit();
+        for ([_]Point{ Pt(-12, -8), Pt(9, 3), Pt(-4, 7), Pt(11, -5) }) |sample| {
+            const p = d.addpt(e.origin, d.mulpt(sample, zoom));
+            try t.expect(try e.mouse(p, 1));
+            // Moving within one magnified pixel must not create another
+            // undo patch or discard the previous segment's endpoint.
+            try t.expect(!try e.mouse(d.addpt(p, Pt(zoom - 1, zoom - 1)), 1));
+        }
+        const release = d.addpt(e.origin, d.mulpt(Pt(20, 12), zoom));
+        try t.expect(!try e.mouse(release, 0));
+        try t.expectEqual(release, e.last);
+        try t.expectEqual(0, e.drag);
+        try t.expectEqual(5, e.history.items.len);
+        const im = e.canvas.?;
+        try t.expectEqual(d.Rect(-13, -9, 13, 9), im.r);
+        for (rows, 0..) |row, i| {
+            const y = im.r.min.y + @as(i32, @intCast(i));
+            var bits: u32 = 0;
+            var x = im.r.min.x;
+            while (x < im.r.max.x) : (x += 1) bits = (bits << 1) | @intFromBool(im.pixel(Pt(x, y)) == colors[e.ink]);
+            try t.expectEqual(row, bits);
+        }
+        try e.undo();
+        try t.expectEqual(0, e.history.items.len);
+        try t.expectEqual(colors[e.back], im.pixel(Pt(-12, -8)));
+    }
+}
+
+test "empty canvas panning and zoom limits preserve the next stroke position" {
+    const t = std.testing;
+    var e = Editor{ .a = t.allocator };
+    defer e.deinit();
+    const origin = e.origin;
+    _ = try e.mouse(origin, 4);
+    _ = try e.mouse(Pt(20, 50), 4);
+    _ = try e.mouse(Pt(80, 40), 0);
+    try t.expectEqual(origin, e.origin);
+    e.setZoom(4096);
+    const anchor = e.origin;
+    _ = try e.mouse(Pt(99, 88), 0);
+    e.setZoom(8192);
+    try t.expectEqual(anchor, e.origin);
+}
+
+test "zoomed transparent canvas uses the background for full and incremental redraws" {
+    const t = std.testing;
+    var e = Editor{ .a = t.allocator, .zoom = 4, .origin = Pt(31, 15), .back = 3 };
+    defer e.deinit();
+    e.resize(Pt(121, 80));
+    const r = d.Rect(-1, -1, 2, 2);
+    e.canvas = try Image.init(t.allocator, r, d.RGBA32);
+    const im = e.canvas.?;
+    im.put(d.ZP, 0x40201080);
+    var screen = try Image.init(t.allocator, d.Rpt(d.ZP, e.size), d.XRGB32);
+    defer screen.deinit();
+    for ([_]bool{ false, true }) |partial| {
+        screen.fill(0x000000ff);
+        if (partial) {
+            _ = e.presentSegment(screen, r);
+        } else try e.present(screen);
+        try t.expectEqual(colors[e.back], screen.pixel(Pt(30, 14)));
+        // libmemdraw SoverD of premultiplied 0x40201080 on 0x70a4b2ff.
+        try t.expectEqual(0x787269, screen.pixel(Pt(31, 15)));
+        try t.expectEqual(0x787269, screen.pixel(Pt(34, 18)));
+        try t.expectEqual(colors[e.back], screen.pixel(Pt(35, 19)));
+    }
+    try t.expectEqual(0x40201080, im.pixel(d.ZP));
+}
+
+test "capture loss ends the grab without moving the cursor or joining a later stroke" {
+    const t = std.testing;
+    var e = Editor{ .a = t.allocator, .brush = 0, .zoom = 4 };
+    defer e.deinit();
+    const p = e.origin;
+    const q = d.addpt(p, Pt(40, 0));
+    _ = try e.mouse(p, 1);
+    e.cancelDrag();
+    try t.expectEqual(p, e.last);
+    try t.expect(e.segment == null);
+    _ = try e.mouse(q, 1);
+    _ = try e.mouse(p, 0);
+    try t.expectEqual(colors[e.back], e.canvas.?.pixel(Pt(5, 0)));
+    try t.expectEqual(colors[e.ink], e.canvas.?.pixel(Pt(10, 0)));
+    try e.undo();
+    try t.expectEqual(colors[e.back], e.canvas.?.pixel(Pt(10, 0)));
+    try t.expectEqual(colors[e.ink], e.canvas.?.pixel(d.ZP));
+    e.brush = 10;
+    _ = try e.mouse(p, 1);
+    try t.expect(e.waiting_release);
+    e.cancelDrag();
+    try t.expect(!e.waiting_release);
+}
+
+test "changing the pressed buttons consumes the transition without extending the stroke" {
+    const t = std.testing;
+    var e = Editor{ .a = t.allocator, .brush = 0 };
+    defer e.deinit();
+    const p = e.origin;
+    const q = d.addpt(p, Pt(12, 5));
+    _ = try e.mouse(p, 1);
+    // Wheel flags do not end the drag. A chord does, even before all
+    // buttons are released, and its position is not a stroke sample.
+    _ = try e.mouse(q, 1 | 8);
+    const bounds = e.canvas.?.r;
+    try t.expect(!try e.mouse(d.addpt(q, Pt(25, 30)), 3));
+    try t.expectEqual(bounds, e.canvas.?.r);
+    try t.expectEqual(0, e.drag);
+    _ = try e.mouse(q, 2);
+    _ = try e.mouse(p, 0);
+    try t.expectEqual(colors[e.ink], e.canvas.?.pixel(d.ZP));
+    try t.expectEqual(colors[e.back], e.canvas.?.pixel(Pt(12, 5)));
+    try e.undo();
+    try t.expectEqual(colors[e.ink], e.canvas.?.pixel(Pt(12, 5)));
 }
