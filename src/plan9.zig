@@ -49,6 +49,7 @@ pub const flate = @import("flate.zig");
 pub const utf = @import("utf.zig");
 pub const termination = @import("exits.zig");
 pub const environment = @import("environment.zig");
+pub const numeric = @import("numeric.zig");
 pub const lrand = @import("lrand.zig");
 pub const calendar = @import("calendar.zig");
 pub const lib9p = @import("lib9p.zig");
@@ -72,6 +73,7 @@ pub const serveRamfs = @import("ramfs.zig").serve;
 test {
     _ = termination;
     _ = environment;
+    _ = numeric;
     _ = lrand;
     _ = auth;
     _ = authsrv;

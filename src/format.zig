@@ -7,6 +7,9 @@ const floatfmt = @import("floatfmt.zig");
 const Writer = std.Io.Writer;
 const Str = []const u8;
 
+pub const fmtstrtod = @import("numeric.zig").fmtstrtod;
+pub const fmtcharstod = @import("charstod.zig").read;
+
 pub const Arg = union(enum) {
     int: i64,
     uint: u64,
