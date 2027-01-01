@@ -131,14 +131,19 @@ const Icon = struct {
             d.GREY1, d.GREY2, d.GREY4, d.GREY8 => true,
             else => false,
         };
-        const indices = try a.alloc(u8, w * h);
-        defer a.free(indices);
-        var used: [256]bool = @splat(false);
-        for (indices, 0..) |*index, i| {
-            const p = d.addpt(im.r.min, d.Pt(@intCast(i % w), @intCast(i / w)));
-            index.* = if (im.chan == d.CMAP8) @intCast(im.pixel(p)) else if (grey) @intCast(im.rgba(p) >> 24) else @intCast(mem.encode(d.CMAP8, im.rgba(p)));
-            used[index.*] = true;
+        // toico's mk8bit draws packed greys into GREY8 and other
+        // layouts into CMAP8 before finding the palette. Preserve the
+        // original image for the port's separate transparency mask.
+        var converted: ?mem.Image = null;
+        defer if (converted) |*im8| im8.deinit();
+        const target = if (grey) d.GREY8 else d.CMAP8;
+        if (im.chan != target) {
+            converted = try mem.Image.init(a, im.r, target);
+            try mem.memimagedraw(converted.?, im.r, im, im.r.min, null, d.ZP, .S);
         }
+        const indices = (converted orelse im).data;
+        var used: [256]bool = @splat(false);
+        for (indices) |index| used[index] = true;
         var map: [256]u8 = undefined;
         var palette: [256]u32 = @splat(0);
         var colors: usize = 0;
@@ -259,7 +264,12 @@ pub fn run(io: Io, a: Alloc, env: *const Env, name: Str, args: Args, encode: boo
             return 1;
         };
         defer im.deinit();
-        icons.appendAssumeCapacity(try Icon.init(a, im));
+        const icon = Icon.init(a, im) catch |err| {
+            if (err != error.InvalidDimensions) return err;
+            std.debug.print("{s}: can't unload {s}: unloadimage: buffer too small\n", .{ name, path });
+            return 1;
+        };
+        icons.appendAssumeCapacity(icon);
     }
     try write(icons.items, out);
     return 0;
