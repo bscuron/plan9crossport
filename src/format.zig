@@ -25,13 +25,13 @@ pub const Arg = union(enum) {
     }
 };
 
-fn next(args: *[]const Arg) !Arg {
+pub fn next(args: *[]const Arg) !Arg {
     if (args.len == 0) return error.MissingArgument;
     defer args.* = args.*[1..];
     return args.*[0];
 }
 
-const Spec = struct {
+pub const Spec = struct {
     field: utf.StringFormat = .{},
     verb: u8 = 0,
     rune: u21 = 0,
@@ -169,18 +169,73 @@ const Spec = struct {
     }
 };
 
-pub fn fmtprint(out: *Writer, format: Str, values: []const Arg) !void {
-    return render(out, format, values, null);
+/// Conversions are installed on a caller-owned registry so independent
+/// commands can give a verb different meanings. The original fmt table
+/// reserves 27 out of 128 slots for the built-in verbs and flags.
+pub const Registry = struct {
+    pub const Conversion = *const fn (*Writer, Spec, *[]const Arg) anyerror!void;
+    const Entry = struct { rune: u21, convert: ?Conversion };
+    entries: [128 - 27]Entry = undefined,
+    len: usize = 0,
+    errstr: ?Str = null,
+    doquote: ?quote.Predicate = null,
+
+    pub fn fmtinstall(reg: *Registry, rune: u21, convert: ?Conversion) !void {
+        if (rune == 0 or rune >= 65536) return error.InvalidVerb;
+        if (reg.len == reg.entries.len) return error.TableFull;
+        reg.entries[reg.len] = .{ .rune = rune, .convert = convert };
+        reg.len += 1;
+    }
+
+    fn find(reg: *const Registry, rune: u21) ?Entry {
+        var i = reg.len;
+        while (i != 0) {
+            i -= 1;
+            if (reg.entries[i].rune == rune) return reg.entries[i];
+        }
+        return null;
+    }
+
+    pub fn print(reg: *const Registry, out: *Writer, format: Str, args: []const Arg) !void {
+        try render(out, format, args, null, reg);
+    }
+
+    pub fn printRunes(reg: *const Registry, buf: []u32, format: Str, args: []const Arg) !usize {
+        return runesBounded(buf, format, args, reg);
+    }
+};
+
+fn badVerb(out: *Writer, rune: u21) !void {
+    try out.writeByte('%');
+    try utf.write(out, rune);
+    try out.writeByte('%');
 }
 
-fn render(out: *Writer, format: Str, values: []const Arg, runes: ?*RuneWriter) !void {
+pub fn fmtprint(out: *Writer, format: Str, values: []const Arg) !void {
+    return render(out, format, values, null, null);
+}
+
+fn render(out: *Writer, format: Str, values: []const Arg, runes: ?*RuneWriter, reg: ?*const Registry) !void {
     var args = values;
     var fmt = std.mem.sliceTo(format, 0);
     while (std.mem.cutScalar(u8, fmt, '%')) |parts| {
         try out.writeAll(parts[0]);
         fmt = parts[1];
         const s = try Spec.parse(&fmt, &args);
+        if (reg) |registry| {
+            if (registry.find(s.rune)) |entry| {
+                if (entry.convert) |convert| try convert(out, s, &args) else try badVerb(out, s.rune);
+                continue;
+            }
+            if (s.verb == 'r') {
+                if (registry.errstr) |reason| {
+                    try s.field.fmtstrcpy(out, reason);
+                    continue;
+                }
+            }
+        }
         const q = quote.Format{
+            .extra = if (reg) |registry| registry.doquote else null,
             .field = s.field,
             .sharp = s.sharp,
             .runes = runes != null,
@@ -245,11 +300,7 @@ fn render(out: *Writer, format: Str, values: []const Arg, runes: ?*RuneWriter) !
                 try out.writeAll(body);
                 if (f.left) try out.splatByteAll(' ', pad);
             },
-            else => {
-                try out.writeByte('%');
-                try utf.write(out, s.rune);
-                try out.writeByte('%');
-            },
+            else => try badVerb(out, s.rune),
         }
     }
     try out.writeAll(fmt);
@@ -365,9 +416,13 @@ const RuneWriter = struct {
 };
 
 pub fn runesnprint(buf: []u32, format: Str, args: []const Arg) !usize {
+    return runesBounded(buf, format, args, null);
+}
+
+fn runesBounded(buf: []u32, format: Str, args: []const Arg, reg: ?*const Registry) !usize {
     if (buf.len == 0) return error.ShortBuffer;
     var rw = RuneWriter{ .list = .initBuffer(buf[0 .. buf.len - 1]) };
-    render(&rw.out, format, args, &rw) catch |err| switch (err) {
+    render(&rw.out, format, args, &rw, reg) catch |err| switch (err) {
         error.WriteFailed => {},
         else => return err,
     };
@@ -386,7 +441,7 @@ pub const runevseprint = runeseprint;
 pub fn runesmprint(a: std.mem.Allocator, format: Str, args: []const Arg) ![:0]u32 {
     var rw = RuneWriter{ .list = .empty, .allocator = a };
     defer rw.list.deinit(a);
-    render(&rw.out, format, args, &rw) catch |err| switch (err) {
+    render(&rw.out, format, args, &rw, null) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
         else => return err,
     };
@@ -403,4 +458,30 @@ test "rune printers use rune widths and preserve embedded zero" {
     const end = (try runeseprint(&buf, "α🐈c", &.{})).?;
     try t.expect(end == buf[2..].ptr);
     try t.expectEqualSlices(u32, &.{ 'α', '🐈', 0 }, &buf);
+}
+
+test "local verb registration, precedence and null replacement" {
+    const t = std.testing;
+    const Custom = struct {
+        fn label(out: *Writer, s: Spec, args: *[]const Arg) !void {
+            const a = try next(args);
+            if (a != .str) return error.InvalidArgument;
+            try s.field.fmtstrcpy(out, a.str);
+        }
+    };
+    var reg = Registry{ .errstr = "missing", .doquote = quote.needsrcquote };
+    try reg.fmtinstall('λ', Custom.label);
+    try reg.fmtinstall('d', Custom.label);
+    var buf: [80]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    try reg.print(&out, "%4λ %d %.4r %q", &.{ .{ .str = "α" }, .{ .str = "x" }, .{ .str = "a*" } });
+    try t.expectEqualStrings("   α x miss 'a*'", out.buffered());
+    try reg.fmtinstall('d', null);
+    var runes: [10]u32 = undefined;
+    const n = try reg.printRunes(&runes, "%d%λ", &.{.{ .str = "γ" }});
+    try t.expectEqualSlices(u32, &.{ '%', 'd', '%', 'γ' }, runes[0..n]);
+    try t.expectError(error.InvalidVerb, reg.fmtinstall(0, null));
+    try t.expectError(error.InvalidVerb, reg.fmtinstall(65536, null));
+    while (reg.len < reg.entries.len) try reg.fmtinstall('x', null);
+    try t.expectError(error.TableFull, reg.fmtinstall('x', null));
 }

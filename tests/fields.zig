@@ -484,3 +484,37 @@ test "lib9 quoted fields in bounded byte and rune destinations" {
         }
     }
 }
+
+extern fn fmtstrcpy(*anyopaque, Cstr) c_int;
+test "lib9 last-installed custom conversion and Unicode verb" {
+    const Custom = struct {
+        fn first(f: *anyopaque) callconv(.c) c_int {
+            return fmtstrcpy(f, "first");
+        }
+        fn second(f: *anyopaque) callconv(.c) c_int {
+            return fmtstrcpy(f, "λabel");
+        }
+        fn firstZig(w: *std.Io.Writer, s: p9.format.Spec, _: *[]const p9.format.Arg) !void {
+            try s.field.fmtstrcpy(w, "first");
+        }
+        fn secondZig(w: *std.Io.Writer, s: p9.format.Spec, _: *[]const p9.format.Arg) !void {
+            try s.field.fmtstrcpy(w, "λabel");
+        }
+    };
+    var reg = p9.format.Registry{};
+    try t.expectEqual(0, fmtinstall('λ', Custom.first));
+    try reg.fmtinstall('λ', Custom.firstZig);
+    for (0..2) |pass| {
+        if (pass != 0) {
+            try t.expectEqual(0, fmtinstall('λ', Custom.second));
+            try reg.fmtinstall('λ', Custom.secondZig);
+        }
+        const fmt = "[%8.3λ|%-7λ]";
+        var want: [64]u8 = undefined;
+        var got: [64]u8 = undefined;
+        var out = std.Io.Writer.fixed(&got);
+        const n = snprint(&want, want.len, fmt);
+        try reg.print(&out, fmt, &.{});
+        try t.expectEqualStrings(want[0..@intCast(n)], out.buffered());
+    }
+}

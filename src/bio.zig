@@ -3,6 +3,7 @@ const std = @import("std");
 pub const buffer_size = 8192;
 
 const Io = std.Io;
+const fmt = @import("format.zig");
 pub const Whence = enum { start, current, end };
 
 fn target(file: Io.File, io: Io, pos: u64, delta: i64, base: Whence) !u64 {
@@ -227,6 +228,7 @@ pub const Writer = struct {
     committed: u64 = 0,
     active: bool = true,
     owned: bool = false,
+    formats: ?*const fmt.Registry = null,
 
     pub fn open(io: Io, dir: Io.Dir, path: []const u8) !Writer {
         return .{ .io = io, .file = try dir.createFile(io, path, .{}), .owned = true };
@@ -279,12 +281,12 @@ pub const Writer = struct {
     }
 
     /// Bprint and Bvprint take a typed argument slice in place of C varargs.
-    pub fn print(w: *Writer, format: []const u8, args: []const @import("format.zig").Arg) !usize {
+    pub fn print(w: *Writer, format: []const u8, args: []const fmt.Arg) !usize {
         if (!w.active) return error.Inactive;
         const start = w.offset().?;
         var adapter = FormatWriter{ .bio = w, .out = .{ .vtable = &.{ .drain = FormatWriter.drain }, .buffer = &w.buffer, .end = w.used } };
         defer w.used = adapter.out.end;
-        try @import("format.zig").fmtprint(&adapter.out, format, args);
+        if (w.formats) |reg| try reg.print(&adapter.out, format, args) else try fmt.fmtprint(&adapter.out, format, args);
         return @intCast(w.committed + adapter.out.end - start);
     }
     pub const vprint = print;
@@ -296,7 +298,7 @@ pub const Writer = struct {
         fn drain(out: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
             const adapter: *FormatWriter = @fieldParentPtr("out", out);
             const w = adapter.bio;
-            const written = @import("format.zig").fillRunes(out, data, splat);
+            const written = fmt.fillRunes(out, data, splat);
             w.used = out.end;
             w.flush() catch return error.WriteFailed;
             out.end = 0;
