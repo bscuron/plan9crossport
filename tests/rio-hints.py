@@ -67,7 +67,7 @@ int main(int argc, char **argv) {
 """
 
 def exercise(manager, kind=None):
-    with fixture["private_display"](Path(os.environ["PLAN9"])) as (s, env, cwd):
+    with fixture["private_display"](Path(os.environ["PLAN9"]), second=kind == "multinew") as (s, env, cwd):
         src = cwd / "hints.c"
         src.write_text(client)
         sp.run(["cc", "-I/usr/X11R6/include", str(src), "-L/usr/X11R6/lib", "-lX11",
@@ -107,6 +107,66 @@ def exercise(manager, kind=None):
             return geom, "IsViewable" in out
 
         try:
+            if kind == "multinew":
+                s.x.XRootWindow.restype = C.c_ulong
+                roots = [s.x.XRootWindow(s.display, i) for i in range(2)]
+                command = ('echo "$DISPLAY" >where; read kind dest <next; '
+                           'if test -n "$dest"; then export DISPLAY="$dest"; fi; '
+                           'exec ./probe "$kind" 0 0 >started')
+                rio = run(manager, "-term", command)
+                time.sleep(.8)
+                def warp(screen, x, y):
+                    s.x.XWarpPointer(s.display, 0, C.c_ulong(roots[screen]), 0, 0, 0, 0, x, y)
+                    s.x.XSync(s.display, 0)
+                    time.sleep(.15)
+                def launch(screen, name, redirect=False):
+                    dest = env["DISPLAY"] + ".0" if redirect else ""
+                    (cwd/"next").write_text(f"{name} {dest}\n")
+                    started = cwd/"started"
+                    started.unlink(missing_ok=True)
+                    warp(screen, 100, 420)
+                    s.button(3, True)
+                    s.button(3, False)
+                    for _ in range(30):
+                        if started.is_file() and started.stat().st_size:
+                            break
+                        time.sleep(.1)
+                    w = started.read_text().strip()
+                    time.sleep(.3)
+                    assert (cwd/"where").read_text().strip() == f"{env['DISPLAY']}.{screen}"
+                    return w
+                a = launch(1, "App")
+                b = launch(0, "App")
+                c = launch(1, "App")
+                for w, pos in [(a, 4), (b, 24), (c, 44)]:
+                    assert dimensions(w) == ([pos, pos, 240, 150], True), dimensions(w)
+
+                def sweep(screen, w):
+                    assert not dimensions(w)[1], dimensions(w)
+                    warp(screen, 125, 160)
+                    s.button(3, True)
+                    warp(screen, 580, 425)
+                    s.button(3, False)
+                    assert dimensions(w) == ([129, 164, 447, 257], True), dimensions(w)
+
+                # Only screen 1 is 800×600, so only screen 0 retains
+                # a left border for the following pull.
+                for screen, w in [(1, a), (0, b)]:
+                    s.x.XMoveResizeWindow(s.display, int(w, 0), 350, 100, 800, 600)
+                    s.x.XSync(s.display, 0)
+                    time.sleep(.3)
+                    warp(screen, 348, 250)
+                    s.button(1, True)
+                    warp(screen, 300, 250)
+                    s.button(1, False)
+                    expected = [350, 100, 800, 600] if screen else [304, 100, 846, 600]
+                    assert dimensions(w) == (expected, True), dimensions(w)
+                d = launch(1, "Term")
+                sweep(1, d)
+                # The command overrides the inherited screen on this launch.
+                e = launch(1, "Term", redirect=True)
+                sweep(0, e)
+                return
             if kind in ("App", "Term", "TinyTerm", "GridTerm"):
                 rio = run(manager, "-term", f"exec ./probe {kind} 245 150 >started")
                 time.sleep(.8)
@@ -341,5 +401,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
+    for kind in sys.argv[2:] or ("multinew", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)

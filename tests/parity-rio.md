@@ -257,6 +257,13 @@ hidden-window restoration passed on both managers.
   B but closing B leaves focus on the sink. Both managers match this
   sequence too. The fixture uses XWarpPointer because XTest motion
   alone failed to switch roots on this Xvfb build.
+* X11 New on multiple screens. Run `tests/rio-hints.py` with the
+  manager path and `multinew`. New on roots 1, 0, 1 placed unpositioned
+  clients at (4,4), (24,24), (44,44) in C. Zig previously restarted
+  the sequence on each root. Both managers now also wait for a sweep
+  on root 0 when a command launched on root 1 opens its terminal on
+  root 0. Both already set DISPLAY for the selected screen and treated
+  an 800×600 client as borderless only on the smaller 800×600 screen.
 * Windows multiple monitors. Run `sh tests/rio-wine-monitors.sh PREFIX`
   after installing windows-tests. The fixture runs Xephyr inside a
   private Xvfb. It verifies the actual Win32 rectangles of three test
