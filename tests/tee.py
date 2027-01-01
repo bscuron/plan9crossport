@@ -23,18 +23,19 @@ def closed_pipe(cmd, flags):
     return result.returncode, result.stderr, (root / "copy").read_bytes()
 
 
-def interrupted(cmd, sig):
-    with subprocess.Popen([*cmd, "-i"], cwd=root, stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+def interrupted(cmd, sig, action=signal.SIG_DFL):
+    with subprocess.Popen(cmd, cwd=root, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          preexec_fn=lambda: signal.signal(sig, action)) as proc:
         try:
-            # Wait until tee has installed its handlers and started copying.
+            # Wait until the command has installed its handlers and started copying.
             proc.stdin.write(b"a")
             proc.stdin.flush()
             assert select.select([proc.stdout], [], [], 5)[0]
             assert proc.stdout.read(1) == b"a"
             time.sleep(0.05)
             proc.send_signal(sig)
-            if sig == signal.SIGTSTP:
+            if sig in (signal.SIGTSTP, getattr(signal, "SIGIO", None)):
                 time.sleep(0.05)
                 stdout, stderr = proc.communicate(b"b", timeout=3)
             else:
@@ -56,9 +57,17 @@ with tempfile.TemporaryDirectory() as tmp:
         for cmd in commands[1:]:
             assert closed_pipe(cmd, flags) == expected, (cmd, flags)
     for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM, signal.SIGTSTP):
-        expected = interrupted(commands[0], sig)
+        expected = interrupted((*commands[0], "-i"), sig)
         for cmd in commands[1:]:
-            assert interrupted(cmd, sig) == expected, (cmd, sig)
+            assert interrupted((*cmd, "-i"), sig) == expected, (cmd, sig)
+    # SIGIO defaults vary by OS. Compare the response to the local C
+    # command for both default and explicitly ignored signal dispositions.
+    if hasattr(signal, "SIGIO"):
+        for action in (signal.SIG_DFL, signal.SIG_IGN):
+            for name in ("cat", "tee"):
+                expected = interrupted((reference.with_name(name),), signal.SIGIO, action)
+                for cmd in ((nine, name), (nine.with_name(name),)):
+                    assert interrupted(cmd, signal.SIGIO, action) == expected, (cmd, action)
     for cmd in commands:
         # A single seek for each open file description leaves both writes
         # at the original end. O_APPEND would append the same bytes twice.
