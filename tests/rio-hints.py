@@ -24,7 +24,7 @@ int main(int argc, char **argv) {
     XSetClassHint(d, w, &class);
     XSizeHints sz = {.flags=PSize, .width=240, .height=150, .x=x, .y=y};
     if (!strcmp(argv[1], "position") || !strcmp(argv[1], "PlacedTerm")) sz.flags |= USPosition;
-    if (!strcmp(argv[1], "icon") || !strcmp(argv[1], "IconTerm")) {
+    if (!strcmp(argv[1], "icon") || !strcmp(argv[1], "IconTerm") || !strcmp(argv[1], "HiddenTerm")) {
         if (!strcmp(argv[1], "IconTerm")) sz.flags |= PPosition;
         XWMHints wm = {.flags=StateHint, .initial_state=IconicState};
         XSetWMHints(d, w, &wm);
@@ -312,7 +312,7 @@ def exercise(manager, kind=None):
                 e = launch(1, "Term", redirect=True)
                 sweep(0, e)
                 return
-            if kind in ("App", "Term", "PlacedTerm", "IconTerm", "LineTerm", "TinyTerm", "GridTerm", "ChordTerm", "AbortTerm"):
+            if kind in ("App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "LineTerm", "TinyTerm", "GridTerm", "ChordTerm", "AbortTerm"):
                 rio = run(manager, "-term", f"exec ./probe {kind} 245 150 >started")
                 time.sleep(.8)
                 s.click(3, 600, 250)
@@ -323,6 +323,16 @@ def exercise(manager, kind=None):
                     time.sleep(.1)
                 w = started.read_text().strip()
                 time.sleep(.3)
+                if kind in ("Term", "HiddenTerm"):
+                    # manage reads initial_state once, before waiting for
+                    # the New sweep. Changes cannot reverse that decision.
+                    assert not dimensions(w)[1]
+                    if kind == "Term":
+                        hints = (C.c_ulong * 9)(2, 0, 3)
+                        s.x.XChangeProperty(s.display, int(w, 0), 35, 35, 32, 0, hints, 9)
+                    else:
+                        s.x.XDeleteProperty(s.display, int(w, 0), 35)
+                    s.x.XSync(s.display, 0)
                 if kind in ("ChordTerm", "AbortTerm"):
                     s.move(250, 150)
                     if kind == "ChordTerm":
@@ -376,6 +386,10 @@ def exercise(manager, kind=None):
                     s.x.XWithdrawWindow(s.display, int(w, 0), 0)
                     s.x.XSync(s.display, 0)
                     time.sleep(.3)
+                    # A new iconic hint on a withdrawn client is not
+                    # an initial state request on the next remap.
+                    hints = (C.c_ulong * 9)(2, 0, 3)
+                    s.x.XChangeProperty(s.display, int(w, 0), 35, 35, 32, 0, hints, 9)
                     s.x.XMapWindow(s.display, int(w, 0))
                     s.x.XSync(s.display, 0)
                     time.sleep(.3)
@@ -394,9 +408,16 @@ def exercise(manager, kind=None):
                         (x, y, width, height), _ = dimensions(w)
                         s.drag(1, x+width+2, y+height+2, -360, -218)
                         assert dimensions(w) == ([104, 204, 398, 251], True), dimensions(w)
+                    elif kind == "HiddenTerm":
+                        assert dimensions(w) == ([104, 204, 407, 267], False), dimensions(w)
                     elif kind == "Term":
-                        assert dimensions(w) == ([104, 204, 407, 267], True)
+                        assert dimensions(w) == ([104, 204, 407, 267], True), dimensions(w)
                         assert (cwd / "config").read_text().splitlines() == ["104 204 407 267 1 1"]
+                        # Updating WM_HINTS on a mapped client is also ignored.
+                        s.x.XChangeProperty(s.display, int(w, 0), 35, 35, 32, 0, hints, 9)
+                        s.x.XSync(s.display, 0)
+                        time.sleep(.2)
+                        assert dimensions(w)[1]
                     else:
                         assert sp.run(["xwininfo", "-id", w], env=env, capture_output=True).returncode
                 return
@@ -900,5 +921,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "LineTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "LineTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)
