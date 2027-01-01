@@ -247,10 +247,24 @@ pub fn p9seek(file: Io.File, offset: i64, whence: Whence) !i64 {
 
 /// lib9/pipe.c uses a stream socket pair. Both ends can read and write.
 pub fn p9pipe() ![2]Io.File {
-    if (!fdpass.supported) return error.Unsupported;
-    var fds: [2]posix.fd_t = undefined;
-    if (posix.errno(posix.system.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds)) != .SUCCESS)
-        return error.SocketPairFailed;
+    const fds = if (windows) blk: {
+        // The client opens relative to the server handle. No pipe name
+        // is published, and both ends use synchronous byte-stream I/O.
+        var threaded: Io.Threaded = .init_single_threaded;
+        defer threaded.deinit();
+        break :blk try threaded.windowsCreatePipe(.{
+            .server = .{ .mode = .{ .IO = .SYNCHRONOUS_NONALERT } },
+            .client = .{ .mode = .{ .IO = .SYNCHRONOUS_NONALERT } },
+            .inbound = true,
+            .outbound = true,
+        });
+    } else blk: {
+        if (!fdpass.supported) return error.Unsupported;
+        var pair: [2]posix.fd_t = undefined;
+        if (posix.errno(posix.system.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &pair)) != .SUCCESS)
+            return error.SocketPairFailed;
+        break :blk pair;
+    };
     var ends: [2]Io.File = undefined;
     for (&ends, fds) |*end, fd| end.* = .{ .handle = fd, .flags = .{ .nonblocking = false } };
     return ends;
@@ -1026,15 +1040,7 @@ test "two-way p9pipe passes a descriptor and targeted p9dup replaces the sender"
     try file.writeStreamingAll(t.io, "abcde");
     const ends = try p9pipe();
     defer for (ends) |end| end.close(t.io);
-    try ends[0].writeStreamingAll(t.io, "ab");
-    try ends[0].writeStreamingAll(t.io, "cd");
     var buf: [4]u8 = undefined;
-    try t.expectEqual(4, try readn(t.io, ends[1], &buf));
-    try t.expectEqualStrings("abcd", &buf);
-    try ends[1].writeStreamingAll(t.io, "z");
-    try t.expectEqual(1, try readn(t.io, ends[0], buf[0..1]));
-    try t.expectEqual('z', buf[0]);
-    try t.expectError(error.Unseekable, p9seek(ends[1], 0, .current));
     const copy = try p9dup(file, -1);
     defer copy.close(t.io);
     _ = try p9seek(file, 2, .start);
@@ -1048,4 +1054,38 @@ test "two-way p9pipe passes a descriptor and targeted p9dup replaces the sender"
     try t.expectEqual(ends[0].handle, replacement.handle);
     try t.expectEqual(5, try p9seek(replacement, 0, .current));
     try t.expectError(error.UnexpectedEof, recvfd(t.io, ends[1]));
+}
+
+test "p9pipe carries byte streams both ways and delivers EOF after the last duplicate closes" {
+    if (!windows and !fdpass.supported) return error.SkipZigTest;
+    const t = std.testing;
+    for (0..2) |i| {
+        const ends = try p9pipe();
+        const peer = ends[1 - i];
+        defer peer.close(t.io);
+        var buf: [4]u8 = undefined;
+        const copy = blk: {
+            const original = ends[i];
+            defer original.close(t.io);
+            try original.writeStreamingAll(t.io, "ab");
+            try original.writeStreamingAll(t.io, "cd");
+            try peer.writeStreamingAll(t.io, "z");
+            try t.expectEqual(4, try readn(t.io, peer, &buf));
+            try t.expectEqualStrings("abcd", &buf);
+            try t.expectEqual(1, try readn(t.io, original, buf[0..1]));
+            try t.expectEqual('z', buf[0]);
+            try t.expectError(error.Unseekable, p9seek(peer, 0, .current));
+            break :blk try p9dup(original, null);
+        };
+        {
+            defer copy.close(t.io);
+            try peer.writeStreamingAll(t.io, "ef");
+            try t.expectEqual(2, try readn(t.io, copy, buf[0..2]));
+            try t.expectEqualStrings("ef", buf[0..2]);
+            try copy.writeStreamingAll(t.io, "a\x00b");
+        }
+        try t.expectEqual(3, try readn(t.io, peer, &buf));
+        try t.expectEqualStrings("a\x00b", buf[0..3]);
+        try t.expectEqual(0, try readn(t.io, peer, &buf));
+    }
 }
