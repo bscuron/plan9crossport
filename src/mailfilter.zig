@@ -151,6 +151,124 @@ fn destination(a: Alloc, m: *const Envelope, args: []const [:0]const u8, header:
 }
 const calendar = @import("calendar.zig");
 
+const Equiv = struct {
+    hosts: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn load(a: Alloc, list: Str) !Equiv {
+        var equiv = Equiv{};
+        // skipequiv.c reads complete Brdline records, with commas and
+        // whitespace as delimiters and case-sensitive host comparisons.
+        var lines = std.mem.splitScalar(u8, list, '\n');
+        while (lines.next()) |line| {
+            if (lines.index == null or line.len >= 8192) break;
+            var words = std.mem.tokenizeAny(u8, line, " \t,");
+            while (words.next()) |word| try equiv.hosts.put(a, word, {});
+        }
+        return equiv;
+    }
+
+    fn addressField(name: Str) bool {
+        // The C lexer spells RETURN_PATH with an underscore.
+        if (std.ascii.eqlIgnoreCase(name, "return_path")) return true;
+        const key = if (std.ascii.startsWithIgnoreCase(name, "resent-")) name[7..] else name;
+        for ([_]Str{ "from", "sender", "reply-to", "to", "cc", "bcc" }) |field|
+            if (std.ascii.eqlIgnoreCase(key, field)) return true;
+        return false;
+    }
+
+    fn addresses(e: *const Equiv, value: Str, out: *Io.Writer) !void {
+        // Only strip leading bang paths in address nodes. Keep the original
+        // spelling and folding of phrases, comments, quotes and groups.
+        var copied: usize = 0;
+        var start: ?usize = null;
+        var angle = false;
+        var quoted = false;
+        var comment: usize = 0;
+        var escaped = false;
+        var space = false;
+        var phrase = false;
+        for (0..value.len + 1) |i| {
+            const c = if (i == value.len) ',' else value[i];
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            if (c == '\\') {
+                escaped = true;
+                continue;
+            }
+            if (comment > 0) {
+                if (c == '(') comment += 1;
+                if (c == ')') comment -= 1;
+                continue;
+            }
+            if (c == '"') quoted = !quoted;
+            if (quoted) continue;
+            if (c == '(') {
+                comment = 1;
+                continue;
+            }
+            if (c == '<' or (c == ':' and !angle)) {
+                angle = c == '<';
+            } else if (c == '>' or ((c == ',' or c == ';') and !angle)) {
+                if (start != null and !phrase) {
+                    var pos = start.?;
+                    while (std.mem.cutScalar(u8, value[pos..i], '!')) |pair| {
+                        if (!e.hosts.contains(pair[0])) break;
+                        pos += pair[0].len + 1;
+                    }
+                    if (pos != start.?) {
+                        try out.writeAll(value[copied..start.?]);
+                        copied = pos;
+                    }
+                }
+                angle = false;
+            } else {
+                if (std.ascii.isWhitespace(c)) {
+                    space = start != null;
+                } else {
+                    if (space) phrase = true;
+                    if (start == null) start = i;
+                }
+                continue;
+            }
+            start = null;
+            phrase = false;
+            space = false;
+        }
+        try out.writeAll(value[copied..]);
+    }
+
+    fn rewrite(e: *const Equiv, a: Alloc, raw: Str) !Str {
+        var out = Io.Writer.Allocating.init(a);
+        var rest = raw;
+        while (rest.len != 0) {
+            const end = std.mem.findScalar(u8, rest, '\n') orelse break;
+            const colon = std.mem.findScalar(u8, rest[0..end], ':') orelse break;
+            var n = end + 1;
+            while (n < rest.len and (rest[n] == ' ' or rest[n] == '\t')) {
+                n = (std.mem.findScalarPos(u8, rest, n, '\n') orelse break) + 1;
+            }
+            if (addressField(rest[0..colon])) {
+                try out.writer.writeAll(rest[0 .. colon + 1]);
+                try e.addresses(rest[colon + 1 .. n], &out.writer);
+            } else try out.writer.writeAll(rest[0..n]);
+            rest = rest[n..];
+        }
+        try out.writer.writeAll(rest);
+        return out.written();
+    }
+};
+
+fn rewriteEquivalentHosts(io: Io, a: Alloc, env: *const Env, raw: Str) !Str {
+    if (std.mem.findScalar(u8, raw, '!') == null) return raw;
+    const root = env.get("PLAN9") orelse try std.fs.path.resolve(a, &.{ try std.process.executableDirPathAlloc(io, a), ".." });
+    const path = try std.fs.path.join(a, &.{ root, "mail", "lib", "equivlist" });
+    const list = Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch return raw;
+    const equiv = try Equiv.load(a, list);
+    return equiv.rewrite(a, raw);
+}
+
 const Headers = struct {
     date: bool = false,
     from: bool = false,
@@ -257,7 +375,8 @@ pub fn filter(io: Io, gpa: Alloc, env: *const Env, user: Str, argv: []const [:0]
     var r = Io.File.stdin().readerStreaming(io, &buf);
     const bytes = try r.interface.allocRemaining(a, .unlimited);
     const upasname = env.get("upasname") orelse "";
-    const message = try Envelope.parse(a, bytes, if (upasname.len > 0) upasname else user);
+    var message = try Envelope.parse(a, bytes, if (upasname.len > 0) upasname else user);
+    message.raw = try rewriteEquivalentHosts(io, a, env, message.raw);
     const path = try destination(a, &message, args, header, body);
     var data = Io.Writer.Allocating.init(a);
     const now = Io.Timestamp.now(io, .real).toSeconds();
@@ -336,4 +455,26 @@ test "filter generates Date, MIME and From in m_print order" {
     const bulk = Envelope{ .sender = "/dev/null", .date = stamp, .raw = "Subject: test\n\nhi\n" };
     try writeHeaders(a, bulk, stamp, .{}, "", &w.writer);
     try std.testing.expectEqualStrings("From /dev/null Fri Jan  1 12:34:56 NST 2027\nDate: Fri, 1 Jan 2027 12:34:56 NST\nFrom: Postmaster\n", w.written());
+}
+
+test "filter strips equivalent host prefixes only in RFC address nodes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const equiv = try Equiv.load(a, "outer,inner\nlocal\tother\nskip");
+    const raw =
+        "From: outer!inner!user@example.invalid (outer!friend)\n" ++
+        "To: outer!label <local!bob>, outer!outside!inner!c, Outer!unknown,\n" ++
+        "     \"outer!you\" <inner!x@local>, skip!last\n" ++
+        "Resent-Cc: Friends: outer!bob, other!q;\n" ++
+        "Return-Path: <outer!test>\nReturn_Path: outer!test\n" ++
+        "Subject: outer!test\n\nFrom: outer!bob\n";
+    const expected =
+        "From: user@example.invalid (outer!friend)\n" ++
+        "To: outer!label <bob>, outside!inner!c, Outer!unknown,\n" ++
+        "     \"outer!you\" <x@local>, skip!last\n" ++
+        "Resent-Cc: Friends: bob, q;\n" ++
+        "Return-Path: <outer!test>\nReturn_Path: test\n" ++
+        "Subject: outer!test\n\nFrom: outer!bob\n";
+    try std.testing.expectEqualStrings(expected, try equiv.rewrite(a, raw));
 }
