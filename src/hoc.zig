@@ -173,6 +173,12 @@ const Parser = struct {
         return 0;
     }
 
+    // Include closing tokens and empty productions that shift after
+    // a nested expression or statement has reduced to one symbol.
+    fn checkStack(p: *const Parser, slots: usize) !void {
+        if (p.depth + slots > stack_limit) return error.ParserStack;
+    }
+
     fn call(p: *Parser, sym: Symbol) anyerror!*Node {
         const name = (try p.take()).text;
         try p.expect("(");
@@ -189,13 +195,13 @@ const Parser = struct {
             }
         }
         const call_slots: usize = if (sym == .read or sym == .intrinsic) 4 else 5;
-        if (p.depth + call_slots > stack_limit) return error.ParserStack;
+        try p.checkStack(call_slots);
         try p.expect(")");
         return p.node(.{ .kind = .call, .name = name, .children = args.items });
     }
 
     fn expression(p: *Parser, pending: usize, min: u8) anyerror!*Node {
-        if (p.depth + pending >= stack_limit) return error.ParserStack;
+        try p.checkStack(pending + 1);
         p.depth += pending;
         defer p.depth -= pending;
         const token = p.token;
@@ -210,6 +216,7 @@ const Parser = struct {
                 .function, .read, .intrinsic => |sym| lhs = try p.call(sym),
                 .variable => {
                     _ = try p.take();
+                    if (eq(p.token.text, "++") or eq(p.token.text, "--")) try p.checkStack(2);
                     if (try p.accept("++")) lhs = try p.node(.{ .kind = .postfix, .name = token.text, .value = 1 }) else if (try p.accept("--")) lhs = try p.node(.{ .kind = .postfix, .name = token.text, .value = -1 }) else lhs = try p.node(.{ .kind = .variable, .name = token.text });
                 },
             },
@@ -219,9 +226,10 @@ const Parser = struct {
                 if (eq(token.text, "(")) {
                     lhs = try p.node(.{ .kind = .group, .children = &.{try p.expression(1, 1)} });
                     // The closing token shifts before (expr) reduces.
-                    if (p.depth + 3 > stack_limit) return error.ParserStack;
+                    try p.checkStack(3);
                     try p.expect(")");
                 } else if (eq(token.text, "++") or eq(token.text, "--")) {
+                    try p.checkStack(2);
                     const variable = try p.node(.{ .kind = .variable, .name = try p.ident() });
                     lhs = try p.node(.{ .kind = .unary, .name = token.text, .children = &.{variable} });
                 } else if (eq(token.text, "-") or eq(token.text, "!")) {
@@ -233,7 +241,10 @@ const Parser = struct {
         while (p.token.kind == .operator) {
             const op = p.token.text;
             const level = precedence(op);
-            if (level < min) break;
+            // hoc.y shifts an assignment operator immediately after VAR,
+            // before reducing that variable to an expression. Thus 1+x=2
+            // means 1+(x=2), including in high-precedence operands.
+            if (level < min and !(level == 1 and lhs.kind == .variable)) break;
             _ = try p.take();
             if (level == 1 and lhs.kind != .variable) return error.Syntax;
             const rhs = try p.expression(2, if (level == 1 or level == 8) level else level + 1);
@@ -243,12 +254,13 @@ const Parser = struct {
     }
 
     fn statement(p: *Parser, pending: usize) anyerror!*Node {
-        if (p.depth + pending >= stack_limit) return error.ParserStack;
+        try p.checkStack(pending + 1);
         p.depth += pending;
         defer p.depth -= pending;
         var children: std.ArrayList(*Node) = .empty;
         const a = p.lexer.arena;
         if (try p.accept("{")) {
+            try p.checkStack(3); // opening brace, stmtlist, closing brace
             while (!try p.accept("}")) {
                 if (try p.accept("\n")) continue;
                 try children.append(a, try p.statement(2));
@@ -257,7 +269,9 @@ const Parser = struct {
         }
         if (try p.accept("print")) {
             while (true) {
-                const item = if (p.token.kind == .string) try p.node(.{ .kind = .string, .name = (try p.take()).text }) else try p.expression(if (children.items.len == 0) 1 else 3, 1);
+                const pending_print: usize = if (children.items.len == 0) 1 else 3;
+                if (p.token.kind == .string) try p.checkStack(pending_print + 1);
+                const item = if (p.token.kind == .string) try p.node(.{ .kind = .string, .name = (try p.take()).text }) else try p.expression(pending_print, 1);
                 try children.append(a, item);
                 if (!try p.accept(",")) break;
             }
@@ -276,7 +290,9 @@ const Parser = struct {
             try p.expect(";");
             const update = try p.expression(6, 1);
             try p.expect(")");
-            return p.node(.{ .kind = .for_loop, .children = &.{ start, condition, update, try p.statement(8) } });
+            const body = try p.statement(8);
+            try p.checkStack(10); // for header, stmt, end
+            return p.node(.{ .kind = .for_loop, .children = &.{ start, condition, update, body } });
         }
         const conditional = try p.accept("if");
         if (conditional or try p.accept("while")) {
@@ -284,7 +300,11 @@ const Parser = struct {
             try children.append(a, try p.expression(2, 1));
             try p.expect(")");
             try children.append(a, try p.statement(4));
-            if (conditional and try p.accept("else")) try children.append(a, try p.statement(7));
+            try p.checkStack(6); // if or while header, stmt, end
+            if (conditional and try p.accept("else")) {
+                try children.append(a, try p.statement(7));
+                try p.checkStack(9); // else, stmt, end
+            }
             return p.node(.{ .kind = if (conditional) .conditional else .loop, .children = children.items });
         }
         if (p.symbol() == .procedure) return p.call(.procedure);
@@ -300,7 +320,7 @@ const Parser = struct {
         if (!try p.accept(")")) {
             while (true) {
                 // formals is right-recursive, retaining each "VAR ,".
-                if (p.depth + 4 + 2 * params.items.len + 1 > stack_limit) return error.ParserStack;
+                try p.checkStack(4 + 2 * params.items.len + 1);
                 const param = try p.ident();
                 if (try seen.fetchPut(p.machine.gpa, param, params.items.len)) |previous| {
                     try shadowed.append(p.lexer.arena, previous.value);

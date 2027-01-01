@@ -59,6 +59,29 @@ for prefix, left, right, suffix, limit in (
         cases.append(prefix + left * n + "1" + right * n + suffix)
 
 
+# Empty blocks and control statements still push closing symbols,
+# including the empty "end" production following each branch.
+for left, right, body, limit in (
+    ("{", "}", "{ }", 73),
+    ("{", "}", "if(0) 1 else 2", 70),
+    ("while(0) ", "", "if(0) 1 else 2", 35),
+    ("if(1) 0 else ", "", "0", 21),
+    ("if(1) 0 else ", "", 'print "x"', 21),
+    ("if(1) 0 else ", "", "if(0) 1 else 2", 20),
+    ("!", "", "x=1", 146),
+    ("1^", "", "x=1", 73),
+    ("!", "", "++x", 147),
+    ("!", "", "x++", 147),
+):
+    for n in (limit - 1, limit):
+        cases.append("x=1\n" + left * n + body + right * n)
+
+
+for expr in ("!x=1", "1^x=1", "1+x=2", "-x=2", "1+x=2*3", "2*y+=3",
+             "3+x=y=4", "1+x=2+y=3", "(x)=3", "x++=3"):
+    cases.append("x=4\ny=4\n" + expr + "\nx\ny")
+
+
 for count in (72, 73):
     cases.append("func f(" + ",".join(f"x{i}" for i in range(count)) + ") return x0")
 
