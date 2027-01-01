@@ -177,7 +177,7 @@ pub const Machine = struct {
     out: *Io.Writer,
     stack: Stack = .empty,
     registers: [256]Stack = @splat(.empty),
-    input_base: i32 = 10,
+    input_base: ?Number = null,
     output_base: i32 = 10,
     scale: usize = 0,
     quit: usize = 0,
@@ -215,6 +215,7 @@ pub const Machine = struct {
     }
 
     pub fn deinit(m: *Machine) void {
+        if (m.input_base) |*base| base.deinit();
         m.clear(&m.stack);
         m.stack.deinit(m.gpa);
         for (&m.registers) |*r| {
@@ -244,9 +245,9 @@ pub const Machine = struct {
         defer m.release(&v);
         return v.clone(a);
     }
-    fn popInt(m: *Machine, a: Allocator) !i64 {
+    fn popInt(m: *Machine, a: Allocator) !Number {
         const n = try (try m.pop(a)).num(a);
-        return n.int(a);
+        return n.scaleInteger(a);
     }
     fn pair(m: *Machine, a: Allocator) ![2]Number {
         if (m.stack.items.len < 2) return error.Empty;
@@ -287,7 +288,8 @@ pub const Machine = struct {
             try s.append(a, b);
             in.source().toss(1);
         } else |err| if (err != error.EndOfStream) return err;
-        try m.push(.{ .number = try Number.parse(a, s.items, m.input_base) });
+        const radix = m.input_base orelse try Number.integer(a, 10);
+        try m.push(.{ .number = try Number.parseRadix(a, s.items, radix.mantissa) });
     }
 
     fn string(m: *Machine, a: Allocator, in: *const Input) !void {
@@ -322,9 +324,8 @@ pub const Machine = struct {
         var slot: u16 = undefined;
         if (cmd == ':' or cmd == ';') {
             const index = try m.popInt(a);
-            if (index < 0) return m.out.writeAll("neg index\n");
-            if (index >= 2048) return m.out.writeAll("index too big\n");
-            slot = @intCast(index);
+            if (!index.mantissa.isPositive()) return m.out.writeAll("neg index\n");
+            slot = index.mantissa.toInt(u11) catch return m.out.writeAll("index too big\n");
         }
         const key = try registerKey(in);
         const r = &m.registers[key];
@@ -573,20 +574,22 @@ pub const Machine = struct {
                 try m.push(.{ .number = try n.sqrt(a, m.scale) });
             },
             'z', 'X', 'Z' => try m.measure(a, cmd),
-            'k', 'o', 'i' => {
-                const n = m.popInt(a) catch |err| {
-                    if (cmd == 'k' and err == error.TargetTooSmall) return m.out.writeAll("scale too big\n");
-                    return err;
-                };
-                if (cmd == 'k') {
-                    if (n < 0 or n > 99) return m.out.writeAll("scale too big\n");
-                    m.scale = @intCast(n);
-                } else {
-                    const base = std.math.cast(i32, n) orelse return m.out.writeAll("invalid base or scale\n");
-                    if (cmd == 'i') m.input_base = base else m.output_base = base;
-                }
+            'i' => {
+                const radix = try (try m.popInt(a)).clone(m.gpa);
+                if (m.input_base) |*base| base.deinit();
+                m.input_base = radix;
             },
-            'I' => try m.integer(a, m.input_base),
+            'k' => {
+                const n = try m.popInt(a);
+                const scale = n.mantissa.toInt(u8) catch return m.out.writeAll("scale too big\n");
+                if (scale > 99) return m.out.writeAll("scale too big\n");
+                m.scale = scale;
+            },
+            'o' => {
+                const n = try m.popInt(a);
+                m.output_base = n.mantissa.toInt(i32) catch return m.out.writeAll("invalid base or scale\n");
+            },
+            'I' => try m.push(.{ .number = m.input_base orelse try Number.integer(a, 10) }),
             'O' => try m.integer(a, m.output_base),
             'K' => try m.integer(a, m.scale),
             'c' => m.clear(&m.stack),
@@ -865,4 +868,18 @@ test "dc strips exponent scales before underflow and keeps zero division blocks"
     try std.testing.expectEqualStrings("stack empty\n0\nstack empty\n.000000000034\nstack empty\n0\n" ++
         "exp not an integer\nempty stack\nexp not an integer\n3\n2\n0\n1\n" ++
         "divide by 0\n4\ndivide by 0\n2\nscale too big\n4\n", out.written());
+}
+
+test "dc uses arbitrary precision input radices and signed base-100 scale removal" {
+    const gpa = std.testing.allocator;
+    var in = Io.Reader.fixed("4294967296i Ip 12p 1.2p c Ai _4294967296i Ip 10p 1.2p c Ai " ++
+        "999999999999999999999999i Ip 11p c Ai _.01i Ip Ai _.02i Ip Ai _2.900i Ip Ai _2.999i Ip Ai _2.99i Ip Ai " ++
+        "999999999999999999999999;3p _999999999999999999999999;4p\n");
+    var out = Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var m = Machine{ .io = std.testing.io, .env = &std.process.Environ.Map.init(gpa), .gpa = gpa, .stdin = &in, .out = &out.writer };
+    defer m.deinit();
+    try m.execute(&in, null);
+    try std.testing.expectEqualStrings("4294967296\n4294967298\n1.0\n-4294967296\n-4294967296\n0.9\n" ++
+        "999999999999999999999999\n1000000000000000000000000\n0\n-1\n-2\n-3\n-3\nindex too big\n3\nneg index\n4\n", out.written());
 }

@@ -22,8 +22,11 @@ pub const Number = struct {
     }
 
     pub fn parse(a: Allocator, text: []const u8, base: i32) !Number {
+        return parseRadix(a, text, try Big.initSet(a, base));
+    }
+
+    pub fn parseRadix(a: Allocator, text: []const u8, radix: Big) !Number {
         var value = try Big.initSet(a, 0);
-        const radix = try Big.initSet(a, base);
         var scale: usize = 0;
         var fraction = false;
         for (text) |c| {
@@ -41,9 +44,10 @@ pub const Number = struct {
             try value.addScalar(&value, d);
         }
         if (text.len != 0 and text[0] == '_' and !value.eqlZero()) value.negate();
-        if (scale > 0 and base != 10) {
-            if (base == 0) return error.DivZero;
-            const denominator = try power(a, base, scale);
+        if (scale > 0 and radix.toConst().orderAgainstScalar(10) != .eq) {
+            if (radix.eqlZero()) return error.DivZero;
+            var denominator = try Big.init(a);
+            try denominator.pow(&radix, @intCast(scale));
             const numerator = try shift(a, value, scale);
             var rem = try Big.init(a);
             try value.divTrunc(&rem, &numerator, &denominator);
@@ -73,6 +77,23 @@ pub const Number = struct {
         const factor = try power(a, 10, n.scale - scale);
         try result.divTrunc(&rem, &n.mantissa, &factor);
         return result;
+    }
+
+    // scalint drops whole base-100 digits before dividing away an odd
+    // decimal place. Dropping a complement digit rounds toward negative
+    // infinity unless the entire block, including the sign, was skipped.
+    pub fn scaleInteger(n: Number, a: Allocator) !Number {
+        if (n.mantissa.isPositive() or n.scale < 2)
+            return .{ .mantissa = try n.rescale(a, 0) };
+        const places = n.scale - n.scale % 2;
+        const last_sign = try power(a, 10, places - 2);
+        if (n.mantissa.orderAbs(last_sign) != .gt) return integer(a, 0);
+        const factor = try power(a, 10, places);
+        var shifted = try Big.init(a);
+        var rem = try Big.init(a);
+        try shifted.divFloor(&rem, &n.mantissa, &factor);
+        const partial = Number{ .mantissa = shifted, .scale = n.scale % 2 };
+        return .{ .mantissa = try partial.rescale(a, 0) };
     }
 
     pub fn int(n: Number, a: Allocator) !i64 {
