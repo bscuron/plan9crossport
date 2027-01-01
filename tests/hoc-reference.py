@@ -47,6 +47,22 @@ cases = [
 ]
 
 
+# Test both sides of the yacc stack limit independently of the VM stacks.
+for prefix, left, right, suffix, limit in (
+    ("", "(", ")", "", 147), ("", "!", "", "", 148),
+    ("", "1^", "", "", 74), ("", "x=", "", "", 74),
+    ("", "sin(", ")", "", 74), ("", "{", "}", "", 74),
+    ("", "if(0) ", "", "", 37), ("print 1,", "(", ")", "", 144),
+    ("func f() return ", "(", ")", "", 140), ("if(", "(", ")", ") 1", 145),
+):
+    for n in (limit - 1, limit):
+        cases.append(prefix + left * n + "1" + right * n + suffix)
+
+
+for count in (72, 73):
+    cases.append("func f(" + ",".join(f"x{i}" for i in range(count)) + ") return x0")
+
+
 def run(exe, args, data):
     result = subprocess.run([exe, *args], cwd=cwd, text=True, input=data,
                             capture_output=True, timeout=5)
