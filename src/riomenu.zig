@@ -141,6 +141,9 @@ pub const Menu = struct {
         menu.selected = index;
         menu.drawn = false;
         try w.request(8, 0, &.{w.id}, "");
+        // C grabs the menu window, which inherits rio's desktop arrow.
+        // Our implicit grab can belong to the root or an inactive client.
+        try w.request(30, 0, &.{ w.id + 33, 0, 0x200c }, "");
     }
     pub fn expose(menu: *Menu) !void {
         if (menu.n == 0 or menu.draining) return;
