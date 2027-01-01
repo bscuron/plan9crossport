@@ -1915,6 +1915,12 @@ const Fid = struct {
         f.generation = w.doc.generation;
         h.changed = true;
     }
+    // QWwrsel uses textinsert's ordinary selection rules in the
+    // writing view too. Only clunk selects the finished output.
+    fn keepSelection(w: *Window, at: usize, len: usize) void {
+        if (w.dot.start == at + len) w.dot.start = at;
+        if (w.dot.end == at + len) w.dot.end = at;
+    }
     fn writeSelection(f: *Fid, h: *Host, w: *Window, input: Str) !void {
         // A cursor move doesn't redirect an open wrsel. An intervening
         // edit invalidates the byte offset and must not be overwritten.
@@ -1937,6 +1943,7 @@ const Fid = struct {
             w.join_next = f.marked;
             defer w.join_next = false;
             try w.replaceFrom(h, .{ .start = ins.at, .end = f.output.end }, bytes, 'F');
+            keepSelection(w, ins.at, bytes.len);
             f.output_runes = q;
             const start = advance(w.doc.body.items, 0, q.start);
             f.output = .{ .start = start, .end = advance(w.doc.body.items, start, q.end - q.start) };
@@ -1956,6 +1963,7 @@ const Fid = struct {
             try w.replaceFrom(h, at, bytes, 'F');
             f.marked = true;
         }
+        keepSelection(w, ins.at, bytes.len);
         f.generation = w.doc.generation;
         f.output.end += bytes.len;
         h.changed = true;
@@ -9364,6 +9372,39 @@ test "Acme rdsel snapshots, multi-frame wrsel and empty filter output" {
     _ = try s.dispatch(&.{ .kind = .Topen, .fid = 2, .mode = 1 }, h.io);
     _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 2 }, h.io);
     try t.expectEqualStrings("xz", w.doc.body.items);
+}
+
+test "Acme wrsel selects on clunk while Zerox rdsel snapshots survive shared edits" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("file");
+    try w.write(&h, .body, "abcλdef");
+    w.dot = .{ .start = 1, .end = 5 };
+    const peer = try h.zerox(w);
+    var s = Session{ .h = &h };
+    defer s.reset();
+    for ([_]*Window{ w, peer }, 1..) |view, i| {
+        const fid: u32 = @intCast(i);
+        try s.fids.put(h.a, fid, .{ .node = .{ .kind = .rdsel, .id = view.id } });
+        try t.expectEqual(.Ropen, (try s.dispatch(&.{ .kind = .Topen, .fid = fid, .mode = 0 }, h.io)).kind);
+    }
+    try s.fids.put(h.a, 3, .{ .node = .{ .kind = .wrsel, .id = w.id } });
+    try t.expectEqual(.Ropen, (try s.dispatch(&.{ .kind = .Topen, .fid = 3, .mode = 1 }, h.io)).kind);
+    try t.expectEqual(.Rwrite, (try s.dispatch(&.{ .kind = .Twrite, .fid = 3, .data = "Ω" }, h.io)).kind);
+    try t.expectEqual(Range{ .start = 1, .end = 1 }, w.dot);
+    try t.expectEqual(w.dot, peer.dot);
+    try w.write(&h, .addr, "#0,#2");
+    try w.control(&h, "dot=addr");
+    try t.expectEqual(.Rwrite, (try s.dispatch(&.{ .kind = .Twrite, .fid = 3, .data = "abc" }, h.io)).kind);
+    try t.expectEqualStrings("aΩ", w.doc.body.items[w.dot.start..w.dot.end]);
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 3 }, h.io);
+    try t.expectEqualStrings("Ωabc", w.doc.body.items[w.dot.start..w.dot.end]);
+    try t.expectEqual(Range{ .start = 1, .end = 1 }, peer.dot);
+    for ([_]u32{ 1, 2 }) |fid| {
+        const old = try s.dispatch(&.{ .kind = .Tread, .fid = fid, .count = 100 }, h.io);
+        try t.expectEqualStrings("bcλ", old.data);
+    }
 }
 
 test "Acme wrsel leading backspaces retain the original rune range across writes" {
