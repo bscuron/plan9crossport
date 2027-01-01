@@ -218,6 +218,7 @@ fn attachmentName(m: *const Message) !Str {
 const Save = struct {
     permanent: Alloc,
     source: Str,
+    box: Str,
     service: ?Str,
     env: *const Env,
 
@@ -225,7 +226,8 @@ const Save = struct {
         if (!@import("post9p.zig").validName(target) or std.mem.findAny(u8, target, "' \t\r\n") != null)
             return error.InvalidFilename;
         var session: client.Session = undefined;
-        const ctl = try session.nsopen(io, a, s.env, s.service.?, null, "mbox/ctl", 1);
+        const path = try std.fmt.allocPrint(a, "{s}/ctl", .{s.box});
+        const ctl = try session.nsopen(io, a, s.env, s.service.?, null, path, 1);
         defer session.close(io);
         defer ctl.close();
         const request = try std.fmt.allocPrint(a, "save {s} {d}", .{ target, id });
@@ -376,6 +378,7 @@ const Reader = struct {
     out: *Io.Writer,
     messages: []const Message,
     reverse: bool = false,
+    box: Str = "mbox",
     viewer: ?*Viewer = null,
     save: ?Save = null,
     stored: std.AutoHashMapUnmanaged(*const Message, void) = .empty,
@@ -471,7 +474,7 @@ const Reader = struct {
         const root = if (loc.depth == 0) loc.id else loc.parents[0];
         const number_on_disk = r.messages[root - 1].remote_id orelse if (r.reverse) r.messages.len - root + 1 else root;
         var path = Io.Writer.Allocating.init(r.a);
-        try path.writer.print("mbox/{d}", .{number_on_disk});
+        try path.writer.print("{s}/{d}", .{ r.box, number_on_disk });
         if (loc.depth != 0) {
             for (loc.parents[1..loc.depth]) |parent| try path.writer.print("/{d}", .{parent});
             try path.writer.print("/{d}", .{loc.id});
@@ -649,19 +652,29 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
         return 0;
     }
     if (rest.len != 0) return error.Usage;
+    // With an explicit service, -f names a mounted mailbox. Keep the
+    // standalone reader's local -f behavior when no service is supplied.
+    var box: Str = "mbox";
+    if (service != null and path != null and !single) {
+        box = path.?;
+        if (!@import("post9p.zig").validName(box) or std.mem.findAny(u8, box, "!\r\n\t") != null) return error.BadMailboxName;
+        path = null;
+    }
     if (path == null and service == null) {
         const local = try std.fs.path.join(a, &.{ env.get("HOME") orelse ".", "mail", "mbox" });
         if (Io.Dir.cwd().statFile(io, local, .{})) |_| path = local else |_| service = "mail";
     }
-    const messages = if (path) |file| try mailbox.mbox(a, try mail.load(io, a, env, file)) else try remote(io, a, env, user, service.?);
+    const messages = if (path) |file| try mailbox.mbox(a, try mail.load(io, a, env, file)) else try remoteBox(io, a, env, user, service.?, box);
     if (reverse) std.mem.reverse(Message, messages);
     var viewer = Viewer{ .io = io, .env = env };
     defer viewer.close();
     var reader = Reader{ .io = io, .a = a, .out = out, .viewer = &viewer, .reverse = reverse, .messages = messages, .cur = .{ .items = messages } };
+    reader.box = box;
     if (natural and path == null) reader.cur.natural = messages;
     reader.save = .{
         .permanent = a,
-        .source = path orelse try std.fs.path.join(a, &.{ env.get("HOME") orelse ".", "mail", "mbox" }),
+        .box = box,
+        .source = path orelse try std.fs.path.join(a, &.{ env.get("HOME") orelse ".", "mail", box }),
         .service = if (path == null) service else null,
         .env = env,
     };

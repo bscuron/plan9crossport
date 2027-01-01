@@ -91,6 +91,12 @@ grep -q '^hello$' "$tmp/related"
     printf '2 messages\n: !address\n: 3\n: 1\n: 1\n3\n: 3\n: One message.\n3.2: 2\n3.2: ' | cmp - "$tmp/natural"
     printf '2=\n3=\nq\n' | "$nine" upas/nedmail -rSupasfs >"$tmp/dense"
     printf '2 messages\n: 2\n: !address\n: ' | cmp - "$tmp/dense"
+    sed 's/One=20message/Archive=20message/' "$tmp/msg/stored" >"$tmp/msg/saved"
+    printf 'open saved archive' | "$nine" 9p write upasfs/ctl
+    printf '1.2p\n1s copy\nq\n' | "$nine" upas/nedmail -S upasfs -farchive >"$tmp/archive"
+    grep -q '^1 message$' "$tmp/archive"
+    grep -q 'Archive message.' "$tmp/archive"
+    cmp "$tmp/msg/saved" "$tmp/msg/copy"
 )
 mkdir "$tmp/save" "$tmp/save/out"
 printf 'From local Fri Dec 25 00:00:00 2026\nContent-Type: text/plain; name="sub/part.txt"\nContent-Transfer-Encoding: quoted-printable\n\nbody=21' >"$tmp/save/mbox"
