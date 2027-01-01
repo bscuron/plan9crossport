@@ -178,6 +178,8 @@ pub const Command = enum {
     src,
     seq,
     ascii,
+    pemdecode,
+    pemencode,
     unicode,
     unutf,
     strings,
