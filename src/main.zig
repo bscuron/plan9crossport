@@ -120,6 +120,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .readcons => return @import("console.zig").readcons(io, alloc, args, out),
         .adict => return @import("adict.zig").run(io, alloc, user, env, args),
         .dhcpleases => return @import("dhcpleases.zig").run(io, alloc, env.get("PLAN9"), env.get("timezone"), out),
+        .dnsquery => return @import("dnsquery.zig").run(io, alloc, user, namespace, env.get("DISPLAY"), args, out),
         .ndbquery, .ndbipquery => return @import("ndb.zig").run(io, alloc, env.get("PLAN9"), args, out, cmd == .ndbipquery),
         .ndbmkhash => return @import("ndb.zig").mkhashOutput(io, alloc, args, out),
         .ndbmkdb => return @import("ndb.zig").mkdb(io, alloc, out),
