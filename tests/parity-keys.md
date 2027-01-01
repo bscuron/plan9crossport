@@ -478,3 +478,27 @@ The reference and patched port produced the same tag contents.
 - Ctrl-W by itself already matched on punctuation and underscores.
   The mismatch was in retaining the selection anchor through motion
   and multiline edits. Word classification is unchanged.
+
+### Physical controls, Paste and autoindent
+
+Using XTest on a private Xvfb display, open a temporary file with
+`Paste` and `start` on separate lines. Type `xy` before `start`, press
+Escape and then type Ctrl-C, Ctrl-X, Ctrl-V, Ctrl-Z, Ctrl-Y, Ctrl-S,
+Ctrl-N, Ctrl-O, Ctrl-R, Ctrl-M and Ctrl-J. Both plan9port and the patched
+port insert bytes `03 18 16 1a 19 13 0e 0f 12 0d 0a`. Executing Paste
+inserts and selects `xy`. The clipboard already preserved that selection.
+Ctrl-M previously disappeared in the body and inserted LF in the file
+tag. It now inserts CR in both. The X11 driver ignores Ctrl-Space, so
+typing `x`, Ctrl-Space, `y` and Escape selects `xy`.
+
+Run Acme with `-a` on a file containing `Undo`, `Redo` and `  base` on
+separate lines. Append `xy`, Enter and `z` to the third line. In both
+editors a single Undo removes all of the insertion and Redo selects
+`xy\n  z`. The same grouping holds on a nonempty line without indentation.
+On an empty line, Enter commits the newline and Undo removes just `z`.
+Without `-a`, Undo removes only `z` in both cases.
+
+At the end of the named file tag, type Enter, three spaces, `one`,
+Enter and `second`. With autoindent enabled the second line of new
+text also starts with three spaces. With it disabled, `second` starts
+in column one.
