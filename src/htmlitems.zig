@@ -288,6 +288,46 @@ pub const Item = struct {
     };
 };
 
+pub const FRnoresize = 1 << 0;
+pub const FRnoscroll = 1 << 1;
+pub const FRhscroll = 1 << 2;
+pub const FRvscroll = 1 << 3;
+pub const FRhscrollauto = 1 << 4;
+pub const FRvscrollauto = 1 << 5;
+
+pub const Kidinfo = struct {
+    next: ?*Kidinfo = null,
+    isframeset: bool = false,
+    src: ?Str = null,
+    name: ?Str = null,
+    marginw: u32 = 6,
+    marginh: u32 = 6,
+    framebd: u32 = 1,
+    flags: u8 = FRhscrollauto | FRvscrollauto,
+    rows: []const Dimen = &.{},
+    cols: []const Dimen = &.{},
+    kidinfos: ?*Kidinfo = null,
+    nextframeset: ?*Kidinfo = null,
+
+    fn insert(parent: *Kidinfo, a: std.mem.Allocator) !*Kidinfo {
+        const child = try a.create(Kidinfo);
+        child.* = .{ .next = parent.kidinfos };
+        parent.kidinfos = child;
+        return child;
+    }
+
+    fn finish(parent: *Kidinfo, a: std.mem.Allocator) !void {
+        var remaining = parent.rows.len * parent.cols.len;
+        var kid = parent.kidinfos;
+        while (kid) |child| : (kid = child.next) remaining -|= 1;
+        while (remaining > 0) : (remaining -= 1) _ = try parent.insert(a);
+        reverseList(&parent.kidinfos);
+    }
+};
+
+pub const MediaType = enum(u8) { unknown = 8, html = 27, javascript = 28, plain = 29 };
+const standard_targets = [_]Str{ "_top", "_self", "_parent", "_blank" };
+
 /// Owns all strings and linked lists, including images shared by floating items.
 pub const Docinfo = struct {
     arena: std.heap.ArenaAllocator,
@@ -296,6 +336,14 @@ pub const Docinfo = struct {
     doctitle: ?Str = null,
     chset: html.Encoding,
     target: usize = 1,
+    targets: std.ArrayList(Str) = .empty,
+    mediatype: MediaType = .html,
+    scripttype: MediaType = .javascript,
+    hasscripts: bool = false,
+    refresh: ?Str = null,
+    kidinfo: ?*Kidinfo = null,
+    frameid: i32 = -1,
+    backgrounditem: ?*Iimage = null,
     text: u32 = 0,
     link: u32 = 0xcc,
     vlink: u32 = 0xcc,
@@ -308,6 +356,22 @@ pub const Docinfo = struct {
     forms: ?*Form = null,
     tables: ?*Table = null,
     background: Background = .{},
+
+    /// Named targets are interned for the lifetime of this document.
+    pub fn targetid(doc: *Docinfo, name: Str) !usize {
+        if (name.len == 0) return 1;
+        for (standard_targets, 0..) |key, i| if (std.mem.eql(u8, name, key)) return i;
+        for (doc.targets.items, standard_targets.len..) |key, i| if (std.mem.eql(u8, name, key)) return i;
+        const a = doc.arena.allocator();
+        try doc.targets.append(a, try a.dupe(u8, name));
+        return standard_targets.len + doc.targets.items.len - 1;
+    }
+
+    pub fn targetname(doc: *const Docinfo, id: usize) Str {
+        if (id < standard_targets.len) return standard_targets[id];
+        const i = id - standard_targets.len;
+        return if (i < doc.targets.items.len) doc.targets.items[i] else "?";
+    }
 
     pub fn deinit(doc: *Docinfo) void {
         doc.arena.deinit();
@@ -394,7 +458,8 @@ const Shared = struct {
     current_map: ?*Map = null,
     current_form: ?*Form = null,
     serial: usize = 0,
-    targets: std.ArrayList(Str) = .empty,
+    frameset: ?*Kidinfo = null,
+    unnamed_frames: usize = 0,
     table_count: usize = 0,
     table: ?*TableContext = null,
 };
@@ -415,6 +480,7 @@ const Builder = struct {
     list_counts: ListStack(i64) = .{},
     definitions: ListStack(bool) = .{},
     skip_white: bool = false,
+    skipping: bool = false,
     fonts: std.ArrayList(u8) = .empty,
     sizes: std.ArrayList(i64) = .empty,
     colors: std.ArrayList(u32) = .empty,
@@ -428,6 +494,7 @@ const Builder = struct {
     fn add(b: *Builder, data: Item.Data) !*Item {
         const item = try b.a.create(Item);
         item.* = .{ .anchorid = b.anchor, .state = b.state, .data = data };
+        if (b.skipping) return item;
         if (b.last) |prev| prev.next = item else b.first = item;
         b.last = item;
         b.state &= IFwrap | IFcjust | IFrjust | IFindentmask | IFhangmask;
@@ -730,11 +797,91 @@ const Builder = struct {
     }
 
     fn target(b: *Builder, tok: Token) !usize {
-        const value = try b.attr(tok, "target") orelse return b.doc.target;
-        for ([_]Str{ "_top", "_self", "_parent", "_blank" }, 0..) |name, i| if (std.mem.eql(u8, value, name)) return i;
-        for (b.shared.targets.items, 4..) |name, i| if (std.mem.eql(u8, value, name)) return i;
-        try b.shared.targets.append(b.a, value);
-        return b.shared.targets.items.len + 3;
+        if (tok.attribute("target") == null) return b.doc.target;
+        return b.doc.targetid(try b.attr(tok, "target") orelse "");
+    }
+
+    fn dimensions(b: *Builder, tok: Token, key: Str, default: []const Dimen) ![]const Dimen {
+        const value = try b.attr(tok, key) orelse return default;
+        var dims: [240]Dimen = undefined; // SMALLBUFSIZE in setdimarray
+        var count: usize = 0;
+        var coords = std.mem.tokenizeAny(u8, value, "," ++ white);
+        while (count < dims.len) : (count += 1) {
+            dims[count] = Dimen.parse(coords.next() orelse break);
+        }
+        if (count == 0) return default;
+        return b.a.dupe(Dimen, dims[0..count]);
+    }
+
+    fn frameset(b: *Builder, tok: Token) !void {
+        const parent = b.shared.frameset;
+        const set = try b.a.create(Kidinfo);
+        const full = &[_]Dimen{comptime Dimen.make(.percent, 100)};
+        set.* = .{
+            .isframeset = true,
+            .marginw = 0,
+            .marginh = 0,
+            .framebd = 0,
+            .flags = 0,
+            .nextframeset = parent,
+            .rows = try b.dimensions(tok, "rows", full),
+            .cols = try b.dimensions(tok, "cols", full),
+        };
+        if (parent) |outer| {
+            set.next = outer.kidinfos;
+            outer.kidinfos = set;
+        } else b.doc.kidinfo = set;
+        b.shared.frameset = set;
+    }
+
+    fn frameChild(b: *Builder, tok: Token) !void {
+        const set = b.shared.frameset orelse return;
+        const kid = try set.insert(b.a);
+        kid.src = try b.url(tok, "src");
+        kid.name = try b.attr(tok, "name");
+        if (kid.name == null) {
+            b.shared.unnamed_frames += 1;
+            kid.name = try std.fmt.allocPrint(b.a, "_fr{d}", .{b.shared.unnamed_frames});
+        }
+        kid.marginw = number(tok, "marginwidth", 0);
+        kid.marginh = number(tok, "marginheight", 0);
+        kid.framebd = number(tok, "frameborder", 1);
+        const scrolling = tok.attribute("scrolling") orelse "";
+        if (std.ascii.eqlIgnoreCase(scrolling, "yes")) kid.flags = FRhscroll | FRvscroll;
+        if (std.ascii.eqlIgnoreCase(scrolling, "no")) kid.flags = FRnoscroll;
+        if (flag(tok, "noresize") != 0) kid.flags |= FRnoresize;
+    }
+
+    fn meta(b: *Builder, tok: Token) !void {
+        const equiv = try b.attr(tok, "http-equiv") orelse return;
+        const eq = std.ascii.eqlIgnoreCase;
+        if (eq(equiv, "refresh")) {
+            b.doc.refresh = try b.attr(tok, "content");
+        } else if (eq(equiv, "content-script-type")) {
+            const content = try b.attr(tok, "content") orelse "";
+            b.doc.scripttype = if (eq(content, "javascript") or eq(content, "jscript1.1") or eq(content, "jscript")) .javascript else .unknown;
+        }
+    }
+
+    fn backgroundImage(b: *Builder, tok: Token) !void {
+        const src = try b.url(tok, "background") orelse return;
+        const image_item = try b.a.create(Iimage);
+        image_item.* = .{
+            .imsrc = src,
+            .altrep = null,
+            .alignment = .none,
+            .imwidth = 0,
+            .imheight = 0,
+            .hspace = 0,
+            .vspace = 0,
+            .border = 0,
+            .usemap = null,
+            .map = null,
+            .ismap = false,
+            .nextimage = b.doc.images,
+        };
+        b.doc.backgrounditem = image_item;
+        b.doc.images = image_item;
     }
 
     fn link(b: *Builder, name: ?Str, href: ?Str, frame: usize) !void {
@@ -761,19 +908,13 @@ const Builder = struct {
         const map = b.doc.maps orelse return;
         const shape = try b.attr(tok, "shape") orelse "";
         const eq = std.ascii.eqlIgnoreCase;
-        var dims: [240]Dimen = undefined; // SMALLBUFSIZE in setdimarray
-        var count: usize = 0;
-        var coords = std.mem.tokenizeAny(u8, try b.attr(tok, "coords") orelse "", "," ++ white);
-        while (count < dims.len) : (count += 1) {
-            dims[count] = Dimen.parse(coords.next() orelse break);
-        }
         const entry = try b.a.create(Area);
         entry.* = .{
             .next = map.areas,
             .shape = if (eq(shape, "circ") or eq(shape, "circle")) .circle else if (eq(shape, "poly") or eq(shape, "polygon")) .poly else .rect,
             .href = try b.url(tok, "href"),
             .target = try b.target(tok),
-            .coords = try b.a.dupe(Dimen, dims[0..count]),
+            .coords = try b.dimensions(tok, "coords", &.{}),
         };
         map.areas = entry;
     }
@@ -925,7 +1066,7 @@ const Builder = struct {
             .ismap = flag(tok, "ismap") != 0,
             .nextimage = b.doc.images,
         };
-        b.doc.images = img;
+        if (!b.skipping) b.doc.images = img;
         if (floating) {
             _ = try b.tagged(tok, .{ .float = img });
         } else {
@@ -1114,21 +1255,35 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
     var shared: Shared = .{};
     var b = Builder{ .doc = &doc, .a = a, .shared = &shared };
     var scan = html.Scanner{ .rest = data };
-    var skip: ?Str = null;
     while (scan.next()) |tok| {
         const open = tok.kind == .start;
-        if (skip) |tag| {
-            if (tok.kind == .end and tok.is(tag)) {
-                skip = null;
-            } else if (tok.kind == .text and std.ascii.eqlIgnoreCase(tag, "title")) {
-                doc.doctitle = try html.decode(a, std.mem.trim(u8, tok.text, white), encoding);
-            }
-            continue;
-        }
         if (tok.kind == .text) {
-            try b.text(tok.text);
-        } else if (tok.is("title") or tok.is("script") or tok.is("style")) {
-            if (open and !tok.self_closing) skip = tok.text;
+            if (!b.skipping) try b.text(tok.text);
+        } else if (open and tok.is("title")) {
+            doc.doctitle = try b.pcdata(&scan);
+        } else if (tok.is("script") or tok.is("style") or tok.is("noframes")) {
+            b.skipping = open and !tok.self_closing;
+        } else if (!open and tok.is("head")) {
+            b.skipping = false;
+        } else if (open and tok.is("meta")) {
+            if (!b.skipping) try b.meta(tok);
+        } else if (tok.is("frameset")) {
+            if (open) {
+                try b.frameset(tok);
+            } else if (shared.frameset) |set| {
+                try set.finish(a);
+                shared.frameset = set.nextframeset;
+                // The outer closing tag terminates parsing and suppresses
+                // even items preceding the frameset (build.c return_ans).
+                if (shared.frameset == null) return doc;
+            }
+        } else if (open and tok.is("frame")) {
+            try b.frameChild(tok);
+        } else if (tok.is("nobr")) {
+            if (open) {
+                b.skip_white = false;
+                b.state &= ~@as(u32, IFwrap);
+            } else b.state |= IFwrap;
         } else if (open and tok.is("base")) {
             doc.base = try b.url(tok, "href") orelse doc.base;
             doc.target = try b.target(tok);
@@ -1228,8 +1383,9 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             if (std.ascii.eqlIgnoreCase(clear, "all") or std.ascii.eqlIgnoreCase(clear, "left")) b.state |= IFcleft;
             if (std.ascii.eqlIgnoreCase(clear, "all") or std.ascii.eqlIgnoreCase(clear, "right")) b.state |= IFcright;
         } else if (open and tok.is("body")) {
+            b.skipping = false;
             doc.background.color = color(tok, "bgcolor", doc.background.color);
-            doc.background.image = try b.url(tok, "background");
+            try b.backgroundImage(tok);
             b.background = doc.background;
             doc.text = color(tok, "text", doc.text);
             doc.link = color(tok, "link", doc.link);
@@ -1534,4 +1690,57 @@ test "libhtml isindex prompt consumes attribute values before creating field" {
     try std.testing.expect(field.genattr.?.title == null);
     try std.testing.expect(field.genattr.?.events.?.script == null);
     try std.testing.expect(field.data.formfield.events == null);
+}
+
+test "libhtml nested framesets fill slots and terminate parsing at the outer close" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<title>A &amp; B</title>before<frameset rows='20%,*' cols='100 2*'>" ++
+        "<frame src=' a b ' scrolling=no noresize><frame src=c name=x scrolling=yes frameborder=0 marginwidth=3 marginheight=4>" ++
+        "<frameset cols='*,*'><frame src=y></frameset></frameset><title>ignored</title>after", "source", .utf8);
+    defer doc.deinit();
+    try t.expect(doc.items == null);
+    try t.expectEqualStrings("A & B", doc.doctitle.?);
+    const set = doc.kidinfo.?;
+    try t.expect(set.isframeset);
+    try t.expectEqual(0x40000014, set.rows[0].kindspec);
+    try t.expectEqual(0x60000002, set.cols[1].kindspec);
+    const first = set.kidinfos.?;
+    try t.expectEqualStrings("ab", first.src.?);
+    try t.expectEqualStrings("_fr1", first.name.?);
+    try t.expectEqual(FRnoscroll | FRnoresize, first.flags);
+    const second = first.next.?;
+    try t.expectEqual(FRhscroll | FRvscroll, second.flags);
+    try t.expectEqual(0, second.framebd);
+    try t.expectEqual(3, second.marginw);
+    try t.expectEqual(4, second.marginh);
+    const nested = second.next.?;
+    try t.expect(nested.nextframeset == set);
+    try t.expectEqualStrings("_fr2", nested.kidinfos.?.name.?);
+    try t.expectEqual(0x40000064, nested.rows[0].kindspec);
+    const dummy = nested.kidinfos.?.next.?;
+    try t.expect(dummy.name == null and dummy.src == null);
+    try t.expectEqual(6, dummy.marginw);
+    try t.expectEqual(6, dummy.marginh);
+    try t.expect(nested.next.?.next == null);
+}
+
+test "libhtml document metadata, background images and target names" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<base href=alt target=Panel><meta http-equiv=Refresh content='5; URL=next &amp; more'>" ++
+        "<meta http-equiv=content-script-type content=text/javascript><script>unused</script>" ++
+        "<body bgcolor=green background=' b g '><img src=x><a href=l target=panel>abc</a>", "source", .utf8);
+    defer doc.deinit();
+    try t.expectEqualStrings("5; URL=next & more", doc.refresh.?);
+    try t.expectEqual(.unknown, doc.scripttype);
+    try t.expect(!doc.hasscripts);
+    try t.expectEqual(-1, doc.frameid);
+    try t.expectEqual(0x8000, doc.background.color);
+    try t.expect(doc.background.image == null);
+    try t.expect(doc.images.?.nextimage == doc.backgrounditem);
+    try t.expectEqualStrings("bg", doc.backgrounditem.?.imsrc);
+    try t.expectEqualStrings("Panel", doc.targetname(doc.target));
+    try t.expectEqualStrings("panel", doc.targetname(doc.anchors.?.target));
+    try t.expectEqual(5, try doc.targetid("panel"));
+    try t.expectEqual(6, try doc.targetid("next"));
+    try t.expectEqualStrings("?", doc.targetname(7));
 }
