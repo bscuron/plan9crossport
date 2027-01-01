@@ -10,6 +10,7 @@ fn eq(a: Str, b: Str) bool {
 }
 
 pub fn main(init: std.process.Init) !u8 {
+    defer @import("bio.zig").flushAtExit();
     const alloc = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(alloc);
     var buf: [8192]u8 = undefined;

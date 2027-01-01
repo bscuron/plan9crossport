@@ -314,8 +314,105 @@ test "Brdstr joins refills, strips optional delimiters and counts binary bytes" 
     try t.expectEqual(0, b.line_len);
 }
 
-/// Use open for an owned file or initialize io and file to borrow one. Like Bwrite,
-/// writing exactly one buffer does not flush until a further byte arrives.
+// binit.c installs at most 20 writers, in the first available slot.
+// A Zig Writer can move, and both its storage and its Io may already
+// be gone at process exit. Retain only the file handle and a copy of
+// the pending bytes. Use a generation to distinguish reused slots.
+const Exit = struct {
+    const builtin = @import("builtin");
+    const alloc = std.heap.page_allocator;
+    const Slot = struct {
+        id: usize = 0,
+        file: Io.File = undefined,
+        pending: std.ArrayList(u8) = .empty,
+    };
+    var slots: [20]Slot = @splat(.{});
+    var serial: usize = 0;
+    var lock: std.atomic.Mutex = .unlocked;
+    var pid = std.atomic.Value(i32).init(-1);
+
+    extern "c" fn atexit(callback: *const fn () callconv(.c) void) c_int;
+    fn callback() callconv(.c) void {
+        flushAtExit();
+    }
+
+    fn acquire() void {
+        while (!lock.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    fn processId() i32 {
+        return switch (builtin.os.tag) {
+            .windows => 0,
+            .linux => std.os.linux.getpid(),
+            else => std.c.getpid(),
+        };
+    }
+
+    fn install(file: Io.File) usize {
+        acquire();
+        defer lock.unlock();
+        if (pid.load(.monotonic) == -1) {
+            if (builtin.link_libc) _ = atexit(callback);
+            pid.store(processId(), .release);
+        }
+        for (&slots) |*slot| {
+            if (slot.id != 0) continue;
+            serial +%= 1;
+            if (serial == 0) serial = 1;
+            slot.* = .{ .id = serial, .file = file };
+            return serial;
+        }
+        return 0;
+    }
+
+    fn update(id: usize, bytes: ?[]const u8) void {
+        if (id == 0) return;
+        acquire();
+        defer lock.unlock();
+        for (&slots) |*slot| {
+            if (slot.id != id) continue;
+            if (bytes) |data| {
+                // Buffered writes only append between flushes.
+                const n = slot.pending.items.len;
+                if (data.len <= n) {
+                    slot.pending.shrinkRetainingCapacity(data.len);
+                    return;
+                }
+                slot.pending.appendSlice(alloc, data[n..]) catch {
+                    slot.pending.clearRetainingCapacity();
+                };
+            } else {
+                slot.pending.deinit(alloc);
+                slot.* = .{};
+            }
+            return;
+        }
+    }
+};
+
+/// Flush remaining writers in registration order at process shutdown.
+/// The command dispatcher defers this for targets without libc atexit.
+/// Standalone programs without libc can do the same in main.
+pub fn flushAtExit() void {
+    // lib9 atexit handlers belong to the process that installed them.
+    const pid = Exit.pid.load(.acquire);
+    if (pid == -1 or pid != Exit.processId()) return;
+    Exit.acquire();
+    var saved = Exit.slots;
+    Exit.slots = @splat(.{});
+    Exit.lock.unlock();
+    const io = Io.Threaded.global_single_threaded.io();
+    for (&saved) |*slot| {
+        if (slot.id == 0) continue;
+        defer slot.pending.deinit(Exit.alloc);
+        if (slot.pending.items.len != 0)
+            _ = slot.file.writeStreaming(io, &.{}, &.{slot.pending.items}, 1) catch {};
+    }
+}
+
+/// Use open or fdopen for an owned file, init or inits to borrow one.
+/// Move a writer by value only if the source is no longer used. Like
+/// Bwrite, filling the buffer exactly leaves the bytes pending.
 pub const Writer = struct {
     io: std.Io,
     file: std.Io.File,
@@ -326,13 +423,21 @@ pub const Writer = struct {
     active: bool = true,
     owned: bool = false,
     formats: ?*const fmt.Registry = null,
+    exit_id: ?usize = null,
+
+    /// Borrow the file until term or process exit.
+    pub fn init(io: Io, file: Io.File) Writer {
+        return .{ .io = io, .file = file, .exit_id = Exit.install(file) };
+    }
 
     pub fn open(io: Io, dir: Io.Dir, path: []const u8) !Writer {
         return fdopen(io, try dir.createFile(io, path, .{}));
     }
 
     pub fn fdopen(io: Io, file: Io.File) Writer {
-        return .{ .io = io, .file = file, .owned = true };
+        var w = init(io, file);
+        w.owned = true;
+        return w;
     }
 
     pub fn fildes(w: *const Writer) Io.File.Handle {
@@ -342,14 +447,25 @@ pub const Writer = struct {
     /// Borrow both the file and the caller's Binits storage.
     pub fn inits(io: Io, file: Io.File, storage: []u8) !Writer {
         if (storage.len <= unget_size) return error.BufferTooSmall;
-        return .{ .io = io, .file = file, .external = storage[unget_size..] };
+        var w = init(io, file);
+        w.external = storage[unget_size..];
+        return w;
     }
 
     fn bytes(w: *Writer) []u8 {
         return w.external orelse &w.buffer;
     }
 
+    fn remember(w: *Writer) void {
+        if (!w.active or w.used == 0) return;
+        // Legacy struct literals first register when they buffer data.
+        if (w.exit_id == null) w.exit_id = Exit.install(w.file);
+        Exit.update(w.exit_id.?, w.bytes()[0..w.used]);
+    }
+
     pub fn term(w: *Writer) !void {
+        if (w.exit_id) |id| Exit.update(id, null);
+        w.exit_id = null;
         defer {
             if (w.owned) w.file.close(w.io);
             w.* = undefined;
@@ -376,6 +492,7 @@ pub const Writer = struct {
     pub fn flush(w: *Writer) !void {
         if (!w.active) return error.Inactive;
         if (w.used == 0) return;
+        if (w.exit_id) |id| Exit.update(id, "");
         errdefer w.active = false;
         const n = try w.file.writeStreaming(w.io, &.{}, &.{w.bytes()[0..w.used]}, 1);
         if (n != w.used) return error.ShortWrite;
@@ -385,6 +502,7 @@ pub const Writer = struct {
 
     pub fn write(w: *Writer, data: []const u8) !void {
         if (!w.active) return error.Inactive;
+        defer w.remember();
         const buf = w.bytes();
         var remaining = data;
         while (remaining.len > 0) {
@@ -401,7 +519,10 @@ pub const Writer = struct {
         if (!w.active) return error.Inactive;
         const start = w.offset().?;
         var adapter = FormatWriter{ .bio = w, .out = .{ .vtable = &.{ .drain = FormatWriter.drain }, .buffer = w.bytes(), .end = w.used } };
-        defer w.used = adapter.out.end;
+        defer {
+            w.used = adapter.out.end;
+            w.remember();
+        }
         if (w.formats) |reg| try reg.print(&adapter.out, format, args) else try fmt.fmtprint(&adapter.out, format, args);
         return @intCast(w.committed + adapter.out.end - start);
     }
@@ -450,7 +571,8 @@ test "Bwrite flush boundary and Bputrune across buffers" {
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(t.io, "bytes", .{ .read = true });
     defer file.close(t.io);
-    var w = Writer{ .io = t.io, .file = file };
+    var w = Writer.init(t.io, file);
+    defer w.term() catch unreachable;
     const full: [buffer_size]u8 = @splat('x');
     try w.write(&full);
     try t.expectEqual(buffer_size, w.buffered());
@@ -533,7 +655,8 @@ test "Bprint returns formatted bytes and flushes before an incomplete rune" {
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(t.io, "output", .{ .read = true });
     defer file.close(t.io);
-    var w = Writer{ .io = t.io, .file = file };
+    var w = Writer.init(t.io, file);
+    defer w.term() catch unreachable;
     const fill: [buffer_size - 1]u8 = @splat('x');
     try w.write(&fill);
     try t.expectEqual(7, try w.print("%s:%04d", &.{ .{ .str = "λ" }, .{ .int = 42 } }));
