@@ -228,6 +228,29 @@ pub fn attachRoot(pool: anytype, request: ?*RequestPool(@TypeOf(pool.*).Fid).Ent
     return .{ .kind = .Rattach, .qid = root };
 }
 
+/// lib9p walkandclone for synthetic fids. The caller allocates the
+/// destination and rolls it back after an error or a partial walk.
+/// Pass the source path by value and a pointer to the destination path.
+/// Optional clone and required walk1 return null or a protocol error.
+pub fn walkAndClone(t: *const Msg, source: anytype, dest: *@TypeOf(source), context: anytype, comptime hooks: anytype) !Msg {
+    if (t.fid == t.newfid and t.nwalk > 1)
+        return .{ .kind = .Rerror, .ename = "lib9p: unused documented feature not implemented" };
+    dest.* = source;
+    if (t.fid != t.newfid and @hasField(@TypeOf(hooks), "clone")) {
+        if (try hooks.clone(context, source, dest)) |reason| return .{ .kind = .Rerror, .ename = reason };
+    }
+    var reply = Msg{ .kind = .Rwalk };
+    for (t.names[0..t.nwalk]) |component| {
+        if (try hooks.walk1(context, dest, component)) |reason| {
+            if (reply.nwalk == 0) return .{ .kind = .Rerror, .ename = reason };
+            break;
+        }
+        reply.qids[reply.nwalk] = hooks.qid(dest.*);
+        reply.nwalk += 1;
+    }
+    return reply;
+}
+
 /// Response side of a lib9p server with outstanding requests. Call begin
 /// in wire order. Handlers may respond concurrently. The caller owns any
 /// input data it needs beyond begin, which retains only the kind and tag.
