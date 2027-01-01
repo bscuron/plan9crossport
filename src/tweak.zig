@@ -105,7 +105,11 @@ const Document = struct {
     fn write(doc: Document, out: *Io.Writer) !void {
         try mem.writememimage(doc.image, out);
         if (doc.metrics) |m| {
-            try out.print("{d:>11} {d:>11} {d:>11} ", .{ m.n(), m.height, m.ascent });
+            try out.print("{d:>11} ", .{m.n()});
+            for ([_]i32{ m.height, m.ascent }) |value| {
+                var buf: [11]u8 = undefined;
+                try out.print("{s:>11} ", .{try std.fmt.bufPrint(&buf, "{d}", .{value})});
+            }
             try out.writeAll(std.mem.sliceAsBytes(m.info));
         }
     }
@@ -237,9 +241,625 @@ test "tweak changes a physical glyph width without changing advances or adjacent
     var out: Io.Writer.Allocating = .init(t.allocator);
     defer out.deinit();
     try doc.write(&out.writer);
+    const header = out.written().len - doc.metrics.?.info.len * 6 - 36;
+    try t.expectEqualStrings("         69          15          13 ", out.written()[header..][0..36]);
     const sf = try @import("font.zig").Subfont.load(t.allocator, out.written());
     var image = sf.bits;
     defer image.deinit();
     try t.expectEqualSlices(u8, doc.image.data, image.data);
     try t.expectEqualSlices(u8, std.mem.sliceAsBytes(doc.metrics.?.info), sf.table);
+}
+
+fn fill(screen: mem.Image, area: R, color: u32) void {
+    var r = area;
+    if (!d.rectclip(&r, screen.r)) return;
+    var y = r.min.y;
+    while (y < r.max.y) : (y += 1) {
+        var x = r.min.x;
+        while (x < r.max.x) : (x += 1) screen.put(d.Pt(x, y), color);
+    }
+}
+
+fn line(screen: mem.Image, font: *Font, y: i32, text: Str) !void {
+    if (y < 0 or y >= screen.r.max.y) return;
+    fill(screen, d.Rect(1, y, screen.r.max.x - 1, y + font.height), d.cmap2rgb(0xdd));
+    var x: i32 = 2;
+    var rest = text;
+    while (utf.decode(rest)) |r| {
+        if (x >= screen.r.max.x) break;
+        rest = rest[r.width..];
+        const g = try font.glyph(r.value) orelse continue;
+        g.render(screen, d.Pt(x, y), screen.r, 0xff);
+        x += g.advance;
+    }
+}
+
+const View = struct {
+    doc: *Document,
+    index: ?usize = null,
+    region: ?R = null,
+    mag: i32 = 1,
+    top: i32 = 0,
+    labels: i32 = 0,
+    end: i32 = 0,
+    columns: i32 = 1,
+
+    fn root(v: View) bool {
+        return v.index == null and v.region == null;
+    }
+
+    fn rect(v: View) R {
+        if (v.index) |i| return v.doc.rect(i);
+        return v.region orelse v.doc.image.r;
+    }
+
+    fn point(v: View, p: P) ?P {
+        if (p.y <= v.top or p.y >= v.labels - 1 or p.x < 2) return null;
+        const r = v.rect();
+        const row = d.Dy(r) *| v.mag +| 1;
+        const y = p.y - v.top - 1;
+        const x = @divTrunc(p.x - 2, v.mag);
+        if (x >= v.columns or @mod(y, row) == row - 1) return null;
+        const dx = @divTrunc(y, row) * v.columns + x;
+        if (dx >= d.Dx(r)) return null;
+        return d.Pt(r.min.x + dx, r.min.y + @divTrunc(@mod(y, row), v.mag));
+    }
+
+    fn label(v: View, buf: []u8, second: bool) !Str {
+        const r = v.rect();
+        if (!second) {
+            var suffix: [24]u8 = undefined;
+            const zoom = if (v.root()) "" else try std.fmt.bufPrint(&suffix, "mag: {d} ", .{v.mag});
+            return std.fmt.bufPrint(buf, "depth:{d} r:{d} {d}  {d} {d} {s} file: {s}", .{ v.doc.image.depth, r.min.x, r.min.y, r.max.x, r.max.y, zoom, v.doc.name });
+        }
+        const m = v.doc.metrics.?;
+        if (v.index) |i| {
+            const c = m.info[i];
+            const rune = m.offset +% @as(u32, @intCast(i));
+            var bytes: [4]u8 = undefined;
+            const n = utf.runetochar(&bytes, rune);
+            return std.fmt.bufPrint(buf, "c(hex): {x} c(char): {s} x: {d} top: {d} bottom: {d} left: {d} width: {d} iwidth: {d}", .{ rune, bytes[0..n], c.start(), c.top, c.bottom, c.left, c.width, d.Dx(r) });
+        }
+        return std.fmt.bufPrint(buf, "offset(hex): {x} n:{d}  height:{d}  ascent:{d}", .{ m.offset, m.n(), m.height, m.ascent });
+    }
+
+    fn draw(v: *View, screen: mem.Image, font: *Font, top: i32) !void {
+        v.top = top;
+        v.columns = @max(1, @divTrunc(d.Dx(screen.r) - 4, v.mag));
+        const r = v.rect();
+        const h = d.Dy(r) *| v.mag;
+        const rows = 1 +| @divTrunc(d.Dx(r), v.columns);
+        v.labels = top +| 2 +| rows *| (h +| 1);
+        v.end = v.labels +| 1 +| font.height * if (v.doc.metrics == null) @as(i32, 1) else 2;
+        var row: i32 = 0;
+        var y = top;
+        while (row < rows and y < screen.r.max.y) : (row += 1) {
+            const start = r.min.x + row * v.columns;
+            const cols = @min(r.max.x - start, v.columns);
+            const end = 2 + cols * v.mag;
+            fill(screen, d.Rect(1, y, 3 + @min(d.Dx(r), v.columns) * v.mag, y + 1), 0);
+            y += 1;
+            if (row == 0) fill(screen, d.Rect(1, y, 2, y +| h +| 1), 0);
+            if (row == rows - 1) {
+                fill(screen, d.Rect(end, y, end + 1, y +| h +| 1), 0);
+                fill(screen, d.Rect(1, y +| h, end, y +| h +| 1), 0);
+            }
+            var sy = y;
+            var py = r.min.y;
+            while (py < r.max.y and sy < screen.r.max.y) : (py += 1) {
+                var x: i32 = 0;
+                while (x < cols) : (x += 1) {
+                    const p = d.Pt(start + x, py);
+                    const im = v.doc.image;
+                    const rgb = if (v.mag == 1 or im.chan == d.GREY8) im.rgba(p) >> 8 else d.cmap2rgb(@intCast(im.pixel(p) * (255 / @as(u32, (@as(u32, 1) << @intCast(im.depth)) - 1))));
+                    const sx = 2 + x * v.mag;
+                    fill(screen, d.Rect(sx, sy, sx + v.mag, sy + v.mag), rgb);
+                }
+                sy += v.mag;
+            }
+            y +|= h;
+        }
+        var buf: [Io.Dir.max_path_bytes + 256]u8 = undefined;
+        try line(screen, font, v.labels, try v.label(&buf, false));
+        if (v.doc.metrics != null) try line(screen, font, v.labels +| font.height, try v.label(&buf, true));
+    }
+};
+
+const Menu = @import("viewmenu.zig").Menu;
+const items = [_]Str{ "open", "read", "write", "copy", "char", "pixels", "close", "exit" };
+const Action = enum { open, read, write, copy, char, pixels, close, exit };
+const Field = enum { mag, but1, but2, @"invert-on-copy", file, depth, r, @"offset(hex)", n, height, ascent, left, width, iwidth, open, char };
+
+fn hitField(font: *Font, text: Str, x: i32) !?Field {
+    var tag: ?Field = null;
+    var i: usize = 0;
+    while (i < text.len) {
+        const j = std.mem.findScalarPos(u8, text, i, ' ') orelse text.len;
+        if (tag == .file) return .file;
+        if (std.mem.findScalar(u8, text[i..j], ':')) |end| tag = std.meta.stringToEnum(Field, text[i..][0..end]);
+        if (2 + try font.stringWidth(text[0..@min(text.len, j + 1)]) >= x) return tag;
+        i = j + 1;
+    }
+    return null;
+}
+
+const Prompt = struct { field: Field, index: ?usize };
+const Editor = struct {
+    io: Io,
+    a: Alloc,
+    views: std.ArrayList(View) = .empty,
+    mag: i32 = 4,
+    buttons: [2]u8 = .{ 0, 255 },
+    invert: bool = false,
+    menu: ?Menu = null,
+    action: ?Action = null,
+    prompt: ?Prompt = null,
+    input: [1024]u8 = undefined,
+    len: usize = 0,
+    message: [1024]u8 = undefined,
+    message_len: usize = 0,
+    message_visible: bool = false,
+    previous: u32 = 0,
+    painting: ?usize = null,
+    paint_value: u8 = 0,
+    sweep: ?struct { index: usize, start: P, copy: bool } = null,
+    source: ?struct { doc: *Document, r: R } = null,
+
+    fn deinit(e: *Editor) void {
+        for (e.views.items) |v| if (v.root()) {
+            v.doc.deinit();
+            e.a.destroy(v.doc);
+        };
+        e.views.deinit(e.a);
+    }
+    fn say(e: *Editor, comptime format: Str, args: anytype) void {
+        e.message_visible = true;
+        e.message_len = if (std.fmt.bufPrint(&e.message, format, args)) |msg| msg.len else |_| 0;
+    }
+    fn open(e: *Editor, path: Str) !void {
+        const doc = try e.a.create(Document);
+        errdefer e.a.destroy(doc);
+        doc.* = try Document.open(e.io, e.a, path);
+        errdefer doc.deinit();
+        try e.views.append(e.a, .{ .doc = doc });
+    }
+    fn children(e: *Editor, doc: *Document) void {
+        var i = e.views.items.len;
+        while (i > 0) {
+            i -= 1;
+            const v = e.views.items[i];
+            if (v.doc == doc and !v.root()) _ = e.views.orderedRemove(i);
+        }
+    }
+    fn controls(e: *Editor, buf: []u8) !Str {
+        return std.fmt.bufPrint(buf, "mag: {d}  but1: {d}  but2: {d}  invert-on-copy: {s}", .{ e.mag, e.buttons[0], e.buttons[1], if (e.invert) "y" else "n" });
+    }
+    fn draw(e: *Editor, screen: mem.Image, font: *Font) !void {
+        screen.fill(0xffffffff);
+        var buf: [1280]u8 = undefined;
+        try line(screen, font, 1, try e.controls(&buf));
+        var y = font.height + 2;
+        for (e.views.items) |*view| {
+            try view.draw(screen, font, y);
+            y = view.end;
+        }
+        const bottom = screen.r.max.y - font.height - 1;
+        fill(screen, d.Rect(1, bottom - 1, screen.r.max.x, bottom), 0);
+        const msg = if (e.prompt) |p| try std.fmt.bufPrint(&buf, "{s}: {s}", .{ switch (p.field) {
+            .open => "file",
+            .char => "char (hex or character or hex-hex)",
+            else => @tagName(p.field),
+        }, e.input[0..e.len] }) else e.message[0..e.message_len];
+        fill(screen, d.Rect(1, bottom, screen.r.max.x, screen.r.max.y), 0xffffff);
+        if (e.message_visible or e.prompt != null) try line(screen, font, bottom, msg);
+        if (e.menu) |m| try m.draw(screen, font, 0);
+    }
+
+    fn ask(e: *Editor, field: Field, index: ?usize) void {
+        e.message_visible = true;
+        e.prompt = .{ .field = field, .index = index };
+        e.len = 0;
+        e.message_len = 0;
+    }
+    fn key(e: *Editor, k: u32) !void {
+        const prompt = e.prompt orelse return;
+        switch (k) {
+            '\n', '\r' => {
+                e.prompt = null;
+                if (e.len != 0) try e.edit(prompt, e.input[0..e.len]);
+            },
+            0x15 => e.len = 0,
+            8 => e.len -|= 1,
+            else => {
+                if (e.len + 4 <= e.input.len) e.len += utf.runetochar(e.input[e.len..][0..4], k);
+            },
+        }
+    }
+    fn edit(e: *Editor, p: Prompt, text: Str) !void {
+        const f = p.field;
+        const v = if (p.index) |i| &e.views.items[i] else null;
+        switch (f) {
+            .open => return e.open(text),
+            .mag => {
+                const n = try std.fmt.parseInt(u8, text, 10);
+                if (n == 0 or n > 20) return error.InvalidMagnification;
+                if (v) |view| view.mag = n else e.mag = n;
+                return;
+            },
+            .but1, .but2 => {
+                e.buttons[@intFromBool(f == .but2)] = try std.fmt.parseInt(u8, text, 10);
+                return;
+            },
+            .@"invert-on-copy" => {
+                e.invert = switch (text[0]) {
+                    'y', '1' => true,
+                    'n', '0' => false,
+                    else => return error.InvalidValue,
+                };
+                return;
+            },
+            else => {},
+        }
+        const view = v.?;
+        const doc = view.doc;
+        switch (f) {
+            .file => {
+                for (text) |b| if (b <= ' ') return error.InvalidName;
+                if (std.mem.eql(u8, text, doc.name)) return;
+                const path = try e.a.dupe(u8, text);
+                e.a.free(doc.name);
+                doc.name = path;
+                doc.modified = true;
+                return;
+            },
+            .depth => {
+                const depth = try std.fmt.parseInt(u8, text, 10);
+                if (depth == doc.image.depth) return;
+                return doc.reshape(doc.image.r, switch (depth) {
+                    1 => d.GREY1,
+                    2 => d.GREY2,
+                    4 => d.GREY4,
+                    8 => d.CMAP8,
+                    else => return error.InvalidDepth,
+                });
+            },
+            .r => {
+                if (doc.metrics != null) return error.SubfontRectangle;
+                var it = std.mem.tokenizeScalar(u8, text, ' ');
+                var b: [4]i32 = undefined;
+                for (&b) |*x| x.* = try std.fmt.parseInt(i32, it.next() orelse return error.InvalidRectangle, 0);
+                const r = d.Rect(b[0], b[1], b[2], b[3]);
+                try doc.reshape(r, doc.image.chan);
+                e.children(doc);
+                return;
+            },
+            else => {},
+        }
+        const m = if (doc.metrics) |*m| m else return error.NotSubfont;
+        if (f == .char) {
+            if (doc.image.depth > 8) return error.InvalidDepth;
+            const range = try m.range(text);
+            for (range[0]..range[1]) |i| try e.views.append(e.a, .{ .doc = doc, .mag = e.mag, .index = i });
+            return;
+        }
+        if (f == .@"offset(hex)") {
+            m.offset = try std.fmt.parseInt(u32, text, 16);
+            return;
+        }
+        const number = try std.fmt.parseInt(u31, text, 10);
+        switch (f) {
+            .n => {
+                if (number == m.n()) return;
+                try doc.count(number);
+                e.children(doc);
+            },
+            .height => {
+                if (number == m.height) return;
+                m.height = number;
+            },
+            .ascent => {
+                if (number > m.height) return error.InvalidAscent;
+                if (number == m.ascent) return;
+                m.ascent = number;
+            },
+            .left, .width, .iwidth => {
+                const i = view.index orelse return error.InvalidValue;
+                const c = &m.info[i];
+                if (f == .iwidth) return doc.imageWidth(i, number);
+                if (f == .width) {
+                    if (c.width == number) return;
+                    c.width = @truncate(number);
+                } else {
+                    if (c.left == number) return;
+                    c.left = @bitCast(@as(u8, @truncate(number)));
+                }
+            },
+            else => return error.InvalidValue,
+        }
+        doc.modified = true;
+    }
+
+    fn choose(e: *Editor, action: Action, i: usize) !void {
+        const view = e.views.items[i];
+        const doc = view.doc;
+        switch (action) {
+            .read => {
+                const next = try Document.open(e.io, e.a, doc.name);
+                e.children(doc);
+                doc.deinit();
+                doc.* = next;
+            },
+            .write => {
+                try doc.save(e.io);
+                e.say("wrote {s}", .{doc.name});
+            },
+            .char => {
+                if (doc.metrics == null) return error.NotSubfont;
+                e.ask(.char, i);
+            },
+            .close => {
+                if (view.root()) {
+                    if (doc.modified) {
+                        e.say("{s} modified", .{doc.name});
+                        doc.modified = false;
+                        return;
+                    }
+                    e.children(doc);
+                    doc.deinit();
+                    e.a.destroy(doc);
+                }
+                _ = e.views.orderedRemove(i);
+            },
+            else => {},
+        }
+    }
+
+    fn confirm(e: *Editor) bool {
+        var ok = true;
+        for (e.views.items) |v| if (v.doc.modified) {
+            e.say("{s} modified", .{v.doc.name});
+            v.doc.modified = false;
+            ok = false;
+        };
+        return ok;
+    }
+
+    fn paste(e: *Editor, v: View, p: P) !void {
+        const src = e.source.?;
+        const doc = v.doc;
+        // The target cursor marks the rectangle's lower-right corner.
+        // Clip before translating between potentially distant origins.
+        var area = d.Rpt(d.Pt(p.x -| d.Dx(src.r), p.y -| d.Dy(src.r)), p);
+        if (!d.rectclip(&area, v.rect())) return;
+        const sp = d.subpt(src.r.max, d.subpt(p, area.min));
+        try mem.memimagedraw(doc.image, area, src.doc.image, sp, null, d.ZP, .S);
+        if (e.invert) {
+            var y = area.min.y;
+            while (y < area.max.y) : (y += 1) {
+                var x = area.min.x;
+                while (x < area.max.x) : (x += 1) {
+                    const q = d.Pt(x, y);
+                    doc.image.put(q, ~doc.image.pixel(q));
+                }
+            }
+        }
+        if (doc.metrics) |m| {
+            for (0..m.n()) |i| if (d.rectXrect(doc.rect(i), area)) doc.bounds(i);
+        }
+        doc.modified = true;
+    }
+
+    fn mouse(e: *Editor, s: mem.Image, font: *Font, p: P, buttons: u32) !bool {
+        const down = e.previous == 0 and buttons != 0;
+        e.previous = buttons;
+        if (e.prompt != null) return false;
+        if (e.menu) |*menu| {
+            menu.hit(p);
+            if (buttons & 4 != 0) return false;
+            const selection = menu.selected;
+            e.menu = null;
+            if (buttons != 0 or selection == null) return false;
+            const action: Action = @fromBackingInt(@intCast(selection.?));
+            if (action == .open) e.ask(.open, null) else if (action != .exit or e.confirm()) {
+                e.action = action;
+                e.say("{s}", .{@tagName(action)});
+            }
+            return false;
+        }
+        if (e.sweep) |sweep| {
+            if (buttons != 0) return false;
+            e.sweep = null;
+            const v = e.views.items[sweep.index];
+            const last = v.point(p) orelse return false;
+            var r = d.canonrect(d.Rpt(sweep.start, last));
+            if (sweep.copy) {
+                if (d.Dx(r) < 4 and d.Dy(r) < 4) r = v.rect();
+                e.source = .{ .doc = v.doc, .r = r };
+                e.say("copy", .{});
+            } else {
+                if (d.Dx(v.rect()) <= 8) {
+                    r.min.x = v.rect().min.x;
+                    r.max.x = v.rect().max.x;
+                }
+                if (d.Dy(v.rect()) <= 8) {
+                    r.min.y = v.rect().min.y;
+                    r.max.y = v.rect().max.y;
+                }
+                if (d.Dx(r) < 4 or d.Dy(r) < 4) return error.RectangleTooSmall;
+                try e.views.append(e.a, .{ .doc = v.doc, .region = r, .mag = e.mag });
+            }
+            return false;
+        }
+        if (e.painting) |i| {
+            if (buttons == 0) e.painting = null else {
+                const v = e.views.items[i];
+                if (v.point(p)) |q| v.doc.paint(q, e.paint_value);
+            }
+            return false;
+        }
+        if (e.action) |action| {
+            if (buttons == 0 or (!down and action != .pixels)) return false;
+            e.message_len = 0;
+            if (buttons != 4 or action != .pixels) e.action = null;
+            if (buttons != 4) return false;
+            if (action == .exit) return true;
+            for (e.views.items, 0..) |v, i| {
+                if (p.y < v.top or p.y >= v.end) continue;
+                if (action == .pixels or action == .copy) {
+                    const q = v.point(p) orelse return false;
+                    if (action == .pixels) {
+                        const value = v.doc.image.pixel(q);
+                        e.say("[{d},{d}] = {d}=0x{x}", .{ q.x, q.y, value, value });
+                    } else e.sweep = .{ .index = i, .start = q, .copy = true };
+                } else try e.choose(action, i);
+                break;
+            }
+            return false;
+        }
+        if (!down) return false;
+        if (e.source != null) {
+            defer e.source = null;
+            e.message_len = 0;
+            if (buttons == 4) for (e.views.items) |v| {
+                if (v.point(p)) |q| {
+                    try e.paste(v, q);
+                    break;
+                }
+            };
+            return false;
+        }
+        if (buttons == 4) {
+            e.menu = Menu.open(s, p, 4, 0, items.len, &items, font);
+            return false;
+        }
+        if (buttons != 1 and buttons != 2) return false;
+        var buf: [Io.Dir.max_path_bytes + 256]u8 = undefined;
+        if (p.y < font.height + 1 and buttons == 1) {
+            if (try hitField(font, try e.controls(&buf), p.x)) |field| e.ask(field, null);
+            return false;
+        }
+        for (e.views.items, 0..) |v, i| {
+            if (p.y < v.top or p.y >= v.end) continue;
+            if (p.y >= v.labels and p.y < v.end - 1 and buttons == 1) {
+                if (try hitField(font, try v.label(&buf, p.y >= v.labels + font.height), p.x)) |field| e.ask(field, i);
+                break;
+            }
+            const q = v.point(p) orelse break;
+            if (!v.root()) {
+                e.painting = i;
+                e.paint_value = e.buttons[buttons - 1];
+                v.doc.paint(q, e.paint_value);
+            } else if (buttons == 1) {
+                if (v.doc.image.depth > 8) return error.InvalidDepth;
+                if (v.doc.metrics) |m| {
+                    const index = m.index(q.x) orelse break;
+                    try e.views.append(e.a, .{ .doc = v.doc, .index = index, .mag = e.mag });
+                } else if (d.Dx(v.rect()) <= 16 and d.Dy(v.rect()) <= 16) {
+                    try e.views.append(e.a, .{ .doc = v.doc, .region = v.rect(), .mag = e.mag });
+                } else e.sweep = .{ .index = i, .start = q, .copy = false };
+            }
+            break;
+        }
+        return false;
+    }
+};
+
+fn usage() u8 {
+    std.debug.print("usage: tweak [-W winsize] file...\n", .{});
+    return 1;
+}
+
+pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, _: Str, argv: []const [:0]const u8) !u8 {
+    const window = @import("window.zig");
+    const Size = @import("imageview.zig").Size;
+    var args = argv;
+    var size: ?Size = null;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const arg = args[0];
+        args = args[1..];
+        if (std.mem.eql(u8, arg, "--")) break;
+        if (arg[1] != 'W') return usage();
+        var val: Str = arg[2..];
+        if (val.len == 0) {
+            if (args.len == 0) return usage();
+            val = args[0];
+            args = args[1..];
+        }
+        size = Size.parse(val) catch return usage();
+    }
+    const dims = size orelse try window.initialSize(io, a, env);
+    var win: window.Window = undefined;
+    try win.openResizable(io, a, env, "tweak", dims.w, dims.h);
+    defer win.close();
+    try win.enableEditorKeys();
+    var screen = try mem.Image.init(a, d.Rect(0, 0, dims.w, dims.h), d.XRGB32);
+    defer screen.deinit();
+    var font = try Font.open(io, a, "*default*");
+    defer font.deinit();
+    var e = Editor{ .io = io, .a = a };
+    defer e.deinit();
+    for (args) |path| e.open(path) catch |err| e.say("can't open {s}: {s}", .{ path, @import("metadata.zig").errorText(err) });
+    var dirty = true;
+    while (true) {
+        if (dirty) {
+            try e.draw(screen, &font);
+            try win.present(screen);
+            dirty = false;
+        }
+        switch (try win.event()) {
+            .close => if (e.confirm()) return 0 else {
+                dirty = true;
+            },
+            .expose => try win.present(screen),
+            .ignored => if (win.takeResize()) |s| {
+                const next = try mem.Image.init(a, d.Rect(0, 0, s.w, s.h), d.XRGB32);
+                screen.deinit();
+                screen = next;
+                e.menu = null;
+                dirty = true;
+            },
+            .key => |k| {
+                e.key(k) catch |err| e.say("{s}", .{@errorName(err)});
+                dirty = true;
+            },
+            .mouse => |m| {
+                dirty = m.buttons != 0 or e.previous != 0;
+                const exit = e.mouse(screen, &font, d.Pt(m.x, m.y), m.buttons) catch |err| {
+                    e.say("{s}", .{@errorName(err)});
+                    continue;
+                };
+                if (exit) return 0;
+            },
+        }
+    }
+}
+
+test "tweak opens and paints a character through the folded screen layout" {
+    const t = std.testing;
+    var font = try Font.open(t.io, t.allocator, "*default*");
+    defer font.deinit();
+    var screen = try mem.Image.init(t.allocator, d.Rect(0, 0, 460, 500), d.XRGB32);
+    defer screen.deinit();
+    var e = Editor{ .io = t.io, .a = t.allocator };
+    defer e.deinit();
+    try e.open("src/font/lucm/latin1.9");
+    try e.draw(screen, &font);
+    const parent = e.views.items[0];
+    const x = parent.doc.rect('A').min.x;
+    const pt = d.Pt(2 + @mod(x, parent.columns), parent.top + 1 + @divTrunc(x, parent.columns) * (1 + d.Dy(parent.rect())));
+    _ = try e.mouse(screen, &font, pt, 1);
+    _ = try e.mouse(screen, &font, pt, 0);
+    try t.expectEqual(2, e.views.items.len);
+    try e.draw(screen, &font);
+    const view = e.views.items[1];
+    try t.expectEqual('A', view.index.?);
+    _ = try e.mouse(screen, &font, d.Pt(2, view.top + 1), 2);
+    _ = try e.mouse(screen, &font, d.Pt(2, view.top + 1), 0);
+    try t.expect(parent.doc.image.pixel(view.rect().min) != 0);
+    e.ask(.width, 1);
+    try e.key('7');
+    try e.key('\n');
+    try t.expectEqual(7, parent.doc.metrics.?.info['A'].width);
+    try t.expect(!e.confirm());
+    try t.expect(e.confirm());
 }
