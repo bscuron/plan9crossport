@@ -97,12 +97,16 @@ fn unroll(a: std.mem.Allocator, src: Str, width: usize, height: usize, depth: u1
     return dst;
 }
 pub fn read(a: std.mem.Allocator, bytes: Str, opt: ppm.Options) !mem.Image {
-    return decode(a, bytes, opt, false);
+    return decode(a, bytes, opt, .library);
 }
 pub fn readCommand(a: std.mem.Allocator, bytes: Str, opt: ppm.Options) !mem.Image {
-    return decode(a, bytes, opt, true);
+    return decode(a, bytes, opt, .file);
 }
-fn decode(a: std.mem.Allocator, bytes: Str, opt: ppm.Options, legacy: bool) !mem.Image {
+pub fn readPipe(a: std.mem.Allocator, bytes: Str, opt: ppm.Options) !mem.Image {
+    return decode(a, bytes, opt, .pipe);
+}
+fn decode(a: std.mem.Allocator, bytes: Str, opt: ppm.Options, input: enum { library, file, pipe }) !mem.Image {
+    const legacy = input != .library;
     if (!std.mem.startsWith(u8, bytes, "BM")) return error.BadBitmapMagic;
     if (bytes.len < 26) return error.BadBitmap;
     const offset: usize = le(u32, bytes, 10);
@@ -144,6 +148,14 @@ fn decode(a: std.mem.Allocator, bytes: Str, opt: ppm.Options, legacy: bool) !mem
         @memcpy(colors[0..n], bytes[start..][0..n]);
         p.palette = &colors;
         p.entry = 4;
+        if (input == .pipe and depth <= 8 and mode == 0) {
+            // Bgetc alternates Bracteof and Bractive on repeated EOF.
+            // After an odd number of missing palette bytes Bseek drops
+            // the buffer, then fails to rewind the pipe to the pixels.
+            const important = if (old) 0 else le(u32, bytes, 50);
+            const entries = if (important == 0) @as(usize, 1) << @intCast(depth) else @min(important, 256);
+            if ((entries * 4 -| n) % 2 != 0) p.bytes = "";
+        }
     }
     if (depth == 16) p.stride = @as(usize, width) * 2;
     defer if (p.runs) |buf| a.free(buf);

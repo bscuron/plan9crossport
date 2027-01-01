@@ -402,7 +402,7 @@ const Input = struct {
         self.status = 1;
     }
 
-    fn decode(self: *Input, data: Str, sequence: *@import("jpeg.zig").Sequence) !?mem.Image {
+    fn decode(self: *Input, file: Io.File, data: Str, sequence: *@import("jpeg.zig").Sequence) !?mem.Image {
         return switch (self.format) {
             .ppm => read(self.a, data, self.opt) catch |err| {
                 const reason: Str = switch (err) {
@@ -428,7 +428,14 @@ const Input = struct {
                 self.previous = "unknown file size";
                 break :blk im;
             },
-            .bmp => try @import("bmp.zig").readCommand(self.a, data, self.opt),
+            .bmp => blk: {
+                const bmp = @import("bmp.zig");
+                if (file.stat(self.io)) |stat| {
+                    if (stat.kind == .named_pipe or stat.kind == .unix_domain_socket)
+                        break :blk try bmp.readPipe(self.a, data, self.opt);
+                } else |err| if (err == error.Canceled) return err;
+                break :blk try bmp.readCommand(self.a, data, self.opt);
+            },
             .gif => @import("gif.zig").read(self.a, data, self.opt, if (self.output) self.path() else null) catch |err| {
                 try self.gifFailure(data, err);
                 return null;
@@ -456,7 +463,7 @@ const Input = struct {
             var sequence = self.jpeg(&reader.interface);
             const data = try self.contents(file, &reader.interface);
             defer self.a.free(data);
-            var im = try self.decode(data, &sequence) orelse continue;
+            var im = try self.decode(file, data, &sequence) orelse continue;
             defer im.deinit();
             try mem.writememimage(im, pages);
             return true;
@@ -567,7 +574,7 @@ fn show(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, n
         const data = try input.contents(file, &reader.interface);
         defer a.free(data);
         while (true) {
-            var im = try input.decode(data, &sequence) orelse break;
+            var im = try input.decode(file, data, &sequence) orelse break;
             defer im.deinit();
             if (raw and !decode_only) {
                 var desc: [8]u8 = undefined;

@@ -9,9 +9,9 @@ source = Path(os.environ["PLAN9"]).resolve() / "bin"
 ported = Path(os.environ.get("NINE", "zig-out/bin/9")).resolve().parent
 
 
-def bmp(bits, mode, width, height, raw, palette=b"", offset=160):
+def bmp(bits, mode, width, height, raw, palette=b"", offset=160, important=0):
     data = struct.pack("<2sIII IiiHHIIiiII", b"BM", offset + len(raw), 0, offset,
-                       40, width, height, 1, bits, mode, len(raw), 0, 0, 0, 0)
+                       40, width, height, 1, bits, mode, len(raw), 0, 0, 0, important)
     # sizeof(Infohdr) + DIB size in readbmp.c
     if palette:
         data = data.ljust(144, b"\0") + palette
@@ -37,6 +37,11 @@ pictures = [
     bmp(1, 0, 2, 2, b"\x40\0\0\0", colors),
     bmp(4, 0, 2, 1, b"\x12", colors * 4, offset=208),
     bmp(8, 0, 2, 1, b"\x02", colors * 64, offset=1168),
+    # Truncated palettes leave Bgetc either at EOF or ready to read
+    # again, which changes whether Bseek can rewind a pipe.
+    *(bmp(bits, 0, 2, 1, b"\x01" * n, colors) for bits in (4, 8) for n in (1, 2, 3)),
+    # biClrImportant overrides the default palette entry count.
+    bmp(4, 0, 2, 1, b"\x01", colors, important=4),
     # The readbmp.c switch has no default. A depth without a loader
     # keeps the zero-filled RGB buffer, whatever the pixel data.
     bmp(2, 0, 2, 1, b"abcd", colors),
