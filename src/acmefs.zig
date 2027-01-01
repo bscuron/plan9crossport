@@ -400,7 +400,14 @@ const Window = struct {
         const fix = std.mem.startsWith(u8, request, "fix ");
         const variable = std.mem.startsWith(u8, request, "var ");
         const font_path = if (fix or variable) request[4..] else if (eq(request, "fix") or eq(request, "var")) h.defaultFont(eq(request, "fix")) else request;
-        return w.setFontPath(h, font_path, !variable);
+        try w.setFontPath(h, font_path, !variable);
+        w.fontRedraw(h);
+    }
+    // fontx calls winresize even when reselecting the current face.
+    // textfill commits pending input but leaves the Escape anchor intact.
+    fn fontRedraw(w: *Window, h: *Host) void {
+        w.keep_tag_height = false;
+        if (h.editor) |view| view.commitTyping(w, h.event_origin);
     }
     fn setFontPath(w: *Window, h: *Host, font_path: Str, fixed: bool) !void {
         if (font_path.len == 0 or std.mem.indexOfAny(u8, font_path, "\x00\r\n") != null) return error.BadFont;
@@ -446,6 +453,7 @@ const Window = struct {
             try h.warn("can't open font file {s}: {s}\n", .{ request, Host.reason(@errorName(err), &buf) });
             return;
         };
+        w.fontRedraw(h);
         if (saved) |name| {
             const i = @intFromBool(fix);
             if (h.body_defaults[i]) |old| h.a.free(old);
@@ -3417,6 +3425,9 @@ const View = struct {
         return draw.Rect(boundary(widths, i, width, minimum), v.headerHeight(0), boundary(widths, i + 1, width, minimum) - v.dividerBefore(i + 1 < widths.len), v.target.r.max.y);
     }
     fn resize(v: *View, next: Image) void {
+        // rowresize rebuilds the frames. textfill commits the cached
+        // insertion before loading the same selection at the new width.
+        if (v.typed) |typed| if (v.host.get(typed.id)) |w| v.commitTyping(w, 'M');
         v.saved_pointer = null;
         const width = draw.Dx(next.r);
         const height = draw.Dy(next.r);
@@ -9100,6 +9111,69 @@ test "Acme square clicks grow, pack to tags and fill one column" {
             else => try t.expectEqualSlices(*Window, &.{ last, middle, first }, v.stack(0).windows[0..3]),
         }
     }
+}
+
+test "Acme resize and font redraw commit typing but preserve the caret and Escape anchor" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var fixed = try Font.openAt(t.io, a, "src", h.fonts[1]);
+    defer fixed.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &fixed, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    h.editor = &v;
+    defer h.editor = null;
+    const w = try h.create("one");
+    try w.doc.body.appendNTimes(a, 'W', 600);
+    w.dot = .{ .start = 101, .end = 101 };
+    try v.typeKey('λ');
+    try v.typeKey('y');
+    try v.paint();
+    try t.expect(v.hasTyping(w));
+    const caret = w.dot;
+    v.resize(try Image.init(a, draw.Rect(0, 0, 400, 320), draw.XRGB32));
+    try v.paint();
+    try t.expectEqual(caret, w.dot);
+    try t.expect(!v.hasTyping(w));
+    try v.typeKey('z');
+    try v.typeKey(27);
+    try t.expectEqualStrings("λyz", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.key(26);
+    try t.expectEqualStrings("λyW", w.doc.body.items[101..105]);
+    try t.expectEqual(caret, w.dot);
+
+    var session = Session{ .h = &h };
+    defer session.reset();
+    var ctl = Fid{ .node = .{ .kind = .ctl, .id = w.id } };
+    for ([_]Str{ "font fix\n", "font fix\n", "font var\n" }) |cmd| {
+        try v.typeKey('i');
+        const before = w.dot;
+        try session.control(&ctl, w, cmd);
+        try v.paint();
+        try t.expectEqual(before, w.dot);
+        try t.expect(!v.hasTyping(w));
+        try v.typeKey('k');
+        try v.typeKey(27);
+        try t.expectEqualStrings("ik", w.doc.body.items[w.dot.start..w.dot.end]);
+        try v.key(26);
+        try t.expectEqual(before, w.dot);
+    }
+    try v.paint();
+    try w.write(&h, .tag, " first\nsecond\nthird");
+    try v.paint();
+    try t.expectEqual(v.top, w.tag_height);
+    try session.control(&ctl, w, "font fix\n");
+    try v.paint();
+    try t.expectEqual(3 * font.height + 1, w.tag_height);
+    const dot = w.dot;
+    const y = v.area(0, .file, w).min.y + font.height + 2;
+    for ([_]u32{ 1, 0 }) |buttons| try v.mouse(.{ .buttons = buttons, .x = 370, .y = y, .time = 1 });
+    try v.typeKey('X');
+    try t.expect(std.mem.endsWith(u8, w.tag.items, "secondX\nthird"));
+    try t.expectEqual(dot, w.dot);
 }
 
 test "Acme resizing preserves complete rows and redistributes slack into the last pane" {
