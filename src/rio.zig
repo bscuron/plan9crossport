@@ -194,7 +194,7 @@ const Manager = struct {
             if (action == .new) try m.closeClient(id, true);
             return;
         }
-        if (drag.original != null and p.x == drag.from.x and p.y == drag.from.y) return m.focus(id, true);
+        if (drag.stationary(p)) return m.focus(id, true);
         // Sweep dimensions include both edges of the four-pixel frame.
         var r = drag.rect(p);
         const border: i32 = if (action == .new) m.frame.thickness else X.half(&try m.q.dimensions(id), 20);
@@ -259,10 +259,11 @@ const Manager = struct {
                 try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, 0, drag.cursor(m.w), 0 }, "");
                 try m.w.request(35, 0, &.{0}, "");
             } else {
-                if (target != m.focused and button >= 1 and button <= 3) {
+                if (target != m.focused) {
                     // The first click on an inactive client belongs to rio.
                     // Release the synchronous grab without replaying it.
                     try m.w.request(35, 0, &.{0}, "");
+                    if (button > 3) return;
                     if (button == 3) return m.popup(3, p);
                     return m.activate(i);
                 }
@@ -460,7 +461,7 @@ const Manager = struct {
         // PropertyChangeMask tracks 9term entering or leaving hold mode.
         // Enter and pointer motion reveal a crossing onto the native border.
         try m.w.request(2, 0, &.{ id, 1 << 11, (1 << 22) | (1 << 21) | 0x50 }, "");
-        for (1..4) |button| try m.w.request(28, 0, &.{ id, 0x0100200c, 0, 0, 0x80000000 | @as(u32, @intCast(button)) }, "");
+        for (1..6) |button| try m.w.request(28, 0, &.{ id, 0x0100200c, 0, 0, 0x80000000 | @as(u32, @intCast(button)) }, "");
         try m.clients.append(m.a, .{ .id = id, .desktop = m.desktop, .border = border, .hints = Drag.Hints.parse(normal), .outer = if (thickness != 0) outer else null, .hold = try m.holdMode(id) });
         if (iconic and m.history.push(id)) {
             const hidden = &m.clients.items[m.clients.items.len - 1];

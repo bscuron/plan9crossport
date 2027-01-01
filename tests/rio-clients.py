@@ -77,6 +77,42 @@ def exercise(manager, stop):
             assert rio.poll() is None
             initial = state(wa)
             print("initial", initial, state(wb), flush=True)
+            if stop == "clicks":
+                s.click(1, 600, 310)
+                for button in (4, 5):
+                    s.click(button, 170, 310)
+                    s.click(button, 600, 310)
+                def wheels(client):
+                    return [line for line in (cwd/client).read_text().splitlines() if line in ("B4", "B5")]
+                check(not wheels("a"), "Inactive client received wheel events")
+                check(wheels("b") == ["B4", "B5"], "Active client missed wheel events")
+                for offset in (1, 2, 1):  # Reshape, Delete, Hide
+                    menu(offset)
+                    s.move(170, 310)
+                    s.button(3, True)
+                    check(a.poll() is None and state(wa) == initial, "Action ran on press")
+                    s.move(600, 310)
+                    s.button(3, False)
+                    check(a.poll() is None and state(wa) == initial, "Action ran after crossing clients")
+                    old = (cwd/"b").read_text().count("B1")
+                    s.click(1, 600, 310)
+                    check((cwd/"b").read_text().count("B1") == old + 1, "Target grab persisted")
+                for button in (1, 2, 3, 4, 5):
+                    s.click(button, 98, 280)
+                    check(state(wa) == initial, "Stationary border click changed geometry")
+                for x, y in ((98, 282), (99, 280)):
+                    s.move(98, 280)
+                    s.button(1, True)
+                    s.move(x, y)
+                    s.button(1, False)
+                    check(state(wa) == initial, "Motion inside border changed geometry")
+                s.move(98, 280)
+                s.button(1, True)
+                s.move(150, 280)
+                s.move(98, 280)
+                s.button(1, False)
+                check(state(wa)[2] == 298, "Returning to press position canceled a real pull")
+                return
             if stop in ("focus", "history", "no-prior", "dual", "dual-switch"):
                 def focus():
                     window, revert = C.c_ulong(), C.c_int()
@@ -215,6 +251,6 @@ def exercise(manager, stop):
                     p.wait(timeout=5)
 
 
-for action in sys.argv[2:] or ["focus", "history", "no-prior", "dual", "dual-switch", "delete", "restart", "term", "kill"]:
+for action in sys.argv[2:] or ["clicks", "focus", "history", "no-prior", "dual", "dual-switch", "delete", "restart", "term", "kill"]:
     exercise(str(Path(sys.argv[1]).resolve()), action)
     print(action, "passed", flush=True)

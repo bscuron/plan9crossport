@@ -13,9 +13,18 @@ reference was plan9port at `5eb5c9fa`.
   Delete asks a cooperating client to close. Shift-Delete and Delete
   on a client without WM_DELETE_WINDOW disconnect it. The previous
   DestroyWindow implementation left the X connection alive.
-* RIO-08. A stationary border click or a wheel tick should leave the
-  client rectangle unchanged. Test the border separately from an
-  intentional drag.
+* RIO-01, 02 and 08 recheck with the `focus` and `clicks` probes on
+  private Xvfb displays. Both managers already consumed the first
+  inactive button 1–3 click, canceled Reshape, Delete and Hide on a
+  release over another client, and left the geometry unchanged for
+  stationary border clicks with buttons 1–5. We skipped changes to
+  those paths. Only Zig delivered wheel ticks to an inactive client.
+  Both managers now deliver them only to the active client.
+* RIO-08. Press the left border at (98,280) and move to (98,282) or
+  (99,280) before releasing. The reference retained width 300 while
+  Zig shrank it to 298 or 297. Both now retain width 300 until the
+  pointer leaves the strip. A pull to (150,280) and back to (98,280)
+  ends at width 298 on both managers.
 * RIO-09 and 16. Hide one of two clients and issue restart. It should
   remain hidden. Repeat with SIGTERM and SIGKILL. Both clients should
   be visible after the manager exits. Both managers passed after the
