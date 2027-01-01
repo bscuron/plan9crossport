@@ -108,3 +108,7 @@ compare 'BEGIN{printf "[%4c][%-4c][%04c][%03c]\n","",256,65,0.5}'
 # trailing zeros, so these outputs fit even at a large precision.
 compare 'BEGIN{CONVFMT="%% %.3lf %%";print 1/3,2;CONVFMT="%%";print 1/3;CONVFMT="[%+07.2F]";print 2/3}'
 compare 'BEGIN{CONVFMT="%.2048g";print 1/3;CONVFMT="%.65536G";print 1/7;CONVFMT="%99.2f";print 2/3}'
+compare 'BEGIN{x=1/3;CONVFMT="%.2f";print x; y=x;CONVFMT="%.4f"; print x,y,x+0; x=1/3;print x}'
+compare 'BEGIN{a[0]=1/3; x=2/3; y=4/3; CONVFMT="%.2f";print a[i++],x "",length(y);CONVFMT="%.4f"; print a[0],x,y,i}'
+compare 'BEGIN{CONVFMT="%.1f";print .12345;CONVFMT="%.3f";print .12345,0.12345,.123450,1.2345e-1; x=.12345;print x}'
+compare 'BEGIN{x=1/7;CONVFMT="%.3f";printf "%s\n",x;CONVFMT="%.1f";print x; x+=0; print x}'

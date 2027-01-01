@@ -150,6 +150,7 @@ const Engine = struct {
     // has been read, even in BEGIN, the saved separator is a space.
     input_fs: [100]u8 = [_]u8{' '} ++ @as([99]u8, @splat(0)),
     globals: Variables = .{},
+    literals: Table = .empty,
     locals: ?*Variables = null,
     fields: std.ArrayList(Value) = .empty,
     returned: Value = .{ .text = "" },
@@ -322,8 +323,42 @@ const Engine = struct {
         try e.set("NF", Value.count(e.fields.items.len - 1));
     }
 
+    // getsval stores its first conversion in the cell. Later CONVFMT
+    // changes apply only to values that have not yet acquired a string.
+    // The caller still needs a scratch copy across expression side effects.
+    fn cellString(e: *Engine, cell: *Value) !Str {
+        if (cell.text) |text| return e.scratch.dupe(u8, text);
+        const text = try e.convert(cell.*);
+        cell.text = try e.gpa.dupe(u8, text);
+        return text;
+    }
+
+    fn arrayCell(e: *Engine, n: *Node) anyerror!*Value {
+        const k = try e.key(n.args);
+        const t = try e.array(n.text);
+        if (t.getPtr(k)) |v| return v;
+        try Variables.set(e.gpa, t, k, .{ .text = "" });
+        return t.getPtr(k).?;
+    }
+
     fn string(e: *Engine, n: *Node) anyerror!Str {
-        return e.convert(try e.eval(n));
+        e.last_line = n.line;
+        switch (n.kind) {
+            .name => {
+                const cell = e.scope(n.text).variables.getPtr(n.text) orelse return "";
+                return e.cellString(cell);
+            },
+            .array => return e.cellString(try e.arrayCell(n)),
+            .number => {
+                // The original symbol table interns literals by spelling.
+                if (e.literals.getPtr(n.text)) |cell| return e.cellString(cell);
+                const v = Value.num(try std.fmt.parseFloat(f64, n.text));
+                if (v.number == @trunc(v.number)) return v.str(e.scratch);
+                try Variables.set(e.gpa, &e.literals, n.text, v);
+                return e.cellString(e.literals.getPtr(n.text).?);
+            },
+            else => return e.convert(try e.eval(n)),
+        }
     }
     fn pattern(e: *Engine, n: *Node) anyerror!Str {
         return if (n.kind == .regex) n.text else e.string(n);
@@ -337,16 +372,11 @@ const Engine = struct {
         const a = e.scratch;
         const op = n.text;
         switch (n.kind) {
-            .number => return Value.num(try std.fmt.parseFloat(f64, op)),
+            .number => return if (e.literals.get(op)) |v| e.copy(v) else Value.num(try std.fmt.parseFloat(f64, op)),
             .string => return Value.string(op),
             .regex => return Value.boolean(try e.match(e.record(), op)),
             .name => return e.copy(e.get(op)),
-            .array => {
-                const k = try e.key(n.args);
-                const t = try e.array(op);
-                if (!t.contains(k)) try Variables.set(e.gpa, t, k, .{ .text = "" });
-                return e.copy(t.get(k).?);
-            },
+            .array => return e.copy((try e.arrayCell(n)).*),
             .field => return e.field(try e.fieldNumber(n)),
             .getline => {
                 const row = if (n.y) |source| blk: {
@@ -377,7 +407,7 @@ const Engine = struct {
                 if (eq(op, "+")) return Value.num(v.number);
                 const next = Value.num(v.number + @as(f64, if (eq(op, "++")) 1 else -1));
                 try e.assign(n.x.?, next);
-                return if (n.kind == .postfix) v else next;
+                return if (n.kind == .postfix) Value.num(v.number) else next;
             },
             .binary => {},
             else => return error.InvalidExpression,
@@ -387,13 +417,13 @@ const Engine = struct {
             try e.assign(n.x.?, value);
             return value;
         }
+        if (eq(op, "concat")) return Value.string(try std.mem.concat(a, u8, &.{ try e.string(n.x.?), try e.string(n.y.?) }));
         const x = try e.eval(n.x.?);
         if (eq(op, "&&")) return Value.boolean(x.truth() and (try e.eval(n.y.?)).truth());
         if (eq(op, "||")) return Value.boolean(x.truth() or (try e.eval(n.y.?)).truth());
         if (eq(op, "in")) return Value.boolean((try e.array(n.y.?.text)).contains(try e.convert(x)));
         if (eq(op, "~") or eq(op, "!~")) return Value.boolean((try e.match(try e.convert(x), try e.pattern(n.y.?))) != eq(op, "!~"));
         const y = try e.eval(n.y.?);
-        if (eq(op, "concat")) return Value.string(try std.mem.concat(a, u8, &.{ try e.convert(x), try e.convert(y) }));
         if (oneOf(op, &.{ "==", "!=", "<", ">", "<=", ">=" })) {
             const order = if (x.numeric and y.numeric) std.math.order(x.number, y.number) else std.mem.order(u8, try e.convert(x), try e.convert(y));
             return Value.boolean(switch (op[0]) {
@@ -420,7 +450,8 @@ const Engine = struct {
         // In awk's grammar both a bare builtin and empty parentheses
         // supply the current record. fflush and srand also test for $0.
         const record_arg = args.len == 0 or (args[0].kind == .field and args[0].x.?.kind == .number and eq(args[0].x.?.text, "0"));
-        const x = if (args.len == 0) e.field(0) else try e.eval(args[0]);
+        const text_arg = oneOf(name, &.{ "length", "tolower", "toupper", "fflush" });
+        const x = if (args.len == 0) e.field(0) else if (text_arg) Value.string(try e.string(args[0])) else try e.eval(args[0]);
         if (eq(name, "tolower")) return Value.string(try std.ascii.allocLowerString(e.scratch, try e.convert(x)));
         if (eq(name, "toupper")) return Value.string(try std.ascii.allocUpperString(e.scratch, try e.convert(x)));
         if (eq(name, "utf")) {
@@ -510,8 +541,7 @@ const Engine = struct {
         if (eq(name, "sprintf")) return Value.string(std.mem.sliceTo(try e.format(args), 0));
         if (args.len == 0) return error.MissingArgument;
         if (eq(name, "sub") or eq(name, "gsub")) return e.substitute(args, eq(name, "gsub"));
-        const x = try e.eval(args[0]);
-        const s = try e.convert(x);
+        const s = try e.string(args[0]);
         if (eq(name, "close")) {
             e.streams.close(s);
             return Value.num(1);
@@ -705,13 +735,15 @@ const Engine = struct {
                 try out.writeAll(item.written());
             }
             if (j >= args.len) return e.runtimeErrorAt(e.last_line, "not enough args in printf({s})", .{fmt});
-            const v = try e.eval(args[j]);
+            const arg = args[j];
             j += 1;
+            if (f.verb == 's') {
+                const value = try e.string(arg);
+                try fieldText(out, f, "", if (explicit) value[0..@min(value.len, f.precision)] else value, 0);
+                continue;
+            }
+            const v = try e.eval(arg);
             switch (f.verb) {
-                's' => {
-                    const value = try e.convert(v);
-                    try fieldText(out, f, "", if (explicit) value[0..@min(value.len, f.precision)] else value, 0);
-                },
                 'c' => {
                     // The reference passes a single byte to C printf, even
                     // for the first byte of a multibyte string.
@@ -975,6 +1007,7 @@ pub fn runProgram(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, a
     };
     defer e.finishInput();
     defer e.globals.deinit(gpa);
+    defer Variables.clear(gpa, &e.literals);
     for ([_]Str{ "FS", "OFS", "RS", "ORS", "SUBSEP", "OFMT", "CONVFMT" }, [_]Str{ " ", " ", "\n", "\n", "\x1c", "%.6g", "%.6g" }) |name, s| try e.set(name, Value.string(s));
     for ([_]Str{ "NR", "FNR", "NF", "RSTART", "RLENGTH" }) |name| try e.set(name, Value.num(0));
     if (argv.len == 0) {
@@ -1115,4 +1148,12 @@ test "awk arrays, function calls, printf and control flow" {
     const script = "function square(x) {return x*x} BEGIN { for (i=1;i<=3;i++) a[i]=square(i); printf \"%d: %.2f\\n\", i, a[3]/2; print substr(\"日本語\",4,3) }";
     try std.testing.expectEqual(0, try run(std.testing.io, std.testing.allocator, &.{ .array_hash_map = .empty, .allocator = std.testing.allocator }, &.{script}, &out));
     try std.testing.expectEqualStrings("4: 4.50\n本\n", out.buffered());
+}
+
+test "awk keeps a numeric cell's first string until reassignment" {
+    var buf: [64]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    const script = "BEGIN { x=1/3; CONVFMT=\"%.1f\"; print x; CONVFMT=\"%.3f\"; print x,x+0; x+=0; print x }";
+    try std.testing.expectEqual(0, try run(std.testing.io, std.testing.allocator, &.{ .array_hash_map = .empty, .allocator = std.testing.allocator }, &.{script}, &out));
+    try std.testing.expectEqualStrings("0.3\n0.3 0.333\n0.333\n", out.buffered());
 }
