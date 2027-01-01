@@ -47,6 +47,30 @@ with tempfile.TemporaryDirectory() as directory:
     check(b"first\n" + b"x" * 50 + b"\n00000000\n", "-i", dictionary)
     check(b"", "missing", dictionary.with_name("absent"))
 
+    # Interactive searches seek to the current end of the open file.
+    # A stale midpoint starts the scan before the overlong record and
+    # prevents it from reaching d. Test growth and truncation in place.
+    if os.name == "posix":
+        import select
+
+        changed = b"a\n" + b"b" * 4000 + b"\n" + b"c\n" * 4096 + b"d\n"
+        for initial in (b"a\nb\nc\n", b"a\n" + b"c\n" * 16000):
+            for command in ((reference,), (nine, "look"), (nine.with_name("look"),)):
+                dictionary.write_bytes(initial)
+                proc = subprocess.Popen([*command, "-i", dictionary], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    proc.stdin.write(b"a\n")
+                    proc.stdin.flush()
+                    assert select.select([proc.stdout], [], [], 5)[0], command
+                    assert proc.stdout.readline() == b"a\n", command
+                    dictionary.write_bytes(changed)
+                    assert proc.communicate(b"d\n", timeout=5) == (b"d\n", b""), command
+                    assert proc.returncode == 0
+                finally:
+                    proc.kill()
+                    proc.wait()
+
     # Both reference query arrays have room for 49 runes and a terminator.
     for rune in ("a", "界"):
         key = rune * 49
