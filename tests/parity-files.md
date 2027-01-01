@@ -826,3 +826,18 @@ and an unterminated quoted field loses its final newline. With the
 format string failed, a hi command followed by twelve repetitions of
 long word in a single quoted argument yields 118 bytes ending in
 lon, a closing single quote and a closing double quote.
+
+### lib9p synthetic file tree
+
+Use the pinned lib9p alloctree with ann, staff, mode 0755 and a
+destroy callback logging names. Create directory a without a uid and
+file a/b owned by staff with DMAPPEND, DMEXCL and mode 0421. The first
+child has path zero and muid unknown. The file has path one, qid type
+0x60 and grants combined permissions 7 to staff only. Walking a/b/../
+returns a and removing it fails because b is still linked.
+
+Create root child c, open the root directory, remove c and create d.
+A two-byte read returns zero and the next full read lists d then a.
+Remove b, a and d. The C destroy callback logs c, b, a and d. The Zig
+test additionally holds b across removal, closes the tree and injects
+allocation failures at each allocation during nested creation.
