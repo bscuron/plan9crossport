@@ -127,6 +127,12 @@ const Console = struct {
         }
         const raw = (!c.cook or c.prompt) and !echoed;
         if (e.op == 'D') return in.edit(event, "", raw, out);
+        // win.c handles a standalone DEL anywhere. Other edits before
+        // the typing point only shift it. In particular, a newline in
+        // the transcript must not turn off nocook or expose raw input.
+        const interrupt = e.op == 'I' and e.nr == 1 and std.mem.eql(u8, e.text.bytes(), "\x7f");
+        if (e.op == 'I' and e.q0 < in.start and !interrupt)
+            return in.edit(event, "", raw, out);
         // A burst of key events may already be queued before Acme
         // processes our deletion of the previous raw character.
         const end = in.start + in.chars.items.len;
@@ -144,7 +150,6 @@ const Console = struct {
             try c.window.read("xdata", &text.writer);
         } else try text.writer.writeAll(target.text.bytes());
         if (e.op == 'I') {
-            const interrupt = std.mem.eql(u8, text.written(), "\x7f");
             if (interrupt or (raw and e.q0 >= in.start and e.q0 <= in.start + in.chars.items.len)) {
                 var buf: [48]u8 = undefined;
                 try c.window.write("addr", try std.fmt.bufPrint(&buf, "#{d},#{d}", .{ e.q0, e.q1 }));
