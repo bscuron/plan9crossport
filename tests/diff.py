@@ -185,3 +185,22 @@ with tempfile.TemporaryDirectory() as temp:
             finally:
                 a.chmod(mode)
                 b.chmod(mode)
+
+    # diffreg prints binary notices immediately, ahead of any pending
+    # Bprint text, including the unflushed tail of a large change.
+    for name in ("x", "y"):
+        base = Path(temp) / name
+        base.mkdir()
+        (base / "a").write_bytes(name.encode() + b"\n")
+        (base / "b").write_bytes(name.encode() + b"\0binary\n")
+        (base / "z").write_bytes(name.encode() + b"\0another\n")
+    (Path(temp) / "x/c").touch()
+    for mode in ((), ("-r",), ("-n",), ("-a",), ("-c",), ("-e",), ("-f",)):
+        check(*mode, "x", "y")
+        check(*mode, "x/a", "x/b", "x/missing", "x/z", "y")
+
+    # The 8192-byte buffer drains before splitting a UTF-8 rune.
+    (Path(temp) / "y/a").write_bytes("日月星".encode() * 10 + b"\n")
+    for size in (4000, 4060, 4070, 4077, 4090):
+        (Path(temp) / "x/a").write_bytes((b"x" * size + b"\n") * 2)
+        check("x", "y")
