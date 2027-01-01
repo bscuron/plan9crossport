@@ -95,20 +95,33 @@ fn tabHook(code: i32, message: usize, data: isize) callconv(.winapi) isize {
     return CallNextHookEx(null, code, message, data);
 }
 
-// SetCapture alone cannot guarantee a pick over a foreign window when
-// rio is in the background. Grab just the two right-button clicks for
-// Reshape, including a down/up pair shorter than the pointer timer tick.
-// WH_MOUSE_LL runs on our thread. Leave hit testing and layout to the
-// normal message loop and let every other mouse event pass through.
+// Background capture cannot guarantee a pick over a foreign window.
+// During Reshape consume button edges (including wheel ticks), leaving
+// motion and hit testing to the normal message loop. Consumed events
+// need not update GetAsyncKeyState, so track the chord here for ungrab.
 fn reshapeButton(code: i32, message: usize, data: isize) callconv(.winapi) isize {
-    if (code == 0 and (message == 0x204 or message == 0x205)) {
+    if (code == 0 and message >= 0x201 and message <= 0x20e) {
         if (active) |m| if (m.host) |host| {
-            if (m.reshape_hook != null and (m.select == 11 or ui.sweeping())) {
-                // MSLLHOOKSTRUCT starts with the screen point.
-                const pt: *const Point = @ptrFromInt(@as(usize, @bitCast(data)));
-                var p = pt.*;
+            if (m.grabbingReshape()) {
+                const Mouse = extern struct { point: Point, data: u32 };
+                const event: *const Mouse = @ptrFromInt(@as(usize, @bitCast(data)));
+                const mask: usize = switch (message) {
+                    0x201, 0x202 => 1,
+                    0x204, 0x205 => 2,
+                    0x207, 0x208 => 16,
+                    0x20b, 0x20c => if (event.data >> 16 == 1) 32 else 64,
+                    else => 0, // wheel ticks have no separate release
+                };
+                const buttons = switch (message) {
+                    0x201, 0x204, 0x207, 0x20b => m.reshape_buttons | mask,
+                    else => m.reshape_buttons & ~mask,
+                };
+                var p = event.point;
                 _ = MapWindowPoints(null, host, &p, 1);
-                if (PostMessageW(host, ui.grab_message, message, ui.mousePoint(p.x, p.y)) != 0) return 1;
+                if (PostMessageW(host, ui.grab_message, message | (buttons << 16), ui.mousePoint(p.x, p.y)) != 0) {
+                    m.reshape_buttons = buttons;
+                    return 1;
+                }
             }
         };
     }
@@ -564,6 +577,7 @@ const Manager = struct {
     select: ?usize = null,
     picked: ?HWND = null,
     reshape_hook: ?Handle = null,
+    reshape_buttons: usize = 0,
     adopt_pid: ?u32 = null,
     debug: bool = false,
     last_report: ?HWND = null,
@@ -942,9 +956,13 @@ const Manager = struct {
         c.desktop = m.desktop;
         c.state = .mapped;
     }
+    fn grabbingReshape(m: *Manager) bool {
+        return m.reshape_hook != null and (m.select == 11 or ui.sweeping() or ui.draining());
+    }
     fn releaseReshape(m: *Manager) void {
         const hook = m.reshape_hook orelse return;
         m.reshape_hook = null;
+        m.reshape_buttons = 0;
         _ = UnhookWindowsHookEx(hook);
     }
     fn selectTarget(m: *Manager, host: HWND, id: usize) void {
@@ -1273,7 +1291,7 @@ fn frameProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
 }
 fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
     const m = active orelse return DefWindowProcW(hwnd, msg, w, l);
-    defer if (m.select != 11 and !ui.sweeping()) m.releaseReshape();
+    defer if (!m.grabbingReshape()) m.releaseReshape();
     if (msg == 0x21) return 3; // MA_NOACTIVATE
     if (msg == 0x20) {
         if (m.drag) |drag| {
@@ -1288,8 +1306,17 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
     if (msg == ui.grab_message) {
         // A delayed client event must never open a new menu.
         const button: u32 = @intCast(w & 0xffff);
-        if (button >= 0x201 and button <= 0x209 and (m.select != null or m.drag != null or ui.sweeping()))
+        const tracking = button <= 0x209 and (m.select != null or m.drag != null or ui.sweeping());
+        if (button >= 0x201 and button <= 0x20e and (tracking or m.grabbingReshape()))
             return procedure(hwnd, button, w >> 16, l);
+        return 0;
+    }
+    // selectwin, sweep and sweepdrag cancel on any other button.
+    // Like ungrab, swallow the rest of a chord until all buttons are up.
+    if ((m.select == 11 or ui.sweeping()) and msg >= 0x201 and msg <= 0x20e and msg != 0x204 and msg != 0x205) {
+        m.select = null;
+        m.picked = null;
+        ui.cancelButtons(hwnd, w);
         return 0;
     }
     if (m.track(hwnd, msg, w, l)) return 0;

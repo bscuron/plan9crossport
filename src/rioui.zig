@@ -529,15 +529,19 @@ pub fn message(host: HWND, msg: u32, w: usize, l: isize, ui: Ui) ?isize {
         } else if (id != 0) _ = SendMessageW(host, 0x111, id, -1);
         return 0;
     }
-    if (msg == 0x201 or msg == 0x207) {
-        cancel(host);
-        return 0;
-    }
     if (msg == 0x20) {
         pointer(if (state.mode == .drag) .box else .aim);
         return 1;
     }
     return sweepMessage(host, msg, p);
+}
+pub fn draining() bool {
+    return state.mode == .drain;
+}
+pub fn cancelButtons(host: HWND, buttons: usize) void {
+    if (buttons & 0x73 == 0) return cancel(host);
+    state.mode = .drain;
+    clearOutline();
 }
 pub fn menuOpen() bool {
     return state.mode == .menu or state.mode == .drain;

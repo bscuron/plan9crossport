@@ -515,7 +515,7 @@ extern "user32" fn SetPropW(HWND, Wide, win.HANDLE) callconv(.winapi) i32;
 extern "user32" fn GetPropW(HWND, Wide) callconv(.winapi) ?win.HANDLE;
 extern "user32" fn mouse_event(u32, u32, u32, u32, usize) callconv(.winapi) void;
 const activate_helper = 0x8002;
-const leaked_button = wide("RioTestRightButton");
+const leaked_button = wide("RioTestReshapeButton");
 const control_titles = [_]Wide{ wide("rio-reshape-pick"), wide("rio-reshape-start") };
 
 fn controls() !void {
@@ -549,7 +549,7 @@ fn controls() !void {
             _ = SetForegroundWindow(h);
             continue;
         }
-        if (msg.id == 0x204 or msg.id == 0x205 or msg.id == 0x206) {
+        if (msg.id >= 0x204 and msg.id <= 0x20e) {
             if (SetPropW(msg.hwnd.?, leaked_button, @ptrFromInt(1)) == 0) return error.MarkButton;
         }
         _ = DispatchMessageW(&msg);
@@ -559,8 +559,30 @@ fn controls() !void {
 fn moveTo(window: HWND, x: i32, y: i32) !void {
     if (WindowFromPoint(.{ .x = x, .y = y }) != window) return error.UnexpectedInputTarget;
     if (SetCursorPos(x, y) == 0) return error.CursorMove;
+    // A foreground change can briefly raise the desktop until rio's
+    // next refresh. Never click until the intended HWND is on top.
     Sleep(100);
-    if (WindowFromPoint(.{ .x = x, .y = y }) != window) return error.UnexpectedInputTarget;
+    for (0..20) |_| {
+        if (WindowFromPoint(.{ .x = x, .y = y }) == window) return;
+        Sleep(25);
+    }
+    return error.UnexpectedInputTarget;
+}
+
+fn beginReshape(manager_pid: u32, host: HWND, foreground: HWND, target: HWND, first: bool) !void {
+    try moveTo(host, 610, 90);
+    {
+        mouse_event(8, 0, 0, 0, 0);
+        defer mouse_event(16, 0, 0, 0, 0);
+        const popup = try waitForWindow(manager_pid, wide("Plan9RioMenu"));
+        try moveTo(popup, 610, if (first) 106 else 90);
+    }
+    Sleep(200);
+    // Reproduce background capture, where Windows may deliver clicks
+    // over a foreign HWND to that application instead of rio.
+    if (PostMessageW(foreground, activate_helper, manager_pid, 0) == 0) return error.HelperActivation;
+    try expectFocus(foreground, "foreign foreground during pick");
+    try moveTo(target, 220, 350);
 }
 
 // Disposable desktop only. Exercise the native mouse queue from opening
@@ -610,19 +632,44 @@ fn realReshape(init: std.process.Init, rio_exe: []const u8) !void {
     var before: [2]Rect = undefined;
     for (top, 0..) |h, i| if (GetWindowRect(h, &before[i]) == 0) return error.LostClient;
 
-    try moveTo(host, 610, 90);
-    {
-        mouse_event(8, 0, 0, 0, 0);
-        defer mouse_event(16, 0, 0, 0, 0);
-        const popup = try waitForWindow(manager_pid, wide("Plan9RioMenu"));
-        try moveTo(popup, 610, 106);
+    // selectwin, sweep and sweepdrag all cancel on a different button.
+    // Wheel events are button pairs on X. Neither they nor the remainder
+    // of a chord should reach the foreground controls or change desktops.
+    const Stage = enum { target, pick, aim, sweep };
+    for ([_]Stage{ .target, .pick, .aim, .sweep }) |stage| {
+        try beginReshape(manager_pid, host, top[1], buttons[0], stage == .target);
+        if (stage == .aim or stage == .sweep) {
+            mouse_event(8, 0, 0, 0, 0);
+            mouse_event(16, 0, 0, 0, 0);
+            Sleep(100);
+            try moveTo(buttons[1], 920, 420);
+        }
+        {
+            const held = stage == .pick or stage == .sweep;
+            if (held) mouse_event(8, 0, 0, 0, 0);
+            defer if (held) mouse_event(16, 0, 0, 0, 0);
+            Sleep(100);
+            if (stage == .sweep) {
+                // The outline covers the destination once the cursor moves.
+                if (SetCursorPos(220, 350) == 0) return error.CursorMove;
+                Sleep(100);
+            }
+            if (stage == .target or stage == .sweep) {
+                mouse_event(0x800, 0, 0, @bitCast(@as(i32, -120)), 0);
+            } else {
+                mouse_event(0x20, 0, 0, 0, 0);
+                mouse_event(0x40, 0, 0, 0, 0);
+            }
+            Sleep(100);
+        }
+        Sleep(200);
+        for (top, buttons, before) |h, button, box| {
+            if (GetPropW(button, leaked_button) != null or GetPropW(h, leaked_button) != null) return error.CancelReachedControl;
+            if (IsWindowVisible(h) == 0) return error.CancelSwitchedDesktop;
+            try expectBox(h, box);
+        }
     }
-    Sleep(200);
-    // Reproduce background capture, where Windows may deliver clicks
-    // over a foreign HWND to that application instead of rio.
-    if (PostMessageW(top[1], activate_helper, manager_pid, 0) == 0) return error.HelperActivation;
-    try expectFocus(top[1], "foreign foreground during pick");
-    try moveTo(buttons[0], 220, 350);
+    try beginReshape(manager_pid, host, top[1], buttons[0], false);
     // A fast click can finish between two 16 ms capture polls.
     mouse_event(8, 0, 0, 0, 0);
     mouse_event(16, 0, 0, 0, 0);
