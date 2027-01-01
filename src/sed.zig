@@ -118,6 +118,7 @@ const Program = struct {
             var c = try p.next();
             if (c == '\n') return error.Syntax;
             if (c == '\\') {
+                if (p.rest.len == 0 and delim[0] == '\n') break;
                 c = try p.next();
                 if (delim[0] != '\n' and c == 'n') c = '\n' else if (escapes) try buf.append(p.a, '\\');
                 if (delim[0] == '\n' and c == '\n') p.space();
@@ -261,16 +262,29 @@ const Program = struct {
     // rline ends at an unescaped newline. Only command-line scripts
     // receive a synthetic final newline, which may itself be escaped.
     fn parse(p: *Program, source: Str, file: bool) !void {
-        var start: usize = 0;
-        var escaped = false;
-        for (source, 0..) |c, i| {
-            if (!escaped and c == '\n') {
-                try p.parseLine(source[start..i]);
-                start = i + 1;
-            }
-            escaped = !escaped and c == '\\';
+        var rest = source;
+        while (rest.len != 0) {
+            // rline stores through lbend inclusively. Keep consuming
+            // escaped newlines even past the buffer or the first NUL.
+            var left: usize = line_size + 1;
+            var escaped = false;
+            var line: Bytes = .empty;
+            while (rest.len != 0) {
+                // Bgetrune waits for a full rune. argv uses chartorune.
+                if (file and rest.len < utf.required(rest[0])) return;
+                const r = utf.decode(rest).?;
+                rest = rest[r.width..];
+                if (!escaped and r.value == '\n') break;
+                escaped = !escaped and r.value == '\\';
+                if (r.value == 0) left = 0;
+                if (left == 0) continue;
+                left -= 1;
+                var bytes: [4]u8 = undefined;
+                const width = utf.runetochar(&bytes, r.value);
+                try line.appendSlice(p.a, bytes[0..width]);
+            } else if (file or escaped) return;
+            try p.parseLine(line.items);
         }
-        if (!file and !escaped and start < source.len) try p.parseLine(source[start..]);
     }
 
     fn parseLine(p: *Program, source: Str) !void {

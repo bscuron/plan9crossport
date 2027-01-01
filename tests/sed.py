@@ -145,3 +145,22 @@ with tempfile.TemporaryDirectory() as tmp:
             check("H;g", data=(unit * n + "\n").encode())
     check("h;G;y/a/λ/", data=b"a" * 4096 + b"\n")
     check("1h;2G", data=("λ" * 98 + "\n" + "a" * 8100 + "\n").encode())
+
+    # rline stores through lbend, consuming the rest of a logical line
+    # even if a continuation or embedded NUL hides its remaining bytes.
+    for script in (
+        " " * 8192 + "p", " " * 8193 + "p\n=",
+        "a\\\n" + "λ" * 8200, "i\\\n" + "🐈" * 8190 + "tail",
+        "i\\\n" + "x" * 8189 + "\\\nignored\np",
+        "s/a/" + "λ" * 8189 + "/", " " * 8193 + "\\\n?\np",
+    ):
+        check("-n", script, data=b"a\n")
+        pattern.write_bytes((script + "\n").encode())
+        check("-n", "-f", pattern, data=b"a\n")
+    for source in (
+        b"p\0q\n=\n", b"s/a/\0/g\n", b"\0p\n=\n", b"i\\\ntext\0ignored\n",
+        b"p\0\\\n?\n=\n", b"s/a/\xff/gp\n", b"i\\\nf\xc3o\n", b"z\xff\np\n",
+        b"i\\\nfoo\xff\n", b"i\\\nfoo\xff\np\n",
+    ):
+        pattern.write_bytes(source)
+        check("-n", "-f", pattern)
