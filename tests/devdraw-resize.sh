@@ -233,6 +233,33 @@ void moveclip(int restack) {
         freeimage(base);
     }
 }
+void unloadclip(void) {
+    // Read a clear window, one hidden-window pixel, the entire
+    // partially obscured window, then a clear child on that window.
+    for(int mode=0;mode<4;mode++){
+        Image *base=allocimage(display,Rect(0,0,8,8),XRGB32,0,0x555555ff);
+        Screen *s=allocscreen(base,display->black,0);
+        Image *win=allocwindow(s,Rect(1,1,5,6),Refbackup,DWhite);
+        if(originwindow(win,Pt(1,1),Pt(0,1))<0)sysfatal("offset move: %r");
+        Image *cover=nil;
+        if(mode)cover=allocwindow(s,Rect(3,1,4,6),Refbackup,DBlack);
+        if(mode!=3)draw(win,win->r,display->black,nil,ZP);
+        Rectangle r=mode==1?Rect(1,3,2,4):win->r;
+        uchar data[80];
+        Screen *nested=mode==3?allocscreen(win,display->white,0):nil;
+        Image *child=nested?allocwindow(nested,win->r,Refbackup,DBlack):win;
+        if(unloadimage(child,r,data,sizeof data)!=Dx(r)*Dy(r)*4)sysfatal("unload: %r");
+        if(nested){ freeimage(child); freescreen(nested); }
+        if(cover)freeimage(cover);
+        draw(win,win->r,display->white,nil,ZP);
+        replclipr(base,0,Rect(2,0,8,8));
+        if(originwindow(win,win->r.min,Pt(4,1))<0)sysfatal("move: %r");
+        sample(base,"moved after unload");
+        freeimage(win);
+        freescreen(s);
+        freeimage(base);
+    }
+}
 void clippedbase(void) {
     Image *base,*a,*b;
     Screen *first,*second;
@@ -631,6 +658,7 @@ void main(int argc, char **argv) {
   clippedbase();
   moveclip(0);
   moveclip(1);
+  unloadclip();
   freescreenbase();
   moveparent();
   attachscreen();

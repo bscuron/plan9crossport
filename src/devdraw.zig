@@ -698,6 +698,14 @@ pub const Device = struct {
             const bytes = try d.newReply(n);
             errdefer d.discardReply();
             _ = try mem.unloadmemimage(im, area, bytes);
+            var view = d.views.get(try d.resolve(id));
+            var read = area;
+            while (view) |v| {
+                const stack = d.screens.getPtr(v.screen).?;
+                read = stack.state.unloaded(v.window, read) orelse break;
+                view = stack.parent;
+                if (view != null) stack.state.expose(read);
+            }
         } else {
             const load = if (op == 'y') mem.loadmemimage(im, area, r.buffered()) else mem.cloadmemimage(im, area, r.buffered());
             const consumed = load catch return error.BadWriteImage;
