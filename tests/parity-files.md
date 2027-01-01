@@ -780,3 +780,15 @@ authentication error. Attaching fid 2 with afid 1 succeeds only after
 the invalid specifier is cleared. Walk to x, flush an absent tag and
 clunk the walked fid. The next root read is empty. Walk to x again
 and disconnect with the fid live to check session cleanup.
+
+### lib9p root attach and default authentication
+
+Run the C lib9p Srv over private pipes with argv0 set to fontsrv,
+no auth callback and an attach callback returning the root directory
+qid for any name, as in fontsrv xattach. Send the seven requests in
+the fontsrv fid validation test with aname x and tag 1. Check that
+Tauth reports the server name, a failed attach releases its number,
+and a duplicate fid takes precedence over an unknown afid. The last
+two attaches succeed with an existing afid and with afid equal to
+the newly allocated fid. The mntgen test exercises the same lib9p
+helpers with its additional attach name check.
