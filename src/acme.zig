@@ -120,8 +120,12 @@ const Alloc = std.mem.Allocator;
 pub const Window = struct {
     session: @import("client.zig").Session,
     id: u32,
+    addr_open: bool = false,
+
+    pub const Address = struct { q0: u32, q1: u32 };
 
     pub fn connect(w: *Window, io: Io, address: Str, user: Str, id: ?u32) !void {
+        w.addr_open = false;
         try w.session.connect(io, address, user, "", false);
         errdefer w.close(io);
         const c = &w.session.client;
@@ -155,9 +159,46 @@ pub const Window = struct {
         errdefer w.clunk();
         try c.open(mode);
     }
+    // libacme's wfid keeps addr open. The server resets both addr and
+    // limit on the first open, so even a failed search must keep the fid.
+    // Fids 2, 3 and 4 belong to ctl, transient files and Events.
+    const addr_fid = 5;
+    fn useAddr(w: *Window) !void {
+        w.session.client.fid = addr_fid;
+        if (w.addr_open) return;
+        try w.openFile("addr", 2);
+        w.addr_open = true;
+    }
+    pub fn closeAddr(w: *Window) void {
+        if (!w.addr_open) return;
+        w.session.client.fid = addr_fid;
+        defer w.session.client.fid = 3;
+        w.clunk();
+        w.addr_open = false;
+    }
+    /// Set the current rune address, relative to the previous one when requested.
+    pub fn addr(w: *Window, expression: Str) !void {
+        defer w.session.client.fid = 3;
+        try w.useAddr();
+        try w.session.client.write(0, expression);
+    }
+    /// Like winreadaddr, read both endpoints at offset zero without advancing data.
+    pub fn readAddr(w: *Window) !Address {
+        defer w.session.client.fid = 3;
+        try w.useAddr();
+        var fields = std.mem.tokenizeAny(u8, try w.session.client.read(0), " \t\n");
+        const q0 = fields.next() orelse return error.InvalidAddress;
+        const q1 = fields.next() orelse return error.InvalidAddress;
+        return .{
+            .q0 = std.fmt.parseInt(u32, q0, 10) catch return error.InvalidAddress,
+            .q1 = std.fmt.parseInt(u32, q1, 10) catch return error.InvalidAddress,
+        };
+    }
     pub fn read(w: *Window, name: Str, out: *Io.Writer) !void {
-        try w.openFile(name, 0);
-        defer w.clunk();
+        const address = std.mem.eql(u8, name, "addr");
+        defer w.session.client.fid = 3;
+        if (address) try w.useAddr() else try w.openFile(name, 0);
+        defer if (!address) w.clunk();
         var off: u64 = 0;
         while (true) {
             const data = try w.session.client.read(off);
@@ -167,11 +208,50 @@ pub const Window = struct {
         }
     }
     pub fn write(w: *Window, name: Str, data: Str) !void {
+        if (std.mem.eql(u8, name, "addr")) return w.addr(data);
         try w.openFile(name, 1);
         defer w.clunk();
         try w.session.client.write(0, data);
     }
 };
+
+test "libacme retains the address fid across failed searches and explicit reads" {
+    const t = std.testing;
+    const Msg = @import("ninep.zig").Message;
+    var responses: [512]u8 = undefined;
+    var len: usize = 0;
+    for ([_]Msg{
+        .{ .kind = .Rwalk, .nwalk = 2 },
+        .{ .kind = .Ropen },
+        .{ .kind = .Rwrite, .count = 5 },
+        .{ .kind = .Rread, .data = "          1           3 " },
+        .{ .kind = .Rwrite, .count = 10 },
+        .{ .kind = .Rerror, .ename = "address out of range" },
+        .{ .kind = .Rread, .data = "          1           3 " },
+        .{ .kind = .Rread },
+        .{ .kind = .Rclunk },
+        .{ .kind = .Rwalk, .nwalk = 2 },
+        .{ .kind = .Ropen },
+        .{ .kind = .Rread, .data = "          0           0 " },
+    }) |msg| len += (try msg.encode(responses[len..])).len;
+    var input = Io.Reader.fixed(responses[0..len]);
+    var requests = Io.Writer.Allocating.init(t.allocator);
+    defer requests.deinit();
+    var w = Window{ .id = 7, .session = undefined };
+    w.session.client = .{ .reader = &input, .writer = &requests.writer, .fid = 3, .quiet = true };
+    try w.write("addr", "#1,#3");
+    try t.expectEqual(Window.Address{ .q0 = 1, .q1 = 3 }, try w.readAddr());
+    try w.ctl("limit=addr");
+    try t.expectError(error.Remote, w.addr("/λ/"));
+    try t.expectEqual(3, w.session.client.fid);
+    var raw: [24]u8 = undefined;
+    var out = Io.Writer.fixed(&raw);
+    try w.read("addr", &out);
+    try t.expectEqualStrings("          1           3 ", out.buffered());
+    w.closeAddr();
+    try t.expectEqual(Window.Address{ .q0 = 0, .q1 = 0 }, try w.readAddr());
+    try t.expectEqual(0, input.bufferedLen());
+}
 
 fn filterListing(a: Alloc, listing: Str, out: *Io.Writer) !void {
     var lines = std.mem.tokenizeScalar(u8, listing, '\n');
