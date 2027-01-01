@@ -282,6 +282,8 @@ const Stats = struct {
     opt: *const Options,
     machines: []Machine,
     rows: std.ArrayList(Row) = .empty,
+    // stats.c tracks the last add/drop action, even for repeated flags.
+    present: [metrics.len]bool = @splat(false),
     next_color: usize = 0,
     redraw: bool = true,
     changed_max: bool = false,
@@ -298,6 +300,7 @@ const Stats = struct {
         errdefer s.a.free(traces);
         @memset(traces, .{});
         try s.rows.append(s.a, .{ .metric = metric, .color = s.next_color, .palette = Palette.init(s.next_color), .traces = traces });
+        s.present[@backingInt(metric)] = true;
         s.next_color = (s.next_color + 1) % 6;
     }
     fn configure(s: *Stats) !void {
@@ -325,14 +328,16 @@ const Stats = struct {
         };
         if (s.rows.items.len == 0) try s.add(.load);
     }
-    fn find(s: *Stats, metric: Metric) ?usize {
-        for (s.rows.items, 0..) |row, i| if (row.metric == metric) return i;
-        return null;
-    }
     fn toggle(s: *Stats, metric: Metric) !void {
-        if (s.find(metric)) |i| {
-            if (s.rows.items.len > 1) s.rows.orderedRemove(i).deinit(s.a);
-        } else try s.add(metric);
+        if (!s.present[@backingInt(metric)]) return s.add(metric);
+        if (s.rows.items.len == 1) return;
+        for (s.rows.items, 0..) |row, i| {
+            if (row.metric != metric) continue;
+            s.rows.orderedRemove(i).deinit(s.a);
+            s.present[@backingInt(metric)] = false;
+            return;
+        }
+        unreachable;
     }
     fn update(s: *Stats, io: Io, push: bool) void {
         s.redraw = !push;
@@ -553,7 +558,7 @@ pub fn run(io: Io, a: Alloc, env: *const Env, _: Str, args: []const [:0]const u8
                         dirty = true;
                     } else dirty = popup.motion(p);
                 } else if (mouse.buttons == 4) {
-                    for (metrics, 0..) |metric, i| names[i] = try std.fmt.bufPrint(&labels[i], "{s}{s}", .{ if (stats.find(metric) == null) "add  " else "drop ", @tagName(metric) });
+                    for (metrics, 0..) |metric, i| names[i] = try std.fmt.bufPrint(&labels[i], "{s}{s}", .{ if (stats.present[i]) "drop " else "add  ", @tagName(metric) });
                     menu = try Menu.open(screen, &menu_font, &names, p, last);
                     const item = menu.?.layout.item(menu.?.selected.?);
                     win.warp(d.divpt(d.addpt(item.min, item.max), 2));
@@ -654,4 +659,21 @@ test "maximum changes resample all rows without scrolling the load history twice
     try t.expect(stats.redraw);
     try t.expectEqual(6, load.ticks);
     try t.expectEqualSlices(u64, &.{ 0, 130, 130, 0 }, stats.rows.items[1].traces[0].history.items);
+}
+
+test "overlapping network flags drop the first copy then offer add" {
+    const t = std.testing;
+    const opt = try Options.parse(&.{"-En"});
+    var machines = [_]Machine{.{ .name = "local" }};
+    var stats = Stats{ .a = t.allocator, .machines = &machines, .opt = &opt };
+    defer stats.deinit();
+    try stats.configure();
+    try stats.toggle(.etherin);
+    try t.expect(!stats.present[@backingInt(Metric.etherin)]);
+    try t.expectEqual(Metric.etherout, stats.rows.items[0].metric);
+    try t.expectEqual(Metric.etherin, stats.rows.items[1].metric);
+    try stats.toggle(.etherin);
+    try t.expect(stats.present[@backingInt(Metric.etherin)]);
+    try t.expectEqual(5, stats.rows.items.len);
+    try t.expectEqual(Metric.etherin, stats.rows.items[4].metric);
 }

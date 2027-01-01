@@ -87,15 +87,16 @@ int main(int argc, char **argv){
         XWarpPointer(d,None,w,0,0,0,0,160,120);
         XTestFakeButtonEvent(d,3,True,CurrentTime);
         capture(d,w);
-        XWarpPointer(d,None,w,0,0,0,0,160,86);
+        XWarpPointer(d,None,w,0,0,0,0,160,argv[1][0]=='d' ? 56 : 86);
         capture(d,w);
         XTestFakeButtonEvent(d,3,False,CurrentTime);
         capture(d,w);
-        /* Reopen on the previous selection, then cancel outside. */
+        /* Reopen on the previous selection. With -cc the first drop
+           changes context to "add" despite the remaining copy. */
         XWarpPointer(d,None,w,0,0,0,0,305,235);
         XTestFakeButtonEvent(d,3,True,CurrentTime);
         capture(d,w);
-        XWarpPointer(d,None,w,0,0,0,0,5,5);
+        if(argv[1][0]!='d') XWarpPointer(d,None,w,0,0,0,0,5,5);
         XTestFakeButtonEvent(d,3,False,CurrentTime);
         capture(d,w);
         /* Scroll to the last rows and select a previously hidden item. */
@@ -152,12 +153,13 @@ for args in (["-Ymw","-W320x240"],["-LS2","-nI","local.example","other.example:f
     b=run(sys.argv[1],args)
     assert a[1:] == b[1:], (a[1:], b[1:])
     assert a[0] == b[0], (args, sum(i!=j for i,j in zip(a[0],b[0])))
-a=run("./ref",["-T30","-l"],"menu")
-b=run(sys.argv[1],["-T30","-l"],"menu")
-assert a[1:] == b[1:]
-for i in range(9):
-    x,y=(data[0][i*size:(i+1)*size] for data in (a,b))
-    assert x==y, (i, sum(c!=d for c,d in zip(x,y)))
+for flag,mode in (("-l","menu"),("-cc","duplicate")):
+    a=run("./ref",["-T30",flag],mode)
+    b=run(sys.argv[1],["-T30",flag],mode)
+    assert a[1:] == b[1:]
+    for i in range(9):
+        x,y=(data[0][i*size:(i+1)*size] for data in (a,b))
+        assert x==y, (mode, i, sum(c!=d for c,d in zip(x,y)))
 for flag in ("-z", "-S0", "-T", "-F", "-W"):
     a=sp.run(["./ref",flag],capture_output=True,timeout=5)
     b=sp.run([sys.argv[1],flag],capture_output=True,timeout=5)
