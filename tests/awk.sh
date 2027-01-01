@@ -104,3 +104,7 @@ compare 'BEGIN{printf "%.1100f\n",1.7976931348623157e308}'
 # C-string prefix, while other values narrowing to zero keep left padding.
 compare 'BEGIN{printf "a%cb%cc\n",0,""; x=sprintf("a%cb",0);print length(x),x}'
 compare 'BEGIN{printf "[%4c][%-4c][%04c][%03c]\n","",256,65,0.5}'
+# The C conversion buffer is 100 bytes. High precision %g discards
+# trailing zeros, so these outputs fit even at a large precision.
+compare 'BEGIN{CONVFMT="%% %.3lf %%";print 1/3,2;CONVFMT="%%";print 1/3;CONVFMT="[%+07.2F]";print 2/3}'
+compare 'BEGIN{CONVFMT="%.2048g";print 1/3;CONVFMT="%.65536G";print 1/7;CONVFMT="%99.2f";print 2/3}'

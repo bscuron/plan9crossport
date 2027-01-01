@@ -589,11 +589,11 @@ const Engine = struct {
         if (v.text != null or v.number == @trunc(v.number)) return v.str(e.scratch);
         const fmt = e.get("CONVFMT").text orelse "%.6g";
         if (eq(fmt, "%.6g")) return v.str(e.scratch);
-        const f = try Format.parse(fmt);
+        const f = try Format.parseAwk(fmt);
         var w = Io.Writer.Allocating.init(e.scratch);
-        try w.writer.writeAll(f.before);
+        try Format.literal(&w.writer, f.before);
         if (f.verb != 0) try floatField(&w.writer, f, v.number);
-        try w.writer.writeAll(f.after);
+        try Format.literal(&w.writer, f.after);
         return w.written();
     }
     fn fieldText(out: *Io.Writer, f: Format, prefix: Str, digits: Str, zeros: usize) !void {
