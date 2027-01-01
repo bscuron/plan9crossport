@@ -603,3 +603,20 @@ with the expanded range and original flag on the first event.
 The last receive yields nil. The Zig `Events.pump` test splits the
 expansion across two 9P reads and checks for a closed queue after
 the same pair of events.
+
+### lib9pclient file cursor
+
+Run C `read.c`, `write.c` and `seek.c` with a private `CFid`,
+`msize = IOHDRSZ + 4` and a stub for `_fsrpc`. Return successive
+counts of 2, 1, 0, 3, 2, 1, 0, 4, −1, 1, −1 and −1. Negative
+counts indicate failed RPCs. The Zig file cursor test uses encoded
+9P responses for this sequence.
+
+* `fsreadn` of six bytes reads at 0, 2 and 3 and returns three.
+* `fspread` of two bytes at 9 clamps a three-byte reply to two.
+* `fswrite` of abc writes at 3, retries c at 5 and returns three.
+  An empty write sends one request at 6.
+* A relative seek by −10 fails and leaves the cursor at 6.
+* `fspwrite` of five bytes at 20 returns four after failure at 24.
+* The next two six-byte `fsreadn` calls return one and then an error.
+  The final cursor is 7.
