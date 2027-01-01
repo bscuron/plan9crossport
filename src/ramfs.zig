@@ -710,14 +710,20 @@ fn protect(io: Io) !void {
     try ctl.writeStreamingAll(io, "private\n");
 }
 
-pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, args: []const [:0]const u8, out: *Io.Writer) !u8 {
+extern "c" fn strerror(code: c_int) [*:0]const u8;
+
+pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, argv0: Str, args: []const [:0]const u8, out: *Io.Writer) !u8 {
     const opts = Options.parse(args) catch {
         std.debug.print("usage: ramfs [-is] [-m mountpoint]\n", .{});
         return 1;
     };
+    var protection_error: ?anyerror = null;
     if (opts.private) protect(io) catch |err| switch (@as(anyerror, err)) {
         error.Canceled => return error.Canceled,
-        else => std.debug.print("can't protect ramfs\n", .{}),
+        else => {
+            protection_error = err;
+            std.debug.print("can't protect ramfs\n", .{});
+        },
     };
     if (!opts.stdio) {
         var owner = try Server.init(a, user, seconds(io));
@@ -729,7 +735,22 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     }
     var buf: [max_frame]u8 = undefined;
     var input = Io.File.stdin().readerStreaming(io, &buf);
-    try serve(io, a, user, &input.interface, out, opts.debug);
+    // The Unix parent exits successfully while the child diagnoses the
+    // end of its stdio stream. A failed -p open leaves errno set for %r.
+    serve(io, a, user, &input.interface, out, opts.debug) catch |err| switch (err) {
+        error.InvalidLength => {
+            std.debug.print("{s}: mount read: bad length in 9P2000 message header\n", .{argv0});
+            return 0;
+        },
+        else => return err,
+    };
+    const builtin = @import("builtin");
+    const reason = if (protection_error) |err|
+        @import("metadata.zig").errorText(err)
+    else if (builtin.link_libc)
+        std.mem.span(strerror(0))
+    else if (builtin.os.tag == .linux) "Success" else "No error";
+    std.debug.print("{s}: mount eof: {s}\n", .{ argv0, reason });
     return 0;
 }
 
@@ -743,7 +764,7 @@ fn serveLoop(io: Io, s: *Server, in: *Io.Reader, out: *Io.Writer, debug: bool) !
     const name = if (s.image) |image| image.name else "ramfs";
     const trace = debug and s.image == null and s.backend == null;
     const options = lib9p.Options{
-        .decode = if (s.image == null and s.backend == null) decodeRequest else null,
+        .read_message = if (s.image == null and s.backend == null) readRequest else null,
         .debug_name = if (debug and !trace) name else null,
         .mutex = if (s.shared) |host| &host.mutex else null,
     };
@@ -752,8 +773,12 @@ fn serveLoop(io: Io, s: *Server, in: *Io.Reader, out: *Io.Writer, debug: bool) !
 }
 
 // ramfs io() continues after convM2S rejects a complete message.
-fn decodeRequest(frame: []u8) ?Msg {
-    return (Msg.convM2S(frame) catch return null).message;
+fn readRequest(in: *Io.Reader, buf: []u8) !?Msg {
+    while (true) {
+        const n = try p.read9pmsg(in, buf);
+        if (n == 0) return null;
+        return (Msg.convM2S(buf[0..n]) catch continue).message;
+    }
 }
 
 // ramfs -D emits each %F before dispatch and again before encoding

@@ -9,9 +9,9 @@ pub const File = @import("9ptree.zig").File;
 pub const Readdir = @import("9ptree.zig").Readdir;
 
 pub const Options = struct {
-    /// Override decoding of complete frames. Returning null skips a
-    /// message without a reply. Framing and size errors still end the loop.
-    decode: ?*const fn ([]u8) ?Msg = null,
+    /// Servers using read9pmsg can supply their own framing and
+    /// conversion policy. The returned message borrows the input buffer.
+    read_message: ?*const fn (*Io.Reader, []u8) anyerror!?Msg = null,
     debug_name: ?[]const u8 = null,
     /// Protect shared state while handling the request and serializing any
     /// borrowed reply data. Transport reads and writes run outside the lock.
@@ -67,8 +67,8 @@ pub fn serve(io: Io, in: *Io.Reader, out: *Io.Writer, options: Options, context:
     var input: [max_frame]u8 = undefined;
     var output: [max_frame]u8 = undefined;
     var limit: u32 = max_frame;
-    while (try receiveFrame(in, input[0..limit])) |bytes| {
-        const t = if (options.decode) |decode| decode(input[0..bytes.len]) orelse continue else try Msg.decode(bytes);
+    const read_message = options.read_message orelse receive;
+    while (try read_message(in, input[0..limit])) |t| {
         const frame = blk: {
             if (options.mutex) |m| try m.lock(io);
             defer if (options.mutex) |m| m.unlock(io);
