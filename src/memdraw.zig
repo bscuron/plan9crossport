@@ -598,6 +598,28 @@ fn div255(x: u32) u32 {
 }
 /// Source and destination contain premultiplied RGBA components.
 pub fn composite(src: u32, dst: u32, coverage: u8, op: Op) u32 {
+    return compositeLayout(src, dst, coverage, op, 0);
+}
+
+// readbyte and readcmap expand alpha images to RGBA except for
+// direct access to finite, byte-aligned pixels. chanmatch requires
+// matching four-byte rows before C uses CALC42 for a two-input blend.
+fn rgbaLayout(im: Image) u32 {
+    if (!alphaChannel(im.chan) or hasChannel(im.chan, 3)) return 0;
+    if (im.repl or !byteChannels(im.chan) or hasChannel(im.chan, 5)) return draw.RGBA32;
+    return if (im.depth == 32 and missingRgb(im.chan) == 0) im.chan else 0;
+}
+
+// CALC22 rounds two components in a single 32-bit word. A raw
+// component above alpha can overflow either half of the word, so
+// independently rounding each byte gives different pixels.
+fn blendPair(src: u32, dst: u32, fs: u32, fd: u32) u32 {
+    const mask = 0x00ff00ff;
+    const sum = fs * (src & mask) +% fd * (dst & mask) +% 0x00800080;
+    return ((sum +% ((sum >> 8) & mask)) >> 8) & mask;
+}
+
+fn compositeLayout(src: u32, dst: u32, coverage: u8, op: Op, layout: u32) u32 {
     const m: u32 = coverage;
     const sa = div255(m * (src & 255));
     const da = dst & 255;
@@ -613,6 +635,11 @@ pub fn composite(src: u32, dst: u32, coverage: u8, op: Op) u32 {
         .D, .DoverS => 255,
         else => 0,
     };
+    if (layout != 0 and fs + fd > 255) {
+        const s = encode(layout, src);
+        const d = encode(layout, dst);
+        return decode(layout, blendPair(s, d, fs, fd) | (blendPair(s >> 8, d >> 8, fs, fd) << 8));
+    }
     var result: u32 = 0;
     inline for (.{ 0, 8, 16, 24 }) |shift| {
         // libmemdraw stores CALC12 in an unsigned byte. Raw images can
@@ -784,6 +811,8 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
     // Expanded scanlines (including conversion to grey) use zero.
     const solid = solid_fill or solid_masked;
     const missing = if (src.depth >= 8 and (solid or (!src.repl and !convert_grey and byteChannels(src.chan)))) missingRgb(src.chan) else 0;
+    const src_layout = rgbaLayout(src);
+    const layout = if (src_layout == rgbaLayout(dst)) src_layout else 0;
     const use_alpha = if (stencil) |m| alphaChannel(m.chan) else false;
     // GREY1 aligned copies read the mask in byte traversal order.
     // readbyte also uses a finite alpha mask directly when the source
@@ -829,7 +858,7 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
             // readbyte converts color to grey before multiplying by
             // coverage. Converting after the blend changes rounding.
             const input = if (convert_grey) (encode(draw.GREY8, s) * 0x01010100) | (s & 255) else s;
-            const color = composite(input, dst.rgba(p), coverage, op);
+            const color = compositeLayout(input, dst.rgba(p), coverage, op, layout);
             dst.put(p, encode(dst.chan, color) & write_mask);
         }
     }
@@ -862,6 +891,45 @@ test "RGB16 blends narrow raw RGBA components to bytes before repacking" {
         rgba.put(draw.ZP, 0x48ffb66d);
         try memimagedraw(rgba, r, rgb, draw.ZP, stencil, draw.ZP, .DoverS);
         try std.testing.expectEqual(([_]u32{ 0xc7530fff, 0xa43cf7d7 })[i], rgba.pixel(draw.ZP));
+    }
+}
+
+test "overflow in packed alpha scanlines follows C component pairs" {
+    const a = std.testing.allocator;
+    const r = draw.Rect(0, 0, 16, 2);
+    var mask = try Image.init(a, r, draw.GREY1);
+    defer mask.deinit();
+    @memcpy(mask.data, &[_]u8{ 0x53, 0xba, 0x62, 0x55 });
+    var grey = try Image.init(a, r, draw.GREY8);
+    defer grey.deinit();
+    grey.fill(0xbbbbbbff);
+
+    // Raw source bytes deliberately exceed alpha. Compare C scanlines
+    // in both matching and mismatched channel orders, including the
+    // expanded RGBA rows of replicated two-byte images.
+    const channels = [_]u32{ draw.strtochan("a8r8"), draw.strtochan("r8a8"), draw.RGBA32, draw.ARGB32, draw.ABGR32, draw.strtochan("a4r4g4b4") };
+    const checksums = [_]u32{ 0x1a55645d, 0xfa6a6ea4, 0x27015055, 0x049df036, 0x05ae2c6a, 0xd65361bf };
+    for (channels, checksums, 0..) |chan, expected, c| {
+        var crc = std.hash.Crc32.init();
+        for (channels[2..]) |out| {
+            var dst = try Image.init(a, r, out);
+            defer dst.deinit();
+            for ([_]bool{ true, false }) |repl| {
+                var src = try Image.init(a, if (repl) draw.Rect(0, 0, 7, 2) else r, chan);
+                defer src.deinit();
+                for (src.data, 0..) |*byte, i| byte.* = @truncate(i * 57 + 81);
+                src.repl = repl;
+                src.clipr = r;
+                for ([_]?Image{ null, mask, grey }) |stencil| {
+                    for (0..12) |op| {
+                        for (dst.data, 0..) |*byte, i| byte.* = if (c < 2 and out == draw.RGBA32 and i % 4 == 0) 255 else @truncate(13 + i * 45);
+                        try memimagedraw(dst, r, src, draw.ZP, stencil, draw.ZP, @fromBackingInt(@intCast(op)));
+                        crc.update(dst.data);
+                    }
+                }
+            }
+        }
+        try std.testing.expectEqual(expected, crc.final());
     }
 }
 
