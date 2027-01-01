@@ -271,3 +271,14 @@ For `New abc` with `two` selected as a chord, window 2 opens `two`,
 window 3 holds the missing `abc`, and window 4 reports the missing
 file in `+Errors`. No file is created until Put. With `Kill abc` the
 two missing process warnings also list `two` before `abc`.
+
+### Missing files on 9P Get
+
+In a private Acme with a disposable file containing `αβγ\nrow\n`, set
+`addr` to `#1,#3`, write `dot=addr` to `ctl` and remove the disk file.
+Writing `get` clears the body and selection, leaves the file absent,
+and clears the dirty field in `ctl`. A subsequent `data` read reports
+`address out of range`. Setting `dirty` before Get requires sending Get
+twice. The first request warns and leaves `βγ` selected. As with
+interactive Get, the port keeps a recovery entry for Undo. The
+reference shows no Undo entry after this reset.
