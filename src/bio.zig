@@ -660,7 +660,9 @@ test "Bprint returns formatted bytes and flushes before an incomplete rune" {
     try t.expectEqual(7, w.buffered());
     try t.expectEqual(fill.len, (try file.stat(t.io)).size);
     const large: [2 * buffer_size]u8 = @splat('z');
-    try t.expectEqual(large.len, try w.vprint("%s", &.{.{ .str = &large }}));
+    var count: c_int = -1;
+    try t.expectEqual(large.len, try w.vprint("%s%n", &.{ .{ .str = &large }, .{ .count = .{ .int = &count } } }));
+    try t.expectEqual(@as(c_int, @intCast(large.len)), count);
     try t.expectEqual(7, w.buffered());
     try w.flush();
     var check: [7]u8 = undefined;

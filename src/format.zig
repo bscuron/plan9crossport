@@ -14,6 +14,7 @@ pub const Arg = union(enum) {
     int: i64,
     uint: u64,
     float: f64,
+    count: Count,
     message: *const ninep.Message,
     dir: *const ninep.Stat,
     str: ?Str,
@@ -25,6 +26,23 @@ pub const Arg = union(enum) {
             .uint => |u| u,
             else => error.InvalidArgument,
         };
+    }
+};
+
+/// Explicit, typed destinations for lib9's %n family.
+pub const Count = union(enum) {
+    byte: *i8,
+    short: *i16,
+    int: *c_int,
+    long: *c_long,
+    vlong: *i64,
+
+    fn store(self: Count, s: Spec, n: usize) !void {
+        const expected: std.meta.Tag(Count) = if (s.long >= 2) .vlong else if (s.long == 1) .long else if (s.short >= 2) .byte else if (s.short == 1) .short else .int;
+        if (std.meta.activeTag(self) != expected) return error.InvalidArgument;
+        switch (self) {
+            inline else => |ptr| ptr.* = @truncate(@as(i64, @bitCast(@as(u64, n)))),
+        }
     }
 };
 
@@ -306,8 +324,51 @@ pub fn fmtprint(out: *Writer, format: Str, values: []const Arg) !void {
     return render(out, format, values, null);
 }
 
-fn render(out: *Writer, format: Str, values: []const Arg, reg: ?*const Registry) !void {
-    const runes = RuneWriter.fromWriter(out);
+/// Arbitrary streams, including Bprint, count from the start of this
+/// invocation. Keep the count across any number of downstream flushes.
+const Counter = struct {
+    dest: *Writer,
+    count: usize = 0,
+    out: Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+
+    fn drain(w: *Writer, data: []const Str, splat: usize) Writer.Error!usize {
+        const c: *Counter = @fieldParentPtr("out", w);
+        const n = try c.dest.writeSplat(data, splat);
+        c.count += n;
+        return n;
+    }
+};
+
+fn outputCount(out: *Writer) usize {
+    if (RuneWriter.fromWriter(out)) |rw| return rw.committed + rw.list.items.len;
+    const drain = out.vtable.drain;
+    if (drain == Counter.drain) return @as(*Counter, @fieldParentPtr("out", out)).count;
+    if (drain == FileFormat.drain) return @as(*FileFormat, @fieldParentPtr("out", out)).committed + out.end;
+    if (drain == StringFormat.drain) {
+        const f: *StringFormat = @fieldParentPtr("writer", out);
+        return f.committed + out.end;
+    }
+    return out.end;
+}
+
+/// Install with Registry.fmtinstall for H (hex), < (base32) or [ (base64).
+pub fn encodefmt(out: *Writer, s: Spec, args: *[]const Arg) !void {
+    const a = try next(args);
+    if (a != .str) return error.InvalidArgument;
+    try @import("encoding.zig").encodefmt(std.heap.page_allocator, out, s.field, s.verb, s.long != 0, a.str);
+}
+
+fn render(dest: *Writer, format: Str, values: []const Arg, reg: ?*const Registry) !void {
+    const runes = RuneWriter.fromWriter(dest);
+    var counter: Counter = .{ .dest = dest };
+    var out = dest;
+    const drain = dest.vtable.drain;
+    if (runes == null and drain != boundedDrain and drain != Counter.drain and drain != FileFormat.drain and drain != StringFormat.drain) {
+        for (values) |value| if (value == .count) {
+            out = &counter.out;
+            break;
+        };
+    }
     const locale: Locale = if (reg) |r| r.locale else .{};
     var args = values;
     var fmt = std.mem.sliceTo(format, 0);
@@ -336,6 +397,11 @@ fn render(out: *Writer, format: Str, values: []const Arg, reg: ?*const Registry)
         };
         switch (s.verb) {
             'd', 'x', 'X', 'b', 'o', 'p' => try s.integer(out, try next(&args), locale),
+            'n' => {
+                const a = try next(&args);
+                if (a != .count) return error.InvalidArgument;
+                try a.count.store(s, outputCount(out));
+            },
             'M' => {
                 const mode: u32 = @truncate(try (try next(&args)).bits());
                 try s.field.fmtstrcpy(out, &ninep.dirmodefmt(mode));
@@ -502,6 +568,7 @@ pub const RuneWriter = struct {
 
     out: Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
     list: std.ArrayList(u32),
+    committed: usize = 0,
     allocator: ?std.mem.Allocator = null,
 
     fn fromWriter(out: *Writer) ?*RuneWriter {
@@ -547,16 +614,41 @@ pub fn fmtrune(out: *Writer, rune: u32) !void {
     try out.writeAll(buf[0..utf.runetochar(&buf, rune)]);
 }
 
-pub fn fmtstrinit(a: std.mem.Allocator) !Writer.Allocating {
-    return .initCapacity(a, 32);
+/// fmtstrflush rewinds the string but keeps Fmt.nfmt for later %n.
+pub const StringFormat = struct {
+    allocator: std.mem.Allocator,
+    writer: Writer,
+    committed: usize = 0,
+
+    pub fn deinit(f: *StringFormat) void {
+        f.allocator.free(f.writer.buffer);
+    }
+
+    fn drain(w: *Writer, data: []const Str, splat: usize) Writer.Error!usize {
+        const f: *StringFormat = @fieldParentPtr("writer", w);
+        var storage = Writer.Allocating.initOwnedSlice(f.allocator, w.buffer);
+        storage.writer.end = w.end;
+        defer {
+            w.buffer = storage.writer.buffer;
+            w.end = storage.writer.end;
+        }
+        return storage.writer.writeSplat(data, splat);
+    }
+};
+
+pub fn fmtstrinit(a: std.mem.Allocator) !StringFormat {
+    return .{ .allocator = a, .writer = .{
+        .buffer = try a.alloc(u8, 32),
+        .vtable = &.{ .drain = StringFormat.drain, .flush = Writer.noopFlush },
+    } };
 }
 
 /// The terminated result borrows the formatter's storage until the next write.
-pub fn fmtstrflush(f: *Writer.Allocating) ![:0]u8 {
-    try f.ensureUnusedCapacity(1);
+pub fn fmtstrflush(f: *StringFormat) ![:0]u8 {
     const n = f.writer.end;
-    f.writer.buffer[n] = 0;
-    f.clearRetainingCapacity();
+    f.writer.writeByte(0) catch return error.OutOfMemory;
+    f.committed += n;
+    f.writer.end = 0;
     return f.writer.buffer[0..n :0];
 }
 
@@ -569,6 +661,7 @@ pub fn runefmtstrflush(f: *RuneWriter) ![:0]u32 {
     const a = f.allocator orelse return error.InvalidArgument;
     try f.list.append(a, 0);
     const result = f.list.items[0 .. f.list.items.len - 1 :0];
+    f.committed += result.len;
     f.list.items.len = 0;
     return result;
 }
@@ -701,7 +794,9 @@ test "fmtfdflush counts bytes across flushes and rejects oversized runes" {
     try fmtprint(&f.out, "λ", &.{});
     try t.expectEqual(2, try fmtfdflush(&f));
     try t.expectEqual(2, try fmtfdflush(&f));
-    try fmtprint(&f.out, "abc", &.{});
+    var count: c_int = -1;
+    try fmtprint(&f.out, "abc%n", &.{.{ .count = .{ .int = &count } }});
+    try t.expectEqual(5, count);
     try t.expectEqual(5, try fmtfdflush(&f));
     try t.expectError(error.WriteFailed, fmtprint(&f.out, "🐈", &.{}));
     try t.expectEqual(5, try file.length(t.io));
@@ -729,4 +824,25 @@ test "saved errors stay local to the formatter and reset on system errors" {
     try t.expectEqualStrings("read: interrupted", buf[0..reg.rerrstr(&buf)]);
     reg.systemError("file not found");
     try t.expectEqualStrings("file not found", buf[0..reg.rerrstr(&buf)]);
+}
+
+test "count persists across string flushes and rejects mismatched output types" {
+    const t = std.testing;
+    var bytes = try fmtstrinit(t.allocator);
+    defer bytes.deinit();
+    var runes = try runefmtstrinit(t.allocator);
+    defer runes.deinit();
+    var count: c_int = -1;
+    const args = [_]Arg{.{ .count = .{ .int = &count } }};
+    for (1..4) |i| {
+        try fmtprint(&bytes.writer, "λ%n", &args);
+        try t.expectEqual(@as(c_int, @intCast(i * 2)), count);
+        try t.expectEqualStrings("λ", bytes.writer.buffered());
+        try t.expectEqualStrings("λ", try fmtstrflush(&bytes));
+        try fmtprint(&runes.out, "λ%n", &args);
+        try t.expectEqual(@as(c_int, @intCast(i)), count);
+        try t.expectEqualSlices(u32, &.{'λ'}, try runefmtstrflush(&runes));
+    }
+    try t.expectError(error.InvalidArgument, fmtprint(&bytes.writer, "%hn", &args));
+    try t.expectError(error.InvalidArgument, fmtprint(&bytes.writer, "%n", &.{.{ .int = 1 }}));
 }
