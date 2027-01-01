@@ -842,7 +842,7 @@ pub const Device = struct {
                 try out.writeInt(u32, len, .big);
             },
             6, 28 => if (body.len != @as(usize, if (kind == 6) 73 else 337)) return error.InvalidCursor,
-            8, 12, 30 => {},
+            12, 30 => {},
             else => return error.UnsupportedRequest,
         }
     }
@@ -962,6 +962,16 @@ fn requestMove(window: ?*Window, body: Str) !void {
     const y = std.mem.readInt(i32, body[4..8], .big);
     if (window) |w| try w.warpPointer(draw.Pt(x, y));
 }
+fn requestBounce(a: Alloc, window: ?*Window, display: ?Display, body: Str) !void {
+    if (body.len < 12) return error.BadMessage;
+    if (@hasDecl(Window, "bounceMouse")) {
+        const w = window orelse return;
+        const x = std.mem.readInt(i32, body[0..4], .big);
+        const y = std.mem.readInt(i32, body[4..8], .big);
+        const buttons = std.mem.readInt(u32, body[8..12], .big);
+        try w.bounceMouse(a, display.?.env, draw.Pt(x, y), buttons);
+    }
+}
 fn requestResize(device: *Device, window: ?*Window, events: *Events, body: Str) !void {
     var r = Io.Reader.fixed(body);
     const x = try r.takeInt(i32, .big);
@@ -1028,6 +1038,7 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
         const host = if (active) &window else null;
         const result = switch (kind) {
             4 => requestMove(host, body),
+            8 => requestBounce(a, host, display, body),
             24 => if (host) |w| w.foreground() else {},
             26 => requestResize(&device, host, &events, body),
             else => device.request(kind, body, &reply.writer),
