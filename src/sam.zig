@@ -114,7 +114,8 @@ const Parser = struct {
     }
 };
 
-const Change = struct { range: Range, text: Str };
+const Change = struct { range: Range, text: Str, replace: bool = false };
+const acme_rbufsize = (32 * 1024 + 24) / 4; // (Maxblock + IOHDRSZ) / sizeof(Rune)
 const Shell = struct {
     env: *const std.process.Environ.Map,
     last: Str = "",
@@ -307,7 +308,6 @@ const Editor = struct {
     // Acme's s_cmd copies each referenced match through a Rune buffer.
     // A final backslash without a following character is literal.
     fn acmeSubstitute(e: *Editor, groups: []const ?re.Span, replacement: Str, out: *Io.Writer) !void {
-        const rbufsize = (32 * 1024 + 24) / 4; // (Maxblock + IOHDRSZ) / sizeof(Rune)
         var i: usize = 0;
         while (i < replacement.len) : (i += 1) {
             var group: usize = 0;
@@ -324,7 +324,7 @@ const Editor = struct {
             }
             const capture = groups[group] orelse continue;
             const text = e.text[capture.start..capture.end];
-            if (text.len > rbufsize and runeCount(text) > rbufsize) {
+            if (text.len > acme_rbufsize and runeCount(text) > acme_rbufsize) {
                 if (group == 0) return e.acmeError("right hand side too long in substitution", .{});
                 return e.acmeError("replacement string too long", .{});
             }
@@ -502,6 +502,50 @@ const Editor = struct {
         };
         try e.changes.append(e.a, .{ .range = d, .text = s });
     }
+    fn replace(e: *Editor, d: Range, text: Str) !void {
+        if (e.acme_edit and text.len > acme_rbufsize) {
+            const count = runeCount(text);
+            if (count > acme_rbufsize) return e.acmeError("internal error: replacement string too large({d})", .{count});
+        }
+        const before = e.changes.items.len;
+        try e.change(d, text);
+        if (e.changes.items.len > before) e.changes.items[before].replace = true;
+    }
+    // elogreplace coalesces nearby replacements. Although the resulting
+    // text is identical, the combined deletion can collapse the selection.
+    fn acmeSelection(e: *Editor) !Range {
+        const Log = struct { range: Range, bytes: usize, runes: usize, replace: bool };
+        var log: std.ArrayList(Log) = .empty;
+        defer log.deinit(e.scratch);
+        for (e.changes.items) |c| {
+            const runes = runeCount(c.text);
+            if (log.items.len != 0 and c.replace) {
+                const last = &log.items[log.items.len - 1];
+                if (last.replace) {
+                    const gap = e.text[last.range.end..c.range.start];
+                    const n = runeCount(gap);
+                    if (n < 16 and last.runes + n + runes < acme_rbufsize) {
+                        last.range.end = c.range.end;
+                        last.bytes += gap.len + c.text.len;
+                        last.runes += n + runes;
+                        continue;
+                    }
+                }
+            }
+            try log.append(e.scratch, .{ .range = c.range, .bytes = c.text.len, .runes = runes, .replace = c.replace });
+        }
+        var dot = e.dot;
+        while (log.pop()) |entry| {
+            const lo = entry.range.start;
+            const hi = entry.range.end;
+            for ([_]*usize{ &dot.start, &dot.end }) |point| {
+                if (point.* > lo) point.* -= @min(hi, point.*) - lo;
+                if (point.* > lo) point.* += entry.bytes;
+            }
+            if (dot.start == lo and dot.end == lo) dot.end += entry.bytes;
+        }
+        return dot;
+    }
     fn beginChanges(e: *Editor) void {
         e.unordered = false;
         e.changes.clearRetainingCapacity();
@@ -534,6 +578,7 @@ const Editor = struct {
     fn prepare(e: *Editor) !Str {
         try e.history.ensureUnusedCapacity(e.a, 1);
         if (e.unordered) return e.applyUnordered();
+        const selection = if (e.acme_edit) try e.acmeSelection() else null;
         var result = Io.Writer.Allocating.init(e.a);
         var pos: usize = 0;
         var substart: ?usize = null;
@@ -550,6 +595,7 @@ const Editor = struct {
         if (substart) |start| {
             if (e.substitution.?.end >= pos) e.dot = span(start, result.written().len + (e.substitution.?.end - pos));
         }
+        if (selection) |dot| e.dot = dot;
         try result.writer.writeAll(e.text[pos..]);
         return result.written();
     }
@@ -573,6 +619,7 @@ const Editor = struct {
         if (depth > 64) return error.Nesting;
         var p = Parser{ .s = script };
         p.skip();
+        if (e.acme_edit and depth > 0) e.dot = initial;
         if (p.peek() == '"') {
             const menu = e.owner orelse return error.Command;
             try p.checkFileAddress();
@@ -615,7 +662,8 @@ const Editor = struct {
             if (e.acme_edit and p.s.len != 0) return e.acmeError("newline expected (saw {c})", .{p.peek()});
             try p.finish();
         }
-        if (cmd != '=' and cmd != 'k' and cmd != 'w' and cmd != '>' and cmd != '!' and cmd != 'm' and cmd != 't') e.dot = d;
+        const conditional = e.acme_edit and std.mem.findScalar(u8, "gvxy{", cmd) != null;
+        if (!conditional and cmd != '=' and cmd != 'k' and cmd != 'w' and cmd != '>' and cmd != '!' and cmd != 'm' and cmd != 't') e.dot = d;
         if ((depth > 0 or group.file_loop) and std.mem.findScalar(u8, "<>|erw", cmd) != null) {
             if (e.nested) |plan| {
                 const where = if (cmd == 'e' or (cmd == 'w' and addr == null)) span(0, e.text.len) else d;
@@ -655,18 +703,26 @@ const Editor = struct {
                     try e.execute(group, p.s[0..len], d, depth + 1);
                     p.s = p.s[len..];
                 }
-                if (e.acme_edit) e.substitution = d;
             },
             'k' => if (!e.allow_marks) return error.AcmeMarkCommand else {
                 e.mark = d;
             },
-            'd' => try e.change(d, ""),
+            'd' => {
+                if (e.acme_edit) e.dot = span(d.start, d.start);
+                try e.change(d, "");
+            },
             'a', 'i', 'c' => {
                 const delim = p.take();
                 if (std.ascii.isAlphanumeric(delim) or delim == '\\') return e.badDelimiter(delim);
                 const value = try p.field(e.a, delim, .text);
                 try p.finish();
-                try e.change(if (cmd == 'a') span(d.end, d.end) else if (cmd == 'i') span(d.start, d.start) else d, value);
+                if (cmd == 'c') {
+                    try e.replace(d, value);
+                } else {
+                    const at = if (cmd == 'a') d.end else d.start;
+                    if (e.acme_edit) e.dot = span(at, at);
+                    try e.change(span(at, at), value);
+                }
             },
             'm', 't' => {
                 const quoted = p.peek() == '"';
@@ -773,14 +829,14 @@ const Editor = struct {
                                 try e.acmeSubstitute(&m.groups, replacement, &value.writer)
                             else
                                 try m.substitute(e.text, replacement, &value.writer);
-                            try e.change(hit, value.written());
+                            try e.replace(hit, value.written());
                             if (!global) break;
                         }
                     } else try e.execute(group, p.s, if (cmd == 'x') hit else span(prev, hit.start), depth + 1);
                     prev = hit.end;
                 }
                 if (cmd == 'y') try e.execute(group, p.s, span(prev, d.end), depth + 1);
-                if (cmd == 's' and n >= nth) e.substitution = d;
+                if (!e.acme_edit and cmd == 's' and n >= nth) e.substitution = d;
                 if (cmd == 's' and n < nth and !group.text_loop and !group.file_loop) return error.Substitution;
             },
             '}' => return error.UnmatchedBrace,
@@ -873,25 +929,28 @@ fn continuation(a: Alloc, line: Str) !Continuation {
 // In Acme the first member may immediately follow the opening brace.
 // Only a brace in command position starts a group. A regexp or text
 // operand can itself contain a brace.
-fn acmeGroup(a: Alloc, line: Str) !?usize {
-    if (std.mem.findScalar(u8, line, '{') == null) return null;
+fn acmeContinuation(a: Alloc, line: Str, end: *usize) !Continuation {
     var p = Parser{ .s = line };
     while (p.s.len != 0) {
         switch (p.take()) {
-            '{' => return line.len - p.s.len,
+            '{' => {
+                end.* = line.len - p.s.len;
+                return .group;
+            },
+            'a', 'i', 'c' => return if (std.mem.trim(u8, p.s, " \t").len == 0) .text else .done,
             ' ', '\t', '0'...'9', ',', ';', '.', '$', '\'', '+', '-', '#' => {},
             '/', '?', '"' => |delim| _ = try p.field(a, delim, .pattern),
             'x', 'X', 'y', 'Y', 'g', 'v' => |cmd| {
                 if ((cmd == 'x' or cmd == 'X') and std.ascii.isWhitespace(p.peek())) continue;
                 p.skip();
                 const delim = p.take();
-                if (delim == 0) return null;
+                if (delim == 0) return .done;
                 _ = try p.field(a, delim, .pattern);
             },
-            else => return null,
+            else => return .done,
         }
     }
-    return null;
+    return .done;
 }
 fn readCommand(a: Alloc, r: *Io.Reader, depth: usize) anyerror!?Str {
     return readCommandFrom(a, r, depth, false, null);
@@ -900,12 +959,11 @@ fn readCommandFrom(a: Alloc, r: *Io.Reader, depth: usize, acme: bool, first: ?St
     if (depth > 64) return error.Nesting;
     const line = first orelse try readLine(a, r) orelse return null;
     const trimmed = std.mem.trimEnd(u8, line, " \t");
-    const open = if (acme) try acmeGroup(a, line) else null;
-    const kind = if (open != null) Continuation.group else try continuation(a, line);
-    if (kind == .done or (acme and kind == .group and open == null)) return line;
+    var end = trimmed.len;
+    const kind = if (acme) try acmeContinuation(a, line, &end) else try continuation(a, line);
+    if (kind == .done) return line;
     if (kind == .group) {
         var script = Io.Writer.Allocating.init(a);
-        const end = open orelse trimmed.len;
         try script.writer.writeAll(line[0..end]);
         const tail = std.mem.trimStart(u8, line[end..], " \t");
         var pending: ?Str = if (tail.len != 0) tail else null;
@@ -1393,21 +1451,26 @@ pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script:
         for (files, editors) |*f, *e| e.nested = &f.nested;
     }
     menu.current = &editors[0];
+    // Acme accumulates one edit log across all the top-level commands.
+    // Each command sees the previous selection on the original text.
+    var group = ChangeGroup{ .a = scratch };
+    defer group.deinit();
     var reader = Io.Reader.fixed(script);
     while (try readCommandFrom(arena, &reader, 0, true, null)) |cmd| {
         const current = menu.current.?;
-        current.command(cmd) catch |err| {
+        group.run(current, cmd) catch |err| {
             if (err != error.AcmeDiagnostic) return err;
             // The host executes deferred file operations only on success.
             for (files) |*file| file.nested = .{};
             return menu.acme_error.?;
         };
         for (files) |file| if (file.nested.op != 0) {
-            for (files, editors) |f, *e| if (e.revision != 0 or !std.mem.eql(u8, f.text, e.text)) return error.MixedCommands;
+            for (files, editors) |f, *e| if (e.changes.items.len != 0 or e.revision != 0 or !std.mem.eql(u8, f.text, e.text)) return error.MixedCommands;
             if (reader.bufferedLen() != 0) return error.MixedCommands;
             break;
         };
     }
+    try group.commit();
     for (files, editors) |*f, *e| {
         if (!e.unordered and AcmeNested.unordered(f.nested.ranges.items))
             try output.writer.writeAll("warning: changes out of sequence\n");
