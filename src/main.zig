@@ -341,7 +341,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .gview => return @import("gview.zig").run(io, alloc, env, if (direct != null) self else argv[0], args),
         .cmapcube => return @import("cmapcube.zig").run(io, alloc, env, if (direct != null) self else argv[0], args),
         .colors, .tcolors => return @import("colors.zig").run(io, alloc, env, if (direct != null) self else argv[0], args, cmd == .tcolors),
-        .statusbar => return @import("statusbar.zig").run(io, alloc, env, args, out),
+        .statusbar => return @import("statusbar.zig").run(io, alloc, env, if (direct != null) self else argv[0], args, out),
         .toppm => return @import("ppm.zig").toppm(io, alloc, args, out),
         .snarfer => return @import("snarfer.zig").run(io, alloc, env, args, out),
         .xshove => return @import("xshove.zig").run(io, alloc, env, args, out),

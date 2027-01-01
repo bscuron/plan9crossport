@@ -22,6 +22,39 @@ pub fn initialSize(io: std.Io, a: std.mem.Allocator, env: *const std.process.Env
     return (try desktop(io, a, env)).size;
 }
 
+/// Open a resizable libdraw window and return its drawable dimensions.
+/// As with devdraw, an explicit winsize overrides X geometry resources.
+/// A malformed winsize is diagnosed here and returns null.
+pub fn openSized(win_handle: *Window, io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, name: Str, title: Str, spec: Str) !?Size {
+    const x11 = Window == @import("xwindow.zig") or std.mem.eql(u8, env.get("PLAN9_DISPLAY") orelse "", "x11");
+    var placement: @import("xwindow.zig").Placement = .{};
+    var size: Size = if (spec.len != 0) explicit: {
+        const target = @import("xshove.zig").windowSize(spec) catch {
+            std.debug.print("{s}: bad syntax in window size '{s}'\n{s}: initdraw: muxrpc: unexpected eof\n", .{ name, spec, name });
+            return null;
+        };
+        if (target.width < 1 or target.height < 1 or target.width > 8192 or target.height > 8192) return error.InvalidSize;
+        placement = .{ .mode = .explicit, .x = target.x, .y = target.y };
+        break :explicit .{ .w = @intCast(target.width), .h = @intCast(target.height) };
+    } else if (@hasDecl(Window, "openDevdraw") and x11) defaults: {
+        const initial = try xDefaults(io, a, env, title);
+        placement = initial.placement;
+        break :defaults initial.size;
+    } else try initialSize(io, a, env);
+    // A coordinate separator distinguishes an explicit origin (including
+    // 0,0) from a size-only request, which retains automatic placement.
+    const origin = @import("draw.zig").Pt(placement.x, placement.y);
+    const positioned = std.mem.indexOfAny(u8, spec, ", ") != null;
+    if (@hasDecl(Window, "openCocoaFrame") and !x11 and positioned) {
+        size = try win_handle.openCocoaFrame(env, title, size.w, size.h, origin);
+    } else if (@hasDecl(Window, "openDevdraw")) {
+        try win_handle.openDevdraw(io, a, env, title, size.w, size.h, placement);
+    } else if (positioned) {
+        try win_handle.openResizableAt(a, title, size.w, size.h, origin);
+    } else try win_handle.openResizable(io, a, env, title, size.w, size.h);
+    return size;
+}
+
 pub const Desktop = struct {
     size: Size,
     dpi: i32 = 133,

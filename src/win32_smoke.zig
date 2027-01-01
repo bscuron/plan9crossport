@@ -746,30 +746,53 @@ fn mixedAcmeEdit(comptime script: []const u8) !void {
     try t.expect((try editor.wait(io)).success());
 }
 
-test "installed stats uses the requested client origin and size" {
-    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+fn verifyClientArea(h: win.HWND, expected: draw.Rectangle) !void {
     const api = struct {
         const Rect = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
         const Point = extern struct { x: i32, y: i32 };
         extern "user32" fn GetClientRect(win.HWND, *Rect) callconv(.winapi) i32;
         extern "user32" fn ClientToScreen(win.HWND, *Point) callconv(.winapi) i32;
     };
+    var rect: api.Rect = undefined;
+    try t.expect(api.GetClientRect(h, &rect) != 0);
+    try t.expectEqual(draw.Dx(expected), rect.right);
+    try t.expectEqual(draw.Dy(expected), rect.bottom);
+    var origin = api.Point{ .x = 0, .y = 0 };
+    try t.expect(api.ClientToScreen(h, &origin) != 0);
+    try t.expectEqual(expected.min.x, origin.x);
+    try t.expectEqual(expected.min.y, origin.y);
+}
+
+test "installed stats uses the requested client origin and size" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
     const io = t.io;
     std.Io.Dir.cwd().access(io, "stats.exe", .{}) catch return error.SkipZigTest;
     for ([_][]const u8{ "320x240@101,119", "101 119 421 359" }) |spec| {
         var stats = try std.process.spawn(io, .{ .argv = &.{ ".\\stats.exe", "-W", spec } });
         defer stats.kill(io);
         const h = try editorWindow(stats.id.?, "stats");
-        var rect: api.Rect = undefined;
-        try t.expect(api.GetClientRect(h, &rect) != 0);
-        try t.expectEqual(320, rect.right);
-        try t.expectEqual(240, rect.bottom);
-        var origin = api.Point{ .x = 0, .y = 0 };
-        try t.expect(api.ClientToScreen(h, &origin) != 0);
-        try t.expectEqual(101, origin.x);
-        try t.expectEqual(119, origin.y);
+        try verifyClientArea(h, draw.Rect(101, 119, 421, 359));
         try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
         try t.expectEqual(0, WaitForSingleObject(stats.id.?, 10000));
         try t.expect((try stats.wait(io)).success());
+    }
+}
+
+test "installed statusbar defaults to a positioned client and accepts -W" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const io = t.io;
+    std.Io.Dir.cwd().access(io, "statusbar.exe", .{}) catch return error.SkipZigTest;
+    for ([_]bool{ false, true }) |explicit| {
+        const argv: []const []const u8 = if (explicit) &.{ ".\\statusbar.exe", "-W320x80@80,90", "copy" } else &.{ ".\\statusbar.exe", "copy" };
+        var bar = try std.process.spawn(io, .{ .argv = argv, .stdin = .pipe });
+        defer if (bar.id) |id| {
+            _ = TerminateProcess(id, 1);
+            _ = bar.wait(io) catch {};
+        };
+        const h = try editorWindow(bar.id.?, "bar");
+        try verifyClientArea(h, if (explicit) draw.Rect(80, 90, 400, 170) else draw.Rect(100, 100, 400, 140));
+        try t.expect(PostMessageW(h, 0x10, 0, 0) != 0);
+        try t.expectEqual(0, WaitForSingleObject(bar.id.?, 10000));
+        try t.expectEqual(1, (try bar.wait(io)).exited);
     }
 }
