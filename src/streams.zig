@@ -48,12 +48,12 @@ pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, invoked: []const u8, 
         const arg = args[0];
         args = args[1..];
         if (std.mem.eql(u8, arg, "--")) break;
-        for (arg[1..]) |c| switch (cmd) {
+        for (arg[1..], 1..) |c, i| switch (cmd) {
             .sum => switch (c) {
                 'r' => opts.mode = .research,
                 '5' => opts.mode = .system_v,
                 else => {
-                    std.debug.print("Usage: {s} [-r5] [files]\n", .{invoked});
+                    std.debug.print("Usage: {f} [-r5] [files]\n", .{utf.fmtString(invoked)});
                     return 1;
                 },
             },
@@ -64,7 +64,9 @@ pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, invoked: []const u8, 
                 'c' => opts.char = true,
                 'r' => opts.runes = true,
                 else => {
-                    std.debug.print("freq: unknown option {c}\n", .{c});
+                    // ARGC decodes a rune, then %c emits its low byte.
+                    const byte: u8 = @truncate(utf.decode(arg[i..]).?.value);
+                    std.debug.print("freq: unknown option {s}\n", .{if (byte < 128) @as([]const u8, &.{byte}) else ""});
                     return 1;
                 },
             },
@@ -90,13 +92,14 @@ pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, invoked: []const u8, 
     const counts = try alloc.alloc(u64, if (cmd == .sum) 0 else if (opts.runes) utf.max + 1 else 256);
     defer alloc.free(counts);
     var status: u8 = 0;
+    var freq_active = true;
     for (0..@max(1, args.len)) |idx| {
         const name = if (args.len == 0) null else args[idx];
         const file = if (name) |n| Io.Dir.cwd().openFile(io, n, .{}) catch |err| {
             if (cmd == .sum) {
-                std.debug.print("{s}: {s}: {s}{s}\n", .{ invoked, n, @as([]const u8, if (err == error.IsDir) "read error: " else ""), reason(err) });
+                std.debug.print("{f}: {f}: {s}{s}\n", .{ utf.fmtString(invoked), utf.fmtString(n), @as([]const u8, if (err == error.IsDir) "read error: " else ""), reason(err) });
                 status = 1;
-            } else if (err != error.IsDir) std.debug.print("cannot open {s}\n", .{n});
+            } else if (err != error.IsDir) std.debug.print("cannot open {f}\n", .{utf.fmtString(n)});
             continue;
         } else Io.File.stdin();
         defer if (name != null) file.close(io);
@@ -107,11 +110,13 @@ pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, invoked: []const u8, 
             while (true) {
                 const n = file.readStreaming(io, &.{&buf}) catch |err| {
                     if (err == error.EndOfStream) {
-                        try sum.report(opts.mode, out);
-                        if (name) |n| try out.print(" {s}", .{n});
-                        try out.writeByte('\n');
+                        // sumfile prints immediately, even if the next input blocks.
+                        // A failed print does not affect later files or status.
+                        sum.printFile(opts.mode, name, out) catch {
+                            out.end = 0;
+                        };
                     } else {
-                        std.debug.print("{s}: {s}: read error: {s}\n", .{ invoked, name orelse "<stdin>", reason(err) });
+                        std.debug.print("{f}: {f}: read error: {s}\n", .{ utf.fmtString(invoked), utf.fmtString(name orelse "<stdin>"), reason(err) });
                         status = 1;
                     }
                     break;
@@ -124,8 +129,12 @@ pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, invoked: []const u8, 
             count(&reader.interface, opts.runes, counts) catch |err| {
                 if (err != error.ReadFailed) return err;
             };
-            try frequencies(opts, counts, out);
-            try out.flush();
+            // A failed Bflush leaves bout inactive. Input processing
+            // continues, including diagnostics for later missing files.
+            if (freq_active) frequencies(opts, counts, out) catch {
+                out.end = 0;
+                freq_active = false;
+            };
         }
     }
     return status;
@@ -156,6 +165,13 @@ const Sum = struct {
                 self.total +%= b;
             },
         }
+    }
+
+    fn printFile(self: Sum, mode: Mode, name: ?[]const u8, out: *Io.Writer) !void {
+        try self.report(mode, out);
+        if (name) |n| try out.print(" {f}", .{utf.fmtString(n)});
+        try out.writeByte('\n');
+        try out.flush();
     }
 
     fn report(self: Sum, mode: Mode, out: *Io.Writer) !void {
@@ -197,6 +213,7 @@ fn frequencies(opts: Options, counts: []const u64, out: *Io.Writer) !void {
         }
         try out.print("{d:>8}\n", .{n});
     }
+    try out.flush();
 }
 
 extern "kernel32" fn SetConsoleCtrlHandler(handler: ?*const anyopaque, add: i32) callconv(.winapi) i32;
