@@ -971,8 +971,50 @@ const Reader = struct {
 
     const help_op = 0;
 
-    fn help(r: *Reader) !void {
-        try r.out.writeAll("/re/     search forward in summaries\n?re?     search backward in summaries\n%re%     search raw messages\ng/re/    run a command on each match\na        reply to sender and recipients\nA        reply to sender and recipients with copy\nb        print the next 10 headers\nd        mark for deletion\ndp       mark for deletion and print next message\nu        remove deletion mark\nf        file message by from address\nh        print elided message summary (,h for all)\nH        print message's MIME structure\ni        incorporate new mail\ny        synchronize with mail box\nm addr   forward mail\nM addr   forward mail with message\nr [addr] reply to sender plus any addrs specified\nrf [addr]file message and reply\nR [addr] reply including copy of message\nRf [addr]file message and reply with copy\np        print the processed message\nP        print the raw message\ns [file] append message to mailbox (default stored)\nw [file] write decoded body (default attachment filename)\n|cmd     pipe message body to a command\n||cmd    pipe raw message to a command\n!cmd     run a command\n=        print current message number\nq        exit and remove all deleted mail\nx        exit without flushing deleted messages\n");
+    // Keep the help text in dispatch order, as in nedmail's cmdtab.
+    const Command = struct { name: Str, args: bool, description: Str };
+    const commands = [_]Command{
+        .{ .name = "a", .args = true, .description = "a        reply to sender and recipients" },
+        .{ .name = "A", .args = true, .description = "A        reply to sender and recipients with copy" },
+        .{ .name = "b", .args = false, .description = "b        print the next 10 headers" },
+        .{ .name = "d", .args = false, .description = "d        mark for deletion" },
+        .{ .name = "f", .args = false, .description = "f        file message by from address" },
+        .{ .name = "h", .args = false, .description = "h        print elided message summary (,h for all)" },
+        .{ .name = "help", .args = false, .description = "help     print this info" },
+        .{ .name = "H", .args = false, .description = "H        print message's MIME structure " },
+        .{ .name = "i", .args = false, .description = "i        incorporate new mail" },
+        .{ .name = "m", .args = true, .description = "m addr   forward mail" },
+        .{ .name = "M", .args = true, .description = "M addr   forward mail with message" },
+        .{ .name = "p", .args = false, .description = "p        print the processed message" },
+        .{ .name = "P", .args = false, .description = "P        print the raw message" },
+        .{ .name = "\"", .args = false, .description = "\"        print a quoted version of msg" },
+        .{ .name = "q", .args = false, .description = "q        exit and remove all deleted mail" },
+        .{ .name = "r", .args = true, .description = "r [addr] reply to sender plus any addrs specified" },
+        .{ .name = "rf", .args = true, .description = "rf [addr]file message and reply" },
+        .{ .name = "R", .args = true, .description = "R [addr] reply including copy of message" },
+        .{ .name = "Rf", .args = true, .description = "Rf [addr]file message and reply with copy" },
+        .{ .name = "s", .args = true, .description = "s file   append raw message to file" },
+        .{ .name = "u", .args = false, .description = "u        remove deletion mark" },
+        .{ .name = "w", .args = true, .description = "w file   store message contents as file" },
+        .{ .name = "x", .args = false, .description = "x        exit without flushing deleted messages" },
+        .{ .name = "y", .args = false, .description = "y        synchronize with mail box" },
+        .{ .name = "=", .args = true, .description = "=        print current message number" },
+        .{ .name = "|", .args = true, .description = "|cmd     pipe message body to a command" },
+        .{ .name = "||", .args = true, .description = "||cmd     pipe raw message to a command" },
+        .{ .name = "!", .args = true, .description = "!cmd     run a command" },
+    };
+
+    fn help(r: *Reader, loc: Location) !void {
+        try r.out.writeAll(
+            \\Commands are of the form [<range>] <command> [args]
+            \\<range> := <addr> | <addr>','<addr>| 'g'<search>
+            \\<addr> := '.' | '$' | '^' | <number> | <search> | <addr>'+'<addr> | <addr>'-'<addr>
+            \\<search> := '/'<regexp>'/' | '?'<regexp>'?' | '%'<regexp>'%'
+            \\<command> :=
+            \\
+        );
+        for (commands) |item| try r.out.print("{s}\n", .{item.description});
+        r.cur = loc;
     }
 
     // The C dispatcher calls the command on &top for address zero and
@@ -980,7 +1022,7 @@ const Reader = struct {
     fn atTop(r: *Reader, op: u8, args: Str) !bool {
         const top = Location{ .items = r.messages, .natural = r.cur.natural };
         switch (op) {
-            help_op => try r.help(),
+            help_op => try r.help(top),
             'x' => return false,
             'q' => {
                 try r.flushDeleted();
@@ -1036,9 +1078,12 @@ const Reader = struct {
         const args = if (s.len == 0) "" else std.mem.trimStart(u8, s[token.len..], " \t\r");
         const prefix = token.len > 1 and token[0] == 'd';
         const cmd = token[@intFromBool(prefix)..];
-        const composing = eq(cmd, "rf") or eq(cmd, "Rf") or (cmd.len == 1 and std.mem.findScalar(u8, "aAmMrR", cmd[0]) != null);
-        const op: u8 = if (composing) cmd[0] else if (eq(cmd, "help")) help_op else if (eq(cmd, "||")) raw_pipe else if (cmd.len == 1 and std.mem.findScalar(u8, "bdfhHiupPy\"qx=sw|!", cmd[0]) != null) cmd[0] else return error.IllegalCommand;
-        if (args.len != 0 and !composing and op != raw_pipe and std.mem.findScalar(u8, "=sw!|", op) == null) {
+        const spec = for (commands) |item| {
+            if (eq(item.name, cmd)) break item;
+        } else return error.IllegalCommand;
+        const op: u8 = if (eq(cmd, "help")) help_op else if (eq(cmd, "||")) raw_pipe else cmd[0];
+        const composing = std.mem.findScalar(u8, "aAmMrR", op) != null;
+        if (args.len != 0 and !spec.args) {
             try r.out.print("!{s} doesn't take an argument\n", .{cmd});
             return true;
         }
@@ -1069,7 +1114,7 @@ const Reader = struct {
             const m = &loc.items[loc.id - 1];
             const label = try loc.label(r.a);
             switch (op) {
-                help_op => try r.help(),
+                help_op => try r.help(loc),
                 'x' => return false,
                 'q' => {
                     try r.flushDeleted();

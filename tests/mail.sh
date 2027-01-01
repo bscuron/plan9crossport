@@ -170,6 +170,15 @@ ln -s "$tmp/file/original" "$tmp/file/f/abc_def"
 printf '1,2f\nq\n' | "$nine" upas/nedmail -rf "$tmp/file/inbox" >"$tmp/file/log" 2>"$tmp/file/errors"
 test "$(cat "$tmp/file/f/forward")" = keep
 cat "$tmp/file/abc_def" "$tmp/file/abc_def" | cmp - "$tmp/file/original"
+# helpcmd returns the selected part, including the top for address zero.
+printf '1.2help\n=\n0help\n=\nhelp extra\nq\n' |
+    "$nine" upas/nedmail -f "$tmp/msg/rawunix" >"$tmp/help"
+grep -Fqx ': Commands are of the form [<range>] <command> [args]' "$tmp/help"
+grep -Fqx '"        print a quoted version of msg' "$tmp/help"
+grep -Fqx '1.2: 2' "$tmp/help"
+grep -Fqx '1.2: Commands are of the form [<range>] <command> [args]' "$tmp/help"
+grep -Fqx ': 0' "$tmp/help"
+grep -Fqx ": !help doesn't take an argument" "$tmp/help"
 # Compare nedmail's reply and forwarding argv with rcmd, acmd and
 # mcmd. The private stub only logs arguments and never sends mail.
 (
