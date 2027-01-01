@@ -130,3 +130,12 @@ compare 'BEGIN{for(i=0;i<105;i++)a[i]=i;for(k in a){print k;delete a[k]};print l
 compare 'BEGIN{a["aa"]=1;a["aa"]=2;a["ab"]=3;delete a["ab"];a["ab"]=4;for(k in a)print k,a[k];delete a;print length(a)}'
 compare 'function show(a,i) {for(i in a)print i,a[i]} BEGIN{split("A B C D E F G",a);show(a);ARGV[0]="awk";show(ARGV)}'
 compare 'BEGIN{a["d"]=1;for(k in a){print k;a["e"]=2;other[k]=3}}'
+
+# A failed match sets both position variables to zero. The regexp
+# compiler follows libregexp's range handling and escaped literals.
+compare 'BEGIN {print match("abc", /b/),RSTART,RLENGTH; print match("abc", /z/),RSTART,RLENGTH; print match("abc", /x*/),RSTART,RLENGTH}'
+compare 'BEGIN {print match("b", /[a-b-c]/),RLENGTH;print match("c", /[a-b-c]/),RLENGTH; print match("a\nb",/[^a]+/),RLENGTH}'
+long_pattern=$(printf '%0511d' 0 | tr 0 x)
+compare -v "p=$long_pattern" 'BEGIN {print match("abc",p),RLENGTH}'
+compare -v "p=$long_pattern" 'BEGIN {q=p "\\t"; print match("abc",q),RLENGTH}'
+compare -v "p=$long_pattern" 'BEGIN {q=p "\\."; print match("abc",q),RLENGTH}'
