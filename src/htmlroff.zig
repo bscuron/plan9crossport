@@ -11,37 +11,53 @@ fn inches(n: i64) f64 {
 }
 const default_map = @embedFile("troff/font/devutf/utfmap");
 
-fn special(map: Str, s: Str) u21 {
-    if (s.len != 2 or !std.ascii.isAscii(s[0]) or !std.ascii.isAscii(s[1])) return 0xfffd;
-    // htmlroff/char.c installs these before reading devutf. In
-    // particular mi is the minus sign, not the map's micro sign.
-    if (eq(s, "em")) return '—';
-    if (eq(s, "en")) return '–';
-    if (eq(s, "fm")) return '′';
-    if (eq(s, "mi")) return '−';
-    if (eq(s, "pl")) return '+';
-    if (eq(s, "eq")) return '=';
-    // char.c uses Brdline and a 200-entry table (including six
-    // built-ins). An unterminated final record is ignored.
-    var lines = std.mem.splitScalar(u8, map, '\n');
-    var count: usize = 6;
-    while (lines.next()) |line| {
-        if (lines.index == null) break;
-        var fields = std.mem.splitScalar(u8, line, '\t');
-        for (0..5) |_| {
-            const glyph = fields.next() orelse break;
-            const name = fields.next() orelse break;
-            if (count == 200) return 0xfffd;
-            count += 1;
-            if (std.mem.startsWith(u8, name, s)) return if (utf.decode(glyph)) |c| c.value else 0;
+const GlyphMap = struct {
+    // The first six slots in the 200-entry C table are built-ins.
+    const Entry = struct { name: Str, rune: u21 };
+    entries: [194]Entry = undefined,
+    count: usize = 0,
+
+    fn parse(map: Str) GlyphMap {
+        var result = GlyphMap{};
+        // Brdline ignores an unterminated final record. Each row is
+        // split by getfields into at most ten fields, including empties.
+        var lines = std.mem.splitScalar(u8, map, '\n');
+        while (lines.next()) |line| {
+            if (lines.index == null) break;
+            var fields = std.mem.splitScalar(u8, line, '\t');
+            for (0..5) |_| {
+                const glyph = fields.next() orelse break;
+                const name = fields.next() orelse break;
+                result.entries[result.count] = .{
+                    .name = name[0..@min(2, name.len)],
+                    .rune = if (utf.decode(glyph)) |c| c.value else 0,
+                };
+                result.count += 1;
+                if (result.count == result.entries.len) return result;
+            }
         }
+        return result;
     }
-    return 0xfffd;
-}
+
+    fn special(map: *const GlyphMap, s: Str) u21 {
+        // htmlroff/char.c installs these before reading devutf. In
+        // particular mi is the minus sign, not the map's micro sign.
+        if (eq(s, "em")) return '—';
+        if (eq(s, "en")) return '–';
+        if (eq(s, "fm")) return '′';
+        if (eq(s, "mi")) return '−';
+        if (eq(s, "pl")) return '+';
+        if (eq(s, "eq")) return '=';
+        for (map.entries[0..map.count]) |entry| if (eq(s, entry.name)) return entry.rune;
+        return 0xfffd;
+    }
+};
+
 pub const Renderer = struct {
     out: *Io.Writer,
     unicode: bool = false,
-    map: ?Str = null,
+    program: Str = "htmlroff",
+    map: ?*GlyphMap = null,
     source: struct { path: Str = "stdin", line: i64 = 1, depth: u8 = 0 } = .{},
 
     paragraph: bool = false,
@@ -50,14 +66,21 @@ pub const Renderer = struct {
     face: usize = 1,
     size: i64 = 10,
     fn lookup(r: *Renderer, f: anytype, name: Str) !u21 {
-        if (r.map == null) {
-            const path = try std.fs.path.join(f.d.a, &.{ f.root, "troff/font/devutf/utfmap" });
-            r.map = Io.Dir.cwd().readFileAlloc(f.io, path, f.d.a, .unlimited) catch |err| switch (err) {
-                error.FileNotFound => default_map,
-                else => return err,
-            };
+        var rune: u21 = 0xfffd;
+        if (name.len == 2 and std.ascii.isAscii(name[0]) and std.ascii.isAscii(name[1])) {
+            if (r.map == null) {
+                const path = try std.fs.path.join(f.d.a, &.{ f.root, "troff/font/devutf/utfmap" });
+                const data = Io.Dir.cwd().readFileAlloc(f.io, path, f.d.a, .unlimited) catch |err| switch (err) {
+                    error.FileNotFound => default_map,
+                    else => return err,
+                };
+                const map = try f.d.a.create(GlyphMap);
+                map.* = GlyphMap.parse(data);
+                if (map.count == map.entries.len) std.debug.print("{s}: trtab too small\n", .{r.program});
+                r.map = map;
+            }
+            rune = r.map.?.special(name);
         }
-        const rune = special(r.map.?, name);
         if (rune == 0xfffd) std.debug.print("htmlroff: {s}:{d}: unknown char \\({s}\n", .{ r.source.path, r.source.line, name });
         return rune;
     }
@@ -136,6 +159,16 @@ pub const Renderer = struct {
         for (@import("tcsdata.zig").entities) |entity| if (entity[1] == c and entity[0][0] != '_') return r.out.print("&{s};", .{entity[0]});
         try r.out.print("&#{d};", .{c});
     }
+    fn literal(r: *Renderer, value: u21, fill: bool) !void {
+        if (value == 39) {
+            try r.out.writeAll("&rsquo;");
+        } else if (value == 96) {
+            try r.out.writeAll("&lsquo;");
+        } else if (!fill and value == ' ') try r.put(160) else if (value == '\t') {
+            for (0..3) |_| try r.put(if (fill) ' ' else 160);
+        } else try r.put(value);
+    }
+
     pub fn text(r: *Renderer, f: anytype, line: Str) !void {
         if (line.len == 0) {
             try r.space(f.spacing);
@@ -165,6 +198,22 @@ pub const Renderer = struct {
                     },
                     '&', '%' => continue,
                     'c' => return,
+                    'N' => {
+                        if (s.len == 0 or s[0] != 39) {
+                            std.debug.print("htmlroff: {s}:{d}: malformed \\N'...'\n", .{ r.source.path, r.source.line });
+                            if (utf.decode(s)) |arg| s = s[arg.width..];
+                            continue;
+                        }
+                        const stop = std.mem.findScalar(u8, s[1..], 39) orelse {
+                            std.debug.print("htmlroff: <no input>: malformed \\N'...'\n", .{});
+                            return;
+                        };
+                        const value = f.value(s[1..][0..stop], 'u');
+                        s = s[stop + 2 ..];
+                        if (value <= 0) continue;
+                        try r.style(f);
+                        try r.literal(if (value > utf.max) 0xfffd else @intCast(value), f.fill);
+                    },
                     '(' => {
                         var n: usize = 0;
                         for (0..2) |_| {
@@ -194,13 +243,7 @@ pub const Renderer = struct {
             try r.style(f);
             const c = utf.decode(s).?;
             s = s[c.width..];
-            if (c.value == 39) {
-                try r.out.writeAll("&rsquo;");
-            } else if (c.value == 96) {
-                try r.out.writeAll("&lsquo;");
-            } else if (!f.fill and c.value == ' ') try r.put(160) else if (c.value == '\t') {
-                for (0..3) |_| try r.put(160);
-            } else try r.put(c.value);
+            try r.literal(c.value, f.fill);
         }
         if (!f.fill or f.center > 0) {
             try r.close();
@@ -212,9 +255,10 @@ pub const Renderer = struct {
 
 test "htmlroff devutf symbols and built-in overrides" {
     const t = std.testing;
-    try t.expectEqual('−', special(default_map, "mi"));
-    try t.expectEqual('≦', special(default_map, "<="));
-    try t.expectEqual('Δ', special(default_map, "*D"));
-    try t.expectEqual('⋯', special(default_map, "el"));
-    try t.expectEqual(0xfffd, special(default_map, "aa"));
+    const map = GlyphMap.parse(default_map);
+    try t.expectEqual('−', map.special("mi"));
+    try t.expectEqual('≦', map.special("<="));
+    try t.expectEqual('Δ', map.special("*D"));
+    try t.expectEqual('⋯', map.special("el"));
+    try t.expectEqual(0xfffd, map.special("aa"));
 }
