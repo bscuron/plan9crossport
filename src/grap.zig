@@ -188,6 +188,7 @@ const Fault = struct {
     offset: usize = 0,
     message: Str = "syntax error",
     printed: ?f64 = null,
+    printed_text: ?Str = null,
     expanded_line: ?Str = null,
     newline_lookahead: bool = false,
     at_terminator: bool = false,
@@ -231,6 +232,7 @@ const Fault = struct {
         if (at_eof and fault.at_terminator) {
             std.debug.print(" context is\n\t{s} >>> {s} <<< \n{s}", .{ text[0..split], text[split..], std.mem.sliceTo(&eof.?.data, 0) });
         } else if (at_eof) eof.?.context() else std.debug.print(" context is\n\t{s} >>> {s} <<< {s}{s}\n", .{ text[0..split], text[split..], if (next and fault.newline_lookahead) "\n" else "", tail });
+        if (fault.printed_text) |value| std.debug.print("\t{s}\n", .{value});
         if (fault.printed) |value| std.debug.print("\t{f}\n", .{g(value)});
         return .{ .line = at, .rest = rest };
     }
@@ -258,7 +260,8 @@ const Graph = struct {
     auto: u8 = 5,
     inside: u8 = 0,
     index: usize = 0,
-    spot: Str = "\"\\(bu\"",
+    spot: Str = "\\(bu",
+    label_width: *f64,
     frame: [4]?Str = @splat(null),
     name: Str = "Graph",
     placement: Str = "",
@@ -340,7 +343,7 @@ const Graph = struct {
             try graph.body.print("L{s}: {s}\n", .{ c.name, xy });
             c.started = true;
         } else try graph.body.print("line {s} from L{s} to {s}; L{s}: Here\n", .{ desc, c.name, xy, c.name });
-        if (c.marker) |mark| try graph.body.print("{s} at {s}\n", .{ mark, xy });
+        if (c.marker) |mark| try graph.body.print("\"{s}\" at {s}\n", .{ mark, xy });
     }
     fn column(values: *Lexer) !f64 {
         const negative = values.accept("-");
@@ -399,7 +402,15 @@ const Graph = struct {
         for (columns[1..n]) |y| {
             if (!std.math.isFinite(x) or !std.math.isFinite(y)) return error.InvalidNumber;
             const xy = try graph.point(c, x, y);
-            if (c.series) |desc| try graph.next(c, xy, desc) else try graph.body.print("box invis wid 0 ht 1*textht {s} at {s}\n", .{ graph.spot, xy });
+            if (c.series) |desc| {
+                try graph.next(c, xy, desc);
+            } else {
+                // numlist routes standalone markers through slprint.
+                // Markers on connected paths come directly from next.
+                try graph.body.writeAll("box invis wid 0 ht 1*textht \"");
+                try graph.writeSized(graph.body, graph.spot, 0, 0);
+                try graph.body.print("\" at {s}\n", .{xy});
+            }
         }
     }
     fn tick(c: *Coordinate, out: *Writer, sides: u8, inward: u8, grid: bool, desc: Str, t: Tick, inside: bool, labels: u8) !void {
@@ -535,65 +546,67 @@ const Graph = struct {
         return s;
     }
     const Text = struct { content: Str, count: usize, width: usize };
-    // String attributes on tick labels, numeric formats and series
-    // markers are accepted by grap but only the string value is used.
-    fn stringValue(graph: *Graph, l: *Lexer) !?Str {
-        const raw = if (l.accept("sprintf")) try graph.expr.sprintf(l, true) else if (string(l.peek())) unquote(l.take()) else return null;
+    const text_styles = [_]Str{ "rjust", "ljust", "above", "below" };
+    const TextStyle = struct { op: u8 = 0, size: i32 = 0, just: u8 = 0 };
+
+    // slprint inherits size and justification independently within a
+    // string list. Markers, tick labels and print discard attributes.
+    fn readString(graph: *Graph, l: *Lexer, attrs: *TextStyle) !?Str {
+        var argc: usize = 0;
+        const raw = if (l.accept("sprintf")) try graph.expr.sprintfCount(l, true, &argc) else if (string(l.peek())) unquote(l.take()) else return null;
+        var current: u8 = 0;
         while (true) {
             if (l.accept("size")) {
-                _ = operator(l, ' ');
-                _ = try graph.val(l);
-            } else if (!l.accept("rjust") and !l.accept("ljust") and !l.accept("above") and !l.accept("below")) break;
+                attrs.op = operator(l, ' ');
+                attrs.size = try textSize(try graph.val(l));
+                continue;
+            }
+            for (text_styles, 0..) |name, i| {
+                if (l.accept(name)) {
+                    current |= @as(u8, 1) << @intCast(i);
+                    break;
+                }
+            } else break;
+        }
+        if (current != 0) attrs.just = current;
+        if (argc > 4) {
+            graph.fault.message = "too many expressions in sprintf";
+            graph.fault.printed_text = raw;
+            return error.TooManyExpressions;
         }
         return raw;
     }
-    fn marker(graph: *Graph, l: *Lexer) !?Str {
-        const value = try graph.stringValue(l) orelse return null;
-        return try std.fmt.allocPrint(graph.alloc, "\"{s}\"", .{value});
+    fn stringValue(graph: *Graph, l: *Lexer) !?Str {
+        var attrs = TextStyle{};
+        return graph.readString(l, &attrs);
+    }
+    fn writeSized(graph: *Graph, w: *Writer, raw: Str, size_op: u8, size: i32) !void {
+        const base = if (graph.expr.vars.map.get("pointsize")) |v| try textSize(v) else null;
+        if ((size_op == '+' or size_op == '-') and base == null) {
+            try w.print("\\s{c}{d}{s}\\s{c}{d}", .{ size_op, size, raw, if (size_op == '+') @as(u8, '-') else '+', size });
+        } else if (size_op == ' ' or (base != null and size_op != '*' and size_op != '/')) {
+            const n = switch (size_op) {
+                '+' => base.? + size,
+                '-' => base.? - size,
+                ' ' => size,
+                else => base.?,
+            };
+            try w.print("\\s{d}{s}\\s0", .{ n, raw });
+        } else try w.writeAll(raw);
     }
     fn textList(graph: *Graph, l: *Lexer) !Text {
         var out = Writer.Allocating.init(graph.alloc);
         var count: usize = 0;
         var width: usize = 0;
-        var size_op: u8 = 0;
-        var size: i32 = 0;
-        var justification: u8 = 0;
-        const styles = [_]Str{ "rjust", "ljust", "above", "below" };
-        const base = if (graph.expr.vars.map.get("pointsize")) |v| try textSize(v) else null;
-        while (string(l.peek()) or eq(l.peek(), "sprintf")) {
-            const raw = if (l.accept("sprintf")) try graph.expr.sprintf(l, true) else unquote(l.take());
+        var attrs = TextStyle{};
+        while (try graph.readString(l, &attrs)) |raw| {
             count += 1;
             width = @max(width, raw.len);
-            var current: u8 = 0;
-            while (true) {
-                if (l.accept("size")) {
-                    size_op = operator(l, ' ');
-                    size = try textSize(try graph.val(l));
-                    continue;
-                }
-                for (styles, 0..) |name, i| {
-                    if (l.accept(name)) {
-                        current |= @as(u8, 1) << @intCast(i);
-                        break;
-                    }
-                } else break;
-            }
-            if (current != 0) justification = current;
             const w = &out.writer;
             try w.writeAll(" \"");
-            if ((size_op == '+' or size_op == '-') and base == null) {
-                try w.print("\\s{c}{d}{s}\\s{c}{d}", .{ size_op, size, raw, if (size_op == '+') @as(u8, '-') else '+', size });
-            } else if (size_op == ' ' or (base != null and size_op != '*' and size_op != '/')) {
-                const n = switch (size_op) {
-                    '+' => base.? + size,
-                    '-' => base.? - size,
-                    ' ' => size,
-                    else => base.?,
-                };
-                try w.print("\\s{d}{s}\\s0", .{ n, raw });
-            } else try w.writeAll(raw);
+            try graph.writeSized(w, raw, attrs.op, attrs.size);
             try w.writeByte('"');
-            for (styles, 0..) |name, i| if ((justification >> @intCast(i)) & 1 != 0) try w.print(" {s}", .{name});
+            for (text_styles, 0..) |name, i| if ((attrs.just >> @intCast(i)) & 1 != 0) try w.print(" {s}", .{name});
         }
         if (count == 0) return error.MissingLabel;
         return .{ .content = out.written(), .count = count, .width = width };
@@ -614,14 +627,16 @@ const Graph = struct {
         if (bit != 0) _ = l.take();
         const text = try graph.textList(l);
         var shift = pic.P{};
-        var width: ?f64 = null;
+
         while (l.peek().len != 0) {
             if (l.accept("width") or l.accept("wid")) {
-                width = try graph.val(l) + 0.00001;
+                graph.label_width.* = try graph.val(l) + 0.00001;
             } else try graph.adjust(l, &shift);
         }
         try graph.body.writeAll("\ttextht = 0.166667\n");
-        if (bit >= 4 or width != null) try graph.body.print("\ttextwid = {f}\n", .{g(width orelse f(text.width) / 15)});
+        const width = graph.label_width.*;
+        graph.label_width.* = 0;
+        if (bit >= 4 or width != 0) try graph.body.print("\ttextwid = {f}\n", .{g(if (width != 0) width else f(text.width) / 15)});
         try graph.body.print("Label:\tbox invis wid 0 ht {d}*textht{s}", .{ text.count, text.content });
         try graph.body.writeAll(switch (bit) {
             4 => " wid textwid with .e at Frame.w - (0.2,0)",
@@ -633,9 +648,10 @@ const Graph = struct {
         try graph.body.writeByte('\n');
     }
     fn adjust(graph: *Graph, l: *Lexer, shift: *pic.P) !void {
+        if (side(l.peek()) == 0 and !eq(l.peek(), "up") and !eq(l.peek(), "down")) return error.MissingLabel;
         const d = l.take();
         const amount = try graph.val(l);
-        if (eq(d, "left")) shift.x -= amount else if (eq(d, "right")) shift.x += amount else if (eq(d, "up")) shift.y += amount else if (eq(d, "down")) shift.y -= amount else return error.InvalidShift;
+        if (eq(d, "left")) shift.x -= amount else if (eq(d, "right")) shift.x += amount else if (eq(d, "up")) shift.y += amount else if (eq(d, "down")) shift.y -= amount;
     }
     fn ticks(graph: *Graph, l: *Lexer, grid: bool) !void {
         var sides: u8 = 0;
@@ -660,7 +676,7 @@ const Graph = struct {
             if (side(word) != 0) {
                 var ahead = l.*;
                 _ = ahead.take();
-                if (side(word) >= 4 and graph.beginsValue(ahead.peek())) {
+                if (graph.beginsValue(ahead.peek())) {
                     try graph.adjust(l, &shift);
                     continue;
                 }
@@ -669,7 +685,7 @@ const Graph = struct {
                 continue;
             }
             if (l.accept("width") or l.accept("wid")) {
-                _ = try graph.val(l);
+                graph.label_width.* = try graph.val(l) + 0.00001;
                 continue;
             }
             if (style(word) != null) {
@@ -845,7 +861,8 @@ const Graph = struct {
             if (graph.debug) |d| {
                 var copy = l.*;
                 _ = copy.accept(";");
-                const op = keyword((Lexer{ .rest = start }).peek());
+                const first = keyword((Lexer{ .rest = start }).peek());
+                const op = if (string(first) or eq(first, "sprintf")) "plot" else first;
                 // Coordinate lookups and point construction happen
                 // between tokens, before the end of the statement.
                 for ([_]Str{ "coord", "draw", "new", "next", "line", "arrow", "circle", "plot", "ticks", "grid" }) |name| {
@@ -869,6 +886,7 @@ const Graph = struct {
                 if (eq(op, "print") and l.rest.len == 0) graph.fault.printed = graph.expr.grap_fallback;
             }
             if (err == error.TooManyNumbers) return error.Syntax;
+            if (err == error.TooManyExpressions and !eq(op, "print")) graph.fault.printed_text = null;
             if (err == error.TooManyTicks) graph.fault.message = "too many ticks (200)";
             const tick_statement = eq(op, "ticks") or eq(op, "grid");
             if (l.rest.len != 0 and (err != error.InvalidLogarithm or tick_statement)) {
@@ -885,7 +903,7 @@ const Graph = struct {
             } else if (err == error.AxisAsNumber) graph.fault.newline_lookahead = true;
             const at = graph.fault.offset;
             if (at < graph.fault.source.len and graph.fault.source[at] == ';') graph.fault.offset += 1;
-            if (err == error.InvalidPoint or err == error.InvalidRow) return error.Syntax;
+            if (err == error.InvalidPoint or err == error.InvalidRow or err == error.TooManyExpressions) return error.Syntax;
             return err;
         };
     }
@@ -990,9 +1008,9 @@ const Graph = struct {
                 graph.index = 0;
                 c.started = false;
             }
-            c.marker = try graph.marker(l);
+            c.marker = try graph.stringValue(l);
             c.series = if (style(l.peek()) != null) try graph.description(l) else null;
-            if (c.marker == null) c.marker = try graph.marker(l);
+            if (c.marker == null) c.marker = try graph.stringValue(l);
             if ((c.marker == null and c.series == null) or l.peek().len != 0) return error.InvalidRow;
         } else if (eq(op, "next")) {
             const c = try graph.optionalName(l);
@@ -1052,6 +1070,7 @@ const Context = struct {
     lib: ?Str,
     vars: pic.Variables = .{},
     quantum: pic.P = .{},
+    label_width: f64 = 0,
     default_coord: Str = "gg",
     defs: @import("pic/expand.zig").Definitions = .{ .grap = true },
     fn picture(c: *Context, source: Str, complete: bool) !void {
@@ -1060,7 +1079,7 @@ const Context = struct {
         inline for (.{ .{ "frameht", 2.0 }, .{ "framewid", 3.0 }, .{ "ticklen", 0.1 }, .{ "slop", 1.001 } }) |default| {
             if (!c.vars.map.contains(default[0])) try c.vars.map.put(a, default[0], default[1]);
         }
-        const template = Graph{ .current = if (eq(c.default_coord, "gg")) "gg" else null, .default = &c.default_coord, .debug = c.debug, .fault = &c.fault, .previous_quantum = &c.quantum, .alloc = a, .body = if (c.debug != null and !c.debug.?.buffer_body) c.out else &body.writer, .expr = .{ .a = a, .vars = &c.vars, .io = c.io, .grap = true } };
+        const template = Graph{ .label_width = &c.label_width, .current = if (eq(c.default_coord, "gg")) "gg" else null, .default = &c.default_coord, .debug = c.debug, .fault = &c.fault, .previous_quantum = &c.quantum, .alloc = a, .body = if (c.debug != null and !c.debug.?.buffer_body) c.out else &body.writer, .expr = .{ .a = a, .vars = &c.vars, .io = c.io, .grap = true } };
         var graph = template;
         c.trace = .{};
         c.defs.trace = &c.trace;
