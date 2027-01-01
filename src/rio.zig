@@ -75,7 +75,14 @@ const Focus = struct {
     sequence: u64 = 0,
     timestamp: u32 = 0,
 };
+// manage.c shares nwin and isNew across all screens. New may launch
+// a client on another root, where the actual sweep must take place.
+const Placement = struct {
+    cascade: i32 = 0,
+    awaiting_class: bool = false,
+};
 const Manager = struct {
+    placement_state: *Placement,
     history: *History,
     keyboard: *Focus,
     screens: []Screen,
@@ -85,7 +92,6 @@ const Manager = struct {
     atoms: Atoms,
     clients: std.ArrayList(Client) = .empty,
     focused: u32 = 0,
-    cascade: i32 = 0,
     desktop: u8 = 0,
     count: u8,
     grey: bool,
@@ -99,7 +105,6 @@ const Manager = struct {
     target: u32 = 0,
     drag: ?Drag = null,
     frame: Frame = .{},
-    awaiting_class: bool = false,
     terminal_hints: Drag.Hints = .{},
     restarting: bool = false,
     tabcode: u8 = 0,
@@ -135,7 +140,7 @@ const Manager = struct {
             const path = try std.fs.path.join(a, &.{ try std.process.executableDirPathAlloc(io, a), "9term" });
             _ = std.process.spawn(io, .{ .environ_map = &vars, .argv = &.{ path, if (m.scrolling) "-ws" else "-w" } }) catch try std.process.spawn(io, .{ .environ_map = &vars, .argv = &.{ "xterm", "-ut" } });
         }
-        m.awaiting_class = true;
+        m.placement_state.awaiting_class = true;
     }
     fn getProtocols(m: *Manager, id: u32) !Protocols {
         // manage.c:getproto snapshots up to 20 XA_ATOM entries. A
@@ -512,10 +517,10 @@ const Manager = struct {
         const place = prior == null and !already and !(fixed and (flags & 1 != 0 or (iconic and flags & 4 != 0) or parent != 0));
         // New starts the command first. Only the next terminal-class
         // window waits for a sweep. Other programs map normally.
-        if (prior == null and !already and placement == null and m.awaiting_class) {
+        if (prior == null and !already and placement == null and m.placement_state.awaiting_class) {
             const class = try m.q.property(id, 67);
             if (std.mem.cutScalar(u8, class, 0)) |pair| {
-                m.awaiting_class = false;
+                m.placement_state.awaiting_class = false;
                 const name = std.mem.sliceTo(pair[1], 0);
                 const term = std.mem.find(u8, name, "term") != null or std.mem.find(u8, name, "Term") != null or (eq(name, "Plan9") and eq(pair[0], "9term"));
                 if (term and place and m.pending == null) {
@@ -541,9 +546,9 @@ const Manager = struct {
             y += @as(i32, border) - 1;
         }
         if (place and x == 0 and y == 0 and frame != 0 and placement == null) {
-            x = 20 * m.cascade + frame;
+            x = 20 * m.placement_state.cascade + frame;
             y = x;
-            m.cascade = @mod(m.cascade + 1, 10);
+            m.placement_state.cascade = @mod(m.placement_state.cascade + 1, 10);
         }
         try m.w.request(12, 0, &.{ id, 19, @bitCast(x - frame), @bitCast(y - frame), thickness }, "");
         var outer = X.Rect{ .x = x - frame, .y = y - frame, .width = @as(i32, X.half(&g, 16)) + 2 * frame, .height = @as(i32, X.half(&g, 18)) + 2 * frame };
@@ -962,6 +967,7 @@ fn runManager(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, self: S
     {
         var history: History = .{};
         var keyboard: Focus = .{};
+        var placement_state: Placement = .{};
         var started: usize = 0;
         defer for (screens[0..started]) |*screen| screen.close();
         for (screens, 0..) |*screen, index| {
@@ -970,7 +976,7 @@ fn runManager(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, self: S
             errdefer screen.events.close();
             try screen.queries.openScreen(io, a, env, n);
             errdefer screen.queries.close();
-            screen.manager = .{ .history = &history, .keyboard = &keyboard, .screens = screens, .a = a, .w = &screen.events, .q = .{ .w = &screen.queries, .a = arena.allocator() }, .atoms = atoms, .count = count, .grey = grey, .scrolling = scrolling, .term = term, .env = env, .screen = n, .menu = try Menu.init(&screen.events, arena.allocator(), &font) };
+            screen.manager = .{ .placement_state = &placement_state, .history = &history, .keyboard = &keyboard, .screens = screens, .a = a, .w = &screen.events, .q = .{ .w = &screen.queries, .a = arena.allocator() }, .atoms = atoms, .count = count, .grey = grey, .scrolling = scrolling, .term = term, .env = env, .screen = n, .menu = try Menu.init(&screen.events, arena.allocator(), &font) };
             screen.manager.debug = debug;
             if (nostalgia) screen.manager.frame.thickness = 3;
             try screen.manager.start();
