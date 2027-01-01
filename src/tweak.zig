@@ -42,18 +42,18 @@ const Metrics = struct {
         return null;
     }
 
-    fn range(m: Metrics, text: Str) ![2]usize {
+    fn range(text: Str) ![2]u32 {
         const rune = utf.decode(text) orelse return error.InvalidCharacter;
         var first: u32 = rune.value;
         var last = first;
         if (rune.width != text.len) {
             var it = std.mem.splitScalar(u8, text, '-');
-            first = std.fmt.parseInt(u32, it.first(), 16) catch return error.InvalidCharacter;
-            last = if (it.next()) |s| std.fmt.parseInt(u32, s, 16) catch return error.InvalidCharacter else first;
+            if (!std.ascii.isHex(text[0])) return error.InvalidCharacter;
+            first = @truncate(parse.unsignedHex(it.first()).value);
+            last = if (it.next()) |s| @truncate(parse.unsignedHex(s).value) else first;
             if (last < first) return error.InvalidRange;
         }
-        if (first < m.offset or last - m.offset >= m.n()) return error.NotInFont;
-        return .{ first - m.offset, last - m.offset + 1 };
+        return .{ first, last };
     }
 };
 
@@ -344,8 +344,8 @@ test "tweak changes a physical glyph width without changing advances or adjacent
     doc.paint(d.addpt(corner, d.Pt(0, 3)), 0);
     try t.expectEqual(0, c.bottom);
     doc.metrics.?.offset = 0x40;
-    try t.expectEqual([2]usize{ 1, 2 }, try doc.metrics.?.range("A"));
-    try t.expectEqual([2]usize{ 1, 4 }, try doc.metrics.?.range("41-43"));
+    try t.expectEqual([2]u32{ 65, 65 }, try Metrics.range("A"));
+    try t.expectEqual([2]u32{ 65, 67 }, try Metrics.range("41-43"));
     var out: Io.Writer.Allocating = .init(t.allocator);
     defer out.deinit();
     try doc.write(&out.writer);
@@ -525,6 +525,16 @@ const View = struct {
         return v.region orelse v.doc.image.r;
     }
 
+    fn fits(v: View, next: Document) bool {
+        if (!d.rectinrect(v.rect(), next.image.r) or v.doc.image.depth != next.image.depth) return false;
+        if ((v.doc.format == .image) != (next.format == .image)) return false;
+        if (v.index) |i| {
+            const m = next.metrics orelse return false;
+            return i < m.n() and d.eqrect(v.rect(), next.rect(i));
+        }
+        return next.metrics == null;
+    }
+
     fn box(v: View) R {
         return d.Rect(2, v.top + 1, 2 + @min(v.columns, d.Dx(v.rect())) * v.mag, v.labels - 2);
     }
@@ -634,14 +644,26 @@ const View = struct {
 const Menu = @import("memmenu.zig");
 const items = [_]Str{ "open", "read", "write", "copy", "char", "pixels", "close", "exit" };
 const Action = enum { open, read, write, copy, char, pixels, close, exit };
-const Field = enum { mag, but1, but2, @"invert-on-copy", file, depth, r, @"offset(hex)", n, height, ascent, left, width, iwidth, open, char };
+const parse = @import("strtol.zig");
+
+// tweak checks the first byte, then uses atoi (suffixes are ignored).
+fn decimal(comptime T: type, text: Str) !T {
+    if (!std.ascii.isDigit(text[0])) return error.InvalidValue;
+    return std.math.cast(T, parse.signedDecimal(text).value) orelse error.InvalidValue;
+}
+
+const Field = enum { @"c(hex)", @"c(char)", x, top, bottom, cursor, mag, but1, but2, @"invert-on-copy", file, depth, r, @"offset(hex)", n, height, ascent, left, width, iwidth, open, char };
 
 fn hitField(font: *Font, text: Str, x: i32) !?Field {
     var tag: ?Field = null;
     var i: usize = 0;
     while (i < text.len) {
         const j = std.mem.findScalarPos(u8, text, i, ' ') orelse text.len;
-        if (tag == .file) return .file;
+        if (tag == .file and !std.mem.startsWith(u8, text[i..j], "cursor:")) {
+            if (2 + try font.stringWidth(text[0..j]) >= x) return .file;
+            i = j + 1;
+            continue;
+        }
         if (std.mem.findScalar(u8, text[i..j], ':')) |end| tag = std.meta.stringToEnum(Field, text[i..][0..end]);
         if (2 + try font.stringWidth(text[0..@min(text.len, j + 1)]) >= x) return tag;
         i = j + 1;
@@ -712,12 +734,12 @@ const Editor = struct {
             e.views.appendAssumeCapacity(.{ .doc = extra });
         } else e.views.appendAssumeCapacity(.{ .doc = doc });
     }
-    fn children(e: *Editor, doc: *Document) void {
+    fn closeChildren(e: *Editor, doc: *Document, replacement: ?Document) void {
         var i = e.views.items.len;
         while (i > 0) {
             i -= 1;
             const v = e.views.items[i];
-            if (v.doc == doc and !v.root()) _ = e.views.orderedRemove(i);
+            if (v.doc == doc and !v.root() and (replacement == null or !v.fits(replacement.?))) _ = e.views.orderedRemove(i);
         }
     }
     fn controls(e: *Editor, buf: []u8) !Str {
@@ -756,7 +778,23 @@ const Editor = struct {
         switch (k) {
             '\n', '\r' => {
                 e.prompt = null;
-                if (e.len != 0) try e.edit(prompt, e.input[0..e.len]);
+                if (e.len != 0) e.edit(prompt, e.input[0..e.len]) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    const msg: Str = switch (prompt.field) {
+                        .mag => "illegal magnification",
+                        .file => "illegal file name",
+                        .depth => "illegal ldepth",
+                        .r => if (err == error.SubfontRectangle) "can't change rectangle of subfont\n" else "illegal rectangle",
+                        .ascent => "illegal ascent",
+                        .height => "illegal height",
+                        .@"offset(hex)" => "illegal offset",
+                        .n => "illegal n",
+                        .iwidth => "illegal iwidth",
+                        .char => if (err == error.InvalidRange) "invalid range" else "illegal hex character",
+                        else => "illegal value",
+                    };
+                    e.say("{s}", .{msg});
+                };
             },
             0x15 => e.len = 0,
             8 => e.len -|= 1,
@@ -771,13 +809,13 @@ const Editor = struct {
         switch (f) {
             .open => return e.open(text, false),
             .mag => {
-                const n = try std.fmt.parseInt(u8, text, 10);
+                const n = try decimal(u8, text);
                 if (n == 0 or n > 20) return error.InvalidMagnification;
                 if (v) |view| view.mag = n else e.mag = n;
                 return;
             },
             .but1, .but2 => {
-                e.buttons[@intFromBool(f == .but2)] = try std.fmt.parseInt(u8, text, 10);
+                e.buttons[@intFromBool(f == .but2)] = try decimal(u8, text);
                 return;
             },
             .@"invert-on-copy" => {
@@ -793,6 +831,7 @@ const Editor = struct {
         const view = v.?;
         const doc = view.doc;
         switch (f) {
+            .@"c(hex)", .@"c(char)", .x, .top, .bottom, .cursor => return e.say("cannot edit {s} in file {s}", .{ @tagName(f), doc.name }),
             .file => {
                 for (text) |b| if (b <= ' ') return error.InvalidName;
                 if (std.mem.eql(u8, text, doc.name)) return;
@@ -803,45 +842,64 @@ const Editor = struct {
                 return;
             },
             .depth => {
-                const depth = try std.fmt.parseInt(u8, text, 10);
+                const depth = try decimal(u8, text);
+                if (depth > 8) return error.InvalidDepth;
                 if (depth == doc.image.depth) return;
                 return doc.reshape(doc.image.r, switch (depth) {
                     1 => d.GREY1,
                     2 => d.GREY2,
                     4 => d.GREY4,
                     8 => d.CMAP8,
-                    else => return error.InvalidDepth,
+                    // C's xlog2 logs non-powers of two but returns zero,
+                    // so allocimage rejects the channel after marking the edit.
+                    else => {
+                        std.debug.print("log2 {d} = 0\n", .{depth});
+                        doc.modified = true;
+                        return e.say("image alloc failed: allocimage: bad channel descriptor", .{});
+                    },
                 });
             },
             .r => {
                 if (doc.metrics != null) return error.SubfontRectangle;
-                var it = std.mem.tokenizeScalar(u8, text, ' ');
+                var rest = text;
                 var b: [4]i32 = undefined;
-                for (&b) |*x| x.* = try std.fmt.parseInt(i32, it.next() orelse return error.InvalidRectangle, 0);
+                for (&b) |*x| {
+                    const parsed = parse.number(rest, false);
+                    x.* = @bitCast(@as(u32, @truncate(parsed.value)));
+                    rest = parsed.rest;
+                }
+                if (b[2] <= b[0] or b[3] <= b[1]) return error.InvalidRectangle;
                 const r = d.Rect(b[0], b[1], b[2], b[3]);
                 try doc.reshape(r, doc.image.chan);
-                e.children(doc);
+                e.closeChildren(doc, doc.*);
                 return;
             },
             else => {},
         }
         const m = if (doc.metrics) |*m| m else return error.NotSubfont;
         if (f == .char) {
-            if (doc.image.depth > 8) return error.InvalidDepth;
-            const range = try m.range(text);
-            for (range[0]..range[1]) |i| try e.views.append(e.a, .{ .doc = doc, .mag = e.mag, .index = i });
+            if (doc.image.depth > 8) return e.say("image has depth {d}; can't handle >8", .{doc.image.depth});
+            const range = try Metrics.range(text);
+            var code = range[0];
+            while (true) : (code += 1) {
+                if (code < m.offset or code - m.offset >= m.n()) return e.say("0x{x} not in font {s}", .{ code, doc.name });
+                try e.views.append(e.a, .{ .doc = doc, .mag = e.mag, .index = code - m.offset });
+                if (code == range[1]) break;
+            }
             return;
         }
         if (f == .@"offset(hex)") {
-            m.offset = try std.fmt.parseInt(u32, text, 16);
+            const parsed = parse.unsignedHex(text);
+            if (!std.ascii.isHex(text[0]) or parsed.rest.len != 0) return error.InvalidValue;
+            m.offset = @truncate(parsed.value);
             return;
         }
-        const number = try std.fmt.parseInt(u31, text, 10);
+        const number = try decimal(u31, text);
         switch (f) {
             .n => {
                 if (number == m.n()) return;
                 try doc.count(number);
-                e.children(doc);
+                e.closeChildren(doc, null);
             },
             .height => {
                 if (number == m.height) return;
@@ -875,16 +933,16 @@ const Editor = struct {
         switch (action) {
             .read => {
                 const next = e.load(doc.name) orelse return;
-                e.children(doc);
+                e.closeChildren(doc, next);
                 doc.deinit();
                 doc.* = next;
             },
             .write => {
-                try doc.save(e.io);
+                doc.save(e.io) catch |err| return e.say("can't write {s}: {s}", .{ doc.name, @import("metadata.zig").errorText(err) });
                 e.say("wrote {s}", .{doc.name});
             },
             .char => {
-                if (doc.metrics == null) return error.NotSubfont;
+                if (doc.metrics == null) return e.say("not a subfont", .{});
                 e.ask(.char, i);
             },
             .close => {
@@ -894,7 +952,7 @@ const Editor = struct {
                         doc.modified = false;
                         return;
                     }
-                    e.children(doc);
+                    e.closeChildren(doc, null);
                     doc.deinit();
                     e.a.destroy(doc);
                 }
@@ -1099,7 +1157,10 @@ const Editor = struct {
                 e.paint_value = e.buttons[buttons - 1];
                 v.doc.paint(q, e.paint_value);
             } else if (buttons == 1) {
-                if (v.doc.image.depth > 8) return error.InvalidDepth;
+                if (v.doc.image.depth > 8) {
+                    e.say("image has depth {d}; can't handle >8", .{v.doc.image.depth});
+                    break;
+                }
                 if (v.doc.metrics) |m| {
                     const index = m.index(q.x) orelse break;
                     try e.views.append(e.a, .{ .doc = v.doc, .index = index, .mag = e.mag });
@@ -1353,4 +1414,45 @@ test "tweak scrolls a short menu and keeps the last action after cancellation" {
     _ = try e.mouse(screen, &font, d.ZP, 0);
     try t.expect(e.action == null);
     try t.expectEqual(5, e.last_hit);
+}
+
+test "tweak prompts validate edits and keep compatible glyphs open across reads" {
+    const t = std.testing;
+    var e = Editor{ .io = t.io, .a = t.allocator };
+    defer e.deinit();
+    const path = "src/font/lucm/latin1.9";
+    try e.open(path, true);
+    const doc = e.views.items[0].doc;
+    for ([_]struct { Field, Str, Str }{
+        .{ .mag, "+1", "illegal magnification" },
+        .{ .but2, "256", "illegal value" },
+        .{ .depth, "9", "illegal ldepth" },
+        .{ .file, "a b", "illegal file name" },
+        .{ .r, "0 0 9 9", "can't change rectangle of subfont\n" },
+        .{ .@"offset(hex)", "0x2g", "illegal offset" },
+        .{ .height, "-1", "illegal height" },
+        .{ .ascent, "16", "illegal ascent" },
+        .{ .n, "0", "illegal n" },
+        .{ .char, "zz", "illegal hex character" },
+        .{ .char, "41-40", "invalid range" },
+    }) |case| {
+        e.ask(case[0], 0);
+        for (case[1]) |b| try e.key(b);
+        try e.key('\n');
+        try t.expectEqualStrings(case[2], e.message[0..e.message_len]);
+        try t.expect(!doc.modified);
+    }
+    try e.edit(.{ .field = .@"offset(hex)", .index = 0 }, "0x40");
+    try e.edit(.{ .field = .char, .index = 0 }, "13f-140");
+    try t.expectEqual(2, e.views.items.len);
+    try t.expectEqual(255, e.views.items[1].index.?);
+    try t.expectEqualStrings("0x140 not in font " ++ path, e.message[0..e.message_len]);
+    try e.choose(.read, 1);
+    try t.expectEqual(2, e.views.items.len);
+    try e.edit(.{ .field = .char, .index = 0 }, "41px");
+    try t.expectEqual(65, e.views.items[2].index.?);
+    try e.edit(.{ .field = .iwidth, .index = 1 }, "6px");
+    try e.choose(.read, 0);
+    try t.expectEqual(2, e.views.items.len);
+    try t.expectEqual(65, e.views.items[1].index.?);
 }
