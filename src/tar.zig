@@ -5,6 +5,7 @@ const meta = @import("metadata.zig");
 const Str = []const u8;
 const Args = []const [:0]const u8;
 const Header = [512]u8;
+const NameBuffer = [4096]u8;
 const Options = struct {
     verb: u8 = 0,
     archive: ?Str = null,
@@ -161,13 +162,47 @@ fn memberLength(h: *const Header) !u64 {
     return std.mem.readInt(u64, h[128..136], .big);
 }
 
+fn isDirectory(h: *const Header) bool {
+    return h[156] == '5' or std.mem.endsWith(u8, std.mem.sliceTo(h[0..100], 0), "/") or
+        (octal(h[100..108]) catch 0) & 0o170000 == 0o40000;
+}
+
+fn hasPayload(h: *const Header) bool {
+    return switch (h[156]) {
+        '1', '2', 's', '6' => false,
+        else => !isDirectory(h),
+    };
+}
+
+// The iterator has already checked the header checksum when it reports an
+// unsupported type. tar.c treats device and contiguous entries as plain files.
+fn specialFile(it: *std.tar.Iterator) !std.tar.Iterator.File {
+    const h = &it.header_buffer;
+    const kind: std.tar.FileKind = switch (h[156]) {
+        '1', 's' => .sym_link,
+        '3', '4', '6', '7' => .file,
+        else => return error.TarUnsupportedHeader,
+    };
+    const leaf = std.mem.sliceTo(h[0..100], 0);
+    const prefix = std.mem.sliceTo(h[345..500], 0);
+    const name = if (prefix.len != 0 and std.mem.eql(u8, h[257..263], "ustar\x00"))
+        try std.fmt.bufPrint(it.file_name_buffer, "{s}/{s}", .{ prefix, leaf })
+    else
+        leaf;
+    return .{ .name = name, .link_name = std.mem.sliceTo(h[157..257], 0), .kind = kind, .size = try memberLength(h), .mode = @intCast(try octal(h[100..108])) };
+}
+
 fn nextFile(it: *std.tar.Iterator) !?std.tar.Iterator.File {
-    var file = try it.next() orelse return null;
-    if (plan9Size(&it.header_buffer)) |size| {
-        file.size = size;
-        it.unread_file_bytes = size;
-        it.padding = padding(size);
-    }
+    var file = (it.next() catch |err| switch (err) {
+        error.TarUnsupportedHeader => try specialFile(it),
+        else => return err,
+    }) orelse return null;
+    const h = &it.header_buffer;
+    if (plan9Size(h)) |size| file.size = size;
+    if (file.kind == .file and (isDirectory(h) or std.mem.endsWith(u8, file.name, "/"))) file.kind = .directory;
+    // The nominal size is still printed for entries that occupy no data blocks.
+    it.unread_file_bytes = if (file.kind == .file and h[156] != '6') file.size else 0;
+    it.padding = padding(it.unread_file_bytes);
     return file;
 }
 
@@ -279,7 +314,7 @@ fn appendOffset(io: Io, file: Io.File) !u64 {
         const n = try file.readPositionalAll(io, &h, pos);
         if (n == 0 or (n == 512 and h[0] == 0)) return pos;
         if (n != 512 or checksum(&h) != try octal(h[148..156])) return error.BadHeader;
-        const size = try memberLength(&h);
+        const size = if (hasPayload(&h)) try memberLength(&h) else 0;
         const remaining = end -| (pos + 512);
         if (size > remaining or padding(size) > remaining - size) return error.BadHeader;
         pos += 512 + size + padding(size);
@@ -339,7 +374,10 @@ fn writeStream(io: Io, alloc: std.mem.Allocator, opts: Options, target: *Io.Writ
 
 fn matches(path: Str, filters: Args) bool {
     if (filters.len == 0) return true;
-    const name = std.mem.trimEnd(u8, path, "/");
+    var buf: NameBuffer = undefined;
+    if (path.len > buf.len) return false;
+    @memcpy(buf[0..path.len], path);
+    const name = @import("path.zig").cleanname(buf[0..path.len]);
     for (filters) |f| if (@import("archive.zig").selected(name, f)) return true;
     return false;
 }
@@ -395,8 +433,8 @@ fn read(io: Io, alloc: std.mem.Allocator, opts: Options, out: *Io.Writer) !void 
 }
 
 fn readStream(io: Io, opts: Options, out: *Io.Writer, reader: *Io.Reader) !void {
-    var names: [4096]u8 = undefined;
-    var links: [4096]u8 = undefined;
+    var names: NameBuffer = undefined;
+    var links: NameBuffer = undefined;
     var it = std.tar.Iterator.init(reader, .{ .file_name_buffer = &names, .link_name_buffer = &links });
     while (try nextFile(&it)) |file| {
         if (!matches(file.name, opts.files)) continue;
@@ -426,12 +464,16 @@ pub fn run(io: Io, alloc: std.mem.Allocator, zone: ?Str, args: Args, out: *Io.Wr
 fn extract(io: Io, it: *std.tar.Iterator, file: std.tar.Iterator.File, mtime: u32, opts: Options) !void {
     // Resolve each parent from an open directory without following symlinks.
     // Keep absolute archive names under the chosen extraction directory.
-    if (file.kind == .sym_link) {
-        std.debug.print("tar: can't make (sym)link {s}\n", .{file.name});
+    const raw = std.mem.trim(u8, file.name, "/");
+    if (!@import("archive.zig").validPath(raw)) return error.UnsafeArchivePath;
+    var bufname: NameBuffer = undefined;
+    @memcpy(bufname[0..raw.len], raw);
+    const path = @import("path.zig").cleanname(bufname[0..raw.len]);
+    if (file.kind == .sym_link or it.header_buffer[156] == '6') {
+        std.debug.print("tar: can't make {s} {s}\n", .{ if (file.kind == .sym_link) "(sym)link" else "fifo", path });
         return;
     }
-    const path = std.mem.trim(u8, file.name, "/");
-    const directory = file.kind == .directory or std.mem.endsWith(u8, file.name, "/");
+    const directory = file.kind == .directory;
     const perms: Io.File.Permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(@intCast((file.mode & 0o777) | @as(u32, if (directory) 0o700 else 0)));
     var dest = try @import("archive.zig").Destination.open(io, path, directory, perms, opts.keep);
     defer dest.close(io);
@@ -441,7 +483,7 @@ fn extract(io: Io, it: *std.tar.Iterator, file: std.tar.Iterator.File, mtime: u3
         try it.streamRemaining(file, &writer.interface);
         try writer.flush();
         try dest.finish(io, if (opts.times) mtime else null, opts.keep);
-    } else if (opts.keep) return;
+    } else if (!dest.created) return;
     if (opts.verbose) std.debug.print("{s}\n", .{path});
 }
 
@@ -449,6 +491,8 @@ test "archive paths and prefix selection" {
     try std.testing.expect(!@import("archive.zig").validPath("a/../outside"));
     try std.testing.expect(@import("archive.zig").validPath("./foo/bar"));
     try std.testing.expect(matches("src/a", &.{"src"}));
+    try std.testing.expect(matches("./src//a", &.{"src/a"}));
+    try std.testing.expect(!matches("./src//a", &.{"./src"}));
     try std.testing.expect(!matches("src2/a", &.{"src"}));
 }
 
@@ -486,4 +530,39 @@ test "tar keeps Plan 9 binary sizes separate from GNU sizes and tracks padding" 
     it = std.tar.Iterator.init(&input, .{ .file_name_buffer = &names, .link_name_buffer = &links });
     try t.expectEqual(gnu, (try nextFile(&it)).?.size);
     try t.expectEqual(480, it.padding);
+}
+
+test "tar preserves nominal sizes of special entries without skipping the next header" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "archive", .{ .read = true });
+    defer file.close(t.io);
+    const kinds = "12s6500347";
+    var archive: [512 * (kinds.len + 2)]u8 = @splat(0);
+    for (kinds, 0..) |kind, i| {
+        const h = archive[i * 512 ..][0..512];
+        fill(h[0..100], if (i == 5) "trailing/" else "entry");
+        fill(h[100..108], if (i == 6) "0040755" else "0000644");
+        fill(h[124..136], if (i < 7) "00000000123" else "00000000000");
+        h[156] = kind;
+        fill(h[257..263], "ustar");
+        fill(h[345..500], "dir");
+        _ = try std.fmt.bufPrint(h[148..156], "{o:>6}", .{checksum(h)});
+    }
+    var names: [256]u8 = undefined;
+    var links: [256]u8 = undefined;
+    var input = Io.Reader.fixed(&archive);
+    var it = std.tar.Iterator.init(&input, .{ .file_name_buffer = &names, .link_name_buffer = &links });
+    for (kinds, 0..) |_, i| {
+        const entry = (try nextFile(&it)).?;
+        try t.expectEqualStrings(if (i == 5) "dir/trailing/" else "dir/entry", entry.name);
+        try t.expectEqual(@as(u64, if (i < 7) 0o123 else 0), entry.size);
+        try t.expectEqual(if (i < 3) std.tar.FileKind.sym_link else if (i >= 4 and i < 7) std.tar.FileKind.directory else std.tar.FileKind.file, entry.kind);
+        try t.expectEqual(0, it.unread_file_bytes);
+        try t.expectEqual(0, it.padding);
+    }
+    try t.expect((try nextFile(&it)) == null);
+    try file.writePositionalAll(t.io, &archive, 0);
+    try t.expectEqual(512 * kinds.len, try appendOffset(t.io, file));
 }
