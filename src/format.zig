@@ -485,3 +485,66 @@ test "local verb registration, precedence and null replacement" {
     while (reg.len < reg.entries.len) try reg.fmtinstall('x', null);
     try t.expectError(error.TableFull, reg.fmtinstall('x', null));
 }
+
+/// Buffered fmt output borrows both the file and its storage. Each successful
+/// flush contributes to the cumulative count returned by fmtfdflush.
+pub const FileFormat = struct {
+    io: std.Io,
+    file: std.Io.File,
+    out: Writer,
+    committed: usize = 0,
+
+    fn flush(out: *Writer) Writer.Error!void {
+        if (out.end == 0) return;
+        const f: *FileFormat = @fieldParentPtr("out", out);
+        const n = f.file.writeStreaming(f.io, &.{}, &.{out.buffered()}, 1) catch return error.WriteFailed;
+        if (n != out.end) return error.WriteFailed;
+        f.committed += n;
+        out.end = 0;
+    }
+
+    fn drain(out: *Writer, data: []const Str, splat: usize) Writer.Error!usize {
+        const n = fillRunes(out, data, splat);
+        // Even an empty buffer cannot hold the next rune.
+        if (out.end == 0) return error.WriteFailed;
+        try flush(out);
+        return n;
+    }
+};
+
+pub fn fmtfdinit(io: std.Io, file: std.Io.File, buffer: []u8) FileFormat {
+    return .{ .io = io, .file = file, .out = .{
+        .buffer = buffer,
+        .vtable = &.{ .drain = FileFormat.drain, .flush = FileFormat.flush },
+    } };
+}
+
+pub fn fmtfdflush(f: *FileFormat) !usize {
+    try f.out.flush();
+    return f.committed;
+}
+
+pub fn fprint(io: std.Io, file: std.Io.File, format: Str, args: []const Arg) !usize {
+    var buf: [256]u8 = undefined;
+    var f = fmtfdinit(io, file, &buf);
+    try fmtprint(&f.out, format, args);
+    return fmtfdflush(&f);
+}
+pub const vfprint = fprint;
+
+test "fmtfdflush counts bytes across flushes and rejects oversized runes" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "out", .{});
+    defer file.close(t.io);
+    var buf: [2]u8 = undefined;
+    var f = fmtfdinit(t.io, file, &buf);
+    try fmtprint(&f.out, "λ", &.{});
+    try t.expectEqual(2, try fmtfdflush(&f));
+    try t.expectEqual(2, try fmtfdflush(&f));
+    try fmtprint(&f.out, "abc", &.{});
+    try t.expectEqual(5, try fmtfdflush(&f));
+    try t.expectError(error.WriteFailed, fmtprint(&f.out, "🐈", &.{}));
+    try t.expectEqual(5, (try file.stat(t.io)).size);
+}

@@ -518,3 +518,34 @@ test "lib9 last-installed custom conversion and Unicode verb" {
         try t.expectEqualStrings(want[0..@intCast(n)], out.buffered());
     }
 }
+
+extern fn fmtfdinit(*anyopaque, c_int, [*]u8, c_int) c_int;
+extern fn fmtfdflush(*anyopaque) c_int;
+extern fn fmtprint(*anyopaque, Cstr, ...) c_int;
+extern fn fprint(c_int, Cstr, ...) c_int;
+
+test "lib9 buffered file boundaries, cumulative counts and fprint" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for (4..19) |size| {
+        const original = try tmp.dir.createFile(t.io, "c", .{ .read = true });
+        defer original.close(t.io);
+        const port = try tmp.dir.createFile(t.io, "zig", .{ .read = true });
+        defer port.close(t.io);
+        var cf: [512]u8 align(16) = undefined;
+        var a: [600]u8 = undefined;
+        var b: [600]u8 = undefined;
+        try t.expectEqual(0, fmtfdinit(&cf, original.handle, &a, @intCast(size)));
+        var f = p9.format.fmtfdinit(t.io, port, b[0..size]);
+        for (0..5) |i| {
+            const fmt = "%s %C %03d";
+            try t.expectEqual(0, fmtprint(&cf, fmt, "a🐈".ptr, @as(c_int, 'λ'), @as(c_int, @intCast(i))));
+            try p9.format.fmtprint(&f.out, fmt, &.{ .{ .str = "a🐈" }, .{ .int = 'λ' }, .{ .uint = i } });
+            try t.expectEqual((try original.stat(t.io)).size, (try port.stat(t.io)).size);
+            if (i % 2 == 0) try t.expectEqual(@as(usize, @intCast(fmtfdflush(&cf))), try p9.format.fmtfdflush(&f));
+        }
+        const n = fprint(original.handle, "%255s🐈", "".ptr);
+        try t.expectEqual(@as(usize, @intCast(n)), try p9.format.vfprint(t.io, port, "%255s🐈", &.{.{ .str = "" }}));
+        try t.expectEqualStrings(a[0..try original.readPositionalAll(t.io, &a, 0)], b[0..try port.readPositionalAll(t.io, &b, 0)]);
+    }
+}
