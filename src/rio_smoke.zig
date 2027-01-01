@@ -1486,6 +1486,17 @@ pub fn main(init: std.process.Init) !void {
         if (IsWindow(newest) == 0) break;
         Sleep(50);
     } else return error.DeleteFailed;
+    // Windows can reactivate second as soon as newest closes, before
+    // rio has observed the deletion. Finish that refresh before forcing
+    // focus onto a strip, or the pending fallback can undo the test setup.
+    // Command zero only refreshes. A result of one means it was queued.
+    for (0..60) |_| {
+        var result: usize = 0;
+        if (SendMessageTimeoutW(w, 0x111, 0, 0, 2, 3000, &result) == 0) return error.RefreshTimeout;
+        if (result == 0) break;
+        if (result != 1) return error.PostFailed;
+        Sleep(50);
+    } else return error.RefreshTimeout;
     try expectFocus(second, "Delete restores prior focus");
     std.debug.print("three-client focus history passed\n", .{});
     // Windows can activate a surviving border strip when the foreground
