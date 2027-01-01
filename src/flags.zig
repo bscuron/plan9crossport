@@ -44,17 +44,11 @@ pub fn quote(out: *Io.Writer, word: Str) !void {
     try out.writeByte('\'');
 }
 
-// %q decides whether to quote before dropping incomplete final runes.
 // Other rc callers use quote directly to preserve file name bytes.
 fn quoteArg(out: *Io.Writer, word: Str) !void {
-    if (std.unicode.utf8ValidateSlice(word)) return quote(out, word);
-    var input = Io.Reader.fixed(word);
-    try out.writeByte('\'');
-    while (try utf.read(&input)) |r| {
-        if (r.value == '\'') try out.writeByte('\'');
-        try utf.write(out, r.value);
-    }
-    try out.writeByte('\'');
+    const q = @import("quote.zig");
+    const fmt = q.Format{ .extra = q.needsrcquote };
+    try fmt.quotestrfmt(out, word);
 }
 
 fn nextSpec(s: Str) ?Str {

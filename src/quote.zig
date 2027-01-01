@@ -8,23 +8,81 @@ pub fn needsrcquote(c: u32) bool {
     return c <= ' ' or c >= 0x80 or std.mem.findScalar(u8, "`^#*[]=|\\?${}()'<>&;", @intCast(c)) != null;
 }
 
+const Info = struct {
+    necessary: bool,
+    end: usize = 0,
+    bytes: usize = 0,
+    apostrophes: usize = 0,
+};
+
+fn inspect(comptime T: type, text: []const T, limit: usize, extra: ?Predicate) Info {
+    var info = Info{ .necessary = text.len == 0 or limit == 0 };
+    var n: usize = 0;
+    while (info.end < text.len and n < limit) : (n += 1) {
+        var c: u32 = text[info.end];
+        if (T == u8) {
+            const rune = utf.decode(text[info.end..]).?;
+            c = rune.value;
+            info.end += rune.width;
+            info.bytes += rune.width;
+        } else {
+            info.end += 1;
+            info.bytes += utf.runelen(c);
+        }
+        if (c == '\'') info.apostrophes += 1;
+        if (c <= ' ' or c == '\'' or (extra != null and extra.?(c))) info.necessary = true;
+    }
+    return info;
+}
+
+pub const Format = struct {
+    field: utf.StringFormat = .{},
+    sharp: bool = false,
+    extra: ?Predicate = null,
+
+    pub fn quotestrfmt(f: Format, out: *std.Io.Writer, s: ?[]const u8) !void {
+        return f.render(u8, out, s);
+    }
+
+    pub fn quoterunestrfmt(f: Format, out: *std.Io.Writer, s: ?[]const u32) !void {
+        return f.render(u32, out, s);
+    }
+
+    fn render(f: Format, comptime T: type, out: *std.Io.Writer, value: ?[]const T) !void {
+        const text = std.mem.sliceTo(value orelse return f.field.fmtstrcpy(out, null), 0);
+        const info = inspect(T, text, f.field.precision orelse text.len, f.extra);
+        if (!f.sharp and !info.necessary) {
+            if (T == u8) return f.field.fmtstrcpy(out, text);
+            return f.field.fmtrunestrcpy(out, text);
+        }
+        // qstrfmt pads a quoted string by its encoded size in bytes.
+        const pad = f.field.width -| (info.bytes + info.apostrophes + 2);
+        if (!f.field.left) try out.splatByteAll(' ', pad);
+        try out.writeByte('\'');
+        if (T == u8) {
+            var r = std.Io.Reader.fixed(text[0..info.end]);
+            while (try utf.read(&r)) |rune| {
+                if (rune.value == '\'') try out.writeByte('\'');
+                try utf.write(out, rune.value);
+            }
+        } else {
+            // The pinned %Q uses *(uchar*)rm++ on the quoted path.
+            for (text[0..info.end]) |rune| {
+                const c = std.mem.asBytes(&rune)[0];
+                if (c == '\'') try out.writeByte('\'');
+                try utf.write(out, c);
+            }
+        }
+        try out.writeByte('\'');
+        if (f.field.left) try out.splatByteAll(' ', pad);
+    }
+};
+
 fn quotedCopy(comptime T: type, a: Allocator, input: []const T, extra: ?Predicate) ![]T {
     const text = std.mem.sliceTo(input, 0);
-    var necessary = text.len == 0;
-    var apostrophes: usize = 0;
-    var i: usize = 0;
-    while (i < text.len) {
-        var c: u32 = text[i];
-        if (T == u8) {
-            const rune = utf.decode(text[i..]).?;
-            c = rune.value;
-            i += rune.width;
-        } else i += 1;
-        if (c == '\'') apostrophes += 1;
-        if (c <= ' ' or c == '\'' or (extra != null and extra.?(c))) necessary = true;
-    }
-    if (!necessary) return a.dupe(T, text);
-    const out = try a.alloc(T, text.len + apostrophes + 2);
+    const info = inspect(T, text, text.len, extra);
+    if (!info.necessary) return a.dupe(T, text);
+    const out = try a.alloc(T, text.len + info.apostrophes + 2);
     out[0] = '\'';
     var n: usize = 1;
     for (text) |c| {
@@ -109,4 +167,31 @@ test "quote and unquote bytes and runes with optional rc characters" {
     const restored = try unquoterunestrdup(a, quoted);
     defer a.free(restored);
     try t.expectEqualSlices(u32, &runes, restored);
+}
+
+test "lib9 q precision, sharp quoting and byte padding" {
+    var buf: [128]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buf);
+    var f = Format{ .field = .{ .width = 6 } };
+    try f.quotestrfmt(&out, "λ");
+    f.field.width = 8;
+    try f.quotestrfmt(&out, "λ a");
+    f = .{ .sharp = true, .field = .{ .width = 6, .left = true } };
+    try f.quotestrfmt(&out, "ab");
+    f = .{ .field = .{ .precision = 1 } };
+    try f.quotestrfmt(&out, "λ a");
+    f.field.precision = 0;
+    try f.quotestrfmt(&out, "abc");
+    f = .{ .sharp = true };
+    try f.quotestrfmt(&out, null);
+    f = .{ .field = .{ .width = 6 }, .extra = needsrcquote };
+    try f.quotestrfmt(&out, "λ");
+    try f.quotestrfmt(&out, "a'b");
+    try f.quotestrfmt(&out, "x\xff");
+    try std.testing.expectEqualStrings("     λ  'λ a''ab'  λ''<nil>  'λ''a''b'  'x'", out.buffered());
+    out.end = 0;
+    f.field.width = 8;
+    try f.quoterunestrfmt(&out, &.{ 'λ', ' ', '界' });
+    if (@import("builtin").cpu.arch.endian() == .little)
+        try std.testing.expectEqualStrings("'» L'", out.buffered());
 }
