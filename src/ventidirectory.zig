@@ -60,12 +60,11 @@ const Report = struct {
         r.counts = try r.a.alloc(Counts, 65536);
         defer r.a.free(r.counts);
         @memset(r.counts, @splat(0));
-        var lines = std.mem.tokenizeScalar(u8, data, '\n');
+        var entries = @import("partconf.zig").Config{ .remaining = data };
         var partitions: usize = 0;
-        while (lines.next()) |line| {
-            var fields = std.mem.tokenizeAny(u8, line, " \t\r");
-            if (!std.mem.eql(u8, fields.next() orelse continue, "arenas")) continue;
-            try r.partition(fields.next() orelse return error.BadConfig);
+        while (try entries.next()) |entry| {
+            if (entry.key != .arenas) continue;
+            try r.partition(entry.arg);
             partitions += 1;
         }
         if (partitions == 0) return error.MissingArenas;

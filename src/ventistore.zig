@@ -353,10 +353,6 @@ const Queued = struct {
     }
 };
 
-fn eq(a: Str, b: Str) bool {
-    return std.mem.eql(u8, a, b);
-}
-
 pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
     var args = argv;
     var config: Str = "venti.conf";
@@ -397,28 +393,21 @@ pub fn run(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
     var indexed = false;
     var paths: std.ArrayList(Str) = .empty;
     defer paths.deinit(a);
-    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
-    while (lines.next()) |line| {
-        var fields = std.mem.tokenizeAny(u8, line, " \t\r");
-        const key = fields.next() orelse continue;
-        if (key[0] == '#') continue;
-        if (eq(key, "queuewrites")) {
-            if (fields.next()) |extra| if (extra[0] != '#') return error.BadConfig;
-            queued = true;
-            continue;
-        }
-        const v = fields.next() orelse return error.BadConfig;
-        if (eq(key, "isect") or eq(key, "bloom")) indexed = true;
-        if (eq(key, "arenas")) try paths.append(a, v) else if (eq(key, "addr")) {
-            if (address == null) address = v;
-        } else if (eq(key, "mem")) {
-            if (lump_bytes == null) lump_bytes = try va.units(v);
-        } else if (eq(key, "bcmem")) {
-            if (block_bytes == null) block_bytes = try va.units(v);
-        } else if (eq(key, "icmem")) {
-            if (index_bytes == null) index_bytes = try va.units(v);
-        } else if (!eq(key, "isect") and !eq(key, "index") and !eq(key, "bloom") and !eq(key, "httpaddr") and !eq(key, "webroot")) return error.BadConfig;
-    }
+    var entries = @import("partconf.zig").Config{ .remaining = bytes };
+    while (try entries.next()) |entry| switch (entry.key) {
+        .queuewrites => queued = true,
+        .isect, .bloom => indexed = true,
+        .arenas => try paths.append(a, entry.arg),
+        .addr => address = address orelse entry.arg,
+        .mem => lump_bytes = lump_bytes orelse entry.size,
+        .bcmem => if (entry.size != 0) {
+            block_bytes = block_bytes orelse entry.size;
+        },
+        .icmem => if (entry.size != 0) {
+            index_bytes = index_bytes orelse entry.size;
+        },
+        else => {},
+    };
     if (paths.items.len == 0) return error.MissingArenas;
     store.paged = indexed and index_bytes != null;
     for (paths.items) |path| try store.load(.cwd(), path);

@@ -38,7 +38,7 @@ for name in src dst; do
     "$nine" venti/fmtarenas -a 1M "$name" "$name"
     printf 'arenas %s\naddr unix!%s/%s.sock\n' "$name" "$tmp" "$name" >"$name.conf"
 done
-printf 'mem 64k\nbcmem 32k\nqueuewrites\n' >>src.conf
+printf 'mgr mirror ignored\nmem 64k#cache\nbcmem 32k\nqueuewrites#enabled\nunknown partial line' >>src.conf
 "$nine" venti/venti -s -c src.conf &
 src_pid=$!
 "$nine" venti/venti -s -B 64k -C 32k -c dst.conf &
@@ -294,6 +294,22 @@ if test -n "${REF_INSPECT:-}"; then
         "$REF_INSPECT/$cmd" index.conf "$@" >record
         "$nine" "venti/$cmd" index.conf "$@" >out
         cmp record out
+    done
+    # ifileline discards comments even without preceding whitespace.
+    # Both the header and the unterminated final directive are ignored.
+    printf 'mgr ignore these fields\nindex ix#name\narenas mirror#data\nisect index\nisect index2\nbloom bloom\nicmem 0\nicmem 4K\nqueuewrites\nqueuewrites\nbad' >dump
+    "$REF_INSPECT/printmap" dump >record
+    "$nine" venti/printmap dump >out
+    cmp record out
+    "$nine" venti/clumpstats dump >record
+    "$nine" venti/clumpstats index.conf >out
+    cmp record out
+    for bad in 'index ix' 'queuewrites extra' 'bogus key' 'icmem 32K' 'addr a extra'; do
+        cp index.conf dump
+        echo "$bad" >>dump
+        for cmd in "$REF_INSPECT/printmap" "$bin/venti/printmap"; do
+            if "$cmd" dump >out 2>&1; then exit 1; fi
+        done
     done
 fi
 cmp dst mirror

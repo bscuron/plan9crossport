@@ -113,3 +113,55 @@ pub fn readifile(io: Io, program: Str, argv: Args, out: *Io.Writer) !u8 {
     try out.writeAll(data);
     return 0;
 }
+
+// ifileline only returns complete lines. A NUL ends the C string for the
+// current directive but the next read still starts after its newline.
+pub const Config = struct {
+    remaining: Str,
+    seen: std.EnumSet(Key) = .empty,
+    const Key = enum { arenas, isect, bloom, index, mem, bcmem, icmem, queuewrites, httpaddr, webroot, addr };
+    const Entry = struct { key: Key, arg: Str = "", size: u64 = 0 };
+
+    pub fn next(c: *Config) !?Entry {
+        while (std.mem.cutScalar(u8, c.remaining, '\n')) |parts| {
+            c.remaining = parts[1];
+            const line = std.mem.sliceTo(std.mem.sliceTo(parts[0], 0), '#');
+            var words = std.mem.tokenizeAny(u8, line, " \t\r");
+            const key = words.next() orelse continue;
+            if (std.mem.eql(u8, key, "mgr")) continue;
+            var entry = Entry{ .key = std.meta.stringToEnum(Key, key) orelse return error.BadConfig };
+            if (entry.key != .queuewrites) entry.arg = words.next() orelse return error.BadConfig;
+            if (words.next() != null) return error.BadConfig;
+            if (c.seen.contains(entry.key)) return error.BadConfig;
+            switch (entry.key) {
+                .isect, .arenas, .queuewrites => return entry,
+                .index => _ = try @import("ventiindex.zig").name(entry.arg),
+                .mem, .icmem, .bcmem => {
+                    entry.size = try va.units(entry.arg);
+                    // config.c tests the prior cache size for nonzero.
+                    if (entry.key != .mem and entry.size == 0) return entry;
+                },
+                else => {},
+            }
+            c.seen.insert(entry.key);
+            return entry;
+        }
+        return null;
+    }
+};
+
+test "Venti config strips comments and ignores incomplete directives" {
+    const t = std.testing;
+    var c = Config{ .remaining = " # comment\r\nmgr a b c\n\tarenas disk#note\naddr x\x00y\nqueuewrites#on\nqueuewrites\nbcmem 0\nbcmem 4K\nindex missing" };
+    try t.expectEqualStrings("disk", (try c.next()).?.arg);
+    try t.expectEqualStrings("x", (try c.next()).?.arg);
+    for (0..2) |_| try t.expect((try c.next()).?.key == .queuewrites);
+    try t.expectEqual(0, (try c.next()).?.size);
+    try t.expectEqual(4096, (try c.next()).?.size);
+    try t.expect(try c.next() == null);
+    for ([_]Str{ "index a\nindex b\n", "mem 0\nmem 0\n", "addr x\naddr y\n", "arenas a\nqueuewrites extra\n", "isect a\nunknown x\n" }) |bad| {
+        c = .{ .remaining = bad };
+        _ = try c.next();
+        try t.expectError(error.BadConfig, c.next());
+    }
+}

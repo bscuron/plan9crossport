@@ -137,19 +137,14 @@ const Index = struct {
         try idx.parseConfig(bytes, false);
     }
     fn parseConfig(idx: *Index, bytes: Str, live: bool) !void {
-        var lines = mem.tokenizeScalar(u8, bytes, '\n');
-        while (lines.next()) |line| {
-            var words = mem.tokenizeAny(u8, mem.sliceTo(line, '#'), " \t\r");
-            const key = words.next() orelse continue;
-            if (eq(key, "bloom")) {
-                if (idx.bloom != null) return error.BadConfig;
-                idx.bloom = try idx.a.dupe(u8, words.next() orelse return error.BadConfig);
-                continue;
-            }
-            if (!eq(key, "index") and !eq(key, "isect") and !eq(key, "arenas")) continue;
-            const arg = words.next() orelse return error.BadConfig;
-            if (eq(key, "index")) idx.name = try ix.name(arg) else if (eq(key, "isect")) try idx.section(arg) else if (!live) try idx.partition(arg);
-        }
+        var entries = @import("partconf.zig").Config{ .remaining = bytes };
+        while (try entries.next()) |entry| switch (entry.key) {
+            .bloom => idx.bloom = try idx.a.dupe(u8, entry.arg),
+            .index => idx.name = try ix.name(entry.arg),
+            .isect => try idx.section(entry.arg),
+            .arenas => if (!live) try idx.partition(entry.arg),
+            else => {},
+        };
         if (idx.name[0] == 0 or idx.sections.items.len == 0 or idx.arenas.items.len == 0) return error.IncompleteConfig;
     }
     fn assign(idx: *Index) !void {
