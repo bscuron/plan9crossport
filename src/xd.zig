@@ -179,7 +179,6 @@ fn dump(in: *Io.Reader, opts: *const Options, out: *Io.Writer) !void {
         if (n != 16) {
             try number(out, addr, opts.address, 7, '0');
             try out.writeAll(" \n");
-            if (opts.flush) try out.flush();
             break;
         }
         left = read - n;
@@ -208,6 +207,7 @@ fn execute(io: Io, argv: Args, out: *Io.Writer) !u8 {
     }
     if (opts.len == 0) try opts.add("");
     var status: u8 = 0;
+    var inactive = false;
     for (0..@max(args.len, 1)) |i| {
         const file = if (args.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, args[i], .{}) catch {
             var error_buf: [512]u8 = undefined;
@@ -220,6 +220,7 @@ fn execute(io: Io, argv: Args, out: *Io.Writer) !u8 {
             continue;
         };
         defer if (args.len != 0) file.close(io);
+        if (inactive) return error.WriteFailed;
         if (args.len > 1) {
             try utf.writeFmtString(out, args[i]);
             try out.writeByte('\n');
@@ -227,8 +228,17 @@ fn execute(io: Io, argv: Args, out: *Io.Writer) !u8 {
         var buf: [8192]u8 = undefined;
         var reader = file.readerStreaming(io, &buf);
         try dump(&reader.interface, &opts, out);
+        // xd ignores Bflush after the final address. A failed flush
+        // deactivates Bio, so the next file title triggers xprint's error.
+        if (opts.flush) out.flush() catch {
+            out.end = 0;
+            inactive = true;
+        };
     }
-    try out.flush();
+    // Bio's exit handler does not propagate a final write failure.
+    out.flush() catch {
+        out.end = 0;
+    };
     return status;
 }
 
