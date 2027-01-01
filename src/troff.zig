@@ -1,5 +1,6 @@
 // Shared line formatter for troff's UTF device, nroff and ASCII output.
 const std = @import("std");
+const Register = @import("troff/register.zig");
 const utf = @import("utf.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -297,7 +298,7 @@ const Formatter = struct {
     position: i64 = 0,
     line: std.ArrayList(Glyph) = .empty,
     word: std.ArrayList(Glyph) = .empty,
-    regs: std.StringHashMapUnmanaged(i64) = .empty,
+    regs: std.StringHashMapUnmanaged(Register) = .empty,
     strings: std.StringHashMapUnmanaged(Str) = .empty,
     macros: std.StringHashMapUnmanaged(Str) = .empty,
     diversion: ?*Diversion = null,
@@ -395,12 +396,17 @@ const Formatter = struct {
         const n = f.value(arg, units);
         return if (starts(arg, "+") or starts(arg, "-")) initial +| n else n;
     }
-    fn register(f: *Formatter, key: Str) i64 {
+    fn number(f: *Formatter, key: Str) !*Register {
+        const result = try f.regs.getOrPut(f.d.a, key);
+        if (!result.found_existing) result.value_ptr.* = .{};
+        return result.value_ptr;
+    }
+    fn builtin(f: *Formatter, key: Str) ?i64 {
         if (eq(key, ".d")) if (f.diversion) |div| return div.height * (if (f.terminal()) @as(i64, 40) else 1);
         const keys = [_]Str{ ".s", ".f", ".v", ".l", ".i", ".o", ".p", ".u", ".j", ".T", "%", "nl", ".d", ".$" };
         const vals = [_]i64{ f.style.size, @intCast(f.style.face), f.spacing, f.length, f.indent, f.d.offset, f.d.page_len, @intFromBool(f.fill), @intFromBool(f.adjust != .left), 1, f.d.page, f.d.y, f.d.y, @intCast(f.params.len) };
         for (keys, vals) |k, v| if (eq(k, key)) return v;
-        return f.regs.get(key) orelse 0;
+        return null;
     }
     fn measure(f: *Formatter, input: Str) anyerror!i64 {
         // Process the same glyphs and font escapes without consuming the
@@ -455,9 +461,21 @@ const Formatter = struct {
                         s = s[1..];
                     }
                     const key = name(&s);
-                    const val = f.register(key) +| increment;
-                    if (increment != 0) try f.regs.put(f.d.a, key, val);
-                    try w.print("{d}", .{val});
+                    if (key.len == 0) continue;
+                    if (f.builtin(key)) |val| {
+                        const reg = f.regs.get(key) orelse Register{};
+                        try reg.write(w, val);
+                    } else {
+                        const reg = try f.number(key);
+                        reg.value +|= increment *| reg.increment;
+                        try reg.write(w, reg.value);
+                    }
+                },
+                'g' => {
+                    const key = name(&s);
+                    if (f.regs.get(key)) |reg| {
+                        try reg.writeFormat(w);
+                    } else if (eq(key, "%") or eq(key, "nl")) try w.writeByte('0');
                 },
                 '*' => {
                     const key = name(&s);
@@ -521,8 +539,8 @@ const Formatter = struct {
             try f.saved.put(f.d.a, div.key, div.lines.items);
             _ = f.macros.remove(div.key);
             // tab.utf uses 240 basic units per inch (6 lines or 10 columns).
-            try f.regs.put(f.d.a, "dn", if (f.terminal()) 40 * div.height else div.height);
-            try f.regs.put(f.d.a, "dl", if (f.terminal()) 24 * div.width else div.width);
+            (try f.number("dn")).value = if (f.terminal()) 40 * div.height else div.height;
+            (try f.number("dl")).value = if (f.terminal()) 24 * div.width else div.width;
             return;
         }
         const div = try f.d.a.create(Diversion);
@@ -842,7 +860,7 @@ const Formatter = struct {
                     'k' => {
                         var here = f.position + f.pending + f.inner_gap;
                         for (f.word.items) |g| here += g.width + g.gap;
-                        try f.regs.put(f.d.a, name(&s), here);
+                        (try f.number(name(&s))).value = here;
                     },
                     's' => {
                         var n: usize = if (s.len > 0 and (s[0] == '+' or s[0] == '-')) 1 else 0;
@@ -980,12 +998,15 @@ const Formatter = struct {
         var fields = std.mem.splitScalar(u8, input[1..], input[0]);
         var glyphs: std.ArrayList(Glyph) = .empty;
         defer glyphs.deinit(f.d.a);
-        const number = try std.fmt.allocPrint(f.d.a, "{d}", .{f.d.page});
+        var page_buf: [24]u8 = undefined;
+        var page_text = Io.Writer.fixed(&page_buf);
+        const page_reg = f.regs.get("%") orelse Register{};
+        try page_reg.write(&page_text, f.d.page);
         var pos: i64 = 0;
         for (0..3) |index| {
             const part = fields.next() orelse break;
             if (part.len == 0) continue;
-            var s = try std.mem.replaceOwned(u8, f.d.a, part, "%", number);
+            var s = try std.mem.replaceOwned(u8, f.d.a, part, "%", page_text.buffered());
             var width: i64 = 0;
             var gap: i64 = 0;
             const begin = glyphs.items.len;
@@ -1031,7 +1052,10 @@ const Formatter = struct {
         if (f.saved.get(cmd)) |lines| return f.replay(lines);
         if (f.macros.get(cmd)) |body| return f.invoke(body, line_text, depth);
         if (eq(cmd, "if") or eq(cmd, "ie") or eq(cmd, "el")) {
-            const yes = if (eq(cmd, "el")) !f.last_condition else f.condition(&line_text);
+            const yes = if (eq(cmd, "el")) !f.last_condition else blk: {
+                var test_expr = try f.expand(takeWord(&line_text), 0, false);
+                break :blk f.condition(&test_expr);
+            };
             if (eq(cmd, "ie")) f.last_condition = yes;
             if (yes and line_text.len > 0) try f.process(line_text, depth + 1);
             return;
@@ -1126,13 +1150,23 @@ const Formatter = struct {
         }
         if (eq(cmd, "di") or eq(cmd, "da")) return f.divert(arg, eq(cmd, "da"));
         if (eq(cmd, "ds") or eq(cmd, "as")) return f.setString(arg, line_text, eq(cmd, "as"));
+        if (eq(cmd, "af")) {
+            if (arg.len != 0 and line_text.len != 0) (try f.number(arg)).setFormat(takeWord(&line_text));
+            return;
+        }
         if (eq(cmd, "nr")) {
+            if (arg.len == 0) return;
+            const reg = try f.number(arg);
             const val = takeWord(&line_text);
-            try f.regs.put(f.d.a, arg, f.relative(val, 'u', f.register(arg)));
+            if (val.len == 0) return;
+            reg.value = f.relative(val, 'u', f.builtin(arg) orelse reg.value);
+            const step = takeWord(&line_text);
+            if (step.len != 0) reg.increment = f.value(step, 'u');
             return;
         }
         if (eq(cmd, "rr")) {
-            _ = f.regs.remove(arg);
+            var key = arg;
+            while (key.len != 0) : (key = takeWord(&line_text)) _ = f.regs.remove(key);
             return;
         }
         if (eq(cmd, "rm")) {
@@ -1273,6 +1307,14 @@ const Formatter = struct {
                 continue;
             }
             if (raw.len == 0 or (raw[0] != '.' and raw[0] != 39)) try f.pageStart();
+            // Expand only the test before selecting a conditional branch.
+            // Register increments in a skipped body must have no effect.
+            if (raw.len >= 3 and (raw[0] == '.' or raw[0] == 39) and (raw.len == 3 or raw[3] == ' ' or raw[3] == '\t') and
+                (eq(raw[1..3], "if") or eq(raw[1..3], "ie") or eq(raw[1..3], "el")))
+            {
+                try f.request(raw, depth);
+                continue;
+            }
             const expanded = try f.expand(raw, 0, starts(raw, ".ds ") or starts(raw, ".as "));
             if (expanded.len > 0 and (expanded[0] == '.' or expanded[0] == '\'')) try f.request(expanded, depth) else if (f.html) |*html| try html.text(f, expanded) else {
                 try f.text(expanded);
@@ -1375,7 +1417,7 @@ pub fn render(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, arg
             'T' => if (!eq(arg[2..], "utf")) return error.UnsupportedDevice,
             'r' => {
                 if (arg.len < 4) return error.Usage;
-                try f.regs.put(a, arg[2..3], f.value(arg[3..], 'u'));
+                (try f.number(arg[2..3])).value = f.value(arg[3..], 'u');
             },
             'm' => if (starts(arg[2..], "an")) {
                 f.manual = true;
@@ -1432,7 +1474,7 @@ pub fn htmlRun(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, ar
                     f.manual = true;
                 } else if (flag == 'm' and eq(param, "s")) {
                     f.manuscript = true;
-                } else if (flag == 'm') try f.file(try std.fmt.allocPrint(a, "{s}/tmac/tmac.{s}", .{ f.root, param }), 0) else if (param.len > 0) try f.regs.put(a, param[0..1], f.value(param[1..], 'u'));
+                } else if (flag == 'm') try f.file(try std.fmt.allocPrint(a, "{s}/tmac/tmac.{s}", .{ f.root, param }), 0) else if (param.len > 0) (try f.number(param[0..1])).value = f.value(param[1..], 'u');
                 break;
             },
             else => return error.Usage,
