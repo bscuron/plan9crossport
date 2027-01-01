@@ -89,27 +89,233 @@ pub fn hparsequery(a: Alloc, source: Str) ![]Query {
     std.mem.reverse(Query, pairs.items);
     return pairs.toOwnedSlice(a);
 }
-pub fn hcheckcontent(content: Str, accept: Str, size: u64) bool {
-    if (content.len == 0 or accept.len == 0) return true;
-    const kind = std.mem.cutScalar(u8, std.mem.sliceTo(content, ';'), '/') orelse .{ content, "" };
-    var choices = std.mem.tokenizeScalar(u8, accept, ',');
-    while (choices.next()) |part| {
-        var params = std.mem.splitScalar(u8, part, ';');
-        const name = std.mem.trim(u8, params.next().?, " \t");
-        const pattern = std.mem.cutScalar(u8, name, '/') orelse .{ name, "*" };
-        if (!eq(pattern[0], "*") and !eq(pattern[0], kind[0])) continue;
-        if (kind[1].len != 0 and !eq(pattern[1], "*") and !eq(pattern[1], kind[1])) continue;
-        while (params.next()) |param| {
-            const kv = std.mem.cutScalar(u8, std.mem.trim(u8, param, " \t"), '=') orelse continue;
-            if (eq(kv[0], "mxb")) {
-                const max = std.fmt.parseInt(u64, kv[1], 10) catch continue;
-                if (max > 0 and size > max) return false;
-            }
+pub const HContent = struct {
+    next: ?*HContent = null,
+    generic: Str,
+    specific: ?Str = null,
+    q: f32 = 1,
+    mxb: i32 = 0,
+
+    fn match(rule: HContent, me: HContent, size: u64) ?bool {
+        if (!eq(rule.generic, "*") and !eq(rule.generic, me.generic)) return null;
+        if (me.specific) |part| {
+            const pattern = rule.specific orelse return null;
+            if (!eq(pattern, "*") and !eq(pattern, part)) return null;
         }
-        return true;
+        // checkcontent.c records q but tests only the byte limit.
+        return rule.mxb <= 0 or size <= @as(u32, @intCast(rule.mxb));
+    }
+};
+
+pub fn hmkcontent(a: Alloc, generic: Str, specific: ?Str, next: ?*HContent) !*HContent {
+    const item = try a.create(HContent);
+    item.* = .{ .generic = generic, .specific = specific, .next = next };
+    return item;
+}
+
+pub fn hcheckrules(me: ?HContent, rules: ?*const HContent, size: u64) bool {
+    if (rules == null or me == null) return true;
+    var it = rules;
+    while (it) |rule| : (it = rule.next) {
+        if (rule.match(me.?, size)) |ok| return ok;
     }
     return false;
 }
+
+// The RFC 822 lexer in parse.c skips nested comments and honors escapes
+// in both words and quoted strings. All token bytes fit the HBufSize limit.
+const MimeLexer = struct {
+    rest: Str,
+    buf: [32 * 1024]u8 = undefined,
+    used: usize = 0,
+
+    fn peek(l: *MimeLexer) u8 {
+        while (true) {
+            l.rest = std.mem.trimStart(u8, l.rest, " \t\r\n");
+            if (l.rest.len == 0) return 0;
+            if (l.rest[0] != '(') return l.rest[0];
+            var depth: usize = 1;
+            l.rest = l.rest[1..];
+            while (l.rest.len > 0 and depth != 0) {
+                const c = l.rest[0];
+                l.rest = l.rest[1..];
+                if (c == '(') depth += 1;
+                if (c == ')') depth -= 1;
+                if (c == '\\' and l.rest.len != 0) l.rest = l.rest[1..];
+            }
+        }
+    }
+
+    fn take(l: *MimeLexer, c: u8) bool {
+        if (l.peek() != c) return false;
+        l.rest = l.rest[1..];
+        return true;
+    }
+
+    fn word(l: *MimeLexer, allow_quote: bool) ?Str {
+        const quoted = allow_quote and l.take('"');
+        if (!quoted) _ = l.peek();
+        const start = l.used;
+        while (l.rest.len != 0) {
+            const c = l.rest[0];
+            if (c < ' ' or (if (quoted) c == '"' else std.mem.findScalar(u8, "\"(){}<>@,;:/[]?= ", c) != null)) break;
+            l.rest = l.rest[1..];
+            if (c == '\\' and l.rest.len == 0) break;
+            if (l.used == l.buf.len) return null;
+            l.buf[l.used] = if (c == '\\') l.rest[0] else c;
+            if (c == '\\') l.rest = l.rest[1..];
+            l.used += 1;
+        }
+        if (quoted and l.rest.len != 0) l.rest = l.rest[1..];
+        if (!quoted and l.used == start) return null;
+        return l.buf[start..l.used];
+    }
+};
+
+fn parameterNumber(value: Str) f32 {
+    const s = std.mem.trimStart(u8, value, " \t");
+    var end: usize = 0;
+    if (end < s.len and (s[end] == '-' or s[end] == '+')) end += 1;
+    while (end < s.len and std.ascii.isDigit(s[end])) end += 1;
+    if (end < s.len and s[end] == '.') {
+        end += 1;
+        while (end < s.len and std.ascii.isDigit(s[end])) end += 1;
+    }
+    if (end < s.len and (s[end] == 'e' or s[end] == 'E')) {
+        var pos = end + 1;
+        if (pos < s.len and (s[pos] == '-' or s[pos] == '+')) pos += 1;
+        if (pos < s.len and std.ascii.isDigit(s[pos])) {
+            while (pos < s.len and std.ascii.isDigit(s[pos])) pos += 1;
+            end = pos;
+        }
+    }
+    return std.fmt.parseFloat(f32, s[0..end]) catch 0;
+}
+
+// Iterate in wire order. mimeok prepends each entry, so the last matching
+// rule wins. A missing slash in a media type discards the accumulated list.
+const AcceptParser = struct {
+    lex: MimeLexer,
+    multipart: bool,
+    reset: bool = false,
+
+    fn next(p: *AcceptParser) ?HContent {
+        const l = &p.lex;
+        l.used = 0;
+        while (l.take(',')) {}
+        const generic = l.word(false) orelse return null;
+        var rule = HContent{ .generic = generic };
+        if (l.take('/')) {
+            const specific = l.word(false) orelse return null;
+            if (!p.multipart and !eq(specific, "*")) return null;
+            rule.specific = specific;
+        } else if (p.multipart) {
+            p.reset = true;
+            return null;
+        }
+        while (l.take(';')) {
+            const key = l.word(false) orelse break;
+            if (!l.take('=')) break;
+            const value = l.word(true) orelse break;
+            if (std.mem.eql(u8, key, "q")) rule.q = parameterNumber(value);
+            if (std.mem.eql(u8, key, "mxb")) {
+                const n = parameterNumber(value);
+                rule.mxb = if (n >= -2147483648.0 and n < 2147483648.0) @intFromFloat(n) else 0;
+            }
+        }
+        if (l.peek() != ',') l.rest = "";
+        return rule;
+    }
+};
+
+pub fn hcheckcontent(content: Str, accept: Str, size: u64) bool {
+    if (content.len == 0 or accept.len == 0) return true;
+    const name = std.mem.trim(u8, std.mem.sliceTo(content, ';'), " \t");
+    const me = if (std.mem.cutScalar(u8, name, '/')) |kind|
+        HContent{ .generic = kind[0], .specific = kind[1] }
+    else
+        HContent{ .generic = name };
+    var parser = AcceptParser{ .lex = .{ .rest = accept }, .multipart = me.specific != null };
+    var any = false;
+    var result = false;
+    while (parser.next()) |rule| {
+        any = true;
+        if (rule.match(me, size)) |ok| result = ok;
+    }
+    return !any or parser.reset or result;
+}
+
+fn connectionToken(req: *const Request, name: Str) bool {
+    var fields = req.iterateHeaders();
+    while (fields.next()) |field| {
+        if (!eq(field.name, "Connection")) continue;
+        var l = MimeLexer{ .rest = field.value };
+        while (true) {
+            while (l.take(',')) {}
+            const token = l.word(false) orelse break;
+            if (eq(token, name)) return true;
+            if (!l.take(',')) break;
+        }
+    }
+    return false;
+}
+
+/// Owns the four negotiation lists independently of the request buffer.
+pub const AcceptHeaders = struct {
+    arena: std.heap.ArenaAllocator,
+    oktype: ?*HContent = null,
+    okchar: ?*HContent = null,
+    okencode: ?*HContent = null,
+    oklang: ?*HContent = null,
+
+    pub fn init(a: Alloc, req: *const Request) !AcceptHeaders {
+        var h = AcceptHeaders{ .arena = .init(a) };
+        errdefer h.deinit();
+        const alloc = h.arena.allocator();
+        var fields = req.iterateHeaders();
+        while (fields.next()) |field| {
+            const head = if (eq(field.name, "Accept"))
+                &h.oktype
+            else if (eq(field.name, "Accept-Charset"))
+                &h.okchar
+            else if (eq(field.name, "Accept-Encoding"))
+                &h.okencode
+            else if (eq(field.name, "Accept-Language"))
+                &h.oklang
+            else
+                continue;
+            if (!http11(req) and connectionToken(req, field.name)) continue;
+            var parser = AcceptParser{ .lex = .{ .rest = field.value }, .multipart = head == &h.oktype };
+            while (parser.next()) |rule| {
+                const generic = try alloc.dupe(u8, rule.generic);
+                const specific = if (rule.specific) |s| try alloc.dupe(u8, s) else null;
+                const node = try hmkcontent(alloc, generic, specific, head.*);
+                node.q = rule.q;
+                node.mxb = rule.mxb;
+                head.* = node;
+            }
+            if (parser.reset) head.* = null;
+        }
+        return h;
+    }
+
+    pub fn deinit(h: *AcceptHeaders) void {
+        h.arena.deinit();
+        h.* = undefined;
+    }
+};
+
+/// Write only the successful response prefix. The caller supplies additional
+/// headers and the final blank line, as in libhttpd/okheaders.c.
+pub fn hokheaders(out: *Io.Writer, req: *const Request, stamp: u32) !void {
+    try out.writeAll("HTTP/1.1 200 OK\r\nServer: Plan9\r\nDate: ");
+    try hdatefmt(out, stamp);
+    try out.writeAll("\r\n");
+    if (connectionToken(req, "close")) {
+        try out.writeAll("Connection: close\r\n");
+    } else if (!http11(req)) try out.writeAll("Connection: Keep-Alive\r\n");
+}
+
 const weekdays = [_]Str{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
 pub fn hdatefmt(out: *Io.Writer, stamp: u32) !void {
     const d = calendar.isoDate(stamp);
@@ -215,4 +421,74 @@ test "URL formatting, HTML unescape and allowed methods" {
     var req = try server.receiveHead();
     try hunallowed(&req, "GET");
     try std.testing.expect(std.mem.find(u8, out.buffered(), "Allow: GET") != null);
+}
+
+test "libhttpd mimeok prepends repeated fields and parses comments and quoted limits" {
+    const t = std.testing;
+    var in = Io.Reader.fixed("GET / HTTP/1.1\r\nHost: local\r\n" ++
+        "Accept: text/plain (here); q=.2; mxb=\"4e1\"\r\n" ++
+        "Accept: image/gif,,TEXT/*; q=0; mxb=5; MXB=10\r\n" ++
+        "Accept-Charset: utf-8;q=0\r\nAccept-Encoding: gzip, br/*;q=.7, x/y, deflate\r\n" ++
+        "Accept-Language: en, fr\r\nConnection: close\r\n\r\n");
+    var buf: [2048]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var server = Server.init(&in, &out);
+    const req = try server.receiveHead();
+    var h = try AcceptHeaders.init(t.allocator, &req);
+    defer h.deinit();
+    const last = h.oktype.?;
+    try t.expectEqualStrings("TEXT", last.generic);
+    try t.expectEqualStrings("*", last.specific.?);
+    try t.expectEqual(0, last.q);
+    try t.expectEqual(5, last.mxb);
+    try t.expectEqualStrings("gif", last.next.?.specific.?);
+    const first = last.next.?.next.?;
+    try t.expectEqual(@as(f32, 0.2), first.q);
+    try t.expectEqual(40, first.mxb);
+    const me = HContent{ .generic = "text", .specific = "plain" };
+    try t.expect(!hcheckrules(me, last, 10));
+    try t.expect(hcheckrules(me, last, 5));
+    try t.expect(hcheckrules(.{ .generic = "utf-8" }, h.okchar, 10));
+    try t.expect(!hcheckrules(.{ .generic = "deflate" }, h.okencode, 10));
+    try t.expectEqualStrings("br", h.okencode.?.generic);
+    try t.expectEqual(@as(f32, 0.7), h.okencode.?.q);
+    try t.expectEqualStrings("gzip", h.okencode.?.next.?.generic);
+    try t.expectEqualStrings("fr", h.oklang.?.generic);
+    try t.expectEqualStrings("en", h.oklang.?.next.?.generic);
+    try hokheaders(&out, &req, 784111777);
+    try t.expectEqualStrings("HTTP/1.1 200 OK\r\nServer: Plan9\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nConnection: close\r\n", out.buffered());
+}
+
+test "libhttpd HTTP/1.0 connection exclusions and bare media ranges" {
+    const t = std.testing;
+    var in = Io.Reader.fixed("GET / HTTP/1.0\r\nAccept: image/gif, *\r\nAccept-Language: en\r\nConnection: Accept-Language\r\n\r\n");
+    var buf: [2048]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var server = Server.init(&in, &out);
+    const req = try server.receiveHead();
+    var h = try AcceptHeaders.init(t.allocator, &req);
+    defer h.deinit();
+    try t.expect(h.oktype == null and h.oklang == null);
+    try hokheaders(&out, &req, 0);
+    try t.expectEqualStrings("HTTP/1.1 200 OK\r\nServer: Plan9\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nConnection: Keep-Alive\r\n", out.buffered());
+}
+
+test "libhttpd content matching applies the last matching size limit regardless of q" {
+    const t = std.testing;
+    try t.expect(!hcheckcontent("text/plain", "text/plain, */*;mxb=\"2.8\";q=0", 10));
+    try t.expect(hcheckcontent("text/plain", "text/plain;mxb=1, */*;q=0", 10));
+    try t.expect(hcheckcontent("text/plain", "image/gif, *", 10));
+    try t.expect(!hcheckcontent("text/plain", "image/gif, text/", 10));
+    try t.expect(!hcheckcontent("gzip", "br, deflate", 10));
+    try t.expect(hcheckcontent("gzip", "br, GZIP/*", 10));
+    try t.expect(!hcheckcontent("text/plain", "text (nested (comment)) / plain ;x=\"a,b\";mxb=3", 4));
+    try t.expect(hcheckcontent("text/plain", "text/plain;q=0;mxb=5;mxb=0", 50));
+    try t.expect(hcheckcontent("text/plain", "", 50));
+    var in = Io.Reader.fixed("GET / HTTP/1.1\r\nHost: local\r\n\r\n");
+    var buf: [2048]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var server = Server.init(&in, &out);
+    const req = try server.receiveHead();
+    try hokheaders(&out, &req, 0);
+    try t.expectEqualStrings("HTTP/1.1 200 OK\r\nServer: Plan9\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\n", out.buffered());
 }
