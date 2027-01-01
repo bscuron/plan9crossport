@@ -1027,9 +1027,18 @@ const Window = struct {
             } else if (std.mem.startsWith(u8, line, "dump ") or std.mem.startsWith(u8, line, "dumpdir ")) {
                 const directory = line[4] == 'd';
                 const text = line[if (directory) @as(usize, 8) else 5..];
-                if (text.len == 0 or std.mem.indexOfAny(u8, text, "\x00\r") != null) return error.BadControl;
+                if (text.len == 0 or std.mem.findScalar(u8, text, 0) != null) return error.BadControl;
                 const field = if (directory) &w.dump_dir else &w.dump_command;
-                const copy = try h.a.dupe(u8, text);
+                // xfidctlwrite converts the complete argument to runes
+                // and back, preserving carriage returns within the line.
+                var out = Io.Writer.Allocating.init(h.a);
+                defer out.deinit();
+                var rest = text;
+                while (@import("utf.zig").decode(rest)) |r| {
+                    try @import("utf.zig").write(&out.writer, r.value);
+                    rest = rest[r.width..];
+                }
+                const copy = try out.toOwnedSlice();
                 if (field.*) |old| h.a.free(old);
                 field.* = copy;
             } else if (eq(line, "dot=addr")) {
@@ -3392,12 +3401,14 @@ const View = struct {
                 defer ordinal += 1;
                 // rows.c omits Zerox views of external programs. Their
                 // owner alone can supply the command to recreate them.
-                const external = w.readers != 0;
-                if (external and w.dump_command == null) continue;
+                if (w.readers != 0 and w.dump_command == null) continue;
                 for (w.doc.views.items) |peer| {
                     if (peer != w and !peer.deleted and peer.readers != 0) continue :windows;
                 }
-                const source = if (external) null else seen.get(w.doc);
+                // The dump string selects the e record even when the
+                // client did not open event. dumpdir alone does not.
+                const source = seen.get(w.doc);
+                const external = source == null and w.dump_command != null;
                 if (source == null and !external) try seen.put(h.a, w.doc, w.id);
                 const stored = source == null and !external and v.dumpBody(w);
                 const kind: u8 = if (external) 'e' else if (source != null) 'x' else if (stored) 'F' else 'f';
@@ -9496,6 +9507,46 @@ test "Acme Zerox keeps views independent while sharing edits, history and cleanl
     try copy.control(&h, "del");
     const dir = try h.create("dir/");
     try t.expectError(error.IsDir, h.zerox(dir));
+}
+
+test "Acme ctl dump records a program without an open event file" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, 800, 500), draw.XRGB32) };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    try w.write(&h, .body, "keep");
+    var s = Session{ .h = &h };
+    defer s.reset();
+    var ctl = Fid{ .node = .{ .id = w.id, .kind = .ctl }, .mode = 1 };
+    try s.control(&ctl, w, "dumpdir /tmp/λ one\n");
+    var buf = Io.Writer.Allocating.init(a);
+    defer buf.deinit();
+    try v.writeDump(&buf.writer);
+    var state = try Dump.parse(buf.written());
+    try t.expectEqualStrings("keep", (try state.next()).?.body.?);
+
+    try s.control(&ctl, w, "dump app\ndump echo Ω\n");
+    buf.clearRetainingCapacity();
+    try v.writeDump(&buf.writer);
+    state = try Dump.parse(buf.written());
+    const program = (try state.next()).?.program.?;
+    try t.expectEqualStrings("/tmp/λ one", program.dir);
+    try t.expectEqualStrings("echo Ω", program.command);
+    try t.expect(try state.next() == null);
+
+    try s.control(&ctl, w, "dumpdir /tmp/one\r\ndump echo \xff\r\n");
+    buf.clearRetainingCapacity();
+    try v.writeDump(&buf.writer);
+    try t.expect(std.mem.endsWith(u8, buf.written(), "\n/tmp/one\r\necho �\r\n"));
+    state = try Dump.parse(buf.written());
+    const updated = (try state.next()).?.program.?;
+    try t.expectEqualStrings("/tmp/one\r", updated.dir);
+    try t.expectEqualStrings("echo �\r", updated.command);
 }
 
 test "Acme Dump retains missing files and dirty Zerox peers while excluding external views" {

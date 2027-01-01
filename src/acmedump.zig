@@ -10,6 +10,7 @@ fonts: [2]Str,
 columns: usize = 0,
 starts: [max_columns]f64 = @splat(0),
 remaining: Str,
+crlf: bool = false,
 headers: [max_columns + 1]?Str = @splat(null),
 
 pub const Program = struct { dir: Str, command: Str };
@@ -27,11 +28,14 @@ pub const Record = struct {
     clone: bool,
 };
 
-fn line(data: *Str) !Str {
+fn rawLine(data: *Str) !Str {
     const end = std.mem.findScalar(u8, data.*, '\n') orelse return error.TruncatedDump;
     const s = data.*[0..end];
     data.* = data.*[end + 1 ..];
-    return std.mem.trimEnd(u8, s, "\r");
+    return s;
+}
+fn line(data: *Str) !Str {
+    return std.mem.trimEnd(u8, try rawLine(data), "\r");
 }
 fn position(s: Str) !f64 {
     const f = std.fmt.parseFloat(f64, std.mem.trim(u8, s, " ")) catch return error.InvalidDump;
@@ -47,7 +51,7 @@ pub fn parse(data: Str) !dump {
     const main = try line(&rest);
     const alternate = try line(&rest);
     const columns = try line(&rest);
-    var state = dump{ .cwd = cwd, .fonts = .{ main, alternate }, .remaining = rest };
+    var state = dump{ .cwd = cwd, .fonts = .{ main, alternate }, .remaining = rest, .crlf = data[cwd.len] == '\r' };
     var fields = std.mem.tokenizeScalar(u8, columns, ' ');
     while (fields.next()) |s| {
         if (state.columns == state.starts.len) return error.TooManyColumns;
@@ -79,8 +83,10 @@ pub fn next(state: *dump) !?Record {
             'e' => {
                 if (head.len < 61) return error.InvalidDump;
                 _ = try line(&state.remaining); // ctl is ignored for programs
-                const dir = try line(&state.remaining);
-                const command = try line(&state.remaining);
+                // A trailing CR in a ctl dump argument is data unless
+                // the dump itself uses CRLF line endings.
+                const dir = if (state.crlf) try line(&state.remaining) else try rawLine(&state.remaining);
+                const command = if (state.crlf) try line(&state.remaining) else try rawLine(&state.remaining);
                 if (command.len == 0 or std.mem.findScalar(u8, command, 0) != null or std.mem.findScalar(u8, dir, 0) != null) return error.InvalidDump;
                 return .{ .column = try field(head[1..], 0), .id = 0, .window_id = 0, .start = 0, .end = 0, .percent = 0, .font = "", .tag = "", .body = null, .clone = false, .program = .{ .dir = dir, .command = command } };
             },
@@ -123,4 +129,12 @@ test "Acme dump parser preserves execution records and rejects truncated rune co
     try t.expectEqualStrings("command", program.command);
     try t.expectError(error.TruncatedDump, f.next());
     try t.expectError(error.InvalidDump, parse("/tmp\nf\ng\nnan\n"));
+}
+
+test "Acme dump accepts CRLF program records" {
+    var state = try parse("/tmp\r\nmain\r\nalternate\r\n  0.0000000\r\n" ++
+        "e          0           0           0           0   0.0000000 \r\nctl\r\ndir\r\ncommand\r\n");
+    const program = (try state.next()).?.program.?;
+    try std.testing.expectEqualStrings("dir", program.dir);
+    try std.testing.expectEqualStrings("command", program.command);
 }
