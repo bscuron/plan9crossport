@@ -426,8 +426,23 @@ const Window = struct {
             try peer.historyOne(h, redo);
         }
     }
+    // winundo copies the other windows' selections from their frames.
+    // The frame starts with textsetselect's visible portion of each dot.
+    fn clipHistoryPeers(w: *Window, h: *Host) !void {
+        const v = h.editor orelse return;
+        for (w.doc.views.items) |peer| {
+            if (peer == w or peer.deleted or peer.column >= v.visible()) continue;
+            var frame = try v.bodyFrame(peer, v.bodyArea(peer.column, peer));
+            defer frame.deinit();
+            const end = advance(w.doc.body.items, peer.origin, frame.count());
+            peer.dot.start = std.math.clamp(peer.dot.start, peer.origin, end);
+            peer.dot.end = std.math.clamp(peer.dot.end, peer.origin, end);
+        }
+    }
     fn historyOne(w: *Window, h: *Host, redo: bool) !void {
         w.join_next = false;
+        if (if (redo) w.doc.revision == w.doc.changes.items.len else w.doc.revision == 0) return;
+        try w.clipHistoryPeers(h);
         while (if (redo) w.doc.revision < w.doc.changes.items.len else w.doc.revision != 0) {
             const index = if (redo) w.doc.revision else w.doc.revision - 1;
             const c = w.doc.changes.items[index];
@@ -451,6 +466,7 @@ const Window = struct {
             for (w.doc.views.items) |view| view.dirty = view.put_revision != w.doc.revision;
             if (if (redo) w.doc.revision == w.doc.changes.items.len or !w.doc.changes.items[w.doc.revision].continued else !c.continued) break;
         }
+        try w.clipHistoryPeers(h);
     }
     fn clearFont(w: *Window, a: Alloc) void {
         if (w.custom) |custom| {
@@ -1298,7 +1314,11 @@ const Window = struct {
             pos.* = where.start + offset;
             if (advance_endpoints or offset != 0) pos.* += text.len;
         }
-        if (w.origin > where.start) w.origin = where.start;
+        // Edits wholly above a scrolled window keep its first visible
+        // rune in place. A deletion spanning the origin exposes its start.
+        if (w.origin > where.start) {
+            w.origin = if (w.origin > where.end) where.start + text.len + (w.origin - where.end) else where.start;
+        }
         if (w.last_input > where.start) w.last_input = where.start + text.len + (w.last_input -| where.end);
     }
     // xfideventwrite reads each coordinate with strtoul, then stores
@@ -2314,6 +2334,8 @@ const Session = struct {
             w.nomark = false;
             if (w.doc.generation == f.generation) {
                 w.dot = f.output;
+                // xfidclose calls textshow even for offscreen output.
+                w.show_pending = true;
                 s.h.changed = true;
             }
         }
@@ -9636,6 +9658,56 @@ test "Acme Zerox Undo and Redo restore peer carets and select the last wrsel wri
         try t.expectEqualStrings("z", w.doc.body.items[w.dot.start..w.dot.end]);
         try t.expectEqual(Range{ .start = 7, .end = 7 }, peer.dot);
     }
+}
+
+test "Acme Zerox history clips offscreen endpoints and preserves the scrolled origin" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    h.editor = &v;
+    const w = try v.newWindow();
+    const lines: [150][10]u8 = @splat("012345678\n".*);
+    try w.write(&h, .body, "abcλdef\n");
+    try w.write(&h, .body, std.mem.asBytes(&lines));
+    const peer = try h.zerox(w);
+    v.placeFile(peer, 0, null);
+    peer.dot = .{ .start = 600, .end = 610 };
+    try w.write(&h, .addr, "#1,#4");
+    try w.write(&h, .data, "Ωxyz");
+    try t.expectEqual(Range{ .start = 601, .end = 611 }, peer.dot);
+    var frame = try v.bodyFrame(peer, v.bodyArea(0, peer));
+    defer frame.deinit();
+    const end = advance(w.doc.body.items, 0, frame.count());
+    try t.expect(end > 10 and end < 600);
+    peer.dot.start = 10;
+    try w.history(&h, false);
+    try t.expectEqual(Range{ .start = 9, .end = end - 1 }, peer.dot);
+    try w.history(&h, true);
+    try t.expectEqual(Range{ .start = 10, .end = end }, peer.dot);
+    peer.dot = .{ .start = 601, .end = 611 };
+    var s = Session{ .h = &h };
+    defer s.reset();
+    try s.fids.put(h.a, 1, .{ .node = .{ .kind = .wrsel, .id = peer.id } });
+    try t.expectEqual(.Ropen, (try s.dispatch(&.{ .kind = .Topen, .fid = 1, .mode = 1 }, h.io)).kind);
+    try t.expectEqual(.Rwrite, (try s.dispatch(&.{ .kind = .Twrite, .fid = 1, .data = "Ωxyz" }, h.io)).kind);
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
+    try t.expect(try v.showRequested());
+    const scrolled = peer.origin;
+    try t.expect(scrolled > 10 and scrolled <= peer.dot.start);
+    peer.dot = .{ .start = 1, .end = 3 };
+    try w.history(&h, false);
+    try t.expectEqual(Range{ .start = scrolled, .end = scrolled }, peer.dot);
+    try w.history(&h, false);
+    try t.expectEqual(scrolled - 1, peer.origin);
+    try t.expectEqual(Range{ .start = scrolled - 1, .end = scrolled - 1 }, peer.dot);
+    try w.history(&h, true);
+    try t.expectEqual(scrolled, peer.origin);
+    try t.expectEqual(Range{ .start = scrolled, .end = scrolled }, peer.dot);
 }
 
 test "Acme empty wrsel clears Redo before the first complete output rune" {

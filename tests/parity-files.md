@@ -460,3 +460,24 @@ window 2 caret at `#20`. Redo twice. Window 1 now selects just `z`
 and window 2 has its caret at `#22`. Using `nomark` instead reaches
 these same endpoints in one Undo and one Redo. With `clean`, the
 subsequent writes have no Undo record and the output stays intact.
+
+### Offscreen Zerox selections during Undo
+
+At 800×600 in one column with lucsans/unicode.8, open a file starting
+with `Zerox\nUndo\nRedo\nabcλdef\n` followed by 150 copies of
+`012345678\n`. Execute Zerox. Replace `#17,#20` in the first window
+via `wrsel` with `Ωxyz`. Set the second window's selection with
+`dot=addr` and inspect it with `addr=dot` after Undo and Redo in
+the first window. Each row continues from the previous one.
+
+| Second selection | After Undo | After Redo |
+| --- | --- | --- |
+| #600,#610 | #154 | #155 |
+| #22,#610 | #21,#154 | #22,#155 |
+| #600,#610 followed by show | #599,#609 | #600,#610 |
+| #6,#8 | #564 | #565 |
+
+With a fresh pair replace `#600,#610` in the second window via
+`wrsel` with `Ωxyz`. Clunk reveals the output. Set the second dot to
+`#6,#8` without sending show, then execute Undo in the first window.
+The second dot lands at its new frame origin, `#564`.
