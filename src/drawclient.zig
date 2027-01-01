@@ -615,6 +615,8 @@ pub fn installSubfont(d: *Display, name: Str, f: *Subfont) !void {
     d.subfont_cache.last = shared;
 }
 
+pub const subfontName = TextFont.LocalFont.subfontName;
+
 pub fn uninstallSubfont(d: *Display, f: Subfont) void {
     if (f.shared != null and d.subfont_cache.last == f.shared) d.subfont_cache.clear();
 }

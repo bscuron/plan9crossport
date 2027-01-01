@@ -299,10 +299,7 @@ pub const Font = struct {
             const end = std.mem.findAny(u8, rest, separators) orelse rest.len;
             const filename = rest[0..end];
             rest = std.mem.trimStart(u8, rest[end..], separators);
-            const subpath = if (std.mem.eql(u8, filename, "*default*") or std.fs.path.isAbsolute(filename))
-                filename
-            else
-                try std.fs.path.join(a, &.{ std.fs.path.dirname(path) orelse ".", filename });
+            const subpath = try subfontPath(a, filename, path);
             try ranges.append(a, .{ .low = low, .high = high, .offset = offset, .path = subpath });
         }
         if (ranges.items.len == 0) return error.BadFont;
@@ -347,20 +344,48 @@ pub const Font = struct {
         font.ascent = sub.ascent;
         font.ranges[0] = .{ .low = min, .high = min + @as(u21, @intCast(last)), .offset = 0, .path = "", .sub = sub };
     }
+    fn subfontPath(a: Alloc, name: Str, base: Str) !Str {
+        if (std.mem.eql(u8, name, "*default*") or std.fs.path.isAbsolute(name)) return name;
+        // Keep the descriptor directory spelling as part of the cache key.
+        const separators_path = if (@import("builtin").os.tag == .windows) "/\\" else "/";
+        const prefix = if (std.mem.findLastAny(u8, base, separators_path)) |i| base[0 .. i + 1] else "./";
+        return std.mem.concat(a, u8, &.{ prefix, name });
+    }
+
+    /// Resolve a libdraw subfontname without opening a font. The caller
+    /// owns the returned name, including any canonical scale prefix.
+    pub fn subfontName(io: Io, a: Alloc, name: Str, descriptor: Str, max_depth: i32) !?[]u8 {
+        const parsed = parseFontScale(descriptor);
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const path = try subfontPath(scratch.allocator(), name, parsed.base);
+        var buf: [std.fs.max_path_bytes + 2]u8 = undefined;
+        const file = resolveAt(io, path, &buf, max_depth, true) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        if (parsed.scale > 1) return try std.fmt.allocPrint(a, "{d}*{s}", .{ parsed.scale, file });
+        return try a.dupe(u8, file);
+    }
+
     fn resolve(f: *Font, path: Str, buf: []u8) !Str {
+        return resolveAt(f.io, path, buf, f.subfont_depth, f.service != .disabled);
+    }
+
+    fn resolveAt(io: Io, path: Str, buf: []u8, max_depth: i32, service: bool) !Str {
         if (std.mem.eql(u8, path, "*default*")) return path;
         // libdraw/subfontname.c tries the highest usable log-depth
         // suffix first. An unsuffixed subfont is the final fallback.
         for ([_]Str{ ".3", ".2", ".1", ".0", "" }, [_]u8{ 8, 4, 2, 1, 0 }) |suffix, depth| {
-            if (depth > f.subfont_depth) continue;
+            if (depth != 0 and depth > max_depth) continue;
             const file = try std.fmt.bufPrint(buf, "{s}{s}", .{ path, suffix });
-            Io.Dir.cwd().access(f.io, file, .{ .read = true }) catch |err| switch (err) {
+            Io.Dir.cwd().access(io, file, .{ .read = true }) catch |err| switch (err) {
                 error.FileNotFound, error.AccessDenied => continue,
                 else => return err,
             };
             return file;
         }
-        if (f.service != .disabled and std.mem.startsWith(u8, path, "/mnt/font/")) return path;
+        if (service and std.mem.startsWith(u8, path, "/mnt/font/")) return path;
         return error.FileNotFound;
     }
 
