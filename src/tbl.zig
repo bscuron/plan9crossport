@@ -350,13 +350,11 @@ const Table = struct {
         // A final vertical rule has its own zero-width column. findcol
         // already reserves the extra register in each bank for it.
         const fields = cols.items.len;
-        if (!t.terminal_output) {
-            if (!t.right_rule and bar > 0) {
-                if (t.cols.len != 0) try t.addRightRule();
-                t.right_rule = true;
-            }
-            if (t.right_rule) try cols.append(t.a, .{ .bar = bar });
+        if (!t.right_rule and bar > 0) {
+            if (t.cols.len != 0) try t.addRightRule();
+            t.right_rule = true;
         }
+        if (t.right_rule) try cols.append(t.a, .{ .bar = bar });
         if (t.cols.len == 0) {
             // findcol reserves registers before parsing modifiers, including
             // a minus sign in a relative point size as a column.
@@ -597,7 +595,7 @@ const Table = struct {
                     }
                     cell.text = cell.text[0..end];
                 }
-                try rows.append(t.a, .{ .cells = cells, .raw = row.raw });
+                try rows.append(t.a, .{ .cells = cells, .raw = row.raw, .form = row.form });
                 cells = next orelse break;
             }
         }
@@ -611,6 +609,42 @@ const Table = struct {
             try out.splatByteAll(8, count);
             try out.splatByteAll('_', count);
         }
+    }
+
+    fn terminalBorder(t: *Table, width: usize, double: bool) !void {
+        try t.out.writeAll("\\&");
+        try terminalRule(t.out, width, double);
+        try t.out.writeByte('\n');
+    }
+
+    // nroff draws each vertical stroke upwards from the bottom line
+    // and restores the baseline before starting the next stroke.
+    fn terminalBars(t: *Table, columns: anytype, table_width: usize, heights: []const usize, height: usize) !void {
+        if (t.rows.items.len == 0) return;
+        const last = t.rows.items[t.rows.items.len - 1];
+        var restore: usize = 0;
+        for (last.ends.items) |line| {
+            const col = line.col;
+            const x = if (col == 0) 0 else if (col == columns.len) table_width else columns[col - 1].start + columns[col - 1].size + t.cols[col - 1].gap / 2;
+            const count = height -| heights[line.start];
+            if (count == 0) continue;
+            for (0..line.width) |pass| {
+                if (pass != 0 and count == 1) break;
+                if (restore == 0) try t.out.writeAll(".sp -1\n") else if (restore > 1) try t.out.print(".sp {d}\n", .{restore - 1});
+                try t.out.writeAll("\\&");
+                try t.out.splatByteAll(' ', x + pass);
+                try t.out.splatByteAll('|', if (count == 1) line.width else 1);
+                // With a leading rule the mark is below the top frame.
+                // The inner strokes stop at that rule after nroff rounds
+                // the point adjustments at the double-line crossings.
+                const inner = if (col == 0) pass != 0 else if (col == columns.len) pass == 0 else true;
+                const shorten = t.doublebox and inner and line.start == 0 and t.rows.items[0].fullRule();
+                for (1..@max(1, count - @intFromBool(shorten))) |_| try t.out.writeAll("\x08\x1b7|");
+                restore = count - 1;
+                try t.out.writeByte('\n');
+            }
+        }
+        if (restore > 0) try t.out.print(".sp {d}\n", .{restore});
     }
 
     // For man -n, resolve the same tab stops and decimal alignment in
@@ -655,26 +689,39 @@ const Table = struct {
         for (columns, t.cols) |column, spec| {
             if (spec.even) widest = @max(widest, column.size);
         }
-        var edge: usize = 0;
+        var edge: usize = @intFromBool(t.box or t.cols[0].bar != 0);
         for (columns, t.cols) |*col, spec| {
             if (spec.even) col.size = widest;
             col.start = edge;
             edge += col.size + spec.gap;
         }
-        const table_width = edge - t.cols[t.cols.len - 1].gap;
+        const last_index = t.cols.len - 1;
+        const right_edge = if (t.right_rule) columns[last_index - 1].start + columns[last_index - 1].size + t.cols[last_index - 1].gap / 2 else edge - t.cols[last_index].gap;
+        const table_width = right_edge + if (t.box) t.cols[last_index].gap / 2 else 0;
+        try t.markRules();
+        const heights = try t.a.alloc(usize, t.rows.items.len);
+        var height: usize = 0;
+        var saw_data = false;
         const out = t.out;
         try out.writeAll(".nf\n");
-        for (t.rows.items) |row| {
+        if (t.box) try t.terminalBorder(table_width, t.doublebox);
+        for (t.rows.items, heights) |row, *top| {
+            top.* = height;
             if (row.fullRule()) {
-                try out.writeAll("\\&");
-                try terminalRule(out, table_width, row.raw[0] == '=');
-                try out.writeByte('\n');
+                try t.terminalBorder(table_width, row.raw[0] == '=');
+                height += 1;
                 continue;
             }
             if (row.raw.len != 0) {
                 try out.print("{s}\n", .{row.raw});
                 continue;
             }
+            if (t.all and saw_data) {
+                try t.terminalBorder(table_width, false);
+                height += 1;
+            }
+            saw_data = true;
+            height += 1;
             // A bare zero-width escape produces no terminal line. Keep
             // explicit blank lines within a diverted paragraph as space.
             var blank_block = false;
@@ -723,6 +770,11 @@ const Table = struct {
             }
             try out.writeByte('\n');
         }
+        if (t.box and (t.rows.items.len == 0 or !t.rows.items[t.rows.items.len - 1].fullRule())) {
+            try t.terminalBorder(table_width, t.doublebox);
+            height += 1;
+        }
+        try t.terminalBars(columns, table_width, heights, height);
         if (t.fill) try out.writeAll(".fi\n");
     }
     fn startCapture(t: *Table, cell: Cell, i: usize, span: usize) !void {

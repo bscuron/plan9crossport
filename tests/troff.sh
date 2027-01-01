@@ -324,3 +324,14 @@ A\X'html <B>'here\X'html </B>'
 ROFF
 compare troff
 compare nroff
+# tbl draws terminal vertical rules after returning to the last baseline.
+cat >"$tmp/in" <<'ROFF'
+.nf
+one
+two
+.sp -1
+three
+.sp -2
+four
+ROFF
+compare nroff

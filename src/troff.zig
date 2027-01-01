@@ -1374,6 +1374,11 @@ const Formatter = struct {
             const amount = if (arg.len == 0) f.spacing else f.value(arg, 'v');
             if (f.d.running != null and f.d.page > 1 and !f.d.active) return;
             if (!f.no_space and amount > 0) try f.output(&.{}, 0, amount);
+            if (!f.no_space and amount < 0 and f.terminal() and f.diversion == null) {
+                const up = @max(0, @min(-amount, f.d.y));
+                for (0..@intCast(up)) |_| try f.d.out.writeAll("\x1b7");
+                f.d.y -= up;
+            }
             return;
         }
         if (eq(cmd, "ne")) {

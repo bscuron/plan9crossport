@@ -1,4 +1,4 @@
-"""Compare terminal manual block lines and horizontal rules with the reference tbl and nroff pipeline."""
+"""Compare terminal manual block lines and table rules with the reference tbl and nroff pipeline."""
 import os
 from pathlib import Path
 import subprocess
@@ -21,13 +21,19 @@ def check(spec, text, before="", *, block=True):
 
     devices = run(reference / "bin/tbl", data=source)
     original = run(reference / "bin/troff", "-N", "-man", "-rL1000i", data=devices)
+    # bin/man donroff collapses repeated blank lines after reverse motion.
+    original = run(reference / "bin/sed", r"""${
+/^$/p
+}
+//N
+/^\n$/D""", data=original)
     actual = run(man, "-n", "1", "block", root=tmp)
 
     def body(document):
         # The reference prints diversions in a second pass after a reverse
         # line feed. Compare the visible lines of the single populated cell.
         section = document.split(b"     TABLE\n", 1)[1].split(b"     END\n", 1)[0]
-        return section.replace(b"\x1b7", b"").strip(b"\n")
+        return section.replace(b"\x1b7", b"").strip(b"\n") if block else section
 
     if body(original) != body(actual):
         raise AssertionError((spec, text, before, body(original), body(actual)))
@@ -58,3 +64,9 @@ with tempfile.TemporaryDirectory() as tmp:
         check(spec, "left\tright\na\tb", block=False)
     for rule in ("_", "=", "x\t_\ty", "x\t=\ty", "_\t_\tz", "x\t=\t="):
         check("l l l", f"left\tright\tend\n{rule}\na\tb\tc", block=False)
+
+    for spec in ("l|l", "l||l", "|l l", "l l|", "|l|l|", "box; l l",
+                 "box; l|l", "doublebox; l l", "allbox; l l", "doublebox; l|l"):
+        for rows in ("left\tright", "left\tright\na\tb", "a\tb\nc\td\ne\tf",
+                     "_\na\tb", "a\tb\n_", "a\tb\n=\nc\td", "=\na\tb\n="):
+            check(spec, rows, block=False)
