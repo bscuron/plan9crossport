@@ -743,3 +743,16 @@ then requests 10 and 11.
 
 The Zig mntgen test also retains a request over a clunk. Its generated
 directory survives until the last request reference is released.
+
+### lib9p server response and flush order
+
+Use a private pipe for the C Srv output, allocate a Tread request on
+tag 7 and call `respond` on four flushes. Flush tags 8 and 9 refer
+to 7, tag 10 refers to 8, and tag 11 refers to absent tag 99. Reply
+to 7 with the error denied. Reuse tag 7 for a read returning xyz
+and flush it with tag 12 before replying.
+
+The wire order is Rflush 11, Rerror 7, Rflush 8, Rflush 10,
+Rflush 9, Rread 7 and Rflush 12. Zig also checks duplicate tags,
+late responders, and encoding borrowed data before closing the
+last fid reference and writing the response.
