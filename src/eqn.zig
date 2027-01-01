@@ -1233,11 +1233,16 @@ const Context = struct {
         const name_start = std.mem.trimStart(u8, argument, " \t");
         const quoted = starts(name_start, "\"");
         const start = @as(usize, @intFromBool(quoted));
-        const end = if (quoted)
-            1 + (std.mem.findScalar(u8, name_start[1..], '"') orelse return ctx.unexpectedEnd(source, pending, argument, name_start[1..]))
-        else
-            std.mem.findAny(u8, name_start, " \t\n") orelse name_start.len;
-        const name = name_start[start..end];
+        const value = name_start[start..];
+        const limit = wordLimit("include");
+        const delimiter: Str = if (quoted) "\"" else " \t\n";
+        const n = std.mem.findAny(u8, value[0..@min(value.len, limit)], delimiter) orelse @min(value.len, limit);
+        const end = start + n;
+        const name = value[0..n];
+        // cstr stops at sizeof(name), leaving no room for a terminator.
+        // Report only the bytes actually read into the name buffer.
+        if (n == limit) return ctx.fatalInput(source, pending, argument, value[n..], .token, "can't open file {s}???: {s}\n", .{ name, @import("metadata.zig").errorText(error.FileNotFound) });
+        if (quoted and n == value.len) return ctx.unexpectedEnd(source, pending, argument, value);
         if (!quoted and end == name_start.len and source.closing != null) {
             if (name.len == 0) return ctx.emptyField(source, pending, argument, false);
             return ctx.unexpectedEnd(source, pending, argument, name);
@@ -1261,29 +1266,39 @@ const Context = struct {
         return fragment;
     }
 
-    // When a directive reaches the end of an include, cstr/getstr
-    // continue in the parent file. Return the size of the arguments,
-    // including the final delimiter, or null if more input is needed.
+    fn wordLimit(word: Str) usize {
+        if (eq(word, "gsize") or eq(word, "gfont")) return 20;
+        if (eq(word, "ifdef") or eq(word, "include")) return 100;
+        return 1000;
+    }
+
+    fn fieldEnd(args: Str, delimiters: Str, limit: usize) ?usize {
+        if (std.mem.findAny(u8, args[0..@min(args.len, limit)], delimiters)) |end| return end + 1;
+        return if (args.len >= limit) limit else null;
+    }
+
+    // Both getstr and cstr can fail before reaching the delimiter.
+    // In that case the lexer must diagnose the error in the current
+    // file, without first returning to the parent and emitting .lf.
     fn directiveEnd(word: Str, rest: Str) ?usize {
         const white = " \t\n";
         var args = std.mem.trimStart(u8, rest, white);
         if (eq(word, "define") or eq(word, "tdefine") or eq(word, "ndefine") or eq(word, "ifdef")) {
-            const n = std.mem.findAny(u8, args, white) orelse return null;
-            args = std.mem.trimStart(u8, args[n..], white);
+            const limit = wordLimit(word);
+            const n = std.mem.findAny(u8, args[0..@min(args.len, limit)], white) orelse
+                return if (args.len >= limit) rest.len - args.len + limit else null;
+            args = std.mem.trimStart(u8, args[n..], " \t");
             if (args.len == 0) return null;
-            const end = std.mem.findScalar(u8, args[1..], args[0]) orelse return null;
-            return rest.len - args.len + end + 2;
+            return rest.len - args.len + 1 + (fieldEnd(args[1..], args[0..1], 1000) orelse return null);
         }
-        if (eq(word, "include") and starts(args, "\"")) {
-            const end = std.mem.findScalar(u8, args[1..], '"') orelse return null;
-            return rest.len - args.len + end + 2;
-        }
-        if (eq(word, "gsize") or eq(word, "gfont") or eq(word, "space") or eq(word, "delim") or eq(word, "include")) {
-            const end = std.mem.findAny(u8, args, white) orelse return null;
-            return rest.len - args.len + end + 1;
-        }
+        if (eq(word, "include") or eq(word, "delim")) args = std.mem.trimStart(u8, rest, " \t");
+        if (eq(word, "include") and starts(args, "\""))
+            return rest.len - args.len + 1 + (fieldEnd(args[1..], "\"", wordLimit(word)) orelse return null);
+        if (eq(word, "gsize") or eq(word, "gfont") or eq(word, "space") or eq(word, "delim") or eq(word, "include"))
+            return rest.len - args.len + (fieldEnd(args, white, wordLimit(word)) orelse return null);
         return 0;
     }
+
     fn lex(ctx: *Context, input: Str, depth: u8, tokens: *std.ArrayList(Token), origin: Source) anyerror!void {
         if (depth > Source.max_depth or tokens.items.len > 100000) return error.DefinitionTooDeep;
         if (depth > 0) {
@@ -1302,22 +1317,38 @@ const Context = struct {
             if (std.mem.findAny(u8, prefix, " \t\n")) |split| {
                 const name = prefix[0..split];
                 if (directiveEnd(name, prefix[split..]) == null) {
-                    // Only join the directive, not the whole remaining
-                    // document. eqn limits names and values to 1000 bytes.
-                    const joined = try std.mem.concat(ctx.a, u8, &.{ prefix, s[0..@min(s.len, 2100)] });
-                    const n = directiveEnd(name, joined[split..]) orelse {
-                        if (source.fragment == null or s.len > 2100) return error.BadDefinition;
-                        source.fragment.?.* = joined;
-                        ctx.history.consume(&pending, s);
-                        return;
-                    };
-                    const consumed = split + n - prefix.len;
+                    // Limit copying to the directive. Whitespace between
+                    // its fields has no token limit, so grow on demand.
+                    var joined: std.ArrayList(u8) = .empty;
+                    try joined.appendSlice(ctx.a, prefix);
+                    var end: ?usize = null;
+                    var len: usize = 0;
+                    while (len < s.len) {
+                        const next = @min(s.len, @max(256, len * 2));
+                        if (next >= ctx.expansion_left) return error.DefinitionTooDeep;
+                        try joined.appendSlice(ctx.a, s[len..next]);
+                        len = next;
+                        end = directiveEnd(name, joined.items[split..]);
+                        if (end != null) break;
+                    }
                     ctx.history.consume(&pending, s);
+                    if (end == null and source.fragment != null) {
+                        source.fragment.?.* = joined.items;
+                        return;
+                    }
+                    const total = if (end) |n| split + n else joined.items.len;
+                    const consumed = total - prefix.len;
                     var resume_at = source;
-                    resume_at.fragment = &carry;
-                    resume_at.closing = null;
+                    // Count only physical bytes from this file. The
+                    // included prefix can itself contain newlines.
+                    resume_at.advance(s[0..consumed]);
+                    if (resume_at.physical == null) resume_at.physical = s[consumed..];
+                    if (end != null) {
+                        resume_at.fragment = &carry;
+                        resume_at.closing = null;
+                    }
                     resume_at.resumed_directive = true;
-                    try ctx.lex(joined[0 .. split + n], depth + 1, tokens, resume_at);
+                    try ctx.lex(joined.items[0..total], depth + 1, tokens, resume_at);
                     s = s[consumed..];
                     pending = s;
                     continue;
@@ -1441,7 +1472,7 @@ const Context = struct {
                     } else if (eq(token, "space")) ctx.space = "";
                     return;
                 }
-                const limit: usize = if (eq(token, "space")) 1000 else 20;
+                const limit = wordLimit(token);
                 if (n >= limit) return ctx.fatalInput(source, &pending, start, s[limit..], .token, "token {s}... too long", .{s[0..20]});
                 if (n == s.len and source.closing != null) return ctx.tokenEof(source, &pending, start, s, limit, false);
                 const arg = s[0..n];
@@ -1473,10 +1504,11 @@ const Context = struct {
             } else if (eq(token, "define") or eq(token, "tdefine") or eq(token, "ndefine") or eq(token, "ifdef")) {
                 s = std.mem.trimStart(u8, s, " \t\n");
                 const n = std.mem.findAny(u8, s, " \t\n") orelse s.len;
-                if (n >= 1000) return ctx.fatalInput(source, &pending, start, s[1000..], .token, "token {s}... too long", .{s[0..20]});
+                const limit = wordLimit(token);
+                if (n >= limit) return ctx.fatalInput(source, &pending, start, s[limit..], .token, "token {s}... too long", .{s[0..20]});
                 if (n == s.len) {
                     if (source.closing == null) return error.BadDefinition;
-                    if (n != 0) return ctx.tokenEof(source, &pending, start, s, 1000, false);
+                    if (n != 0) return ctx.tokenEof(source, &pending, start, s, limit, false);
                     ctx.history.consume(&pending, s);
                     ctx.history.add("\xff");
                     return ctx.emptyField(source, &pending, start, true);
@@ -1488,13 +1520,17 @@ const Context = struct {
                     return ctx.unexpectedEnd(source, &pending, start, "");
                 }
                 const stop = std.mem.findScalar(u8, s[1..], s[0]) orelse s.len - 1;
-                if (stop >= 1000) return ctx.fatalInput(source, &pending, start, s[1001..], .token, "Unterminated definition at {s}", .{s[1..21]});
-                if (stop == s.len - 1) return ctx.unexpectedEnd(source, &pending, start, s[1..]);
-                const body = s[1 .. stop + 1];
+                // ndefine and ifdef ignore the return code from cstr.
+                // On overflow the next byte is still input to the lexer.
+                if (stop >= 1000 and !eq(token, "ndefine") and !eq(token, "ifdef"))
+                    return ctx.fatalInput(source, &pending, start, s[1001..], .token, "Unterminated definition at {s}", .{s[1..21]});
+                if (stop < 1000 and stop == s.len - 1) return ctx.unexpectedEnd(source, &pending, start, s[1..]);
+                const body = s[1 .. @min(stop, 1000) + 1];
+                const used = if (stop >= 1000) 1001 else stop + 2;
                 if (eq(token, "ifdef")) {
                     if (ctx.defs.contains(key) or eq(key, ctx.device)) {
-                        ctx.history.consume(&pending, s[stop + 2 ..]);
-                        try ctx.lex(body, depth + 1, tokens, source.expansion(start[0 .. start.len - s.len + stop + 2], s[stop + 2 ..]));
+                        ctx.history.consume(&pending, s[used..]);
+                        try ctx.lex(body, depth + 1, tokens, source.expansion(start[0 .. start.len - s.len + used], s[used..]));
                     }
                 } else if (!eq(token, "ndefine")) {
                     const numeric = eq(key, "Subbase") or eq(key, "Supshift");
@@ -1504,7 +1540,7 @@ const Context = struct {
                         try tokens.append(ctx.a, .{ .tune = .{ .name = key, .value = body } });
                     }
                 }
-                s = s[stop + 2 ..];
+                s = s[used..];
             } else if (ctx.defs.get(token)) |definition| {
                 try ctx.lexTrace(tokens, ".\tfound {s}|={s}|", .{ token, definition });
                 // getstr has already read the delimiter before pushing
@@ -1873,4 +1909,24 @@ test "included equations update manual definitions and bound recursive files" {
     try t.expect(std.mem.find(u8, result, ".lf 1 -\n.ds 11 \"\\f2word\\fP\n") != null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "local defs", .data = include_line });
     try t.expectError(error.IncludeTooDeep, manual(t.io, a, input));
+}
+
+test "include path diagnostics stop at the C name buffer limit" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = Io.Writer.Allocating.init(a);
+    var ctx = Context{ .io = std.testing.io, .a = a, .out = &w.writer };
+    const name: [100]u8 = @splat('a');
+    for ([_]Str{ " ", " \"" }) |prefix| {
+        const rest = try std.mem.concat(a, u8, &.{ prefix, &name, "extra\n" });
+        const end = prefix.len + name.len;
+        try std.testing.expect(Context.directiveEnd("include", rest[0 .. end - 1]) == null);
+        try std.testing.expectEqual(end, Context.directiveEnd("include", rest).?);
+        var tokens: std.ArrayList(Token) = .empty;
+        const input = try std.mem.concat(a, u8, &.{ "include", rest });
+        try std.testing.expectError(error.EquationFailed, ctx.lex(input, 0, &tokens, .{}));
+        try std.testing.expectEqualStrings("extra\n", ctx.failure.?.cursor.source.physical.?);
+        try std.testing.expect(std.mem.find(u8, ctx.failure.?.message, "extra") == null);
+    }
 }
