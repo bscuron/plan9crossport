@@ -150,15 +150,41 @@ pub const Scanner = struct {
         return .{ .kind = .text, .text = input };
     }
 
+    fn dataText(s: *Scanner) ?Item {
+        const input = s.rest;
+        var i: usize = 0;
+        var nonempty = false;
+        while (i < input.len and input[i] != '<') {
+            const byte = input[i];
+            if (byte == '&' and std.mem.startsWith(u8, input[i + 1 ..], "#")) {
+                if (entity(input[i + 1 ..], false)) |e| {
+                    // ampersand returns a signed int. A negative result
+                    // ends getdata after consuming the reference.
+                    if (e.negative) {
+                        s.rest = input[i + 1 + e.size ..];
+                        break;
+                    }
+                    nonempty = nonempty or e.rune != 0;
+                    i += 1 + e.size;
+                    continue;
+                }
+            }
+            nonempty = nonempty or byte >= ' ' or std.ascii.isWhitespace(byte);
+            i += 1;
+        } else s.rest = input[i..];
+        // _Strndup returns nil for an empty decoded token, ending _gettoks.
+        if (!nonempty) {
+            s.rest = "";
+            return null;
+        }
+        return .{ .kind = .text, .text = input[0..i] };
+    }
+
     pub fn next(s: *Scanner) ?Item {
         if (s.script) return s.scriptText();
         while (s.rest.len > 0) {
             const input = s.rest;
-            if (input[0] != '<') {
-                const n = std.mem.findScalar(u8, input, '<') orelse input.len;
-                s.rest = input[n..];
-                return .{ .kind = .text, .text = input[0..n] };
-            }
+            if (input[0] != '<') return s.dataText();
 
             // On incomplete markup gettag backs up to just after '<'
             // without publishing a token. The next pass reads the rest.
@@ -426,12 +452,13 @@ const entities = std.StaticStringMap(u21).initComptime(.{
     .{ "zeta", 950 },
 });
 
-const Entity = struct { rune: u21, size: usize };
+const Entity = struct { rune: u21, size: usize, negative: bool = false };
 
 fn entity(input: Str, terminated: bool) ?Entity {
     if (input.len == 0) return null;
     var end: usize = 0;
     var rune: u21 = undefined;
+    var negative = false;
     if (input[0] == '#') {
         const hex = std.mem.startsWith(u8, input, "#x");
         end = if (hex) 2 else 1;
@@ -441,6 +468,7 @@ fn entity(input: Str, terminated: bool) ?Entity {
             const digit = std.fmt.charToDigit(input[end], base) catch break;
             value = value *% base +% digit;
         }
+        negative = value > std.math.maxInt(i32);
         rune = if (value >= 127 and value <= 159) winchars[value - 127] else if (value > utf.max) 0xfffd else @intCast(value);
     } else {
         if (!std.ascii.isAlphabetic(input[0])) return null;
@@ -454,8 +482,9 @@ fn entity(input: Str, terminated: bool) ?Entity {
         var n = @min(end, key.len);
         while (n != 0) : (n -= 1) {
             if (entities.get(key[0..n])) |r| {
-                // Prefix matches leave both the suffix and terminator.
-                if (n != end) return .{ .rune = r, .size = n };
+                // ampersand scans the whole name but can push back only
+                // the suffix stored in its SMALLBUFSIZE-1 rune buffer.
+                if (n != end) return .{ .rune = r, .size = n + (end -| 239) };
                 rune = r;
                 break;
             }
@@ -466,7 +495,7 @@ fn entity(input: Str, terminated: bool) ?Entity {
         ';', '\r', '\n' => end += 1,
         else => {},
     };
-    return .{ .rune = rune, .size = end };
+    return .{ .rune = rune, .size = end, .negative = negative };
 }
 
 pub fn decodeEntities(a: std.mem.Allocator, s: Str) !Str {
@@ -497,7 +526,7 @@ fn decodeToken(a: std.mem.Allocator, s: Str, kind: enum { data, final_data, attr
         if (c == '&') {
             if (entity(input, kind != .final_data)) |e| {
                 if (attr and e.rune == 0) return result.toOwnedSlice();
-                if (e.rune != 0) try utf.write(&result.writer, e.rune);
+                if (e.rune != 0 and (attr or !e.negative)) try utf.write(&result.writer, e.rune);
                 input = input[e.size..];
             } else try result.writer.writeByte('&');
         } else if (attr) {
@@ -808,4 +837,33 @@ test "libhtml filters literal controls in data after recognizing markup and enti
     const decoded = try decode(t.allocator, "\r\x01\n&#1;", .utf8);
     defer t.allocator.free(decoded);
     try t.expectEqualStrings("\n\n\x01", decoded);
+}
+
+test "libhtml empty data ends tokenization and signed numeric overflow ends a run" {
+    const t = std.testing;
+    for ([_]Str{ "<b>\x01<i>tail", "<b>&#0;<i>tail", "<b>&#4294967295;<i>tail", "<b>&#4294967296;<i>tail" }) |input| {
+        var scan = Scanner{ .rest = input };
+        try t.expect(scan.next().?.is("b"));
+        try t.expect(scan.next() == null);
+        try t.expect(scan.next() == null);
+    }
+    var scan = Scanner{ .rest = "q&#4294967295;x<i>tail" };
+    try t.expectEqualStrings("q", scan.next().?.text);
+    try t.expectEqualStrings("x", scan.next().?.text);
+    try t.expect(scan.next().?.is("i"));
+    try t.expectEqualStrings("tail", scan.next().?.text);
+    var doc = try parsehtml(t.allocator, "<b>\x01 <i>tail", "", .utf8);
+    defer doc.deinit();
+    try t.expectEqualStrings("tail", doc.items.?.data.text.s);
+}
+
+test "libhtml long entity names replay only the suffix held by the lexer" {
+    const t = std.testing;
+    const suffix = @as([263]u8, @splat('z')) ++ "end;!";
+    const result = try decodeEntities(t.allocator, "&amp" ++ suffix);
+    defer t.allocator.free(result);
+    try t.expectEqualStrings("&" ++ @as([233]u8, @splat('z')) ++ "end;!", result);
+    const unknown = try decodeEntities(t.allocator, "&unknown" ++ suffix);
+    defer t.allocator.free(unknown);
+    try t.expectEqualStrings("&unknown" ++ suffix, unknown);
 }
