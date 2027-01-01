@@ -374,21 +374,27 @@ fn coordinate(out: *Io.Writer, n: i32) !void {
 }
 
 pub fn writememimage(im: Image, out: *Io.Writer) !void {
+    return writeImage(im, out, true);
+}
+
+pub fn writeImage(im: Image, out: *Io.Writer, compressed: bool) !void {
     const stride = draw.bytesperline(im.r, im.depth);
-    if (im.stride == stride) return writePixels(im, out);
+    if (im.stride == stride) return writePixels(im, out, compressed);
     var wire = try paddedRows(im, stride);
     defer wire.deinit();
     for (0..@intCast(draw.Dy(im.r))) |y| {
         @memcpy(wire.data[y * stride ..][0..im.stride], im.data[y * im.stride ..][0..im.stride]);
     }
-    try writePixels(wire, out);
+    try writePixels(wire, out, compressed);
 }
 
-fn writePixels(im: Image, out: *Io.Writer) !void {
+fn writePixels(im: Image, out: *Io.Writer, compressed: bool) !void {
     var buf: [8]u8 = undefined;
     const desc = draw.chantostr(&buf, im.chan) orelse return error.InvalidChannel;
-    try out.print("compressed\n{s:>11} ", .{desc});
+    if (compressed) try out.writeAll("compressed\n");
+    try out.print("{s:>11} ", .{desc});
     for ([_]i32{ im.r.min.x, im.r.min.y, im.r.max.x, im.r.max.y }) |n| try coordinate(out, n);
+    if (!compressed) return out.writeAll(im.data);
     const limit = @max(6000, 2 * im.stride);
     var block = Io.Writer.Allocating.init(im.a);
     defer block.deinit();

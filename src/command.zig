@@ -290,6 +290,7 @@ pub const Command = enum {
     mc,
     crop,
     img,
+    iconv,
     toppm,
     ppm,
     png,
