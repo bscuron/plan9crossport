@@ -2421,8 +2421,7 @@ const Session = struct {
                 if (kind != .new) return .{ .kind = kind };
                 const w = try s.h.create("");
                 if (s.h.editor) |v| {
-                    const column = @min(v.client_column orelse v.ncol, v.ncol -| 1);
-                    v.client_column = column;
+                    const column = v.newFileColumn(null);
                     v.placeFile(w, column, null);
                     w.frame_width = draw.Dx(v.bodyArea(column, w));
                 }
@@ -4768,7 +4767,7 @@ const View = struct {
         return try a.dupe(u8, @import("path.zig").cleanname(buf));
     }
     // True only for a newly created buffer whose file does not exist.
-    fn openPathFrom(v: *View, path: Str, source: ?*Window, column: usize, allow_missing: bool) !bool {
+    fn openPathFrom(v: *View, path: Str, source: ?*Window, column: ?usize, allow_missing: bool) !bool {
         const h = v.host;
         if (v.existingPath(path)) |other| {
             v.activate(other.id);
@@ -4792,7 +4791,7 @@ const View = struct {
             opened.indent = owner.indent;
             opened.tabstop = owner.tabstop;
         }
-        v.placeFile(opened, column, source);
+        v.placeFile(opened, v.newFileColumn(column), source);
         return info == null;
     }
     fn lookupRune(text: Str, file: bool) bool {
@@ -5184,9 +5183,9 @@ const View = struct {
         if (show) {
             const w = try h.create(path);
             try w.doc.body.appendSlice(h.a, msg.data);
-            v.placeFile(w, v.selected, null);
+            v.placeFile(w, v.newFileColumn(null), null);
         } else {
-            _ = try v.openPathFrom(path, null, v.selected, true);
+            _ = try v.openPathFrom(path, null, null, true);
             if (msg.lookup("addr")) |addr| if (addr.len != 0) try v.applyAddress(addr);
             try v.placeLook(true);
         }
@@ -5365,7 +5364,7 @@ const View = struct {
         // A click inside a selected tag expression leaves the pointer
         // there so repeated clicks can step through the body matches.
         const jump = !(in_tag and selected_click);
-        if (isUrl(needle) and !directory_entry) return v.openUrl(w, needle, jump);
+        if (isUrl(needle) and !directory_entry) return v.openUrl(w, w.column, needle, jump);
         if (bracketed and !literal_word) {
             const sep = addressSeparator(needle);
             if (try v.includePath(w, needle[0 .. sep orelse needle.len])) |path| {
@@ -5428,7 +5427,7 @@ const View = struct {
         v.lookup_owner = w.id;
         try v.showLook(jump);
     }
-    fn openUrl(v: *View, source: ?*Window, url: Str, jump: bool) !void {
+    fn openUrl(v: *View, source: ?*Window, column: ?usize, url: Str, jump: bool) !void {
         // Without an event reader or accepting plumber, openfile creates
         // a named, empty window. A URL has no local file to load.
         const h = v.host;
@@ -5446,7 +5445,7 @@ const View = struct {
             opened.indent = owner.indent;
             opened.tabstop = owner.tabstop;
         }
-        v.placeFile(opened, v.selected, source);
+        v.placeFile(opened, v.newFileColumn(column), source);
         try v.placeLook(jump);
         try h.warn("can't open <nil>: Bad address\n", .{});
     }
@@ -7041,7 +7040,23 @@ const View = struct {
         v.measureStack(from, s);
         v.giveSpace(w, s, s.active);
         v.insertFile(w, to, y, null);
+        // acme.c records activecol after coldragwin returns.
+        v.client_column = w.column;
         v.warpFile(to, w);
+    }
+    // util.c makenewwindow uses activecol, seltext, the originating
+    // Text, then the rightmost column. Bare New uses coladd directly.
+    fn newFileColumn(v: *View, source: ?usize) usize {
+        const selected: ?usize = blk: {
+            if (v.lookup_owner == null) {
+                if (v.selection_header) |i| break :blk if (i == 0) null else i - 1;
+            }
+            const w = v.host.get(v.lookup_owner orelse v.selection_owner orelse break :blk null) orelse break :blk null;
+            break :blk w.column;
+        };
+        const col = @min(v.client_column orelse selected orelse source orelse v.ncol, v.ncol -| 1);
+        v.client_column = col;
+        return col;
     }
     fn addBuffer(v: *View) !void {
         const w = try v.host.create("");
@@ -7454,14 +7469,15 @@ const View = struct {
         if (m.buttons & 1 != 0) sweep.argument = Argument.capture(v);
         return true;
     }
-    fn headerLook(v: *View, text: Str, selection: Range, where: Range) !void {
+    fn headerLook(v: *View, index: usize, text: Str, selection: Range, where: Range) !void {
         const selected = where.start == where.end and selection.start < selection.end and selection.start <= where.start and where.start <= selection.end;
         const r = if (selected) selection else where;
         if (v.sendLook(null, text, r)) return;
         const expanded = if (r.start == r.end) lookupRange(text, r.start, true) else r;
         const range = trimUrl(text, expanded);
         const raw = text[range.start..range.end];
-        if (isUrl(raw)) return v.openUrl(null, raw, true);
+        const column: ?usize = if (index == 0) null else index - 1;
+        if (isUrl(raw)) return v.openUrl(null, column, raw, true);
         const needle = if (r.start == r.end) raw else selectedFilename(raw, range.end < text.len) orelse return;
 
         // Row and column tags have no owning window. A bare address or
@@ -7476,7 +7492,7 @@ const View = struct {
         } else {
             const path = try v.editPath(null, v.host.a, name);
             defer v.host.a.free(path);
-            _ = try v.openPathFrom(path, null, v.selected, false);
+            _ = try v.openPathFrom(path, null, column, false);
         }
         v.placeReference(needle, sep, true) catch |err| return v.failedLook(err);
     }
@@ -7495,7 +7511,7 @@ const View = struct {
             v.header_sweep = null;
             const where = Range{ .start = @min(s.anchor, s.point), .end = @max(s.anchor, s.point) };
             if (s.lookup) {
-                v.headerLook(text, state.dot, where) catch |err| {
+                v.headerLook(s.index, text, state.dot, where) catch |err| {
                     v.warning = @errorName(err);
                 };
                 return;
@@ -8515,6 +8531,39 @@ test "Stacked Acme file panes keep focus and selection through resizing and dele
     try t.expectEqual(first, v.stack(0).windows[0]);
 }
 
+test "Acme new files use activecol then seltext after deleting a column" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    h.editor = &v;
+    var session = Session{ .h = &h };
+    defer session.reset();
+    const first = try v.newWindow();
+    try v.split();
+    try v.split();
+    v.selection_owner = first.id;
+    v.client_column = 1;
+    try v.deleteColumn(1);
+    const node = (try session.step(.{}, "new")).?;
+    try t.expectEqual(0, h.get(node.id).?.column);
+
+    v.selection_header = 2;
+    _ = try v.openPathFrom("src/utf.zig", null, 1, false);
+    try t.expectEqual(0, (try v.current()).column);
+    v.client_column = null;
+    try t.expectEqual(1, v.newFileColumn(0));
+    v.client_column = null;
+    v.selection_header = 0;
+    try t.expectEqual(0, v.newFileColumn(0));
+    v.client_column = null;
+    try t.expectEqual(1, v.newFileColumn(null));
+}
+
 test "Acme tag drags resize neighboring panes and move a file across columns" {
     const t = std.testing;
     const a = t.allocator;
@@ -8552,6 +8601,11 @@ test "Acme tag drags resize neighboring panes and move a file across columns" {
     try t.expectEqual(1, v.stack(1).len);
     try v.key('c');
     try t.expectEqualStrings("bc", lower.doc.body.items);
+    h.editor = &v;
+    var session = Session{ .h = &h };
+    defer session.reset();
+    const node = (try session.step(.{}, "new")).?;
+    try t.expectEqual(0, h.get(node.id).?.column);
     try v.paint();
 }
 
@@ -14312,17 +14366,20 @@ test "Acme row and column B3 expand files but never search the focused body" {
         try t.expectEqual(zero, w.dot);
         try t.expectEqualStrings("", v.warning);
     }
-    try v.headerLook("<./src/utf.zig:1>", zero, .{ .start = 4, .end = 4 });
+    v.addColumn();
+    v.activate(w.id);
+    try v.headerLook(0, "<./src/utf.zig:1>", zero, .{ .start = 4, .end = 4 });
     const file = try v.current();
     try t.expect(file != w and file.indent == null);
+    try t.expectEqual(1, file.column);
     try t.expectEqual(0, file.dot.start);
     try t.expectEqual(std.mem.findScalar(u8, file.doc.body.items, '\n').? + 1, file.dot.end);
     v.activate(w.id);
     const name = "src/utf.zig";
     const end = Range{ .start = name.len, .end = name.len };
-    try v.headerLook(name ++ "suffix", .{ .start = 0, .end = name.len }, end);
+    try v.headerLook(1, name ++ "suffix", .{ .start = 0, .end = name.len }, end);
     try t.expectEqual(file.id, v.focus);
-    try v.headerLook("http://example.invalid/x.", zero, zero);
+    try v.headerLook(0, "http://example.invalid/x.", zero, zero);
     const url = try v.current();
     try t.expect(std.mem.endsWith(u8, url.tag.items[0..url.name_len], "example.invalid/x"));
 }
