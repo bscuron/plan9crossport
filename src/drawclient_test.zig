@@ -284,6 +284,28 @@ fn checkDisplayFormats(d: *Display, spec: []const u8) !void {
     try t.expectEqual(6, (try aged.measure(.{ .utf8 = "DI" }, 2)).x);
     try t.expect(ranges[3].sub == null and ranges[8].sub == null);
     try t.expectEqual(cached, aged.cache.?.image.id);
+
+    const name = try std.fmt.bufPrint(&path, "{s}.many", .{spec});
+    for ([_]u16{ 10002, 10001 }, [_]usize{ 2, 6 }) |age, capacity| {
+        const probe = try d.openFont(name);
+        defer probe.deinit();
+        try t.expectEqual(6, (try probe.measure(.{ .utf8 = "AB" }, 2)).x);
+        try t.expectEqual(2, probe.font.subfonts.len);
+        probe.age = age;
+        try t.expectEqual(3, (try probe.measure(.{ .utf8 = "C" }, 1)).x);
+        try t.expectEqual(capacity, probe.font.subfonts.len);
+        try t.expectEqual(@as(u21, if (capacity == 2) 'C' else 'A'), probe.font.subfonts[0].?.low);
+    }
+    const many = try d.openFont(name);
+    defer many.deinit();
+    for (0..55) |i| {
+        const text = [_]u8{@intCast('A' + i)};
+        try t.expectEqual(3, (try many.measure(.{ .utf8 = &text }, 1)).x);
+    }
+    try t.expectEqual(54, many.font.subfonts.len);
+    try t.expectEqual('A' + 54, many.font.subfonts[0].?.low);
+    try t.expect(many.font.ranges[0].sub == null);
+
     const base = try d.allocImage(draw.Rect(0, 0, 8, 8), draw.GREY8, false, 0x000000ff);
     const stack = try d.allocScreen(base, try d.constant(false), false);
     try t.expectError(error.ServerError, stack.allocWindow(base.r, .backup, 0xffffffff));
