@@ -391,3 +391,18 @@ Close just the second handle. Insert `ab` via `data` at `0`. From
 `#3`, `/λ/` still fails since the limit stays at rune four. Close
 the remaining handle and reopen `addr`. Dot in the address file is
 now `#0`, and `/λ/` from `#4` now finds `#4,#5`.
+
+### Short data reads and cached typing
+
+Use a disposable body of `λa🦊βz` and keep the address handle open.
+Set `#0,#3` and read with counts 0, 1, 4, 3, 4 and 3, always at offset
+333. Both files return empty, empty, `λa`, empty and `🦊` for the
+first five reads. The last read returns `βz` from `data` and nothing
+from `xdata`. Read `addr` after each request. Even the zero-byte read
+collapses `data`'s address to `#0`. For `xdata`, the end stays at `#3`.
+
+Reset the address to `0`, click the end of the body and type `abc`.
+Immediately issue two 48-byte reads of `data`. The first returns
+`λa🦊βz` and the second returns `abc`. Repeat on a fresh file with the
+click at the start. The reads return `abcλa` and `🦊βz`. The first
+read ends at the old rune count in the newly committed body.
