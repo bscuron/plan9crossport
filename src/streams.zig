@@ -18,6 +18,17 @@ const Options = struct {
 
 const reason = @import("metadata.zig").errorText;
 
+// Threaded catches SIGIO to interrupt worker tasks. The synchronous byte
+// commands have no workers and inherit the caller's signal disposition.
+pub fn restoreSigio(io: Io) void {
+    if (comptime std.posix.Sigaction != void and @hasField(std.posix.SIG, "IO")) {
+        if (io.vtable == Io.Threaded.global_single_threaded.io().vtable) {
+            const threaded: *Io.Threaded = @ptrCast(@alignCast(io.userdata.?));
+            if (threaded.have_signal_handler) std.posix.sigaction(.IO, &threaded.old_sig_io, null);
+        }
+    }
+}
+
 // zerotrunc.c makes a single write per read, so a pipe consumer sees
 // each block immediately. It ignores short writes and all I/O errors.
 pub fn zerotrunc(io: Io) u8 {
