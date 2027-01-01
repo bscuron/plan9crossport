@@ -151,6 +151,48 @@ void drawbase(void) {
     freeimage(base);
     freeimage(snapshot);
 }
+void sharedbase(void) {
+    Image *base,*a,*b,*cover,*reuse;
+    Screen *first,*second;
+    int old,last;
+    base=allocimage(display,Rect(0,0,8,8),XRGB32,0,DBlack);
+    first=allocscreen(base,display->black,0);
+    second=allocscreen(base,display->white,0);
+    if(!first || !second)sysfatal("two screens on one image: %r");
+    a=allocwindow(first,base->r,Refbackup,0x414141ff);
+    b=allocwindow(second,Rect(3,0,8,8),Refbackup,0x515151ff);
+    if(!a || !b)sysfatal("shared windows: %r");
+    sample(base,"shared overlap");
+    sample(a,"shared first window");
+    draw(a,Rect(3,3,4,4),display->white,nil,ZP);
+    sample(base,"shared first write");
+    draw(b,Rect(4,3,5,4),display->black,nil,ZP);
+    sample(a,"shared second write");
+    cover=allocwindow(first,Rect(3,0,5,8),Refbackup,0x616161ff);
+    if(!cover)sysfatal("shared cover: %r");
+    draw(b,Rect(3,3,4,4),display->black,nil,ZP);
+    sample(base,"shared visible");
+    sample(a,"shared covered");
+    freeimage(cover);
+    sample(base,"shared revealed");
+    freeimage(a);
+    freescreen(first);
+    sample(base,"shared first released");
+    old=base->id;
+    last=display->imageid;
+    freeimage(base);
+    display->imageid=old-1;
+    reuse=allocimage(display,Rect(0,0,8,8),XRGB32,0,0x999999ff);
+    if(!reuse || reuse->id!=old)sysfatal("shared base reuse: %r");
+    display->imageid=last;
+    draw(b,b->r,display->white,nil,ZP);
+    draw(reuse,b->r,b,nil,b->r.min);
+    sample(reuse,"shared retained");
+    freescreen(second);
+    freeimage(b);
+    sample(reuse,"shared recycled");
+    freeimage(reuse);
+}
 void freescreenbase(void) {
     int outerid;
     Image *base,*outer,*inner;
@@ -442,6 +484,7 @@ void main(int argc, char **argv) {
   refreshwindows();
   fillwindows();
   drawbase();
+  sharedbase();
   freescreenbase();
   moveparent();
   attachscreen();
