@@ -320,6 +320,9 @@ for suffix in tar.Z tbz2 tgz; do
     cmp README.md "$tmp/README.md"
     rm "$tmp/README.md" "$archive"
 done
+compare bzip2 -c src/main.zig
+dd if=/dev/zero of="$tmp/created" bs=10240 count=1 2>/dev/null
+compare bzip2 -c "$tmp/created"
 "$ref/bzip2" -c src/main.zig > "$tmp/created"
 compare bunzip2 -c "$tmp/created"
 "$nine" bzip2 -1c src/main.zig > "$tmp/created"
