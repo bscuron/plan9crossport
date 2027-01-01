@@ -129,10 +129,13 @@ pub const Font = struct {
         if (std.mem.startsWith(u8, spec, "/mnt/font/")) {
             const rest = std.mem.cutScalar(u8, spec[10..], '/') orelse return error.BadFont;
             var n: usize = 0;
-            while (n < rest[1].len and std.ascii.isDigit(rest[1][n])) n += 1;
-            const size = try std.fmt.parseInt(u8, rest[1][0..n], 10);
-            if (size <= 127) {
-                const path = try std.fmt.bufPrint(&buf, "/mnt/font/{s}/{d}{s}", .{ rest[0], size * 2, rest[1][n..] });
+            // hidpiname doubles the decimal size before fontsrv packs the
+            // request into a qid. A leading sign instead selects pixel scaling.
+            var size: i32 = 0;
+            while (n < rest[1].len and std.ascii.isDigit(rest[1][n])) : (n += 1)
+                size = size *% 10 +% (rest[1][n] - '0');
+            if (n != 0) {
+                const path = try std.fmt.bufPrint(&buf, "/mnt/font/{s}/{d}{s}", .{ rest[0], size *% 2, rest[1][n..] });
                 return openBase(io, gpa, root, path);
             }
         }
@@ -168,8 +171,8 @@ pub const Font = struct {
             errdefer backing.deinit();
             const a = backing.allocator();
             const generator = try @import("fontsrv.zig").Generator.open(io, a, root, path[10..]);
-            const ranges = try a.alloc(Range, generator.face.blocks.len);
-            for (ranges, generator.face.blocks) |*r, lo| r.* = .{ .low = lo, .high = lo + 31, .offset = 0, .path = "" };
+            const ranges = try a.alloc(Range, generator.blocks().len);
+            for (ranges, generator.blocks()) |*r, lo| r.* = .{ .low = lo, .high = lo + 31, .offset = 0, .path = "" };
             return .{ .arena = arena, .io = io, .height = generator.height(), .ascent = generator.ascent(), .ranges = ranges, .generated = generator, .catalogue_arena = backing };
         }
         // libdraw/defont.h embeds the Lucida Typewriter Latin-1 subfont.
@@ -582,6 +585,31 @@ test "high DPI keeps explicit scales when the literal alternate is missing" {
         defer font.deinit();
         try t.expectEqual(case[1], font.height);
     }
+}
+
+test "high DPI doubles the fontsrv path before packing its size and range" {
+    const t = std.testing;
+    var zero = try Font.openDpiAt(t.io, t.allocator, "src", "/mnt/font/Fixed/128/font", true);
+    defer zero.deinit();
+    try t.expectEqual(128, zero.height);
+    var gray = try Font.openDpiAt(t.io, t.allocator, "src", "/mnt/font/Fixed/129/font", true);
+    defer gray.deinit();
+    try t.expectEqual(2, gray.height);
+    try t.expectEqual(draw.GREY8, (try gray.glyph('A')).?.image.chan);
+    var signed = try Font.openDpiAt(t.io, t.allocator, "src", "/mnt/font/Fixed/+12/font", true);
+    defer signed.deinit();
+    try t.expectEqual(2, signed.scale);
+    try t.expectEqual(24, signed.height);
+
+    // 271 doubles to 542, shifting the glyph block by one at size 30.
+    var shifted = try Font.openDpiAt(t.io, t.allocator, "src", "/mnt/font/Fixed/271/font", true);
+    defer shifted.deinit();
+    var normal = try Font.openAt(t.io, t.allocator, "src", "/mnt/font/Fixed/30/font");
+    defer normal.deinit();
+    const upper = (try shifted.glyph('A')).?;
+    const lower = (try normal.glyph('a')).?;
+    try t.expectEqualSlices(u8, lower.image.data, upper.image.data);
+    try t.expect(!std.mem.eql(u8, (try normal.glyph('A')).?.image.data, upper.image.data));
 }
 
 test "DPI pairing and integer scaling duplicate the source pixels" {
