@@ -31,7 +31,10 @@ pub const Size = struct {
         return .{ .w = @intCast(w), .h = @intCast(h) };
     }
 };
+pub const Winsize = struct { name: Str, spec: Str };
+
 pub const View = struct {
+    border: i32 = 0,
     factor: i32 = 8,
     offset: d.Point = d.ZP,
     last: ?d.Point = null,
@@ -45,42 +48,61 @@ pub const View = struct {
             for (0..@intCast(w)) |x| {
                 const ix = @divFloor((@as(i64, @intCast(x)) - @divTrunc(w, 2) - v.offset.x) * 8, v.factor) + @divTrunc(iw, 2);
                 const dst = d.Pt(@intCast(x), @intCast(y));
-                const rgba = if (ix < 0 or iy < 0 or ix >= iw or iy >= ih) 0xffffffff else im.rgba(d.addpt(im.r.min, d.Pt(@intCast(ix), @intCast(iy))));
+                const rgba: u32 = if (ix < 0 or iy < 0 or ix >= iw or iy >= ih) outside: {
+                    if (ix >= -v.border and iy >= -v.border and ix < iw + v.border and iy < ih + v.border) break :outside 0x000000ff;
+                    break :outside 0xffffffff;
+                } else im.rgba(d.addpt(im.r.min, d.Pt(@intCast(ix), @intCast(iy))));
                 const color = if (rgba & 255 == 255) rgba else mem.composite(rgba, 0xffffffff, 255, .SoverD);
                 s.put(dst, color >> 8);
             }
         }
     }
+    fn reset(v: *View, s: Image, im: Image, inset: ?i32) void {
+        const margin = inset orelse return v.fit(s, im);
+        // -W preserves the native image scale. YUV alone adds
+        // a two-pixel border inside a five-pixel margin.
+        v.* = .{
+            .offset = d.Pt(margin + @divTrunc(d.Dx(im.r), 2) - @divTrunc(d.Dx(s.r), 2), margin + @divTrunc(d.Dy(im.r), 2) - @divTrunc(d.Dy(s.r), 2)),
+            .border = if (margin == 0) 0 else 2,
+        };
+    }
     pub fn fit(v: *View, s: Image, im: Image) void {
+        v.border = 0;
         v.factor = @max(1, @min(8, @min(@divTrunc(d.Dx(s.r) * 8, d.Dx(im.r)), @divTrunc(d.Dy(s.r) * 8, d.Dy(im.r)))));
         v.offset = d.ZP;
     }
 };
-pub fn display(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Size) !bool {
+pub fn display(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Winsize) !bool {
     return play(io, a, env, title, data, size, &.{}, 1);
 }
-pub fn play(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Size, delays: []const i32, loops: u16) !bool {
+pub fn play(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Winsize, delays: []const i32, loops: u16) !bool {
     return playInput(io, a, env, title, data, size, delays, loops, null);
 }
 /// Live sources return a newly owned image or null on clean EOF. Queue at
 /// most one decoded frame while handling expose, resize and pause events.
-pub fn follow(io: Io, a: Alloc, env: *const Env, title: Str, size: ?Size, source: anytype) !bool {
+pub fn follow(io: Io, a: Alloc, env: *const Env, title: Str, size: ?Winsize, source: anytype) !bool {
     return playInput(io, a, env, title, "", size, &.{}, 1, source);
 }
-fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Size, delays: []const i32, loops: u16, source: anytype) !bool {
+fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Winsize, delays: []const i32, loops: u16, source: anytype) !bool {
     const live = @TypeOf(source) != @TypeOf(null);
     if (!live and data.len == 0) return false;
     var src = Io.Reader.fixed(data);
     var im = if (live) try source.frame() orelse return false else try mem.readmemimage(a, &src);
     defer im.deinit();
-    const dims = size orelse Size{ .w = @intCast(std.math.clamp(d.Dx(im.r) +| 14, 96, 960)), .h = @intCast(std.math.clamp(d.Dy(im.r) +| 14, 96, 740)) };
     var win: Window = undefined;
-    try win.openResizable(io, a, env, title, dims.w, dims.h);
+    const dims = if (size) |request|
+        try @import("window.zig").openSized(&win, io, a, env, request.name, request.name, request.spec) orelse return error.BadWindowSize
+    else default: {
+        const natural = Size{ .w = @intCast(std.math.clamp(d.Dx(im.r) +| 14, 96, 960)), .h = @intCast(std.math.clamp(d.Dy(im.r) +| 14, 96, 740)) };
+        try win.openResizable(io, a, env, title, natural.w, natural.h);
+        break :default natural;
+    };
+    const inset: ?i32 = if (size == null) null else if (std.mem.eql(u8, title, "yuv")) 7 else 0;
     defer win.close();
     var canvas = try Image.init(a, d.Rect(0, 0, dims.w, dims.h), d.XRGB32);
     defer canvas.deinit();
     var view = View{};
-    view.fit(canvas, im);
+    view.reset(canvas, im, inset);
     var offsets: std.ArrayList(usize) = .empty;
     defer offsets.deinit(a);
     try offsets.append(a, 0);
@@ -127,7 +149,7 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Si
                 const frame = task.?.await(io);
                 task = null;
                 const next = try frame orelse return false;
-                if (d.Dx(next.r) != d.Dx(im.r) or d.Dy(next.r) != d.Dy(im.r)) view.fit(canvas, next);
+                if (d.Dx(next.r) != d.Dx(im.r) or d.Dy(next.r) != d.Dy(im.r)) view.reset(canvas, next, inset);
                 im.deinit();
                 im = next;
                 dirty = true;
@@ -162,7 +184,7 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Si
                 const next = try Image.init(a, d.Rect(0, 0, s.w, s.h), d.XRGB32);
                 canvas.deinit();
                 canvas = next;
-                view.fit(canvas, im);
+                view.reset(canvas, im, inset);
                 dirty = true;
             },
             .close => return true,
@@ -230,7 +252,7 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Si
         const next = try mem.readmemimage(a, &src);
         im.deinit();
         im = next;
-        view.fit(canvas, im);
+        view.reset(canvas, im, inset);
         dirty = true;
     }
 }
@@ -250,4 +272,25 @@ test "fit, center and pan account for image origin" {
     try t.expectEqual(0xffffff, canvas.pixel(d.Pt(1, 1)));
     try t.expectEqual(0x00ff00, canvas.pixel(d.Pt(2, 1)));
     try t.expectEqual(Size{ .w = 300, .h = 200 }, try Size.parse("-10,0,290,200"));
+}
+
+test "explicit windows clip at native scale and keep YUV border inside the margin" {
+    const t = std.testing;
+    var im = try Image.init(t.allocator, d.Rect(0, 0, 32, 24), d.XRGB32);
+    defer im.deinit();
+    im.fill(0xff0000ff);
+    im.put(d.Pt(0, 0), 0x00ff00);
+    var canvas = try Image.init(t.allocator, d.Rect(0, 0, 15, 17), d.XRGB32);
+    defer canvas.deinit();
+    var view = View{};
+    view.reset(canvas, im, 0);
+    view.draw(canvas, im);
+    try t.expectEqual(0x00ff00ff, canvas.rgba(d.Pt(0, 0)));
+    try t.expectEqual(0xff0000ff, canvas.rgba(d.Pt(1, 0)));
+    view.reset(canvas, im, 7);
+    view.draw(canvas, im);
+    try t.expectEqual(0xffffffff, canvas.rgba(d.Pt(4, 7)));
+    try t.expectEqual(0x000000ff, canvas.rgba(d.Pt(5, 7)));
+    try t.expectEqual(0x000000ff, canvas.rgba(d.Pt(6, 7)));
+    try t.expectEqual(0x00ff00ff, canvas.rgba(d.Pt(7, 7)));
 }

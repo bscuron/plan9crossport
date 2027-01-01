@@ -156,7 +156,7 @@ fn write(icons: []const Icon, out: *Io.Writer) !void {
 const viewer = @import("imageview.zig");
 const Env = std.process.Environ.Map;
 pub fn run(io: Io, a: Alloc, env: *const Env, name: Str, args: Args, encode: bool, out: *Io.Writer) !u8 {
-    var size: ?viewer.Size = null;
+    var size: Str = "";
     var debug = false;
     var mask = false;
     var files = args;
@@ -173,7 +173,7 @@ pub fn run(io: Io, a: Alloc, env: *const Env, name: Str, args: Args, encode: boo
                     files = files[1..];
                     break :blk arg;
                 };
-                size = try viewer.Size.parse(spec);
+                size = spec;
                 break;
             },
             'd' => debug = true,
@@ -201,7 +201,12 @@ pub fn run(io: Io, a: Alloc, env: *const Env, name: Str, args: Args, encode: boo
         if (!encode) {
             const data = try in.interface.allocRemaining(a, .unlimited);
             defer a.free(data);
-            if (viewer.enabled(env)) try browse(io, a, env, data, mask, debug, size) else try read(a, data, mask, debug, out);
+            if (viewer.enabled(env)) {
+                browse(io, a, env, data, mask, debug, name, size) catch |err| {
+                    if (err == error.BadWindowSize) return 1;
+                    return err;
+                };
+            } else try read(a, data, mask, debug, out);
             return 0;
         }
         var diagnostic: mem.ReadDiagnostic = .{ .display = true };
@@ -285,13 +290,12 @@ fn save(io: Io, a: Alloc, data: Str, entry: Str, mask: bool, buf: []u8) !Str {
     try writer.interface.flush();
     return path;
 }
-fn browse(io: Io, a: Alloc, env: *const Env, data: Str, mask: bool, debug: bool, size: ?viewer.Size) !void {
+fn browse(io: Io, a: Alloc, env: *const Env, data: Str, mask: bool, debug: bool, name: Str, size: Str) !void {
     const n = try entries(data);
-    const dims = size orelse viewer.Size{ .w = 640, .h = 300 };
     var font = try Font.open(io, a, "*default*");
     defer font.deinit();
     var win: Window = undefined;
-    try win.openResizable(io, a, env, "ico", dims.w, dims.h);
+    const dims = try @import("window.zig").openSized(&win, io, a, env, name, "ico", size) orelse return error.BadWindowSize;
     defer win.close();
     var screen = try mem.Image.init(a, d.Rect(0, 0, dims.w, dims.h), d.XRGB32);
     defer screen.deinit();
