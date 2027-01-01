@@ -38,7 +38,11 @@ fn parse(extract: bool, argv: Args) !Options {
             switch (flag) {
                 'v' => o.verbose = true,
                 'h', 'x' => o.list = true,
-                'a' => o.archive = true,
+                'a' => {
+                    if (o.archive or o.dest != null) return error.ArchiveConflict;
+                    o.archive = true;
+                },
+                'd' => if (!extract and (o.archive or o.dest != null)) return error.DestinationConflict,
                 'r' => o.force = true,
                 'p' => o.modes = true,
                 'T' => o.times = true,
@@ -63,16 +67,16 @@ fn parse(extract: bool, argv: Args) !Options {
                 },
                 's' => o.source = value,
                 'z' => {
-                    const size = std.fmt.parseInt(u32, value, 10) catch return error.Usage;
+                    const size = @import("strtol.zig").atoi(value);
                     if (size <= 8) return error.Usage;
-                    o.block_size = size - 8;
+                    o.block_size = @intCast(size - 8);
                 },
                 else => {},
             }
             break;
         }
     }
-    if (!extract and (args.len == 0 or (o.dest != null and o.archive) or (o.list and !o.archive))) return error.Usage;
+    if (!extract and args.len == 0) return error.Usage;
     o.files = args;
     return o;
 }
@@ -280,8 +284,11 @@ const Builder = struct {
     fn emit(b: *Builder, path: Str, e: *proto.Entry) !void {
         const opts = b.o;
         if (opts.list) {
+            // Only -a initializes the listing output. -xd still walks
+            // the prototype but neither copies nor prints the entries.
+            if (!opts.archive) return;
             try quoted(b.out, path);
-            try b.out.print("\t{d}\t{d}\n", .{ e.mtime, e.size });
+            try b.out.print("\t{d}\t{d}\n", .{ e.mtime, if (e.directory()) 0 else e.size });
             return;
         }
         if (std.mem.findScalar(u8, path, '\n') != null or std.mem.eql(u8, e.name, ".")) return error.BadName;
@@ -351,7 +358,15 @@ fn mkextNotice(io: Io, name: Str, message: Str, path: ?Str) !void {
 
 pub fn run(io: Io, a: Allocator, env: *const Env, name: Str, extract: bool, args: Args, out: *Io.Writer) !u8 {
     var opts = parse(extract, args) catch |err| {
-        if (!extract) return err;
+        if (!extract) {
+            switch (err) {
+                error.ArchiveConflict => std.debug.print("cannot use -a with -d\n", .{}),
+                error.DestinationConflict => std.debug.print("cannot use -d with -a\n", .{}),
+                else => {},
+            }
+            std.debug.print("usage: mkfs [-aprvx] [-d root] [-n name] [-s source] [-u users] [-z n] proto ...\n", .{});
+            return 1;
+        }
         if (err == error.DestinationTooLong) {
             try mkextNotice(io, name, "destination fs name too long\n", null);
             return 0;
@@ -361,7 +376,7 @@ pub fn run(io: Io, a: Allocator, env: *const Env, name: Str, extract: bool, args
     };
     opts.name = name;
     if (!extract and !opts.archive and opts.dest == null) {
-        std.debug.print("mkfs: no kfs: use -a or -d\n", .{});
+        std.debug.print("{s}: no kfs: use -a or -d\n", .{name});
         return 1;
     }
     if (!extract) opts.times = true;
@@ -393,11 +408,15 @@ pub fn run(io: Io, a: Allocator, env: *const Env, name: Str, extract: bool, args
         try quoted(&stderr.interface, path);
         try stderr.interface.writeByte('\n');
         const spec = Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 26)) catch {
-            std.debug.print("mkfs: can't open {s}: skipping\n", .{path});
+            try stderr.interface.writeAll("mkfs: can't open ");
+            try quoted(&stderr.interface, path);
+            try stderr.interface.writeAll(": skipping\n");
             status = 1;
             continue;
         };
-        const top = try proto.mkfsProto(io, alloc, env, opts.source, spec);
+        // Brdline only returns complete prototype records.
+        const end = if (std.mem.findScalarLast(u8, spec, '\n')) |i| i + 1 else 0;
+        const top = try proto.mkfsProto(io, alloc, env, opts.source, spec[0..end]);
         var b = Builder{ .io = io, .a = alloc, .root = root, .o = opts, .out = out, .err = &stderr.interface, .buffer = buf };
         try b.walk("", top);
     }
