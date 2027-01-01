@@ -113,7 +113,7 @@ def exercise(manager, stop):
                 s.button(1, False)
                 check(state(wa)[2] == 298, "Returning to press position canceled a real pull")
                 return
-            if stop in ("chord", "focus", "history", "no-prior", "dual", "dual-switch"):
+            if stop in ("grabs", "chord", "focus", "history", "no-prior", "dual", "dual-switch"):
                 def focus():
                     window, revert = C.c_ulong(), C.c_int()
                     s.x.XGetInputFocus(s.display, C.byref(window), C.byref(revert))
@@ -126,6 +126,37 @@ def exercise(manager, stop):
                             s.xt.XTestFakeKeyEvent(s.display, code, down, C.c_ulong(15))
                     s.x.XSync(s.display, 0)
                     time.sleep(.25)
+                if stop == "grabs":
+                    x, d = s.x, s.display
+                    child = x.XCreateSimpleWindow(d, int(wa, 0), 20, 20, 60, 45, 0, 0, 0xeeeeee)
+                    x.XMapWindow(d, child)
+                    x.XSync(d, 0)
+                    s.click(1, 600, 310)
+                    s.move(145, 220)
+                    check(focus() == wb, "Ordinary pointer entry promoted the owner")
+                    for keyboard in (False, True):
+                        for window in (int(wa, 0), child):
+                            s.click(1, 600, 310)
+                            check(focus() == wb, "Initial focus")
+                            if keyboard:
+                                status = x.XGrabKeyboard(d, window, 0, 1, 1, 0)
+                            else:
+                                status = x.XGrabPointer(d, window, 0, 0, 1, 1, 0, 0, 0)
+                            check(status == 0, "Grab failed")
+                            time.sleep(.3)
+                            held = focus()
+                            if keyboard:
+                                x.XUngrabKeyboard(d, 0)
+                            else:
+                                x.XUngrabPointer(d, 0)
+                            x.XSync(d, 0)
+                            time.sleep(.3)
+                            # Only a child grab produces NotifyNonlinearVirtual
+                            # for the client. Releasing it preserves focus.
+                            expected = wa if window == child else wb
+                            check(held == expected and focus() == expected,
+                                  f"Grab focus mismatch keyboard={keyboard} child={window == child}")
+                    return
                 if stop == "chord":
                     s.click(1, 170, 310)
                     s.click(1, 600, 310)
@@ -287,6 +318,6 @@ def exercise(manager, stop):
                     p.wait(timeout=5)
 
 
-for action in sys.argv[2:] or ["chord", "clicks", "focus", "history", "no-prior", "dual", "dual-switch", "delete", "restart", "term", "kill"]:
+for action in sys.argv[2:] or ["grabs", "chord", "clicks", "focus", "history", "no-prior", "dual", "dual-switch", "delete", "restart", "term", "kill"]:
     exercise(str(Path(sys.argv[1]).resolve()), action)
     print(action, "passed", flush=True)

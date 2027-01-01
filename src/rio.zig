@@ -884,6 +884,13 @@ const Manager = struct {
         }
         try m.forget(id, false);
     }
+    // enter() and focusin() promote the owner of a child that took
+    // the pointer or keyboard via NotifyNonlinearVirtual.
+    fn focusOwner(m: *Manager, window: u32) !void {
+        if (window == m.focused) return;
+        const i = m.find(window) orelse return;
+        if (m.clients.items[i].state == .mapped) try m.focus(window, true);
+    }
     fn event(m: *Manager, msg: Str) !?Result {
         const grabbed = m.menu.n != 0 or m.pending != null;
         // menuhit, selectwin and sweepdrag leave PropertyNotify queued
@@ -934,6 +941,8 @@ const Manager = struct {
                     5 => try m.release(msg[1], p, m.frame.owner(m.w, X.word(msg, 16)), X.half(msg, 28), X.word(msg, 4)),
                     else => {
                         const target = X.word(msg, 12);
+                        if (msg[0] & 127 == 7 and msg[30] == 1 and msg[1] == 4) // EnterNotify, NotifyGrab
+                            try m.focusOwner(target);
                         if (m.menu.n != 0) {
                             try m.menu.motion(p.x, p.y);
                         } else if (m.drag) |*drag| {
@@ -947,12 +956,7 @@ const Manager = struct {
                 }
             },
             8 => try m.frame.leave(m.w, X.word(msg, 12)),
-            9 => if (msg[1] == 4) { // FocusIn, NotifyNonlinearVirtual
-                const window = X.word(msg, 4);
-                if (window != m.focused) if (m.find(window)) |i| {
-                    if (m.clients.items[i].state == .mapped) try m.focus(window, true);
-                };
-            },
+            9 => if (msg[1] == 4) try m.focusOwner(X.word(msg, 4)), // FocusIn
             16 => if (msg[22] == 0 and X.word(msg, 4) == m.w.root) try m.register(id),
             17 => try m.forget(id, false),
             18 => {
