@@ -942,7 +942,7 @@ const Window = struct {
             if (start < end) {
                 w.join_next = !first;
                 defer w.join_next = false;
-                try w.replaceFrom(h, .{ .start = start, .end = end }, "", 'K');
+                try w.replaceFrom(h, .{ .start = start, .end = end }, "", h.event_origin);
                 first = false;
             }
             pos = std.mem.findScalarLast(u8, w.doc.body.items[0..start], '\n') orelse break;
@@ -12831,6 +12831,43 @@ test "Acme Get elides NUL, replaces malformed UTF-8, and compares the original d
     w.doc.stamp.?.stamp.mtime -= 1;
     try w.putFile(&h);
     try t.expectEqualStrings("AB�C\n", try tmp.dir.readFile(t.io, "file", &buf));
+}
+
+test "Acme ctl put across Zerox identifies trim events and shares the retry" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .a = a, .io = t.io, .user = "test", .autoindent = true };
+    defer h.deinit();
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "file" });
+    defer a.free(path);
+    const original = "aλ  \nxx\t\nend  ";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = original });
+    const w = try h.create(path);
+    try w.getFile(&h);
+    const peer = try h.zerox(w);
+    w.readers = 1;
+    peer.readers = 1;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "external\n" });
+    var s = Session{ .h = &h };
+    defer s.reset();
+    var ctl = Fid{ .node = .{ .kind = .ctl, .id = peer.id }, .mode = 1 };
+    try s.control(&ctl, peer, "put");
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("external\n", try tmp.dir.readFile(t.io, "file", &buf));
+    try t.expect(w.dirty and peer.dirty);
+    try t.expectEqualStrings("aλ\nxx\nend", w.doc.body.items);
+    ctl.node.id = w.id;
+    try s.control(&ctl, w, "put");
+    try t.expectEqualStrings("aλ\nxx\nend", try tmp.dir.readFile(t.io, "file", &buf));
+    for ([_]*Window{ w, peer }) |view| {
+        try t.expect(!view.dirty);
+        try t.expectEqualStrings("FD12 14 0 0 \nFD7 8 0 0 \nFD2 4 0 0 \n", view.events.items);
+    }
+    try peer.history(&h, false);
+    try t.expectEqualStrings(original, w.doc.body.items);
+    try t.expect(w.dirty and peer.dirty);
 }
 
 test "Acme autoindent Put trims spaces and tabs as one undo group and keeps line endings" {

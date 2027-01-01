@@ -305,3 +305,18 @@ views existed at the last Put.
 With no prior Put, a dirty window first warns and retains its text.
 Repeating Get reloads both views. Neither reports dirty after the
 subsequent edit and Undo.
+
+### Autoindent Put through a Zerox control file
+
+Start with `-a` and a temporary file containing
+`Zerox\nUndo\nRedo\naλ  \nxx\t\nend  `. Middle-click Zerox and open both
+`event` files for reading. Send `put` to `2/ctl` and then `1/ctl`.
+Both readers receive `FD28 30`, `FD23 24` and `FD18 20` in order, once
+each. The previous port reported these as `KD` keyboard deletions.
+
+Repeat after replacing the disk file with `external\n` and backdating it.
+The first Put trims the shared body but leaves the disk unchanged and
+both windows dirty. The second Put saves the trimmed body and clears
+both dirty flags. In a separate trial, typing immediately before a
+trimming Put with both readers open made the reference exit with
+`acme: text.delete`. The port keeps its existing pending-typing commit.
