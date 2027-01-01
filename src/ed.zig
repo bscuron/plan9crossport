@@ -374,9 +374,20 @@ const Editor = struct {
             var at: usize = 0;
             var start: usize = 0;
             var n: usize = 0;
-            while (try e.re.?.find(text, start)) |match| {
-                const span = match.groups[0].?;
-                n += 1;
+            while (true) {
+                // dosub resumes in the edited line. Deleting its prefix
+                // or inserting a newline can expose a new ^ at loc2.
+                const prefix = w.written();
+                const bol = start == at and (prefix.len == 0 or prefix[prefix.len - 1] == '\n');
+                const base = if (bol) start else 0;
+                const subject = text[base..];
+                const match = try e.re.?.find(subject, start - base) orelse break;
+                var span = match.groups[0].?;
+                span.start += base;
+                span.end += base;
+                // A skipped empty match leaves loc2 unchanged, so the
+                // same match satisfies all remaining skipped occurrences.
+                if (n < nth) n = if (span.start == span.end) nth else n + 1;
                 if (n >= nth) {
                     try w.writer.writeAll(text[at..span.start]);
                     // dosub checks each intermediate line, including the
@@ -384,7 +395,7 @@ const Editor = struct {
                     length -= runes(text[span.start..span.end]);
                     var rhs = replacement;
                     while (rhs.len != 0) {
-                        const part = try replacementPart(&rhs, text, &match.groups);
+                        const part = try replacementPart(&rhs, subject, &match.groups);
                         length += runes(part);
                         if (length >= line_size) return error.LineTooLong;
                         try w.writer.writeAll(part);
@@ -696,4 +707,16 @@ test "ed global scripts feed multiline substitutions and appended input" {
     var r = Io.Reader.fixed("a\na\nb\na\n.\ng/a/s/a/X\\\nY/\\\na\\\nZ\n,p\nQ\n");
     try e.execute(&r);
     try std.testing.expectEqualStrings("X\nY\nZ\nb\nX\nY\nZ\n", w.written());
+}
+
+test "ed subsequent substitutions use the edited line and count skipped empty matches" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var w = Io.Writer.Allocating.init(std.testing.allocator);
+    defer w.deinit();
+    const env = Env.init(std.testing.allocator);
+    var e = Editor{ .io = std.testing.io, .a = arena.allocator(), .gpa = std.testing.allocator, .env = &env, .out = &w.writer, .stdout = &w.writer };
+    var r = Io.Reader.fixed("a\naabc\n.\ns/^a//g\ns3/^/X/\ns/^(.)/\\1\\\n/g\n,p\nQ\n");
+    try e.execute(&r);
+    try std.testing.expectEqualStrings("X\nb\nc\n\n", w.written());
 }
