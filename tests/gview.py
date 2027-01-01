@@ -110,6 +110,30 @@ def exercise(plan9, command):
             menu(7)
             screen.click(3, 590, 90)
             capture("recolor-all")
+            (cwd / "extra").write_text('1 4\n9 4\n"Thick Blueberry"\n')
+            (cwd / "bad").write_text('0 0\nRed\nwrong input\n')
+            screen.x.XSetInputFocus(screen.display, window, 1, C.c_ulong(0))
+            menu(10)
+            screen.type("sav")
+            capture("prompt")
+            screen.type("ed\n")
+            capture("write")
+            frames["saved"] = (cwd / "saved").read_bytes()
+            menu(9)
+            screen.type("extra\n")
+            capture("read")
+            menu(9)
+            screen.type("missing\n")
+            capture("missing")
+            menu(9)
+            screen.type("bad\n")
+            capture("bad-line")
+            menu(10)
+            screen.type("missing/dir\n")
+            capture("bad-save")
+            menu(10)
+            screen.type("combined\n")
+            frames["combined"] = (cwd / "combined").read_bytes()
             return frames
         finally:
             if app.poll() is None:
@@ -132,5 +156,8 @@ if __name__ == "__main__":
     assert expected["rotate"] != expected["unrotate"]
     assert expected["move"] != expected["unmove"]
     assert expected["recolor-all"] != expected["unmove"]
+    assert expected["read"] != expected["missing"]
+    assert expected["saved"] in expected["combined"]
+    assert expected["combined"].endswith(b'1\t4\n9\t4\n"Thick Blueberry"\n0\t0\n"Red"\n')
     for name, original in expected.items():
         assert original == actual[name], (name, sum(a != b for a, b in zip(original, actual[name])))
