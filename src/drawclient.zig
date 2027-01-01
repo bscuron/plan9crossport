@@ -336,37 +336,58 @@ pub fn flush(d: *Display) !void {
 // libdraw/init.c sets the command buffer size. loadimage reserves
 // 64 bytes, while unloadimage has its own smaller readback limit.
 const draw_buffer_size = 65500;
-fn transfer(d: *Display, id: u32, im: mem.Image, upload: bool) !void {
-    const stride = draw.bytesperline(im.r, im.depth);
+// A mem.Image may have row padding. Packed buffers instead preserve
+// every byte returned by the server, including pixels outside the edges.
+fn transfer(d: *Display, id: u32, r: draw.Rectangle, depth: u8, comptime upload: bool, data: anytype) !usize {
+    const memory_image = @TypeOf(data) == mem.Image;
+    if (r.min.x > r.max.x or r.min.y > r.max.y) return error.BadRectangle;
+    if (r.min.y == r.max.y) return 0;
+    const stride = draw.bytesperline(r, depth);
+    if (!memory_image) {
+        const needed = try std.math.mul(usize, stride, @intCast(@as(i64, r.max.y) - r.min.y));
+        if (data.len < needed) return error.EndOfStream;
+    }
     const limit: usize = if (upload) draw_buffer_size - 64 else 8000;
     if (stride == 0 or stride > limit) return error.InvalidStride;
     const batch = limit / stride;
     var buf = Io.Writer.Allocating.init(d.a);
     defer buf.deinit();
-    var y = im.r.min.y;
-    while (y < im.r.max.y) {
-        const end: i32 = @intCast(@min(@as(i64, y) + @as(i64, @intCast(batch)), im.r.max.y));
-        const area = draw.Rect(im.r.min.x, y, im.r.max.x, end);
+    var y = r.min.y;
+    var total: usize = 0;
+    while (y < r.max.y) {
+        const end: i32 = @intCast(@min(@as(i64, y) + @as(i64, @intCast(batch)), r.max.y));
+        const area = draw.Rect(r.min.x, y, r.max.x, end);
         const n = @as(usize, @intCast(end - y)) * stride;
         buf.writer.end = 0;
         try buf.writer.writeByte(if (upload) 'y' else 'r');
         try buf.writer.writeInt(u32, id, .little);
-        for ([_]i32{ im.r.min.x, y, im.r.max.x, end }) |v| try buf.writer.writeInt(i32, v, .little);
-        if (upload) _ = try mem.unloadmemimage(im, area, try buf.writer.writableSlice(n));
+        try writePoint(&buf.writer, area.min);
+        try writePoint(&buf.writer, area.max);
+        if (upload) {
+            if (memory_image) {
+                _ = try mem.unloadmemimage(data, area, try buf.writer.writableSlice(n));
+            } else try buf.writer.writeAll(data[total..][0..n]);
+            total += n;
+        }
         try d.writeDraw(buf.written());
         if (!upload) {
-            const reply = try d.readDraw(@intCast(n));
-            if (reply.len != n) return error.ShortRead;
-            _ = try mem.loadmemimage(im, area, reply);
+            const room = if (memory_image) n else @min(data.len - total, std.math.maxInt(i32));
+            const reply = try d.readDraw(@intCast(room));
+            if (memory_image) {
+                if (reply.len != n) return error.ShortRead;
+                _ = try mem.loadmemimage(data, area, reply);
+            } else @memcpy(data[total..][0..reply.len], reply);
+            total += reply.len;
         }
         y = end;
     }
+    return total;
 }
 pub fn loadImage(d: *Display, id: u32, im: mem.Image) !void {
-    try d.transfer(id, im, true);
+    _ = try d.transfer(id, im.r, im.depth, true, im);
 }
 pub fn unloadImage(d: *Display, id: u32, im: mem.Image) !void {
-    try d.transfer(id, im, false);
+    _ = try d.transfer(id, im.r, im.depth, false, im);
 }
 // Read one image, leaving any following subfont metrics or images unread.
 // Use the shared codec for raw, compressed and old ldepth streams.
@@ -876,6 +897,17 @@ pub const Image = struct {
         try im.display.release('f', im.id, im.window);
         if (im.id == 0) im.display.base_image = null;
     }
+    /// Transfer packed scanlines and return the number of bytes consumed.
+    pub fn loadImage(im: Image, r: draw.Rectangle, data: Str) !usize {
+        if (!draw.rectinrect(r, im.r)) return error.BadRectangle;
+        return im.display.transfer(im.id, r, draw.chantodepth(im.chan), true, data);
+    }
+
+    pub fn unloadImage(im: Image, r: draw.Rectangle, data: []u8) !usize {
+        if (!draw.rectinrect(r, im.r)) return error.BadRectangle;
+        return im.display.transfer(im.id, r, draw.chantodepth(im.chan), false, data);
+    }
+
     // Consume complete compressed scanline blocks, leaving any following
     // image in the caller's buffer. The server decodes each Y payload.
     pub fn cloadImage(im: Image, r: draw.Rectangle, data: Str) !usize {
