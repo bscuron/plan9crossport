@@ -157,6 +157,7 @@ const Document = struct {
             d.pending_mark = .saved;
             d.saved_revision = null;
         }
+        for (d.views.items) |view| view.put_revision = d.saved_revision;
     }
     fn resetViews(d: *Document) void {
         for (d.views.items) |view| {
@@ -196,6 +197,9 @@ const Window = struct {
     file_menu: bool = true,
     menu_origin: u8 = 'K',
     menu_state: ?u4 = 0,
+    // Acme's putseq belongs to the window. Zerox starts at sequence
+    // zero even when another view has already saved a later revision.
+    put_revision: ?usize = 0,
     edit_serial: u64 = 0,
     edit_output: ?Buffer = null,
     edit_busy: bool = false,
@@ -261,6 +265,11 @@ const Window = struct {
         w.doc.pending_mark = .none;
         w.join_next = false;
         w.doc.saved_revision = if (w.doc.dirty) null else 0;
+        // Get resets the file sequence, not each window's putseq.
+        // A discarded nonzero revision can no longer be reached.
+        for (w.doc.views.items) |view| {
+            if (view.put_revision != 0 or w.doc.dirty) view.put_revision = null;
+        }
     }
     fn replace(w: *Window, h: *Host, where: Range, data: Str) !void {
         w.join_next = false;
@@ -349,6 +358,9 @@ const Window = struct {
     fn discardRedo(w: *Window, a: Alloc) void {
         if (w.doc.saved_revision) |n| if (n > w.doc.revision) {
             w.doc.saved_revision = null;
+            for (w.doc.views.items) |view| {
+                if (view.put_revision == n) view.put_revision = null;
+            }
         };
         while (w.doc.changes.items.len > w.doc.revision) w.doc.changes.pop().?.free(a);
     }
@@ -369,7 +381,7 @@ const Window = struct {
         if (!redo and w.doc.pending_mark != .none) {
             // fileundo stops at the prior sequence without consuming it.
             w.doc.pending_mark = .none;
-            for (w.doc.views.items) |view| view.dirty = w.doc.saved_revision != w.doc.revision;
+            for (w.doc.views.items) |view| view.dirty = view.put_revision != w.doc.revision;
             return;
         }
         const group = w.historyGroup(redo);
@@ -398,7 +410,10 @@ const Window = struct {
                 w.dot = .{ .start = c.at, .end = c.at + to.len };
             }
             w.doc.revision = if (redo) w.doc.revision + 1 else w.doc.revision - 1;
-            w.doc.setDirty(w.doc.saved_revision != w.doc.revision);
+            // fileundo restores File.mod. winundo independently
+            // compares each view's putseq with the restored sequence.
+            w.doc.dirty = w.doc.saved_revision != w.doc.revision;
+            for (w.doc.views.items) |view| view.dirty = view.put_revision != w.doc.revision;
             if (if (redo) w.doc.revision == w.doc.changes.items.len or !w.doc.changes.items[w.doc.revision].continued else !c.continued) break;
         }
     }
@@ -620,9 +635,9 @@ const Window = struct {
         const undo = menu_enabled and (cached or w.doc.revision > 0);
         const redo = menu_enabled and w.doc.revision < w.doc.changes.items.len;
         const changed = switch (w.doc.pending_mark) {
-            .none => w.doc.saved_revision != w.doc.revision,
+            .none => w.put_revision != w.doc.revision,
             .deferred, .unsaved => true,
-            .saved => false,
+            .saved => w.put_revision != null,
         };
         const put = menu_enabled and w.name_len > 0 and (cached or changed);
         const state: u4 = @as(u4, @intFromBool(undo)) | (@as(u4, @intFromBool(redo)) << 1) |
@@ -833,7 +848,7 @@ const Window = struct {
             w.doc.setDirty(!same);
             if (same) {
                 w.doc.stamp = null;
-                w.doc.saved_revision = w.doc.revision;
+                w.doc.saveRevision();
             }
             h.logWindow(w, "get");
         }
@@ -1671,6 +1686,7 @@ const Host = struct {
                 // Preserve the snapshot without authorizing a blind overwrite.
                 w.doc.setDirty(true);
                 w.doc.saved_revision = null;
+                w.put_revision = null;
             } else if (record.clone) {
                 for (h.windows.items[0 .. h.windows.items.len - 1]) |source| {
                     if (source.dump_id != record.id) continue;
@@ -1801,7 +1817,7 @@ const Host = struct {
             try w.editFrom(h, where, ins.text, 'F');
             w.resetHistory(h.a);
             w.doc.setDirty(false);
-            w.doc.saved_revision = w.doc.revision;
+            w.doc.saveRevision();
             w.dot = .{ .start = ins.at, .end = w.doc.body.items.len };
             w.reveal_output = true;
         } else {
@@ -12474,6 +12490,49 @@ test "Acme chorded Get and Put use the argument directory and protect the relati
     try t.expect(!w.doc.dirty);
     try v.selectedCommand(w, "Get file");
     try t.expect(!w.doc.dirty);
+}
+
+test "Acme ctl get resets shared history but preserves each Zerox Put sequence" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "file" });
+    defer a.free(path);
+    for ([_]bool{ true, false }) |save_first| {
+        var h = Host{ .a = a, .io = t.io, .user = "test" };
+        defer h.deinit();
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "abcλ\nrow\n" });
+        const w = try h.create(path);
+        try w.getFile(&h);
+        try w.write(&h, .body, "a");
+        if (save_first) try w.control(&h, "put");
+        const peer = try h.zerox(w);
+        if (!save_first) try w.control(&h, "put");
+        try w.write(&h, .addr, "#1,#4");
+        try w.control(&h, "dot=addr");
+        try peer.write(&h, .addr, "#6,#8");
+        try peer.control(&h, "dot=addr");
+        const fresh = "abcλdef\nworld\n";
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = fresh });
+        try peer.control(&h, "get");
+        try w.history(&h, false);
+        try t.expectEqualStrings(fresh, w.doc.body.items);
+        try t.expectEqualStrings("bcλ", fresh[w.dot.start..w.dot.end]);
+        try t.expectEqualStrings("or", fresh[peer.dot.start..peer.dot.end]);
+        for ([_]*Window{ w, peer }) |view| {
+            try view.syncMenu(&h);
+            try t.expect(!view.dirty and !view.modified());
+            try t.expectEqual(view == w or !save_first, std.mem.find(u8, view.tag.items, " Put |") != null);
+        }
+        try peer.write(&h, .body, "t");
+        try w.history(&h, false);
+        try t.expectEqualStrings(fresh, w.doc.body.items);
+        try t.expect(!w.modified() and w.dirty);
+        try t.expectEqual(!save_first, peer.dirty);
+        try w.control(&h, "put");
+        try t.expect(!w.dirty and !peer.dirty);
+    }
 }
 
 test "Acme Get ignores closed Zerox views and resets shared Undo and Redo" {
