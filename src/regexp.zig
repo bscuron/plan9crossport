@@ -206,13 +206,34 @@ const Parser = struct {
         return byte;
     }
 
+    fn newGroup(p: *Parser) !void {
+        p.groups += 1;
+        if (p.groups >= 128) {
+            p.message = "too many subexpressions";
+            return error.TooManyGroups;
+        }
+    }
+
+    fn repeat(p: *Parser, item: Fragment, rep: u8) !Fragment {
+        const split = try p.emit(.{ .split = item.start });
+        const tail = if (rep == '?') try p.emit(.jump) else split;
+        if (rep == '?') p.link(split, tail);
+        p.link(item.tail, tail);
+        return .{ .start = if (rep == '+') item.start else split, .tail = tail };
+    }
+
+    fn either(p: *Parser, left: Fragment, right: Fragment) !Fragment {
+        const split = try p.emit(.{ .split = left.start });
+        p.link(split, right.start);
+        const tail = try p.emit(.jump);
+        p.link(left.tail, tail);
+        p.link(right.tail, tail);
+        return .{ .start = split, .tail = tail };
+    }
+
     fn atom(p: *Parser) ParseError!Fragment {
         if (!p.re.options.literal and p.take('(')) {
-            p.groups += 1;
-            if (p.groups >= 128) {
-                p.message = "too many subexpressions";
-                return error.TooManyGroups;
-            }
+            try p.newGroup();
             const group = p.groups;
             const start = try p.emit(.{ .open = group });
             const inner = try p.expression();
@@ -239,11 +260,7 @@ const Parser = struct {
                 const rep = p.rest[0];
                 if (rep != '+' and rep != '*' and rep != '?') break;
                 p.rest = p.rest[1..];
-                const split = try p.emit(.{ .split = item.start });
-                const tail = if (rep == '?') try p.emit(.jump) else split;
-                if (rep == '?') p.link(split, tail);
-                p.link(item.tail, tail);
-                item = .{ .start = if (rep == '+') item.start else split, .tail = tail };
+                item = try p.repeat(item, rep);
             }
             if (result) |left| {
                 p.link(left.tail, item.start);
@@ -267,14 +284,124 @@ const Parser = struct {
         var left = try p.sequence(false);
         while (p.take('|')) {
             const right = try p.sequence(true);
-            const split = try p.emit(.{ .split = left.start });
-            p.link(split, right.start);
-            const tail = try p.emit(.jump);
-            p.link(left.tail, tail);
-            p.link(right.tail, tail);
-            left = .{ .start = split, .tail = tail };
+            left = try p.either(left, right);
         }
         return left;
+    }
+};
+
+// libregexp's operator stack includes the initial low-priority marker.
+// Implicit concatenation, alternation and pending quantifiers all consume
+// slots, so a parenthesis depth limit alone misses valid diagnostics.
+const LibParser = struct {
+    const Operator = enum { sentinel, finish, close, open, either, concat, star, plus, optional };
+    const Pending = struct { op: Operator, group: usize = 0 };
+    p: *Parser,
+    operators: [20]Pending = undefined,
+    operands: [20]Fragment = undefined,
+    nops: usize = 0,
+    nargs: usize = 0,
+    depth: usize = 0,
+    last_operand: bool = false,
+
+    fn push(s: *LibParser, op: Operator) !void {
+        if (s.nops == s.operators.len) return s.p.invalid("can't happen: operator stack overflow");
+        s.operators[s.nops] = .{ .op = op, .group = s.p.groups };
+        s.nops += 1;
+    }
+
+    fn operand(s: *LibParser, item: Fragment) !void {
+        if (s.last_operand) try s.concat();
+        if (s.nargs == s.operands.len) return s.p.invalid("can't happen: operand stack overflow");
+        s.operands[s.nargs] = item;
+        s.nargs += 1;
+        s.last_operand = true;
+    }
+
+    fn concat(s: *LibParser) !void {
+        try s.reduce(.concat);
+        try s.push(.concat);
+    }
+
+    fn reduce(s: *LibParser, until: Operator) !void {
+        const p = s.p;
+        while (@backingInt(s.operators[s.nops - 1].op) >= @backingInt(until)) {
+            s.nops -= 1;
+            const pending = s.operators[s.nops];
+            const binary = pending.op == .either or pending.op == .concat;
+            if (s.nargs < 1 + @as(usize, @intFromBool(binary))) return p.invalid(switch (pending.op) {
+                .open => "missing operand for (",
+                .either => "missing operand for |",
+                .concat => "missing operand for ",
+                .star => "missing operand for *",
+                .plus => "missing operand for +",
+                .optional => "missing operand for ?",
+                else => unreachable,
+            });
+            const rhs = s.operands[s.nargs - 1];
+            if (binary) s.nargs -= 1;
+            const lhs = &s.operands[s.nargs - 1];
+            switch (pending.op) {
+                .open => {
+                    const start = try p.emit(.{ .open = pending.group });
+                    const tail = try p.emit(.{ .close = pending.group });
+                    p.link(start, rhs.start);
+                    p.link(rhs.tail, tail);
+                    lhs.* = .{ .start = start, .tail = tail };
+                    return;
+                },
+                .either => lhs.* = try p.either(lhs.*, rhs),
+                .concat => {
+                    p.link(lhs.tail, rhs.start);
+                    lhs.tail = rhs.tail;
+                },
+                .star => lhs.* = try p.repeat(rhs, '*'),
+                .plus => lhs.* = try p.repeat(rhs, '+'),
+                .optional => lhs.* = try p.repeat(rhs, '?'),
+                else => unreachable,
+            }
+        }
+    }
+
+    fn compileExpression(s: *LibParser) ParseError!usize {
+        const p = s.p;
+        try s.push(.sentinel);
+        while (p.rest.len != 0) {
+            const token: ?Operator = if (p.re.options.literal) null else switch (p.rest[0]) {
+                '(' => .open,
+                ')' => .close,
+                '|' => .either,
+                '*' => .star,
+                '+' => .plus,
+                '?' => .optional,
+                else => null,
+            };
+            const op = token orelse {
+                try s.operand(try p.atom());
+                continue;
+            };
+            p.rest = p.rest[1..];
+            if (op == .open) {
+                try p.newGroup();
+                s.depth += 1;
+                if (s.last_operand) try s.concat();
+            } else {
+                if (op == .close) {
+                    if (s.depth == 0) return p.invalid("unmatched right paren");
+                    s.depth -= 1;
+                }
+                try s.reduce(op);
+            }
+            if (op != .close) try s.push(op);
+            s.last_operand = op != .open and op != .either;
+        }
+        // The end instruction is itself an operand in regcomp.c.
+        try s.reduce(.finish);
+        const end = try p.emit(.accept);
+        try s.operand(.{ .start = end, .tail = end });
+        try s.reduce(.finish);
+        if (s.depth != 0) return p.invalid("unmatched left paren");
+        return s.operands[s.nargs - 1].start;
     }
 };
 
@@ -299,6 +426,11 @@ fn compileAt(alloc: Allocator, pattern: Str, options: Options, message: *Str, of
         if (offset) |at| at.* = source.len - p.rest.len;
     }
     errdefer p.re.deinit();
+    if (options.libregexp) {
+        var parser = LibParser{ .p = &p };
+        p.re.start = try parser.compileExpression();
+        return p.re;
+    }
     if (source.len == 0) {
         p.re.start = try p.emit(.accept);
         return p.re;
@@ -807,4 +939,46 @@ test "libregexp dash replaces prior range end, including the implicit newline" {
     try t.expect(try regexec(&neg, "b", &.{}));
     const letters: [32]u8 = @splat('a');
     try t.expectError(error.InvalidPattern, regcomp(t.allocator, "[" ++ &letters ++ "]"));
+}
+
+test "libregexp counts implicit operators and the initial stack marker" {
+    const t = std.testing;
+    const open: [20]u8 = @splat('(');
+    const close: [20]u8 = @splat(')');
+    const nested = open[1..] ++ "a" ++ close[1..];
+    var re = try regcomp(t.allocator, nested);
+    defer re.deinit();
+    try t.expect(try regexec(&re, "a", &.{}));
+    for ([_]Str{
+        &open ++ "a" ++ &close,
+        open[1..] ++ "a+" ++ close[1..],
+        open[1..] ++ "ab" ++ close[1..],
+        "a(a(a(a(a(a(a(a(a(a(a))))))))))",
+        "a|(a|(a|(a|(a|(a|(a|(a|(a|(a|(a))))))))))",
+    }) |expr| {
+        var message: Str = undefined;
+        try t.expectError(error.InvalidPattern, compileDiagnostic(t.allocator, expr, .{ .libregexp = true }, &message));
+        try t.expectEqualStrings("can't happen: operator stack overflow", message);
+        // Editor and grep parsers do not inherit libregexp's fixed stacks.
+        for ([_]bool{ false, true }) |grep| {
+            var custom = try compile(t.allocator, expr, .{ .grep = grep });
+            custom.deinit();
+        }
+    }
+}
+
+test "libregexp reports errors in reduction order" {
+    const t = std.testing;
+    for ([_]Str{ "a|)", "a()", "a|(", "?*", "*[", "x|*" }, [_]Str{
+        "unmatched right paren",
+        "missing operand for ",
+        "unmatched left paren",
+        "missing operand for ?",
+        "malformed '[]'",
+        "missing operand for |",
+    }) |expr, expected| {
+        var message: Str = undefined;
+        try t.expectError(error.InvalidPattern, compileDiagnostic(t.allocator, expr, .{ .libregexp = true }, &message));
+        try t.expectEqualStrings(expected, message);
+    }
 }

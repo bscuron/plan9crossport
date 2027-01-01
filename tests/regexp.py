@@ -135,3 +135,18 @@ with tempfile.TemporaryDirectory() as tmp:
     for expr in ("[a-]", "[-a]", "[abc", "[a-b-]", "[" + "a"*32 + "]",
                  "[^" + "a"*31 + "]", "[a]"*129, "a|", "(", "x)"):
         check(expr, "abc")
+
+    # The initial marker occupies one of 20 operator slots. Pending
+    # concatenations and alternatives consume slots alongside parentheses.
+    for prefix, depths in (("(", (18, 19, 20)), ("a(", (9, 10)), ("a|(", (9, 10))):
+        for depth in depths:
+            for inner in ("a", "a+", "ab", "ab?"):
+                check(prefix * depth + inner + ")" * depth, "a" * 12)
+    for n in (127, 128):
+        check("^" + "(a)" * n, "a" * 127)
+    for expr in ("()", "a()", "a(", "(a", "a|)", "a|(", "(a|)", "a(|b)", "a(*)",
+                 "a||b", "*+", "+?", "?*", "(*", "(*a", "(+)", "x|*", "x(*)",
+                 "x(**)", "a|+b", "a|??", "x(**", "x(||", "|[", "*[", "([x-]"):
+        check(expr, "abc")
+    check("(" * 40 + "a" + ")" * 40, "(" * 40 + "a" + ")" * 40, "l")
+    check("(" * 20 + "a" + ")" * 20, "a", "n")
