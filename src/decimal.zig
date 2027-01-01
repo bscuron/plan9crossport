@@ -90,6 +90,7 @@ pub const Number = struct {
     }
 
     pub fn sqrt(n: Number, a: Allocator, k: usize) !Number {
+        if (n.mantissa.eqlZero()) return n.clone(a);
         const scale = @max(n.scale, k);
         var result = try Big.init(a);
         const x = try n.rescale(a, scale * 2);

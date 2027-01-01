@@ -43,6 +43,10 @@ const Value = union(enum) {
             // A block containing only base-100 digits also denotes a
             // number, with the last byte holding the decimal scale.
             .text => |text| blk: {
+                // X and Z can return a single negative digit, e.g. the
+                // missing scale (-1) or length (-2) of an empty block.
+                if (text.len == 2 and text[0] >= 128 and text[1] == 0)
+                    break :blk try Number.integer(a, @as(i8, @bitCast(text[0])));
                 if (!numericBlock(text)) return error.ExpectedNumber;
                 var n = try Number.integer(a, 0);
                 if (text.len == 0) break :blk n;
@@ -463,6 +467,37 @@ pub const Machine = struct {
         try m.macro(line.items, in, false);
     }
 
+    // X, Z and z keep an explicit units digit even for zero. A later
+    // Z or Y can distinguish that block from an ordinary numeric zero.
+    fn measure(m: *Machine, a: Allocator, cmd: u8) !void {
+        if (cmd == 'z') {
+            const depth = m.stack.items.len;
+            if (depth < 100) return m.push(.{ .text = &.{ @intCast(depth), 0 } });
+            return m.integer(a, depth);
+        }
+        const block = try valueBlock(a, try m.pop(a));
+        if (cmd == 'X') return m.push(.{ .text = &.{ if (block.len == 0) 0xff else block[block.len - 1], 0 } });
+        if (block.len == 0) return m.push(.{ .text = &.{ 0xfe, 0 } });
+
+        // Z inspects signed base-100 digits, ignoring the scale byte.
+        // With a sign byte, dc.c adjusts for the preceding complement
+        // digit, even when that differs from the printed decimal width.
+        const digits: []const i8 = @ptrCast(block[0 .. block.len - 1]);
+        var n = digits.len * 2;
+        if (digits.len != 0) {
+            const leading = digits[digits.len - 1];
+            if (leading < 0) {
+                n -= 2;
+                if (digits.len == 1 or digits[digits.len - 2] == 0)
+                    n += 1
+                else if (digits[digits.len - 2] > 90)
+                    n -= 1;
+            } else if (leading < 10) n -= 1;
+        }
+        if (n >= 100) return m.push(.{ .text = &.{ @intCast(n % 100), @truncate(n / 100), 0 } });
+        try m.push(.{ .text = &.{ @intCast(n), 0 } });
+    }
+
     fn command(m: *Machine, a: Allocator, in: *const Input, cmd: u8) anyerror!void {
         switch (cmd) {
             ' ', '\n' => {},
@@ -487,18 +522,7 @@ pub const Machine = struct {
                 const n = try (try m.pop(a)).num(a);
                 try m.push(.{ .number = try n.sqrt(a, m.scale) });
             },
-            'z' => try m.integer(a, m.stack.items.len),
-            'X', 'Z' => {
-                const v = try m.pop(a);
-                if (v == .array) return error.ExpectedNumber;
-                if (v == .number) return m.integer(a, if (cmd == 'X') v.number.scale else try v.number.length(a));
-                const text = v.text;
-                if (text.len == 0) return m.integer(a, if (cmd == 'X') @as(i32, -1) else -2);
-                if (cmd == 'Z') return m.integer(a, (text.len - 1) * 2 - @as(usize, @intFromBool(text.len >= 2 and text[text.len - 2] < 10)));
-                const scale = text[text.len - 1];
-                if (scale > 99) return m.push(.{ .text = &.{ scale, 0 } });
-                try m.integer(a, scale);
-            },
+            'z', 'X', 'Z' => try m.measure(a, cmd),
             'k', 'o', 'i' => {
                 const n = try m.popInt(a);
                 if (cmd == 'k') {
@@ -757,4 +781,15 @@ test "dc loads undefined functions and executes signed macro bytes" {
     try std.testing.expectEqualStrings("function a undefined\n0\nfunction v undefined\n0\n0 is unimplemented\n7\n" ++
         "0 is unimplemented\n2\n3\n0 is unimplemented\n303 is unimplemented\n251 is unimplemented\n" ++
         "-75 is unimplemented\n-127 is unimplemented\n377 is unimplemented\n", out.written());
+}
+
+test "dc digit counts retain signed block widths and square roots preserve zero scale" {
+    const gpa = std.testing.allocator;
+    var in = Io.Reader.fixed("zZp 0ZZp 0XZp 5k0vXp 0.00vXp _901Zp _999Zp _1000Zp [é]Zp [x]ZZp []ZZp []Z1+p []X1+p\n");
+    var out = Io.Writer.Allocating.init(gpa);
+    defer out.deinit();
+    var m = Machine{ .io = std.testing.io, .env = &std.process.Environ.Map.init(gpa), .gpa = gpa, .stdin = &in, .out = &out.writer };
+    defer m.deinit();
+    try m.execute(&in, null);
+    try std.testing.expectEqualStrings("1\n1\n1\n0\n2\n4\n4\n4\n1\n1\n1\n-1\n0\n", out.written());
 }
