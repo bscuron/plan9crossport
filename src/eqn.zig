@@ -421,6 +421,7 @@ const Source = struct {
     // A file EOF resumes getstr in the parent. A macro expansion,
     // in contrast, has its own terminating space.
     fragment: ?*Str = null,
+    closing: ?*?usize = null,
 
     fn advance(src: *Source, consumed: Str) void {
         if (!src.macro) src.line += std.mem.countScalar(u8, consumed, '\n');
@@ -431,6 +432,7 @@ const Source = struct {
         copy.advance(consumed);
         copy.macro = true;
         copy.fragment = null;
+        copy.closing = null;
         return copy;
     }
 };
@@ -969,6 +971,29 @@ const Context = struct {
         return fragment;
     }
 
+    // When a directive reaches the end of an include, cstr/getstr
+    // continue in the parent file. Return the size of the arguments,
+    // including the final delimiter, or null if more input is needed.
+    fn directiveEnd(word: Str, rest: Str) ?usize {
+        const white = " \t\n";
+        var args = std.mem.trimStart(u8, rest, white);
+        if (eq(word, "define") or eq(word, "tdefine") or eq(word, "ndefine") or eq(word, "ifdef")) {
+            const n = std.mem.findAny(u8, args, white) orelse return null;
+            args = std.mem.trimStart(u8, args[n..], white);
+            if (args.len == 0) return null;
+            const end = std.mem.findScalar(u8, args[1..], args[0]) orelse return null;
+            return rest.len - args.len + end + 2;
+        }
+        if (eq(word, "include") and starts(args, "\"")) {
+            const end = std.mem.findScalar(u8, args[1..], '"') orelse return null;
+            return rest.len - args.len + end + 2;
+        }
+        if (eq(word, "gsize") or eq(word, "gfont") or eq(word, "space") or eq(word, "delim") or eq(word, "include")) {
+            const end = std.mem.findAny(u8, args, white) orelse return null;
+            return rest.len - args.len + end + 1;
+        }
+        return 0;
+    }
     fn lex(ctx: *Context, input: Str, depth: u8, tokens: *std.ArrayList(Token), origin: Source) anyerror!void {
         if (depth > 24 or tokens.items.len > 100000) return error.DefinitionTooDeep;
         if (depth > 0) {
@@ -984,6 +1009,29 @@ const Context = struct {
             defer source.advance(start[0 .. start.len - s.len]);
             const prefix = carry;
             carry = "";
+            if (std.mem.findAny(u8, prefix, " \t\n")) |split| {
+                const name = prefix[0..split];
+                if (directiveEnd(name, prefix[split..]) == null) {
+                    // Only join the directive, not the whole remaining
+                    // document. eqn limits names and values to 1000 bytes.
+                    const joined = try std.mem.concat(ctx.a, u8, &.{ prefix, s[0..@min(s.len, 2100)] });
+                    const n = directiveEnd(name, joined[split..]) orelse {
+                        if (source.fragment == null or s.len > 2100) return error.BadDefinition;
+                        source.fragment.?.* = joined;
+                        ctx.history.consume(&pending, s);
+                        return;
+                    };
+                    const consumed = split + n - prefix.len;
+                    ctx.history.consume(&pending, s);
+                    var resume_at = source;
+                    resume_at.fragment = &carry;
+                    resume_at.closing = null;
+                    try ctx.lex(joined[0 .. split + n], depth + 1, tokens, resume_at);
+                    s = s[consumed..];
+                    pending = s;
+                    continue;
+                }
+            }
             const first = if (prefix.len > 0) prefix[0] else s[0];
             if (has(" \t\n\r", first)) {
                 s = s[1..];
@@ -1044,6 +1092,18 @@ const Context = struct {
                     tail.* = token;
                     break;
                 }
+            }
+            if (source.fragment) |tail| {
+                if (directiveEnd(token, s) == null) {
+                    tail.* = if (prefix.len == 0) start else try std.mem.concat(ctx.a, u8, &.{ prefix, start });
+                    ctx.history.consume(&pending, start);
+                    return;
+                }
+            }
+            if (source.closing != null and eq(token, ".EN") and !ctx.defs.contains(token)) {
+                source.closing.?.* = input.len - s.len;
+                ctx.history.consume(&pending, s);
+                return;
             }
             if (eq(token, "include") and !ctx.defs.contains(token)) {
                 carry = try ctx.include(source, &pending, &s, depth, tokens);
@@ -1178,19 +1238,31 @@ const Context = struct {
                 ctx.history.add(line);
                 ctx.history.add("\n");
                 ctx.source.line = n;
-                var expression = Io.Writer.Allocating.init(ctx.a);
-                while (lines.next()) |part| {
-                    n += 1;
-                    if (starts(part, ".EN")) {
-                        ctx.source.tail = part;
-                        _ = try ctx.emit(expression.written(), 11);
-                        ctx.history.add(part);
-                        ctx.history.add("\n");
-                        try w.print("{s}\n.lf {d}\n", .{ part, n + 1 });
-                        break;
-                    }
-                    try expression.writer.print("{s}\n", .{part});
-                } else return error.MissingEquationEnd;
+                // .EN is a token, not necessarily a line. A trailing word
+                // from an included file may absorb a would-be terminator.
+                const begin = lines.index.?;
+                const body = input[begin..];
+                var closing: ?usize = null;
+                ctx.source.tail = "";
+                ctx.source.closing = &closing;
+                defer ctx.source.closing = null;
+                _ = try ctx.emit(body, 11);
+                if (closing) |end| {
+                    const tail = std.mem.sliceTo(body[end..], '\n');
+                    const next = @min(end + tail.len + 1, body.len);
+                    ctx.history.add(body[end..next]);
+                    n += std.mem.countScalar(u8, body[0..next], '\n');
+                    lines.index = begin + next;
+                    try w.print(".EN{s}\n.lf {d}\n", .{ tail, n + 1 });
+                } else {
+                    n += std.mem.countScalar(u8, body, '\n');
+                    ctx.history.add("\xff");
+                    std.debug.print("{s}: unexpected end of input inside equation near {s}:{d}\n", .{ ctx.program, ctx.source.file, n + 1 });
+                    ctx.history.report("", "");
+                    // eprint pushes back a newline and a safety .EN line.
+                    try w.print(".EN\n.lf {d}\n.EN\n", .{n + 1});
+                    break;
+                }
             } else if (ctx.delim.len == 2 and has(line, ctx.delim[0])) {
                 const begin = n - 1;
                 const str: usize = if (ctx.absolute) 12 else 11;
