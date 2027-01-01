@@ -211,12 +211,12 @@ pub const Device = struct {
         const left = try r.takeInt(i8, .little);
         const width = try r.takeByte();
         if (!draw.rectinrect(area, dst.r) or draw.Dx(area) < 0 or draw.Dy(area) < 0) return error.BadCharacter;
-        try mem.memimagedraw(dst.*, area, src.*, sp, null, draw.ZP, .S);
+        try mem.memimagedraw(dst, area, src, sp, null, draw.ZP, .S);
         ch.* = .{ .rect = area, .left = left, .width = width };
     }
     fn text(d: *Device, r: *Io.Reader, background: bool) !void {
         const target = try number(r);
-        var dst = (try d.drawable(target)).*;
+        var dst = try d.drawable(target);
         defer d.syncScreen(target, .capture);
         const src = try d.drawable(try number(r));
         const id = try number(r);
@@ -225,6 +225,7 @@ pub const Device = struct {
         var p = try point(r);
         p.y -= font.ascent;
         dst.clipr = try clipRect(r);
+        d.clipWindow(target, &dst);
         var sp = try point(r);
         const count = try r.takeInt(u16, .little);
         const extra: usize = if (background) 12 else 0;
@@ -238,14 +239,14 @@ pub const Device = struct {
             var width: i32 = 0;
             for (0..count) |i| width += (try font.get(std.mem.readInt(u16, indexes[2 * i ..][0..2], .little))).width;
             const rect = draw.Rpt(p, draw.addpt(p, draw.Pt(width, draw.Dy(stencil.r))));
-            try mem.memimagedraw(dst, rect, bg.*, bp, null, draw.ZP, op);
+            try mem.memimagedraw(dst, rect, bg, bp, null, draw.ZP, op);
         }
         for (0..count) |_| {
             const ch = try font.get(try r.takeInt(u16, .little));
             const offset = draw.Pt(ch.left, ch.rect.min.y);
             const start = draw.addpt(p, offset);
             const area = draw.Rpt(start, draw.addpt(start, draw.subpt(ch.rect.max, ch.rect.min)));
-            try mem.memimagedraw(dst, area, src.*, draw.addpt(sp, offset), stencil.*, ch.rect.min, op);
+            try mem.memimagedraw(dst, area, src, draw.addpt(sp, offset), stencil, ch.rect.min, op);
             p.x += ch.width;
             sp.x += ch.width;
         }
@@ -378,9 +379,27 @@ pub const Device = struct {
         if (d.views.get(id)) |v| return &v.window.image;
         return d.images.getPtr(d.bindings.get(id) orelse id) orelse error.UnknownImage;
     }
-    fn drawable(d: *Device, id: u32) !*Image {
+    fn drawable(d: *Device, id: u32) !Image {
         d.syncScreen(id, .expose);
-        return d.image(id);
+        var im = (try d.image(id)).*;
+        d.clipWindow(id, &im);
+        return im;
+    }
+    // Clear windows draw through the screen image. Translate each parent
+    // clip into the window's logical coordinates without changing its own.
+    fn clipWindow(d: *Device, id: u32, im: *Image) void {
+        var view = d.views.get(d.resolve(id) catch return) orelse return;
+        var offset = draw.ZP;
+        while (view.window.clear) {
+            const stack = d.screens.getPtr(view.screen).?;
+            offset = draw.addpt(offset, view.window.delta());
+            var clip = view.window.screenr;
+            if (!draw.rectclip(&clip, stack.state.image.clipr) or !draw.rectclip(&im.clipr, draw.rectsubpt(clip, offset))) {
+                im.clipr = draw.ZR;
+                return;
+            }
+            view = stack.parent orelse return;
+        }
     }
     // Read a composed base from the innermost windows outward. After a
     // direct draw, propagate updated visible pixels in the reverse order.
@@ -491,6 +510,7 @@ pub const Device = struct {
             s.state.image = v.window.image;
             s.state.background.deinit();
             s.state.background = item.image;
+            s.state.updateClear();
             // Child windows retain their own logical coordinates.
             d.syncStack(s, .capture);
         }
@@ -664,11 +684,18 @@ pub const Device = struct {
             const n = draw.bytesperline(area, im.depth) * @as(usize, @intCast(draw.Dy(area)));
             const bytes = try d.newReply(n);
             errdefer d.discardReply();
-            _ = try mem.unloadmemimage(im.*, area, bytes);
+            _ = try mem.unloadmemimage(im, area, bytes);
         } else {
-            const load = if (op == 'y') mem.loadmemimage(im.*, area, r.buffered()) else mem.cloadmemimage(im.*, area, r.buffered());
+            const load = if (op == 'y') mem.loadmemimage(im, area, r.buffered()) else mem.cloadmemimage(im, area, r.buffered());
             const consumed = load catch return error.BadWriteImage;
             r.toss(consumed);
+            var view = d.views.get(try d.resolve(id));
+            var loaded = area;
+            while (view) |v| {
+                const stack = d.screens.getPtr(v.screen).?;
+                loaded = stack.state.loaded(v.window, loaded) orelse break;
+                view = stack.parent;
+            }
             d.syncScreen(id, .capture);
         }
     }
@@ -802,9 +829,19 @@ pub const Device = struct {
                     if (d.aliases.contains(id)) return error.SharedImage;
                     const im = try d.image(id);
                     const replicate = try r.takeByte() != 0;
-                    im.clipr = try clipRect(&r);
+                    const clip = try clipRect(&r);
+                    // Commit the old visible area before changing the clip.
+                    // Newly visible pixels come from the shared base.
+                    d.syncScreen(id, .expose);
+                    im.clipr = clip;
                     // C sets Frepl on a nonzero byte and never clears it.
                     if (replicate) im.repl = true;
+                    var stacks = d.screens.valueIterator();
+                    while (stacks.next()) |s| {
+                        if (s.state.image.data.ptr != im.data.ptr) continue;
+                        s.state.image = im.*;
+                        d.syncStack(s, .capture);
+                    }
                 },
                 'O' => {
                     const n = try r.takeByte();
@@ -825,7 +862,7 @@ pub const Device = struct {
                     const sp = try point(&r);
                     const op = d.op;
                     d.op = .SoverD;
-                    try mem.memline(dst.*, from, to, left, right, radius, src.*, sp, op);
+                    try mem.memline(dst, from, to, left, right, radius, src, sp, op);
                 },
                 'p', 'P' => {
                     const target = try number(&r);
@@ -847,7 +884,7 @@ pub const Device = struct {
                     }
                     const op = d.op;
                     d.op = .SoverD;
-                    if (cmd == 'P') try mem.memfillpoly(dst.*, vertices, @bitCast(left), src.*, sp, op) else try mem.mempoly(dst.*, vertices, left, right, radius, src.*, sp, op);
+                    if (cmd == 'P') try mem.memfillpoly(dst, vertices, @bitCast(left), src, sp, op) else try mem.mempoly(dst, vertices, left, right, radius, src, sp, op);
                 },
                 'e', 'E' => {
                     const target = try number(&r);
@@ -867,10 +904,10 @@ pub const Device = struct {
                     d.op = .SoverD;
                     if (alpha >> 31 != 0) {
                         const angle: i32 = @bitCast(if (alpha & 0x40000000 == 0) alpha & 0x7fffffff else alpha);
-                        try mem.memarc(dst.*, center, a, b, if (cmd == 'E') -1 else t, src.*, sp, angle, sweep, op);
+                        try mem.memarc(dst, center, a, b, if (cmd == 'E') -1 else t, src, sp, angle, sweep, op);
                         continue;
                     }
-                    try mem.memellipse(dst.*, center, a, b, if (cmd == 'E') -1 else t, src.*, sp, op);
+                    try mem.memellipse(dst, center, a, b, if (cmd == 'E') -1 else t, src, sp, op);
                 },
                 'd' => {
                     const target = try number(&r);
@@ -883,7 +920,7 @@ pub const Device = struct {
                     const mp = try point(&r);
                     const op = d.op;
                     d.op = .SoverD;
-                    try mem.memimagedraw(dst.*, area, src.*, sp, mask.*, mp, op);
+                    try mem.memimagedraw(dst, area, src, sp, mask, mp, op);
                 },
                 'y', 'Y', 'r' => try d.transfer(&r, cmd),
                 else => return error.BadDrawCommand,
