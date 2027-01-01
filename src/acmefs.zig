@@ -3782,8 +3782,8 @@ const View = struct {
         }
         const visible_text = text[tagstate.origin..];
         if (hit) |point| {
-            if (!draw.ptinrect(point, f.r)) return;
-            const at = tagstate.origin + advance(visible_text, 0, f.charOfPoint(point));
+            if (v.header_sweep == null and !draw.ptinrect(point, f.r)) return;
+            const at = tagstate.origin + advance(visible_text, 0, selectionPoint(f, point));
             if (v.buttons & 1 != 0) {
                 if (!active) v.tag_anchor = at;
                 v.cursor = at;
@@ -3918,8 +3918,8 @@ const View = struct {
             v.fill(draw.insetrect(square, v.divider), if (w.modified()) 0x000099 else 0xeaffff);
         }
         if (hit) |point| {
-            if (!draw.ptinrect(point, rect)) return;
-            const offset = f.charOfPoint(point);
+            if (v.sweep == null and !draw.ptinrect(point, rect)) return;
+            const offset = selectionPoint(&f, point);
             const at = advance(commands, w.tag_origin, offset);
             if (v.buttons & 1 != 0) {
                 v.cursor = at;
@@ -7047,8 +7047,9 @@ const View = struct {
         if (v.sweep_press == null) return;
         const band: Band = if (s.index == 0) .row else .column;
         const i = if (s.index == 0) 0 else @min(s.index - 1, v.visible() - 1);
-        const rect = v.area(i, band, w);
-        return v.tag(i, band, w, draw.Pt(std.math.clamp(m.x, rect.min.x + v.text_gutter, rect.max.x - 1), std.math.clamp(m.y, rect.min.y, rect.max.y - 1)));
+        // xselect keeps the original frame and passes it the actual
+        // drag position, even after the pointer leaves the tag.
+        return v.tag(i, band, w, draw.Pt(m.x, m.y));
     }
     fn sweepMouse(v: *View, m: XWindow.Mouse) !void {
         const pending = &v.sweep.?;
@@ -7072,11 +7073,7 @@ const View = struct {
         }
         if (v.sweep_press == null) return;
         const i = @min(v.selected, v.visible() - 1);
-        if (s.in_tag) {
-            const rect = v.area(i, .file, w);
-            const x = @max(rect.min.x + v.text_gutter, @min(m.x, rect.max.x - 1));
-            return v.tag(i, .file, w, draw.Pt(x, std.math.clamp(m.y, rect.min.y, rect.max.y - 1)));
-        }
+        if (s.in_tag) return v.tag(i, .file, w, draw.Pt(m.x, m.y));
         var f = try v.bodyFrame(w, v.bodyArea(i, w));
         defer f.deinit();
         v.sweep.?.point = advance(w.doc.body.items, w.origin, selectionPoint(&f, draw.Pt(m.x, m.y)));
