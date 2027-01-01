@@ -615,7 +615,10 @@ pub fn composite(src: u32, dst: u32, coverage: u8, op: Op) u32 {
     };
     var result: u32 = 0;
     inline for (.{ 0, 8, 16, 24 }) |shift| {
-        result |= @as(u32, @min(255, div255(fs * ((src >> shift) & 255) + fd * ((dst >> shift) & 255)))) << shift;
+        // libmemdraw stores CALC12 in an unsigned byte. Raw images can
+        // contain components above alpha, making this narrowing visible.
+        const component = div255(fs * ((src >> shift) & 255) + fd * ((dst >> shift) & 255));
+        result |= (component & 255) << shift;
     }
     return result;
 }
@@ -781,6 +784,32 @@ test "all twelve compositing operations match libmemdraw at partial coverage" {
     const expected = [_]u32{ 0x00000000, 0x0a283a58, 0x19100825, 0x2438427c, 0x040f1620, 0x0e375078, 0x1d1e1d45, 0x2747589d, 0x170e0721, 0x21364178, 0x301d0e45, 0x3a45499d };
     for (expected, 0..) |color, i| try std.testing.expectEqual(color, composite(0x5a371b82, 0x0e375078, 136, @fromBackingInt(@intCast(i))));
 }
+test "RGB16 blends narrow raw RGBA components to bytes before repacking" {
+    const a = std.testing.allocator;
+    const r = draw.Rect(0, 0, 1, 1);
+    var rgb = try Image.init(a, r, draw.RGB16);
+    defer rgb.deinit();
+    var rgba = try Image.init(a, r, draw.RGBA32);
+    defer rgba.deinit();
+    var mask = try Image.init(a, r, draw.GREY8);
+    defer mask.deinit();
+    mask.put(draw.ZP, 185);
+
+    // Raw loadmemimage bytes can exceed alpha. Compare the C packed
+    // pixels with and without the mask in each conversion direction.
+    for ([_]?Image{ null, mask }, 0..) |stencil, i| {
+        rgb.put(draw.ZP, 0xb66d);
+        rgba.put(draw.ZP, 0x6e25dc93);
+        try memimagedraw(rgb, r, rgba, draw.ZP, stencil, draw.ZP, .SoverD);
+        try std.testing.expectEqual(([_]u32{ 0xbbe1, 0xbc9b })[i], rgb.pixel(draw.ZP));
+
+        rgb.put(draw.ZP, 0xdc93);
+        rgba.put(draw.ZP, 0x48ffb66d);
+        try memimagedraw(rgba, r, rgb, draw.ZP, stencil, draw.ZP, .DoverS);
+        try std.testing.expectEqual(([_]u32{ 0xc7530fff, 0xa43cf7d7 })[i], rgba.pixel(draw.ZP));
+    }
+}
+
 test "indexed alpha scanlines and solid tile draws match libmemdraw" {
     const a = std.testing.allocator;
     const r = draw.Rect(0, 0, 2, 1);
