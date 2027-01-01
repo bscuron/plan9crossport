@@ -928,6 +928,21 @@ void descriptors(void) {
         if(buildfont(nil,bad[i],"probe.font"))
             sysfatal("buildfont accepted invalid descriptor %d",i);
 }
+void packedfiles(void) {
+    char *path=smprint("%s.packed",getenv("P9_TEST_CURVES"));
+    int fd=create(path,OWRITE,0600);
+    free(path);
+    if(fd<0)sysfatal("packed output: %r");
+    u32int chans[]={GREY1,GREY2,GREY4};
+    for(int i=0;i<nelem(chans);i++){
+        for(int j=0;j<2;j++){
+            Image *im=allocimage(display,j ? Rect(-15,1,-11,5) : Rect(-3,-1,5,3),chans[i],0,DWhite);
+            if(!im || writeimage(fd,im,0)<0)sysfatal("packed file: %r");
+            freeimage(im);
+        }
+    }
+    close(fd);
+}
 void packedtransfer(void) {
     Image *im=allocimage(display,Rect(-8,-1,8,1),GREY1,0,DWhite);
     Rectangle r=Rect(-3,-1,6,1);
@@ -1224,6 +1239,7 @@ void defaultsubfonts(void) {
     }
 }
 void displayformats(void) {
+    packedfiles();
     packedtransfer();
     scaledmetrics();
     sharedascent();
@@ -1790,6 +1806,7 @@ check_subfont_reads env PATH="$PLAN9/bin:$PATH" P9_TEST_CURVES="$tmp/port.pixels
 diff -u "$tmp/ref" "$tmp/port"
 cmp "$tmp/ref.pixels" "$tmp/port.pixels"
 cmp "$tmp/ref.pixels.scaled" "$tmp/port.pixels.scaled"
+cmp "$tmp/ref.pixels.packed" "$tmp/port.pixels.packed"
 # Compare startup and layer operations from both clients against
 # both the original and ported servers on this same private display.
 zig test src/drawclient_test.zig -lc --test-filter 'libdraw named attachment' --test-filter 'libdraw initdraw' --test-no-exec -femit-bin="$tmp/layers"

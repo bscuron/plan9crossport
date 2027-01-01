@@ -336,6 +336,7 @@ pub fn flush(d: *Display) !void {
 // libdraw/init.c sets the command buffer size. loadimage reserves
 // 64 bytes, while unloadimage has its own smaller readback limit.
 const draw_buffer_size = 65500;
+const unload_limit = 8000;
 // A mem.Image may have row padding. Packed buffers instead preserve
 // every byte returned by the server, including pixels outside the edges.
 fn transfer(d: *Display, id: u32, r: draw.Rectangle, depth: u8, comptime upload: bool, data: anytype) !usize {
@@ -347,7 +348,7 @@ fn transfer(d: *Display, id: u32, r: draw.Rectangle, depth: u8, comptime upload:
         const needed = try std.math.mul(usize, stride, @intCast(@as(i64, r.max.y) - r.min.y));
         if (data.len < needed) return error.EndOfStream;
     }
-    const limit: usize = if (upload) draw_buffer_size - 64 else 8000;
+    const limit: usize = if (upload) draw_buffer_size - 64 else unload_limit;
     if (stride == 0 or stride > limit) return error.InvalidStride;
     const batch = limit / stride;
     var buf = Io.Writer.Allocating.init(d.a);
@@ -884,10 +885,18 @@ pub const Image = struct {
 
     pub fn writeImage(im: Image, out: *Io.Writer) !void {
         const d = im.display;
-        var pixels = try mem.Image.init(d.a, im.r, im.chan);
-        defer pixels.deinit();
-        try d.unloadImage(im.id, pixels);
-        try mem.writememimage(pixels, out);
+        const depth = draw.chantodepth(im.chan);
+        if (depth == 0) return error.InvalidChannel;
+        if (im.r.min.x >= im.r.max.x or im.r.min.y >= im.r.max.y) return error.InvalidRectangle;
+        // writeimage compresses the complete server scanlines. Loading
+        // them into a zeroed image would mask off the packed edge bits.
+        const stride = draw.bytesperline(im.r, depth);
+        if (stride > unload_limit) return error.InvalidStride;
+        const rows: usize = @intCast(@as(i64, im.r.max.y) - im.r.min.y);
+        const data = try d.a.alloc(u8, try std.math.mul(usize, stride, rows));
+        defer d.a.free(data);
+        if (try im.unloadImage(im.r, data) != data.len) return error.ShortRead;
+        try mem.writememimage(.{ .a = d.a, .r = im.r, .clipr = im.r, .chan = im.chan, .depth = depth, .stride = stride, .data = data }, out);
     }
 
     pub fn nameImage(im: Image, name: Str, publish: bool) !void {
