@@ -190,12 +190,20 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     run(nine, ["tr", "a", "A"], b"abc\n", output=b"Abc\n")
     (cwd / "dictionary").write_bytes(b"apple\nberry\ncherry\n")
     run(nine, ["look", "be", "dictionary"], output=b"berry\n")
+    run(nine, ["delatex"], b"ab\\-lower O'Neil $$hidden$$ done\n", output=b"ablower\nO'Neil\nhidden\ndone\n")
+    tuned = run(nine, ["eqn"], b".EQ\ndefine Supshift /1.2/ x sup 2\n.EN\n", output=None)
+    if b"\\v'-1.2m'" not in tuned.stdout:
+        raise RuntimeError(f"Missing eqn Supshift adjustment {tuned.stdout!r}")
+    run(nine, ["hoc", "-e", "print 3+4"], output=b"7 ")
+    (cwd / "thesaurus").write_bytes(b"*Lcaf#e1 *S1 +warm\n")
     extended = b"\xf8\x88\x80\x80\x80\xfc\x84\x80\x80\x80\x80"
     run(nine, ["tcs"], extended, output=extended)
     run(nine, ["sprog", "-v"], b"Calling\nphonogram\ncardiograms\nwrongg\n",
         output=b"+l+ing+ing\tCalling\n-ph+m\tphonogram\n-ph+m+s\tcardiograms\nwrongg\n")
     saved = env.copy()
     try:
+        env["dictpath"] = "."
+        run(nine, ["mkindex", "-d", "thesaurus"], output="0\tcafé\n".encode())
         env["flagfmt"] = "a,b x "
         run(nine, ["getflags", "-ab", "one", "two", "tail"],
             output=b"flaga=()\nflagb=()\nflaga=1\nflagb=(one two)\n*=(tail)\nstatus=''\n")
