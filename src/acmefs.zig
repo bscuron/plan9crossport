@@ -4313,12 +4313,18 @@ const View = struct {
         const body = w.doc.body.items;
         if (w.dot.start != w.dot.end) try v.clip.write(a, body[w.dot.start..w.dot.end]);
         const text = try v.clip.read(a);
-        const append_newline = if (text.len == 0) !std.mem.endsWith(u8, body, "\n") else !std.mem.endsWith(u8, text, "\n");
-        const data = if (append_newline) try std.mem.concat(a, u8, &.{ text, "\n" }) else null;
-        defer if (data) |bytes| a.free(bytes);
-        try v.paste(w, .{ .start = body.len, .end = body.len }, data orelse text);
+        try v.paste(w, .{ .start = body.len, .end = body.len }, text);
+        // sendx inserts the newline separately under paste's file mark.
+        // Event clients distinguish it from a newline in the snarf buffer.
+        if (!std.mem.endsWith(u8, w.doc.body.items, "\n")) {
+            const at = w.doc.body.items.len;
+            w.join_next = text.len != 0;
+            defer w.join_next = false;
+            try w.replaceFrom(v.host, .{ .start = at, .end = at }, "\n", v.host.event_origin);
+        }
         const end = w.doc.body.items.len;
         w.dot = .{ .start = end, .end = end };
+        w.last_input = end;
         try v.reveal(w);
     }
     fn execute(v: *View, w: *Window, cmd: Str) anyerror!void {
@@ -5342,7 +5348,8 @@ const View = struct {
         v.warp = draw.Pt(@min(body.max.x - 1, point.x + 4), @min(body.max.y - 1, point.y + @max(0, f.font.height - 4)));
     }
     // edit.c and look.c both reserve space for two copies in RBUFSIZE.
-    const max_argument_runes = (32 * 1024 + 24) / @sizeOf(u32) / 2;
+    const buffer_runes = (32 * 1024 + 24) / @sizeOf(u32);
+    const max_argument_runes = buffer_runes / 2;
     fn editTooLong(v: *View, script: Str) !bool {
         if (script.len <= max_argument_runes or runes(script) <= max_argument_runes) return false;
         try v.host.warn("string too long\n", .{});
@@ -6136,7 +6143,17 @@ const View = struct {
         try w.typedReplace(v.host, where, data, extend);
     }
     fn paste(v: *View, w: *Window, where: Range, data: Str) !void {
-        try w.replace(v.host, where, data);
+        // exec.c paste publishes one textinsert per RBUFSIZE runes.
+        // Keep all chunks in the same Undo sequence.
+        var start: usize = 0;
+        defer w.join_next = false;
+        while (start < data.len) {
+            const end = if (data.len - start <= buffer_runes) data.len else advance(data, start, buffer_runes);
+            const at = where.start + start;
+            w.join_next = start != 0;
+            try w.replaceFrom(v.host, if (start == 0) where else .{ .start = at, .end = at }, data[start..end], v.host.event_origin);
+            start = end;
+        }
     }
     // Acme's textbacknl bounds a long physical line at 128 runes.
     fn backLines(text: Str, from: usize, count: usize) usize {
@@ -11197,6 +11214,38 @@ test "Acme restores a Zerox as a second view of a single unsaved document" {
     try t.expectEqualStrings(peer.tag.items, second.tag.items);
     try second.replace(&restored, second.dot, "new");
     try t.expectEqualStrings("αnew", first.doc.body.items);
+}
+
+test "Acme Send publishes paste blocks and an added newline under one Undo mark" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, 800, 400), draw.XRGB32) };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    const pairs: [8200][2]u8 = @splat("λ".*);
+    const text = std.mem.asBytes(&pairs);
+    try w.doc.body.appendSlice(a, "Send Undo Redo\n" ++ text ++ "\n");
+    const initial = w.doc.body.items.len;
+    h.event_origin = 'M';
+    w.readers = 1;
+    w.dot = .{ .start = 15, .end = 15 + text.len };
+    try v.execute(w, "Send");
+    try t.expectEqualStrings("MI8216 16414 0 0 \nMI16414 16416 0 2 λλ\nMI16416 16417 0 1 \n\n", w.events.items);
+    try t.expectEqualStrings(text ++ "\n", w.doc.body.items[initial..]);
+    try t.expectEqual(w.doc.body.items.len, w.last_input);
+    try t.expectEqual(Range{ .start = w.last_input, .end = w.last_input }, w.dot);
+    try w.history(&h, false);
+    try t.expectEqual(initial, w.doc.body.items.len);
+    w.events.clearRetainingCapacity();
+    w.dot = .{ .start = initial - "λλ\n".len, .end = initial };
+    try v.execute(w, "Send");
+    try t.expectEqualStrings("MI8216 8219 0 3 λλ\n\n", w.events.items);
 }
 
 test "Acme Tab, Indent, ID and Send act on the selected document and view" {
