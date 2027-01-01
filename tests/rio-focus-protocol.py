@@ -25,6 +25,7 @@ int main(void) {
                     XInternAtom(d,"_9WM_LOSE_FOCUS",False)};
     for (int i = 0; i < 3; i++) {
         w[i] = XCreateSimpleWindow(d,root,100+350*i,180,300,230,1,0,0xeeeeee);
+        XStoreName(d,w[i],"client: title");
         XSelectInput(d,w[i],masks[i]);
         XSetWMProtocols(d,w[i],proto,2);
         XMapWindow(d,w[i]);
@@ -38,11 +39,12 @@ int main(void) {
         if (line[0] == 'm') XMapWindow(d,w[1]);
         if (line[0] == 'r') XDeleteProperty(d,w[1],protocols);
         if (line[0] == 'w') XWithdrawWindow(d,w[1],DefaultScreen(d));
-        if (line[0] == '8' || line[0] == '1') {
+        if (line[0] == 'n') XSetIconName(d,w[1],"new: icon");
+        if (line[0] == 'a' || line[0] == '8' || line[0] == '1') {
             XEvent e = {0};
             e.xclient.type = ClientMessage;
             e.xclient.window = w[1];
-            e.xclient.message_type = change;
+            e.xclient.message_type = line[0] == 'a' ? XInternAtom(d,"_NET_ACTIVE_WINDOW",False) : change;
             e.xclient.format = line[0] == '8' ? 8 : 32;
             e.xclient.data.l[0] = line[0] == '8' ? IconicState : NormalState;
             XSendEvent(d,root,False,SubstructureRedirectMask|SubstructureNotifyMask,&e);
@@ -105,6 +107,8 @@ with fixture["private_display"](Path(os.environ["PLAN9"])) as (s, env, cwd):
         messages = []
         if cmd in "ABC":
             s.click(1, 150 + "ABC".index(cmd) * 350, 220)
+        elif cmd in "45":
+            s.click(int(cmd), 50, 110)
         elif cmd != "start":
             messages.extend(query(cmd).split()[1:])
             time.sleep(.3)
@@ -119,7 +123,7 @@ with fixture["private_display"](Path(os.environ["PLAN9"])) as (s, env, cwd):
         window = read()
         log = cwd / "manager.log"
         with log.open("w") as f:
-            rio = sp.Popen([str(Path(sys.argv[1]).resolve())], env=env, cwd=cwd, stderr=f)
+            rio = sp.Popen([str(Path(sys.argv[1]).resolve()), "-virtuals", "2"], env=env, cwd=cwd, stderr=f)
         time.sleep(.8)
         # Each state records focus, B's map_state and rio state, then
         # B's client origin. Only A and B match sendcmessage's event mask.
@@ -142,6 +146,54 @@ with fixture["private_display"](Path(os.environ["PLAN9"])) as (s, env, cwd):
         check("r", "A00/450/180")
         check("m", "A21/449/179")
         check("B", "B21/449/179 A- B+")
+        # A desktop switch makes B iconic but leaves it out of the
+        # hidden menu. A plain MapRequest cannot move it to desktop 2.
+        check("5", "-03/449/179 B-")
+        check("n", "-03/449/179")
+        check("m", "-03/449/179")
+        check("4", "B21/449/179 B+")
+        expected = f"rio: unhidec: not hidden: new({window})"
+        assert expected in log.read_text().splitlines(), log.read_text()
+        # Explicitly hiding B does let MapRequest move it to desktop 2.
+        check("h", "-03/449/179 B-")
+        check("5", "-03/449/179")
+        check("m", "B21/449/179 B+")
+        check("4", "-03/449/179 B-")
+        check("5", "B21/449/179 B+")
+        # B remaps immediately but keeps its desktop across withdrawal.
+        check("w", "-00/450/180 B-")
+        check("4", "-00/450/180")
+        check("m", "-21/449/179")
+        check("5", "-21/449/179")
+        check("4", "-03/449/179")
+        check("5", "-21/449/179")
+        # Withdrawing a menu entry transfers it to the current desktop.
+        check("B", "B21/449/179 B+")
+        check("h", "-03/449/179 B-")
+        check("4", "-03/449/179")
+        check("w", "-00/450/180")
+        check("5", "-00/450/180")
+        check("m", "-21/449/179")
+        check("4", "-21/449/179")
+        check("5", "-03/449/179")
+        if "--ewmh" in sys.argv:
+            # The port also offers explicit activation for winwatch.
+            check("a", "B21/449/179 B+")
+            check("4", "-03/449/179 B-")
+        else:
+            check("4", "-21/449/179")
+            # Reverting after a hide sends two losses. A desktop
+            # switch between active clients sends just one.
+            check("A", "A21/449/179 A+")
+            check("B", "B21/449/179 A- B+")
+            check("h", "A03/449/179 B- B- A+")
+            check("5", "-03/449/179 A-")
+            check("m", "B21/449/179 B+")
+            check("4", "A03/449/179 B- A+")
+            check("5", "B21/449/179 A- B+")
+            check("4", "A03/449/179 B- A+")
+            check("w", "A00/450/180")
+            assert log.read_text().splitlines().count(expected) == 2, log.read_text()
         for fmt, data in [(32, 1), (8, 3)]:
             expected = f"rio: WM_CHANGE_STATE: format {fmt} data {data} w {window}"
             assert expected in log.read_text().splitlines(), log.read_text()

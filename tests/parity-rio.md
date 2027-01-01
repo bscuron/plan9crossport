@@ -57,6 +57,14 @@ reference was plan9port at `5eb5c9fa`.
   and uses the reference's one-pixel inset adjustment. The probe also
   checks invalid WM_CHANGE_STATE requests and numeric _NET_WM_STATE
   values. Zig retains WM_STATE and preserves existing EWMH atom lists.
+* RIO-17, 22 and 28. Run `python3 tests/rio-focus-protocol.py /path/to/rio`
+  on both managers. The reference refuses an XMapWindow request from
+  an iconic client on another desktop unless the user explicitly hid
+  the client. Zig used to move it to the current desktop and focus it.
+  The probe checks the diagnostic after a label change, a withdrawn
+  client's desktop on remap, and focus messages when switching between
+  desktops. Add `--ewmh` after the port's path to verify that winwatch
+  can still bring a client to the current desktop with _NET_ACTIVE_WINDOW.
 * RIO-W1. The Windows controller moves a client and restarts the manager.
   Wine originally reported a 630×790 tiled client in place of the
   202×132 moved rectangle. The controller now checks the entire moved
