@@ -931,3 +931,78 @@ x abcdefghijklmnop end
 ROFF
 compare nroff
 compare troff
+# .sv and .os do not break filled lines. The default is one device
+# unit. Successful releases clear the accumulated amount.
+cat >"$tmp/in" <<'ROFF'
+.pl 8v
+one
+.sv 2v
+.sv
+.os
+next=\n(.d
+.br
+end
+.br
+ROFF
+compare nroff
+compare troff
+# Before the first page, nl is -1 and no page header has been issued.
+cat >"$tmp/in" <<'ROFF'
+.pl 8v
+.sv 2v
+next=\n(.d
+.br
+end
+.br
+ROFF
+compare nroff
+compare troff
+# Space that does not fit accumulates until .os can release it,
+# including an exact fit on the next page.
+cat >"$tmp/in" <<'ROFF'
+.pl 8v
+.nf
+top
+middle
+.sv 7v
+.sv 1v
+.bp
+.os
+.os
+end=\n(.d
+ROFF
+compare nroff
+compare troff
+# A trap can release saved space and complete the page ejection.
+cat >"$tmp/in" <<'ROFF'
+.pl 12v
+.de YY
+.os
+hit
+.br
+..
+.wh 4v YY
+.nf
+top
+.sv 8v
+.bp
+.os
+end=\n(.d
+ROFF
+compare nroff
+compare troff
+# Diversions preserve the basic unit in their height and on replay.
+cat >"$tmp/in" <<'ROFF'
+.pl 8v
+.nf
+.di XX
+top
+.sv
+next=\n(.d
+.di
+dn=\n(dn
+.XX
+end=\n(.d
+ROFF
+compare nroff
+compare troff
