@@ -147,12 +147,12 @@ const Viewer = struct {
 const Part = struct {
     id: Str,
     path: Str,
-    viewer: ?*Viewer,
+    reader: *Reader,
 
     fn child(parent: Part, a: Alloc, i: usize) !Part {
         return .{
             .id = try std.fmt.allocPrint(a, "{s}.{d}", .{ parent.id, i }),
-            .viewer = parent.viewer,
+            .reader = parent.reader,
             .path = try std.fmt.allocPrint(a, "{s}/{d}", .{ parent.path, i }),
         };
     }
@@ -213,13 +213,13 @@ const Part = struct {
             }
             return;
         } else if (!std.mem.startsWith(u8, m.mime, "multipart/")) {
-            if (part.viewer) |v| {
+            if (part.reader.viewer) |v| {
                 if (try v.show(a, m, part.path))
                     return out.print("\n!--- using plumber to display message of type {s}\n", .{m.mime});
             }
             return out.print("\n!--- cannot display messages of type {s}\n", .{m.mime});
         }
-        try summary(a, out, part.id, m, false, false);
+        try summary(part.reader, out, part.id, m);
         try out.writeByte('\n');
     }
 };
@@ -358,21 +358,96 @@ const Save = struct {
     }
 };
 
-fn summary(a: Alloc, out: *Io.Writer, label: Str, m: *const Message, stored: bool, deleted: bool) !void {
-    var words = std.mem.tokenizeAny(u8, m.unixheader, " \t\n\r");
-    _ = words.next();
-    const fallback = words.next() orelse "";
-    const addresses = try mailbox.addresses(a, m.field("from"), ", ");
-    defer a.free(addresses);
-    const from = if (addresses.len == 0) fallback else addresses;
-    if (from.len == 0) return out.print("{s:<3}    {s} {d:>6}  {s}", .{ label, m.mime, m.raw.len - m.unixheader.len, m.filename });
-    const date = if (m.unixheader.len == 0) m.field("date") else std.mem.trim(u8, words.rest(), " \t\r\n");
-    // The same elided subject appears in h and in summary searches.
-    const subject = std.mem.trimStart(u8, m.field("subject"), " ");
-    var end = @min(subject.len, 50);
-    while (end != 0 and end < subject.len and subject[end] & 0xc0 == 0x80) end -= 1;
-    try out.print("{s:<3} {c}{c}{c} {d:>6}  {s} {s} {s}", .{ label, if (m.parts.items.len > 0) @as(u8, 'H') else ' ', if (deleted) @as(u8, 'd') else ' ', if (stored) @as(u8, 's') else ' ', m.raw.len - m.unixheader.len, date, from, subject[0..end] });
+const Sender = struct {
+    from: Str,
+    date: Str,
+
+    fn read(a: Alloc, m: *const Message) !Sender {
+        var words = std.mem.tokenizeAny(u8, m.unixheader, " \t\n\r");
+        _ = words.next();
+        const fallback = words.next() orelse "";
+        const addresses = try mailbox.addresses(a, m.field("from"), " ");
+        return .{
+            .from = if (addresses.len == 0) fallback else addresses,
+            .date = if (m.unixheader.len == 0) m.field("date") else std.mem.trim(u8, words.rest(), " \t\r\n"),
+        };
+    }
+};
+
+fn dateField(io: Io, zone: ?Str, now: i64, date: Str, buf: *[96]u8) !Str {
+    const calendar = @import("calendar.zig");
+    var it = std.mem.tokenizeAny(u8, date[0..@min(63, date.len)], " \t\r\n");
+    var f: [6]Str = undefined;
+    for (&f) |*field| field.* = it.next() orelse return utf8Prefix(date, 10);
+    const rfc = std.mem.findScalar(u8, f[0], ',') != null and std.mem.findScalar(u8, f[4], ':') != null;
+    if (!rfc and std.mem.findScalar(u8, f[3], ':') == null) {
+        const local = calendar.localtime(io, zone, now);
+        return std.fmt.bufPrint(buf, "{d:>2}/{d:0>2} ", .{ @abs(local.mon), @abs(local.mday) });
+    }
+    const month = f[if (rfc) 2 else 1];
+    var tm = calendar.Tm{
+        .mon = 1,
+        .mday = std.fmt.parseInt(i32, f[if (rfc) 1 else 2], 10) catch 0,
+        .year = @as(i64, std.fmt.parseInt(i32, f[if (rfc) 3 else 5], 10) catch 0) - 1900,
+        .zone = @splat(0),
+    };
+    // cracktime deliberately feeds its one-based month to tm2sec.
+    for (calendar.months, 1..) |name, index| {
+        if (std.ascii.eqlIgnoreCase(month, name[0..3])) {
+            tm.mon = @intCast(index);
+            break;
+        }
+    }
+    const then = try calendar.tm2sec(io, zone, tm);
+    if (now - then >= 365 * 86400 / 2)
+        return std.fmt.bufPrint(buf, "{d:>2}/{d:0>2}  {d:>4}", .{ @abs(tm.mon), @abs(tm.mday), @abs(tm.year + 1900) });
+    const time = f[if (rfc) 4 else 3];
+    const minutes = std.mem.findScalar(u8, time, ':').? + 1;
+    const end = std.mem.findScalarPos(u8, time, minutes, ':') orelse time.len;
+    return std.fmt.bufPrint(buf, "{d:>2}/{d:0>2} {s}", .{ @abs(tm.mon), @abs(tm.mday), time[0..end] });
 }
+
+fn utf8Prefix(text: Str, limit: usize) Str {
+    var end = @min(text.len, limit);
+    while (end != 0 and end < text.len and text[end] & 0xc0 == 0x80) end -= 1;
+    return text[0..end];
+}
+
+fn summary(r: *Reader, out: *Io.Writer, label: Str, m: *const Message) !void {
+    const sender = try Sender.read(r.a, m);
+    const size = m.raw.len - m.unixheader.len;
+    var buf = Io.Writer.Allocating.init(r.a);
+    defer buf.deinit();
+    const line = &buf.writer;
+    if (sender.from.len == 0) {
+        try line.print("{s:<3}    {s} {d:>6}  {s}", .{ label, m.mime, size, m.filename });
+    } else {
+        var date_buf: [96]u8 = undefined;
+        const zone = if (r.save) |s| s.env.get("timezone") else null;
+        const date = try dateField(r.io, zone, Io.Timestamp.now(r.io, .real).toSeconds(), sender.date, &date_buf);
+        try line.print("{s:<3} {c}{c}{c} {d:>6}  {s:>11} {s}", .{
+            label,                                                    if (m.parts.items.len > 0) @as(u8, 'H') else ' ',
+            if (r.deleted.contains(m.raw.ptr)) @as(u8, 'd') else ' ', if (r.stored.contains(m)) @as(u8, 's') else ' ',
+            size,                                                     utf8Prefix(date, 11),
+            sender.from,
+        });
+        if (m.field("subject").len != 0) {
+            if (r.longest_from == 0) {
+                r.longest_from = 12;
+                for (r.messages) |*msg| {
+                    const addr = try Sender.read(r.a, msg);
+                    r.longest_from = @max(r.longest_from, addr.from.len);
+                }
+            }
+            const width = std.unicode.utf8CountCodepoints(sender.from) catch sender.from.len;
+            try line.splatByteAll(' ', (@min(r.longest_from, 255) -| width) + 1);
+            try line.writeAll(utf8Prefix(std.mem.trimStart(u8, m.field("subject"), " "), 50));
+        }
+    }
+    // Both hcmd and summary searches use a 256-byte C buffer.
+    try out.writeAll(utf8Prefix(buf.written(), 255));
+}
+
 fn displayable(m: *const Message) bool {
     return std.mem.startsWith(u8, m.mime, "text/") or eq(m.mime, "text") or eq(m.mime, "message/delivery-status");
 }
@@ -459,6 +534,7 @@ const Reader = struct {
     natural: bool = false,
     grown: []Message = &.{},
     singleton: bool = false,
+    longest_from: usize = 0,
     // Raw bytes stay in the reader arena when root records move on refresh.
     deleted: std.AutoHashMapUnmanaged([*]const u8, void) = .empty,
     box: Str = "mbox",
@@ -490,7 +566,7 @@ const Reader = struct {
             defer line.deinit();
             const label = try loc.label(r.a);
             defer r.a.free(label);
-            try summary(r.a, &line.writer, label, m, r.stored.contains(m), r.deleted.contains(m.raw.ptr));
+            try summary(r, &line.writer, label, m);
             return try search.re.find(line.written(), 0) != null;
         }
     };
@@ -576,7 +652,7 @@ const Reader = struct {
             for (loc.parents[1..loc.depth]) |parent| try path.writer.print("/{d}", .{parent});
             try path.writer.print("/{d}", .{loc.id});
         }
-        const part = Part{ .id = label, .path = path.written(), .viewer = r.viewer };
+        const part = Part{ .id = label, .path = path.written(), .reader = r };
         try part.display(r.a, &loc.items[loc.id - 1], r.out, finish_line);
     }
 
@@ -612,6 +688,7 @@ const Reader = struct {
             if (!std.mem.startsWith(u8, data, "From ")) return error.MailboxChanged;
             break :blk try mailbox.mbox(save.permanent, try save.permanent.dupe(u8, data));
         };
+        r.longest_from = 0;
         if (added.len == 0) return;
         if (r.reverse) std.mem.reverse(Message, added);
         const shift = if (r.reverse) added.len else 0;
@@ -718,7 +795,7 @@ const Reader = struct {
         const last = @min(loc.items.len, loc.id +| 9);
         while (loc.id <= last) : (loc.id += 1) {
             const m = &loc.items[loc.id - 1];
-            try summary(r.a, r.out, try loc.label(r.a), m, r.stored.contains(m), r.deleted.contains(m.raw.ptr));
+            try summary(r, r.out, try loc.label(r.a), m);
             try r.out.writeByte('\n');
             r.cur = loc;
         }
@@ -833,7 +910,7 @@ const Reader = struct {
                     r.cur = .{ .items = r.messages, .id = root_id, .natural = loc.natural };
                 },
                 'h' => {
-                    try summary(r.a, r.out, label, m, r.stored.contains(m), r.deleted.contains(m.raw.ptr));
+                    try summary(r, r.out, label, m);
                     try r.out.writeByte('\n');
                 },
                 'p' => try r.print(&loc, label, true),
@@ -1044,6 +1121,39 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
     var stdin = Io.File.stdin().readerStreaming(io, &buf);
     try reader.interact(gpa, &stdin.interface);
     return 0;
+}
+
+test "nedmail summary dates use RFC and Unix fields with the original half-year threshold" {
+    const t = std.testing;
+    var buf: [96]u8 = undefined;
+    const now = 1_700_000_000;
+    try t.expectEqualStrings(" 6/01 11:22", try dateField(t.io, null, now, "Sun, 1 Jun 2035 11:22:33 -0500", &buf));
+    try t.expectEqualStrings(" 1/02  2001", try dateField(t.io, null, now, "Mon Jan 2 03:04:05 PST 2001", &buf));
+    try t.expectEqualStrings("12/25 16:30", try dateField(t.io, null, now, "Fri Dec 25 16:30:08 UTC 2031", &buf));
+    try t.expectEqualStrings("Wed Jan 2 ", try dateField(t.io, null, now, "Wed Jan 2 11:22:33 2003", &buf));
+    // January is passed as month one (February) for the age calculation.
+    const threshold = 31 * 86400 + 365 * 86400 / 2;
+    try t.expectEqualStrings(" 1/01 03:04", try dateField(t.io, "/missing-zone", threshold - 1, "Thu Jan 1 03:04:05 GMT 1970", &buf));
+    try t.expectEqualStrings(" 1/01  1970", try dateField(t.io, "/missing-zone", threshold, "Thu Jan 1 03:04:05 GMT 1970", &buf));
+}
+
+test "nedmail h aligns sender columns and searches the displayed date and subject" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const messages = try mailbox.mbox(a, "From alice Mon Jan 2 03:04:05 PST 2001\nSubject: hello\n\nbody\n" ++
+        "From someone@example.com Wed Jan 2 11:22:33 2003\nSubject: text\n\nbody\n" ++
+        "From Élodie Mon, 9 JAN 2006 08:03 -0700\nSubject: test\n\nbody\n" ++
+        "From alice Thu, 7 Sep 2017 23:59 +0500\nSubject: \n\nbody\n");
+    var out = Io.Writer.Allocating.init(a);
+    var reader = Reader{ .io = t.io, .messages = messages, .cur = .{ .items = messages }, .out = &out.writer, .a = a };
+    try t.expect(try reader.command(",h"));
+    try t.expect(try reader.command("g/2001 alice +hello$/="));
+    try t.expectEqualStrings("1           21   1/02  2001 alice               hello\n" ++
+        "2           20   Wed Jan 2  someone@example.com text\n" ++
+        "3           20   1/09  2006 Élodie              test\n" ++
+        "4           16   9/07  2017 alice\n1\n", out.written());
 }
 
 test "nedmail incorporation retains selected and stored letters through repeated prepends" {
