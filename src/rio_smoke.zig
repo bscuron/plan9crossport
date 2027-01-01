@@ -625,7 +625,12 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8) !void {
     var env = try init.environ_map.clone(a);
     defer env.deinit();
     try env.put("PLAN9_RIO_TEST_CLIENT_PID", try std.fmt.allocPrint(a, "{d}", .{pid}));
-    var rio = try std.process.spawn(init.io, .{ .environ_map = &env, .argv = &.{rio_exe} });
+    // Use our bounded framebuffer fixture as a terminal. New recognizes
+    // the term suffix and waits for a sweep before starting this command.
+    const name = try std.fmt.allocPrint(a, "rio-new-{d}-term", .{pid});
+    const title = try std.unicode.wtf8ToWtf16LeAllocZ(a, name);
+    const command = try std.fmt.allocPrint(a, "\"{s}\" --child {s}", .{ path, name });
+    var rio = try std.process.spawn(init.io, .{ .environ_map = &env, .argv = &.{ rio_exe, "-term", command } });
     defer {
         _ = TerminateProcess(rio.id.?, 0);
         _ = rio.wait(init.io) catch {};
@@ -640,6 +645,31 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8) !void {
     try expectFocus(top[1], "inactive Reshape target");
     var before: [2]Rect = undefined;
     for (top, 0..) |h, i| if (GetWindowRect(h, &before[i]) == 0) return error.LostClient;
+
+    // New goes directly from the menu to a sweep. Like grab.c:sweep,
+    // consume a different button at the first corner and cancel.
+    defer cleanup(title);
+    try beginPick(manager_pid, host, top[1], buttons[0], 0);
+    mouse_event(0x20, 0, 0, 0, 0);
+    mouse_event(0x40, 0, 0, 0, 0);
+    Sleep(200);
+    if (GetPropW(top[1], leaked_button) != null) return error.NewCancelReachedControl;
+    if (FindWindowExW(null, null, client_class, title) != null) return error.NewNotCancelled;
+    try beginPick(manager_pid, host, top[1], buttons[0], 0);
+    {
+        mouse_event(8, 0, 0, 0, 0);
+        defer mouse_event(16, 0, 0, 0, 0);
+        Sleep(100);
+        if (SetCursorPos(920, 180) == 0) return error.CursorMove;
+        Sleep(150);
+    }
+    const terminal = try waitForClient(title, null);
+    try expectFrames(manager_pid, 12);
+    try expectBox(terminal, .{ .left = 224, .top = 184, .right = 916, .bottom = 346 });
+    if (GetPropW(top[1], leaked_button) != null) return error.NewSweepReachedControl;
+    cleanup(title);
+    try expectFrames(manager_pid, 8);
+    std.debug.print("New cancellation and sweep over foreign controls passed\n", .{});
 
     // selectwin, sweep and sweepdrag all cancel on a different button.
     // Wheel events are button pairs on X. Neither they nor the remainder
