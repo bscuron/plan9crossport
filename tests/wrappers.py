@@ -213,6 +213,13 @@ with tempfile.TemporaryDirectory() as home:
     data = "".join(f".EQ\n{x}\n.EN\n" for x in macros).encode()
     compare("eqn", data=data)
     compare("eqn", "-Tutf", "-fB", data=data)
+    # A bare -d traces the scanner and layout. A separate -dxy still
+    # selects inline delimiters, including when debugging is enabled.
+    for expressions in (accents, limits, piles, scripts, integrals, sizes, displays, macros):
+        compare("eqn", "-d", data="".join(f".EQ\n{x}\n.EN\n" for x in expressions).encode())
+    compare("eqn", "-d", "-Tutf", "-s12", data=data)
+    compare("eqn", "-d", "-d$$", data=b'inline $x + "test" ~ ^ y$ and $sum to n$.\n')
+    compare("eqn", "-d", data=b".EQ\ndefine a /$1 + 2/ define b /a($1)/ b(x)\n.EN\n")
     accents = "vec dyad hat tilde dot dotdot utilde".split()
     operators = "sum union inter prod int".split()
     tuning = [f"ifdef {name}_def !x!" for name in accents + operators]
@@ -247,6 +254,7 @@ with tempfile.TemporaryDirectory() as home:
     (root / "expressions.eq").write_text(
         '.EQ\ninclude nested.eq\nfrac(fun,b)\n.EN\n.EQ\nfrac(c,d)\n.EN\n')
     compare("eqn", "expressions.eq")
+    compare("eqn", "-d", "expressions.eq")
     for expression in ('include "eqdefs" frac(a,b)', 'include term.eq', 'a + include term.eq',
                        'include term.eq + y', 'include size.eq', 'define F !include "term.eq"! F'):
         compare("eqn", data=f".EQ\n{expression}\n.EN\n".encode())
@@ -277,6 +285,8 @@ with tempfile.TemporaryDirectory() as home:
     ):
         (root / "fragment.eq").write_text(fragment)
         compare("eqn", data=f".EQ\ninclude fragment.eq\n{continuation}\n.EN\n".encode())
+    (root / "fragment.eq").write_text('include "ter')
+    compare("eqn", "-d", data=b'.EQ\ninclude fragment.eq\nm.eq"\n.EN\n')
     (root / "fragment.eq").write_text("delim $")
     compare("eqn", data=b".EQ\ninclude fragment.eq\n$\n.EN\n$x$\n")
     (root / "fragment.eq").write_text("abc")
