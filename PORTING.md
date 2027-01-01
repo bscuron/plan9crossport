@@ -55,7 +55,9 @@ short transfers, failed descriptors, append behavior and renamed executables
 on each applicable host. Compare with the pinned tree using tests/compare.sh,
 tests/byte-tools.py, tests/echo.py and tests/tee.py. Native BSD CI and reference
 comparisons in CI remain open. Windows needs real console, code page, device
-name and overlapped handle checks. Verify rc echo behavior separately.
+name and overlapped handle checks. Bare NUL and NUL with an extension map
+to the Windows null device for cat, wc and tee. Other DOS device names and
+paths with directory components need separate review.
 
 Unknown executable names fail without executing the first operand. A renamed
 hard link to the shared binary cannot identify its original command. Two
@@ -246,7 +248,7 @@ the reference's fixed buffer.
 | `src/cmd/primes.c` | 1 | Partial (next prime and inclusive ranges, OpenBSD differential tests. Native target validation pending) |
 | `src/cmd/proof` | 7 | Partial (letter pages on stdout or in X11, AppKit and Win32, Times fonts, drawing primitives, magnification, offsets and split views. Custom bitmap fonts, special character maps and fallback names via -F and -M. Live page selection, magnification, offsets, split panels, resizing and pan menu. Streams completed sheets to stdout. Accepts -t with disabled timer like the pinned X11 implementation. Interactive input updates as complete lines arrive and keeps the stream history in memory for previous-page navigation) |
 | `src/cmd/ramfs.c` | 1 | Partial (Compared stdio EOF and malformed frame diagnostics, including -p. -D request and reply tracing, wstat decoding, shared service publication, in-place walks on open fids, continuation after invalid request bodies, stdio and foreground namespace service, parent permissions, remove-on-close timestamps, unused fid cleanup and -p process control attempts. Unsupported hosts warn and continue without protection. Unix -m is accepted and ignored. Native mounts pending) |
-| `src/cmd/rc` | 29 | Partial (batch and interactive prompts, login profiles, multiline if not in Acme helpers, switch and nested case matching, explicit path and PATH search, cdpath, builtin dispatch, function removal and whatis for variables, functions, implemented builtins and path commands, rune-aware patterns and filename expansion. Background lists with &, $apid and wait. Job control, signal traps and full startup behavior pending) |
+| `src/cmd/rc` | 29 | Partial (batch and interactive prompts, login profiles, multiline if not in Acme helpers, switch and nested case matching, explicit path and PATH search, cdpath, builtin dispatch, function removal and whatis for variables, functions, implemented builtins and path commands, rune-aware patterns and filename expansion. External echo, standard descriptor duplication and closure, background lists with &, $apid and wait. Higher descriptors, malformed redirect diagnostics, job control, signal traps and full startup behavior pending) |
 | `src/cmd/read.c` | 1 | Partial (lib9 signed line counts including decrement wrap, shared operands, EOF and malformed path diagnostics compared on OpenBSD. Live pipes verify long unfinished lines and preserved input via /dev/stdin. Short writes compared and incomplete reads tested) |
 | `src/cmd/readcons.c` | 1 | Partial (terminal prompting and editing, Windows native validation pending) |
 | `src/cmd/resample.c` | 1 | Partial (Kaiser filtering and conversion compared on all 11 supported channels, including nonzero origins. The C code leaves packed padding and XRGB32 blue undefined. The port zeros padding and filters blue like red and green. Unsupported channels, numeric prefixes and common header diagnostics tested. Raw truncation, whole-scanline chunk counts, short compressed reads, invalid block row limits and byte counts compared with C. Native target validation pending) |
