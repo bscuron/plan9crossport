@@ -10,7 +10,8 @@ const Alloc = std.mem.Allocator;
 /// Redraw only the supplied logical rectangle in layer.image. The screen
 /// composites it after the call. The callback must not change the layer list.
 pub const Refresh = struct {
-    call: *const fn (*Layer, R, ?*anyopaque) void,
+    // A null callback leaves the existing screen pixels for the client to redraw.
+    call: ?*const fn (*Layer, R, ?*anyopaque) void = null,
     context: ?*anyopaque = null,
 };
 
@@ -48,7 +49,13 @@ pub const Screen = struct {
         errdefer s.a.destroy(l);
         l.* = .{ .image = try Image.init(s.a, r, s.image.chan), .screenr = r };
         errdefer l.image.deinit();
-        l.image.fill(color);
+        if (color == 0xffffff00) { // DNofill
+            var visible = r;
+            if (draw.rectclip(&visible, s.image.r) and draw.rectclip(&visible, s.image.clipr)) {
+                s.expose(visible);
+                copy(l.image, visible, s.image, visible.min);
+            }
+        } else l.image.fill(color);
         try s.layers.append(s.a, l);
         s.expose(r);
         return l;
@@ -61,7 +68,7 @@ pub const Screen = struct {
         if (s.index(l) == null) return;
         if (refresh == null) {
             if (l.refresh) |old| {
-                old.call(l, l.image.r, old.context);
+                if (old.call) |redraw| redraw(l, l.image.r, old.context);
                 s.expose(l.screenr);
             }
         }
@@ -94,7 +101,12 @@ pub const Screen = struct {
                     x = skip;
                     continue;
                 }
-                refresh.call(l, draw.rectsubpt(draw.Rect(x, y, right, bottom), l.delta()), refresh.context);
+                const logical = draw.rectsubpt(draw.Rect(x, y, right, bottom), l.delta());
+                if (refresh.call) |redraw| {
+                    redraw(l, logical, refresh.context);
+                } else {
+                    copy(l.image, logical, s.image, draw.Pt(x, y));
+                }
                 x = right;
             }
             y = bottom;
@@ -111,9 +123,20 @@ pub const Screen = struct {
             s.refreshVisible(layer, area, s.layers.items[i + 1 ..]);
         }
     }
+    // Drawing to a layer can be batched until a flush. Make the current
+    // visible pixels available before a no-backup layer is uncovered.
+    fn beforeUncover(s: *Screen, area: R) void {
+        for (s.layers.items) |l| {
+            if (l.refresh != null and l.refresh.?.call == null and draw.rectXrect(l.screenr, area)) {
+                s.expose(area);
+                break;
+            }
+        }
+    }
     pub fn delete(s: *Screen, layer: *Layer) void {
         const i = s.index(layer) orelse return;
         const r = layer.screenr;
+        s.beforeUncover(r);
         _ = s.layers.orderedRemove(i);
         layer.image.deinit();
         s.a.destroy(layer);
@@ -122,6 +145,7 @@ pub const Screen = struct {
     }
     fn restack(s: *Screen, l: *Layer, front: bool) void {
         const i = s.index(l) orelse return;
+        s.beforeUncover(l.screenr);
         if (front and l.refresh != null) {
             // Only the topmost previously obscuring layer contributes each pixel.
             for (s.layers.items[i + 1 ..], i + 1..) |other, j| {
@@ -154,6 +178,7 @@ pub const Screen = struct {
         else
             null;
         s.restack(l, true);
+        s.beforeUncover(old);
         if (replacement) |*moved| {
             moved.clipr = draw.rectaddpt(l.image.clipr, draw.subpt(logical, l.image.r.min));
             // Changing the logical origin can change sub-byte row alignment.
@@ -298,4 +323,28 @@ test "refresh callbacks receive disjoint exposed regions in logical coordinates"
     try std.testing.expectEqual(73, image.pixel(draw.ZP));
     screen.exposeLayer(lower, image.r);
     try std.testing.expectEqual(74, paint.pixels);
+}
+
+test "unbacked windows keep exposed pixels until redrawn at their logical origin" {
+    const a = std.testing.allocator;
+    var image = try Image.init(a, draw.Rect(0, 0, 8, 8), draw.GREY8);
+    defer image.deinit();
+    var screen = try Screen.init(a, image);
+    defer screen.deinit();
+    const lower = try screen.create(image.r, 0xffffffff);
+    screen.setRefresh(lower, .{});
+    _ = try screen.origin(lower, draw.Pt(-3, -4), draw.ZP);
+    const upper = try screen.create(draw.Rect(1, 1, 5, 5), 0x000000ff);
+    const p = draw.Pt(2, 3);
+    upper.image.put(p, 51);
+    lower.image.put(draw.Pt(-1, -1), 17);
+    screen.delete(upper);
+    try std.testing.expectEqual(51, image.pixel(p));
+    try std.testing.expectEqual(255, image.pixel(draw.ZP));
+    const patch = try screen.create(draw.Rect(-2, 1, 4, 8), 0xffffff00);
+    try std.testing.expectEqual(51, patch.image.pixel(p));
+    screen.delete(patch);
+    lower.image.put(draw.Pt(-1, -1), 73);
+    screen.update(lower, lower.image.r);
+    try std.testing.expectEqual(73, image.pixel(p));
 }

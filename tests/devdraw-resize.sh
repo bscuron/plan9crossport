@@ -17,6 +17,53 @@ cat >"$tmp/client.c" <<'C'
 #include <libc.h>
 #include <draw.h>
 #include <mouse.h>
+void sample(Image *base, char *what) {
+    uchar p[256];
+    int x;
+    if(unloadimage(base,base->r,p,sizeof p)!=sizeof p)
+        sysfatal("unload: %r");
+    print("%s",what);
+    for(x=0;x<8;x++)
+        print(" %.2ux",p[4*(3*8+x)]);
+    print("\n");
+}
+void refreshwindows(void) {
+    int ref;
+    Image *base,*lower,*upper,*patch;
+    Screen *s;
+    for(ref=Refbackup;ref<=Refmesg;ref++){
+        print("refresh %d\n",ref);
+        base=allocimage(display,Rect(0,0,8,8),XRGB32,0,DBlack);
+        s=allocscreen(base,display->black,0);
+        lower=allocwindow(s,Rect(1,1,7,7),ref,DWhite);
+        upper=allocwindow(s,Rect(2,2,5,5),Refbackup,DBlack);
+        if(!lower || !upper)sysfatal("windows: %r");
+        draw(upper,upper->r,display->white,nil,ZP);
+        draw(lower,lower->r,display->black,nil,ZP);
+        bottomwindow(upper);
+        sample(base,"lower exposed");
+        topwindow(upper);
+        draw(upper,upper->r,display->black,nil,ZP);
+        draw(lower,lower->r,display->white,nil,ZP);
+        topwindow(lower);
+        sample(base,"lower raised");
+        topwindow(upper);
+        if(originwindow(upper,Pt(-2,-2),Pt(4,2))<0)
+            sysfatal("origin: %r");
+        sample(base,"upper moved");
+        draw(lower,lower->r,display->white,nil,ZP);
+        freeimage(upper);
+        sample(base,"upper freed");
+        draw(lower,lower->r,display->black,nil,ZP);
+        patch=allocwindow(s,Rect(3,2,6,5),ref,DNofill);
+        if(!patch)sysfatal("patch: %r");
+        sample(base,"unfilled");
+        freeimage(patch);
+        freeimage(lower);
+        freescreen(s);
+        freeimage(base);
+    }
+}
 void main(int argc, char **argv) {
   Mouse m;
   Rectangle r;
@@ -37,6 +84,7 @@ void main(int argc, char **argv) {
     draw(screen,screen->r,display->black,nil,ZP);
     if(flushimage(display,1)<0)sysfatal("flush %r");
   }
+  refreshwindows();
   closedisplay(display);
   exits(nil);
 }
