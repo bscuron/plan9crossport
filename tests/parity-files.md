@@ -320,3 +320,22 @@ both windows dirty. The second Put saves the trimmed body and clears
 both dirty flags. In a separate trial, typing immediately before a
 trimming Put with both readers open made the reference exit with
 `acme: text.delete`. The port keeps its existing pending-typing commit.
+
+### Putall after Undo in Zerox windows
+
+Open a disposable file containing `Zerox\nUndo\nRedo\nPutall\n`, create a
+second view and append `a` to the first body. Use a fresh pair for
+each trial. Invoke Undo in the first view and Putall in the row tag.
+
+- Send `put` to the second view, then Undo. Both windows report dirty
+  in `ctl`, yet Putall leaves the saved `a` on disk.
+- Send `clean` to the first view, then `dirty` to the second. Append
+  `b` in the second view and Undo. Both windows report clean in `ctl`,
+  yet Putall saves the remaining `a`. Omitting `dirty` skips the save.
+- Holding one `event` reader open allows Putall through the other
+  view. Holding readers in both views skips it. A refused Get in one
+  view acknowledges only that window's warning and Putall still saves.
+
+The reference restores the shared file's modification flag from the
+undo record. It computes each window's dirty flag from the last Put
+sequence separately.
