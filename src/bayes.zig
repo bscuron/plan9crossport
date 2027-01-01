@@ -15,6 +15,42 @@ const Table = std.StringArrayHashMapUnmanaged(Entry);
 fn before(_: void, l: Str, r: Str) bool {
     return std.mem.lessThan(u8, l, r);
 }
+const windows = @import("builtin").os.tag == .windows;
+
+// Bopenlock and addhash retry only lock conflicts. Unix lib9 does not set
+// OLOCK for these files. Windows also enforces sharing and byte-range
+// locks, so request nonblocking access there and retry at one-second intervals.
+fn openProfile(io: Io, path: Str, mode: Io.Dir.OpenFileOptions.Mode) !Io.File {
+    const options: Io.Dir.OpenFileOptions = .{
+        .mode = mode,
+        .lock = if (!windows) .none else if (mode == .read_only) .shared else .exclusive,
+        .lock_nonblocking = windows,
+    };
+    var attempts: usize = 0;
+    while (true) {
+        attempts += 1;
+        return Io.Dir.cwd().openFile(io, path, options) catch |err| {
+            if (err != error.WouldBlock and err != error.FileBusy) return err;
+            try Io.sleep(io, .fromSeconds(1), .awake);
+            if (attempts == 120) return err;
+            continue;
+        };
+    }
+}
+
+fn profileError(err: anyerror) Str {
+    return switch (err) {
+        error.FileBusy, error.WouldBlock => "file is locked",
+        else => metadata.errorText(err),
+    };
+}
+
+fn profileBytes(io: Io, a: Alloc, file: Io.File) !Str {
+    var buf: [8192]u8 = undefined;
+    var reader = file.readerStreaming(io, &buf);
+    return reader.interface.allocRemaining(a, .unlimited);
+}
+
 pub const Profile = struct {
     table: Table = .empty,
     name: Str = "",
@@ -54,7 +90,9 @@ pub const Profile = struct {
     }
     pub fn load(p: *Profile, io: Io, a: Alloc, path: Str, scale: i64, now: i64) !void {
         p.name = path;
-        try p.read(a, try Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited), scale, now);
+        const file = try openProfile(io, path, .read_only);
+        defer file.close(io);
+        try p.read(a, try profileBytes(io, a, file), scale, now);
     }
     pub fn write(p: *const Profile, a: Alloc, now: i64, out: *Io.Writer) !void {
         const keys = try a.dupe(Str, p.table.keys());
@@ -73,6 +111,15 @@ pub const Profile = struct {
         var f = dest.file.writerStreaming(io, &buf);
         try p.write(a, now, &f.interface);
         try f.interface.flush();
+        if (windows) {
+            // An atomic rename can bypass a lock on the old file. Check
+            // write access without truncation, then close before renaming.
+            const existing = openProfile(io, path, .write_only) catch |err| switch (err) {
+                error.FileNotFound => null,
+                else => return err,
+            };
+            if (existing) |file| file.close(io);
+        }
         try dest.replace(io);
     }
     fn frequency(p: *const Profile, key: Str) f64 {
@@ -165,8 +212,8 @@ pub fn addhash(io: Io, gpa: Alloc, name: Str, argv: Args, out: *Io.Writer) !u8 {
     const now = Io.Timestamp.now(io, .real).toSeconds();
     var p = Profile{};
     while (args.len != 0) : (args = args[2..]) {
-        const file = Io.Dir.cwd().openFile(io, args[0], .{}) catch |err| {
-            std.debug.print("{s}: open {s}: {s}\n", .{ name, args[0], metadata.errorText(metadata.pathError(io, args[0], err)) });
+        const file = openProfile(io, args[0], .read_only) catch |err| {
+            std.debug.print("{s}: open {s}: {s}\n", .{ name, args[0], profileError(metadata.pathError(io, args[0], err)) });
             return 1;
         };
         defer file.close(io);
@@ -175,9 +222,7 @@ pub fn addhash(io: Io, gpa: Alloc, name: Str, argv: Args, out: *Io.Writer) !u8 {
             std.debug.print("{s}: 0 scale given\n", .{name});
             return 1;
         }
-        var buf: [8192]u8 = undefined;
-        var reader = file.readerStreaming(io, &buf);
-        const data = try reader.interface.allocRemaining(a, .unlimited);
+        const data = try profileBytes(io, a, file);
         p.read(a, data, scale, now) catch |err| {
             if (err != error.BadHashTable) return err;
             std.debug.print("{s}: bad hash table format\n", .{name});
@@ -186,7 +231,7 @@ pub fn addhash(io: Io, gpa: Alloc, name: Str, argv: Args, out: *Io.Writer) !u8 {
     }
     if (path) |file| {
         p.save(io, a, file, now) catch |err| {
-            std.debug.print("{s}: could not open {s}: {s}\n\n", .{ name, file, metadata.errorText(metadata.pathError(io, file, err)) });
+            std.debug.print("{s}: could not open {s}: {s}\n\n", .{ name, file, profileError(metadata.pathError(io, file, err)) });
             return 1;
         };
     } else try p.write(a, now, out);
@@ -203,7 +248,7 @@ fn loadProfile(io: Io, a: Alloc, file: Str, now: i64) !?Profile {
         switch (err) {
             error.OutOfMemory => return err,
             error.BadHashTable => std.debug.print("bayes: bad hash table format\n", .{}),
-            else => std.debug.print("bayes: open {s}: {s}\n", .{ file, @import("metadata.zig").errorText(err) }),
+            else => std.debug.print("bayes: open {s}: {s}\n", .{ file, profileError(err) }),
         }
         return null;
     };
@@ -334,4 +379,53 @@ test "upas addhash accepts attached output, scale prefixes and in-place subtract
     try t.expectEqual(0, w.written().len);
     var buf: [128]u8 = undefined;
     try t.expectEqualStrings("# hash table\nx\t21 2000000000\n", try tmp.dir.readFile(t.io, "table", &buf));
+}
+
+test "upas profile retries lock conflicts but stops on permanent errors" {
+    const t = std.testing;
+    const Fixture = struct {
+        attempts: usize = 0,
+        sleeps: usize = 0,
+        busy: usize,
+        failure: Io.File.OpenError,
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: Str, options: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            self.attempts += 1;
+            if (self.attempts <= self.busy) return self.failure;
+            return dir.openFile(t.io, path, options);
+        }
+
+        fn sleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            std.debug.assert(timeout.duration.raw.toSeconds() == 1);
+            self.sleeps += 1;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "profile" });
+    defer t.allocator.free(path);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "profile", .data = "original" });
+    var vtable = Io.failing.vtable.*;
+    vtable.dirOpenFile = Fixture.open;
+    vtable.sleep = Fixture.sleep;
+    var fixture = Fixture{ .busy = 2, .failure = error.WouldBlock };
+    const io = Io{ .userdata = &fixture, .vtable = &vtable };
+    const reader = try openProfile(io, path, .read_only);
+    reader.close(t.io);
+    try t.expectEqual(3, fixture.attempts);
+    try t.expectEqual(2, fixture.sleeps);
+    fixture = .{ .busy = 120, .failure = error.FileBusy };
+    try t.expectError(error.FileBusy, openProfile(io, path, .write_only));
+    try t.expectEqual(120, fixture.attempts);
+    try t.expectEqual(120, fixture.sleeps);
+    fixture = .{ .busy = 1, .failure = error.AccessDenied };
+    try t.expectError(error.AccessDenied, openProfile(io, path, .write_only));
+    try t.expectEqual(0, fixture.sleeps);
+    fixture = .{ .busy = 1, .failure = error.FileBusy };
+    const writer = try openProfile(io, path, .write_only);
+    writer.close(t.io);
+    var buf: [16]u8 = undefined;
+    try t.expectEqualStrings("original", try tmp.dir.readFile(t.io, "profile", &buf));
 }
