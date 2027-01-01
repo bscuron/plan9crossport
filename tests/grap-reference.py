@@ -210,6 +210,17 @@ with tempfile.TemporaryDirectory() as cwd:
                  "define foo {if 1 then {print $1}}\nfoo(4)",
                  "define foo {print $1}\ndefine go {if 1 then {foo($1)}}\ngo(4)"):
         comparisons.append((f".G1\n{case}\n.G2\n", ("-d", "-l")))
+    for case in (
+        'copy thru {print $1} until "END"\n1\nEND\nnameless(3)',
+        'copy thru {print $1} until "END"\n1\nEND\n.G2\n.G1\nnameless(3)',
+        'copy thru {print $1} until "END"\n1\nEND\ncopy thru {print $1+2} until "END"\n2\nEND\nnameless(3)',
+        'copy thru {print $1} until "END"\nEND\ncopy thru nameless until "STOP"\n4\nSTOP',
+        'define row {print $1}\ncopy thru row until "END"\n1\nEND\nrow(2)',
+        'define row {print $1}\ncopy thru row until "END"\n1\nEND\nrow(2) + 3',
+        'define nameless {print 4}\ncopy thru @print $1@ until "END"\n1\nEND\nnameless(3)',
+    ):
+        for flags in (("-l",), ("-d", "-l")):
+            comparisons.append((f".G1\n{case}\n.G2\n", flags))
     Path(cwd, "simple").write_text("print 2\n")
     Path(cwd, "chain").write_text('copy "simple"\nprint 3\n')
     Path(cwd, "rows").write_text("3\n")
