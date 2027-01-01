@@ -27,6 +27,10 @@ pub fn pair(io: Io) ![2]net.Stream {
 }
 
 pub fn send(out: *net.Stream.Writer, end: net.Stream) !void {
+    return sendWithByte(out, end, 0);
+}
+
+fn sendWithByte(out: *net.Stream.Writer, end: net.Stream, byte: u8) !void {
     const fd = end.socket.handle;
     var bytes: [net.cmsg.space(@sizeOf(posix.fd_t))]u8 align(net.cmsg_align) = @splat(0);
     const header: *align(net.cmsg_align) posix.cmsghdr = @ptrCast(&bytes);
@@ -34,13 +38,23 @@ pub fn send(out: *net.Stream.Writer, end: net.Stream) !void {
     @memcpy(net.cmsg.data(header), std.mem.asBytes(&fd));
     out.control = &bytes;
     defer out.control = &.{};
-    try out.interface.writeByte(0);
+    try out.interface.writeByte(byte);
     try out.interface.flush();
 }
 
 // The accompanying control message contains the process-local handle.
 // The numeric unixfd field in Ropenfd belongs to the sender.
 pub fn receive(io: Io, stream: net.Stream) !Io.File {
+    return receiveDescriptor(io, stream, .openfd);
+}
+
+/// lib9/sendfd.c ignores the value of the accompanying byte and uses
+/// recvmsg without MSG_CMSG_CLOEXEC. The descriptor is inheritable.
+pub fn recvfd(io: Io, stream: net.Stream) !Io.File {
+    return receiveDescriptor(io, stream, .lib9);
+}
+
+fn receiveDescriptor(io: Io, stream: net.Stream, comptime protocol: enum { openfd, lib9 }) !Io.File {
     var control: [net.cmsg.space(@sizeOf(posix.fd_t))]u8 align(net.cmsg_align) = undefined;
     var byte: [1]u8 = undefined;
     var buffers = [_][]u8{&byte};
@@ -49,7 +63,7 @@ pub fn receive(io: Io, stream: net.Stream) !Io.File {
     var messages = net.cmsg.Iterator{ .control = control[0..read.control_len] };
     var file: ?Io.File = null;
     errdefer if (file) |f| f.close(io);
-    var invalid = read.control_truncated or read.data_len != 1 or byte[0] != 0;
+    var invalid = read.control_truncated or read.data_len != 1 or (protocol == .openfd and byte[0] != 0);
     while (messages.next()) |msg| {
         if (msg.header.level != posix.SOL.SOCKET or msg.header.type != posix.SCM.RIGHTS) continue;
         var fds = std.mem.window(u8, msg.data, @sizeOf(posix.fd_t), @sizeOf(posix.fd_t));
@@ -65,8 +79,17 @@ pub fn receive(io: Io, stream: net.Stream) !Io.File {
         }
     }
     if (invalid) return error.InvalidDescriptor;
-    const result = file orelse return error.MissingDescriptor;
-    if (posix.errno(posix.system.fcntl(result.handle, posix.F.SETFD, @as(usize, posix.FD_CLOEXEC))) != .SUCCESS)
+    var result = file orelse return error.MissingDescriptor;
+    // SCM_RIGHTS shares the sender's open file description. Mirror its
+    // nonblocking status so Io.File handles short reads correctly.
+    const flags = posix.system.fcntl(result.handle, posix.F.GETFL, @as(usize, 0));
+    if (posix.errno(flags) != .SUCCESS) return error.InvalidDescriptor;
+    const nonblocking: u32 = @bitCast(posix.O{ .NONBLOCK = true });
+    result.flags.nonblocking = @as(u32, @intCast(flags)) & nonblocking != 0;
+    // The Io backend may have used MSG_CMSG_CLOEXEC. Adjust only after
+    // validating the entire message and closing any surplus descriptors.
+    const descriptor_flags: usize = if (protocol == .openfd) posix.FD_CLOEXEC else 0;
+    if (posix.errno(posix.system.fcntl(result.handle, posix.F.SETFD, descriptor_flags)) != .SUCCESS)
         return error.CloseOnExec;
     return result;
 }
@@ -123,4 +146,32 @@ test "openfd receiver accepts the control byte only with a descriptor" {
     var slices = [_][]u8{&buf};
     try t.expectEqual(5, try ends[0].read(io, &slices));
     try t.expectEqualStrings("hello", &buf);
+}
+
+test "lib9 recvfd accepts arbitrary carrier bytes and 9P openfd requires zero" {
+    if (!supported) return error.SkipZigTest;
+    const t = std.testing;
+    const transport = try pair(t.io);
+    defer for (transport) |s| s.close(t.io);
+    const ends = try pair(t.io);
+    defer for (ends) |s| s.close(t.io);
+    const nonblocking: u32 = @bitCast(posix.O{ .NONBLOCK = true });
+    try t.expectEqual(.SUCCESS, posix.errno(posix.system.fcntl(ends[0].socket.handle, posix.F.SETFL, @as(usize, nonblocking))));
+    var buf: [1]u8 = undefined;
+    var writer = transport[0].writer(t.io, &buf);
+    try sendWithByte(&writer, ends[0], 'K');
+    try t.expectError(error.InvalidDescriptor, receive(t.io, transport[1]));
+    try sendWithByte(&writer, ends[0], 'K');
+    const raw = try recvfd(t.io, transport[1]);
+    defer raw.close(t.io);
+    try t.expect(raw.flags.nonblocking);
+    try send(&writer, ends[0]);
+    const framed = try receive(t.io, transport[1]);
+    defer framed.close(t.io);
+    try t.expect(framed.flags.nonblocking);
+    for ([_]posix.fd_t{ raw.handle, framed.handle, ends[0].socket.handle }, [_]bool{ false, true, true }) |fd, close_on_exec| {
+        const flags = posix.system.fcntl(fd, posix.F.GETFD, @as(usize, 0));
+        try t.expectEqual(.SUCCESS, posix.errno(flags));
+        try t.expectEqual(close_on_exec, flags & posix.FD_CLOEXEC != 0);
+    }
 }

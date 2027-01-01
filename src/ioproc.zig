@@ -180,7 +180,7 @@ pub fn sendfd(p: *Ioproc, socket: Io.net.Stream, file: Io.File) !void {
 
 pub fn recvfd(p: *Ioproc, socket: Io.net.Stream) !Io.File {
     if (!openfd.supported) return error.Unsupported;
-    return p.call(openfd.receive, .{ p.io, socket });
+    return p.call(openfd.recvfd, .{ p.io, socket });
 }
 
 fn readMessage(io: Io, file: Io.File, buf: []u8) usize {
@@ -232,6 +232,9 @@ test "ioproc sends a file through a private Unix socket pair" {
     try p.sendfd(sockets[0], original);
     const received = try p.recvfd(sockets[1]);
     defer received.close(t.io);
+    const flags = std.posix.system.fcntl(received.handle, std.posix.F.GETFD, @as(usize, 0));
+    try t.expectEqual(.SUCCESS, std.posix.errno(flags));
+    try t.expectEqual(0, flags & std.posix.FD_CLOEXEC);
     var buf: [4]u8 = undefined;
     try t.expectEqual(4, try p.readn(received, &buf));
     try t.expectEqualStrings("file", &buf);

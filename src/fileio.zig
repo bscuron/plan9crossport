@@ -317,7 +317,7 @@ pub fn sendfd(io: Io, socket: Io.File, file: Io.File) !void {
 
 pub fn recvfd(io: Io, socket: Io.File) !Io.File {
     if (!fdpass.supported) return error.Unsupported;
-    return fdpass.receive(io, stream(socket));
+    return fdpass.recvfd(io, stream(socket));
 }
 
 /// Close a native file and report delayed write errors. DirectoryReader
