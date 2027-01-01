@@ -617,6 +617,20 @@ const Table = struct {
         try t.out.writeByte('\n');
     }
 
+    fn terminalBarX(t: *Table, columns: anytype, table_width: usize, col: usize) usize {
+        if (col == 0) return 0;
+        if (col == columns.len) return table_width;
+        return columns[col - 1].start + columns[col - 1].size + t.cols[col - 1].gap / 2;
+    }
+
+    fn resumeRow(out: *Io.Writer, restore: *usize) !void {
+        if (restore.* == 0) return;
+        try out.writeByte('\n');
+        if (restore.* > 1) try out.print(".sp {d}\n", .{restore.* - 1});
+        try out.writeAll("\\&");
+        restore.* = 0;
+    }
+
     // nroff draws each vertical stroke upwards from the bottom line
     // and restores the baseline before starting the next stroke.
     fn terminalBars(t: *Table, columns: anytype, table_width: usize, heights: []const usize, height: usize) !void {
@@ -625,7 +639,7 @@ const Table = struct {
         var restore: usize = 0;
         for (last.ends.items) |line| {
             const col = line.col;
-            const x = if (col == 0) 0 else if (col == columns.len) table_width else columns[col - 1].start + columns[col - 1].size + t.cols[col - 1].gap / 2;
+            const x = t.terminalBarX(columns, table_width, col);
             const count = height -| heights[line.start];
             if (count == 0) continue;
             for (0..line.width) |pass| {
@@ -705,7 +719,7 @@ const Table = struct {
         const out = t.out;
         try out.writeAll(".nf\n");
         if (t.box) try t.terminalBorder(table_width, t.doublebox);
-        for (t.rows.items, heights) |row, *top| {
+        for (t.rows.items, heights, 0..) |row, *top, idx| {
             top.* = height;
             if (row.fullRule()) {
                 try t.terminalBorder(table_width, row.raw[0] == '=');
@@ -734,13 +748,33 @@ const Table = struct {
             }
             try out.writeAll("\\&");
             var pos: usize = 0;
+            var restore: usize = 0;
+            var ends: []const Vertical = if (idx + 1 < t.rows.items.len) row.ends.items else &.{};
             for (row.cells, 0..) |cell, i| {
+                // A rule ending before the last row is printed inline,
+                // just before the cell on its right. A multi-row stroke
+                // leaves the cursor above the row until the next glyph.
+                if (ends.len > 0 and ends[0].col == i) {
+                    const line = ends[0];
+                    ends = ends[1..];
+                    const x = t.terminalBarX(columns, table_width, i);
+                    const count = height - heights[line.start];
+                    for (0..line.width) |pass| {
+                        try resumeRow(out, &restore);
+                        try out.splatByteAll(' ', (x + pass) -| pos);
+                        try out.writeByte('|');
+                        for (1..count) |_| try out.writeAll("\x08\x1b7|");
+                        restore = count - 1;
+                        pos = if (restore == 0) x + pass + 1 else 0;
+                    }
+                }
                 const stroke = cell.stroke();
                 if (stroke != 0) {
                     const short = starts(cell.text, "\\");
                     if (!short and i > 0 and row.stroke(i - 1) == stroke) continue;
                     var last = i;
                     while (last + 1 < row.cells.len and (row.continues(last) or (!short and row.cells[last + 1].stroke() == stroke))) last += 1;
+                    try resumeRow(out, &restore);
                     // nroff rounds each half of the gap down to a whole cell.
                     const left = columns[i].start - if (short or i == 0) 0 else t.cols[i - 1].gap / 2;
                     const right = columns[last].start + columns[last].size + if (short or last + 1 == columns.len) 0 else t.cols[last].gap / 2;
@@ -751,6 +785,7 @@ const Table = struct {
                 }
                 const tail = cell.after orelse "";
                 if (cell.text.len + tail.len == 0) continue;
+                try resumeRow(out, &restore);
                 const col = columns[i];
                 var last = i;
                 while (last + 1 < row.cells.len and row.cells[last + 1].fmt.kind == 's') last += 1;
@@ -769,6 +804,7 @@ const Table = struct {
                 pos += text + width(tail);
             }
             try out.writeByte('\n');
+            if (restore > 0) try out.print(".sp {d}\n", .{restore});
         }
         if (t.box and (t.rows.items.len == 0 or !t.rows.items[t.rows.items.len - 1].fullRule())) {
             try t.terminalBorder(table_width, t.doublebox);
