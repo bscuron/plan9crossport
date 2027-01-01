@@ -803,3 +803,13 @@ fid 1 reports duplicate fid, and reading the empty root still works.
 The Zig responder keeps its frame cap and rejects unsupported versions
 and sizes below IOHDRSZ. The C server aborted on version wrong and
 when opening the root after negotiating msize 21.
+
+### lib9p readbuf, readstr and fontsrv subfont reads
+
+Call the original fontsrv xread with a cached Memsubfont in fid.aux,
+qid.path Qsubfontfile and a stub load function. Use an 8 by 4 GREY1
+image, n 32, height 4, ascent 3 and 33 zeroed Fontchars. For count
+512 at offsets 0, 59, 60, 63, 64, 297, 298 and 299, capture the
+counts in a stub respond. They are 60, 1, 4, 1, 234, 1, 0 and 0.
+The header goes through readstr. Bitmap and metrics go through
+separate readbuf calls, each with its own relative offset.

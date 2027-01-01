@@ -176,6 +176,16 @@ const Path = struct {
         }
         return error.FileNotFound;
     }
+    fn read(path: Path, data: Str, offset: u64, count: u32) Str {
+        if (path.kind != .subfont) return lib.readBuf(data, offset, count);
+        // xread serves one section per call. Face.pack always emits a
+        // five-field image header and a fixed 32-glyph metrics trailer.
+        const header = 5 * 12;
+        const metrics = data.len - (3 * 12 + 6 * (32 + 1));
+        if (offset < header) return lib.readStr(data[0..header], offset, count);
+        if (offset < metrics) return lib.readBuf(data[header..metrics], offset - header, count);
+        return lib.readBuf(data[metrics..], offset - metrics, count);
+    }
     fn write(path: Path, faces: []Face, a: Alloc, w: *Io.Writer) !void {
         switch (path.kind) {
             .descriptor => try faces[path.face].descriptor(w, path.size),
@@ -318,9 +328,7 @@ const Session = struct {
                     f.path.write(faces, a, &w.writer) catch return failure("cannot load font");
                     f.data = try w.toOwnedSlice();
                 }
-                const data = f.data.?;
-                const offset: usize = @intCast(@min(data.len, t.offset));
-                return .{ .kind = .Rread, .data = data[offset..@min(data.len, offset + count)] };
+                return .{ .kind = .Rread, .data = f.path.read(f.data.?, t.offset, count) };
             },
             .Tclunk, .Tremove => {
                 s.fids.remove(t.fid).?.close();
@@ -594,4 +602,22 @@ test "fontsrv auth and attach preserve lib9p fid validation order" {
         } else try t.expectEqual(.Rattach, msg.kind);
     }
     try t.expectEqual(0, replies.bufferedLen());
+}
+
+test "fontsrv xread stops at subfont image header, bitmap and metrics boundaries" {
+    const t = std.testing;
+    var bits = try mem.Image.init(t.allocator, draw.Rect(0, 0, 8, 4), draw.GREY1);
+    defer bits.deinit();
+    @memset(bits.data, 0);
+    var output = Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    try Face.pack(&output.writer, bits, 4, 3, &@as([33 * 6]u8, @splat(0)));
+    const data = output.written();
+    try t.expectEqual(298, data.len);
+    const path = Path{ .kind = .subfont };
+    for ([_]usize{ 0, 59, 60, 63, 64, 297, 298, 299 }, [_]usize{ 60, 1, 4, 1, 234, 1, 0, 0 }) |off, n| {
+        const got = path.read(data, off, 512);
+        try t.expectEqual(n, got.len);
+        if (n > 0) try t.expectEqualSlices(u8, data[off..][0..n], got);
+    }
 }

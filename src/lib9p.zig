@@ -481,6 +481,28 @@ pub const ReadOnlyFid = struct {
     }
 };
 
+/// lib9p readbuf and readstr. Return a borrowed slice for Rread. The
+/// caller supplies the negotiated count and keeps the data until encoding.
+pub fn readBuf(data: []const u8, offset: u64, count: u32) []const u8 {
+    if (offset >= data.len) return "";
+    const rest = data[@intCast(offset)..];
+    return rest[0..@min(rest.len, count)];
+}
+
+pub fn readStr(str: ?[]const u8, offset: u64, count: u32) []const u8 {
+    return readBuf(std.mem.sliceTo(str orelse return "", 0), offset, count);
+}
+
+test "lib9p readbuf and readstr distinguish binary and nullable string data" {
+    const t = std.testing;
+    const data = "abc\x00def";
+    try t.expectEqualStrings("c\x00d", readBuf(data, 2, 3));
+    try t.expectEqualStrings("c", readStr(data, 2, 3));
+    try t.expectEqualStrings("", readStr(null, 0, 9));
+    try t.expectEqualStrings("", readBuf(data, std.math.maxInt(u64), 1));
+    try t.expectEqualStrings("def", readBuf(data, 4, std.math.maxInt(u32)));
+}
+
 /// Per-open-directory position. A read at offset zero rewinds. A short
 /// buffer never advances over an entry or splits a stat record.
 pub const DirReader = struct {
