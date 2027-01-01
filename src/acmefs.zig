@@ -6022,12 +6022,8 @@ const View = struct {
             v.selection_scroll = null;
             return;
         }
-        if (v.selection_scroll) |*held| {
-            if (held.id == w.id and held.generation == w.doc.generation and (held.lines > 0) == (lines > 0)) {
-                held.lines = lines;
-                return;
-            }
-        }
+        // scrsleep(100) wakes on mouse input as well as timeout. Each
+        // motion past the edge triggers another step, even on the same side.
         v.selection_scroll = .{ .id = w.id, .generation = w.doc.generation, .lines = lines, .due = 0 };
     }
     fn repeatSelection(v: *View, now: i64) !bool {
@@ -10636,6 +10632,37 @@ test "Acme short sweeps crossing a character boundary collapse only below the cl
             try t.expectEqualStrings(if (dt < 2 and dx < 4) "word" else "w", event.target().text.bytes());
         }
     }
+}
+
+test "Acme selection scroll wakes on motion over either end of the scrollbar" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    const line = "abλd\n";
+    for (0..100) |_| try w.doc.body.appendSlice(a, line);
+    const rect = v.bodyArea(0, w);
+    const x = rect.min.x + try font.stringWidth("ab") + 1;
+    try v.mouse(.{ .buttons = 1, .x = x, .y = rect.min.y + 2, .time = 1 });
+    const anchor = w.dot.start;
+    for ([_]i32{ rect.max.y + 1, rect.min.y - 1 }, 0..) |y, direction| {
+        for (0..3) |i| {
+            const time: u32 = @intCast(10 + direction * 30 + i * 10);
+            try v.mouse(.{ .buttons = 1, .x = @intCast(4 + i), .y = y, .time = time });
+            try t.expect(try v.repeatScroll(time));
+            try t.expectEqual((if (direction == 0) i + 1 else 2 - i) * line.len, w.origin);
+            try t.expect(!try v.repeatScroll(time + 9));
+            try t.expect(w.dot.start == anchor or w.dot.end == anchor);
+        }
+    }
+    try v.mouse(.{ .buttons = 0, .x = 6, .y = rect.min.y - 1, .time = 80 });
+    try t.expect(v.selection_scroll == null);
 }
 
 test "Acme upward drag follows the pointer column within one row above the frame" {
