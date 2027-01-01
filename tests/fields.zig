@@ -387,7 +387,7 @@ test "lib9 GMT, local wall time, date strings and reverse conversions" {
 test "lib9 format flags, width and precision over typed arguments" {
     var want: [512]u8 = undefined;
     var got: [512]u8 = undefined;
-    for ([_][:0]const u8{ "%d", "%ud", "%08ux", "%#08ux", "%#o", "%#X", "%+8.3d", "%-12d", "% b", "%,d", "%'ux", "%'016ub", "%.0d", "%#.0o", "%hhd", "%uhd", "%+ud" }) |spec| {
+    for ([_][:0]const u8{ "%d", "%ud", "%08ux", "%#08ux", "%#o", "%#X", "%+8.3d", "%-12d", "% b", "%,d", "%'ux", "%'016ub", "%.0d", "%#.0o", "%hhd", "%uhd", "%+ud", "%-+09hd", "%#'012uo", "%+ #012ux", "%'#.14o", "%,12.8d", "%08.0d", "%4+7d" }) |spec| {
         for ([_]i32{ 0, 1, -1, 12, 255, -12345, 123456789, 2147483647, -2147483648 }) |value| {
             const n = snprint(&want, want.len, spec, value);
             var w = std.Io.Writer.fixed(&got);
@@ -712,4 +712,55 @@ test "libip classful IPv4 shorthand, masks and unconsumed suffixes" {
             try t.expectEqualSlices(u8, &expected_mask, &actual_mask);
         }
     }
+}
+
+test "lib9 repeated widths and precision flags with negative stars" {
+    var want: [256]u8 = undefined;
+    var got: [256]u8 = undefined;
+    const f = "[%6*d][%6.*d][%6*.*d][%.3.d][%.3.s][%**d]";
+    const neg: c_int = -3;
+    const arg: c_int = 12;
+    const n = snprint(&want, want.len, f, neg, arg, neg, arg, neg, @as(c_int, 5), arg, arg, "abcdef".ptr, @as(c_int, 8), neg, arg);
+    const args = [_]p9.format.Arg{
+        .{ .int = neg },      .{ .int = arg }, .{ .int = neg }, .{ .int = arg },
+        .{ .int = neg },      .{ .int = 5 },   .{ .int = arg }, .{ .int = arg },
+        .{ .str = "abcdef" }, .{ .int = 8 },   .{ .int = neg }, .{ .int = arg },
+    };
+    const count = try p9.format.snprint(&got, f, &args);
+    try t.expectEqualStrings(want[0..@intCast(n)], got[0..count]);
+}
+
+test "lib9 percent, byte, rune and unknown verb widths" {
+    const spec = "[%5.0%][%-5.0%][%8.1Z][%-6Z][%9.0Z][%5.0c][%5.0C]";
+    var a: [128]u8 = undefined;
+    var b: [128]u8 = undefined;
+    var c: [128]u32 = undefined;
+    var d: [128]u32 = undefined;
+    const args = [_]p9.format.Arg{ .{ .int = 'x' }, .{ .int = 'λ' } };
+    const n = snprint(&a, a.len, spec, @as(c_int, 'x'), @as(c_int, 'λ'));
+    try t.expectEqualStrings(a[0..@intCast(n)], b[0..try p9.format.snprint(&b, spec, &args)]);
+    const m = runesnprint(&c, c.len, spec, @as(c_int, 'x'), @as(c_int, 'λ'));
+    try t.expectEqualSlices(u32, c[0..@intCast(m)], d[0..try p9.format.runesnprint(&d, spec, &args)]);
+}
+
+// Install last since lib9's global table has no uninstall operation.
+test "lib9 fmtinstall can replace a length flag with a conversion" {
+    const Custom = struct {
+        fn original(f: *anyopaque) callconv(.c) c_int {
+            return fmtstrcpy(f, "custom");
+        }
+        fn zig(w: *std.Io.Writer, s: p9.format.Spec, _: *[]const p9.format.Arg) !void {
+            try s.field.fmtstrcpy(w, "custom");
+        }
+    };
+    var reg = p9.format.Registry{};
+    try t.expectEqual(0, fmtinstall('h', Custom.original));
+    try reg.fmtinstall('h', Custom.zig);
+    const spec = "[%9.2h][%9h][%hlx]";
+    var a: [64]u8 = undefined;
+    var b: [64]u8 = undefined;
+    var out = std.Io.Writer.fixed(&b);
+    const n = snprint(&a, a.len, spec);
+    try reg.print(&out, spec, &.{});
+    try t.expectEqualStrings(a[0..@intCast(n)], out.buffered());
 }
