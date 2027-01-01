@@ -466,6 +466,9 @@ const Formatter = struct {
         return probe.input_x;
     }
     fn expand(f: *Formatter, input: Str, depth: u8, copy: bool) !Str {
+        return f.expandLine(input, depth, copy, false);
+    }
+    pub fn expandLine(f: *Formatter, input: Str, depth: u8, copy: bool, html_text: bool) !Str {
         if (depth > 32) return error.StringRecursion;
         if (std.mem.findScalar(u8, input, '\\') == null) return input;
         var s = input;
@@ -480,6 +483,17 @@ const Formatter = struct {
             }
             const c = s[1];
             s = s[2..];
+            // htmlroff's getqarg consumes raw runes, before register or
+            // string expansion. Leave these arguments for the renderer.
+            if (html_text and (c == 'w' or c == 'N' or c == 'h')) {
+                try w.writeAll(&.{ '\\', c });
+                if (s.len != 0 and s[0] == 39) {
+                    const n = if (std.mem.findScalar(u8, s[1..], 39)) |end| end + 2 else s.len;
+                    try w.writeAll(s[0..n]);
+                    s = s[n..];
+                }
+                continue;
+            }
             switch (c) {
                 '"' => break,
                 'w' => {
@@ -488,7 +502,7 @@ const Formatter = struct {
                         continue;
                     }
                     const stop = std.mem.findScalar(u8, s[1..], s[0]) orelse break;
-                    const content = try f.expand(s[1..][0..stop], depth + 1, false);
+                    const content = try f.expandLine(s[1..][0..stop], depth + 1, false, false);
                     try w.print("{d}", .{try f.measure(content)});
                     s = s[stop + 2 ..];
                 },
@@ -517,7 +531,7 @@ const Formatter = struct {
                 },
                 '*' => {
                     const key = name(&s);
-                    if (f.strings.get(key)) |v| try w.writeAll(try f.expand(v, depth + 1, copy));
+                    if (f.strings.get(key)) |v| try w.writeAll(try f.expandLine(v, depth + 1, copy, html_text));
                 },
                 '$' => {
                     if (s.len == 0) break;
@@ -1465,8 +1479,9 @@ const Formatter = struct {
                 try f.request(raw, depth);
                 continue;
             }
-            const expanded = try f.expand(raw, 0, starts(raw, ".ds ") or starts(raw, ".as "));
-            if (expanded.len > 0 and (expanded[0] == '.' or expanded[0] == '\'')) try f.request(expanded, depth) else if (f.html) |*html| try html.text(f, expanded) else {
+            const html_text = f.html != null and raw.len > 0 and raw[0] != '.' and raw[0] != 39;
+            const expanded = try f.expandLine(raw, 0, starts(raw, ".ds ") or starts(raw, ".as "), html_text);
+            if (expanded.len > 0 and (expanded[0] == '.' or expanded[0] == '\'')) try f.request(expanded, depth) else if (f.html) |*html| try html.text(f, expanded, &lines, physical) else {
                 try f.text(expanded);
                 if (f.input_left > 0) {
                     f.input_left -= 1;

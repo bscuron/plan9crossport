@@ -61,6 +61,7 @@ pub const Renderer = struct {
     source: struct { path: Str = "stdin", line: i64 = 1, depth: u8 = 0 } = .{},
 
     paragraph: bool = false,
+    line_started: bool = false,
     span: bool = false,
     styled: bool = false,
     face: usize = 1,
@@ -98,6 +99,7 @@ pub const Renderer = struct {
         r.span = false;
     }
     fn style(r: *Renderer, f: anytype) !void {
+        try r.open(f);
         if (r.face == f.style.face and r.size == f.style.size) return;
         try r.changeFont(f.style.face, f.style.size);
     }
@@ -129,6 +131,7 @@ pub const Renderer = struct {
         try r.out.print("<p style=\"margin-top: 0; margin-bottom: {d:.2}in\"></p>\n", .{inches(n)});
     }
     fn open(r: *Renderer, f: anytype) !void {
+        r.line_started = true;
         if (r.paragraph) return;
         r.paragraph = true;
         const alignment: Str = if (f.center > 0) "center" else switch (f.adjust) {
@@ -169,15 +172,56 @@ pub const Renderer = struct {
         } else try r.put(value);
     }
 
-    pub fn text(r: *Renderer, f: anytype, line: Str) !void {
-        if (line.len == 0) {
-            try r.space(f.spacing);
-            try r.out.writeByte('\n');
-            return;
+    // Like getqarg in htmlroff/t2.c, stop at MaxLine-1 runes or
+    // a closing quote. A newline inside the argument is a literal rune.
+    const Argument = struct {
+        bytes: Str = "",
+        count: usize = 0,
+        malformed: bool = false,
+        eof: bool = false,
+        joined: bool = false,
+    };
+    fn quoted(r: *Renderer, f: anytype, rest: *Str, lines: anytype, physical: bool, bytes: []u8) !Argument {
+        if (rest.len == 0) {
+            if (lines.index == null) return .{ .malformed = true, .eof = true };
+            return .{ .malformed = true, .joined = true };
         }
-        try r.open(f);
+        const first = utf.decode(rest.*).?;
+        rest.* = rest.*[first.width..];
+        if (first.value != 39) return .{ .malformed = true };
+        var len: usize = 0;
+        var count: usize = 0;
+        var continued = false;
+        while (count < 1023) : (count += 1) {
+            if (rest.len == 0) {
+                rest.* = lines.next() orelse return .{ .malformed = true, .eof = true };
+                continued = true;
+                if (physical) r.source.line +|= 1;
+                bytes[len] = '\n';
+                len += 1;
+                continue;
+            }
+            const rune = utf.decode(rest.*).?;
+            const raw = rest.*[0..rune.width];
+            rest.* = rest.*[rune.width..];
+            if (rune.value == 39) break;
+            @memcpy(bytes[len..][0..raw.len], raw);
+            len += raw.len;
+        }
+        if (continued) rest.* = try f.expandLine(rest.*, 0, false, true);
+        return .{ .bytes = bytes[0..len], .count = count };
+    }
+
+    pub fn text(r: *Renderer, f: anytype, line: Str, lines: anytype, physical: bool) !void {
+        r.line_started = false;
         var s = line;
         while (s.len > 0) {
+            if (s[0] == '\\' and s.len == 1 and lines.index != null) {
+                if (physical) r.source.line +|= 1;
+                s = try f.expandLine(lines.next().?, 0, false, true);
+                if (s.len == 0 and lines.index == null) return;
+                continue;
+            }
             if (s[0] == '\\' and s.len >= 2) {
                 const c = s[1];
                 s = s[2..];
@@ -196,20 +240,31 @@ pub const Renderer = struct {
                         s = s[n..];
                         continue;
                     },
-                    '&', '%' => continue,
+                    '&', '%' => try r.open(f),
+                    '|', '^' => continue,
+                    '0' => {
+                        try r.style(f);
+                        try r.literal(' ', f.fill);
+                    },
                     'c' => return,
-                    'N' => {
-                        if (s.len == 0 or s[0] != 39) {
-                            std.debug.print("htmlroff: {s}:{d}: malformed \\N'...'\n", .{ r.source.path, r.source.line });
-                            if (utf.decode(s)) |arg| s = s[arg.width..];
-                            continue;
+                    'N', 'w', 'h' => {
+                        var bytes: [1023 * 4]u8 = undefined;
+                        const arg = try r.quoted(f, &s, lines, physical, &bytes);
+                        if (arg.malformed and c != 'h') {
+                            const msg = if (c == 'N') "malformed \\N'...'" else "no arg for \\w";
+                            if (arg.eof) {
+                                std.debug.print("htmlroff: <no input>: {s}\n", .{msg});
+                            } else {
+                                std.debug.print("htmlroff: {s}:{d}: {s}\n", .{ r.source.path, r.source.line +| @as(i64, @intFromBool(arg.joined)), msg });
+                            }
                         }
-                        const stop = std.mem.findScalar(u8, s[1..], 39) orelse {
-                            std.debug.print("htmlroff: <no input>: malformed \\N'...'\n", .{});
-                            return;
-                        };
-                        const value = f.value(s[1..][0..stop], 'u');
-                        s = s[stop + 2 ..];
+                        if (c == 'w') {
+                            try r.style(f);
+                            try r.out.print("{d}", .{arg.count});
+                        }
+                        if (arg.eof or arg.joined) return;
+                        if (c != 'N' or arg.malformed) continue;
+                        const value = f.value(arg.bytes, 'u');
                         if (value <= 0) continue;
                         try r.style(f);
                         try r.literal(if (value > utf.max) 0xfffd else @intCast(value), f.fill);
@@ -245,7 +300,9 @@ pub const Renderer = struct {
             s = s[c.width..];
             try r.literal(c.value, f.fill);
         }
-        if (!f.fill or f.center > 0) {
+        if (!r.line_started) {
+            try r.space(f.spacing);
+        } else if (!f.fill or f.center > 0) {
             try r.close();
             if (f.center > 0) f.center -= 1;
         }
