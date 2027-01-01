@@ -17,6 +17,10 @@ const Token = struct {
 const charstod = @import("charstod.zig");
 
 const Lexer = struct {
+    // hoc.y uses 100-byte buffers, including the terminating NUL. An
+    // escape consumes one byte of the string budget after decoding.
+    const max_token = 99;
+    context: *Str,
     rest: Str,
     arena: Allocator,
 
@@ -44,13 +48,23 @@ const Lexer = struct {
             l.rest = s[in.seek..];
             return .{ .kind = .number, .text = s[0..in.seek], .value = value };
         } else if (std.ascii.isAlphabetic(first) or first == '_') {
-            while (i < s.len and (std.ascii.isAlphanumeric(s[i]) or s[i] == '_')) i += 1;
+            while (i < s.len and (std.ascii.isAlphanumeric(s[i]) or s[i] == '_')) {
+                if (i == max_token) {
+                    l.context.* = s[0..i];
+                    return error.NameTooLong;
+                }
+                i += 1;
+            }
             kind = .name;
         } else if (first == '"') {
             var decoded: std.ArrayList(u8) = .empty;
             while (i < s.len and s[i] != '"') : (i += 1) {
                 var c = s[i];
                 if (c == '\n') return error.MissingQuote;
+                if (decoded.items.len == max_token) {
+                    l.context.* = decoded.items;
+                    return error.StringTooLong;
+                }
                 if (c == '\\') {
                     i += 1;
                     if (i == s.len) return error.MissingQuote;
@@ -67,7 +81,7 @@ const Lexer = struct {
             }
             if (i == s.len) return error.MissingQuote;
             l.rest = s[i + 1 ..];
-            return .{ .kind = .string, .text = decoded.items };
+            return .{ .kind = .string, .text = std.mem.sliceTo(decoded.items, 0) };
         } else if (s.len >= 2 and ((s[1] == '=' and std.mem.findScalar(u8, "+-*/%><=!", first) != null) or (s[1] == first and std.mem.findScalar(u8, "+-|&", first) != null))) i = 2;
         l.rest = s[i..];
         return .{ .kind = kind, .text = s[0..i] };
@@ -98,7 +112,9 @@ const Parser = struct {
     procedure: bool = false,
 
     fn init(machine: *Machine, arena: Allocator, text: Str) !Parser {
-        var lexer = Lexer{ .rest = text, .arena = arena };
+        var lexer = Lexer{ .rest = text, .arena = arena, .context = &machine.context };
+        // Errors in the first token precede execute's lookahead correction.
+        errdefer machine.source.line -|= std.mem.countScalar(u8, lexer.rest, '\n') + @as(usize, @intFromBool(machine.source.terminated));
         return .{ .machine = machine, .token = try lexer.next(), .lexer = lexer };
     }
     fn take(p: *Parser) !Token {
@@ -594,6 +610,13 @@ const Machine = struct {
             error.NoValue => std.debug.print("{s} (func) returns no value", .{m.context}),
             error.ProcedureValue => std.debug.print("{s} (proc) returns value", .{m.context}),
             error.ReturnOutside => std.debug.print("return used outside definition", .{}),
+            error.NameTooLong => std.debug.print("name too long {s}", .{m.context}),
+            error.StringTooLong => {
+                var buf: [Lexer.max_token * 3]u8 = undefined;
+                var out = Io.Writer.fixed(&buf);
+                @import("utf.zig").writeFmtString(&out, m.context) catch unreachable;
+                std.debug.print("string too long {s}", .{out.buffered()});
+            },
             error.MissingQuote => std.debug.print("missing quote ", .{}),
             error.NonNumber => std.debug.print("non-number read into {s}", .{m.context}),
             else => std.debug.print("syntax error", .{}),
