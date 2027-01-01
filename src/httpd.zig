@@ -23,7 +23,9 @@ pub fn hurlunesc(a: Alloc, s: Str) !Str {
     while (i < s.len) : (i += 1) {
         if (s[i] == '%') {
             if (s.len - i < 3) break;
-            bytes[n] = std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16) catch break;
+            const hi = std.fmt.charToDigit(s[i + 1], 16) catch break;
+            const lo = std.fmt.charToDigit(s[i + 2], 16) catch break;
+            bytes[n] = (hi << 4) | lo;
             i += 2;
         } else bytes[n] = s[i];
         if (bytes[n] == 0) break;
@@ -330,7 +332,7 @@ pub fn hokheaders(out: *Io.Writer, req: *const Request, stamp: u32) !void {
     try out.writeAll("HTTP/1.1 200 OK\r\nServer: Plan9\r\nDate: ");
     try hdatefmt(out, stamp);
     try out.writeAll("\r\n");
-    try connectionHeader(out, req);
+    try out.writeAll(connectionLine(req));
 }
 
 /// Codes and messages from libhttpd/fail.c. HOK is a success sentinel,
@@ -369,13 +371,15 @@ const diagnostics = [_]Diagnostic{
     .{ .status = "501 Not Implemented", .title = "Impossible format", .message = "This server cannot produce %s in any of the formats your client accepts." },
 };
 
-fn connectionHeader(out: *Io.Writer, req: ?*const Request) !void {
+const keep_alive_header = "Connection: Keep-Alive\r\n";
+
+fn connectionLine(req: ?*const Request) Str {
     if (req) |r| {
         const close = if (r.server.reader.state == .received_head) connectionToken(r, "close") else !r.head.keep_alive;
-        if (close) return out.writeAll("Connection: close\r\n");
-        if (http11(r)) return;
+        if (close) return "Connection: close\r\n";
+        if (http11(r)) return "";
     }
-    try out.writeAll("Connection: Keep-Alive\r\n");
+    return keep_alive_header;
 }
 
 // snprint leaves room for a terminating NUL and writes whole runes only.
@@ -400,6 +404,10 @@ fn failureBody(buf: *[Hio.size - 1]u8, diagnostic: Diagnostic, detail: Str) Str 
 /// reference %s, detail is inserted verbatim. Escape untrusted text first.
 /// Pass null when the request line could not be parsed.
 pub fn hfail(out: *Io.Writer, req: ?*const Request, stamp: u32, reason: HReason, detail: Str) !void {
+    try failureReply(out, stamp, reason, detail, connectionLine(req), req != null and req.?.head.method == .HEAD);
+}
+
+fn failureReply(out: *Io.Writer, stamp: u32, reason: HReason, detail: Str, connection: Str, head_only: bool) !void {
     if (reason == .HOK) return error.NotFailure;
     const diagnostic = diagnostics[@backingInt(reason)];
     var buf: [Hio.size - 1]u8 = undefined;
@@ -407,9 +415,9 @@ pub fn hfail(out: *Io.Writer, req: ?*const Request, stamp: u32, reason: HReason,
     try out.print("HTTP/1.1 {s}\r\nDate: ", .{diagnostic.status});
     try hdatefmt(out, stamp);
     try out.print("\r\nServer: Plan9\r\nContent-Type: text/html\r\nContent-Length: {d}\r\n", .{body.len});
-    try connectionHeader(out, req);
+    try out.writeAll(connection);
     try out.writeAll("\r\n");
-    if (req == null or req.?.head.method != .HEAD) try out.writeAll(body);
+    if (!head_only) try out.writeAll(body);
     try out.flush();
 }
 
@@ -463,6 +471,112 @@ pub fn http11(req: *const Request) bool {
     return req.head.version == .@"HTTP/1.1";
 }
 
+/// Legacy libhttpd request state. Owns the original line and decoded fields.
+pub const HttpReq = struct {
+    arena: std.heap.ArenaAllocator,
+    line: Str,
+    meth: Str = "",
+    uri: Str = "",
+    urihost: ?Str = null,
+    search: ?Str = null,
+    searchpairs: []const Query = &.{},
+    vermaj: i32 = 0,
+    vermin: i32 = 0,
+
+    pub fn deinit(req: *HttpReq) void {
+        req.arena.deinit();
+        req.* = undefined;
+    }
+
+    pub fn isHttp11(req: *const HttpReq) bool {
+        return req.vermaj > 1 or (req.vermaj == 1 and req.vermin > 0);
+    }
+
+    fn reject(req: *HttpReq, out: *Io.Writer, stamp: u32, reason: HReason, detail: Str) !HttpReq {
+        var escaped = Io.Writer.Allocating.init(req.arena.allocator());
+        defer escaped.deinit();
+        try httpfmt(&escaped.writer, detail);
+        try failureReply(out, stamp, reason, escaped.written(), if (req.isHttp11()) "" else keep_alive_header, std.mem.eql(u8, req.meth, "HEAD"));
+        return error.InvalidRequest;
+    }
+};
+
+/// Read one request line or the remaining header block through its blank
+/// line. Pass the unused part of the header log to retain the shared limit.
+pub fn hgethead(in: *Hio, buf: []u8, many: bool) !Str {
+    var start: usize = 0;
+    for (buf[0..@min(buf.len, Hio.size)], 0..) |*byte, i| {
+        byte.* = in.getc() orelse {
+            if (in.isError()) return error.ReadFailed;
+            return if (i == 0) error.EndOfStream else error.Truncated;
+        };
+        if (byte.* != '\n') continue;
+        if (!many or i == start or (i == start + 1 and buf[start] == '\r')) return buf[0 .. i + 1];
+        start = i + 1;
+    }
+    return error.HeaderTooLong;
+}
+
+// strtoul consumes a decimal prefix, leaving the unparsed suffix for the
+// original version diagnostic. The stored version numbers are C ints.
+fn versionNumber(rest: *Str) i32 {
+    var s = rest.*;
+    const negative = std.mem.startsWith(u8, s, "-");
+    if (negative or std.mem.startsWith(u8, s, "+")) s = s[1..];
+    var n: u64 = 0;
+    var overflow = false;
+    const initial = s.len;
+    while (s.len != 0 and std.ascii.isDigit(s[0])) : (s = s[1..]) {
+        const digit = s[0] - '0';
+        if (n > (std.math.maxInt(u64) - @as(u64, digit)) / 10) overflow = true;
+        n = n *% 10 +% digit;
+    }
+    if (s.len == initial) return 0;
+    rest.* = s;
+    if (overflow) return -1;
+    return @bitCast(@as(u32, @truncate(if (negative) 0 -% n else n)));
+}
+
+/// Parse one Plan 9 request line without consuming any headers or body.
+/// On a syntax failure the diagnostic is written to out before returning
+/// InvalidRequest. The Hio source controls blocking and timeouts.
+pub fn hparsereq(a: Alloc, in: *Hio, out: *Io.Writer, stamp: u32) !HttpReq {
+    var buf: [Hio.size]u8 = undefined;
+    const line = try hgethead(in, &buf, false);
+    var req = HttpReq{ .arena = .init(a), .line = undefined };
+    errdefer req.deinit();
+    const arena = req.arena.allocator();
+    req.line = try arena.dupe(u8, line);
+    var words = std.mem.tokenizeAny(u8, req.line, " \t\r\n");
+    req.meth = std.mem.sliceTo(words.next() orelse return req.reject(out, stamp, .HSyntax, ""), 0);
+    const raw = std.mem.sliceTo(words.next() orelse return req.reject(out, stamp, .HSyntax, ""), 0);
+    if (raw.len == 0) return req.reject(out, stamp, .HSyntax, "");
+    if (words.next()) |word| {
+        var version = std.mem.sliceTo(word, 0);
+        if (!std.mem.startsWith(u8, version, "HTTP/")) return req.reject(out, stamp, .HUnkVers, version);
+        version = version[5..];
+        req.vermaj = versionNumber(&version);
+        if (req.vermaj != 1 or !std.mem.startsWith(u8, version, ".")) return req.reject(out, stamp, .HUnkVers, version);
+        version = version[1..];
+        req.vermin = versionNumber(&version);
+        if (version.len != 0) return req.reject(out, stamp, .HUnkVers, version);
+        if (words.next() != null) return req.reject(out, stamp, .HSyntax, "");
+    } else {
+        if (!std.mem.eql(u8, req.meth, "GET")) return req.reject(out, stamp, .HUnimp, req.meth);
+        req.vermin = 9;
+    }
+    const target = splitUri(raw, req.isHttp11());
+    if (req.isHttp11() and (!std.mem.startsWith(u8, target.path, "/") or std.mem.startsWith(u8, target.path, "//")))
+        return req.reject(out, stamp, .HBadReq, "");
+    if (target.host) |host| req.urihost = try std.ascii.allocLowerString(arena, host);
+    if (std.mem.cutScalar(u8, target.path, '?')) |pair| {
+        req.search = pair[1];
+        req.searchpairs = try hparsequery(arena, pair[1]);
+    }
+    req.uri = try absolutePath(arena, target.path);
+    return req;
+}
+
 const RequestUri = struct { path: Str, host: ?Str = null };
 
 fn requestUri(req: *const Request) !RequestUri {
@@ -470,8 +584,12 @@ fn requestUri(req: *const Request) !RequestUri {
     // header buffer only while it still belongs to this request.
     if (req.server.reader.state != .received_head) return .{ .path = "/" };
     const head = try Request.Head.parse(req.head_buffer);
-    var target = std.mem.sliceTo(head.target, '#');
-    if (http11(req)) {
+    return splitUri(head.target, http11(req));
+}
+
+fn splitUri(raw: Str, modern: bool) RequestUri {
+    var target = std.mem.sliceTo(raw, '#');
+    if (modern) {
         if (std.ascii.startsWithIgnoreCase(target, "http://")) target = target[5..];
         if (std.mem.startsWith(u8, target, "//")) {
             // parseuri ignores the port of an absolute request URI.
@@ -547,7 +665,7 @@ pub fn hredirected(out: *Io.Writer, req: *const Request, a: Alloc, stamp: u32, h
     try out.print("HTTP/1.1 {s}\r\nDate: ", .{how});
     try hdatefmt(out, stamp);
     try out.print("\r\nServer: Plan9\r\nContent-type: text/html\r\nContent-Length: {d}\r\nLocation: {s}\r\n", .{ reply.body.len, reply.location });
-    try connectionHeader(out, req);
+    try out.writeAll(connectionLine(req));
     try out.writeAll("\r\n");
     if (req.head.method != .HEAD) try out.writeAll(reply.body);
     try out.flush();
@@ -567,7 +685,10 @@ pub fn hmoved(req: *Request, a: Alloc, uri: Str) !void {
 // Reproduce the path used in libhttpd's diagnostics. This is a display
 // path, never a filesystem authorization check.
 fn diagnosticPath(a: Alloc, req: *const Request) !Str {
-    const target = (try requestUri(req)).path;
+    return absolutePath(a, (try requestUri(req)).path);
+}
+
+fn absolutePath(a: Alloc, target: Str) !Str {
     const decoded = try hurlunesc(a, std.mem.sliceTo(target, '?'));
     defer a.free(decoded);
     const path = decoded[0 .. std.mem.findAny(u8, decoded, "\x60;| ") orelse decoded.len];
@@ -844,4 +965,90 @@ test "libhttpd URL and body limits truncate separately on an escape boundary" {
     try t.expectEqual(65542, location.len);
     try t.expect(std.mem.endsWith(u8, location, "%25"));
     try t.expectEqual(32767, reply[1].len);
+}
+
+test "libhttpd legacy request retains query pairs and leaves headers and body unread" {
+    const t = std.testing;
+    const line = "GET /dir/../doc/%E9?a+b=1&z=x+y#frag HTTP/1.1\r\n";
+    const headers = "Host: local\r\nContent-Length: 1\r\n\r\n";
+    var reader = Io.Reader.fixed(line ++ headers ++ "X");
+    var io = Hio.reader(&reader);
+    var buf: [Hio.size]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var req = try hparsereq(t.allocator, &io, &out, 0);
+    defer req.deinit();
+    try t.expectEqualStrings(line, req.line);
+    try t.expect(req.isHttp11());
+    try t.expectEqualStrings("GET", req.meth);
+    try t.expectEqualStrings("/doc/é", req.uri);
+    try t.expectEqualStrings("a+b=1&z=x+y", req.search.?);
+    try t.expectEqualStrings("z", req.searchpairs[0].key);
+    try t.expectEqualStrings("x y", req.searchpairs[0].value);
+    try t.expectEqualStrings("a b", req.searchpairs[1].key);
+    try t.expectEqual(0, out.end);
+    try t.expectEqualStrings(headers, try hgethead(&io, buf[req.line.len..], true));
+    try t.expectEqual('X', io.getc().?);
+    try t.expectError(error.EndOfStream, hparsereq(t.allocator, &io, &out, 0));
+}
+
+test "libhttpd legacy request versions and absolute paths" {
+    const t = std.testing;
+    const cases = [_]struct { Str, i32, i32, Str, ?Str }{
+        .{ "GET plain\n", 0, 9, "/plain", null },
+        .{ "GET http://EXAMPLE.com:88/a/b/ HTTP/1.4\r\n", 1, 4, "/a/b/", "example.com" },
+        .{ "GET /x%+1tail HTTP/1.1\n", 1, 1, "/x", null },
+        .{ "GET /a HTTP/1.\n", 1, 0, "/a", null },
+        .{ "GET /a HTTP/+1.-3\n", 1, -3, "/a", null },
+        .{ "GET //host HTTP/1.1\n", 1, 1, "/", "host" },
+        .{ "GET /bin/httpd HTTP/1.0\n", 1, 0, "/", null },
+        .{ "GET /x//y HTTP/1.1\n", 1, 1, "/x//y", null },
+        .{ "GET /a/%2e%2e/b%3Fm HTTP/1.1\n", 1, 1, "/b?m", null },
+        .{ "GET http://Ex:123 HTTP/1.0\n", 1, 0, "/http://Ex:123", null },
+    };
+    for (cases) |case| {
+        var reader = Io.Reader.fixed(case[0]);
+        var io = Hio.reader(&reader);
+        var out = Io.Writer.fixed(&.{});
+        var req = try hparsereq(t.allocator, &io, &out, 0);
+        defer req.deinit();
+        try t.expectEqual(case[1], req.vermaj);
+        try t.expectEqual(case[2], req.vermin);
+        try t.expectEqualStrings(case[3], req.uri);
+        if (case[4]) |host| try t.expectEqualStrings(host, req.urihost.?) else try t.expect(req.urihost == null);
+    }
+}
+
+test "libhttpd request line diagnostics preserve version suffixes and HEAD suppression" {
+    const t = std.testing;
+    const cases = [_]struct { Str, Str, Str }{
+        .{ "PUT /x\n", "501 Not implemented", "the PUT command." },
+        .{ "GET / HTTP/2.0\n", "501 Not Implemented", "version .0." },
+        .{ "GET / HTTP/1.1x\n", "501 Not Implemented", "version x." },
+        .{ "GET / HTTP/1.1 b\n", "400 Bad Request", "incoherent syntax." },
+        .{ "GET bad HTTP/1.1\n", "400 Bad Request", "could not understand." },
+        .{ "GET http://Host//a HTTP/1.1\n", "400 Bad Request", "could not understand." },
+        .{ "HEAD / HTTP/2.0\n", "501 Not Implemented", "Content-Length: 153\r\n\r\n" },
+    };
+    for (cases) |case| {
+        var reader = Io.Reader.fixed(case[0]);
+        var io = Hio.reader(&reader);
+        var buf: [2048]u8 = undefined;
+        var out = Io.Writer.fixed(&buf);
+        try t.expectError(error.InvalidRequest, hparsereq(t.allocator, &io, &out, 0));
+        try t.expect(std.mem.startsWith(u8, out.buffered()[9..], case[1]));
+        try t.expect(std.mem.find(u8, out.buffered(), case[2]) != null);
+        if (case[0][0] == 'H') try t.expect(std.mem.endsWith(u8, out.buffered(), "\r\n\r\n"));
+    }
+}
+
+test "libhttpd request log rejects oversized and truncated lines" {
+    const t = std.testing;
+    const long: [Hio.size]u8 = @splat('a');
+    var reader = Io.Reader.fixed(&long);
+    var io = Hio.reader(&reader);
+    var out = Io.Writer.fixed(&.{});
+    try t.expectError(error.HeaderTooLong, hparsereq(t.allocator, &io, &out, 0));
+    reader = Io.Reader.fixed("GET /");
+    io = Hio.reader(&reader);
+    try t.expectError(error.Truncated, hparsereq(t.allocator, &io, &out, 0));
 }
