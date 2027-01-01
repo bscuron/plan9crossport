@@ -23,6 +23,7 @@ const Client = struct {
     hints: Drag.Hints = .{},
     outer: ?X.Rect = null,
     activation: u64 = 0,
+    lowered: bool = false,
     hold: bool = false,
     protocols: Protocols = .{},
     transient_for: u32 = 0,
@@ -480,6 +481,11 @@ const Manager = struct {
             (if (active) @as(u32, 0x55aaaa) else 0x9eeeee);
         try m.w.request(2, 0, &.{ id, 8, color }, "");
     }
+    fn top(m: *Manager, i: usize) void {
+        var client = m.clients.orderedRemove(i);
+        client.lowered = false;
+        m.clients.appendAssumeCapacity(client);
+    }
     // client.c active() changes focus history. Only an explicit top()
     // changes the order used by shuffle, even if the frame already rose.
     fn focus(m: *Manager, id: u32, mode: enum { raise, raised, restore }) !void {
@@ -504,13 +510,12 @@ const Manager = struct {
                 if (m.find(id)) |i| {
                     m.keyboard.sequence += 1;
                     m.clients.items[i].activation = m.keyboard.sequence;
-                    if (mode != .restore) {
-                        const client = m.clients.orderedRemove(i);
-                        m.clients.appendAssumeCapacity(client);
-                    }
                 }
             }
             try m.property(m.atoms.active, 33, id);
+        }
+        if (mode != .restore) {
+            if (m.find(id)) |i| m.top(i);
         }
         if (mode == .raise and id != 0) try m.w.request(12, 0, &.{ id, 64, 0 }, "");
         try m.w.request(42, 1, &.{ if (id == 0) m.w.id + 32 else id, 0 }, "");
@@ -520,18 +525,20 @@ const Manager = struct {
         // Shift-Alt-Tab rotates rio's client list. The original lowers
         // the child within its frame, leaving the frame itself in place.
         const list = m.clients.items;
+        if (list.len == 0) return;
         if (reverse) {
-            var i = list.len;
-            while (i > 0) {
-                i -= 1;
-                if (list[i].state != .mapped) continue;
-                const c = m.clients.orderedRemove(i);
-                m.clients.insertAssumeCapacity(0, c);
-                return;
-            }
+            // shuffle rotates the head regardless of client state.
+            var c = m.clients.orderedRemove(list.len - 1);
+            c.lowered = true;
+            m.clients.insertAssumeCapacity(0, c);
         } else {
-            for (list) |c| {
-                if (c.state == .mapped and c.id != m.focused) return m.focus(c.id, .raise);
+            // The C loop stops before the last link. A reverse rotation
+            // places a client beyond the manager's own unmapped windows,
+            // at that excluded tail. The next eligible client may already
+            // have focus, but top() still moves it to the front.
+            for (list, 0..) |c, i| {
+                if (i == 0 and c.lowered) continue;
+                if (c.state == .mapped) return m.focus(c.id, .raise);
             }
         }
     }
@@ -696,10 +703,9 @@ const Manager = struct {
             // maps the client. NormalState raises it without taking
             // focus unless it is a transient of the current client.
             try m.show(c, true);
-            const client = m.clients.orderedRemove(i);
-            m.clients.appendAssumeCapacity(client);
+            if (m.ownerCurrent(c.transient_for)) return m.focus(id, .raise);
+            m.top(i);
             try m.w.request(12, 0, &.{ id, 64, 0 }, "");
-            if (m.ownerCurrent(client.transient_for)) try m.focus(id, .raised);
             return;
         }
         const attr = try m.q.attributes(id);
