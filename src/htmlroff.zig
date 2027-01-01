@@ -88,6 +88,7 @@ pub const Renderer = struct {
     continued: bool = false,
     input_depth: u8 = 0,
     at_eof: bool = false,
+    output_trap: ?Str = null,
     requests: std.StringHashMapUnmanaged(Str) = .empty,
     tags: std.ArrayList(Tag) = .empty,
     blocks: std.ArrayList(Tag) = .empty,
@@ -222,10 +223,25 @@ pub const Renderer = struct {
     fn changeFont(r: *Renderer, f: anytype) !void {
         r.face = f.style.face;
         r.size = f.style.size;
-        const body = f.macros.get("font") orelse return;
+        try r.runMacro(f, "font", false);
+    }
+    fn runMacro(r: *Renderer, f: anytype, key: Str, before_newline: bool) !void {
+        const body = f.macros.get(key) orelse return;
         // runmacro1 restores the enclosing line's beginning-of-line flag.
         const started = r.line_started;
-        defer r.line_started = started;
+        const continued = r.continued;
+        r.continued = false;
+        defer {
+            r.line_started = started;
+            r.continued = continued;
+        }
+        // The shared interpreter normally enters a macro after the
+        // caller's newline. Output traps interrupt the current line.
+        const interrupted = before_newline and r.input_depth == r.source.depth;
+        if (interrupted) r.source.line -|= 1;
+        defer if (interrupted) {
+            r.source.line +|= 1;
+        };
         try f.invoke(body, "", r.input_depth);
     }
     pub fn takeName(s: *Str) Str {
@@ -398,6 +414,22 @@ pub const Renderer = struct {
             try r.pointSize(f, f.relative(arg, 'u', f.style.size));
         } else if (eq(cmd, "ss") or eq(cmd, "cs") or eq(cmd, "bd") or eq(cmd, "mc") or eq(cmd, "nm") or eq(cmd, "nn") or eq(cmd, "tr") or eq(cmd, "tl")) {
             r.warn("ignoring", label);
+        } else if (eq(cmd, "wh") or eq(cmd, "ch")) {
+            // htmlroff/t7.c has just one output trap, at position zero.
+            // Moving to a nonzero position leaves it in place.
+            if (arg.len == 0) return true;
+            const second = rest[0 .. std.mem.findAny(u8, rest, " \t") orelse rest.len];
+            if (eq(cmd, "wh")) {
+                if (f.value(arg, 'u') == 0) r.output_trap = if (second.len == 0) null else second;
+            } else if (second.len == 0) {
+                if (eq(r.output_trap orelse "", arg)) r.output_trap = null;
+            } else if (f.value(second, 'u') == 0) r.output_trap = arg;
+        } else if (eq(cmd, "dt")) {
+            if (r.at_eof) {
+                std.debug.print("htmlroff: <no input>: ignoring diversion trap\n", .{});
+            } else {
+                std.debug.print("htmlroff: {s}:{d}: ignoring diversion trap\n", .{ r.source.path, r.source.line +| 1 });
+            }
         } else if (eq(cmd, "em")) {
             if (arg.len == 0) {
                 r.warn("not enough arguments for", label);
@@ -490,6 +522,10 @@ pub const Renderer = struct {
         try r.out.print("<p style=\"margin-top: 0; margin-bottom: {d:.2}in\"></p>\n", .{inches(n)});
     }
     fn open(r: *Renderer, f: anytype) !void {
+        if (r.output_trap) |key| {
+            r.output_trap = null;
+            try r.runMacro(f, key, true);
+        }
         r.line_started = true;
         if (r.paragraph) return;
         r.paragraph = true;
@@ -663,6 +699,10 @@ pub const Renderer = struct {
                         if (c != 'N' or arg.malformed) continue;
                         const value = f.value(arg.bytes, 'u');
                         if (value <= 0) continue;
+                        if (value == '\n') {
+                            try r.newline(f, true);
+                            continue;
+                        }
                         try r.style(f);
                         try r.literal(if (value > utf.max) 0xfffd else @intCast(value), f.fill);
                     },
@@ -708,11 +748,21 @@ pub const Renderer = struct {
             r.continued = r.line_started;
             return;
         }
+        try r.newline(f, false);
+    }
+    fn newline(r: *Renderer, f: anytype, generated: bool) !void {
         if (!r.line_started) {
             try r.space(f.spacing);
         } else if (!f.fill or f.center > 0) try r.close();
         if (f.center > 0) f.center -= 1;
         try r.out.writeByte('\n');
+        r.line_started = false;
+        // Count logical newlines, including blank lines and macro text,
+        // after no-fill and centering have closed the current paragraph.
+        if (f.input_left > 0) {
+            f.input_left -= 1;
+            if (f.input_left == 0) try r.runMacro(f, f.input_macro, generated);
+        }
     }
 };
 

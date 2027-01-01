@@ -227,6 +227,44 @@ check(".rm sp\na\n.sv 2\nb")
 check(".rm html ihtml ft nf\n.html H <section>\n.ihtml I <em>\n.ft B\n.nf\nx\ny")
 check(".rn br previous\n.de br\n.previous\ncalled\n..\na\n.br\nb")
 
+# One-shot traps run synchronously, after a logical newline or before
+# the first output character. The macro can install another trap.
+trap = ".de TR\n<TR>\n..\n"
+for body in (
+    ".it 1 TR\none\ntwo",
+    ".it 1 TR\n\nab",
+    ".it 2 TR\n.br\none\n.ft B\ntwo\nthree",
+    ".it 1 TR\nx\\c\ny\nz",
+    ".it 1 TR\n.if 1 Hello\nok",
+    ".it 1 TR\nx\\\ny\nz",
+    ".it 1 TR\n.de M\nhello\n..\n.M\nok",
+    ".it 1 TR\n.it\nx",
+    ".it 1 TR\n.it 1\nx",
+    ".it 1 TR\n.ds X Hi\n\\*X\na",
+    ".it 1 TR\n.nf\nOne\nTwo",
+    ".it 1 TR\n\\&\ny",
+    '.it 1 TR\n.\\"hi\ny\nz',
+    '.it 1 TR\n\\"hi\ny\nz',
+    ".it 1 TR\n\\N'10'",
+    ".it 1 TR\n.ce 1\nTitle\nBody",
+    ".it 1 TR\n.de TR\nreplacement\n..\nX\nY",
+    ".wh 0 TR\nx\ny",
+    ".wh 0 TR\n\nx",
+    ".wh 0 TR\n.html - <hr/>\nx",
+    ".wh 0 TR\n.ch TR 10\nx",
+    ".wh 0 TR\n.ch XX\nx",
+    ".wh 0 TR\n.ch TR\nx",
+    ".wh 0 TR\n.wh 0\nx",
+    ".wh 1 TR\n.ch TR 0\nx\nx",
+    ".it 1 TR\n.wh 0 TR\nx\ny",
+    ".dt 1 TR\nx",
+    ".de MORE\n.it 1 TR\n..\n.it 1 MORE\none\ntwo\nthree",
+    ".de MORE\n.wh 0 TR\n..\n.wh 0 MORE\nabc",
+):
+    check(trap + body)
+check(".de TR\nx\\(zz\n..\n.wh 0 TR\n.it 1 TR\nABC")
+check(".de TR\nx\\(zz\n..\n.it 1 TR\nABC")
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     src = root / "doc"

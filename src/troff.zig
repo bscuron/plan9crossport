@@ -1299,8 +1299,8 @@ const Formatter = struct {
             return;
         }
         if (eq(cmd, "it")) {
-            f.input_left = f.value(arg, 'u');
             f.input_macro = takeWord(&line_text);
+            f.input_left = if (f.html != null and f.input_macro.len == 0) 0 else f.value(arg, 'u');
             return;
         }
         if (eq(cmd, "em")) {
@@ -1549,7 +1549,7 @@ const Formatter = struct {
                     continue;
                 }
             }
-            if (starts(raw, ".\\\"") or starts(raw, "\\\"")) continue;
+            if (starts(raw, ".\\\"") or (f.html == null and starts(raw, "\\\""))) continue;
             var rest = if (raw.len != 0 and (raw[0] == '.' or raw[0] == 39)) raw[1..] else "";
             const label = takeWord(&rest);
             const cmd = if (f.html) |*html| html.resolve(label) else label;
