@@ -7458,7 +7458,7 @@ const View = struct {
         }
         // frselect keeps the original tag but uses the actual pointer
         // position, including rows above and below its frame.
-        if (v.tagging and m.buttons & 1 != 0) {
+        if (!v.chord and v.tagging and m.buttons & 1 != 0) {
             const owner = v.activeWindow();
             if (v.header) |index| {
                 const band: Band = if (index == 0) .row else .column;
@@ -8674,7 +8674,13 @@ test "Acme tag drags into other rows reach the original frame boundaries" {
             try v.mouse(.{ .buttons = 1, .x = x, .y = 0, .time = time + 5 });
             try t.expectEqual(Range{ .start = 0, .end = pos }, dot.*);
         }
-        try v.mouse(.{ .buttons = 0, .x = x, .y = 0, .time = time + 6 });
+        // A wheel tick ends frselect, even when B1 remains down.
+        const selected = dot.*;
+        try v.mouse(.{ .buttons = 17, .x = x, .y = y, .time = time + 6 });
+        try v.mouse(.{ .buttons = 1, .x = x, .y = y, .time = time + 7 });
+        try v.mouse(.{ .buttons = 1, .x = x + 10, .y = y, .time = time + 8 });
+        try t.expectEqual(selected, dot.*);
+        try v.mouse(.{ .buttons = 0, .x = x, .y = 0, .time = time + 9 });
     }
 }
 

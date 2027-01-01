@@ -1390,9 +1390,13 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 // or scrollbar does not disable the cut and paste chords.
                 // On each button change wselect uses the whole mask. Cut
                 // takes priority until B2 is released, even if B3 came last.
-                if (changed and (selection.start != null or chord == .edit) and buttons & 6 != 0) {
+                // A wheel tick also ends frselect. Keep the selection
+                // fixed for further button changes until all are up.
+                if (changed and selection.start != null) {
                     chord = .edit;
                     selection = .{};
+                }
+                if (changed and chord == .edit and buttons & 6 != 0) {
                     editor.action(if (buttons & 2 != 0) .cut else .paste, &text, &grid, &session) catch |err| std.debug.print("9term: {s}\n", .{@errorName(err)});
                     dirty = true;
                 }
