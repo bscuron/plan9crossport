@@ -69,6 +69,11 @@ const GlyphMap = struct {
 };
 
 pub const Renderer = struct {
+    const Diversion = struct {
+        key: Str,
+        parent: *Io.Writer,
+        output: Io.Writer.Allocating,
+    };
     const Tag = struct { id: Str, start: Str, end: Str };
     const Definition = struct {
         label: Str,
@@ -103,7 +108,10 @@ pub const Renderer = struct {
     decision_count: usize = 0,
     skip_depth: usize = 0,
     skip_next: bool = false,
-    overflow: bool = false,
+    failed: bool = false,
+    diversions: [20]Diversion = undefined,
+    diversion_depth: usize = 0,
+    formatted: std.StringHashMapUnmanaged(std.ArrayList(Str)) = .empty,
     dot: Str = ".",
     tick: Str = "'",
     escape: Str = "\\",
@@ -399,6 +407,8 @@ pub const Renderer = struct {
     }
     pub fn rename(r: *Renderer, from: Str, to: Str) !void {
         _ = r.requests.remove(to);
+        _ = r.formatted.remove(to);
+        if (r.formatted.fetchRemove(from)) |old| try r.formatted.put(r.a, to, old.value);
         if (r.requests.fetchRemove(from)) |old| try r.requests.put(r.a, to, old.value);
     }
     pub fn resolve(r: *Renderer, label: Str) Str {
@@ -477,6 +487,7 @@ pub const Renderer = struct {
         }
         if (!def.ignore) {
             _ = f.saved.remove(def.key);
+            _ = r.formatted.remove(def.key);
             try f.macros.put(r.a, def.key, def.body.written());
         }
     }
@@ -561,7 +572,7 @@ pub const Renderer = struct {
                 if (eq(cmd, "ie")) {
                     if (r.decision_count == r.decisions.len) {
                         std.debug.print("{s}: {s}ie overflow\n", .{ r.program, r.dot });
-                        r.overflow = true;
+                        r.failed = true;
                         f.stopped = true;
                         return null;
                     }
@@ -588,10 +599,57 @@ pub const Renderer = struct {
         if (r.at_eof) return std.debug.print("htmlroff: <no input>: {s} {s}{s}\n", .{ msg, r.dot, cmd });
         std.debug.print("htmlroff: {s}:{d}: {s} {s}{s}\n", .{ r.source.path, r.source.line +| 1, msg, r.dot, cmd });
     }
+    // t7.c saves already formatted output in chunks. A nested diversion
+    // closes the current chunk and resumes it in a new one on return.
+    fn flushDiversion(r: *Renderer) !void {
+        if (r.diversion_depth == 0) return;
+        const div = &r.diversions[r.diversion_depth - 1];
+        const entry = try r.formatted.getOrPut(r.a, div.key);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(r.a, div.output.written());
+        div.output = .init(r.a);
+    }
+    fn divert(r: *Renderer, f: anytype, key: Str, append: bool) !void {
+        try r.close();
+        try r.flushDiversion();
+        if (key.len == 0) {
+            if (r.diversion_depth != 0) {
+                r.diversion_depth -= 1;
+                r.out = r.diversions[r.diversion_depth].parent;
+            }
+            return;
+        }
+        if (r.diversion_depth == r.diversions.len) {
+            std.debug.print("{s}: {s}di overflow\n", .{ r.program, r.dot });
+            r.failed = true;
+            f.stopped = true;
+            return;
+        }
+        if (!append) {
+            _ = r.formatted.remove(key);
+            _ = f.macros.remove(key);
+        }
+        const div = &r.diversions[r.diversion_depth];
+        div.* = .{ .key = key, .parent = r.out, .output = .init(r.a) };
+        r.diversion_depth += 1;
+        r.out = &div.output.writer;
+    }
+    pub fn replay(r: *Renderer, f: anytype, key: Str) !bool {
+        const chunks = r.formatted.get(key) orelse return false;
+        try r.close();
+        for (chunks.items) |chunk| {
+            try r.out.writeAll(chunk);
+            try r.newline(f, false);
+        }
+        return true;
+    }
     // htmlroff/t3.c through t6.c use different default units and
     // break rules from the typesetter, including signed indents.
     pub fn layout(r: *Renderer, f: anytype, cmd: Str, label: Str, arg: Str, rest: Str) !bool {
-        if (eq(cmd, "cc") or eq(cmd, "c2") or eq(cmd, "ec")) {
+        if (eq(cmd, "di") or eq(cmd, "da")) {
+            if (rest.len != 0) r.warn("extra arguments to", label);
+            try r.divert(f, arg, label.len < 2 or label[1] != 'i');
+        } else if (eq(cmd, "cc") or eq(cmd, "c2") or eq(cmd, "ec")) {
             const default: Str = if (eq(cmd, "cc")) "." else if (eq(cmd, "c2")) "'" else "\\";
             const first = if (utf.decode(arg)) |c| arg[0..c.width] else default;
             if (eq(cmd, "cc")) r.dot = first else if (eq(cmd, "c2")) r.tick = first else r.escape = first;
@@ -721,10 +779,10 @@ pub const Renderer = struct {
         try r.out.print("<p style=\"margin-top: 0; margin-bottom: {d:.2}in\"></p>\n", .{inches(n)});
     }
     fn open(r: *Renderer, f: anytype) !void {
-        if (r.output_trap) |key| {
+        if (r.diversion_depth == 0) if (r.output_trap) |key| {
             r.output_trap = null;
             try r.runMacro(f, key, true);
-        }
+        };
         r.line_started = true;
         if (r.paragraph) return;
         r.paragraph = true;

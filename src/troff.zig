@@ -1551,6 +1551,7 @@ const Formatter = struct {
         if (label.len == 0) return;
         const cmd = if (f.html) |*html| html.resolve(label) else label;
         if (f.html == null or cmd.len == 0) {
+            if (f.html) |*html| if (try html.replay(f, label)) return;
             if (f.saved.get(label)) |lines| return f.replay(lines);
             if (f.macros.get(label)) |body| return f.invoke(body, line_text, depth);
             if (cmd.len == 0) return;
@@ -1567,8 +1568,12 @@ const Formatter = struct {
             }
             return;
         }
-        if (eq(cmd, "tm")) {
+        if (eq(cmd, "tm") or (f.html != null and eq(cmd, "ab"))) {
             std.debug.print("{s}\n", .{line_text});
+            if (eq(cmd, "ab")) {
+                f.html.?.failed = true;
+                f.stopped = true;
+            }
             return;
         }
         if (eq(cmd, "ex")) {
@@ -1582,6 +1587,7 @@ const Formatter = struct {
         if (f.html == null and eq(cmd, "tl")) return f.title(line_text);
         const arg = takeWord(&line_text);
         if (f.html) |*html| {
+            if (eq(cmd, "ds")) _ = html.formatted.remove(arg);
             if (eq(cmd, "html") or eq(cmd, "ihtml")) return html.request(cmd[0] == 'i', arg, line_text);
             if (try html.layout(f, cmd, label, arg, line_text)) return;
             if (eq(cmd, "lf") and arg.len != 0) {
@@ -1723,6 +1729,7 @@ const Formatter = struct {
                 _ = f.saved.remove(key);
                 if (f.html) |*html| {
                     _ = html.requests.remove(key);
+                    _ = html.formatted.remove(key);
                 } else break;
             }
             return;
@@ -2249,7 +2256,7 @@ pub fn htmlRun(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, pr
     }
     for (args) |path| try f.file(path, 0);
     if (args.len == 0 or stdin) try f.file("-", 0);
-    if (f.html.?.overflow) return 1;
+    if (f.html.?.failed) return 1;
     try f.html.?.finishDefinition(&f, true);
     f.html.?.fragment = "";
     f.html.?.skip_depth = 0;
@@ -2259,7 +2266,7 @@ pub fn htmlRun(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, pr
     f.html.?.at_eof = true;
     f.html.?.continued = false;
     if (f.macros.get("eof")) |body| try f.invoke(body, "", 0);
-    if (f.html.?.overflow) return 1;
+    if (f.html.?.failed) return 1;
     try f.html.?.finishDefinition(&f, true);
     try f.html.?.close();
     try f.html.?.closeBlocks(0);
