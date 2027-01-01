@@ -727,11 +727,25 @@ const Window = struct {
         return w.getPath(h, try w.path());
     }
 
+    // Command arguments have been resolved to absolute paths. A relative
+    // tag for the same file must still get the usual Put confirmation.
+    fn sameFileName(w: *Window, h: *Host, name: Str) !bool {
+        const tag = w.tag.items[0..w.name_len];
+        if (eq(name, tag)) return true;
+        if (tag.len == 0 or !std.fs.path.isAbsolute(name)) return false;
+        const cwd = try std.process.currentPathAlloc(h.io, h.a);
+        defer h.a.free(cwd);
+        const full = try std.fs.path.resolve(h.a, &.{ cwd, tag });
+        defer h.a.free(full);
+        if (@import("builtin").os.tag == .windows) return std.os.windows.eqlIgnoreCaseWtf8(name, full);
+        return eq(name, full);
+    }
+
     fn failedGet(w: *Window, h: *Host, name: Str, err: anyerror) !void {
         if (!w.isdir and err == error.FileNotFound) {
             // Interactive Get resets the shared text even for a missing
             // file. Retain the previous bytes as one recoverable change.
-            const same = eq(w.tag.items[0..w.name_len], name);
+            const same = try w.sameFileName(h, name);
             try w.replace(h, .{ .start = 0, .end = w.doc.body.items.len }, "");
             w.doc.resetViews();
             w.doc.warned = false;
@@ -747,7 +761,7 @@ const Window = struct {
 
     fn getPath(w: *Window, h: *Host, name: Str) !void {
         if (w.doc.body.items.len != 0 and !try w.canDiscard(h)) return error.Dirty;
-        const same = eq(name, w.tag.items[0..w.name_len]);
+        const same = try w.sameFileName(h, name);
         const file = try readText(h, name);
         const contents = file.text;
         w.doc.dirty = !same;
@@ -839,7 +853,7 @@ const Window = struct {
     }
     fn saveFile(w: *Window, h: *Host, name: Str, automatic: bool) !void {
         if (h.selfMount(name)) return error.SelfMount;
-        const same = eq(name, w.tag.items[0..w.name_len]);
+        const same = try w.sameFileName(h, name);
         const disk = Stamp.get(h.io, name);
         if (disk == null and automatic) {
             try h.warn("no auto-Put of {s}: No such file or directory\n", .{name});
@@ -2969,6 +2983,7 @@ const View = struct {
             text: Str,
             location: Str,
             path: ?Str = null,
+            source: ?*Window = null,
 
             fn deinit(value: Value, a: Alloc) void {
                 a.free(value.location);
@@ -3005,7 +3020,7 @@ const View = struct {
             const q0 = runes(text[0..r.start]);
             const q1 = q0 + runes(value);
             const location = if (name.len == 0) "" else if (q0 == q1) try std.fmt.allocPrint(h.a, "{s}:#{d}", .{ name, q0 }) else try std.fmt.allocPrint(h.a, "{s}:#{d},#{d}", .{ name, q0, q1 });
-            return .{ .text = value, .location = location, .path = path };
+            return .{ .text = value, .location = location, .path = path, .source = owner };
         }
     };
     const Sweep = struct {
@@ -3737,7 +3752,8 @@ const View = struct {
     fn selectedCommand(v: *View, owner: ?*Window, selected: Str) !void {
         return v.selectedWithArgument(owner, selected, null);
     }
-    fn selectedWithArgument(v: *View, owner: ?*Window, selected: Str, chord: ?Str) !void {
+    fn selectedWithArgument(v: *View, owner: ?*Window, selected: Str, argument: ?Argument.Value) !void {
+        const chord: ?Str = if (argument) |src| src.text else null;
         const text = std.mem.trim(u8, selected, " \t\r\n");
         const end = std.mem.findAny(u8, text, " \t\r\n") orelse text.len;
         const cmd = text[0..end];
@@ -3809,7 +3825,10 @@ const View = struct {
         if (eq(cmd, "Get") or eq(cmd, "Put")) {
             const h = v.host;
             if (w.isdir) return;
-            const name = try v.editPath(w, h.a, arg);
+            // getname takes expanded paths as-is. Only bare Put names
+            // are promoted relative to the argument's source directory.
+            const base = if (argument) |src| (if (eq(cmd, "Put") and std.fs.path.dirname(arg) == null) src.source else null) else w;
+            const name = try v.editPath(base, h.a, arg);
             defer h.a.free(name);
             if (eq(cmd, "Get")) {
                 w.getPath(h, name) catch |err| {
@@ -4347,11 +4366,7 @@ const View = struct {
         if (name.len == 0) return null;
         if (std.mem.findAny(u8, name, "\x00\n\r") != null) return null;
         const inc = if (include and w != null) try v.includePath(w.?, name) else null;
-        const path = inc orelse if (w) |owner| try v.editPath(owner, a, name) else blk: {
-            const cwd = try std.process.currentPathAlloc(v.host.io, a);
-            defer a.free(cwd);
-            break :blk try std.fs.path.resolve(a, &.{ cwd, name });
-        };
+        const path = inc orelse try v.editPath(w, a, name);
         errdefer a.free(path);
         if (inc != null or try v.lookupExists(path)) return path;
         a.free(path);
@@ -4371,7 +4386,7 @@ const View = struct {
         const argtext = if (eq(cmd, "Look") or eq(cmd, "Kill")) src.text else src.path orelse src.text;
         if (std.mem.findScalar(u8, needle, 0) != null or std.mem.findScalar(u8, argtext, 0) != null) return error.InvalidCommand;
         for ([_]Str{ "Tab", "Indent", "Look", "Edit", "Incl", "Dump", "Load", "Put", "Get" }) |name| {
-            if (eq(cmd, name)) return v.selectedWithArgument(w, needle, argtext);
+            if (eq(cmd, name)) return v.selectedWithArgument(w, needle, .{ .text = argtext, .location = src.location, .source = src.source });
         }
         var line = Io.Writer.Allocating.init(v.host.a);
         defer line.deinit();
@@ -4613,9 +4628,10 @@ const View = struct {
         defer h.a.free(msg);
         try h.output(0, msg);
     }
-    fn editPath(v: *View, w: *Window, a: Alloc, file: Str) !Str {
+    fn editPath(v: *View, owner: ?*Window, a: Alloc, file: Str) !Str {
         const cwd = try std.process.currentPathAlloc(v.host.io, a);
         defer a.free(cwd);
+        const w = owner orelse return std.fs.path.resolve(a, &.{ cwd, file });
         const name = w.tag.items[0..w.name_len];
         const dir = if (w.isdir) name else std.fs.path.dirname(name) orelse cwd;
         return std.fs.path.resolve(a, &.{ cwd, dir, file });
@@ -10018,6 +10034,62 @@ test "Acme X reads each document's relative file before applying any changes" {
     try t.expectEqualStrings("two\nend", y.doc.body.items);
     try y.history(&h, true);
     try t.expectEqualStrings("abc\n", x.doc.body.items);
+}
+
+test "Acme chorded Get and Put use the argument directory and protect the relative tag" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const root = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path });
+    defer a.free(root);
+    const tag = try std.fs.path.join(a, &.{ root, "file" });
+    defer a.free(tag);
+    const source_tag = try std.fs.path.join(a, &.{ root, "src", "notes" });
+    defer a.free(source_tag);
+    try tmp.dir.createDir(t.io, "src", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "disk" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "copy", .data = "untouched" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/input", .data = "source" });
+    const w = try h.create(tag);
+    try w.getFile(&h);
+    const source = try h.create(source_tag);
+    try source.write(&h, .body, "input:1 copy");
+    source.dot = .{ .start = 0, .end = 7 };
+    const input = try View.Argument.capture(&v, source).?.resolve(&v);
+    defer input.deinit(a);
+    try v.executeArgument(w, "Get copy", input);
+    try t.expectEqualStrings("source", w.doc.body.items);
+    source.dot = .{ .start = 8, .end = 12 };
+    const copy = try View.Argument.capture(&v, source).?.resolve(&v);
+    defer copy.deinit(a);
+    try v.executeArgument(w, "Put file", copy);
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("source", try tmp.dir.readFile(t.io, "src/copy", &buf));
+    try t.expectEqualStrings("untouched", try tmp.dir.readFile(t.io, "copy", &buf));
+    try t.expect(w.doc.dirty);
+    try v.executeArgument(w, "Put copy", .{ .text = "", .location = "", .source = source });
+    try t.expectEqualStrings("untouched", try tmp.dir.readFile(t.io, "copy", &buf));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "src/notes", .{}));
+
+    // A selected unresolved path containing a slash is used as-is.
+    const raw = try std.fs.path.join(a, &.{ root, "unresolved" });
+    defer a.free(raw);
+    try v.executeArgument(w, "Put copy", .{ .text = raw, .location = "", .source = source });
+    try t.expectEqualStrings("source", try tmp.dir.readFile(t.io, "unresolved", &buf));
+
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "external" });
+    try v.selectedCommand(w, "Put ./file");
+    try t.expectEqualStrings("external", try tmp.dir.readFile(t.io, "file", &buf));
+    try t.expect(w.doc.dirty);
+    try v.selectedCommand(w, "Put file");
+    try t.expectEqualStrings("source", try tmp.dir.readFile(t.io, "file", &buf));
+    try t.expect(!w.doc.dirty);
+    try v.selectedCommand(w, "Get file");
+    try t.expect(!w.doc.dirty);
 }
 
 test "Acme Get repositions each view and named Get and Put preserve the original file identity" {
