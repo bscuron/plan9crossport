@@ -384,8 +384,11 @@ const Headers = struct {
 fn readHeaders(w: *Io.Writer, input: Str, mode: enum { draft, recipients, standard }, h: *Headers, aliases: *const Aliases) !Str {
     var body = input;
     const limit = @import("bio.zig").buffer_size;
-    while (std.mem.findScalar(u8, body, '\n')) |end| {
-        if (end >= limit) break;
+    while (body.len != 0) {
+        // A failed Brdline before the first header leaves a partial line
+        // for body(). After a complete header, C returns Nobody instead.
+        const end = std.mem.findScalar(u8, body[0..@min(limit, body.len)], '\n') orelse
+            return if (body.len == input.len) body else "";
         const first = body[0..end];
         if (std.mem.findScalar(u8, first, ':') == null) break;
         const prefix = for ([_]Str{ "from:", "to:", "cc:", "bcc:", "reply-to:", "in-reply-to:", "sender:", "date:", "subject:", "priority:", "message-id:", "mime-", "content-", "x-", "precedence" }) |key| {
@@ -542,6 +545,9 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, argv: Args, out: *Io.
     var buf: [8192]u8 = undefined;
     var r = Io.File.stdin().readerStreaming(io, &buf);
     const input = if (d.no_input) "" else try r.interface.allocRemaining(a, .unlimited);
+    // Nomessage exits before opening the output. -8 still has to check
+    // for missing recipients, while -n explicitly requests an empty body.
+    if (!d.no_input and !d.header_addresses and input.len == 0 and d.attachments.items.len == 0) return 0;
     var result = Io.Writer.Allocating.init(a);
     try d.write(io, a, args, input, &result.writer);
     if (eq(path, "-")) try out.writeAll(result.written()) else {
@@ -777,4 +783,23 @@ test "marshal keeps local reply support and omits unavailable reply IDs" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = "original", .data = "Message-ID: <one@example.invalid>\n\ntext\n" });
     try d.write(t.io, a, &.{"reader"}, "Date: fixed\n", &w.writer);
     try t.expectEqualStrings("Date: fixed\nFrom: author\nTo: reader\nIn-Reply-To: <one@example.invalid>\nMIME-Version: 1.0\n", w.written());
+}
+
+test "marshal distinguishes partial first lines from EOF after complete headers" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var w = Io.Writer.Allocating.init(arena.allocator());
+    const overlong: [8192]u8 = @splat('a');
+    for ([_]Str{ "body", " body", "Subject: partly typed", &overlong, overlong ++ "\n" }) |tail| {
+        var h: Headers = .{};
+        try t.expectEqualStrings(tail, try readHeaders(&w.writer, tail, .draft, &h, &.{}));
+        const input = try std.mem.concat(arena.allocator(), u8, &.{ "Date: fixed\n", tail });
+        try t.expectEqualStrings("", try readHeaders(&w.writer, input, .draft, &h, &.{}));
+        try t.expectEqualStrings("Date: fixed\n", w.written());
+        w.clearRetainingCapacity();
+        const separated = try std.mem.concat(arena.allocator(), u8, &.{ "Date: fixed\n\n", tail });
+        try t.expectEqualStrings(separated["Date: fixed\n".len..], try readHeaders(&w.writer, separated, .draft, &h, &.{}));
+        w.clearRetainingCapacity();
+    }
 }
