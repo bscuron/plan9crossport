@@ -151,6 +151,8 @@ const Diagnostic = struct {
 const Table = struct {
     diagnostic: ?*Diagnostic = null,
     terminal_output: bool = false,
+    fill: bool = true,
+    line_length: usize = 65,
     spec_count: usize = 0,
     a: Allocator,
     out: *Io.Writer,
@@ -439,6 +441,87 @@ const Table = struct {
         }
     }
 
+    // In tg.c the diversion restores the surrounding fill mode and
+    // uses the larger of its line length and the ordinary column width.
+    fn refill(t: *Table, text: Str, limit: usize) !Str {
+        const width = @import("manmacros.zig").terminalWidth;
+        var output = Io.Writer.Allocating.init(t.a);
+        const out = &output.writer;
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        var fill = t.fill;
+        var pos: usize = 0;
+        var gap: usize = 0;
+        while (lines.next()) |line| {
+            if (line.len == 0 and lines.index == null) break;
+            if (starts(line, ".\\\"")) continue;
+            const request = eq(line, ".br") or eq(line, ".nf") or eq(line, ".fi");
+            if (request or line.len == 0 or line[0] == ' ') {
+                if (pos != 0) try out.writeByte('\n');
+                pos = 0;
+                if (request) {
+                    if (!eq(line, ".br")) fill = eq(line, ".fi");
+                    continue;
+                }
+            }
+            if (!fill or line.len == 0) {
+                try out.print("{s}\n", .{line});
+                continue;
+            }
+            var i: usize = 0;
+            while (i < line.len) {
+                const spaces = i;
+                while (i < line.len and line[i] == ' ') i += 1;
+                if (i == line.len) break;
+                if (i != 0) gap = i - spaces;
+                const begin = i;
+                while (i < line.len and line[i] != ' ') : (i += 1) {
+                    if (line[i] == '\\' and i + 1 < line.len) i += 1;
+                }
+                const word = line[begin..i];
+                const n = width(word);
+                if (pos != 0 and pos + gap + n > limit) {
+                    try out.writeByte('\n');
+                    gap = 0;
+                    pos = 0;
+                }
+                if (pos != 0 or begin != 0) {
+                    try out.splatByteAll(' ', gap);
+                    pos += gap;
+                }
+                try out.writeAll(word);
+                pos += n;
+                gap = if (any(".!?", word[word.len - 1])) 2 else 1;
+            }
+        }
+        if (pos != 0) try out.writeByte('\n');
+        return output.written();
+    }
+
+    fn fillBlocks(t: *Table) !void {
+        const width = @import("manmacros.zig").terminalWidth;
+        for (t.cols, 0..) |col, i| {
+            var minimum: usize = 0;
+            for (t.rows.items) |row| {
+                if (row.cells.len == 0 or row.continues(i)) continue;
+                const cell = row.cells[i];
+                if (cell.block == 0 and !cell.fmt.zero_width)
+                    minimum = @max(minimum, width(cell.text) + width(cell.after orelse ""));
+            }
+            for (t.rows.items) |row| {
+                if (row.cells.len == 0) continue;
+                const cell = &row.cells[i];
+                if (cell.block == 0) continue;
+                var last = i;
+                while (row.continues(last)) last += 1;
+                // nroff rounds to the nearest column, with ties down.
+                const automatic = (t.line_length * (last - i + 1) + t.cols.len / 2) / (t.cols.len + 1);
+                const specified = std.fmt.parseInt(u16, col.minimum, 10) catch automatic;
+                const limit = @max(minimum, specified) -| @as(usize, if (cell.fmt.kind == 'a') 2 else 0);
+                cell.text = try t.refill(cell.text, limit);
+            }
+        }
+    }
+
     // Keep explicit lines of a diverted cell in their column on a terminal.
     fn blockLines(t: *Table) !void {
         var rows: std.ArrayList(Row) = .empty;
@@ -469,7 +552,10 @@ const Table = struct {
     // terminal columns without emitting typesetter field-control requests.
     fn terminal(t: *Table) !void {
         try t.spans(true);
-        if (t.blocks > 0) try t.blockLines();
+        if (t.blocks > 0) {
+            try t.fillBlocks();
+            try t.blockLines();
+        }
         const width = @import("manmacros.zig").terminalWidth;
         const Measure = struct { size: usize = 0, left: usize = 0, right: usize = 0, start: usize = 0 };
         const columns = try t.a.alloc(Measure, t.cols.len);
@@ -515,6 +601,16 @@ const Table = struct {
                 try out.print("{s}\n", .{row.raw});
                 continue;
             }
+            // A bare zero-width escape produces no terminal line. Keep
+            // explicit blank lines within a diverted paragraph as space.
+            var blank_block = false;
+            for (row.cells) |cell| {
+                if (cell.text.len != 0 or cell.after != null) break;
+                if (cell.block != 0) blank_block = true;
+            } else if (blank_block) {
+                try out.writeAll(".sp\n");
+                continue;
+            }
             try out.writeAll("\\&");
             var pos: usize = 0;
             for (row.cells, 0..) |cell, i| {
@@ -539,7 +635,7 @@ const Table = struct {
             }
             try out.writeByte('\n');
         }
-        try out.writeAll(".fi\n");
+        if (t.fill) try out.writeAll(".fi\n");
     }
     fn startCapture(t: *Table, cell: Cell, i: usize, span: usize) !void {
         const out = t.out;
@@ -906,14 +1002,31 @@ fn format(a: Allocator, input: Str, file: Str, out: *Io.Writer, config: Config) 
     const terminal = config.terminal;
     var lines = std.mem.splitScalar(u8, input, '\n');
     var line: usize = 0;
+    var fill = true;
+    var line_length: usize = 65;
     while (lines.next()) |s| {
         if (s.len == 0 and lines.index == null) break;
         line += 1;
         if (!terminal or !starts(s, ".TS")) try out.print("{s}\n", .{s});
-        if (!starts(s, ".TS")) continue;
+        if (!starts(s, ".TS")) {
+            if (terminal) {
+                if (eq(s, ".nf") or eq(s, ".EX")) fill = false;
+                if (eq(s, ".fi") or eq(s, ".EE") or starts(s, ".SH ") or starts(s, ".SS ")) fill = true;
+                if (starts(s, ".ll ")) line_length = std.fmt.parseInt(u16, std.mem.trim(u8, s[4..], " nm"), 10) catch line_length;
+            }
+            continue;
+        }
         const start = line;
         if (!terminal) try out.writeAll(prologue);
-        var t = Table{ .a = a, .out = out, .whole_lines = config.whole_lines, .terminal_output = terminal, .diagnostic = config.diagnostic };
+        var t = Table{
+            .a = a,
+            .out = out,
+            .whole_lines = config.whole_lines,
+            .terminal_output = terminal,
+            .diagnostic = config.diagnostic,
+            .fill = fill,
+            .line_length = line_length,
+        };
         var specs = true;
         var first_spec = true;
         var row: usize = 0;
@@ -1014,7 +1127,7 @@ test "terminal text blocks preserve column positions on continuation lines" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const result = try terminalManual(a, ".TS\ntab(:);l l r.\nT{\nx\nyy\nT}:T{\nfoo\nz\nT}:123\n.TE\n");
+    const result = try terminalManual(a, ".TS\ntab(:);l l r.\nT{\nx\n.br\nyy\nT}:T{\nfoo\n.br\nz\nT}:123\n.TE\n");
     try std.testing.expectEqualStrings(".nf\n\\&x    foo   123\n\\&yy   z\n.fi\n", result);
     try std.testing.expectError(error.UnclosedBlock, terminalManual(a, ".TS\nl.\nT{\nabc\n.TE\n"));
 }
@@ -1032,4 +1145,14 @@ test "zero-width numeric headings do not shift later terminal columns" {
     defer arena.deinit();
     const result = try terminalManual(arena.allocator(), ".TS\nnz l, l l.\n123456.7\tend\nx\ty\n.TE\n");
     try std.testing.expectEqualStrings(".nf\n\\&123456.7end\n\\&x   y\n.fi\n", result);
+}
+
+test "terminal block refilling respects widths and wider ordinary cells" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const narrow = try terminalManual(a, ".TS\nlw(8) l.\nT{\none two\nthree four\nT}\tend\n.TE\n");
+    try std.testing.expectEqualStrings(".nf\n\\&one two    end\n\\&three\n\\&four\n.fi\n", narrow);
+    const wide = try terminalManual(a, ".TS\nlw(8).\nlongest cell\nT{\none two\nthree four\nT}\n.TE\n");
+    try std.testing.expectEqualStrings(".nf\n\\&longest cell\n\\&one two\n\\&three four\n.fi\n", wide);
 }
