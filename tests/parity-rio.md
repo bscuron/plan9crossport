@@ -157,6 +157,12 @@ reference was plan9port at `5eb5c9fa`.
   before a sweep discards the terminal, but pressing it during a valid
   sweep keeps the rectangle reached at that press. C placed the
   terminal at (254,154) with a 300×105 body. Zig previously discarded it.
+* The `multigrab` case in `tests/rio-hints.py` selects Reshape on
+  screen 1. Both managers already canceled a press and release on
+  different clients and kept a valid pick on that screen through
+  the sweep. Zig allowed warps to screen 0 during New and border
+  pulls. Both now keep those gestures on screen 1, allow the warp
+  after release and agree on the final client rectangles.
 * The `hide-chord` and `delete-chord` cases in `tests/rio-lifecycle.py`
   cancel a target pick with button 1 on a two-screen Xvfb display.
   Both managers already left the client visible without sending

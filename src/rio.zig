@@ -253,6 +253,11 @@ const Manager = struct {
         // window. DestroyWindow alone leaves the application running.
         try m.w.request(113, 0, &.{id}, "");
     }
+    fn grabPointer(m: *Manager, cursor: u32) !void {
+        // selectwin, sweep, drag and pull all confine the pointer to
+        // the initiating screen until the last button is released.
+        try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, m.w.root, cursor, 0 }, "");
+    }
     fn cancel(m: *Manager) !void {
         try m.w.request(27, 0, &.{0}, "");
         m.pending = null;
@@ -282,9 +287,7 @@ const Manager = struct {
                 else => {
                     m.pending = item.action;
                     m.target = 0;
-                    // selectwin confines the pick to its screen until
-                    // ungrab drains the final button of a canceled chord.
-                    try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, m.w.root, m.w.id + 12, 0 }, "");
+                    try m.grabPointer(m.w.id + 12);
                 },
             }
             return;
@@ -418,7 +421,7 @@ const Manager = struct {
                 // Replace the synchronous passive client grab with an
                 // asynchronous root grab for the whole gesture. Motion must
                 // continue when the pointer crosses another client or strip.
-                try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, 0, drag.cursor(m.w), 0 }, "");
+                try m.grabPointer(drag.cursor(m.w));
                 try m.w.request(35, 0, &.{0}, "");
             } else {
                 if (target != m.focused) {
@@ -739,7 +742,7 @@ const Manager = struct {
                     m.terminal_iconic = iconic;
                     m.pending = .new;
                     m.target = id;
-                    try m.w.request(26, 0, &.{ m.w.root, 0x0101200c, 0, m.w.id + 13, 0 }, "");
+                    try m.grabPointer(m.w.id + 13);
                     return;
                 }
             }
