@@ -467,7 +467,7 @@ pub fn run(io: Io, a: Alloc, env: *const Env, name: Str, args: []const [:0]const
     try stats.configure();
     const x11 = window.Window == @import("xwindow.zig") or std.mem.eql(u8, env.get("PLAN9_DISPLAY") orelse "", "x11");
     var placement: @import("xwindow.zig").Placement = .{};
-    const size: Size = if (opt.winsize.len != 0) explicit: {
+    var size: Size = if (opt.winsize.len != 0) explicit: {
         const target = @import("xshove.zig").windowSize(opt.winsize) catch {
             std.debug.print("{s}: bad syntax in window size '{s}'\n{s}: initdraw: muxrpc: unexpected eof\n", .{ name, opt.winsize, name });
             return 1;
@@ -481,11 +481,14 @@ pub fn run(io: Io, a: Alloc, env: *const Env, name: Str, args: []const [:0]const
         break :defaults initial.size;
     } else try window.initialSize(io, a, env);
     var win: window.Window = undefined;
-    if (@hasDecl(window.Window, "openDevdraw")) {
+    // A coordinate separator distinguishes an explicit origin (including
+    // 0,0) from a size-only request, which retains automatic placement.
+    const positioned = std.mem.indexOfAny(u8, opt.winsize, ", ") != null;
+    if (@hasDecl(window.Window, "openCocoaFrame") and !x11 and positioned) {
+        size = try win.openCocoaFrame(env, "stats", size.w, size.h, d.Pt(placement.x, placement.y));
+    } else if (@hasDecl(window.Window, "openDevdraw")) {
         try win.openDevdraw(io, a, env, "stats", size.w, size.h, placement);
-    } else if (std.mem.indexOfAny(u8, opt.winsize, ", ") != null) {
-        // Only positioned forms have a coordinate separator. Keep the
-        // desktop's automatic placement for a plain width x height.
+    } else if (positioned) {
         try win.openResizableAt(a, "stats", size.w, size.h, d.Pt(placement.x, placement.y));
     } else try win.openResizable(io, a, env, "stats", size.w, size.h);
     defer win.close();
