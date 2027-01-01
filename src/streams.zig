@@ -218,45 +218,75 @@ fn frequencies(opts: Options, counts: []const u64, out: *Io.Writer) !void {
 
 extern "kernel32" fn SetConsoleCtrlHandler(handler: ?*const anyopaque, add: i32) callconv(.winapi) i32;
 
-fn ignoreInterrupt() void {
+// atnotify installs non-restarting handlers for INT and PIPE. A signal
+// interrupting read ends tee, while a failed write leaves other outputs live.
+fn teeNote(sig: std.posix.SIG) callconv(.c) void {
+    if (sig == .INT or sig == .PIPE) return;
+    // notify.c reaches _exit(1) for an unhandled note while signals
+    // are masked. Avoid libc exit handlers in signal context.
+    if (@import("builtin").link_libc) {
+        const libc = struct {
+            extern "c" fn _exit(status: c_int) noreturn;
+        };
+        libc._exit(1);
+    }
+    std.process.exit(1);
+}
+
+fn teeNotify() void {
     if (@import("builtin").os.tag == .windows) {
         _ = SetConsoleCtrlHandler(null, 1);
     } else if (std.posix.Sigaction != void) {
-        std.posix.sigaction(.INT, &.{
-            .handler = .{ .handler = @ptrFromInt(1) },
-            .mask = std.posix.sigemptyset(),
-            .flags = 0,
-        }, null);
+        const posix = std.posix;
+        inline for (.{ "INT", "PIPE", "TSTP", "HUP", "QUIT", "ILL", "TRAP", "EMT", "FPE", "BUS", "SYS", "ALRM", "TERM", "XCPU", "XFSZ", "VTALRM", "USR1", "USR2" }) |name| {
+            if (@hasField(posix.SIG, name)) {
+                const sig = @field(posix.SIG, name);
+                var old: posix.Sigaction = undefined;
+                posix.sigaction(sig, null, &old);
+                if (old.handler.handler == null) posix.sigaction(sig, &.{
+                    .handler = .{ .handler = if (sig == .TSTP) @ptrFromInt(1) else teeNote },
+                    .mask = posix.sigfillset(),
+                    .flags = 0,
+                }, null);
+            }
+        }
     }
 }
 
+fn teeOpen(io: Io, path: []const u8, append: bool) !Io.File {
+    const cwd = Io.Dir.cwd();
+    if (!append) return cwd.createFile(io, path, .{});
+    const file = cwd.openFile(io, path, .{ .mode = .write_only }) catch try cwd.createFile(io, path, .{});
+    // tee.c seeks once, including for pipes where the seek fails.
+    _ = @import("fileio.zig").p9seek(file, 0, .end) catch {};
+    return file;
+}
+
 fn tee(io: Io, alloc: std.mem.Allocator, opts: Options, args: Args) !u8 {
-    if (opts.ignore) ignoreInterrupt();
+    const byteio = @import("byteio.zig");
+    if (opts.ignore) teeNotify();
     const files = try alloc.alloc(Io.File, args.len);
     defer alloc.free(files);
     var used: usize = 0;
     defer for (files[0..used]) |file| file.close(io);
     for (args) |path| {
-        const file = Io.Dir.cwd().createFile(io, path, .{ .truncate = !opts.append }) catch |err| {
+        const file = teeOpen(io, path, opts.append) catch |err| {
             // tee.c seeks even after a failed create with -a, so %r
             // reports the last seek failure in that case.
             std.debug.print("tee: cannot open {f}: {s}\n", .{ utf.fmtString(path), if (opts.append) "Bad file descriptor" else reason(err) });
             continue;
         };
-        if (opts.append) {
-            var writer = file.writerStreaming(io, &.{});
-            writer.seekTo(file.length(io) catch 0) catch {};
-        }
         files[used] = file;
         used += 1;
     }
     var buf: [8192]u8 = undefined;
     while (true) {
-        const n = Io.File.stdin().readStreaming(io, &.{&buf}) catch break;
-        for (files[0..used]) |file| file.writeStreamingAll(io, buf[0..n]) catch {};
+        const n = byteio.read(io, .stdin(), &buf) catch break;
+        if (n == 0) break;
+        for (files[0..used]) |file| byteio.writeAll(io, file, buf[0..n]) catch {};
         // stdout is just the final destination in tee.c. Like a failed
         // file write, a failed stdout write must not stop the others.
-        Io.File.stdout().writeStreamingAll(io, buf[0..n]) catch {};
+        byteio.writeAll(io, .stdout(), buf[0..n]) catch {};
     }
     return 0;
 }
