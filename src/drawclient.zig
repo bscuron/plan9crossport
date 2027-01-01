@@ -417,6 +417,22 @@ pub const Subfont = struct {
         f.* = undefined;
     }
 
+    /// On success ownership passes to the returned font. As in libdraw,
+    /// synthetic fonts are independent of display DPI changes.
+    pub fn mkFont(f: Subfont, min: u21) !TextFont {
+        const d = f.bits.display;
+        const local = try d.a.create(TextFont.LocalFont);
+        errdefer d.a.destroy(local);
+        // Keep a local face for metrics and local glyph access. Cache misses
+        // use the existing server bitmap directly, preserving later edits.
+        var pixels = try mem.Image.init(d.a, f.bits.r, f.bits.chan);
+        errdefer pixels.deinit();
+        try d.unloadImage(f.bits.id, pixels);
+        local.* = try TextFont.LocalFont.fromSubfont(d.io, d.a, .{ .bits = pixels, .table = f.table, .ascent = f.ascent }, min);
+        local.height = f.height;
+        return .{ .display = d, .font = local, .synthetic = .{ .sub = f, .pixels = pixels } };
+    }
+
     pub fn count(f: Subfont) usize {
         return f.table.len / 6 - 1;
     }
@@ -1069,6 +1085,7 @@ pub const TextFont = struct {
     display: *Display,
     font: *LocalFont,
     pair: ?*FontPair = null,
+    synthetic: ?struct { sub: Subfont, pixels: mem.Image } = null,
     cache: ?FontCache = null,
     entries: [1024 + look]Entry = @splat(.{}),
     capacity: u16 = 64,
@@ -1090,6 +1107,13 @@ pub const TextFont = struct {
     pub fn deinit(f: *TextFont) void {
         if (f.pair) |pair| return pair.destroy(false);
         f.releaseCache(false);
+        if (f.synthetic) |*source| {
+            if (f.display.default_font == f) f.display.default_font = null;
+            f.font.deinit();
+            f.display.a.destroy(f.font);
+            source.pixels.deinit();
+            source.sub.deinit();
+        }
         f.* = undefined;
     }
 
@@ -1113,6 +1137,8 @@ pub const TextFont = struct {
     fn upload(f: *TextFont, slot: u16, g: Glyph, width: u16) !void {
         const left = std.math.cast(i8, g.bearing) orelse return error.BadCharacter;
         const advance = std.math.cast(u8, g.advance) orelse return error.BadCharacter;
+        if (f.synthetic) |source|
+            return f.cache.?.load(slot, source.sub.bits, g.rect, g.baseline, left, advance);
         // Render only the ink into the transfer image. A blank still
         // needs a cache entry so the server advances the pen.
         const y = g.baseline + g.rect.min.y * g.scale;

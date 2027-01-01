@@ -1100,13 +1100,17 @@ void curves(void) {
     Point end=stringsubfont(dst,Pt(40,18),ink,sub,text);
     if(size.x!=27 || size.y!=sub->height || end.x!=67 || end.y!=18)
         sysfatal("subfont size %d,%d end %d,%d",size.x,size.y,end.x,end.y);
-    Font *font=mkfont(sub,0);
-    Rune runes[]={0xe9,'A','g','Z',0};
-    if(!font || runestringnwidth(font,runes,3)!=27 || stringnwidth(font,"éAgZ",2)!=18)
+    Font *font=mkfont(sub,0x100);
+    Rune runes[]={0x1e9,0x141,0x167,0x15a,0};
+    if(!font || runestringnwidth(font,runes,3)!=27 || stringnwidth(font,"ǩŁŧŚ",2)!=18)
         sysfatal("limited text width");
+    font->age=65535;
+    if(stringwidth(font,"AŁ")!=9 || font->age!=16385 || font->subf[0].f!=sub)
+        sysfatal("mkfont rollover");
+    if(stringwidth(font,"Ś")!=9)sysfatal("mkfont after rollover");
     end=runestringnbg(dst,Pt(3,29),display->black,ZP,font,runes,3,ink,Pt(1,1));
     if(end.x!=30 || end.y!=29)sysfatal("limited rune text");
-    end=stringn(dst,Pt(74,28),display->black,ZP,font,"éAgZ",2);
+    end=stringn(dst,Pt(74,28),display->black,ZP,font,"ǩŁŧŚ",2);
     if(end.x!=92 || end.y!=28)sysfatal("limited UTF-8 text");
     Font *bitmap=openfont(display,"src/font/lucm/latin1.9.font");
     if(!bitmap)sysfatal("bitmap font: %r");
