@@ -104,7 +104,19 @@ fn probeStream(input: *Io.Reader) !bool {
 const Dictionary = struct {
     file: ?*Io.File.Reader = null,
     reader: *Io.Reader,
-    size: ?u64,
+
+    fn endOffset(d: Dictionary) !?u64 {
+        const f = d.file orelse return d.reader.end;
+        // locate starts each query with Bseek(..., 0, 2). Refresh both
+        // the search bounds and buffered data on the same open file.
+        f.size = null;
+        const size = f.getSize() catch |err| switch (err) {
+            error.Streaming => return null,
+            else => return err,
+        };
+        d.reader.tossBuffered();
+        return size;
+    }
 
     fn seek(d: Dictionary, offset: u64) !void {
         if (d.file) |f| try f.seekTo(offset) else d.reader.seek = @intCast(offset);
@@ -134,7 +146,8 @@ const Dictionary = struct {
         var entry_buf: [4000]u21 = undefined;
         var word_buf: [4000]u21 = undefined;
         var lo: u64 = 0;
-        var hi = d.size orelse 0;
+        const size = try d.endOffset();
+        var hi = size orelse 0;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             try d.seek(mid);
@@ -147,7 +160,7 @@ const Dictionary = struct {
             const entry = try readWord(d.reader, &entry_buf) orelse break;
             if (o.compare(key, o.canonical(entry, &word_buf)) == .gt) lo = next else hi = next;
         }
-        if (d.size != null) {
+        if (size != null) {
             try d.seek(lo);
         } else {
             const ready = d.positionStream() catch |err| switch (err) {
@@ -233,7 +246,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, root: ?[]const u8, argv: []const [:
     var buf: [8192]u8 = undefined;
     var file_reader: Io.File.Reader = undefined;
     var words = Io.Reader.fixed(@embedFile("data/words"));
-    var d = Dictionary{ .reader = &words, .size = words.end };
+    var d = Dictionary{ .reader = &words };
     defer if (d.file) |f| f.file.close(io);
     if (args.len == 0) {
         o.fold = true;
@@ -250,10 +263,6 @@ pub fn run(io: Io, alloc: std.mem.Allocator, root: ?[]const u8, argv: []const [:
         file_reader = file.reader(io, &buf);
         d.file = &file_reader;
         d.reader = &file_reader.interface;
-        d.size = file_reader.getSize() catch |err| switch (err) {
-            error.Streaming => null,
-            else => return err,
-        };
     }
     if (!o.interactive) return @intFromBool(!try d.lookup(o, raw[0..n], o.canonical(raw[0..n], key_buf), out));
     var stdin_buf: [8192]u8 = undefined;
@@ -267,7 +276,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, root: ?[]const u8, argv: []const [:
 
 test "look folds dictionary keys, handles numeric signs, and finds repeated prefixes" {
     var reader = Io.Reader.fixed("Àaa\na-b\nabacus\nb\n");
-    const d = Dictionary{ .reader = &reader, .size = reader.end };
+    const d = Dictionary{ .reader = &reader };
     var buf: [128]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
     const fold = Options{ .directory = true, .fold = true };
