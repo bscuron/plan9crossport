@@ -114,6 +114,12 @@ const Variables = struct {
         }
     }
 
+    fn arrayLength(v: *Variables, name: Str) ?usize {
+        if (v.aliases.get(name)) |alias| return alias.owner.arrayLength(alias.name);
+        const table = v.arrays.getPtr(name) orelse return null;
+        return table.count();
+    }
+
     fn array(v: *Variables, a: Allocator, name: Str) !*Table {
         if (v.aliases.get(name)) |alias| return alias.owner.array(a, alias.name);
         if (v.arrays.getPtr(name)) |arr| return arr;
@@ -219,6 +225,10 @@ const Engine = struct {
         return e.runtimeErrorAt(node.line, fmt, args);
     }
     fn runtimeErrorAt(e: *Engine, line: usize, comptime fmt: Str, args: anytype) error{RuntimeError} {
+        e.diagnostic(line, fmt, args);
+        return error.RuntimeError;
+    }
+    fn diagnostic(e: *Engine, line: usize, comptime fmt: Str, args: anytype) void {
         std.debug.print("awk: " ++ fmt ++ "\n", args);
         const record_number = natural(e.get("FNR").number);
         if (record_number != 0) {
@@ -226,7 +236,6 @@ const Engine = struct {
             std.debug.print(" input record {s}:{d}\n", .{ if (eq(file, "-")) "" else file, record_number });
         }
         std.debug.print(" source line {d}\n", .{line});
-        return error.RuntimeError;
     }
 
     fn fieldNumber(e: *Engine, node: *Node) anyerror!usize {
@@ -407,6 +416,73 @@ const Engine = struct {
         return result;
     }
 
+    fn recordBuiltin(e: *Engine, name: Str, args: []const *Node) anyerror!Value {
+        // In awk's grammar both a bare builtin and empty parentheses
+        // supply the current record. fflush and srand also test for $0.
+        const record_arg = args.len == 0 or (args[0].kind == .field and args[0].x.?.kind == .number and eq(args[0].x.?.text, "0"));
+        const x = if (args.len == 0) e.field(0) else try e.eval(args[0]);
+        if (eq(name, "tolower")) return Value.string(try std.ascii.allocLowerString(e.scratch, try e.convert(x)));
+        if (eq(name, "toupper")) return Value.string(try std.ascii.allocUpperString(e.scratch, try e.convert(x)));
+        if (eq(name, "utf")) {
+            const code = integer(x.number);
+            if (code <= 0 or code > utf.max) return Value.string("");
+            var buf: [4]u8 = undefined;
+            const n = utf.runetochar(&buf, @intCast(code));
+            return Value.string(try e.scratch.dupe(u8, buf[0..n]));
+        }
+        const result = try e.numericBuiltin(name, args, x, record_arg);
+        const used: usize = if (eq(name, "atan2")) 2 else 1;
+        if (args.len > used) {
+            try e.out.flush();
+            e.diagnostic(e.last_line, "warning: function has too many arguments", .{});
+            for (args[used..]) |arg| _ = try e.eval(arg);
+        }
+        return result;
+    }
+
+    fn numericBuiltin(e: *Engine, name: Str, args: []const *Node, x: Value, record_arg: bool) anyerror!Value {
+        if (eq(name, "length")) {
+            if (args.len != 0 and args[0].kind == .name) {
+                const array_name = args[0].text;
+                if (e.scope(array_name).arrayLength(array_name)) |count| return Value.count(count);
+            }
+            return Value.count((try e.convert(x)).len);
+        }
+        if (eq(name, "int")) return Value.num(@trunc(x.number));
+        if (eq(name, "sqrt")) return Value.num(@sqrt(x.number));
+        if (eq(name, "cos")) return Value.num(@cos(x.number));
+        if (eq(name, "sin")) return Value.num(@sin(x.number));
+        if (eq(name, "log")) return Value.num(@log(x.number));
+        if (eq(name, "exp")) return Value.num(@exp(x.number));
+        if (eq(name, "atan2")) {
+            if (args.len < 2) {
+                try e.out.flush();
+                e.diagnostic(e.last_line, "atan2 requires two arguments; returning 1.0", .{});
+                return Value.num(1);
+            }
+            return Value.num(std.math.atan2(x.number, (try e.eval(args[1])).number));
+        }
+        if (eq(name, "rand")) {
+            e.seed = e.seed *% 6364136223846793005 +% 1;
+            return Value.num(@as(f64, @floatFromInt(e.seed >> 11)) / 0x1p53);
+        }
+        if (eq(name, "srand")) {
+            const seed = if (record_arg) @as(f64, @floatFromInt(Io.Timestamp.now(e.io, .real).toSeconds())) else x.number;
+            e.seed = @as(u64, @bitCast(integer(seed))) & 0xffffffff;
+            return Value.num(seed);
+        }
+        if (eq(name, "fflush")) {
+            const path = if (record_arg) "" else try e.convert(x);
+            if (path.len == 0 or eq(path, "/dev/stdout")) {
+                try e.out.flush();
+            } else if (!oneOf(path, &.{ "/dev/stdin", "/dev/stderr" }) and !e.streams.isOpen(path)) {
+                return Value.num(-1);
+            }
+            return Value.num(0);
+        }
+        unreachable;
+    }
+
     fn call(e: *Engine, name: Str, args: []const *Node) anyerror!Value {
         const a = e.scratch;
         if (e.program.functions.get(name)) |f| {
@@ -430,30 +506,11 @@ const Engine = struct {
             const flow = try e.exec(f.body);
             return if (flow == .returned) e.returned else .{ .text = "" };
         }
-        if (eq(name, "length")) return Value.count((if (args.len == 0) e.record() else try e.string(args[0])).len);
+        if (syntax.recordBuiltin(name)) return e.recordBuiltin(name, args);
         if (eq(name, "sprintf")) return Value.string(try e.format(args));
-        if (eq(name, "rand")) {
-            e.seed = e.seed *% 6364136223846793005 +% 1;
-            return Value.num(@as(f64, @floatFromInt(e.seed >> 11)) / 0x1p53);
-        }
-        if (eq(name, "srand")) {
-            const prev = e.seed;
-            e.seed = if (args.len > 0) natural((try e.eval(args[0])).number) else @intCast(Io.Timestamp.now(e.io, .real).toSeconds());
-            return Value.num(@floatFromInt(prev));
-        }
-        if (eq(name, "fflush")) {
-            try e.out.flush();
-            return Value.num(0);
-        }
         if (args.len == 0) return error.MissingArgument;
         if (eq(name, "sub") or eq(name, "gsub")) return e.substitute(args, eq(name, "gsub"));
         const x = try e.eval(args[0]);
-        if (eq(name, "int")) return Value.num(@trunc(x.number));
-        if (eq(name, "sqrt")) return Value.num(@sqrt(x.number));
-        if (eq(name, "cos")) return Value.num(@cos(x.number));
-        if (eq(name, "sin")) return Value.num(@sin(x.number));
-        if (eq(name, "log")) return Value.num(@log(x.number));
-        if (eq(name, "exp")) return Value.num(@exp(x.number));
         const s = try e.convert(x);
         if (eq(name, "close")) {
             e.streams.close(s);
@@ -464,8 +521,6 @@ const Engine = struct {
             try e.out.flush();
             return Value.count(try awkio.system(e.io, s));
         }
-        if (eq(name, "tolower")) return Value.string(try std.ascii.allocLowerString(a, s));
-        if (eq(name, "toupper")) return Value.string(try std.ascii.allocUpperString(a, s));
         if (args.len < 2) return error.MissingArgument;
         if (eq(name, "split")) {
             const sep = if (args.len > 2) try e.pattern(args[2]) else try e.setting("FS");
@@ -488,8 +543,8 @@ const Engine = struct {
             return Value.num(0);
         }
         const y = try e.eval(args[1]);
-        if (eq(name, "atan2")) return Value.num(std.math.atan2(x.number, y.number));
         if (eq(name, "index")) {
+            if (s.len == 0) return Value.num(0);
             const pos = std.mem.find(u8, s, try e.convert(y)) orelse return Value.num(0);
             return Value.count(1 + pos);
         }

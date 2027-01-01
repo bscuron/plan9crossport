@@ -122,6 +122,12 @@ with TemporaryDirectory() as path:
         ("-vx=42", "BEGIN{print x}"), ("-v", "bad", "BEGIN{print 1}"),
         ("-Z", "-unknown", "BEGIN{print 2}"), ("-mx1", "BEGIN{print 1}"),
         ("-mr256", "-mf", "64", "BEGIN{print 3}"),
+        # Check warning context, return values and side effects together.
+        ('BEGIN{print atan2(),atan2(5)}',),
+        ('{print atan2(1),length("abc",++i),i}',),
+        ('BEGIN{print int(7,++i),i,atan2(1,1,++i),i}',),
+        ('BEGIN{print fflush("never"),fflush(""),fflush("/dev/stdout"),fflush("/dev/stdin")}',),
+        ('BEGIN{print "abc" > "flush";print fflush("flush");close("flush");print fflush("flush")}',),
     ]:
         def check_options(command):
             result = subprocess.run(
