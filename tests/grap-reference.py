@@ -210,6 +210,27 @@ with tempfile.TemporaryDirectory() as cwd:
                  "define foo {if 1 then {print $1}}\nfoo(4)",
                  "define foo {print $1}\ndefine go {if 1 then {foo($1)}}\ngo(4)"):
         comparisons.append((f".G1\n{case}\n.G2\n", ("-d", "-l")))
+    Path(cwd, "simple").write_text("print 2\n")
+    Path(cwd, "chain").write_text('copy "simple"\nprint 3\n')
+    Path(cwd, "rows").write_text("3\n")
+    Path(cwd, "suffix").write_text("1\nEND\nprint 5\n")
+    for case in (
+        'copy "simple"', 'copy "simple"\nprint 6', 'copy "chain"',
+        'copy "simple"\ncopy "simple"\nprint 5', 'if 1 then {copy "simple"}\nprint 4',
+        'copy "absent"', 'copy thru {print $1} until "END"\n3\nEND',
+        'copy until "END" thru {print $1}\n3\nEND', 'copy thru {print $1}\n3',
+        'copy "rows" thru {print $1}', 'copy "rows" thru {print $1}\nprint 5',
+        'define row {print $1}\ncopy "rows" thru row',
+        'define row {print $1}\ncopy thru row until "END"\n3\nEND\nprint 4',
+        'copy thru {print $1} until "END"\n3\n\n4\nEND',
+        'copy thru {print $1+$2} until "END"\n1 2\nEND',
+        'copy thru {$1 $2} until "END"\n1 2\n3 4\nEND',
+        'copy "suffix" thru {print $1} until "END"\nprint 6',
+        'copy "good" thru {$1 $2}', 'copy thru {print $1} until "END"\n"hello"\nEND',
+        'copy thru {print $1} until "END"\n3\nEND\ncopy thru {print $1} until "END"\n4\nEND',
+        'copy thru {if $1 then {print $1}} until "END"\n1\nEND',
+    ):
+        comparisons.append((f".G1\n{case}\n.G2\n", ("-d", "-l")))
     comparisons.append((".G1\n1 2\n3 4\n.G2\n", ("-d",)))
     for source, flags in comparisons:
         expected = run(reference, [], source, flags)

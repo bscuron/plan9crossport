@@ -214,22 +214,34 @@ fn deferredTail(defs: *const Definitions, input: Lexer, word: Str) ?Str {
     return if (mentions(defs, first, actions) or mentions(defs, second, actions)) end.rest else null;
 }
 
-const ThruRow = struct { text: Str, line: usize, offset: usize };
+const ThruRow = struct {
+    text: Str,
+    line: usize,
+    offset: usize,
+    args: []const Str = &.{},
+    events: []Expansion = &.{},
+};
 
 pub const Definitions = struct {
     trace: ?*mapping.Trace = null,
     events: ?*Events = null,
+    row_events: []Expansion = &.{},
+    failed_copy: ?struct { header: Str, template: ?Str } = null,
     grap: bool = false,
     // Stop at a control body that can change the input stream. Grap resumes
     // expansion after it has run the selected arm or all loop iterations.
     pause: ?struct {
         offset: usize,
         tail: Str,
+        lookahead_lines: usize = 0,
         stream: ?struct {
             origin: mapping.Origin,
             return_line: ?usize,
             rows: []const ThruRow = &.{},
             row_source: mapping.Origin,
+            header: Str,
+            template: ?Str,
+            stop: []const Str,
         } = null,
         // Finish post-conditional text from the innermost macro first.
         calls: std.ArrayList(struct { rest: Str, args: bool, following: Str }) = .empty,
@@ -238,11 +250,14 @@ pub const Definitions = struct {
     source: ?struct { out: *std.Io.Writer, file: Str, line: usize, resume_at: ?usize = null } = null,
     pub fn expand(self: *Definitions, io: std.Io, a: Alloc, input: Str, depth: usize) anyerror!Str {
         self.pause = null;
+        self.failed_copy = null;
         const origin: ?mapping.Origin = if (self.source) |src| .{ .file = src.file, .first = src.line, .input = input, .resume_at = src.resume_at } else null;
         if (self.trace) |trace| {
             if (origin) |loc| if (loc.resume_at != null) try trace.record(a, 0, loc, 0, null);
         }
-        return self.expandAt(io, a, input, depth, 0, origin, &.{}, null);
+        const events = self.row_events;
+        self.row_events = &.{};
+        return self.expandAt(io, a, input, depth, 0, origin, events, null);
     }
     fn expandAt(self: *Definitions, io: std.Io, a: Alloc, input: Str, depth: usize, base: usize, origin: ?mapping.Origin, inputs: []Expansion, caller: ?*const MacroInput) anyerror!Str {
         var pending = Pending{ .rest = inputs };
@@ -332,6 +347,7 @@ pub const Definitions = struct {
                 const copy_end = input.len - l.rest.len;
                 _ = l.accept(";");
                 const resume_at = input.len - l.rest.len;
+                const header = before[ws .. before.len - l.rest.len];
                 if (history) |h| {
                     h.add(input[recorded..resume_at]);
                     recorded = resume_at;
@@ -342,6 +358,7 @@ pub const Definitions = struct {
                     const trace = self.trace orelse return err;
                     try trace.record(a, start, origin orelse return err, if (self.grap) copy_end else resume_at, null);
                     trace.failure = .{ .path = path, .err = err };
+                    if (self.events != null) self.failed_copy = .{ .header = header, .template = template };
                     break;
                 } else l.rest;
                 const parent = self.source;
@@ -354,7 +371,14 @@ pub const Definitions = struct {
                         self.source = .{ .out = loc.out, .file = path, .line = 1 };
                     }
                 }
-                const defer_stream = frame.can_pause and parent != null and mentions(self, template orelse data, &.{ "then", "do", "copy", "include" });
+                const debug_stream = frame.can_pause and parent != null and self.events != null;
+                const defer_stream = debug_stream or (frame.can_pause and parent != null and mentions(self, template orelse data, &.{ "then", "do", "copy", "include" }));
+                var stop_args: []const Str = &.{};
+                if (debug_stream) {
+                    if (template) |text| if (!std.mem.endsWith(u8, text, "\n")) {
+                        template = try std.mem.concat(a, u8, &.{ text, "\n" });
+                    };
+                }
                 var rows: std.ArrayList(ThruRow) = .empty;
                 var row_line: usize = if (file != null) 1 else if (parent) |loc| loc.line + std.mem.countScalar(u8, input[0..resume_at], '\n') else 1;
                 if (template) |text| {
@@ -366,18 +390,29 @@ pub const Definitions = struct {
                         data = data[@min(end + 1, data.len)..];
                         var args: [32]Str = undefined;
                         const n = try thruFields(a, line, &args);
-                        if (n == 0) continue;
+                        if (n == 0) {
+                            if (debug_stream) try rows.append(a, .{ .text = "", .line = row_line, .offset = 0 });
+                            continue;
+                        }
                         if (until) |stop| if (std.mem.eql(u8, args[0], stop)) {
+                            if (debug_stream) stop_args = try a.dupe(Str, args[0..n]);
                             row_line += 1;
                             break;
                         };
-                        const sub = try substitute(a, text, args[0..n], null);
+                        var events: Events = .empty;
+                        const sub = try substitute(a, text, args[0..n], if (debug_stream) &events else null);
                         if (defer_stream) {
                             // Substitute fields now, but let grap evaluate each
                             // row's branches before expanding the following row.
                             total += sub.len + 1;
                             if (total > 64 * 1024 * 1024) return error.ExpansionLimit;
-                            try rows.append(a, .{ .text = sub, .line = row_line, .offset = child.?.input.len -| after });
+                            try rows.append(a, .{
+                                .text = sub,
+                                .line = row_line,
+                                .offset = child.?.input.len -| after,
+                                .args = if (debug_stream) try a.dupe(Str, args[0..n]) else &.{},
+                                .events = events.items,
+                            });
                             continue;
                         }
                         const row = if (self.trace) |trace| if (child) |loc| try trace.replace(a, base + result.items.len, loc, loc.input.len -| after) else null else null;
@@ -402,6 +437,9 @@ pub const Definitions = struct {
                             .return_line = if (file != null) parent.?.line + std.mem.countScalar(u8, input[0 .. input.len - before.len], '\n') else null,
                             .rows = rows.items,
                             .row_source = child.?,
+                            .header = header,
+                            .template = template,
+                            .stop = stop_args,
                         },
                     };
                     break;

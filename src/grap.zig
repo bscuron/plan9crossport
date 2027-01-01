@@ -1181,9 +1181,7 @@ const Context = struct {
         if (ahead.accept(";")) {
             const consumed = tail.*[0 .. tail.len - ahead.rest.len];
             try d.scan(consumed);
-            if (p.calls.items.len == 0) {
-                if (c.defs.source) |*src| src.line += std.mem.countScalar(u8, consumed, '\n');
-            }
+            if (p.calls.items.len == 0) p.lookahead_lines = std.mem.countScalar(u8, consumed, '\n');
             tail.* = ahead.rest;
         }
     }
@@ -1240,7 +1238,12 @@ const Context = struct {
             }
             if (c.debug) |d| {
                 d.begin(data, events.items);
-                d.mapBodyEnd(remaining, if (pause) |p| remaining.len - p.tail.len else remaining.len);
+                // The copy header is replayed from the original input, not
+                // the parser buffer. Its final character closes a pushed body.
+                const consumed = if (pause) |p| remaining.len - p.tail.len else remaining.len;
+                const header = if (pause) |p| if (p.stream) |stream| stream.header else "" else "";
+                if (@intFromPtr(header.ptr) -% @intFromPtr(remaining.ptr) >= consumed)
+                    d.mapBodyEnd(remaining, consumed);
                 d.statement_end = null;
             }
             c.fault = .{ .source = data };
@@ -1283,8 +1286,17 @@ const Context = struct {
                 };
                 try graph.parse(&input, if (picture_state != null) 0 else depth);
             }
+            if (c.debug) |d| if (pause) |p| if (p.stream) |stream| {
+                try d.through(0);
+                try d.copyHeader(stream.header, stream.template);
+            };
             try c.trace.emit(c.out, data.len);
             if (c.trace.failure) |failure| {
+                if (c.debug) |d| if (c.defs.failed_copy) |failed_copy| {
+                    try d.through(0);
+                    try d.copyHeader(failed_copy.header, failed_copy.template);
+                    try d.push("string", "\n.G2\n");
+                };
                 c.fault.offset = data.len;
                 c.fault.message = try std.fmt.allocPrint(a, "can't open file {s}???: {s}\n", .{ failure.path, @import("metadata.zig").errorText(failure.err) });
                 return error.CopyFailed;
@@ -1296,7 +1308,16 @@ const Context = struct {
                 defer c.defs.source = parent;
                 const child = stream.origin;
                 c.defs.source = .{ .out = c.out, .file = child.file, .line = child.first, .resume_at = child.resume_at };
+                if (c.debug) |d| if (stream.return_line != null) try d.push("file", child.file);
                 for (stream.rows) |row| {
+                    if (c.debug) |d| {
+                        try d.thruRow(stream.template.?, row.args);
+                        if (row.args.len == 0) {
+                            try d.thruReturn(true);
+                            continue;
+                        }
+                        c.defs.row_events = row.events;
+                    }
                     c.defs.source.?.line = row.line;
                     c.runParts(graph, row.text, depth + 1, picture_state) catch |err| {
                         // do_thru has already read the entire input row when
@@ -1311,18 +1332,22 @@ const Context = struct {
                         }
                         return err;
                     };
+                    if (c.debug) |d| try d.thruReturn(false);
                 }
+                if (c.debug) |d| try d.thruArgs(stream.stop);
                 if (child.input.len != 0) {
                     c.defs.source.?.line = child.first;
                     try c.runParts(graph, child.input, depth + 1, picture_state);
                 }
                 if (stream.return_line) |line| try c.out.print(".lf {d} {s}\n", .{ line, parent.file });
+                if (c.debug) |d| try d.copyEnd(stream.return_line != null, stream.template != null, stream.stop, p.tail);
             }
             for (p.calls.items) |call| {
                 if (call.rest.len != 0) try c.runParts(graph, call.rest, depth + 1, null);
                 if (c.debug) |d| try d.endCall(call.args, call.following);
             }
             if (p.tail.len == 0) break;
+            if (c.defs.source) |*src| src.line += p.lookahead_lines;
             remaining = p.tail;
         }
     }
