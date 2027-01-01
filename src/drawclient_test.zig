@@ -174,6 +174,7 @@ test "libdraw named attachment, public screen, stacking and window origins" {
     try target.free();
     try checkPrimitives(&d);
     try checkText(&d);
+    try checkImageFiles(&d);
     for ([_]u32{ draw.XRGB32, draw.GREY8, draw.RGB24 }) |chan| {
         const mix = try d.allocImageMix(chan, 0x000000ff, 0xffffffff);
         try t.expect(mix.repl);
@@ -370,4 +371,49 @@ test "input multiplexing on isolated X11" {
     try d.flush();
     try t.expectEqual(@as(u32, 'z'), try d.key());
     try t.expect((try d.mouse()).resized);
+}
+
+fn checkImageFiles(d: *Display) !void {
+    const file = @embedFile("font/lucm/latin1.9");
+    var input = std.Io.Reader.fixed(file);
+    var sub = try d.readSubfont(&input, null);
+    defer sub.deinit();
+    try t.expectEqual(file.len, input.seek);
+    var output = std.Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    try sub.bits.writeImage(&output.writer);
+    try sub.writeMetrics(&output.writer);
+    var copy = std.Io.Reader.fixed(output.written());
+    const bits = try d.readImage(&copy);
+    var short = std.Io.Reader.fixed("short header");
+    try t.expectError(error.EndOfStream, d.readSubfont(&short, bits));
+    var second = try d.readSubfont(&copy, bits);
+    defer second.deinit();
+    try t.expectEqual(sub.height, second.height);
+    try t.expectEqual(sub.ascent, second.ascent);
+    try t.expectEqualSlices(u8, sub.table, second.table);
+    try t.expectEqual(output.written().len, copy.seek);
+    var cache = try d.allocFontCache(2, 16, @intCast(second.height), @intCast(second.ascent), bits.chan);
+    defer cache.deinit();
+    try second.cacheGlyph(cache, 0, 'A');
+    try second.cacheGlyph(cache, 1, second.count() - 1);
+    try t.expectError(error.BadCharacter, second.cacheGlyph(cache, 1, second.count()));
+    try t.expectEqual(@as(u8, 9), cache.widths[0]);
+    var original = try @import("font.zig").Subfont.load(t.allocator, file);
+    defer original.bits.deinit();
+    var actual = try mem.Image.init(t.allocator, bits.r, bits.chan);
+    defer actual.deinit();
+    try d.unloadImage(bits.id, actual);
+    try t.expectEqualSlices(u8, original.bits.data, actual.data);
+
+    // Old depth zero uses inverted monochrome pixels.
+    var legacy = std.Io.Reader.fixed("          0           0          -1           8           1 \x00\x55next");
+    const mono = try d.readImage(&legacy);
+    try t.expectEqual(draw.GREY1, mono.chan);
+    try t.expectEqualStrings("next", try legacy.take(4));
+    var rows = try mem.Image.init(t.allocator, mono.r, mono.chan);
+    defer rows.deinit();
+    try d.unloadImage(mono.id, rows);
+    try t.expectEqualSlices(u8, &.{ 0xff, 0xaa }, rows.data);
+    try mono.free();
 }

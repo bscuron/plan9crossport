@@ -203,6 +203,67 @@ pub fn loadImage(d: *Display, id: u32, im: mem.Image) !void {
 pub fn unloadImage(d: *Display, id: u32, im: mem.Image) !void {
     try d.transfer(id, im, false);
 }
+// Read one image, leaving any following subfont metrics or images unread.
+// Use the shared codec for raw, compressed and old ldepth streams.
+pub fn readImage(d: *Display, in: *Io.Reader) !Image {
+    var pixels = try mem.readmemimage(d.a, in);
+    defer pixels.deinit();
+    const im = try d.allocImage(pixels.r, pixels.chan, false, 0);
+    errdefer im.free() catch {};
+    try d.loadImage(im.id, pixels);
+    return im;
+}
+
+pub const Subfont = struct {
+    bits: Image,
+    height: i32,
+    ascent: i32,
+    // The final Fontchar supplies the right edge of the last glyph.
+    table: []u8,
+
+    pub fn deinit(f: *Subfont) void {
+        f.bits.display.a.free(f.table);
+        f.bits.free() catch {};
+        f.* = undefined;
+    }
+
+    pub fn count(f: Subfont) usize {
+        return f.table.len / 6 - 1;
+    }
+
+    // writesubfont emits only the metrics. Call bits.writeImage first
+    // when producing a complete subfont file.
+    pub fn writeMetrics(f: Subfont, out: *Io.Writer) !void {
+        try out.print("{d:>11} {d:>11} {d:>11} ", .{ f.count(), f.height, f.ascent });
+        try out.writeAll(f.table);
+    }
+
+    pub fn cacheGlyph(f: Subfont, cache: FontCache, slot: u16, index: usize) !void {
+        if (index >= f.count()) return error.BadCharacter;
+        const c = f.table[6 * index ..];
+        const r = draw.Rect(std.mem.readInt(u16, c[0..2], .little), c[2], std.mem.readInt(u16, c[6..8], .little), c[3]);
+        const baseline = try std.math.sub(i32, cache.ascent, f.ascent);
+        try cache.load(slot, f.bits, r, baseline, @bitCast(c[4]), c[5]);
+    }
+};
+
+// When a caller has already read the bitmap, ownership passes to the
+// returned subfont only after its metrics have been read successfully.
+pub fn readSubfont(d: *Display, in: *Io.Reader, bitmap: ?Image) !Subfont {
+    const bits = bitmap orelse try d.readImage(in);
+    if (bits.display != d) return error.DifferentDisplays;
+    errdefer if (bitmap == null) bits.free() catch {};
+    var header: [36]u8 = undefined;
+    try in.readSliceAll(&header);
+    const number = @import("strtol.zig").atoi;
+    const n = number(header[0..12]);
+    if (n < 0 or n > 65536) return error.BadSubfont;
+    const table = try d.a.alloc(u8, @intCast((n + 1) * 6));
+    errdefer d.a.free(table);
+    try in.readSliceAll(table);
+    return .{ .bits = bits, .height = number(header[12..24]), .ascent = number(header[24..36]), .table = table };
+}
+
 pub fn key(d: *Display) !u32 {
     try d.watch(.key);
     return (try d.waitInput(.key)).key;
@@ -277,6 +338,14 @@ pub const Image = struct {
     r: draw.Rectangle,
     clipr: draw.Rectangle,
     window: bool = false,
+
+    pub fn writeImage(im: Image, out: *Io.Writer) !void {
+        const d = im.display;
+        var pixels = try mem.Image.init(d.a, im.r, im.chan);
+        defer pixels.deinit();
+        try d.unloadImage(im.id, pixels);
+        try mem.writememimage(pixels, out);
+    }
 
     pub fn nameImage(im: Image, name: Str, publish: bool) !void {
         try im.display.nameRequest(im.id, name, publish);
@@ -470,7 +539,7 @@ pub const FontCache = struct {
         if (bits.display != f.image.display) return error.DifferentDisplays;
         if (index >= f.widths.len or !draw.rectinrect(r, bits.r) or draw.Dx(r) > f.cell or draw.Dx(r) < 0 or draw.Dy(r) < 0) return error.BadCharacter;
         const x = @as(i32, index) * f.cell;
-        const area = draw.Rect(x, r.min.y + baseline, x + draw.Dx(r), r.max.y + baseline);
+        const area = draw.Rect(x, try std.math.add(i32, r.min.y, baseline), x + draw.Dx(r), try std.math.add(i32, r.max.y, baseline));
         if (!draw.rectinrect(area, f.image.r)) return error.BadCharacter;
         var buf: [37]u8 = undefined;
         var w = Io.Writer.fixed(&buf);
