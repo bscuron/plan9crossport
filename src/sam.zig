@@ -684,7 +684,19 @@ const Editor = struct {
         switch (cmd) {
             0 => if (!e.acme_edit and (addr == null or depth != 0 or e.shell == null or !e.shell.?.graphical)) try e.out.writeAll(s),
             'p' => try e.out.writeAll(s),
-            'X', 'Y' => try (e.owner orelse return error.Command).fileLoop(group, cmd, &p, !blank and p.s.len != 0),
+            'X', 'Y' => {
+                const has_pattern = !blank and p.s.len != 0;
+                if (e.acme_edit) {
+                    // Only X followed by whitespace can omit its filter.
+                    if (cmd == 'Y' or has_pattern) {
+                        const delim = p.peek();
+                        if (delim == 0) return e.acmeError("no address", .{});
+                        if (std.ascii.isAlphanumeric(delim) or delim == '\\') return e.badDelimiter(delim);
+                    }
+                    if (group.file_loop) return e.acmeError("can't nest {c} command", .{cmd});
+                }
+                try (e.owner orelse return error.Command).fileLoop(group, cmd, &p, has_pattern);
+            },
             '!', '|', '>', '<' => try (e.shell orelse return error.Command).run(e, cmd, p.s, d),
             'w', 'e', 'r', 'n', 'f' => {
                 if (e.acme_edit and cmd == 'f' and p.s.len == 0) {
@@ -1171,7 +1183,13 @@ const Menu = struct {
         if (group.file_loop) return error.NestedFileLoop;
         group.file_loop = true;
         defer group.file_loop = false;
-        var filter = if (op == 'Y' or has_pattern) try m.regex(p, p.take()) else null;
+        var filter = if (op == 'Y' or has_pattern) m.regex(p, p.take()) catch |err| switch (err) {
+            error.InvalidPattern, error.TooManyGroups => {
+                if (m.current) |e| if (e.acme_edit) return e.acmeError("bad regexp in file match", .{});
+                return err;
+            },
+            else => return err,
+        } else null;
         defer if (filter) |*r| r.deinit();
         p.skip();
         for (m.files.items) |e| {
