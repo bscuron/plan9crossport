@@ -718,7 +718,27 @@ test "input multiplexing on isolated X11" {
     };
 }
 
+fn checkPackedHeaders(d: *Display) !void {
+    const bits = try d.allocImage(draw.Rect(0, 0, 8, 8), draw.GREY1, false, 0x000000ff);
+    var data: [36 + 9 * 6]u8 = @splat(0);
+    _ = try std.fmt.bufPrint(&data, "{s:>11} {s:>11} {s:>11} ", .{ "010tail", "0x10ftail", "0377tail" });
+    data[36 + 8 * 6] = 8;
+    for ([_]usize{ 35, data.len - 1 }) |len| {
+        var short = std.Io.Reader.fixed(data[0..len]);
+        try t.expectError(error.EndOfStream, d.readSubfont(&short, bits));
+    }
+    var in = std.Io.Reader.fixed(&data);
+    var sf = try d.readSubfont(&in, bits);
+    defer sf.deinit();
+    try t.expectEqual(bits.id, sf.bits.id);
+    try t.expectEqual(8, sf.count());
+    try t.expectEqual(15, sf.height);
+    try t.expectEqual(-1, sf.ascent);
+    try t.expectEqual(8, sf.table[8 * 6]);
+}
+
 fn checkImageFiles(d: *Display) !void {
+    try checkPackedHeaders(d);
     try d.setDebug(1);
     try d.setDebug(0);
     const saved = d.dpi;

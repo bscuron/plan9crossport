@@ -928,6 +928,28 @@ void descriptors(void) {
         if(buildfont(nil,bad[i],"probe.font"))
             sysfatal("buildfont accepted invalid descriptor %d",i);
 }
+void packedheaders(void) {
+    Image *bits=allocimage(display,Rect(0,0,8,8),GREY1,0,DBlack);
+    char data[36+9*6]={0};
+    int sizes[]={35,sizeof data-1,sizeof data};
+    if(!bits)sysfatal("packed bitmap: %r");
+    snprint(data,sizeof data,"%11s %11s %11s ","010tail","0x10ftail","0377tail");
+    data[36+8*6]=8;
+    for(int i=0;i<3;i++){
+        int fd[2];
+        if(pipe(fd)<0 || write(fd[1],data,sizes[i])!=sizes[i])sysfatal("packed fixture: %r");
+        close(fd[1]);
+        Subfont *sf=readsubfonti(display,nil,fd[0],bits,0);
+        close(fd[0]);
+        if(i<2){
+            if(sf)sysfatal("accepted short subfont");
+            continue;
+        }
+        if(!sf || sf->bits!=bits || sf->n!=8 || sf->height!=15 || sf->ascent!=(char)255 || sf->info[8].x!=8)
+            sysfatal("packed metrics: %r");
+        freesubfont(sf);
+    }
+}
 void namedsubfonts(void) {
     char *key="src/font/lucm/latin1.9";
     char descriptor[]="15 13\n65 66 65 latin1.9\n";
@@ -1013,6 +1035,7 @@ void defaultsubfonts(void) {
     }
 }
 void displayformats(void) {
+    packedheaders();
     namedsubfonts();
     defaultsubfonts();
     descriptors();

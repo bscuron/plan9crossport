@@ -440,8 +440,7 @@ pub const Subfont = struct {
         var pixels = try mem.Image.init(d.a, f.bits.r, f.bits.chan);
         errdefer pixels.deinit();
         try d.unloadImage(f.bits.id, pixels);
-        local.* = try TextFont.LocalFont.fromSubfont(d.io, d.a, .{ .bits = pixels, .table = f.table, .ascent = f.ascent }, min);
-        local.height = f.height;
+        local.* = try TextFont.LocalFont.fromSubfont(d.io, d.a, .{ .bits = pixels, .table = f.table, .height = f.height, .ascent = f.ascent }, min);
         return .{ .display = d, .font = local, .owned = .{ .synthetic = .{ .sub = f, .pixels = pixels } } };
     }
 
@@ -508,8 +507,9 @@ pub const Subfont = struct {
 /// allocation (from d.a) and the image belong to the returned subfont.
 pub fn allocSubfont(d: *Display, name: ?Str, height: i32, ascent: i32, table: []u8, bits: Image) !Subfont {
     if (bits.display != d) return error.DifferentDisplays;
-    if (height <= 0 or table.len < 6 or table.len % 6 != 0 or table.len / 6 > 65537) return error.BadSubfont;
-    var f = Subfont{ .bits = bits, .height = height, .ascent = ascent, .table = table };
+    if (table.len < 6 or table.len % 6 != 0 or table.len / 6 > 65537) return error.BadSubfont;
+    const m = try @import("font.zig").Subfont.metrics(height, ascent);
+    var f = Subfont{ .bits = bits, .height = m.height, .ascent = m.ascent, .table = table };
     if (name) |cache_name| {
         f.name = try d.a.dupe(u8, cache_name);
         errdefer d.a.free(f.name.?);
@@ -603,7 +603,7 @@ pub fn installSubfont(d: *Display, name: Str, f: *Subfont) !void {
         entry.path = try a.dupe(u8, name);
         const pixels = try mem.Image.init(a, f.bits.r, f.bits.chan);
         try d.unloadImage(f.bits.id, pixels);
-        entry.sub = .{ .bits = pixels, .table = f.table, .ascent = f.ascent };
+        entry.sub = .{ .bits = pixels, .table = f.table, .height = f.height, .ascent = f.ascent };
         const stored = try a.create(Subfont);
         f.shared = entry;
         stored.* = f.*;
@@ -629,15 +629,11 @@ pub fn readNamedSubfont(d: *Display, name: ?Str, in: *Io.Reader, bitmap: ?Image)
     const bits = bitmap orelse try d.readImage(in);
     if (bits.display != d) return error.DifferentDisplays;
     errdefer if (bitmap == null) bits.free() catch {};
-    var header: [36]u8 = undefined;
-    try in.readSliceAll(&header);
-    const number = @import("strtol.zig").atoi;
-    const n = number(header[0..12]);
-    if (n < 0 or n > 65536) return error.BadSubfont;
-    const table = try d.a.alloc(u8, @intCast((n + 1) * 6));
+    const header = try @import("font.zig").Subfont.Header.read(in);
+    const table = try d.a.alloc(u8, header.table_size);
     errdefer d.a.free(table);
     try in.readSliceAll(table);
-    return d.allocSubfont(name, number(header[12..24]), number(header[24..36]), table, bits);
+    return d.allocSubfont(name, header.height, header.ascent, table, bits);
 }
 
 pub fn key(d: *Display) !u32 {
