@@ -166,6 +166,17 @@ pub fn lineDirective(line: Str, n: *usize, file: *Str, out: ?*std.Io.Writer) !bo
     return true;
 }
 const mapping = @import("trace.zig");
+const MacroInput = struct {
+    lexer: *Lexer,
+    parent: ?*const MacroInput,
+
+    fn remaining(frame: *const MacroInput) *Lexer {
+        var current = frame;
+        while (current.lexer.rest.len == 0) current = current.parent orelse break;
+        return current.lexer;
+    }
+};
+
 pub const Definitions = struct {
     trace: ?*mapping.Trace = null,
     events: ?*Events = null,
@@ -174,12 +185,13 @@ pub const Definitions = struct {
     source: ?struct { out: *std.Io.Writer, file: Str, line: usize } = null,
     pub fn expand(self: *Definitions, io: std.Io, a: Alloc, input: Str, depth: usize) anyerror!Str {
         const origin: ?mapping.Origin = if (self.source) |src| .{ .file = src.file, .first = src.line, .input = input } else null;
-        return self.expandAt(io, a, input, depth, 0, origin, &.{});
+        return self.expandAt(io, a, input, depth, 0, origin, &.{}, null);
     }
-    fn expandAt(self: *Definitions, io: std.Io, a: Alloc, input: Str, depth: usize, base: usize, origin: ?mapping.Origin, inputs: []Expansion) anyerror!Str {
+    fn expandAt(self: *Definitions, io: std.Io, a: Alloc, input: Str, depth: usize, base: usize, origin: ?mapping.Origin, inputs: []Expansion, caller: ?*const MacroInput) anyerror!Str {
         var pending = Pending{ .rest = inputs };
         if (depth >= 40) return error.RecursionLimit;
         var l = Lexer{ .rest = input };
+        const frame = MacroInput{ .lexer = &l, .parent = caller };
         const history = if (self.trace) |trace| trace.history else null;
         var recorded: usize = 0;
         var result: std.ArrayList(u8) = .empty;
@@ -288,7 +300,7 @@ pub const Definitions = struct {
                         if (until) |stop| if (std.mem.eql(u8, args[0], stop)) break;
                         const sub = try substitute(a, text, args[0..n], null);
                         const row = if (self.trace) |trace| if (child) |loc| try trace.replace(a, base + result.items.len, loc, loc.input.len -| after) else null else null;
-                        try result.appendSlice(a, try self.expandAt(io, a, sub, depth + 1, base + result.items.len, child, &.{}));
+                        try result.appendSlice(a, try self.expandAt(io, a, sub, depth + 1, base + result.items.len, child, &.{}, null));
                         if (row) |event| self.trace.?.changes.items[event].replacement_end = base + result.items.len;
                         if (!std.mem.endsWith(u8, sub, "\n")) try result.append(a, '\n');
                         if (result.items.len > 64 * 1024 * 1024) return error.ExpansionLimit;
@@ -299,7 +311,7 @@ pub const Definitions = struct {
                     if (self.trace) |trace| if (origin) |loc| try trace.record(a, base + result.items.len, loc, input.len - data.len, null);
                 } else if (data.len != 0) {
                     // Whole-file expansion keeps multiline definitions together.
-                    try result.appendSlice(a, try self.expandAt(io, a, data, depth + 1, start, child, &.{}));
+                    try result.appendSlice(a, try self.expandAt(io, a, data, depth + 1, start, child, &.{}, null));
                     if (!std.mem.endsWith(u8, data, "\n")) try result.append(a, '\n');
                 }
                 if (file != null) {
@@ -313,7 +325,13 @@ pub const Definitions = struct {
                 }
             } else if (self.map.get(word)) |text| {
                 var args: [32]Str = undefined;
-                const n = try arguments(&l, &args, self.grap);
+                // picl reads one character past the name, popping finished
+                // macro frames. In apply(show)(x), show takes (x) from
+                // the caller even though its own expansion ends at show.
+                const source = frame.remaining();
+                const ahead = source.rest;
+                const n = try arguments(source, &args, self.grap);
+                const extra = if (source == &l) "" else ahead[0 .. ahead.len - source.rest.len];
                 const here = base + result.items.len;
                 var call: usize = 0;
                 var local: Events = .empty;
@@ -349,23 +367,30 @@ pub const Definitions = struct {
                 }
                 if (history) |h| {
                     h.add(input[recorded .. input.len - l.rest.len]);
-                    recorded = input.len - l.rest.len;
+                    h.add(extra);
                 }
                 var event: ?usize = null;
                 if (self.trace) |trace| {
                     const offset = input.len - l.rest.len;
-                    try trace.calls.append(a, .{ .at = here, .name = input[input.len - before.len + ws .. offset] });
+                    const name = input[input.len - before.len + ws .. offset];
+                    try trace.calls.append(a, .{ .at = here, .name = if (extra.len == 0) name else try std.mem.concat(a, u8, &.{ name, extra }) });
                     if (origin) |loc| {
                         if (loc.input.ptr == input.ptr) event = try trace.replace(a, here, loc, offset);
                     }
                 }
-                try result.appendSlice(a, try self.expandAt(io, a, sub, depth + 1, here, origin, local.items));
+                try result.appendSlice(a, try self.expandAt(io, a, sub, depth + 1, here, origin, local.items, if (self.grap) null else &frame));
+                // Nested calls may have consumed part of our own source.
+                recorded = input.len - l.rest.len;
                 if (self.events) |e| {
                     const end = base + result.items.len;
                     e.items[call].count = e.items.len - call;
                     e.items[call].end = end;
                 }
-                if (event) |index| self.trace.?.changes.items[index].replacement_end = base + result.items.len;
+                if (event) |index| {
+                    const change = &self.trace.?.changes.items[index];
+                    change.offset = input.len - l.rest.len;
+                    change.replacement_end = base + result.items.len;
+                }
             } else try result.appendSlice(a, word);
             if (result.items.len > 64 * 1024 * 1024) return error.ExpansionLimit;
         }
