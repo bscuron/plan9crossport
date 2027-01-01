@@ -89,6 +89,18 @@ with TemporaryDirectory() as path:
         'BEGIN{p="' + 'x' * 512 + '"; print match("x",p)}',
         'BEGIN{p="' + 'x' * 509 + '()"; print match("x",p)}',
         'BEGIN{p="' + 'x' * 510 + r'\\x41"; print match("x",p)}',
+        # Constants fail before BEGIN, even inside unreachable code.
+        'BEGIN { print "before"; if (0) print "x" ~ /[/ }',
+        'function unused() { return /[/ }\nBEGIN {print 1}',
+        '/[/ { print $1 }',
+        'BEGIN { print /[a/b]/ }',
+        'BEGIN { if (0) gsub(/[/, "x", a); print 1 }',
+        'BEGIN{if(0)print match("x",/[/ || 1)}',
+        'BEGIN { print match("x","["); print "after" }',
+        'BEGIN { print "x" !~ "["; print 1 }',
+        'BEGIN { print "x" ~ "["\n}',
+        'BEGIN { split("x",a,/[/); print 1 }',
+        'BEGIN { print /' + 'x' * 512 + '/ }',
         'BEGIN{print 3/0}',
         'BEGIN{\nx=1\nprint x/0\n}',
         '{print 1%0}',
@@ -114,7 +126,11 @@ with TemporaryDirectory() as path:
     # standard input. -V exits before any pending source files are opened.
     (tmp / "first").write_bytes(b"BEG")
     (tmp / "second").write_bytes(b"IN{print 73}")
+    (tmp / "badre").write_bytes(b'BEGIN{\n print /a|/\n}')
     for options in [
+        ("-f", "badre"), ("-f", "-", "-f", "badre"),
+        ('BEGIN { print "before"; if (0) sub("[", "x", a) }',),
+        ('BEGIN { if (0) split("x",a,"["); print "ok" }',),
         (), ("--",), ("-safe",), ("-d",), ("-s",), ("-F",), ("-v",), ("-f",),
         ("{print}", "missing"), ("1\n2\n", "missing"),
         ("{print}", "first", "missing"), ("BEGIN {FS=\":\"}\n1", "missing"),

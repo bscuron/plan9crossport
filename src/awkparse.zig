@@ -1,4 +1,5 @@
 const std = @import("std");
+const regexp = @import("regexp.zig");
 const Str = []const u8;
 const Allocator = std.mem.Allocator;
 
@@ -119,6 +120,7 @@ fn decodeString(a: Allocator, s: Str, cli: bool) !Str {
 }
 
 pub const Violation = struct {
+    safe: bool = true,
     operation: Str = "",
     remaining: usize = 0,
 };
@@ -129,11 +131,13 @@ const Parser = struct {
     token: Token = undefined,
     depth: usize = 0,
     printing: usize = 0,
+    pattern_depth: usize = 0,
     violation: ?*Violation = null,
     line: usize = 1,
 
     fn restricted(p: *Parser, operation: Str) !void {
         if (p.violation) |v| {
+            if (!v.safe) return;
             v.* = .{ .operation = operation, .remaining = p.rest.len };
             return error.UnsafeCommand;
         }
@@ -202,14 +206,46 @@ const Parser = struct {
         return result;
     }
 
-    fn list(p: *Parser, end: Str) anyerror![]const *Node {
+    fn validateRegex(p: *Parser, pattern: Str) !void {
+        var message: Str = undefined;
+        const translated = regexSource(p.a, pattern) catch |err| switch (err) {
+            error.PatternTooLong => return p.badPattern("regular expression too big"),
+            else => return err,
+        };
+        var re = regexp.compileDiagnostic(p.a, translated, .{ .libregexp = true }, &message) catch |err| switch (err) {
+            error.InvalidPattern => return p.badPattern(message),
+            else => return err,
+        };
+        re.deinit();
+    }
+
+    fn badPattern(p: *Parser, message: Str) error{InvalidPattern} {
+        if (p.violation) |v| {
+            v.operation = message;
+            v.remaining = p.rest.len;
+        }
+        return error.InvalidPattern;
+    }
+
+    fn list(p: *Parser, end: Str, function: Str) anyerror![]const *Node {
+        // awkgram.y compiles these patterns on reducing the entire call.
+        const pattern_index: ?usize = if (oneOf(function, &.{ "sub", "gsub" })) 0 else if (eq(function, "match")) 1 else if (eq(function, "split")) 2 else null;
+        var pattern: ?Str = null;
         var items: std.ArrayList(*Node) = .empty;
         if (end.len != 0 and try p.take(end)) return items.items;
         while (true) {
-            try items.append(p.a, try p.expr(1));
+            const is_pattern = pattern_index == items.items.len;
+            const previous = p.pattern_depth;
+            if (is_pattern) p.pattern_depth = p.depth + 1;
+            const arg = try p.expr(1);
+            p.pattern_depth = previous;
+            if (is_pattern and (arg.kind == .regex or (arg.kind == .string and !eq(function, "split"))))
+                pattern = arg.text;
+            try items.append(p.a, arg);
             if (!try p.take(",")) break;
             try p.breaks();
         }
+        if (pattern) |text| try p.validateRegex(text);
         if (end.len != 0) try p.need(end);
         return items.items;
     }
@@ -218,18 +254,19 @@ const Parser = struct {
         const t = p.token;
         if (p.is("/")) {
             var n: usize = 0;
-            var class = false;
             while (n < p.rest.len) : (n += 1) {
                 const c = p.rest[n];
-                if (c == '/' and !class) break;
-                if (c == '[') class = true;
-                if (c == ']') class = false;
+                if (c == '/') break;
                 if (c == '\\') n += 1;
             }
             if (n >= p.rest.len) return error.MissingSlash;
             const s = p.rest[0..n];
             p.rest = p.rest[n + 1 ..];
+            if (p.depth != p.pattern_depth) try p.validateRegex(s);
             try p.advance();
+            // An operator makes the literal a record match within an
+            // expression, even in a pattern argument.
+            if (p.depth == p.pattern_depth and !p.is(",") and !p.is(")")) try p.validateRegex(s);
             return p.node(.{ .kind = .regex, .text = s });
         }
         try p.advance();
@@ -242,9 +279,9 @@ const Parser = struct {
                     const source = if (try p.take("<")) try p.expr(7) else null;
                     return p.node(.{ .kind = .getline, .x = target, .y = source });
                 }
-                if (try p.take("[")) return p.node(.{ .kind = .array, .text = t.text, .args = try p.list("]") });
+                if (try p.take("[")) return p.node(.{ .kind = .array, .text = t.text, .args = try p.list("]", "") });
                 if (eq(t.text, "system") and p.is("(")) try p.restricted("system");
-                if (try p.take("(")) return p.node(.{ .kind = .call, .text = t.text, .args = try p.list(")") });
+                if (try p.take("(")) return p.node(.{ .kind = .call, .text = t.text, .args = try p.list(")", t.text) });
                 if (recordBuiltin(t.text)) return p.node(.{ .kind = .call, .text = t.text });
                 return p.node(.{ .kind = .name, .text = t.text });
             },
@@ -296,6 +333,7 @@ const Parser = struct {
             } else {
                 if (prec == 3 or prec == 4) try p.breaks();
                 x = try p.node(.{ .kind = .binary, .text = if (prec == 7) "concat" else t.text, .x = x, .y = try p.expr(if (prec == 1 or prec == 11) prec else prec + 1) });
+                if (oneOf(t.text, &.{ "~", "!~" }) and x.y.?.kind == .string) try p.validateRegex(x.y.?.text);
             }
         }
         return x;
@@ -354,7 +392,7 @@ const Parser = struct {
             const parens = print and try p.take("(");
             const empty = p.is("}") or p.is(";") or p.is("\n") or p.token.kind == .eof or (print and (p.is(">") or p.is(">>") or p.is("|")));
             p.printing = if (print and !parens) p.depth + 1 else 0;
-            const args = if (empty) &.{} else try p.list(if (parens) ")" else "");
+            const args = if (empty) &.{} else try p.list(if (parens) ")" else "", "");
             p.printing = 0;
             const stmt = try p.node(.{ .kind = .stmt, .text = keyword, .args = args });
             if (print and (p.is(">") or p.is(">>") or p.is("|"))) {
@@ -385,7 +423,7 @@ pub fn parseChecked(a: Allocator, source: Str, violation: ?*Violation) !Program 
             const name = p.token.text;
             try p.advance();
             try p.need("(");
-            const parameters = try p.list(")");
+            const parameters = try p.list(")", "");
             try result.functions.put(a, name, .{ .parameters = parameters, .body = try p.statement() });
             continue;
         }
