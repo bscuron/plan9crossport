@@ -1,4 +1,5 @@
 """Compare paint read diagnostics and failed interactive loads on a private X server."""
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
@@ -12,6 +13,27 @@ original = plan9 / "bin/paint"
 ported = Path(os.environ.get("PAINT", "zig-out/bin/paint")).resolve()
 raw = b"         k8           0           0           4           1 "
 compressed = b"compressed\n" + raw
+
+
+@contextmanager
+def window(exe, screen, env, cwd, *args):
+    with sp.Popen([exe, *args], env=env, cwd=cwd) as proc:
+        try:
+            for _ in range(50):
+                tree = sp.check_output(["xwininfo", "-root", "-tree"], env=env)
+                match = re.search(rb'(0x[0-9a-f]+) "paint"', tree)
+                if match:
+                    break
+                time.sleep(.1)
+            else:
+                raise RuntimeError(f"{exe} did not open a window")
+            screen.x.XSetInputFocus(screen.display, int(match[1], 16), 2, 0)
+            screen.move(140, 160)
+            time.sleep(.5)
+            yield
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
 
 
 def exercise(exe):
@@ -32,37 +54,22 @@ def exercise(exe):
             p = sp.run(["paint", *args], executable=exe, env=env, cwd=cwd, capture_output=True, timeout=5)
             assert p.returncode == 1 and not p.stdout and p.stderr, (args, p)
             failures[tuple(args)] = p.stderr
-        with sp.Popen([exe], env=env, cwd=cwd) as proc:
-            try:
-                for _ in range(50):
-                    tree = sp.check_output(["xwininfo", "-root", "-tree"], env=env)
-                    match = re.search(rb'(0x[0-9a-f]+) "paint"', tree)
-                    if match:
-                        break
-                    time.sleep(.1)
-                else:
-                    raise RuntimeError(f"{exe} did not open a window")
-                screen.x.XSetInputFocus(screen.display, int(match[1], 16), 2, 0)
-                screen.move(140, 160)
-                time.sleep(.5)
-                frames = {}
+        with window(exe, screen, env, cwd):
+            frames = {}
 
-                def capture(name):
-                    image = screen.snapshot(name)
-                    frames[name] = b"".join(image.row(120, y, 480) for y in range(130, 180))
+            def capture(name):
+                image = screen.snapshot(name)
+                frames[name] = b"".join(image.row(120, y, 480) for y in range(130, 180))
 
-                capture("before")
-                screen.type("r")
-                screen.type(" bad\n")
-                capture("error")
-                screen.type("\n")
-                capture("dismissed")
-                screen.type("w")
-                capture("remembered")
-                return failures, frames
-            finally:
-                proc.terminate()
-                proc.wait(timeout=5)
+            capture("before")
+            screen.type("r")
+            screen.type(" bad\n")
+            capture("error")
+            screen.type("\n")
+            capture("dismissed")
+            screen.type("w")
+            capture("remembered")
+            return failures, frames
 
 
 errors, frames = exercise(original)
@@ -72,3 +79,41 @@ for name in errors:
 assert frames["before"] == frames["dismissed"] != frames["error"]
 for name in frames:
     assert images[name] == frames[name], name
+
+
+def save(exe, width):
+    with private_display(plan9) as (screen, env, cwd):
+        env.update(PLAN9_DISPLAY="x11", font="*default*")
+        header = b"%11s %11d %11d %11d %11d " % (b"k8", 0, 0, width, 1)
+        (cwd / "in").write_bytes(header + b"x" * width)
+        with window(exe, screen, env, cwd, "in"):
+            screen.type("w")
+            screen.type("out\n")
+            image = screen.snapshot("saved")
+            return (cwd / "inout").read_bytes(), b"".join(image.row(120, y, 540) for y in range(130, 180))
+
+
+for width in (8000, 8001):
+    reference = save(original, width)
+    assert bool(reference[0]) == (width == 8000)
+    assert save(ported, width) == reference, width
+
+# The pinned Unix rfork rejects shared-memory subprocesses. Check the
+# port's rc implementation against the file transfer results above.
+with private_display(plan9) as (screen, env, cwd):
+    env.update(PLAN9_DISPLAY="x11", font="*default*")
+    (cwd / "picture").write_bytes(raw + b"abcd")
+    with window(ported, screen, env, cwd):
+        def command(text):
+            screen.type(text[0])
+            screen.type(text[1:] + "\n")
+
+        command(">cat > empty")
+        assert (cwd / "empty").read_bytes() == b""
+        command("<cat picture; exit 1")
+        command(">cat > first; exit 1")
+        first = (cwd / "first").read_bytes()
+        assert first.startswith(b"compressed\n" + raw)
+        command("|cat; exit 1")
+        command("w second")
+        assert (cwd / "second").read_bytes() == first
