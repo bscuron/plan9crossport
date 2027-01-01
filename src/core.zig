@@ -1,6 +1,5 @@
 const std = @import("std");
 const Io = std.Io;
-const builtin = @import("builtin");
 const Str = []const u8;
 const metadata = @import("metadata.zig");
 const fmtString = @import("utf.zig").fmtString;
@@ -12,8 +11,6 @@ const Entry = struct {
         return a.mtime > b.mtime;
     }
 };
-
-extern "c" fn strerror(code: c_int) [*:0]const u8;
 
 // crackhdr reads four bytes before setting the Plan 9 error string.
 // A shorter input consequently reports the previous error.
@@ -124,7 +121,7 @@ fn inspect(io: Io, entry: Entry, explicit: bool, out: *Io.Writer, diag: *Diagnos
 }
 
 pub fn run(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Map, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
-    var diag: Diagnostics = .{ .last = if (builtin.link_libc) std.mem.span(strerror(0)) else if (builtin.os.tag == .linux) "Success" else "No error" };
+    var diag: Diagnostics = .{ .last = @import("format.zig").zeroError() };
     var args = argv;
     if (args.len != 0 and args[0].len > 1 and std.mem.startsWith(u8, args[0], "-")) {
         if (!std.mem.eql(u8, args[0], "--")) {

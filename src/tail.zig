@@ -177,12 +177,6 @@ fn trim(data: []const u8, opts: Options) []const u8 {
 
 extern "c" fn strerror(code: c_int) [*:0]const u8;
 
-fn zeroError() []const u8 {
-    const builtin = @import("builtin");
-    if (builtin.link_libc) return std.mem.span(strerror(0));
-    return if (builtin.os.tag == .linux) "Success" else "No error";
-}
-
 fn rangeError() []const u8 {
     const builtin = @import("builtin");
     if (builtin.link_libc and builtin.os.tag != .windows)
@@ -199,7 +193,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
             error.ExcessOption => "excess option",
             error.TooBig, error.LongOverflow => "too big",
             error.Usage => unreachable,
-        }, if (err == error.LongOverflow) rangeError() else zeroError() });
+        }, if (err == error.LongOverflow) rangeError() else @import("format.zig").zeroError() });
         return 1;
     };
     const file = if (opts.path) |path| Io.Dir.cwd().openFile(io, path, .{}) catch |err| {

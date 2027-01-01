@@ -62,6 +62,15 @@ pub const Syslog = struct {
 
     /// A null format opens the selected destinations without emitting a line.
     pub fn syslog(self: *Syslog, io: Io, reg: *const fmt.Registry, cons: bool, logname: Str, format: ?Str, args: []const fmt.Arg) void {
+        // syslog saves the caller's error before opening either destination.
+        // In particular rerrstr translates EINTR to "interrupted".
+        const libc = @import("builtin").link_libc;
+        const old_errno = if (libc) std.c._errno().* else 0;
+        defer if (libc) {
+            std.c._errno().* = old_errno;
+        };
+        var context = reg.*;
+        context.saved_len = reg.rerrstr(&context.saved_error);
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
         var name: [1024]u8 = undefined;
@@ -86,7 +95,7 @@ pub const Syslog = struct {
         const stamp = @import("calendar.zig").ctime(io, null, &date, Io.Timestamp.now(io, .real).toSeconds());
         var buf: [1024]u8 = undefined;
         var n = fmt.snprint(buf[0..1023], "%s %.15s ", &.{ .{ .str = self.host }, .{ .str = stamp[4..19] } }) catch return;
-        n += reg.printBounded(buf[n..1023], f, args) catch return;
+        n += context.printBounded(buf[n..1023], f, args) catch return;
         buf[n] = '\n';
         if (self.log) |d| {
             // lib9's OCEXEC resets OAPPEND. Seek before every write.

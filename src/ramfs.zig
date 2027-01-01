@@ -710,8 +710,6 @@ fn protect(io: Io) !void {
     try ctl.writeStreamingAll(io, "private\n");
 }
 
-extern "c" fn strerror(code: c_int) [*:0]const u8;
-
 pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, argv0: Str, args: []const [:0]const u8, out: *Io.Writer) !u8 {
     const opts = Options.parse(args) catch {
         std.debug.print("usage: ramfs [-is] [-m mountpoint]\n", .{});
@@ -744,12 +742,10 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
         },
         else => return err,
     };
-    const builtin = @import("builtin");
     const reason = if (protection_error) |err|
         @import("metadata.zig").errorText(err)
-    else if (builtin.link_libc)
-        std.mem.span(strerror(0))
-    else if (builtin.os.tag == .linux) "Success" else "No error";
+    else
+        @import("format.zig").zeroError();
     std.debug.print("{s}: mount eof: {s}\n", .{ argv0, reason });
     return 0;
 }

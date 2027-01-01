@@ -1,5 +1,6 @@
 // Plan 9 fmt conversions over a typed argument list.
 const std = @import("std");
+const builtin = @import("builtin");
 const utf = @import("utf.zig");
 const ninep = @import("ninep.zig");
 const quote = @import("quote.zig");
@@ -229,6 +230,22 @@ pub const Spec = struct {
     }
 };
 
+extern "c" fn strerror(code: c_int) [*:0]const u8;
+
+/// Some commands need the initial %r text even after doing unrelated I/O.
+pub fn zeroError() Str {
+    if (builtin.link_libc) return std.mem.span(strerror(0));
+    return if (builtin.os.tag == .linux) "Success" else "No error";
+}
+
+fn hostError(comptime reading: bool) Str {
+    if (!builtin.link_libc) return zeroError();
+    const code = std.c._errno().*;
+    // rerrstr special-cases EINTR, but __errfmt calls strerror directly.
+    if (reading and code == @backingInt(std.c.E.INTR)) return "interrupted";
+    return std.mem.span(strerror(code));
+}
+
 /// Conversions are installed on a caller-owned registry so independent
 /// commands can give a verb different meanings. The original fmt table
 /// reserves 27 out of 128 slots for the built-in verbs and flags.
@@ -243,8 +260,8 @@ pub const Registry = struct {
     doquote: ?quote.Predicate = null,
     locale: Locale = .{},
 
-    /// The caller supplies the host error text. A Plan 9 error takes
-    /// precedence until the next system error is recorded.
+    /// An explicit host error replaces a saved Plan 9 error. Passing
+    /// null resumes reading the current thread's errno where available.
     pub fn systemError(reg: *Registry, text: ?Str) void {
         reg.system_error = text;
         reg.saved_len = null;
@@ -256,7 +273,7 @@ pub const Registry = struct {
     }
 
     pub fn rerrstr(reg: *const Registry, dest: []u8) usize {
-        return utf.strecpy(dest, reg.errorText() orelse "");
+        return utf.strecpy(dest, reg.errorText() orelse hostError(true));
     }
 
     /// limit bounds only the returned message. The replacement can use
@@ -419,12 +436,6 @@ fn renderTyped(comptime T: type, dest: *Writer, format: []const T, values: []con
                 if (entry.convert) |convert| try convert(out, s, &args) else try badVerb(out, s);
                 continue;
             }
-            if (s.verb == 'r') {
-                if (registry.errorText()) |reason| {
-                    try s.field.fmtstrcpy(out, reason);
-                    continue;
-                }
-            }
         }
         const q = quote.Format{
             .extra = if (reg) |registry| registry.doquote else null,
@@ -435,6 +446,10 @@ fn renderTyped(comptime T: type, dest: *Writer, format: []const T, values: []con
         };
         switch (s.verb) {
             'd', 'x', 'X', 'b', 'o', 'p' => try s.integer(out, try next(&args), locale),
+            'r' => {
+                const reason = if (reg) |registry| registry.errorText() else null;
+                try s.field.fmtstrcpy(out, reason orelse hostError(false));
+            },
             'n' => {
                 const a = try next(&args);
                 if (a != .count) return error.InvalidArgument;
@@ -562,7 +577,9 @@ fn bounded(buf: []u8, format: Str, args: []const Arg, reg: ?*const Registry) !us
     if (buf.len == 0) return error.ShortBuffer;
     var w = Writer{ .buffer = buf[0 .. buf.len - 1], .vtable = &.{ .drain = boundedDrain } };
     render(&w, format, args, reg) catch |err| switch (err) {
-        error.WriteFailed => {},
+        // vsnprint and runevsnprint return the stored prefix even when
+        // dofmt stopped at an incomplete final conversion.
+        error.WriteFailed, error.InvalidFormat => {},
         else => return err,
     };
     buf[w.end] = 0;
@@ -728,7 +745,9 @@ fn runesBounded(buf: []u32, format: Str, args: []const Arg, reg: ?*const Registr
     if (buf.len == 0) return error.ShortBuffer;
     var rw = RuneWriter{ .list = .initBuffer(buf[0 .. buf.len - 1]) };
     render(&rw.out, format, args, reg) catch |err| switch (err) {
-        error.WriteFailed => {},
+        // vsnprint and runevsnprint return the stored prefix even when
+        // dofmt stopped at an incomplete final conversion.
+        error.WriteFailed, error.InvalidFormat => {},
         else => return err,
     };
     const n = rw.list.items.len;
