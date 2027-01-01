@@ -11281,6 +11281,37 @@ test "Acme Edit current-file regexp uses each document's current Zerox selection
     try t.expect(std.mem.endsWith(u8, log.doc.body.items, "δ\nc\n"));
 }
 
+test "Acme Edit local quoted right endpoints use the document menu across lines" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const body = "α\nsecond\nthird\n";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "source", .data = body });
+    const path = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "source" });
+    defer t.allocator.free(path);
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    defer v.entry.deinit(h.a);
+    const w = try h.create(path);
+    try w.getFile(&h);
+    try v.submitLocal(w, .edit, "2");
+    try v.submitLocal(w, .edit, "1,\"source$\"+1p");
+    try t.expectEqualStrings("", v.warning);
+    const log = h.get(h.error_window.?).?;
+    try t.expectEqualStrings(body, log.doc.body.items);
+    try v.submitLocal(w, .edit, "1;\"source$\"+1p\n2;\"source$\"+1=#\n.p");
+    try t.expectEqualStrings("", v.warning);
+    try t.expect(std.mem.startsWith(u8, log.doc.body.items[body.len..], "α\nsecond\n"));
+    try t.expect(std.mem.endsWith(u8, log.doc.body.items, "source:#2,#15\nsecond\n"));
+    try t.expectEqualStrings("second\n", body[w.dot.start..w.dot.end]);
+    _ = try h.create("other");
+    try v.submitLocal(w, .edit, "1;\"other$\"0d");
+    try t.expectEqualStrings("Edit: addresses in different files", v.warning);
+    try t.expectEqualStrings(body, w.doc.body.items);
+    try t.expectEqual(0, w.doc.revision);
+}
+
 test "Acme Edit quoted group addresses supply rune ranges to each calling window" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
