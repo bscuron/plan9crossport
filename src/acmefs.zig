@@ -176,6 +176,8 @@ const Window = struct {
     number: Str,
     tag: Buffer = .empty,
     tag_dot: Range = zero,
+    tag_origin: usize = 0,
+    tag_last_input: usize = 0,
     tag_height: i32 = 0,
     last_slot: ?draw.Rectangle = null,
     keep_tag_height: bool = false,
@@ -533,7 +535,13 @@ const Window = struct {
         w.edit_busy = false;
     }
 
+    fn moveTagPositions(w: *Window, lo: usize, hi: usize, len: usize) void {
+        for ([_]*usize{ &w.tag_origin, &w.tag_last_input }) |pos| {
+            if (pos.* > lo) pos.* = if (pos.* < hi) lo else pos.* - hi + lo + len;
+        }
+    }
     fn movePrefix(w: *Window, old: usize, new: usize) void {
+        w.moveTagPositions(0, old, new);
         inline for (.{ "start", "end" }) |field| {
             const pos = &@field(w.tag_dot, field);
             pos.* = if (pos.* >= old) pos.* - old + new else 0;
@@ -960,6 +968,7 @@ const Window = struct {
             } else if (eq(line, "cleartag")) {
                 const end = w.bar();
                 try w.tagEvents(h, end, w.tag.items.len, "", 'F');
+                w.moveTagPositions(end, w.tag.items.len, 0);
                 w.tag.shrinkRetainingCapacity(end);
                 w.keep_tag_height = true;
                 w.tag_dot = zero;
@@ -1057,6 +1066,7 @@ const Window = struct {
                 try view.tag.ensureTotalCapacity(h.a, view.tag.items.len - view.name_len + updated_len);
         }
         try w.tag.replaceRange(h.a, lo, hi - lo, insert);
+        w.moveTagPositions(lo, hi, insert.len);
         // xfid appends to the existing frame. A local edit or actual
         // resize recalculates the number of visible lines.
         w.keep_tag_height = source == 'E';
@@ -3101,7 +3111,7 @@ const View = struct {
         fn highlight(s: Sweep, w: *Window, in_tag: bool) ?@import("frame.zig").Sweep {
             if (w.id != s.id or in_tag != s.in_tag or s.stamp != version(w, in_tag)) return null;
             const text = if (in_tag) w.tag.items else w.doc.body.items;
-            const base = if (in_tag) 0 else w.origin;
+            const base = if (in_tag) w.tag_origin else w.origin;
             const r = s.range();
             return .{
                 .start = runes(text[base..@max(base, r.start)]),
@@ -3666,7 +3676,8 @@ const View = struct {
         if (band != .file) return v.headerTag(if (band == .row) 0 else 1 + v.columnAt(i), owner, &f, hit);
         const w = owner.?;
         const commands = w.tag.items;
-        try f.insert(0, commands);
+        const visible_tag = commands[w.tag_origin..];
+        try f.insert(0, visible_tag);
         if (hit == null) {
             const extra: usize = @intFromBool(std.mem.endsWith(u8, commands, "\n"));
             const rows = @max(1, @min(f.maxlines, f.nlines + extra));
@@ -3700,7 +3711,7 @@ const View = struct {
             if (v.warp_del == w.id) {
                 v.warp_del = null;
                 const pos = runes(commands[0..w.name_len]) + 2;
-                if (pos < f.count()) {
+                if (w.tag_origin == 0 and pos < f.count()) {
                     const point = f.pointOfChar(pos);
                     v.warp = draw.Pt(point.x + 4, point.y + v.font.height - 4);
                 }
@@ -3715,7 +3726,7 @@ const View = struct {
         if (hit) |point| {
             if (!draw.ptinrect(point, rect)) return;
             const offset = f.charOfPoint(point);
-            const at = advance(commands, 0, offset);
+            const at = advance(commands, w.tag_origin, offset);
             if (v.buttons & 1 != 0) {
                 v.cursor = at;
                 if (!v.tagging) {
@@ -3744,11 +3755,11 @@ const View = struct {
         const selection = w.tag_dot;
         const q0 = if (active and selection.start == selection.end) v.cursor else selection.start;
         const q1 = if (selection.start == selection.end) q0 else selection.end;
-        const start = runes(commands[0..@min(commands.len, q0)]);
-        const end = runes(commands[0..@min(commands.len, q1)]);
+        const start = runes(visible_tag[0..@min(visible_tag.len, q0 -| w.tag_origin)]);
+        const end = runes(visible_tag[0..@min(visible_tag.len, q1 -| w.tag_origin)]);
         f.select(start, end);
         const sweeping = if (v.sweep_press != null and v.sweep != null) v.sweep.?.highlight(w, true) else null;
-        try f.redraw(v.target, .{ .back = 0xeaffffff, .high = 0x9eeeeeFF, .tick_margin = true, .tick_scale = v.tick_scale, .sweep = sweeping }, sweeping == null and start <= f.count());
+        try f.redraw(v.target, .{ .back = 0xeaffffff, .high = 0x9eeeeeFF, .tick_margin = true, .tick_scale = v.tick_scale, .sweep = sweeping }, sweeping == null and q0 >= w.tag_origin and start <= f.count());
     }
     fn sortColumn(v: *View) !void {
         var list: std.ArrayList(*Window) = .empty;
@@ -4220,6 +4231,11 @@ const View = struct {
         if (!end) return if (std.mem.findScalarLast(u8, text[0..pos], '\n')) |i| i + 1 else 0;
         const stop = pos + (std.mem.findScalar(u8, text[pos..], '\n') orelse return text.len);
         return if (stop > pos and text[stop - 1] == '\r') stop - 1 else stop;
+    }
+    // texttype never erases backwards into text above the frame.
+    fn visibleEraseStart(text: Str, pos: usize, k: u32, origin: usize) usize {
+        const from = if (k == 8) previous(text, pos) else eraseStart(text, pos, k);
+        return @max(@min(origin, pos), from);
     }
     fn eraseStart(text: Str, pos: usize, k: u32) usize {
         if (pos == 0 or text[pos - 1] == '\n') return cursorLeft(text, pos);
@@ -5249,18 +5265,52 @@ const View = struct {
         };
         return true;
     }
+    // File tags use their own frame and insertion point. Unlike bodies,
+    // textshow does not move a tag to the start or end of its file.
+    fn scrollTag(v: *View, w: *Window, k: u32) !void {
+        var rect = v.area(w.column, .file, w);
+        rect.min.x = @min(rect.max.x, rect.min.x + v.text_gutter);
+        var f = try Frame.init(v.host.a, v.font, rect);
+        defer f.deinit();
+        f.maxtab = v.host.tabs[0];
+        const text = w.tag.items;
+        const org = w.tag_origin;
+        const lines = 2 * f.maxlines / 3;
+        switch (k) {
+            0xf00f => w.tag_origin = backLines(text, org, lines),
+            0xf013 => {
+                try f.insert(0, text[org..]);
+                const y = rect.min.y + @as(i32, @intCast(lines)) * v.font.height;
+                w.tag_origin = advance(text, org, f.charOfPoint(draw.Pt(rect.min.x, y)));
+            },
+            0xf00d => if (w.tag_last_input < org) {
+                w.tag_origin = backLines(text, w.tag_last_input, 1);
+            },
+            0xf018 => {
+                try f.insert(0, text[org..]);
+                if (w.tag_last_input > advance(text, org, f.count()))
+                    w.tag_origin = backLines(text, w.tag_last_input, 1);
+            },
+            else => unreachable,
+        }
+    }
     fn editEntry(v: *View, w: ?*Window, k: u32) !void {
         const dot = if (v.header) |index| &v.host.headers[index].dot else &w.?.tag_dot;
         const text = if (v.header) |index| v.host.headers[index].contents(index) else if (v.tagging) w.?.tag.items else v.entry.items;
         var selection: Range = zero;
         // Text objects keep separate selections when typing focus moves.
         const editing_tag = v.tagging;
+        const origin = if (editing_tag and v.header == null) w.?.tag_origin else 0;
         defer if (editing_tag and dot.start == dot.end) {
             dot.* = .{ .start = v.cursor, .end = v.cursor };
         };
         if (v.tagging) {
             v.clampTag(text);
             selection = dot.*;
+            if (k == 0xf00d or k == 0xf018 or k == 0xf00f or k == 0xf013) {
+                if (w) |file| try v.scrollTag(file, k);
+                return;
+            }
             if (w != null and (k == 0xf100 + 'z' or k == 0xf100 + 'Z')) {
                 try w.?.history(v.host, k == 0xf100 + 'Z');
                 v.cursor = w.?.tag_dot.end;
@@ -5285,18 +5335,16 @@ const View = struct {
                         return v.changeEntry(w, selection.start, selection.end, "");
                     },
                     27, 127 => return v.changeEntry(w, selection.start, selection.end, ""),
-                    8 => return v.changeEntry(w, previous(text, selection.start), selection.end, ""),
-                    21, 23 => return v.changeEntry(w, eraseStart(text, selection.start, k), selection.end, ""),
+                    8, 21, 23 => return v.changeEntry(w, visibleEraseStart(text, selection.start, k, origin), selection.end, ""),
                     0xf011, 0xf012 => {
                         v.cursor = arrowPosition(text, selection, k == 0xf012) orelse return;
                         dot.* = zero;
                         return;
                     },
-                    0xf00d, 0xf018 => return,
                     else => {},
                 }
             }
-            if (k == 27 or k == 0xf00d or k == 0xf018) return;
+            if (k == 27) return;
         }
         var buf: [4]u8 = undefined;
         var writer = Io.Writer.fixed(&buf);
@@ -5338,12 +5386,13 @@ const View = struct {
                 if (editing_tag) dot.* = zero;
                 return;
             },
-            21, 23 => {
-                return v.changeEntry(w, eraseStart(text, v.cursor, k), v.cursor, "");
+            8, 21, 23 => {
+                const lo = visibleEraseStart(text, v.cursor, k, origin);
+                if (lo == v.cursor) return;
+                return v.changeEntry(w, lo, v.cursor, "");
             },
             0xf00e, 0x80 => {
                 if (editing_tag and v.header == null) {
-                    if (w.?.tag_expanded != (k == 0x80)) w.?.keep_tag_height = false;
                     w.?.tag_expanded = k == 0x80;
                 }
                 return;
@@ -5364,11 +5413,7 @@ const View = struct {
                 v.cursor = text.len;
                 return;
             },
-            8, 127 => {
-                const lo = if (k == 8) previous(text, v.cursor) else v.cursor;
-                const hi = if (k == 127) advance(text, v.cursor, 1) else v.cursor;
-                return v.changeEntry(w, lo, hi, "");
-            },
+            127 => return v.changeEntry(w, v.cursor, advance(text, v.cursor, 1), ""),
             22, 0xf100 + 'v' => v.clip.read(v.host.a) catch return,
             32...126, 0xa0...0xefff, 0x10000...0x10ffff => blk: {
                 try @import("utf.zig").write(&writer, @intCast(k));
@@ -5589,12 +5634,12 @@ const View = struct {
         const rect = v.bodyArea(@min(w.column, v.visible() - 1), w);
         const height = v.bodyFont(w).height;
         const rows: usize = @intCast(@divTrunc(draw.Dy(rect), height));
-        const lines = @min(rows, amount orelse @max(1, rows * 2 / 3));
-        if (lines == 0) return;
+        const lines = @min(rows, amount orelse (rows * 2 / 3));
         if (!down) {
             w.origin = backLines(w.doc.body.items, w.origin, lines);
             return;
         }
+        if (lines == 0) return;
         var frame = try v.bodyFrame(w, rect);
         defer frame.deinit();
         const y = rect.min.y + @as(i32, @intCast(lines)) * height;
@@ -5726,7 +5771,7 @@ const View = struct {
                         const w = owner.?;
                         w.last_input = w.dot.start;
                         try v.reveal(w);
-                    }
+                    } else if (owner) |w| w.tag_last_input = dot.start;
                     return;
                 }
                 // A 9P read commits ncache without resetting eq0.
@@ -5746,6 +5791,9 @@ const View = struct {
             caret == 0 or text[caret - 1] == '\n');
         const origin = if (owner) |w| w.origin else 0;
         if (v.tagging) {
+            // rowtype remeasures the file tag after every key, including
+            // Down on an already expanded tag just extended through 9P.
+            if (owner) |w| w.keep_tag_height = false;
             try v.editEntry(owner, k);
         } else {
             const w = owner.?;
@@ -5784,6 +5832,9 @@ const View = struct {
         }
         const updated = v.typingText(owner);
         const version = if (v.tagging) std.hash.Wyhash.hash(0, updated) else owner.?.doc.generation;
+        if (v.tagging and version != generation) {
+            if (owner) |w| w.tag_last_input = dot.end;
+        }
         if (dot.start != dot.end or dot.start > updated.len) return;
         if (anchor_rune != null and version != generation)
             start = advance(updated, 0, anchor_rune.?);
@@ -5934,8 +5985,7 @@ const View = struct {
                 if (k == 127) {
                     if (where.start == where.end) where.end = cursorRight(text, where.end);
                 } else if (k == 8 or k == 21 or k == 23) {
-                    const from = if (k == 8) previous(text, where.start) else eraseStart(text, where.start, k);
-                    where.start = @max(@min(where.start, w.origin), from);
+                    where.start = visibleEraseStart(text, where.start, k, w.origin);
                 } else try @import("utf.zig").write(&writer, @intCast(k));
                 try w.typedReplace(v.host, where, writer.buffered(), extend);
             },
@@ -7806,6 +7856,25 @@ test "Acme starts with two columns and a directory at right, then New opens one 
     try t.expectEqual(1, v.stack(1).len);
 }
 
+test "Acme Page Down stays on a single body row" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 480, 3 * (font.height + 1) + 2 + font.height), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    try w.doc.body.appendSlice(a, "start\n");
+    try w.doc.body.appendNTimes(a, 'W', 5000);
+    try v.key(0xf013);
+    try t.expectEqual(0, w.origin);
+    w.origin = 106;
+    try v.key(0xf00f);
+    try t.expectEqual(6, w.origin);
+}
+
 test "Acme pages preserve selection and Home and End scroll long UTF-8 lines in a narrow pane" {
     const t = std.testing;
     const a = t.allocator;
@@ -9484,6 +9553,63 @@ test "Acme row and column tags start at the end and scroll within one line" {
         try t.expectEqual(0, header.origin);
     }
     try t.expect(!w.doc.dirty);
+}
+
+test "Acme file tag paging keeps selections and maps clicks to the visible lines" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 480, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const w = try v.newWindow();
+    try v.paint();
+    try w.write(&h, .tag, "A\nB\nC\nD\nE\nF");
+    try v.paint();
+    try t.expectEqual(v.top, w.tag_height);
+    v.tagging = true;
+    v.cursor = w.tag.items.len;
+    try v.key(0x80);
+    try v.paint();
+    try t.expectEqual(6 * font.height + 1, w.tag_height);
+    const y = v.area(0, .file, w).min.y + 3;
+    const x = v.area(0, .file, w).max.x - 5;
+    const end = w.tag_dot;
+    try v.key(0xf013);
+    try v.paint();
+    try t.expectEqualStrings("E\nF", w.tag.items[w.tag_origin..]);
+    try t.expectEqual(end, w.tag_dot);
+    for ([_]u32{ 1, 0 }) |b| try v.mouse(.{ .buttons = b, .x = v.text_gutter, .y = y, .time = 1 });
+    try t.expectEqual(w.tag_origin, w.tag_dot.start);
+    for ([_]u32{ 8, 23, 21 }) |k| try v.typeKey(k);
+    try t.expect(std.mem.endsWith(u8, w.tag.items, "D\nE\nF"));
+    for ([_]u32{ 1, 0 }) |b| try v.mouse(.{ .buttons = b, .x = x, .y = y, .time = 1 });
+    try v.typeKey('λ');
+    try v.paint();
+    try t.expectEqualStrings("Eλ\nF", w.tag.items[w.tag_origin..]);
+    try v.key(0xf00f);
+    try v.paint();
+    try t.expectEqualStrings("D\nEλ\nF", w.tag.items[w.tag_origin..]);
+    try v.key(0xf013);
+    try v.paint();
+    try t.expectEqualStrings("F", w.tag.items[w.tag_origin..]);
+    try v.key(0xf00d);
+    try v.paint();
+    try t.expectEqualStrings("Eλ\nF", w.tag.items[w.tag_origin..]);
+    try v.key(0xf00f);
+    try v.paint();
+    try v.key(0xf00e);
+    try v.paint();
+    try v.key(0xf018);
+    try t.expectEqualStrings("Eλ\nF", w.tag.items[w.tag_origin..]);
+    try t.expectEqual(0, w.origin);
+    try t.expectEqual(zero, w.dot);
+    try w.write(&h, .ctl, "cleartag\n");
+    try t.expect(w.tag_origin <= w.tag.items.len);
+    try v.paint();
 }
 
 test "Acme file tags wrap commands and selections above an independently editable body" {
