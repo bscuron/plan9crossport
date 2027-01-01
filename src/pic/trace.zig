@@ -38,7 +38,11 @@ pub const Trace = struct {
     // Reconstruct the lexer's context only on error. Its history includes
     // both the macro call and the text pushed back by the expansion.
     pub fn context(t: Trace, a: std.mem.Allocator, expanded: Str, at: usize) !Str {
-        const start = if (std.mem.findScalarLast(u8, expanded[0..at], '\n')) |i| i + 1 else 0;
+        return t.contextFrom(a, expanded, 0, at);
+    }
+
+    pub fn contextFrom(t: Trace, a: std.mem.Allocator, expanded: Str, first: usize, at: usize) !Str {
+        const start = if (std.mem.findScalarLast(u8, expanded[first..at], '\n')) |i| first + i + 1 else first;
         var out: std.ArrayList(u8) = .empty;
         var cursor = start;
         for (t.calls.items) |call| {

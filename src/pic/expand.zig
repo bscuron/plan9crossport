@@ -214,7 +214,7 @@ fn deferredTail(defs: *const Definitions, input: Lexer, word: Str) ?Str {
     return if (mentions(defs, first, actions) or mentions(defs, second, actions)) end.rest else null;
 }
 
-const ThruRow = struct { text: Str, line: usize };
+const ThruRow = struct { text: Str, line: usize, offset: usize };
 
 pub const Definitions = struct {
     trace: ?*mapping.Trace = null,
@@ -229,6 +229,7 @@ pub const Definitions = struct {
             origin: mapping.Origin,
             return_line: ?usize,
             rows: []const ThruRow = &.{},
+            row_source: mapping.Origin,
         } = null,
         // Finish post-conditional text from the innermost macro first.
         calls: std.ArrayList(struct { rest: Str, args: bool, following: Str }) = .empty,
@@ -376,7 +377,7 @@ pub const Definitions = struct {
                             // row's branches before expanding the following row.
                             total += sub.len + 1;
                             if (total > 64 * 1024 * 1024) return error.ExpansionLimit;
-                            try rows.append(a, .{ .text = sub, .line = row_line });
+                            try rows.append(a, .{ .text = sub, .line = row_line, .offset = child.?.input.len -| after });
                             continue;
                         }
                         const row = if (self.trace) |trace| if (child) |loc| try trace.replace(a, base + result.items.len, loc, loc.input.len -| after) else null else null;
@@ -400,6 +401,7 @@ pub const Definitions = struct {
                             .origin = stream,
                             .return_line = if (file != null) parent.?.line + std.mem.countScalar(u8, input[0 .. input.len - before.len], '\n') else null,
                             .rows = rows.items,
+                            .row_source = child.?,
                         },
                     };
                     break;

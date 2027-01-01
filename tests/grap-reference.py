@@ -71,6 +71,17 @@ with tempfile.TemporaryDirectory() as cwd:
     for filename in ("absent", "missing", "values", "nested", "badlog", "good"):
         documents.append(f'before\n.G1\nprint 1\ncopy "{filename}"\nprint 4\n.G2\nafter\n')
     documents.append('before\n.G1\ncopy "good"\nprint 3/0\n.G2\nafter\n')
+    for i, case in enumerate((
+        "if 1 then {print 1/0}", "if 0 then {print 3} else {print 1/0}",
+        "for i=1 to 2 do {print 1/0}", "if 1 then {if 1 then {print 1/0}}",
+        "define bad {print $1/0}\nif 1 then {bad(5)}",
+        'define bug {if 1 then {copy "absent"}}\nbug',
+        'define row {if $1 then {print 1/0} else {copy "absent"}}\ncopy thru row until "STOP"\n1\nSTOP',
+    )):
+        Path(cwd, f"inner{i}").write_text(f"print 2\n{case}\nprint 8\n")
+        Path(cwd, f"outer{i}").write_text(f'copy "inner{i}"\nprint 3\n')
+        documents.append(f'before\n.G1\nprint 1\ncopy "outer{i}"\nprint 4\n.G2\nafter\n')
+        documents.append(f"before\n.G1\nprint 1\n{case}\nprint 4\n.G2\nafter\n")
     Path(cwd, "data").write_text("10\n20\n30\n")
     for case in (
         "define bad { print $1/0 }\nbad(4)",
