@@ -838,6 +838,18 @@ fn tilePixel(im: Image) ?u32 {
     return im.pixel(im.r.min);
 }
 
+// For an overlapping view, replread retains the first value read
+// from each row of tiles up to MAXBCACHE rows tall. Select the live
+// pixels only if that row had already been written at its first read.
+fn rowWasWritten(im: Image, r: R, y: i32, sample_y: i32, reverse: bool) bool {
+    const height = draw.Dy(im.r);
+    if (!im.repl or height > 16 or height >= draw.Dy(r)) return sample_y != y;
+    if (sample_y < r.min.y or sample_y >= r.max.y) return false;
+    const step = if (reverse) r.max.y - 1 - y else y - r.min.y;
+    const written = if (reverse) r.max.y - 1 - sample_y else sample_y - r.min.y;
+    return written < @mod(step, height);
+}
+
 pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, requested: Op) !void {
     // memoptdraw copies through the mask regardless of the requested
     // operator for three bit-aligned, non-replicated GREY1 images.
@@ -864,12 +876,14 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
         // A wrapped input or aliased mask can observe completed rows.
         // C chooses traversal order by comparing the first byte addresses
         // after clipping and wrapping the source origin.
-        if (source_alias and (src.repl or mask_alias)) {
+        if ((source_alias and (src.repl or mask_alias)) or (mask_alias and mask.?.repl)) {
             const offset = wrappedSub(sp, rect.min);
             if (!clipInput(&r, src, offset)) return;
             if (mask) |m| if (!clipInput(&r, m, wrappedSub(mp, rect.min))) return;
-            const first = samplePoint(src, wrappedAdd(r.min, offset)) orelse return;
-            reverse = dst.bit(r.min) / 8 > src.bit(first) / 8;
+            if (source_alias) {
+                const first = samplePoint(src, wrappedAdd(r.min, offset)) orelse return;
+                reverse = dst.bit(r.min) / 8 > src.bit(first) / 8;
+            }
         }
         if (stencil) |*m| if (m.data.ptr == dst.data.ptr) {
             m.data = bytes;
@@ -954,7 +968,7 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
             const source_point = samplePoint(src, wrappedAdd(sp, delta)) orelse continue;
             const coverage: u8 = if (stencil) |m| blk: {
                 const at = samplePoint(m, wrappedAdd(mp, delta)) orelse continue;
-                const input = if (live_mask or (mask_alias and at.y != y)) mask.? else m;
+                const input = if (live_mask or (mask_alias and rowWasWritten(m, r, y, at.y, reverse))) mask.? else m;
                 // chardraw always consumes individual mask bits.
                 if (solid_masked) break :blk @intCast(255 * input.pixel(at));
                 // readalphafn uses readbyte even for sub-byte masks.
@@ -987,7 +1001,7 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
             // snapshot for same-row reads and observe earlier writes
             // when a replicated source wraps onto another row.
             const s = palette_color orelse blk: {
-                const row = if (source_alias and src.repl and source_point.y != y) source else src;
+                const row = if (source_alias and src.repl and rowWasWritten(src, r, y, source_point.y, reverse)) source else src;
                 const bits = packed_tile orelse row.pixel(source_point);
                 if (src_map) |fields| break :blk fields.rgba(bits);
                 const color = decode(read_chan, bits);
@@ -2764,6 +2778,44 @@ test "opaque scrolls use the snapshot and boolean copies read live pixels" {
     try memimagedraw(color, draw.Rect(1, 0, 3, 1), color, draw.ZP, mask, draw.ZP, .S);
     try t.expectEqual(@as(u32, 0x71123456), color.pixel(draw.Pt(1, 0)));
     try t.expectEqual(@as(u32, 0x92567890), color.pixel(draw.Pt(2, 0)));
+}
+
+test "clipped one-bit masks and packed views preserve C first-read row values" {
+    const a = std.testing.allocator;
+    const r = draw.Rect(0, 0, 48, 24);
+    var mask = try Image.init(a, r, draw.GREY1);
+    defer mask.deinit();
+    for (mask.data, 0..) |*b, i| b.* = @truncate(51 + i * 77 + i / 9);
+    mask.clipr = draw.Rect(3, 0, 45, 22);
+    // C unloadmemimage CRCs cover both scan directions and views
+    // below, at, and beyond the 16-row replread boundary.
+    const checksums = [_]u32{ 0xe3103ca5, 0xd5fa215, 0x6904f9aa };
+    for ([_]u32{ draw.GREY1, draw.GREY2, draw.GREY4 }, checksums) |chan, expected| {
+        var crc = std.hash.Crc32.init();
+        var dst = try Image.init(a, r, chan);
+        defer dst.deinit();
+        for ([_]i32{ 1, 3, 16, 17, 24 }) |height| {
+            var view = dst;
+            view.repl = true;
+            view.r.max.y = height;
+            view.clipr = draw.Rect(-100, -100, 100, 100);
+            // GREY1 can also use the view as the mask, or as both inputs.
+            const variants: usize = if (chan == draw.GREY1) 3 else 1;
+            for (0..variants) |alias| {
+                for ([_]i32{ 0, 1, 2, 3 }) |q| {
+                    dst.clipr = if (q >= 2) draw.Rect(5, 3, 40, 20) else draw.Rect(1, 0, 47, 22);
+                    for (0..12) |op| {
+                        for (dst.data, 0..) |*b, i| b.* = @truncate(13 + i * 53 + i / 19);
+                        const sp = draw.Pt(q * 5 - 3, if (q == 3) -2 else q * 3);
+                        const mp = draw.Pt(1 - q * 2, 1 - q);
+                        try memimagedraw(dst, r, if (alias == 1) mask else view, sp, if (alias == 0) mask else view, mp, @fromBackingInt(@intCast(op)));
+                        crc.update(dst.data);
+                    }
+                }
+            }
+        }
+        try std.testing.expectEqual(expected, crc.final());
+    }
 }
 
 test "wrapped source and aliased mask scan order matches libmemdraw" {
