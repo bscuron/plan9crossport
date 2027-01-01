@@ -760,15 +760,20 @@ const Display = struct { io: Io, env: *const Env };
 
 fn Queue(comptime T: type) type {
     return struct {
-        values: [64]T = undefined,
+        // srv.c uses 256 slots and reserves one to distinguish full from empty.
+        values: [255]T = undefined,
         start: usize = 0,
         count: usize = 0,
+        fn full(q: *const @This()) bool {
+            return q.count == q.values.len;
+        }
         fn add(q: *@This(), v: T) void {
-            if (q.count == q.values.len) _ = q.pop();
+            std.debug.assert(!q.full());
             q.values[(q.start + q.count) % q.values.len] = v;
             q.count += 1;
         }
         fn pop(q: *@This()) T {
+            std.debug.assert(q.count != 0);
             const v = q.values[q.start];
             q.start = (q.start + 1) % q.values.len;
             q.count -= 1;
@@ -784,12 +789,45 @@ const Events = struct {
     keyboard: Queue(struct { tag: u8, kind: u8 }) = .{},
     delivered: Window.Mouse = .{ .x = 0, .y = 0, .buttons = 0, .time = 0 },
     resize_pending: bool = false,
+    mouse_stalled: bool = false,
+    fn read(e: *Events, tag: u8, kind: u8, out: *Io.Writer) !void {
+        const mouse = kind == 2;
+        if (if (mouse) e.reads.full() else e.keyboard.full()) {
+            const msg: Str = if (mouse) "too many queued mouse reads" else "too many queued keyboard reads";
+            try out.writeInt(u32, @intCast(10 + msg.len), .big);
+            try out.writeAll(&.{ tag, 1 });
+            try putString(out, msg);
+            return out.flush();
+        }
+        if (mouse) {
+            e.reads.add(tag);
+            e.mouse_stalled = false;
+        } else {
+            e.keyboard.add(.{ .kind = kind, .tag = tag });
+        }
+        try e.dispatch(out);
+    }
+    fn key(e: *Events, rune: u32) void {
+        // On wrap, kputc's write index catches its read index. The next
+        // reader sees only characters that arrived after that point.
+        if (e.keys.full()) {
+            e.keys.count = 0;
+            return;
+        }
+        e.keys.add(rune);
+    }
     fn track(e: *Events, m: Window.Mouse, bounds: Rect) void {
+        if (e.mouse_stalled) return;
         const q = &e.mouse;
         if (q.count != 0 and q.values[(q.start + q.count - 1) % q.values.len].buttons == m.buttons) return;
         var event = m;
         event.x = std.math.clamp(m.x, bounds.min.x, bounds.max.x);
         event.y = std.math.clamp(m.y, bounds.min.y, bounds.max.y);
+        if (q.full()) {
+            // Keep the event that filled the ring, then wait for a reader.
+            q.count = 0;
+            e.mouse_stalled = true;
+        }
         q.add(event);
     }
     fn resized(e: *Events, bounds: Rect) void {
@@ -817,7 +855,7 @@ const Events = struct {
             const k = e.keys.pop();
             try out.writeInt(u32, if (req.kind == 10) 8 else 10, .big);
             try out.writeAll(&.{ req.tag, req.kind + 1 });
-            if (req.kind == 10) try out.writeInt(u16, std.math.cast(u16, k) orelse 0xfffd, .big) else try out.writeInt(u32, k, .big);
+            if (req.kind == 10) try out.writeInt(u16, @truncate(k), .big) else try out.writeInt(u32, k, .big);
         }
         try out.flush();
     }
@@ -856,7 +894,7 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
     while (true) {
         if (active and try window.ready(in.bufferedLen() != 0)) {
             switch (try window.event()) {
-                .key => |k| events.keys.add(k),
+                .key => |k| events.key(k),
                 .mouse => |m| events.track(m, (try device.displayImage()).r),
                 .expose => try window.present(try device.displayImage()),
                 .close => return,
@@ -880,8 +918,7 @@ fn loop(a: Alloc, in: *Io.Reader, out: *Io.Writer, display: ?Display) !void {
         defer a.free(body);
         try in.readSliceAll(body);
         if ((active and (kind == 10 or kind == 32)) or (kind == 2 and device.images.contains(0))) {
-            if (kind == 2) events.reads.add(tag) else events.keyboard.add(.{ .kind = kind, .tag = tag });
-            try events.dispatch(out);
+            try events.read(tag, kind, out);
             continue;
         }
         var reply = Io.Writer.Allocating.init(a);
@@ -1228,4 +1265,45 @@ test "clip command enables replication only after receiving the whole rectangle"
     try d.write(&packet);
     try std.testing.expect(im.repl);
     try std.testing.expectEqual(draw.Rect(2, 0, 8, 8), im.clipr);
+}
+
+test "mouse overflow retains its triggering button state and stalls until the next read" {
+    var events: Events = .{};
+    const bounds = draw.Rect(0, 0, 512, 512);
+    for (0..260) |i| {
+        events.track(.{ .x = @intCast(i), .y = 10, .buttons = @intCast((i + 1) % 2), .time = @intCast(i) }, bounds);
+    }
+    try std.testing.expect(events.mouse_stalled);
+    try std.testing.expectEqual(1, events.mouse.count);
+    events.resized(bounds);
+    var buf: [46]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try events.read(42, 2, &out);
+    try std.testing.expect(!events.mouse_stalled);
+    try std.testing.expectEqual(255, events.delivered.x);
+    try std.testing.expectEqual(0, events.delivered.buttons);
+    try std.testing.expectEqual(1, buf[19]);
+    events.track(.{ .x = 280, .y = 10, .buttons = 1, .time = 555 }, bounds);
+    try events.read(43, 2, &out);
+    try std.testing.expectEqual(280, events.delivered.x);
+    try std.testing.expectEqual(0, buf[42]);
+}
+
+test "keyboard wrap drops a full ring and preserves legacy and wide reply widths" {
+    var events: Events = .{};
+    var buf: [18]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    for (0..256) |_| events.key('a');
+    try events.read(244, 10, &out);
+    try std.testing.expectEqual(0, out.end);
+    events.key(0x1f680);
+    try events.dispatch(&out);
+    for (0..256) |_| events.key('b');
+    events.key(0x1f680);
+    try events.read(245, 32, &out);
+    try std.testing.expectEqualSlices(u8, &.{
+        0,    0,    0, 8,  244, 11, 0xf6, 0x80,
+        0,    0,    0, 10, 245, 33, 0,    1,
+        0xf6, 0x80,
+    }, out.buffered());
 }
