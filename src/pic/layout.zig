@@ -274,6 +274,7 @@ pub const Previous = struct {
 };
 pub const Layout = struct {
     previous: Previous = .{},
+    format_args: [5]f64 = @splat(0),
     warning: ?Str = null,
     warning_input: ?Lexer = null,
     warning_lookahead: enum { token, character, none } = .token,
@@ -522,15 +523,35 @@ pub const Layout = struct {
         var count: usize = 0;
         return self.sprintfCount(l, raw_without_args, &count);
     }
-    pub fn sprintfCount(self: *Layout, l: *Lexer, raw_without_args: bool, count: *usize) !Str {
+    pub fn sprintfCount(self: *Layout, l: *Lexer, raw_without_args: bool, count: *usize) anyerror!Str {
+        if (self.depth >= 100) return error.TooDeep;
+        self.depth += 1;
+        defer self.depth -= 1;
         count.* = 0;
         try l.expect("(");
-        const token = l.take();
-        if (!quoted(token)) return error.InvalidFormat;
-        const fmt = token[1 .. token.len - 1];
+        const fmt = if (!self.grap and l.accept("sprintf")) try self.sprintf(l, false) else blk: {
+            const token = l.take();
+            if (!quoted(token)) return error.InvalidFormat;
+            break :blk token[1 .. token.len - 1];
+        };
         if (raw_without_args and l.accept(")")) return fmt;
+
+        // pic's sprintgen always passes the first five exprlist slots to
+        // sprintf. It resets the insertion index but leaves values intact.
+        // Surplus expressions still run, including any assignments.
+        const saved_nonfinite = self.allow_nonfinite;
+        defer self.allow_nonfinite = saved_nonfinite;
+        if (!self.grap) self.allow_nonfinite = true;
+        while (l.accept(",")) {
+            const v = try self.value(l, 1);
+            if (count.* < self.format_args.len) self.format_args[count.*] = v;
+            count.* += 1;
+        }
+        try l.expect(")");
+
         var out = std.Io.Writer.Allocating.init(self.a);
         var i: usize = 0;
+        var arg: usize = 0;
         while (i < fmt.len) {
             if (fmt[i] != '%' or (i + 1 < fmt.len and fmt[i + 1] == '%')) {
                 try out.writer.writeByte(fmt[i]);
@@ -540,22 +561,34 @@ pub const Layout = struct {
             const start = i;
             i += 1;
             while (i < fmt.len and std.mem.findScalar(u8, "-+ #0123456789.", fmt[i]) != null) i += 1;
-            if (i == fmt.len) return error.InvalidFormat;
-            i += 1;
-            try l.expect(",");
-            try out.writer.writeAll(try self.formatted(fmt[start..i], try self.value(l, 1)));
-            count.* += 1;
-        }
-        if (self.grap) {
-            // grap evaluates every supplied expression even when the
-            // format string has fewer conversions.
-            while (l.accept(",")) {
-                _ = try self.value(l, 1);
-                count.* += 1;
+            const fields = fmt[start..i];
+            if (i < fmt.len and fmt[i] == 'l') i += 1;
+            if (i == fmt.len or arg == self.format_args.len or (self.grap and arg >= count.*)) return error.InvalidFormat;
+            const verb = fmt[i];
+            const spec = if (fields.len != i - start or verb == 'F')
+                try std.mem.concat(self.a, u8, &.{ fields, if (verb == 'F') "f" else fmt[i..][0..1] })
+            else
+                fmt[start .. i + 1];
+            const v = self.format_args[arg];
+            if (std.math.isFinite(v)) {
+                try out.writer.writeAll(try self.formatted(spec, v));
+            } else {
+                // These commands use libc's spelling, sign and space
+                // padding for infinities and NaNs, including %E and %G.
+                const flags = try @import("../floatfmt.zig").Format.parse(spec);
+                const sign = if (std.math.signbit(v)) @as(?u8, '-') else flags.sign;
+                const pad = flags.width -| (3 + @as(usize, @intFromBool(sign != null)));
+                if (!flags.left) try out.writer.splatByteAll(' ', pad);
+                if (sign) |ch| try out.writer.writeByte(ch);
+                const upper = std.ascii.isUpper(verb);
+                if (std.math.isNan(v)) try out.writer.writeAll(if (upper) "NAN" else "nan") else try out.writer.writeAll(if (upper) "INF" else "inf");
+                if (flags.left) try out.writer.splatByteAll(' ', pad);
             }
+            arg += 1;
+            i += 1;
         }
-        try l.expect(")");
-        return out.written();
+        const text = out.written();
+        return if (self.tex and text.len > 999) text[0..999] else text;
     }
     pub fn formatted(self: *Layout, format: Str, v: f64) !Str {
         var buffer = std.Io.Writer.Allocating.init(self.a);
