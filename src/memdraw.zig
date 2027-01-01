@@ -2069,8 +2069,11 @@ fn stamp(dst: Image, center: P, radius: i32, src: Image, sp: P, op: Op, kind: en
     // images even the masked-out samples determine the next index.
     const alpha = alphaChannel(src.chan);
     const padded_map = src.depth > @as(u8, if (alpha) 16 else 8) and hasChannel(scanlineChannel(src), 5);
+    // chardraw cannot paint packed destinations. Removing the finite
+    // brush would select a solid fill and change channel conversion.
+    const packed_tile = dst.depth < 8 and src.repl and draw.Dx(src.r) == 1 and draw.Dy(src.r) == 1;
     const direct = dst.layer_target == null and op == .SoverD and !(alpha and repack) and !padded_map and
-        (!src.sharesStorage(dst) or copy_row);
+        !packed_tile and (!src.sharesStorage(dst) or copy_row);
     // Line discs start at (0,0), ellipse brushes at (-radius,-radius).
     // Preserve the original mask alignment after clipping the allocation.
     const origin = if (kind == .disc) wrappedSub(center, draw.Pt(radius, radius)) else center;
@@ -3570,6 +3573,36 @@ test "palette sources start at the clipped disc rectangle on every scanline" {
         for (src.data, 0..) |*b, i| b.* = @intCast((11 + i * 59) % 128);
         var crc = std.hash.Crc32.init();
         try checkRoundStrokes(dst, src, draw.Pt(5, 5), &crc);
+        try std.testing.expectEqual(case[1], crc.final());
+    }
+}
+
+test "packed round strokes retain the finite one-bit brush for solid sources" {
+    const a = std.testing.allocator;
+    const sp = draw.Pt(3, 1);
+    // C memimageline, mempoly and memellipse CRCs. The two byte-aligned
+    // controls use chardraw, while packed destinations use alphadraw.
+    const cases = [_]struct { []const u8, u32 }{
+        .{ "k1", 0x2be2ec9f }, .{ "k2", 0x7132cde4 },     .{ "k4", 0xd9234dae },
+        .{ "r4", 0xbd702362 }, .{ "m4", 0x5ea8261d },     .{ "r2g2", 0x054e3c60 },
+        .{ "k8", 0xfc514d6e }, .{ "r5g6b5", 0xd49f0979 },
+    };
+    for (cases) |case| {
+        var dst = try Image.init(a, draw.Rect(0, 0, 32, 24), draw.strtochan(case[0]));
+        defer dst.deinit();
+        dst.clipr = draw.Rect(1, 1, 30, 22);
+        var crc = std.hash.Crc32.init();
+        for ([_][]const u8{ "r8", "g8", "r8k8", "k8r8", "r8g8b8a8", "k8" }) |name| {
+            var src = try Image.init(a, draw.Rect(0, 0, 1, 1), draw.strtochan(name));
+            defer src.deinit();
+            src.repl = true;
+            src.clipr = draw.Rect(-100, -100, 100, 100);
+            src.fill(0x345621ff);
+            try checkRoundStrokes(dst, src, sp, &crc);
+            for (dst.data, 0..) |*b, i| b.* = @intCast((73 + i * 45 + i / 13) % 128);
+            try memellipse(dst, draw.Pt(13, 10), 10, 2, 3, src, sp, .SoverD);
+            crc.update(dst.data);
+        }
         try std.testing.expectEqual(case[1], crc.final());
     }
 }
