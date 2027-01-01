@@ -14,7 +14,7 @@ def exercise(plan9, command):
     with private_display(plan9) as (screen, env, cwd):
         env["PLAN9_DISPLAY"] = "x11"
         (cwd / "input").write_text('0 0\n10 10\n"Thick Blue"\n0 10\n10 0\nRed\n4 7\nGreen\n')
-        app = sp.Popen([command, "-W", "600x400", "-l", "log", "input"], cwd=cwd, env=env)
+        app = sp.Popen([command, "-m", "-W", "600x400", "-l", "log", "input"], cwd=cwd, env=env)
         try:
             for _ in range(80):
                 tree = sp.check_output(["xwininfo", "-root", "-tree"], env=env, text=True)
@@ -34,16 +34,15 @@ def exercise(plan9, command):
                 image = screen.snapshot(name)
                 frames[name] = b"".join(image.row(0, y, 600) for y in range(400))
 
-            last = 0
+            last = {2: 0, 3: 0}
 
-            def menu(index):
+            def menu(index, button=3):
                 # emenuhit centers the last command under the mouse.
-                nonlocal last
-                screen.move(310, 130)
-                screen.button(3, True)
-                screen.move(310, 130 + (index - last) * 17)
-                screen.button(3, False)
-                last = index
+                screen.move(310, 180)
+                screen.button(button, True)
+                screen.move(310, 180 + (index - last[button]) * 17)
+                screen.button(button, False)
+                last[button] = index
 
             def sweep(start, end):
                 screen.move(*start)
@@ -74,6 +73,43 @@ def exercise(plan9, command):
             menu(4)
             capture("unslant")
             frames["coordinates"] = (cwd / "log").read_bytes()
+            menu(2)
+            menu(0, 2)
+            capture("palette")
+            screen.click(2, 590, 174)
+            capture("recolor")
+            menu(1, 2)
+            capture("thin")
+            menu(3, 2)
+            capture("unthin")
+            menu(2, 2)
+            capture("delete")
+            # C requires a selection to open the edit menu after deletion.
+            screen.click(1, 72, 34)
+            menu(3, 2)
+            capture("undelete")
+            menu(8)
+            menu(3, 2)
+            capture("uncolor")
+            menu(4, 2)
+            screen.move(280, 35)
+            screen.button(2, True)
+            screen.move(330, 100)
+            screen.button(2, False)
+            capture("rotate")
+            menu(3, 2)
+            capture("unrotate")
+            screen.move(266, 134)
+            screen.button(1, True)
+            time.sleep(.45)
+            screen.move(340, 80)
+            screen.button(1, False)
+            capture("move")
+            menu(3, 2)
+            capture("unmove")
+            menu(7)
+            screen.click(3, 590, 90)
+            capture("recolor-all")
             return frames
         finally:
             if app.poll() is None:
@@ -90,5 +126,11 @@ if __name__ == "__main__":
     assert expected["initial"] == expected["reset"]
     assert expected["zoom-in"] != expected["zoom-out"]
     assert expected["slant"] != expected["unslant"]
+    assert expected["recolor"] != expected["thin"]
+    assert expected["recolor"] == expected["unthin"]
+    assert expected["delete"] != expected["undelete"]
+    assert expected["rotate"] != expected["unrotate"]
+    assert expected["move"] != expected["unmove"]
+    assert expected["recolor-all"] != expected["unmove"]
     for name, original in expected.items():
         assert original == actual[name], (name, sum(a != b for a, b in zip(original, actual[name])))

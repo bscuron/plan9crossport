@@ -45,6 +45,17 @@ const Path = struct {
     name: Str,
     color: u32 = 0xff,
     thick: bool,
+    fn move(path: *Path, delta: Point) void {
+        for (path.points) |*p| p.* = p.add(delta);
+    }
+    fn rotate(path: *Path, center: Point, angle: f64) void {
+        const sin = @sin(angle);
+        const cos = @cos(angle);
+        for (path.points) |*p| {
+            const v = p.sub(center);
+            p.* = .{ .x = center.x + cos * v.x - sin * v.y, .y = center.y + sin * v.x + cos * v.y };
+        }
+    }
     fn init(points: []Point, name: Str) Path {
         var path = Path{ .points = points, .name = name, .thick = std.mem.find(u8, name, "Thick") != null };
         var first = name.len;
@@ -134,8 +145,15 @@ fn label(line: Str) ?Str {
     return if (quote) |end| line[0..end] else std.mem.trimEnd(u8, line, "\r\n");
 }
 const Graph = struct {
-    paths: std.ArrayList(Path) = .empty,
+    // Keep the path identity stable through restack, delete and undo.
+    paths: std.ArrayList(*Path) = .empty,
     bounds: Bounds = .{},
+    fn include(g: *Graph, path: *Path) void {
+        for (path.points) |p| {
+            g.bounds.x.include(p.x);
+            g.bounds.y.include(p.y);
+        }
+    }
     // Storage and input labels are retained in the graph's arena.
     fn read(g: *Graph, a: Alloc, source: Str) !usize {
         var rest = source;
@@ -154,11 +172,10 @@ const Graph = struct {
                 if (rest.len != 0) continue;
             } else if (points.items.len == 0) return line_no;
             const name = if (coords != null) "" else label(line) orelse return line_no;
-            try g.paths.append(a, Path.init(points.items, name));
-            for (points.items) |p| {
-                g.bounds.x.include(p.x);
-                g.bounds.y.include(p.y);
-            }
+            const path = try a.create(Path);
+            path.* = Path.init(points.items, name);
+            try g.paths.append(a, path);
+            g.include(path);
             points = .empty;
         }
         return 0;
@@ -382,14 +399,14 @@ const Selection = struct {
         return buf[0 .. prefix.len + suffix.len];
     }
 };
-fn select(paths: []Path, tr: Transform, pt: d.Point) ?Selection {
+fn select(paths: []const *Path, tr: Transform, pt: d.Point) ?Selection {
     const click = Point{ .x = real(pt.x) + 0.5, .y = real(pt.y) + 0.5 };
     var best: f64 = std.math.inf(f64);
     var result: ?Selection = null;
     var n = paths.len;
     while (n > 0) {
         n -= 1;
-        const path = &paths[n];
+        const path = paths[n];
         for (path.points, 0..) |p, i| {
             const a = tr.project(p).sub(click);
             var v = a;
@@ -422,11 +439,122 @@ fn select(paths: []Path, tr: Transform, pt: d.Point) ?Selection {
     return result;
 }
 
+const Edit = struct {
+    path: *Path,
+    change: union(enum) {
+        color: u32,
+        thick: bool,
+        delete,
+        move: Point,
+        rotate: struct { center: Point, angle: f64 },
+    },
+    fn labelForUndo(e: Edit) Str {
+        return switch (e.change) {
+            .color => "uncolor",
+            .thick => if (e.path.thick) "unthicken" else "unthin",
+            .delete => "undelete",
+            .move => "unmove",
+            .rotate => "unrotate",
+        };
+    }
+};
+const Turn = struct {
+    start: f64,
+    angle: f64,
+    fn direction(tr: Transform, pt: d.Point, center: Point) f64 {
+        const v = tr.inverse(pt).sub(center);
+        return if (v.x == 0 and v.y == 0) 0 else std.math.atan2(v.y, v.x);
+    }
+};
+const Paint = enum {
+    all,
+    one,
+    const count = palette.len - 1; // White is not a selectable patch.
+    fn draw(s: Image, frame: d.Rectangle) void {
+        const dy = @divTrunc(d.Dy(frame), @as(i32, count));
+        var y = frame.min.y;
+        for (palette[0..count]) |item| {
+            const color = mem.decode(d.CMAP8, mem.encode(d.CMAP8, item[1]));
+            paintRect(s, d.Rect(frame.max.x + 1, y, s.r.max.x, y + dy), color >> 8);
+            y += dy;
+        }
+    }
+    fn pick(mode: Paint, v: *Viewer, frame: d.Rectangle, p: d.Point) void {
+        const dy = @divTrunc(d.Dy(frame), @as(i32, count));
+        if (p.x <= frame.max.x or p.y < frame.min.y or dy <= 0) return;
+        const index: usize = @intCast(@divTrunc(p.y - frame.min.y, dy));
+        if (index >= count) return;
+        const color = palette[index][1];
+        if (mode == .all) {
+            for (v.graph.paths.items) |path| path.color = color;
+        } else if (v.selected) |sel| sel.path.color = color;
+    }
+};
+
 const Viewer = struct {
     graph: Graph,
     view: Bounds,
     selected: ?Selection = null,
     previous: ?Point = null,
+    history: std.ArrayList(Edit) = .empty,
+    preview: std.ArrayList(Point) = .empty,
+    fn startPreview(v: *Viewer, a: Alloc, path: *Path) !void {
+        v.preview.clearRetainingCapacity();
+        try v.preview.appendSlice(a, path.points);
+    }
+    fn unselect(v: *Viewer) void {
+        if (v.selected) |sel| v.previous = sel.p;
+        v.selected = null;
+    }
+    fn undo(v: *Viewer, a: Alloc) !void {
+        const action = v.history.pop() orelse return;
+        const path = action.path;
+        switch (action.change) {
+            .color => |color| path.color = color,
+            .thick => |thick| path.thick = thick,
+            .delete => {
+                // C prepends restored paths to its reverse-order list.
+                try v.graph.paths.append(a, path);
+                v.graph.include(path);
+            },
+            .move => |delta| {
+                path.move(delta.mul(-1));
+                if (v.selected) |*sel| {
+                    v.previous = sel.p;
+                    if (sel.path == path) sel.p = sel.p.sub(delta);
+                }
+            },
+            .rotate => |r| {
+                v.unselect();
+                path.rotate(r.center, -r.angle);
+            },
+        }
+    }
+    fn edit(v: *Viewer, a: Alloc, action: EditAction) !void {
+        const sel = v.selected orelse return;
+        const path = sel.path;
+        switch (action) {
+            .thick => {
+                try v.history.append(a, .{ .path = path, .change = .{ .thick = path.thick } });
+                path.thick = !path.thick;
+            },
+            .recolor => try v.history.append(a, .{ .path = path, .change = .{ .color = path.color } }),
+            .delete => {
+                try v.history.append(a, .{ .path = path, .change = .delete });
+                for (v.graph.paths.items, 0..) |candidate, i| {
+                    if (candidate == path) {
+                        _ = v.graph.paths.orderedRemove(i);
+                        break;
+                    }
+                }
+                v.graph.bounds = .{};
+                for (v.graph.paths.items) |other| v.graph.include(other);
+                v.unselect();
+            },
+            .undo => try v.undo(a),
+            .rotate => try v.history.append(a, .{ .path = path, .change = .{ .rotate = .{ .center = sel.p, .angle = 0 } } }),
+        }
+    }
     fn draw(v: *Viewer, s: Image, font: *Font) !?Transform {
         s.fill(0xffffffff);
         const digit = try font.stringWidth("8");
@@ -451,9 +579,18 @@ const Viewer = struct {
         var i = v.graph.paths.items.len;
         while (i > 0) {
             i -= 1;
-            try stroke(s, tr, ink, v.graph.paths.items[i], v.view);
+            try stroke(s, tr, ink, v.graph.paths.items[i].*, v.view);
         }
         if (v.selected) |sel| {
+            if (v.preview.items.len != 0) {
+                // prepare_mv removes the old path with white ink. The
+                // moving path stays above its neighbors until a redraw.
+                var erase = sel.path.*;
+                erase.color = 0xffffffff;
+                erase.points = v.preview.items;
+                try stroke(s, tr, ink, erase, v.view);
+                try stroke(s, tr, ink, sel.path.*, v.view);
+            }
             const p = tr.project(sel.p).pixel();
             if (d.ptinrect(p, tr.frame)) {
                 ink.fill(0xff0000ff);
@@ -490,8 +627,9 @@ const Viewer = struct {
         };
     }
 };
-const Action = enum { zoom_in, zoom_out, unzoom, slant, unslant, square, recenter, restack, exit };
-const labels = [_]Str{ "zoom in", "zoom out", "unzoom", "slant", "unslant", "square up", "recenter", "restack", "exit" };
+const EditAction = enum { recolor, thick, delete, undo, rotate };
+const Action = enum { zoom_in, zoom_out, unzoom, slant, unslant, square, recenter, recolor, restack, exit };
+const labels = [_]Str{ "zoom in", "zoom out", "unzoom", "slant", "unslant", "square up", "recenter", "recolor", "restack", "exit" };
 
 fn paintRect(s: Image, area: d.Rectangle, rgb: u32) void {
     var r = area;
@@ -507,37 +645,36 @@ fn paintRect(s: Image, area: d.Rectangle, rgb: u32) void {
 const Popup = struct {
     rect: d.Rectangle,
     row: i32,
-    selected: ?Action,
-    fn open(s: Image, font: *Font, p: d.Point, last: Action, win: *window.Window) !Popup {
+    selected: ?usize,
+    button: u32,
+    items: []const Str,
+    fn open(s: Image, font: *Font, p: d.Point, last: usize, button: u32, items: []const Str, win: *window.Window) !Popup {
         var width: i32 = 0;
-        for (labels) |item| width = @max(width, try font.stringWidth(item));
+        for (items) |item| width = @max(width, try font.stringWidth(item));
         const row = font.height + 2;
-        const height = row * @as(i32, labels.len);
-        const dy = rowIndex(last) * row + @divTrunc(font.height, 2);
+        const height = row * @as(i32, @intCast(items.len));
+        const dy = @as(i32, @intCast(last)) * row + @divTrunc(font.height, 2);
         const x = std.math.clamp(p.x - @divTrunc(width, 2), 4, @max(4, s.r.max.x - width - 4));
         const y = std.math.clamp(p.y - dy, 4, @max(4, s.r.max.y - height - 4));
         win.warp(Pt(x + @divTrunc(width, 2), y + dy + 1));
-        return .{ .rect = d.Rect(x, y, x + width, y + height), .row = row, .selected = last };
-    }
-    fn rowIndex(a: Action) i32 {
-        return @backingInt(a);
+        return .{ .rect = d.Rect(x, y, x + width, y + height), .row = row, .selected = last, .button = button, .items = items };
     }
     fn hit(m: *Popup, p: d.Point) void {
-        m.selected = if (d.ptinrect(p, d.insetrect(m.rect, 4))) @fromBackingInt(@intCast(@divTrunc(p.y - m.rect.min.y, m.row))) else null;
+        m.selected = if (d.ptinrect(p, d.insetrect(m.rect, 4))) @intCast(@divTrunc(p.y - m.rect.min.y, m.row)) else null;
     }
     fn draw(m: Popup, s: Image, font: *Font) !void {
         const back = mem.composite(0xaaffaaff, 0xffffffff, 0x3f, .SoverD);
         paintRect(s, d.insetrect(m.rect, -4), 0x88cc88);
         paintRect(s, d.insetrect(m.rect, -2), back >> 8);
         if (m.selected) |item| {
-            const y = m.rect.min.y + rowIndex(item) * m.row;
+            const y = m.rect.min.y + @as(i32, @intCast(item)) * m.row;
             paintRect(s, d.insetrect(d.Rect(m.rect.min.x, y, m.rect.max.x, y + m.row), -2), 0x448844);
         }
-        for (labels, 0..) |item, i| {
+        for (m.items, 0..) |item, i| {
             var p = Pt(@divTrunc(m.rect.min.x + m.rect.max.x - try font.stringWidth(item), 2), m.rect.min.y + @as(i32, @intCast(i)) * m.row);
             for (item) |ch| {
                 const glyph = try font.glyph(ch) orelse continue;
-                glyph.render(s, p, s.r, if (m.selected == @as(Action, @fromBackingInt(@intCast(i)))) back else 0xff);
+                glyph.render(s, p, s.r, if (m.selected == i) back else 0xff);
                 p.x += glyph.advance;
             }
         }
@@ -660,7 +797,13 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, arg
     var font = try Font.open(io, a, "*default*");
     defer font.deinit();
     var menu: ?Popup = null;
-    var last: Action = .zoom_in;
+    var last: usize = 0;
+    var edit_last: usize = 0;
+    var edits = [_]Str{ "recolor", "thick", "delete", "can't undo", "rotate" };
+    var paint: ?Paint = null;
+    var rotating = false;
+    var turn: ?Turn = null;
+    var drag_start: ?Point = null;
     var pending: ?Gesture = null;
     var wait_release = false;
     var held: ?i64 = null;
@@ -669,6 +812,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, arg
     while (true) {
         if (dirty) {
             transform = try v.draw(s, &font);
+            if (paint != null) if (transform) |tr| Paint.draw(s, tr.frame);
             if (menu) |popup| try popup.draw(s, &font);
             if (pending) |g| g.draw(s);
             try win.present(s);
@@ -681,8 +825,13 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, arg
                 const image = try Image.init(a, d.Rect(0, 0, next.w, next.h), d.XRGB32);
                 s.deinit();
                 s = image;
+                v.preview.clearRetainingCapacity();
                 menu = null;
                 pending = null;
+                paint = null;
+                rotating = false;
+                turn = null;
+                drag_start = null;
                 wait_release = false;
                 try win.setCursor(null);
                 held = null;
@@ -692,6 +841,36 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, arg
                 const p = Pt(m.x, m.y);
                 if (wait_release) {
                     wait_release = m.buttons != 0;
+                } else if (paint) |mode| {
+                    if (m.buttons == 0) continue;
+                    const required: u32 = if (mode == .all) 4 else 2;
+                    if (m.buttons == required) if (transform) |tr| mode.pick(&v, tr.frame, p);
+                    paint = null;
+                    wait_release = true;
+                    dirty = true;
+                } else if (rotating) {
+                    if (turn == null and m.buttons == 0) continue;
+                    if (v.selected) |sel| {
+                        const tr = transform orelse continue;
+                        const angle = Turn.direction(tr, p, sel.p);
+                        if (turn) |*r| {
+                            sel.path.rotate(sel.p, angle - r.angle);
+                            r.angle = angle;
+                            v.history.items[v.history.items.len - 1].change.rotate.angle = angle - r.start;
+                            dirty = true;
+                        } else if (m.buttons == 2) {
+                            try v.startPreview(storage, sel.path);
+                            turn = .{ .start = angle, .angle = angle };
+                        }
+                    }
+                    if (m.buttons & 2 == 0 or turn == null) {
+                        if (turn != null) if (v.selected) |sel| {
+                            v.previous = sel.p;
+                        };
+                        rotating = false;
+                        turn = null;
+                        wait_release = m.buttons != 0;
+                    }
                 } else if (pending) |*g| {
                     if (m.buttons == 0 and g.start == null) continue;
                     if (m.buttons == 4 and g.action != .recenter) {
@@ -708,58 +887,74 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, arg
                     dirty = true;
                 } else if (menu) |*popup| {
                     popup.hit(p);
-                    if (m.buttons & 4 == 0) {
-                        if (m.buttons == 0) if (popup.selected) |action| {
-                            last = action;
-                            switch (action) {
-                                .zoom_in, .zoom_out, .recenter => {
-                                    pending = .{ .action = action };
-                                    try win.setCursor(if (action == .recenter) bullseye else sweep);
-                                },
-                                .unzoom => v.view = graph.fit(),
-                                .slant => if (v.selected) |sel| if (v.previous) |prev| v.view.slant(prev, sel.p),
-                                .unslant => {
-                                    v.view.y = v.view.fullY();
-                                    v.view.slope = 0;
-                                    v.view.upper_anchor = false;
-                                },
-                                .square => if (transform) |tr| v.square(tr),
-                                .restack => {
-                                    const paths = graph.paths.items;
-                                    if (v.selected) |*sel| {
-                                        for (paths, 0..) |*path_before, i| {
-                                            if (path_before == sel.path) {
-                                                sel.path = &paths[paths.len - 1 - i];
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    std.mem.reverse(Path, paths);
-                                },
-                                .exit => return 0,
+                    if (m.buttons & popup.button == 0) {
+                        if (m.buttons == 0) if (popup.selected) |idx| {
+                            v.preview.clearRetainingCapacity();
+                            if (popup.button == 2) {
+                                edit_last = idx;
+                                const action: EditAction = @fromBackingInt(@intCast(idx));
+                                try v.edit(storage, action);
+                                if (action == .recolor) paint = .one;
+                                if (action == .rotate) rotating = true;
+                            } else {
+                                last = idx;
+                                const action: Action = @fromBackingInt(@intCast(idx));
+                                switch (action) {
+                                    .zoom_in, .zoom_out, .recenter => {
+                                        pending = .{ .action = action };
+                                        try win.setCursor(if (action == .recenter) bullseye else sweep);
+                                    },
+                                    .unzoom => v.view = v.graph.fit(),
+                                    .slant => if (v.selected) |sel| if (v.previous) |prev| v.view.slant(prev, sel.p),
+                                    .unslant => {
+                                        v.view.y = v.view.fullY();
+                                        v.view.slope = 0;
+                                        v.view.upper_anchor = false;
+                                    },
+                                    .square => if (transform) |tr| v.square(tr),
+                                    .recolor => paint = .all,
+                                    .restack => std.mem.reverse(*Path, v.graph.paths.items),
+                                    .exit => return 0,
+                                }
                             }
                         };
                         menu = null;
                     }
                     dirty = true;
-                } else if (m.buttons & 4 != 0) {
-                    menu = try Popup.open(s, &font, p, last, &win);
+                } else if (m.buttons & 2 != 0 and held == null) {
+                    const sel = v.selected orelse continue;
+                    edits[1] = if (sel.path.thick) "thin" else "thick";
+                    edits[3] = if (v.history.getLastOrNull()) |action| action.labelForUndo() else "can't undo";
+                    menu = try Popup.open(s, &font, p, edit_last, 2, edits[0..if (move) @as(usize, 5) else 4], &win);
+                    dirty = true;
+                } else if (m.buttons & 4 != 0 and held == null) {
+                    menu = try Popup.open(s, &font, p, last, 4, &labels, &win);
                     held = null;
                     dirty = true;
                 } else if (transform) |tr| {
                     const now = Io.Timestamp.now(io, .awake).toMilliseconds();
                     if (held) |since| {
                         if (move and now - since >= 400) if (v.selected) |*sel| {
+                            if (drag_start == null) {
+                                drag_start = sel.p;
+                                try v.startPreview(storage, sel.path);
+                                v.previous = sel.p;
+                                try v.history.append(storage, .{ .path = sel.path, .change = .{ .move = .{ .x = 0, .y = 0 } } });
+                            }
                             const q = tr.inverse(p);
-                            const delta = q.sub(sel.p);
-                            for (sel.path.points) |*point| point.* = point.add(delta);
+                            sel.path.move(q.sub(sel.p));
+                            v.history.items[v.history.items.len - 1].change.move = q.sub(drag_start.?);
                             sel.p = q;
                             dirty = true;
                         };
-                        if (m.buttons & 1 == 0) held = null;
+                        if (m.buttons & 1 == 0) {
+                            held = null;
+                            drag_start = null;
+                        }
                     } else if (m.buttons & 1 != 0) {
                         if (v.selected) |previous| v.previous = previous.p;
-                        v.selected = select(graph.paths.items, tr, p);
+                        v.preview.clearRetainingCapacity();
+                        v.selected = select(v.graph.paths.items, tr, p);
                         held = now;
                         dirty = true;
                         if (v.selected) |sel| if (log) |file| {
@@ -870,4 +1065,66 @@ test "gview slant keeps both selected data points level and round trips mouse co
         try t.expectApproxEqAbs(200.5, here.y, 1e-10);
         try t.expectEqual(sign, tr.zoom(d.Rect(60, 40, 300, 200), false).?.slope);
     }
+}
+
+test "gview undo follows its path through deletion and restacking" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var graph = Graph{};
+    try t.expectEqual(0, try graph.read(a, "0 0\n1 1\nRed\n2 2\nBlue\n3 3\nGray\n"));
+    var v = Viewer{ .graph = graph, .view = graph.fit() };
+    const first = graph.paths.items[0];
+    const next = graph.paths.items[1];
+    v.selected = .{ .path = first, .p = first.points[0], .t = 0 };
+    try v.edit(a, .recolor);
+    const frame = d.Rect(40, 20, 580, 380);
+    Paint.one.pick(&v, frame, Pt(590, 20 + 6 * 24));
+    try t.expectEqual(0x00ff00ff, first.color);
+    try v.edit(a, .thick);
+    try t.expectEqualStrings("unthicken", v.history.getLast().labelForUndo());
+    try v.edit(a, .delete);
+    try t.expect(v.selected == null);
+    try t.expectEqual(2, v.graph.paths.items.len);
+    try t.expectEqual(2, v.graph.bounds.x.lo);
+    v.selected = .{ .path = next, .p = next.points[0], .t = 0 };
+    try v.edit(a, .undo);
+    try t.expectEqual(first, v.graph.paths.getLast());
+    try t.expectEqual(0, v.graph.bounds.x.lo);
+    std.mem.reverse(*Path, v.graph.paths.items);
+    try v.edit(a, .undo);
+    try t.expect(!first.thick);
+    try v.edit(a, .undo);
+    try t.expectEqual(0xff0000ff, first.color);
+    try t.expectEqual(next, v.selected.?.path);
+    try t.expectEqual(0, v.history.items.len);
+    Paint.all.pick(&v, frame, Pt(590, 20 + 14 * 24));
+    for (v.graph.paths.items) |path| try t.expectEqual(0xff, path.color);
+}
+test "gview undo preserves selection after move but clears it after rotation" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var graph = Graph{};
+    try t.expectEqual(0, try graph.read(a, "2 3\n5 3\nRed\n"));
+    var v = Viewer{ .graph = graph, .view = graph.fit() };
+    const path = graph.paths.items[0];
+    const p = path.points[0];
+    const delta = Point{ .x = 3, .y = 4 };
+    path.move(delta);
+    v.selected = .{ .path = path, .p = p.add(delta), .t = 0 };
+    try v.history.append(a, .{ .path = path, .change = .{ .move = delta } });
+    try v.edit(a, .undo);
+    try t.expectEqual(p, v.selected.?.p);
+    try v.edit(a, .rotate);
+    const angle = std.math.pi / 2.0;
+    path.rotate(p, angle);
+    v.history.items[0].change.rotate.angle = angle;
+    try t.expectEqual(6, path.points[1].y);
+    try v.edit(a, .undo);
+    try t.expect(v.selected == null);
+    try t.expectApproxEqAbs(5, path.points[1].x, 1e-12);
+    try t.expectApproxEqAbs(3, path.points[1].y, 1e-12);
 }
