@@ -37,25 +37,28 @@ const Extract = struct {
     times: bool = false,
     total: u64 = 0,
     skipped: u64 = 0,
+    failed: bool = false,
     diff: bool = false,
     zone: Str = "",
 
     fn selected(x: *Extract, name: Str) bool {
-        var match = x.filters.len == 0;
+        // wantfile stops at the first matching argument, including
+        // ancestor and descendant matches that do not mark it found.
         for (x.filters, x.found) |target, *found| {
             if (eq(name, target)) {
                 found.* = true;
-                match = true;
-            } else if (prefix(name, target) or prefix(target, name)) match = true;
+                return true;
+            }
+            if (prefix(name, target) or prefix(target, name)) return true;
         }
-        return match;
+        return x.filters.len == 0;
     }
 
     fn detail(x: *Extract, item: vac.Iterator.Item, name: Str) !void {
         const d = item.dir;
         var bits = "-----------".*;
-        if (d.isDir()) bits[0] = 'd' else if (d.mode & (1 << 21) != 0) bits[0] = 'D' else if (d.mode & (1 << 22) != 0) bits[0] = 'P' else if (d.mode & (1 << 12) != 0) bits[0] = 'a';
-        if (d.mode & vac.symlink != 0) bits[1] = 'L' else if (d.mode & (1 << 13) != 0) bits[1] = 'l';
+        bits[0] = if (d.isDir()) 'd' else if (d.mode & (1 << 12) != 0) 'a' else if (d.mode & (1 << 21) != 0) 'D' else if (d.mode & (1 << 22) != 0) 'P' else '-';
+        bits[1] = if (d.mode & (1 << 13) != 0) 'l' else if (d.mode & vac.symlink != 0) 'L' else '-';
         for ("rwxrwxrwx", 0..) |ch, i| if (d.mode & (@as(u32, 256) >> @intCast(i)) != 0) {
             bits[i + 2] = ch;
         };
@@ -113,14 +116,22 @@ const Extract = struct {
             const suffix: Str = if (d.isDir()) "/" else "";
             if (x.table and x.verbose) try x.detail(item, name) else if (x.table) try x.out.print("{s}{s}\n", .{ name, suffix }) else if (x.verbose) std.debug.print("{s}{s}\n", .{ name, suffix });
             if (d.mode & vac.special != 0) {
-                if (!x.table) std.debug.print("warning: ignoring special file {s}\n", .{name});
+                const what: Str = if (d.mode & (1 << 21) != 0) "device" else if (d.mode & vac.symlink != 0) "link" else if (d.mode & (1 << 22) != 0) "named pipe" else "lock";
+                if (!x.table) std.debug.print("warning: ignoring {s} {s}\n", .{ what, name });
                 continue;
             }
             var dest: ?Destination = null;
             defer if (dest) |*p| p.close(x.io);
             if (!x.stdout and !x.table) {
                 const permissions: Io.File.Permissions = if (@import("builtin").os.tag == .windows) (if (d.isDir()) .default_dir else .default_file) else .fromMode(@intCast((d.mode & 0o777) | @as(u32, if (d.isDir()) 0o700 else 0)));
-                dest = try Destination.open(x.io, name, d.isDir(), permissions, false);
+                dest = Destination.open(x.io, name, d.isDir(), permissions, false) catch |err| {
+                    if (d.isDir() and err == error.NotDir) {
+                        std.debug.print("{s} already exists and is not a directory\n", .{name});
+                        x.failed = true;
+                        continue;
+                    }
+                    return err;
+                };
             }
             if (item.children) |children| {
                 try x.walk(children, name, depth + 1);
@@ -156,7 +167,11 @@ pub fn unvac(io: Io, a: Alloc, env: *const Env, argv: Args, out: *Io.Writer) !u8
             else => return error.Usage,
         };
     }
-    if (args.len == 0 or (x.diff and x.stdout)) return error.Usage;
+    if (args.len == 0) return error.Usage;
+    if (x.diff and x.stdout) {
+        std.debug.print("cannot use -c with -d\n", .{});
+        return error.Usage;
+    }
     if (x.table and x.verbose) x.zone = Io.Dir.cwd().readFileAlloc(io, env.get("timezone") orelse "/etc/localtime", a, .limited(65536)) catch "";
     defer a.free(x.zone);
     const link = try archiveScore(io, args[0]);
@@ -169,13 +184,13 @@ pub fn unvac(io: Io, a: Alloc, env: *const Env, argv: Args, out: *Io.Writer) !u8
     session.client.debug = debug;
     const dir = try vac.Pair.open(x.client, link);
     try x.walk(dir, "", 0);
-    var status: u8 = 0;
     for (x.found, x.filters) |found, name| if (!found) {
         std.debug.print("warning: didn't find {s}\n", .{name});
-        status = 1;
+        x.failed = true;
     };
+    if (x.failed) return 1;
     if (stats) std.debug.print("{d} bytes read, {d} bytes skipped\n", .{ x.total, x.skipped });
-    return status;
+    return 0;
 }
 
 const metadata = @import("metadata.zig");
