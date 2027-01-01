@@ -43,8 +43,11 @@ pub fn binalloc(b: *Bin, size: usize, zero: bool) !Bytes {
     return result;
 }
 
-pub fn bingrow(b: *Bin, old: Bytes, size: usize, zero: bool) !Bytes {
-    if (size < old.len) return error.InvalidSize;
+/// A null block starts a new allocation. As in libbin, the last block
+/// can also be shortened in place without clearing. Its tail is released.
+pub fn bingrow(b: *Bin, previous: ?Bytes, size: usize, zero: bool) !Bytes {
+    const old = previous orelse return b.binalloc(size, zero);
+    if (zero and size < old.len) return error.InvalidSize;
     if (b.head) |block| {
         if (old.ptr == block.data[block.last..].ptr and size <= block.data.len - block.last) {
             block.used = block.last + size;
@@ -53,6 +56,9 @@ pub fn bingrow(b: *Bin, old: Bytes, size: usize, zero: bool) !Bytes {
             return result;
         }
     }
+    // The reference copies osize bytes on relocation, so do not allow
+    // a smaller destination on that path.
+    if (size < old.len) return error.InvalidSize;
     const result = try b.binalloc(size, false);
     @memcpy(result[0..old.len], old);
     if (zero) @memset(result[old.len..], 0);
@@ -90,4 +96,21 @@ test "aligned empty allocation, last growth, relocation and reuse" {
     b.binfree();
     try std.testing.expect(b.head == null);
     _ = try b.binalloc(8, true);
+}
+
+test "nil growth, last-block shrink and reuse of the aligned tail" {
+    const t = std.testing;
+    var b = Bin.init(t.allocator);
+    defer b.binfree();
+    const original = try b.bingrow(null, 24, true);
+    try t.expectEqual(0, original[23]);
+    original[0] = 9;
+    try t.expectError(error.InvalidSize, b.bingrow(original, 4, true));
+    const small = try b.bingrow(original, 4, false);
+    try t.expectEqual(original.ptr, small.ptr);
+    try t.expectEqual(9, small[0]);
+    const next = try b.bingrow(null, 1, true);
+    try t.expectEqual(@intFromPtr(small.ptr) + alignment, @intFromPtr(next.ptr));
+    try t.expectError(error.InvalidSize, b.bingrow(small, 2, false));
+    try t.expectEqual(0, next[0]);
 }

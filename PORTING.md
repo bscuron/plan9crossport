@@ -285,7 +285,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libauth` | 22 | Pending |
 | `src/libauthsrv` | 17 | Pending |
 | `src/libavl` | 2 | Partial (all nine routines exposed with Zig allocators and ordering. Compared node identity, parent links, balance factors, neighbor searches and simultaneous walks across deletions with plan9port on OpenBSD using `sh tests/avl.sh`. Replacement redirects active walks to the new node and exhausted walks safely return null. Other native targets pending) |
-| `src/libbin` | 3 | Partial (aligned allocation, growth and release, shrinking rejected) |
+| `src/libbin` | 3 | Partial (aligned allocation, growth and release. Nil input and in-place shrinking of the last uncleared allocation compared on OpenBSD. Unsafe clearing or relocation to a smaller buffer rejected) |
 | `src/libbio` | 22 | Partial (Brdline, Blinelen, Brdstr, Bgetd, byte and rune reads, buffered writes, file ownership, seeks, offsets and flushes. Full buffers, unterminated records, floating input and rune writes compared on OpenBSD. Reader pushback is limited to retained bytes. Formatted writes and exit-time flushes pending) |
 | `src/libcomplete` | 3 | Partial (sorted candidates, rune prefixes, file and directory suffixes. Malformed UTF-8 and symlinks compared on OpenBSD) |
 | `src/libdisk` | 6 | Partial (rdproto and opendisk geometry, native device validation pending. Upstream disables SCSI) |
