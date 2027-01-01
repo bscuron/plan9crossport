@@ -261,3 +261,111 @@ pub const myetheraddr = interfaces.myetheraddr;
 test {
     _ = interfaces;
 }
+
+pub fn hnputs(dst: *[2]u8, value: u16) void {
+    std.mem.writeInt(u16, dst, value, .big);
+}
+pub fn hnputl(dst: *[4]u8, value: u32) void {
+    std.mem.writeInt(u32, dst, value, .big);
+}
+pub fn hnputv(dst: *[8]u8, value: u64) void {
+    std.mem.writeInt(u64, dst, value, .big);
+}
+pub fn nhgets(src: *const [2]u8) u16 {
+    return std.mem.readInt(u16, src, .big);
+}
+pub fn nhgetl(src: *const [4]u8) u32 {
+    return std.mem.readInt(u32, src, .big);
+}
+pub fn nhgetv(src: *const [8]u8) u64 {
+    return std.mem.readInt(u64, src, .big);
+}
+
+pub const Udphdr = extern struct {
+    raddr: Address = IPnoaddr,
+    laddr: Address = IPnoaddr,
+    ifcaddr: Address = IPnoaddr,
+    rport: [2]u8 = @splat(0),
+    lport: [2]u8 = @splat(0),
+};
+pub const Udphdrsize = @sizeOf(Udphdr);
+
+/// Use a bound IPv4 datagram socket. As in libip, the local endpoint is
+/// recorded before receiving, including when the receive subsequently fails.
+pub fn udpread(io: std.Io, socket: std.Io.net.Socket, hdr: *Udphdr, buf: []u8) !usize {
+    if (socket.address != .ip4) return error.AddressFamilyUnsupported;
+    hdr.* = .{ .laddr = v4tov6(socket.address.ip4.bytes) };
+    hnputs(&hdr.lport, socket.address.ip4.port);
+    const msg = try socket.receive(io, buf);
+    if (msg.from != .ip4) return error.AddressFamilyUnsupported;
+    hdr.raddr = v4tov6(msg.from.ip4.bytes);
+    hnputs(&hdr.rport, msg.from.ip4.port);
+    return msg.data.len;
+}
+
+/// Libip sends only the payload, using the final four address bytes and
+/// the network-order port from the user-level header.
+pub fn udpwrite(io: std.Io, socket: std.Io.net.Socket, hdr: *const Udphdr, data: Str) !usize {
+    const dest = std.Io.net.IpAddress{ .ip4 = .{ .bytes = hdr.raddr[12..16].*, .port = nhgets(&hdr.rport) } };
+    try socket.send(io, &dest, data);
+    return data.len;
+}
+
+test "libip UDP header and payload match IPv4 recvfrom and sendto" {
+    const t = std.testing;
+    const Io = std.Io;
+    const Fixture = struct {
+        fail: bool = false,
+        sent: ?Io.net.IpAddress = null,
+        payload: Str = "",
+        fn operate(userdata: ?*anyopaque, op: Io.Operation) Io.Cancelable!Io.Operation.Result {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            switch (op) {
+                .net_receive => |req| {
+                    if (self.fail) return .{ .net_receive = .{ error.NetworkDown, 0 } };
+                    const data = "a\x00bc";
+                    const n = @min(data.len, req.data_buffer.len);
+                    @memcpy(req.data_buffer[0..n], data[0..n]);
+                    const msg = &req.message_buffer[0];
+                    msg.data = req.data_buffer[0..n];
+                    msg.from = .{ .ip4 = .{ .bytes = .{ 198, 51, 100, 9 }, .port = 0xabcd } };
+                    return .{ .net_receive = .{ null, 1 } };
+                },
+                .net_send => |req| {
+                    if (self.fail) return .{ .net_send = .{ error.NetworkDown, 0 } };
+                    const msg = req.messages[0];
+                    self.sent = msg.address.*;
+                    self.payload = msg.data_ptr[0..msg.data_len];
+                    return .{ .net_send = .{ null, 1 } };
+                },
+                else => unreachable,
+            }
+        }
+    };
+    var vtable = Io.failing.vtable.*;
+    vtable.operate = Fixture.operate;
+    var fixture = Fixture{};
+    const io = Io{ .userdata = &fixture, .vtable = &vtable };
+    const socket = Io.net.Socket{ .handle = undefined, .address = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 1 }, .port = 0x1234 } } };
+    var hdr: Udphdr = undefined;
+    var buf: [6]u8 = undefined;
+    try t.expectEqual(52, Udphdrsize);
+    for ([_]usize{ 0, 2, 6 }) |limit| {
+        const n = try udpread(io, socket, &hdr, buf[0..limit]);
+        try t.expectEqual(@min(limit, 4), n);
+        try t.expectEqual(v4tov6(.{ 192, 0, 2, 1 }), hdr.laddr);
+        try t.expectEqual(v4tov6(.{ 198, 51, 100, 9 }), hdr.raddr);
+        try t.expectEqual(IPnoaddr, hdr.ifcaddr);
+        try t.expectEqualSlices(u8, "\x12\x34", &hdr.lport);
+        try t.expectEqualSlices(u8, "\xab\xcd", &hdr.rport);
+        @memset(hdr.raddr[0..12], 1);
+        try t.expectEqual(n, try udpwrite(io, socket, &hdr, buf[0..n]));
+        try t.expectEqualStrings("a\x00bc"[0..n], fixture.payload);
+        try t.expectEqual([4]u8{ 198, 51, 100, 9 }, fixture.sent.?.ip4.bytes);
+        try t.expectEqual(0xabcd, fixture.sent.?.ip4.port);
+    }
+    fixture.fail = true;
+    try t.expectError(error.NetworkDown, udpread(io, socket, &hdr, &buf));
+    try t.expectEqual(Udphdr{ .laddr = v4tov6(.{ 192, 0, 2, 1 }), .lport = .{ 0x12, 0x34 } }, hdr);
+    try t.expectError(error.NetworkDown, udpwrite(io, socket, &hdr, &buf));
+}
