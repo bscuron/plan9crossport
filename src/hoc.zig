@@ -110,10 +110,18 @@ const Parser = struct {
     // Each recursive parse retains the grammar symbols to its left:
     // one for a unary operator, two for "expr op", etc.
     depth: usize = 2,
+    words: usize = 0,
 
     machine: *Machine,
     defining: ?Str = null,
     procedure: bool = false,
+
+    // hoc.y emits instructions and their operands into a 2000-word
+    // program. Each top-level statement reuses the space after progbase.
+    fn emit(p: *Parser, count: usize) !void {
+        p.words += count;
+        if (p.machine.progbase + p.words > 2000) return error.ProgramTooBig;
+    }
 
     fn init(machine: *Machine, arena: Allocator, text: Str) !Parser {
         var lexer = Lexer{ .rest = text, .arena = arena, .context = &machine.context };
@@ -155,6 +163,13 @@ const Parser = struct {
         return (try p.take()).text;
     }
     fn node(p: *Parser, n: Node) !*Node {
+        try p.emit(switch (n.kind) {
+            .postfix => 2,
+            .unary => if (eq(n.name, "++") or eq(n.name, "--")) @as(usize, 2) else 1,
+            .binary, .ret => 1,
+            .assignment => 3,
+            else => 0,
+        });
         const result = try p.lexer.arena.create(Node);
         result.* = n;
         result.children = try p.lexer.arena.dupe(*Node, n.children);
@@ -196,6 +211,7 @@ const Parser = struct {
         }
         const call_slots: usize = if (sym == .read or sym == .intrinsic) 4 else 5;
         try p.checkStack(call_slots);
+        try p.emit(if (sym == .read or sym == .intrinsic) 2 else 3);
         try p.expect(")");
         return p.node(.{ .kind = .call, .name = name, .children = args.items });
     }
@@ -208,6 +224,8 @@ const Parser = struct {
         var lhs: *Node = undefined;
         switch (token.kind) {
             .number => {
+                // Constants reduce before the lexer reads a newline.
+                try p.emit(2);
                 _ = try p.take();
                 lhs = try p.node(.{ .kind = .number, .value = token.value });
             },
@@ -217,7 +235,11 @@ const Parser = struct {
                 .variable => {
                     _ = try p.take();
                     if (eq(p.token.text, "++") or eq(p.token.text, "--")) try p.checkStack(2);
-                    if (try p.accept("++")) lhs = try p.node(.{ .kind = .postfix, .name = token.text, .value = 1 }) else if (try p.accept("--")) lhs = try p.node(.{ .kind = .postfix, .name = token.text, .value = -1 }) else lhs = try p.node(.{ .kind = .variable, .name = token.text });
+                    if (try p.accept("++")) lhs = try p.node(.{ .kind = .postfix, .name = token.text, .value = 1 }) else if (try p.accept("--")) lhs = try p.node(.{ .kind = .postfix, .name = token.text, .value = -1 }) else {
+                        // Assignment emits the variable push after its RHS.
+                        if (p.token.kind != .operator or precedence(p.token.text) != 1) try p.emit(3);
+                        lhs = try p.node(.{ .kind = .variable, .name = token.text });
+                    }
                 },
             },
             .operator => {
@@ -270,8 +292,12 @@ const Parser = struct {
         if (try p.accept("print")) {
             while (true) {
                 const pending_print: usize = if (children.items.len == 0) 1 else 3;
-                if (p.token.kind == .string) try p.checkStack(pending_print + 1);
+                if (p.token.kind == .string) {
+                    try p.checkStack(pending_print + 1);
+                    try p.emit(2);
+                }
                 const item = if (p.token.kind == .string) try p.node(.{ .kind = .string, .name = (try p.take()).text }) else try p.expression(pending_print, 1);
+                if (item.kind != .string) try p.emit(1); // prexpr
                 try children.append(a, item);
                 if (!try p.accept(",")) break;
             }
@@ -284,31 +310,42 @@ const Parser = struct {
         }
         if (try p.accept("for")) {
             try p.expect("(");
+            try p.emit(5); // forcode and branch addresses
             const start = try p.expression(2, 1);
+            try p.emit(1);
             try p.expect(";");
             const condition = try p.expression(4, 1);
+            try p.emit(1);
             try p.expect(";");
             const update = try p.expression(6, 1);
+            try p.emit(1);
             try p.expect(")");
             const body = try p.statement(8);
+            try p.emit(1);
             try p.checkStack(10); // for header, stmt, end
             return p.node(.{ .kind = .for_loop, .children = &.{ start, condition, update, body } });
         }
         const conditional = try p.accept("if");
         if (conditional or try p.accept("while")) {
             try p.expect("(");
+            try p.emit(if (conditional) 4 else 3);
             try children.append(a, try p.expression(2, 1));
+            try p.emit(1); // STOP after each condition and branch
             try p.expect(")");
             try children.append(a, try p.statement(4));
+            try p.emit(1);
             try p.checkStack(6); // if or while header, stmt, end
             if (conditional and try p.accept("else")) {
                 try children.append(a, try p.statement(7));
+                try p.emit(1);
                 try p.checkStack(9); // else, stmt, end
             }
             return p.node(.{ .kind = if (conditional) .conditional else .loop, .children = children.items });
         }
         if (p.symbol() == .procedure) return p.call(.procedure);
-        return p.expression(0, 1);
+        const expr = try p.expression(0, 1);
+        try p.emit(1); // xpop or printtop
+        return expr;
     }
 
     fn definition(p: *Parser, procedure: bool) !Function {
@@ -390,6 +427,7 @@ const Machine = struct {
     storage: Allocator,
     gpa: Allocator,
     out: *Io.Writer,
+    progbase: usize = 0,
     vars: std.StringHashMapUnmanaged(f64) = .empty,
     functions: std.StringHashMapUnmanaged(Function) = .empty,
     scope: ?*Frame = null,
@@ -607,11 +645,14 @@ const Machine = struct {
                 const name = (try parser.take()).text;
                 parser.defining = name;
                 const function = try parser.definition(parser.procedure);
+                try parser.emit(1); // implicit procret
+                m.progbase += parser.words;
                 try m.functions.put(m.storage, name, function);
                 return;
             }
             const stmt = try parser.statement(0);
             if (parser.token.kind != .end) return error.Syntax;
+            try parser.emit(1); // STOP
             break :blk stmt;
         };
         const value = try m.eval(root);
@@ -631,6 +672,7 @@ const Machine = struct {
         switch (err) {
             error.Undefined => std.debug.print("undefined variable {s}", .{m.context}),
             error.DivZero => std.debug.print("division by zero", .{}),
+            error.ProgramTooBig => std.debug.print("program too big", .{}),
             error.ParserStack => std.debug.print("yacc stack overflow", .{}),
             error.Nesting => std.debug.print("stack too deep", .{}),
             error.IntDomain => std.debug.print("argument out of domain", .{}),

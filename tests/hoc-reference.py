@@ -86,6 +86,20 @@ for count in (72, 73):
     cases.append("func f(" + ",".join(f"x{i}" for i in range(count)) + ") return x0")
 
 
+# hoc's 2000-word instruction pool counts operands, STOPs and all
+# definitions, including function bodies superseded by later definitions.
+for prefix, unit, suffix, boundary in (
+    ("", "1+", "1", 666), ("x=", "1+", "1", 665),
+    ("print ", "1,", "1", 666), ("print ", '"a",', '"a"', 999),
+    ("{\n", "1\n", "}", 667), ("x=1\n", "x+", "x", 499),
+    ("", "sin(1)+", "1", 400), ("{", "if(0) 1 ", "}", 223),
+    ("func f() return ", "1+", "1\nf()", 665),
+    ("", "func f() return 1\n", "1+2", 499),
+):
+    for n in (boundary - 1, boundary, boundary + 1):
+        cases.append(prefix + unit * n + suffix)
+
+
 def run(exe, args, data):
     result = subprocess.run([exe, *args], cwd=cwd, text=True, input=data,
                             capture_output=True, timeout=5)
