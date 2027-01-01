@@ -17,9 +17,9 @@ pub const Tuple = struct {
 pub const Entry = struct {
     fields: []const Tuple,
     offset: usize,
-    // A nested lookup can reopen the file that supplied this entry.
-    // Preserve both the tuple strings and their original line bindings.
-    fn clone(e: Entry, a: Alloc) !Entry {
+    /// Preserve the entry, including its line bindings, in a caller-owned
+    /// arena independent of the file snapshot and search cache.
+    pub fn clone(e: Entry, a: Alloc) !Entry {
         const fields = try a.alloc(Tuple, e.fields.len);
         for (fields, e.fields) |*dst, src| {
             dst.* = try ndbnew(a, src.attr, src.value);
@@ -198,16 +198,18 @@ fn ipAddresses(db: Lookup, name: Str) !?Entry {
 
 /// Tuples borrow the input bytes. Use an arena for the database lifetime.
 pub fn parse(a: Alloc, bytes: Str) ![]const Entry {
-    return parseBounded(a, bytes, @import("bio.zig").buffer_size, false);
+    return parseBounded(a, bytes, @import("bio.zig").buffer_size, null);
 }
 
 // Brdline returns nil without consuming a line that exceeds its buffer.
 // Indexed searches can still seek to an entry beyond that line.
-fn parseBounded(a: Alloc, bytes: Str, line_limit: usize, first_only: bool) ![]const Entry {
+// If offset is supplied, parse just one entry at that byte position and
+// advance it to the first line of the next entry, as Brdline/Bseek do.
+fn parseBounded(a: Alloc, bytes: Str, line_limit: usize, offset: ?*usize) ![]const Entry {
     var db: std.ArrayList(Entry) = .empty;
     var fields: std.ArrayList(Tuple) = .empty;
-    var pos: usize = 0;
-    var start: usize = 0;
+    var pos: usize = if (offset) |off| off.* else 0;
+    var start: usize = pos;
     while (std.mem.indexOfScalar(u8, bytes[pos..@min(bytes.len, pos + line_limit)], '\n')) |len| {
         const line = pos;
         var s = bytes[pos..][0..len];
@@ -215,7 +217,10 @@ fn parseBounded(a: Alloc, bytes: Str, line_limit: usize, first_only: bool) ![]co
         if (s.len != 0 and s[0] == '#') continue;
         if (fields.items.len != 0 and (s.len == 0 or std.mem.indexOfScalar(u8, " \t\r", s[0]) == null)) {
             try db.append(a, .{ .fields = try fields.toOwnedSlice(a), .offset = start });
-            if (first_only) return db.items;
+            if (offset) |off| {
+                off.* = line;
+                return db.items;
+            }
             start = line;
         }
         while (true) {
@@ -241,15 +246,23 @@ fn parseBounded(a: Alloc, bytes: Str, line_limit: usize, first_only: bool) ![]co
             try fields.append(a, .{ .attr = attr, .value = std.mem.sliceTo(value, 0), .line = line });
         }
     }
+    if (offset) |off| off.* = pos;
     if (fields.items.len != 0) try db.append(a, .{ .fields = fields.items, .offset = start });
     return db.items;
 }
+// An indexed seek may leave the pre-parsed prefix of the file. Keep a
+// byte offset for those reads and a direct array index for ordinary scans.
+const Cursor = union(enum) { entry: usize, offset: usize };
+const ExtraEntry = struct { entry: Entry, next: usize };
+
 const Source = struct {
     path: Str,
     entries: []const Entry,
     bytes: Str,
     mtime: u32,
     indexes: std.StringHashMapUnmanaged(?Index) = .empty,
+    extra: std.AutoHashMapUnmanaged(usize, ExtraEntry) = .empty,
+    read_ahead: usize = 0,
 
     fn load(io: Io, a: Alloc, path: Str) !Source {
         const cwd = Io.Dir.cwd();
@@ -278,14 +291,43 @@ const Source = struct {
         return lo;
     }
 
-    fn at(src: Source, a: Alloc, off: usize, cursor: ?*usize) !?Entry {
+    fn at(src: *Source, a: Alloc, off: usize, cursor: ?*Cursor) !?Entry {
         const i = src.position(off);
-        if (cursor) |c| c.* = @min(i + 1, src.entries.len);
-        if (i < src.entries.len and src.entries[i].offset == off) return src.entries[i];
+        if (i < src.entries.len and src.entries[i].offset == off) {
+            if (cursor) |c| c.* = .{ .entry = i + 1 };
+            return src.entries[i];
+        }
+        if (cursor) |c| c.* = .{ .offset = off };
         if (off >= src.bytes.len or (off != 0 and src.bytes[off - 1] != '\n')) return null;
-        const hit = try parseBounded(a, src.bytes[off..], @import("bio.zig").buffer_size, true);
+        if (src.extra.get(off)) |hit| {
+            if (cursor) |c| c.* = .{ .offset = hit.next };
+            return hit.entry;
+        }
+        var end = off;
+        const hit = try parseBounded(a, src.bytes, @import("bio.zig").buffer_size, &end);
         if (hit.len == 0) return null;
-        return .{ .offset = off, .fields = hit[0].fields };
+        try src.extra.put(a, off, .{ .entry = hit[0], .next = end });
+        if (cursor) |c| c.* = .{ .offset = end };
+        return hit[0];
+    }
+
+    // ndbopen searches for database= and seeks back to zero. If the
+    // following entry already starts in the first Brdline buffer, Bseek
+    // only adjusts the buffer cursor. The underlying descriptor stays
+    // ahead, which matters when ndbmkhash replaces that buffer.
+    fn configReadAhead(src: Source, config: Entry) usize {
+        const end = @min(src.bytes.len, @import("bio.zig").buffer_size);
+        if (config.offset >= end) return 0;
+        if (config.offset != 0 and (src.indexes.get("database") orelse null) != null) return 0;
+        const first = config.fields[0].line;
+        var pos = first;
+        if (pos >= end) return 0;
+        while (std.mem.indexOfScalar(u8, src.bytes[pos..end], '\n')) |n| {
+            const line = src.bytes[pos..][0..n];
+            if (pos != first and (line.len == 0 or std.mem.indexOfScalar(u8, " #\t\r", line[0]) == null)) return end;
+            pos += n + 1;
+        }
+        return 0;
     }
 
     fn candidates(src: *Source, io: Io, a: Alloc, key: Str, val: Str, out: *Io.Writer) ![]const Entry {
@@ -310,10 +352,9 @@ const Source = struct {
 /// are resolved against the opening file and are never recursive.
 /// A null path marks an exact spelling of the original file name. A
 /// relative name resolving to the same file opens a second copy.
-fn configuredPaths(a: Alloc, path: Str, config: []const Entry) ![]const ?Str {
+fn configuredPaths(a: Alloc, path: Str, config: ?Entry) ![]const ?Str {
     var paths: std.ArrayList(?Str) = .empty;
-    for (config) |entry| {
-        if (entry.match("database", "") == null) continue;
+    if (config) |entry| {
         for (entry.fields) |f| {
             if (!eq(f.attr, "file")) continue;
             if (eq(f.value, path)) {
@@ -323,7 +364,6 @@ fn configuredPaths(a: Alloc, path: Str, config: []const Entry) ![]const ?Str {
             const name = if (std.fs.path.isAbsolute(f.value) or std.fs.path.dirname(path) == null) f.value else try std.fs.path.join(a, &.{ std.fs.path.dirname(path).?, f.value });
             try paths.append(a, name);
         }
-        break;
     }
     return paths.items;
 }
@@ -331,7 +371,11 @@ fn configuredPaths(a: Alloc, path: Str, config: []const Entry) ![]const ?Str {
 fn sources(io: Io, a: Alloc, path: Str, out: *Io.Writer) ![]Source {
     var main = try Source.load(io, a, path);
     var files: std.ArrayList(Source) = .empty;
-    const paths = try configuredPaths(a, path, try main.candidates(io, a, "database", "", out));
+    const config = try main.candidates(io, a, "database", "", out);
+    var search: Search = undefined;
+    const hit = ndbsearch(config, &search, "database", "");
+    if (hit) |entry| main.read_ahead = main.configReadAhead(entry);
+    const paths = try configuredPaths(a, path, hit);
     try files.append(a, main);
     for (paths) |name| {
         if (name == null) {
@@ -359,7 +403,7 @@ pub const Ndb = struct {
     source: Source,
     inode: Io.File.INode = 0,
     version: u32 = 0,
-    cursor: usize = 0,
+    cursor: Cursor = .{ .entry = 0 },
     generation: usize = 0,
     nohash: bool = false,
     cache: std.ArrayList(Cached) = .empty,
@@ -379,6 +423,24 @@ pub const Ndb = struct {
     /// Apply host, @name and inherited subnet lookups to this file chain.
     pub fn ipInfo(db: *Ndb, arena: Alloc, key: Str, value: Str, requested: []const Str, log: *Io.Writer) !?Entry {
         return collectIpInfo(.{ .a = arena, .indexed = .{ .db = db, .log = log } }, key, value, requested);
+    }
+
+    /// Read the next entry into a separate arena, retaining it after
+    /// ndbreopen or ndbclose.
+    pub fn parseOwned(db: *Ndb, arena: Alloc) !?Entry {
+        const entry = try db.readEntry() orelse return null;
+        return try entry.clone(arena);
+    }
+
+    fn readEntry(db: *Ndb) !?Entry {
+        switch (db.cursor) {
+            .entry => |i| {
+                if (i >= db.source.entries.len) return null;
+                db.cursor = .{ .entry = i + 1 };
+                return db.source.entries[i];
+            },
+            .offset => |off| return db.source.at(db.arena.allocator(), off, &db.cursor),
+        }
     }
 
     fn flushCache(db: *Ndb) void {
@@ -416,9 +478,9 @@ const Position = struct {
                 const off = offsets.next() orelse return null;
                 break :blk try db.source.at(db.arena.allocator(), off, &db.cursor) orelse return null;
             } else blk: {
-                db.cursor = pos.cursor;
-                const e = ndbparse(db) orelse return null;
-                pos.cursor = db.cursor;
+                db.cursor = .{ .entry = pos.cursor };
+                const e = try db.readEntry() orelse return null;
+                pos.cursor += 1;
                 break :blk e;
             };
             pos.index = entry.match(key, value) orelse continue;
@@ -500,6 +562,17 @@ pub const FileSearch = struct {
         return null;
     }
 
+    /// Like C ndbsearch/ndbsnext, return a result independent of the file.
+    pub fn nextOwned(s: *FileSearch, arena: Alloc) !?Entry {
+        const entry = try s.next() orelse return null;
+        return try entry.clone(arena);
+    }
+
+    pub fn nextValueOwned(s: *FileSearch, a: Alloc, attr: Str) !?Str {
+        const value = try s.nextValue(attr) orelse return null;
+        return try a.dupe(u8, value);
+    }
+
     pub fn nextValue(s: *FileSearch, attr: Str) !?Str {
         while (try s.next()) |entry| {
             if (entry.lookup(s.index.?, attr)) |value| return value;
@@ -515,9 +588,8 @@ pub fn ndbopen(io: Io, gpa: Alloc, path: Str, out: *Io.Writer) !*Ndb {
     errdefer ndbclose(first);
     var config = main.search("database", "", out);
     const hit = try config.next();
-    main.cursor = 0;
-    const entry = hit orelse return main;
-    for (try configuredPaths(main.arena.allocator(), main.path, &.{entry})) |name| {
+    main.cursor = .{ .entry = 0 };
+    for (try configuredPaths(main.arena.allocator(), main.path, hit)) |name| {
         if (name == null) {
             if (first == main and main.next != null) {
                 first = main.next.?;
@@ -560,7 +632,7 @@ pub fn ndbcat(head: ?*Ndb, tail: ?*Ndb) ?*Ndb {
 pub fn ndbreopen(db: *Ndb) !void {
     if (db.file) |file| file.close(db.io);
     db.file = null;
-    db.cursor = 0;
+    db.cursor = .{ .entry = 0 };
     db.flushCache();
     db.generation +%= 1;
     _ = db.arena.reset(.free_all);
@@ -580,9 +652,7 @@ pub fn ndbreopen(db: *Ndb) !void {
 }
 
 pub fn ndbparse(db: *Ndb) ?Entry {
-    if (db.cursor >= db.source.entries.len) return null;
-    defer db.cursor += 1;
-    return db.source.entries[db.cursor];
+    return db.readEntry() catch null;
 }
 
 pub fn ndbchanged(head: ?*const Ndb) bool {
@@ -902,6 +972,14 @@ pub fn hash(value: Str, length: usize) usize {
     for (std.mem.sliceTo(value, 0)) |ch| h = h *% 13 +% ch -% 'a';
     return @intCast(h % length);
 }
+fn hashLength(entries: []const Entry, key: Str) usize {
+    var length: usize = 1;
+    for (entries) |entry| for (entry.fields) |t| {
+        if (eq(t.attr, key)) length += 2;
+    };
+    return length;
+}
+
 pub fn mkhash(io: Io, gpa: Alloc, args: Args) !u8 {
     var discard = Io.Writer.Discarding.init(&.{});
     return mkhashOutput(io, gpa, args, &discard.writer);
@@ -931,19 +1009,24 @@ pub fn mkhashOutput(io: Io, gpa: Alloc, args: Args, out: *Io.Writer) !u8 {
     }
     // ndbmkhash uses Binits with a 16 KiB buffer, including unget space.
     const bio = @import("bio.zig");
-    const entries = blk: {
+    const limit = 16 * 1024 - bio.unget_size;
+    const suffix = files[0].bytes[files[0].read_ahead..];
+    const entries: []const Entry = blk: {
+        // A count pass that consumes no line leaves Bseek at the same
+        // descriptor offset for the write pass too.
+        if (std.mem.indexOfScalar(u8, suffix[0..@min(suffix.len, limit)], '\n') == null) break :blk &.{};
         var lines = std.mem.splitScalar(u8, files[0].bytes, '\n');
         while (lines.next()) |line| {
-            if (line.len >= bio.buffer_size) break :blk try parseBounded(a, files[0].bytes, 16 * 1024 - bio.unget_size, false);
+            if (line.len >= bio.buffer_size) break :blk try parseBounded(a, files[0].bytes, limit, null);
         }
         break :blk files[0].entries;
     };
-    var length: usize = 1;
-    for (entries) |entry| for (entry.fields) |t| {
-        if (eq(t.attr, args[1])) length += 2;
-    };
+    const counted = if (files[0].read_ahead == 0 or entries.len == 0) entries else try parseBounded(a, suffix, limit, null);
+    const length = hashLength(counted, args[1]);
     if (length * 3 >= chain) return error.FileTooBig;
-    const slots = try a.alloc(u24, length * 2);
+    // A shortened count pass can underestimate the number of collisions.
+    const capacity = if (files[0].read_ahead == 0) length * 2 else length + hashLength(entries, args[1]);
+    const slots = try a.alloc(u24, capacity);
     @memset(slots, empty);
     const tails = try a.alloc(usize, length);
     for (tails, 0..) |*tail, i| tail.* = i;
@@ -1281,4 +1364,40 @@ test "open database address and subnet results outlive the original files" {
     const values = [_]Str{ "192.0.2.13", "192.0.2.21", "192.0.2.22", "192.0.2.21", "192.0.2.22", "site" };
     for (info.fields, values) |field, value| try t.expectEqualStrings(value, field.value);
     try t.expectEqualStrings("ipnet", info.fields[5].attr);
+}
+
+test "indexed seeks resume past a long line and owned results survive closure" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = try std.fs.path.joinZ(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "local" });
+    const padding = try a.alloc(u8, 8191);
+    @memset(padding, 'x');
+    const text = try std.mem.concat(a, u8, &.{ "sys=one\n#", padding, "\nsys=target tag=hit\nsys=after\nsys=last\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "local", .data = text });
+    try t.expectEqual(0, try mkhash(t.io, t.allocator, &.{ file, "sys" }));
+    var log = Io.Writer.Discarding.init(&.{});
+    const target, const after, const value = blk: {
+        const db = try ndbopen(t.io, t.allocator, file, &log.writer);
+        defer ndbclose(db);
+        try t.expectEqualStrings("one", ndbparse(db).?.fields[0].value);
+        try t.expect(ndbparse(db) == null);
+        var search = db.search("sys", "target", &log.writer);
+        const target = (try search.nextOwned(a)).?;
+        const after = (try db.parseOwned(a)).?;
+        var cached = db.search("sys", "target", &log.writer);
+        const value = (try cached.nextValueOwned(a, "tag")).?;
+        try t.expectEqualStrings("last", ndbparse(db).?.fields[0].value);
+        try t.expect(ndbparse(db) == null);
+        try ndbreopen(db);
+        break :blk .{ target, after, value };
+    };
+    try t.expectEqualStrings("target", target.fields[0].value);
+    try t.expectEqual(8201, target.offset);
+    try t.expectEqualStrings("after", after.fields[0].value);
+    try t.expectEqual(8220, after.offset);
+    try t.expectEqualStrings("hit", value);
 }
