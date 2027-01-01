@@ -23,6 +23,9 @@ pub const Layer = struct {
     // Keep the original coordinates across changes of logical origin.
     saved: ?Image = null,
     refresh: ?Refresh = null,
+    pub fn byteAligned(l: *const Layer) bool {
+        return l.delta().x & @as(i32, 7 / l.image.depth) == 0;
+    }
     pub fn delta(l: *const Layer) P {
         return draw.subpt(l.screenr.min, l.image.r.min);
     }
@@ -333,13 +336,13 @@ pub const Screen = struct {
     // Only raw pixel transfers require byte alignment.
     pub fn readArea(s: *Screen, l: *Layer, area: R, raw: bool) ?R {
         const physical = draw.rectaddpt(area, l.delta());
-        if (l.clear and (!raw or l.delta().x & @as(i32, 7 / l.image.depth) == 0)) return physical;
+        if (l.clear and (!raw or l.byteAligned())) return physical;
         if (!l.clear and l.refresh == null) s.saveArea(l, physical);
         return null;
     }
     // memload on an aligned clear window bypasses drawing clips.
     pub fn loaded(s: *Screen, l: *Layer, area: R) ?R {
-        if (l.delta().x & @as(i32, 7 / l.image.depth) != 0) return null;
+        if (!l.byteAligned()) return null;
         if (!l.clear) {
             // Aligned raw and compressed loads write directly to the
             // saved image, even beyond the current screen clip.
