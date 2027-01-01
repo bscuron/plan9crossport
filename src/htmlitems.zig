@@ -18,28 +18,33 @@ pub const Dimen = struct {
     pub fn parse(input: Str) Dimen {
         if (std.mem.eql(u8, input, "*")) return make(.relative, 1);
         var rest = input;
-        const whole = digits(&rest) orelse return make(.none, 0);
-        // libhtml converts thousandths of a unit at 100 dpi.
-        var value: u64 = @as(u64, whole) * 1000;
+        while (rest.len > 0 and std.ascii.isDigit(rest[0])) rest = rest[1..];
+        if (rest.len == input.len) return make(.none, 0);
+        // parsedim stores thousandths in a C int, including the intermediate
+        // multiplications for the 100 dpi conversion.
+        var value = signedDecimal(input[0 .. input.len - rest.len]) *% 1000;
         if (rest.len > 0 and rest[0] == '.') {
             rest = rest[1..];
-            var multiplier: u64 = 100;
+            var multiplier: i32 = 100;
             while (rest.len > 0 and std.ascii.isDigit(rest[0])) : (rest = rest[1..]) {
-                value += (rest[0] - '0') * multiplier;
-                multiplier /= 10;
+                value +%= (rest[0] - '0') * multiplier;
+                multiplier = @divTrunc(multiplier, 10);
             }
         }
-        if (rest.len >= 2) {
-            const units = rest[0..2];
-            rest = rest[2..];
-            const conversions = [_]struct { Str, u64, u64 }{
+        // Even unknown units consume two runes before a trailing % or *.
+        const decode = @import("utf.zig").decode;
+        const first = if (decode(rest)) |r| r.width else 0;
+        if (decode(rest[first..])) |second| {
+            const units = rest[0 .. @as(usize, first) + second.width];
+            rest = rest[units.len..];
+            const conversions = [_]struct { Str, i32, i32 }{
                 .{ "pt", 100, 72 },    .{ "pi", 1200, 72 },  .{ "in", 100, 1 },
                 .{ "cm", 10000, 254 }, .{ "mm", 1000, 254 }, .{ "em", 15, 1 },
             };
             for (conversions) |conversion| {
                 const unit, const num, const den = conversion;
                 if (std.ascii.eqlIgnoreCase(units, unit)) {
-                    value = value * num / den;
+                    value = @divTrunc(value *% num, den);
                     break;
                 }
             }
@@ -48,7 +53,7 @@ pub const Dimen = struct {
             '%' => .percent,
             '*' => .relative,
             else => .pixels,
-        }, value / 1000);
+        }, @intCast(@max(0, @divTrunc(value, 1000))));
     }
 };
 
@@ -979,7 +984,7 @@ const Builder = struct {
         const value = tok.value(key) orelse return default;
         var dims: [240]Dimen = undefined; // SMALLBUFSIZE in setdimarray
         var count: usize = 0;
-        var coords = std.mem.tokenizeAny(u8, value, "," ++ white);
+        var coords = std.mem.tokenizeAny(u8, value, ", ");
         while (count < dims.len) : (count += 1) {
             dims[count] = Dimen.parse(coords.next() orelse break);
         }
@@ -1725,6 +1730,27 @@ test "libhtml document anchors, floating and inline images" {
     try t.expect(item.next.? == doc.dests.?.item);
     try t.expectEqual(4, item.next.?.next.?.anchorid);
     try t.expect(item.next.?.next.?.next == null);
+}
+
+test "libhtml dimension units consume runes and convert using signed int intermediates" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<hr width=2.5499CM%><hr width=12.5pi*><hr width=300cm><hr width=500cm>" ++
+        "<hr width=3000000><hr width=4294969><hr width=12αβ%><hr width=45π%><hr width=45000in*><hr width=4294967299>", "", .utf8);
+    defer doc.deinit();
+    var item = doc.items;
+    for ([_]u32{ 0x40000064, 0x600000d0, 0x20000000, 0x20000ad7, 0x20000000, 0x20000001, 0x4000000c, 0x2000002d, 0x600320e8, 0x20000003 }) |expected| {
+        try t.expectEqual(expected, item.?.data.rule.wspec.kindspec);
+        item = item.?.next;
+    }
+}
+
+test "libhtml dimension lists split on commas and literal spaces" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<frameset rows='12&#9;13,20&#10;30,40 50,60&#12;70,80&#13;90'></frameset>", "", .utf8);
+    defer doc.deinit();
+    const rows = doc.kidinfo.?.rows;
+    try t.expectEqual(6, rows.len);
+    for ([_]u32{ 12, 20, 40, 50, 60, 80 }, rows) |expected, row| try t.expectEqual(expected, dimenspec(row));
 }
 
 test "libhtml rule dimensions, text styles and clear flags" {
