@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const Str = []const u8;
 const Allocator = std.mem.Allocator;
+const fmtString = @import("utf.zig").fmtString;
 
 const Line = struct {
     text: Str,
@@ -187,10 +188,10 @@ const Pair = struct {
     fn display(p: Pair, c: Change, mode: u8) !void {
         const w = p.out;
         const verb: u8 = if (c.old.start == c.old.end) 'a' else if (c.new.start == c.new.end) 'd' else 'c';
-        if (mode == 'n') try w.print("{s}:", .{p.x});
+        if (mode == 'n') try w.print("{f}:", .{fmtString(p.x)});
         if (mode == 'f') try w.writeByte(verb);
         try c.old.label(w, if (mode == 'f') ' ' else ',');
-        if (mode == 'n') try w.print(" {c} {s}:", .{ verb, p.y }) else if (mode != 'f') try w.writeByte(verb);
+        if (mode == 'n') try w.print(" {c} {f}:", .{ verb, fmtString(p.y) }) else if (mode != 'f') try w.writeByte(verb);
         const normal = mode == 0 or mode == 'n';
         if (normal) try c.new.label(w, ',');
         try w.writeByte('\n');
@@ -210,9 +211,9 @@ const Pair = struct {
             while (j < edits.len and (all or edits[j].old.start < edits[j - 1].old.end + 6)) j += 1;
             const old = Range{ .start = if (all) 0 else edits[i].old.start -| 3, .end = if (all) p.old.len else @min(p.old.len, edits[j - 1].old.end + 3) };
             const new = Range{ .start = if (all) 0 else edits[i].new.start -| 3, .end = if (all) p.new.len else @min(p.new.len, edits[j - 1].new.end + 3) };
-            try w.print("{s}:", .{p.x});
+            try w.print("{f}:", .{fmtString(p.x)});
             try old.label(w, ',');
-            try w.print(" - {s}:", .{p.y});
+            try w.print(" - {f}:", .{fmtString(p.y)});
             try new.label(w, ',');
             try w.writeByte('\n');
             var at = old.start;
@@ -268,7 +269,7 @@ const Diff = struct {
     fn problem(d: *Diff, operation: Str, path: Str, err: anyerror) !void {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         try d.out.flush();
-        std.debug.print("diff: cannot {s} {s}: {s}\n", .{ operation, path, @import("metadata.zig").errorText(err) });
+        std.debug.print("diff: cannot {s} {f}: {s}\n", .{ operation, fmtString(path), @import("metadata.zig").errorText(err) });
         if (!d.multiple) return error.ComparisonFailed;
     }
 
@@ -305,7 +306,7 @@ const Diff = struct {
         if (std.mem.eql(u8, left, right)) return;
         if (is_binary) {
             // Upstream's binary comparison reports differences without changing status.
-            try d.direct.print("binary files {s} {s} differ\n", .{ x, y });
+            try d.direct.print("binary files {f} {f} differ\n", .{ fmtString(x), fmtString(y) });
             try d.direct.flush();
             return;
         }
@@ -316,7 +317,7 @@ const Diff = struct {
         if (d.multiple) {
             try d.out.writeAll("diff ");
             if (d.mode != 0) try d.out.print("-{c} ", .{d.mode});
-            try d.out.print("{s} {s}\n", .{ x, y });
+            try d.out.print("{f} {f}\n", .{ fmtString(x), fmtString(y) });
         }
         if (d.mode == 'c' or d.mode == 'a') return p.context(edits, d.mode == 'a');
         if (d.mode == 'e') std.mem.reverse(Change, edits);
@@ -327,7 +328,7 @@ const Diff = struct {
         var dir = Io.Dir.cwd().openDir(d.io, path, .{ .iterate = true }) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             try d.out.flush();
-            std.debug.print("diff: can't open {s}\n", .{path});
+            std.debug.print("diff: can't open {f}\n", .{fmtString(path)});
             return null;
         };
         defer dir.close(d.io);
@@ -343,10 +344,18 @@ const Diff = struct {
         // operand already ends with one. This spelling appears in output.
         if (path.len + name.len > 1024) {
             try d.out.flush();
-            std.debug.print("diff: pathname {s}/{s} too long\n", .{ path, name });
+            std.debug.print("diff: pathname {f}/{f} too long\n", .{ fmtString(path), fmtString(name) });
             return null;
         }
-        return try std.fmt.allocPrint(a, "{s}{c}{s}", .{ path, std.fs.path.sep, name });
+        // mkpathname uses sprint("%s/%s") before opening the child.
+        // Keep raw bytes for sorting and direct command-line operands.
+        const full = try std.fmt.allocPrint(a, "{f}{c}{f}", .{ fmtString(path), std.fs.path.sep, fmtString(name) });
+        // Never let a truncated child name redirect recursion to its
+        // own directory or the parent. Retain that entry's raw spelling.
+        const child = full[std.mem.findScalarLast(u8, full, std.fs.path.sep).? + 1 ..];
+        if (child.len == 0 or std.mem.eql(u8, child, ".") or std.mem.eql(u8, child, ".."))
+            return try std.fmt.allocPrint(a, "{s}{c}{s}", .{ path, std.fs.path.sep, name });
+        return full;
     }
 
     fn compare(d: *Diff, x: Str, y: Str, nested: bool) anyerror!void {
@@ -368,7 +377,7 @@ const Diff = struct {
             return d.files(a, left, right, false);
         }
         d.multiple = true;
-        if (nested and !d.recurse) return d.out.print("Common subdirectories: {s} and {s}\n", .{ x, y });
+        if (nested and !d.recurse) return d.out.print("Common subdirectories: {f} and {f}\n", .{ fmtString(x), fmtString(y) });
         const pair = [2]Io.File.INode{ xs.inode, ys.inode };
         if ((try d.seen.getOrPut(d.alloc, pair)).found_existing) return;
         defer _ = d.seen.remove(pair);
@@ -384,7 +393,7 @@ const Diff = struct {
                     if (try d.pathname(a, y, r[0])) |right| try d.compare(left, right, true);
                 }
             } else if (d.mode == 0 or d.mode == 'n') {
-                try d.out.print("Only in {s}: {s}\n", .{ if (cmp == .lt) x else y, if (cmp == .lt) l[0] else r[0] });
+                try d.out.print("Only in {f}: {f}\n", .{ fmtString(if (cmp == .lt) x else y), fmtString(if (cmp == .lt) l[0] else r[0]) });
             }
             if (cmp != .gt) l = l[1..];
             if (cmp != .lt) r = r[1..];
@@ -400,7 +409,7 @@ fn diffUsage() u8 {
 }
 
 fn missing(path: Str) u8 {
-    std.debug.print("diff: can't stat {s}\n", .{path});
+    std.debug.print("diff: can't stat {f}\n", .{fmtString(path)});
     return 1;
 }
 
@@ -442,7 +451,7 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
     for (args[0 .. args.len - 1]) |path| d.compare(path, target, false) catch |err| {
         if (err == error.ComparisonFailed) return 1;
         if (err == error.WriteFailed or err == error.OutOfMemory) return err;
-        std.debug.print("diff: {s} {s}: {s}\n", .{ path, target, @errorName(err) });
+        std.debug.print("diff: {f} {f}: {s}\n", .{ fmtString(path), fmtString(target), @errorName(err) });
         if (!d.multiple) return 1;
     };
     try d.out.flush();
@@ -562,4 +571,16 @@ pub fn interactive(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, 
     try out.writeAll(result.written());
     try out.writeAll(files[0][cursor..]);
     return 0;
+}
+
+test "diff keeps malformed child names that format to directory references" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.fixed(&.{});
+    var d = Diff{ .io = std.testing.io, .alloc = a, .direct = &out, .out = Io.Writer.fixed(&.{}) };
+    for ([_]Str{ "\xff", ".\xff", "..\xff" }) |name| {
+        const full = (try d.pathname(a, "dir", name)).?;
+        try std.testing.expectEqualStrings(name, full[4..]);
+    }
 }

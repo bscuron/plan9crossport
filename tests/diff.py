@@ -204,3 +204,31 @@ with tempfile.TemporaryDirectory() as temp:
     for size in (4000, 4060, 4070, 4077, 4090):
         (Path(temp) / "x/a").write_bytes((b"x" * size + b"\n") * 2)
         check("x", "y")
+
+    # Directly supplied filenames retain their raw bytes for lookup.
+    # Directory children pass through lib9 %s when constructing the path,
+    # which can select a different file than the raw directory entry.
+    if os.name == "posix":
+        import errno
+        old, new = Path(temp) / "old", Path(temp) / "new"
+        old.mkdir()
+        new.mkdir()
+        try:
+            (old / os.fsdecode(b"only\xff")).write_bytes(b"old\n")
+        except OSError as err:
+            if err.errno not in (errno.EINVAL, errno.EILSEQ):
+                raise
+        else:
+            for name in (b"a\xff", b"b\xe2\x82", b"m\xffore", b"bin\x80x"):
+                before, after = b"old/" + name, b"new/" + name
+                suffix = b"\x00binary\n" if name.startswith(b"bin") else b"\n"
+                (Path(temp) / os.fsdecode(before)).write_bytes(b"old" + suffix)
+                (Path(temp) / os.fsdecode(after)).write_bytes(b"new" + suffix)
+                for mode in ("-n", "-c", "-m"):
+                    check(mode, before, after)
+                check(before, "new")
+            (old / "a").write_bytes(b"other old\n")
+            (new / "a").write_bytes(b"other new\n")
+            check("old", "new")
+            check("-nr", "old", "new")
+            check(b"missing\xff", "new")
