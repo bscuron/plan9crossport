@@ -8,6 +8,7 @@ import tempfile
 reference = Path(os.environ["PLAN9"]).resolve() / "bin/grap"
 tools = Path(sys.argv[1]).resolve() / "bin"
 cases = [
+    'define foo { print "$1" }\nfoo( hello )',
     "print 2/0", "print 3%0", "print 2/0+3", "print 1/0; print 2",
     "print 1/0\nprint 3", "print a=3\nprint a", "a=1/0", "print z",
     "print x", "print z+2", "print tan(1)", "a=1\na+=2\nprint a",
@@ -83,7 +84,17 @@ with tempfile.TemporaryDirectory() as cwd:
                  "line from 0,0 to 2,2 dashed", "circle at (1,2)", "plot 2 at 2,3",
                  "draw solid\nnext at 1,2\nnext at 3,4", 'ticks bottom from 1 to 8 by * 2 "%.1f"',
                  "ticks bottom at 2,4 in .2 at 5,6", "grid left at 2,4",
-                 "grid x ticks off dashed from 0 to 10 by 2", "draw dashed\n1 2\n.G2\n.G1\n3 4"):
+                 "grid x ticks off dashed from 0 to 10 by 2", "draw dashed\n1 2\n.G2\n.G1\n3 4",
+                 "if 0 then {print 2}", "if 1.5 then {print 4}", "if 1 then {}",
+                 "if 0 then {print 1} else {print 3}", "if 2 then {print 7} else {print 3}",
+                 "if 1==1 then {print 1}", "if 1 then { 1 2 }", "if 1 then {print 1}; print 3",
+                 "for i=1 to 2 do {print i}", "for i from 2 to 1 do {print i}",
+                 "for i from 1 to 8 by * 2 do { print i }", "for i=1 to 3 do {next at i,i*i}",
+                 "for i=1 to 2 do { if i>1 then {print i} }",
+                 "for i=1 to 3 do {for j=1 to 2 do { print i+j }}",
+                 "define foo {print 3}\nfoo", "define two /2/\nprint two+two",
+                 "define row {$1 $2}\nrow(1,2)\nrow(3,4)", "define twice { $1+$1 }\nprint twice(15)",
+                 "define sum {$1+$2}\nprint sum((3*2), 5)", 'define foo { print "$1" }\nfoo( hello )'):
         comparisons.append((f".G1\n{case}\n.G2\n", ("-d", "-l")))
     comparisons.append((".G1\n1 2\n3 4\n.G2\n", ("-d",)))
     for source, flags in comparisons:

@@ -721,13 +721,13 @@ pub const Layout = struct {
             }
             try l.expect("do");
             const body = try @import("expand.zig").body(l);
-            if (comptime @TypeOf(ctx) != *Layout) try ctx.forHeader(index, n, stop, op, by);
+            if (comptime @TypeOf(ctx) != *Layout) try ctx.forHeader(index, n, stop, op, by, body);
             var count: usize = 0;
             while (n <= stop * 1.001) : (count += 1) {
                 if (count >= 100000) return error.IterationLimit;
                 try self.vars.map.put(self.a, index, n);
                 var inner = Lexer{ .rest = body };
-                try ctx.parse(&inner, level + 1);
+                if (comptime @TypeOf(ctx) == *Layout) try ctx.parse(&inner, level + 1) else try ctx.parseBody(body, level + 1, count);
                 // The loop body may assign the control variable.
                 const current = self.vars.get(index);
                 const next = switch (op) {
@@ -743,11 +743,16 @@ pub const Layout = struct {
             return true;
         }
         if (eq(word, "if")) {
-            const cond = try self.value(l, 1) != 0;
+            const condition = try self.value(l, 1);
+            const cond = condition != 0;
             try l.expect("then");
             const yes = try @import("expand.zig").body(l);
-            const no = if (l.accept("else")) try @import("expand.zig").body(l) else "";
-            var inner = Lexer{ .rest = if (cond) yes else no };
+            const no = if (l.accept("else")) try @import("expand.zig").body(l) else null;
+            if (comptime @TypeOf(ctx) != *Layout) {
+                try ctx.branch(condition, yes, no, level + 1);
+                return true;
+            }
+            var inner = Lexer{ .rest = if (cond) yes else no orelse "" };
             try ctx.parse(&inner, level + 1);
             return true;
         }

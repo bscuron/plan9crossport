@@ -26,7 +26,8 @@ pub fn body(l: *Lexer) !Str {
     }
     return error.UnterminatedDefinition;
 }
-fn arguments(l: *Lexer, args: *[32]Str) !usize {
+fn arguments(l: *Lexer, args: *[32]Str, grap: bool) !usize {
+    if (grap and at(l.rest) != '(') return 0;
     if (!l.accept("(")) return 0;
     var n: usize = 0;
     var level: usize = 0;
@@ -43,7 +44,7 @@ fn arguments(l: *Lexer, args: *[32]Str) !usize {
         if (quote) continue;
         if (level == 0 and (s[i] == ',' or s[i] == ')')) {
             if (n >= args.len) return error.TooManyArguments;
-            args[n] = std.mem.trim(u8, s[start..i], " \t");
+            args[n] = if (grap) s[start..i] else std.mem.trim(u8, s[start..i], " \t");
             n += 1;
             if (s[i] == ')') {
                 l.rest = s[i + 1 ..];
@@ -88,7 +89,17 @@ fn thruFields(a: Alloc, data: Str, args: []Str) !usize {
     }
     return n;
 }
-fn substitute(a: Alloc, text: Str, args: []const Str) !Str {
+// Grap's debug scanner needs the input stack transitions that disappear
+// during expansion. Offsets refer to the resulting parser buffer.
+pub const Expansion = struct {
+    offset: usize,
+    kind: enum { definition, call, argument, end_string, end_macro, resume_char },
+    text: Str = "",
+    body: Str = "",
+    args: []const Str = &.{},
+};
+pub const Events = std.ArrayList(Expansion);
+fn substitute(a: Alloc, text: Str, args: []const Str, events: ?*Events, base: usize) !Str {
     var sub: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
@@ -99,7 +110,15 @@ fn substitute(a: Alloc, text: Str, args: []const Str) !Str {
         const start = i + 1;
         while (i + 1 < text.len and std.ascii.isDigit(text[i + 1])) i += 1;
         const index = try std.fmt.parseInt(usize, text[start .. i + 1], 10);
-        if (index > 0 and index <= args.len) try sub.appendSlice(a, args[index - 1]);
+        if (index > 0 and index <= args.len) {
+            const arg = args[index - 1];
+            const offset = base + sub.items.len;
+            if (events) |e| {
+                try e.append(a, .{ .offset = offset, .kind = .argument, .text = arg });
+                try e.append(a, .{ .offset = offset + (arg.len -| 1), .kind = .end_string });
+            }
+            try sub.appendSlice(a, arg);
+        }
     }
     return sub.items;
 }
@@ -122,6 +141,7 @@ pub fn lineDirective(line: Str, n: *usize, file: *Str, out: ?*std.Io.Writer) !bo
 const mapping = @import("trace.zig");
 pub const Definitions = struct {
     trace: ?*mapping.Trace = null,
+    events: ?*Events = null,
     grap: bool = false,
     map: std.StringHashMapUnmanaged(Str) = .empty,
     source: ?struct { out: *std.Io.Writer, file: Str, line: usize } = null,
@@ -163,6 +183,7 @@ pub const Definitions = struct {
                 if (name.len == 0) return error.MissingName;
                 const text = try body(&l);
                 try self.map.put(a, name, text);
+                if (self.events) |e| try e.append(a, .{ .offset = base + result.items.len, .kind = .definition, .text = before[ws .. before.len - l.rest.len] });
             } else if (std.mem.eql(u8, word, "undef")) {
                 _ = self.map.remove(l.take());
             } else if (std.mem.eql(u8, word, "copy") or std.mem.eql(u8, word, "include")) {
@@ -228,7 +249,7 @@ pub const Definitions = struct {
                         const n = try thruFields(a, line, &args);
                         if (n == 0) continue;
                         if (until) |stop| if (std.mem.eql(u8, args[0], stop)) break;
-                        const sub = try substitute(a, text, args[0..n]);
+                        const sub = try substitute(a, text, args[0..n], null, 0);
                         const row = if (self.trace) |trace| if (child) |loc| try trace.replace(a, base + result.items.len, loc, loc.input.len -| after) else null else null;
                         try result.appendSlice(a, try self.expandAt(io, a, sub, depth + 1, base + result.items.len, child));
                         if (row) |event| self.trace.?.changes.items[event].replacement_end = base + result.items.len;
@@ -255,13 +276,23 @@ pub const Definitions = struct {
                 }
             } else if (self.map.get(word)) |text| {
                 var args: [32]Str = undefined;
-                const n = try arguments(&l, &args);
-                const sub = try substitute(a, text, args[0..n]);
+                const n = try arguments(&l, &args, self.grap);
+                const here = base + result.items.len;
+                if (self.events) |e| {
+                    const after_name = ws + word.len;
+                    try e.append(a, .{
+                        .offset = here,
+                        .kind = .call,
+                        .text = before[ws..@min(after_name + 1, before.len)],
+                        .body = text,
+                        .args = try a.dupe(Str, args[0..n]),
+                    });
+                }
+                const sub = try substitute(a, text, args[0..n], self.events, here);
                 if (history) |h| {
                     h.add(input[recorded .. input.len - l.rest.len]);
                     recorded = input.len - l.rest.len;
                 }
-                const here = base + result.items.len;
                 var event: ?usize = null;
                 if (self.trace) |trace| {
                     const offset = input.len - l.rest.len;
@@ -271,6 +302,11 @@ pub const Definitions = struct {
                     }
                 }
                 try result.appendSlice(a, try self.expandAt(io, a, sub, depth + 1, here, origin));
+                if (self.events) |e| {
+                    const end = base + result.items.len;
+                    if (n == 0) try e.append(a, .{ .offset = @max(here, end -| 1), .kind = .end_string });
+                    try e.append(a, .{ .offset = end, .kind = if (n == 0) .resume_char else .end_macro, .text = l.rest });
+                }
                 if (event) |index| self.trace.?.changes.items[index].replacement_end = base + result.items.len;
             } else try result.appendSlice(a, word);
             if (result.items.len > 64 * 1024 * 1024) return error.ExpansionLimit;

@@ -676,8 +676,58 @@ const Graph = struct {
             if (inward) graph.inside |= sides;
         }
     }
-    pub fn forHeader(graph: *Graph, key: Str, from: f64, to: f64, op: u8, by: f64) !void {
+    pub fn forHeader(graph: *Graph, key: Str, from: f64, to: f64, op: u8, by: f64, body: Str) !void {
+        if (graph.debug) |d| try d.delimited(body, "loop body");
         try graph.body.print("# for {s} from {f} to {f} by {c} {f} \n", .{ key, g(from), g(to), op, g(by) });
+        if (from > to * 1.001) {
+            if (graph.debug) |d| try d.newline();
+        }
+    }
+    pub fn branch(graph: *Graph, value: f64, yes: Str, no: ?Str, depth: usize) anyerror!void {
+        if (graph.debug) |d| {
+            try d.delimited(yes, "then part");
+            if (no) |other| {
+                try d.delimited(other, "else part");
+            } else {
+                // The parser has already looked for an optional else.
+                var ahead = Lexer{ .rest = d.rest };
+                if (ahead.accept(";")) try d.through(ahead.rest.len);
+            }
+            try d.out.print("if {f} then <{s}> else <{s}>\n", .{ g(value), yes, no orelse "" });
+        }
+        try graph.parseBody(if (value != 0) yes else no orelse return, depth, null);
+    }
+    pub fn parseBody(graph: *Graph, body: Str, depth: usize, iteration: ?usize) anyerror!void {
+        var inner = Lexer{ .rest = body };
+        const d = graph.debug orelse return graph.parse(&inner, depth);
+        const saved = d.rest;
+        const previous = d.body_end;
+        defer {
+            d.rest = saved;
+            d.body_end = previous;
+        }
+        if (iteration != null) {
+            try d.push("string", "\nEndfor\n");
+        } else {
+            try d.push("char", "\n");
+            try d.push("free", body);
+        }
+        try d.push("string", body);
+        if ((iteration orelse 0) == 0) try d.newline();
+        // Both the synthetic Endfor and a selected if arm supply a final
+        // newline, which can be consumed as lookahead by the last token.
+        const entry = try d.bodies.getOrPut(graph.alloc, body);
+        if (!entry.found_existing) entry.value_ptr.* = try std.mem.concat(graph.alloc, u8, &.{ body, "\n" });
+        inner.rest = entry.value_ptr.*;
+        d.rest = inner.rest;
+        d.body_end = .{ .newline = @intFromPtr(inner.rest.ptr) + body.len, .loop = iteration != null, .empty = body.len == 0 };
+        try graph.parse(&inner, depth);
+        try d.through(0);
+        if (iteration != null) {
+            try d.chars("Endfor");
+            try d.pop("string");
+            try d.chars("\n");
+        }
     }
     pub fn parse(graph: *Graph, l: *Lexer, depth: usize) anyerror!void {
         if (depth > 40) return error.TooDeep;
@@ -697,19 +747,17 @@ const Graph = struct {
             while (l.peek().len != 0 and !eq(l.peek(), ";")) _ = l.take();
             if (depth == 0) graph.fault.mark(std.mem.trimStart(u8, l.rest, " \t\r"));
             if (graph.debug) |d| {
-                if (depth == 0) {
-                    var copy = l.*;
-                    _ = copy.accept(";");
-                    const op = keyword((Lexer{ .rest = start }).peek());
-                    // Coordinate lookups and point construction happen
-                    // between tokens, before the end of the statement.
-                    for ([_]Str{ "coord", "draw", "new", "next", "line", "arrow", "circle", "plot", "ticks", "grid" }) |name| {
-                        if (eq(name, op)) {
-                            d.statement_end = copy.rest.len;
-                            break;
-                        }
-                    } else try d.through(copy.rest.len);
-                }
+                var copy = l.*;
+                _ = copy.accept(";");
+                const op = keyword((Lexer{ .rest = start }).peek());
+                // Coordinate lookups and point construction happen
+                // between tokens, before the end of the statement.
+                for ([_]Str{ "coord", "draw", "new", "next", "line", "arrow", "circle", "plot", "ticks", "grid" }) |name| {
+                    if (eq(name, op)) {
+                        d.statement_end = copy.rest.len;
+                        break;
+                    }
+                } else try d.through(copy.rest.len);
             }
             try graph.statement(trim(start[0 .. start.len - l.rest.len]));
             if (graph.debug) |d| try d.endStatement();
@@ -894,9 +942,12 @@ const Context = struct {
         c.trace = .{};
         c.defs.trace = &c.trace;
         defer c.defs.trace = null;
+        var events: @import("pic/expand.zig").Events = .empty;
+        if (c.debug != null) c.defs.events = &events;
+        defer c.defs.events = null;
         const data = try c.defs.expand(c.io, a, source, 0);
         if (c.debug) |d| {
-            d.rest = data;
+            d.begin(data, events.items);
             d.statement_end = null;
         }
         c.fault = .{ .source = data };
