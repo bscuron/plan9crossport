@@ -54,7 +54,8 @@ printf 'Content-Type: multipart/related; boundary=b\n\n--b\nContent-Type: text/p
 grep -q '^hello$' "$tmp/related"
 (
     export NAMESPACE="$tmp"
-    "$(dirname "$nine")/upas/fs" -s -f "$tmp/msg/rawunix" &
+    cp "$tmp/msg/rawunix" "$tmp/msg/inbox"
+    "$(dirname "$nine")/upas/fs" -s -f "$tmp/msg/inbox" &
     server=$!
     trap 'kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true' EXIT
     i=0
@@ -79,6 +80,17 @@ grep -q '^hello$' "$tmp/related"
     head -1 "$tmp/msg/rawunix" >"$tmp/expected"
     printf 'Content-Type: text/plain\nContent-Transfer-Encoding: quoted-printable\n\nOne=20message.\n\n' >>"$tmp/expected"
     cmp "$tmp/expected" "$tmp/part"
+    # Directory numbers survive a deletion. -n uses them as addresses,
+    # while -r still numbers the remaining messages consecutively.
+    printf 'From two Fri Dec 25 00:01:00 2026\nSubject: second\n\ntwo\n' >>"$tmp/msg/inbox"
+    cat "$tmp/msg/stored" >>"$tmp/msg/inbox"
+    printf refresh | "$nine" 9p write upasfs/mbox/ctl
+    printf 'delete mbox 2' | "$nine" 9p write upasfs/mbox/ctl
+    printf '2=\n1+=\n$-=\n1,3=\ng/^3/=\n3.2p\n.=\nq\n' |
+        "$nine" upas/nedmail -nrSupasfs >"$tmp/natural"
+    printf '2 messages\n: !address\n: 3\n: 1\n: 1\n3\n: 3\n: One message.\n3.2: 2\n3.2: ' | cmp - "$tmp/natural"
+    printf '2=\n3=\nq\n' | "$nine" upas/nedmail -rSupasfs >"$tmp/dense"
+    printf '2 messages\n: 2\n: !address\n: ' | cmp - "$tmp/dense"
 )
 mkdir "$tmp/save" "$tmp/save/out"
 printf 'From local Fri Dec 25 00:00:00 2026\nContent-Type: text/plain; name="sub/part.txt"\nContent-Transfer-Encoding: quoted-printable\n\nbody=21' >"$tmp/save/mbox"

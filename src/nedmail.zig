@@ -24,7 +24,10 @@ pub fn remoteBox(io: Io, a: Alloc, env: *const Env, user: Str, service: Str, nam
     if (status != 0) return error.MailboxUnavailable;
     var ids: std.ArrayList(usize) = .empty;
     var lines = std.mem.tokenizeScalar(u8, listing.written(), '\n');
-    while (lines.next()) |s| try ids.append(a, std.fmt.parseInt(usize, s, 10) catch continue);
+    while (lines.next()) |s| {
+        const id = std.fmt.parseInt(usize, s, 10) catch continue;
+        if (id != 0) try ids.append(a, id);
+    }
     std.mem.sort(usize, ids.items, {}, std.sort.asc(usize));
     var messages: std.ArrayList(Message) = .empty;
     for (ids.items) |id| {
@@ -325,7 +328,19 @@ const Location = struct {
     depth: usize = 0,
     items: []const Message,
     id: usize = 0,
+    // Positions and parent links stay dense so +/- and ranges follow live
+    // siblings. Only the top-level address and display use upas/fs IDs.
+    natural: []const Message = &.{},
 
+    fn visible(loc: *const Location, position: usize, depth: usize) usize {
+        if (depth != 0 or loc.natural.len == 0 or position == 0) return position;
+        return loc.natural[position - 1].remote_id orelse position;
+    }
+    fn positionOf(loc: *const Location, n: usize) !usize {
+        if (loc.depth != 0 or loc.natural.len == 0 or n == 0) return n;
+        for (loc.natural, 1..) |m, i| if ((m.remote_id orelse i) == n) return i;
+        return error.Address;
+    }
     fn descend(loc: *Location) !void {
         if (loc.id == 0 or loc.id > loc.items.len or loc.depth == loc.parents.len) return error.NoParts;
         const parts = loc.items[loc.id - 1].parts.items;
@@ -346,8 +361,8 @@ const Location = struct {
         loc.id += 1;
     }
     fn write(loc: *const Location, out: *Io.Writer) !void {
-        for (loc.parents[0..loc.depth]) |parent| try out.print("{d}.", .{parent});
-        try out.print("{d}", .{loc.id});
+        for (loc.parents[0..loc.depth], 0..) |parent, depth| try out.print("{d}.", .{loc.visible(parent, depth)});
+        try out.print("{d}", .{loc.visible(loc.id, loc.depth)});
     }
     fn label(loc: *const Location, a: Alloc) !Str {
         var buf = Io.Writer.Allocating.init(a);
@@ -429,7 +444,9 @@ const Reader = struct {
                     id -= n;
                 }
             } else if (first) {
+                const numeric = s.len != 0 and std.ascii.isDigit(s.*[0]);
                 id = try number(s, id, last) orelse default;
+                if (numeric) id = try loc.positionOf(id);
             } else break;
             first = false;
             if (id > last) return error.Address;
@@ -439,7 +456,7 @@ const Reader = struct {
     }
     fn select(r: *Reader, s: *Str) !Location {
         const absolute = s.len != 0 and (std.ascii.isDigit(s.*[0]) or s.*[0] == '$' or s.*[0] == ',');
-        var loc = if (absolute) Location{ .items = r.messages } else r.cur;
+        var loc = if (absolute) Location{ .items = r.messages, .natural = r.cur.natural } else r.cur;
         try r.address(s, &loc, loc.id);
         while (s.len > 0 and s.*[0] == '.') {
             s.* = s.*[1..];
@@ -478,7 +495,7 @@ const Reader = struct {
             if (s.len != 0 and (s[0] == '/' or s[0] == '%')) search = try r.compile(&s);
         }
         const blank = !global and s.len == 0;
-        var loc = if (global) Location{ .items = r.messages, .id = 1 } else if (s.len == 0) r.cur else try r.select(&s);
+        var loc = if (global) Location{ .items = r.messages, .id = 1, .natural = r.cur.natural } else if (s.len == 0) r.cur else try r.select(&s);
         if (blank) try loc.advance(r.messages);
         const last = loc.items.len;
         var from = loc.id;
@@ -518,7 +535,7 @@ const Reader = struct {
             const m = &loc.items[id - 1];
             const label = try loc.label(r.a);
             switch (op) {
-                '=' => try r.out.print("{d}\n", .{id}),
+                '=' => try r.out.print("{d}\n", .{loc.visible(id, loc.depth)}),
                 'H' => try header(r.a, m, label, r.out),
                 'h', 'b' => {
                     try summary(r.a, r.out, label, m, r.stored.contains(m));
@@ -591,6 +608,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
     var path: ?Str = null;
     var service: ?Str = null;
     var reverse = true;
+    var natural = false;
     var single = false;
     var create = false;
     var rest = args;
@@ -599,7 +617,11 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
         rest = rest[1..];
         if (eq(opt, "--")) break;
         for (opt[1..], 2..) |flag, next| switch (flag) {
-            'r', 'n' => reverse = false,
+            'r' => reverse = false,
+            'n' => {
+                natural = true;
+                reverse = false;
+            },
             'c' => create = true,
             'S', 'f', 's' => {
                 const value = if (next < opt.len) opt[next..] else blk: {
@@ -636,6 +658,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
     var viewer = Viewer{ .io = io, .env = env };
     defer viewer.close();
     var reader = Reader{ .io = io, .a = a, .out = out, .viewer = &viewer, .reverse = reverse, .messages = messages, .cur = .{ .items = messages } };
+    if (natural and path == null) reader.cur.natural = messages;
     reader.save = .{
         .permanent = a,
         .source = path orelse try std.fs.path.join(a, &.{ env.get("HOME") orelse ".", "mail", "mbox" }),
