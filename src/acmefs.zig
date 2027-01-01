@@ -5529,20 +5529,25 @@ const View = struct {
         v.last_click = null;
         v.sweep = null;
         v.header_sweep = null;
-        if (v.tagging and v.header != null) return v.editEntry(null, k);
-        const w = v.activeWindow() orelse {
+        // texttype ignores Return in the row and column headers, even
+        // with a selection. Neither header needs an open file window.
+        const header = v.tagging and v.header != null;
+        if (header and k == 10) return;
+        const owner: ?*Window = if (header) null else v.activeWindow() orelse {
             if (!v.literal_key and k == 14) try v.addBuffer();
             return;
         };
         v.warning = "";
-        w.doc.current = w;
+        if (owner) |w| w.doc.current = w;
+        const id = if (owner) |w| w.id else 0;
         // Track the beginning of contiguous keyboard input (Acme's eq0).
         // A 9P edit or a changed selection invalidates the saved byte offsets.
         const last = v.typed;
         v.typed = null;
-        if (v.prompt != .none) return v.editEntry(w, k);
-        const dot = if (v.header) |i| &v.host.headers[i].dot else if (v.tagging) &w.tag_dot else &w.dot;
-        const text = v.typingText(w);
+        if (v.prompt != .none) return v.editEntry(owner, k);
+        const dot = if (v.header) |i| &v.host.headers[i].dot else if (v.tagging) &owner.?.tag_dot else &owner.?.dot;
+        const text = v.typingText(owner);
+        const generation = if (v.tagging) std.hash.Wyhash.hash(0, text) else owner.?.doc.generation;
         var start = if (v.tagging and dot.start == dot.end) v.cursor else dot.start;
         const caret = start;
         const keycode = if (v.literal_key) @as(u32, 32) else k;
@@ -5553,20 +5558,21 @@ const View = struct {
         var cache_start = start;
         var anchored = false;
         if (last) |t| {
-            if (w.id == t.id and w.doc.generation == t.generation and v.tagging == t.tag and v.header == t.header and
+            if (id == t.id and generation == t.generation and v.tagging == t.tag and v.header == t.header and
                 text.len == t.len and dot.start == dot.end and start == t.caret and
                 (t.anchor == text.len or text[t.anchor] & 0xc0 != 0x80))
             {
                 if (!v.tagging and t.cache_start < dot.start) switch (keycode) {
-                    6, 27, 0xf014, 0xf100 + 'x', 0xf100 + 'v' => try w.markTyping(v.host.a),
-                    else => if (edits_text) try w.markTyping(v.host.a),
+                    6, 27, 0xf014, 0xf100 + 'x', 0xf100 + 'v' => try owner.?.markTyping(v.host.a),
+                    else => if (edits_text) try owner.?.markTyping(v.host.a),
                 };
                 if (k == 27) {
                     dot.* = .{ .start = @min(t.anchor, caret), .end = @max(t.anchor, caret) };
+                    v.selection_owner = id;
+                    v.selection_tag = v.tagging;
+                    v.selection_header = v.header;
                     if (!v.tagging) {
-                        v.selection_owner = w.id;
-                        v.selection_tag = false;
-                        v.selection_header = null;
+                        const w = owner.?;
                         w.last_input = w.dot.start;
                         try v.reveal(w);
                     }
@@ -5582,11 +5588,11 @@ const View = struct {
         // eq0 is a rune position, even when moving left past it
         // and then inserting text of a different UTF-8 width.
         const anchor_rune = if (edits_text and start > caret) runes(text[0..start]) else null;
-        const origin = w.origin;
-        const generation = w.doc.generation;
+        const origin = if (owner) |w| w.origin else 0;
         if (v.tagging) {
-            try v.editEntry(w, k);
+            try v.editEntry(owner, k);
         } else {
+            const w = owner.?;
             // texttype shows an offscreen insertion point before editing.
             // Otherwise the edit itself rebases the origin onto the caret
             // and loses the preceding lines of context.
@@ -5595,26 +5601,26 @@ const View = struct {
             if (w.doc.generation != generation) w.last_input = w.dot.end;
         }
         if (!edits_text) {
-            if (!anchored or v.tagging) return;
+            if (!anchored) return;
             switch (keycode) {
                 // Scrolling only fills (and commits) when the origin
                 // changes. Cursor motion, Home and End call typecommit.
-                0xf00e, 0x80, 0xf00f, 0xf013 => if (origin != w.origin) {
+                0xf00e, 0x80, 0xf00f, 0xf013 => if (!v.tagging and origin != owner.?.origin) {
                     cache_start = dot.start;
                 },
                 1, 5, 0xf011, 0xf012, 0xf00d, 0xf018 => cache_start = dot.start,
                 else => return,
             }
         } else if (keycode == 10) {
-            if (v.tagging) return;
             cache_start = dot.start;
         }
-        const updated = v.typingText(w);
+        const updated = v.typingText(owner);
+        const version = if (v.tagging) std.hash.Wyhash.hash(0, updated) else owner.?.doc.generation;
         if (dot.start != dot.end or dot.start > updated.len) return;
-        if (anchor_rune != null and w.doc.generation != generation)
+        if (anchor_rune != null and version != generation)
             start = advance(updated, 0, anchor_rune.?);
         if (start > updated.len or (!anchored and start >= dot.start)) return;
-        v.typed = .{ .id = w.id, .generation = w.doc.generation, .tag = v.tagging, .header = v.header, .anchor = start, .caret = dot.start, .len = updated.len, .cache_start = @min(cache_start, dot.start) };
+        v.typed = .{ .id = id, .generation = version, .tag = v.tagging, .header = v.header, .anchor = start, .caret = dot.start, .len = updated.len, .cache_start = @min(cache_start, dot.start) };
     }
     // The text itself is live. Retain Acme's distinction between an
     // uncommitted keyboard run and its selection/history after a 9P read.
@@ -5634,6 +5640,15 @@ const View = struct {
     fn leaveTyping(v: *View, next: draw.Point) void {
         const typed = v.typed orelse return;
         const old = v.pointer orelse return;
+        if (typed.header) |index| {
+            if (index > v.visible()) {
+                v.typed = null;
+                return;
+            }
+            const rect = if (index == 0) v.area(0, .row, null) else v.area(index - 1, .column, null);
+            if (draw.ptinrect(old, rect) and !draw.ptinrect(next, rect)) v.typed = null;
+            return;
+        }
         const owner = v.host.get(typed.id) orelse return;
         if (owner.column >= v.ncol) return;
         var rect = v.slot(owner.column, owner);
@@ -5644,8 +5659,8 @@ const View = struct {
             v.typed = null;
         }
     }
-    fn typingText(v: *View, w: *Window) Str {
-        return if (v.header) |i| v.host.headers[i].contents(i) else if (v.tagging) w.tag.items else w.doc.body.items;
+    fn typingText(v: *View, w: ?*Window) Str {
+        return if (v.header) |i| v.host.headers[i].contents(i) else if (v.tagging) w.?.tag.items else w.?.doc.body.items;
     }
     fn bodyKey(v: *View, w: *Window, k: u32, extend: bool) !void {
         const text = w.doc.body.items;
@@ -10843,7 +10858,47 @@ test "Acme honors acmeshell, merges stderr with stdout, and reports command exit
     try v.executeArgument(owner, "Tab", .{ .text = "6", .location = "" });
     try t.expectEqual(6, owner.tabstop.?);
 }
-test "Acme file and header tags accept tabs, line breaks and multiline paste" {
+test "Acme Escape keeps tag anchors across navigation and word deletion" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    defer v.clip.deinit(a);
+    // Row and column tags also work with no file window.
+    for (0..2) |i| {
+        v.focusHeader(i);
+        for ([_]u32{ 'a', 'β', 'c', 0xf011, 27 }) |k| try v.typeKey(k);
+        const dot = h.headers[i].dot;
+        try t.expectEqualStrings("aβ", h.headers[i].contents(i)[dot.start..dot.end]);
+        try v.typeKey(10);
+        try t.expectEqual(dot, h.headers[i].dot);
+        try v.typeKey('X');
+        try t.expect(std.mem.endsWith(u8, h.headers[i].contents(i), "Xc"));
+    }
+    const w = try v.newWindow();
+    v.tagging = true;
+    v.cursor = w.tag.items.len;
+    for ("xyz\nnext") |k| try v.typeKey(k);
+    try v.typeKey(1);
+    try v.typeKey(27);
+    try t.expectEqualStrings("xyz\n", w.tag.items[w.tag_dot.start..w.tag_dot.end]);
+    try v.typeKey('X');
+    try t.expect(std.mem.endsWith(u8, w.tag.items, "Xnext"));
+    try v.typeKey(5);
+    for (" p_q-zip!?") |k| try v.typeKey(k);
+    try v.typeKey(23);
+    try v.typeKey(0x80);
+    try v.typeKey(27);
+    try t.expectEqualStrings("Xnext p_q-", w.tag.items[w.tag_dot.start..w.tag_dot.end]);
+    try t.expect(!w.modified());
+}
+
+test "Acme file and header tags accept tabs but only file tags insert newlines" {
     const t = std.testing;
     const a = t.allocator;
     var h = Host{ .a = a, .io = t.io, .user = "test" };
@@ -10874,7 +10929,7 @@ test "Acme file and header tags accept tabs, line breaks and multiline paste" {
     try v.key(10);
     try v.key(9);
     try v.key('λ');
-    try t.expect(std.mem.endsWith(u8, h.headers[0].contents(0), "\n\tλ"));
+    try t.expectEqualStrings(View.row_text ++ "\tλ", h.headers[0].contents(0));
     try t.expectEqualStrings("", w.doc.body.items);
 }
 

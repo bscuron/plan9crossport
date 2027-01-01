@@ -458,3 +458,23 @@ with the Lucida Sans Unicode 8 font.
   press Down and type `y`. The first visible line is again `Undo`.
   Middle-clicking it removes only `y`. Up at the top leaves the origin
   unchanged, so the same test with Up removes both letters.
+
+### File, row and column tag selection
+
+Repeat these KEY-04 and KEY-13 checks in an 800×600 one-column Acme.
+The reference and patched port produced the same tag contents.
+
+- Click the end of each tag, type `abc`, press Left then Escape and
+  type `X`. The suffix becomes `Xc`. The old port produced `abXc`.
+- In the row and column, continue with Right, `Q`, Enter and `b`.
+  Sweep the header with button 1, cut with button 2 and paste into the
+  body with buttons 1 and 3 to inspect it via `rdsel`. Both suffixes
+  are `XcQb`. Acme ignores Enter in these headers.
+- In a file tag, type `xyz`, Enter and `next`. Ctrl-A, Escape and `X`
+  replace the first line and newline with `X`, leaving `Xnext`.
+  Without clicking, press Ctrl-E, type ` p_q-zip!?` and press Ctrl-W.
+  Reading `1/tag` gives the suffix `Xnext p_q-`. Press Down, Escape
+  and `Y` to replace that entire suffix with `Y`.
+- Ctrl-W by itself already matched on punctuation and underscores.
+  The mismatch was in retaining the selection anchor through motion
+  and multiline edits. Word classification is unchanged.
