@@ -98,7 +98,7 @@ def exercise(manager, kind=None):
         size = "1280x2304"
     elif kind == "scroll":
         size = "320x160"
-    with fixture["private_display"](Path(os.environ["PLAN9"]), second=kind in ("scroll", "multinew", "multigrab", "multipull", "multirestore"), size=size) as (s, env, cwd):
+    with fixture["private_display"](Path(os.environ["PLAN9"]), second=kind in ("scroll", "multinew", "multigrab", "multipull", "multirestore", "multihover"), size=size) as (s, env, cwd):
         src = cwd / "hints.c"
         src.write_text(client)
         sp.run(["cc", "-I/usr/X11R6/include", str(src), "-L/usr/X11R6/lib", "-lX11",
@@ -277,7 +277,7 @@ def exercise(manager, kind=None):
                     s.xt.XTestFakeKeyEvent(s.display, code, 1, C.c_ulong(10))
                 assert menu(2, 60, 40) == (0, 40, -483, 32, 643, 16)
                 return
-            if kind in ("multinew", "multigrab", "multipull", "multirestore"):
+            if kind in ("multinew", "multigrab", "multipull", "multirestore", "multihover"):
                 s.x.XRootWindow.restype = C.c_ulong
                 roots = [s.x.XRootWindow(s.display, i) for i in range(2)]
                 command = ('echo "$DISPLAY" >where; read kind dest <next; '
@@ -309,6 +309,50 @@ def exercise(manager, kind=None):
                     time.sleep(.3)
                     assert (cwd/"where").read_text().strip() == f"{env['DISPLAY']}.{screen}"
                     return w
+                if kind == "multihover":
+                    x, d = s.x, s.display
+                    a = launch(0, "App")
+                    b = launch(1, "App")
+                    cursor = x.XCreateFontCursor(d, 34)
+                    for w in (a, b):
+                        x.XDefineCursor(d, int(w, 0), cursor)
+                    x.XSync(d, 0)
+                    warp(0, 1279, 799)
+                    arrow = s.pointer("desktop")
+                    s.button(3, True)
+
+                    def inspect(tag, first=None):
+                        shot = s.snapshot(tag)
+                        rows = [y for y in range(720, 800) if shot.color(1216, y) == "448844"]
+                        expected = [] if first is None else list(range(first, min(first + 16, 800)))
+                        assert rows == expected, (tag, rows)
+                        assert s.pointer("inactive") == arrow, tag
+
+                    # The menu fits its last row against the screen edge.
+                    # Traveling to another screen selects the first row.
+                    inspect("open", 722)
+                    warp(0, 1240, 758)
+                    inspect("move", 754)
+                    warp(0, 120, 90)
+                    inspect("client")
+                    warp(0, 1240, 758)
+                    warp(1, 120, 90)
+                    inspect("cross", 722)
+                    warp(0, 1240, 790)
+                    inspect("return", 786)
+                    warp(0, 120, 90)
+                    s.button(3, False)
+
+                    # An inactive client's own crosshair must return when
+                    # the menu closes, including when opened over that client.
+                    client_cursor = s.pointer("inactive")
+                    assert client_cursor != arrow
+                    s.button(3, True)
+                    assert s.pointer("inactive") == arrow
+                    warp(0, 205, 90)
+                    s.button(3, False)
+                    assert s.pointer("inactive") == client_cursor
+                    return
                 if kind == "multirestore":
                     a = launch(1, "icon")
                     b = launch(0, "icon")
@@ -1205,5 +1249,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("duplicates", "scroll", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multirestore", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("duplicates", "scroll", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multirestore", "multihover", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)

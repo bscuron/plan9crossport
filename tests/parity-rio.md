@@ -176,6 +176,12 @@ reference was plan9port at `5eb5c9fa`.
   release. The probe also checks that removing the red outline reveals
   screen 1's custom root color. C runs xsetroot on the default screen,
   while Zig had replaced the background on every screen.
+* The `multihover` case opens the menu at the bottom right, then
+  moves across clients and both screens. The highlighted row already
+  matched C, including the partially visible last row. Zig inherited
+  an application's crosshair when moving off the menu or opening it
+  over an inactive client. Both managers now use the desktop arrow
+  throughout the gesture and restore the crosshair on release.
 * The `multigrab` case in `tests/rio-hints.py` selects Reshape on
   screen 1. Both managers already canceled a press and release on
   different clients and kept a valid pick on that screen through
