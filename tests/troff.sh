@@ -424,3 +424,78 @@ d
 ROFF
 compare nroff
 compare troff
+# .ne preserves partial lines even at an exact fit. A trap can append
+# words to the same paragraph, or break the line itself.
+cat >"$tmp/in" <<'ROFF'
+.pl 8v
+.de XX
+trap
+.br
+..
+.wh 4v XX
+top
+.br
+one
+.ne 3v
+two
+.br
+ROFF
+compare nroff
+compare troff
+cat >"$tmp/in" <<'ROFF'
+.pl 8v
+.de XX
+trap
+..
+.wh 4v XX
+top
+.br
+one
+.ns
+.ne 4v
+two
+.br
+ROFF
+compare nroff
+compare troff
+cat >"$tmp/in" <<'ROFF'
+.pl 8v
+.de XX
+trap
+.br
+..
+.wh 4v XX
+top
+.br
+one
+.ne 4v
+two
+.br
+ROFF
+compare nroff
+compare troff
+# The first need starts the page. Subsequent needs can advance to
+# another page and run its header without breaking the pending line.
+cat >"$tmp/in" <<'ROFF'
+.pl 8v
+.de HD
+header
+..
+.wh 0 HD
+.ne 10v
+one
+.ne 10v
+two
+.br
+ROFF
+compare nroff
+compare troff
+cat >"$tmp/in" <<'ROFF'
+.pl 8v
+.bp
+.ne 10v
+end
+.br
+ROFF
+compare nroff
+compare troff
