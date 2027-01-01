@@ -231,10 +231,24 @@ done
 rm "$tmp/created"
 compare tar t
 compare tar tf "$tmp/input"
+compare tar tf "$tmp/absent"
+compare tar rf "$tmp/absent" README.md
+compare tar cf "$tmp/absent/archive" README.md
 dd if=/dev/zero of="$tmp/created" bs=512 count=1 2>/dev/null
 compare tar tf "$tmp/created"
 printf 'bad' | dd of="$tmp/created" conv=notrunc 2>/dev/null
 compare tar tf "$tmp/created"
+compare tar rf "$tmp/created" README.md
+dd if=/dev/zero of="$tmp/ref" bs=512 count=1 2>/dev/null
+printf 'bad' | dd of="$tmp/ref" conv=notrunc 2>/dev/null
+cmp "$tmp/created" "$tmp/ref"
+# A short initial record sets the blocking factor when appending.
+dd if=/dev/zero of="$tmp/created" bs=512 count=3 2>/dev/null
+cp "$tmp/created" "$tmp/got"
+PATH="$ref:$PATH" tar rf "$tmp/created" "$tmp/input" 2>"$tmp/referr"
+"$nine" tar rf "$tmp/got" "$tmp/input" 2>"$tmp/err"
+cmp "$tmp/created" "$tmp/got"
+cmp "$tmp/referr" "$tmp/err"
 longname="$tmp/$(printf '%0101d' 1)"
 printf data > "$longname"
 compare tar cv "$longname" "$tmp/input"
