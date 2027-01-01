@@ -124,7 +124,7 @@ pub fn matmulr(a: *Matrix, b: Matrix) void {
     a.* = product(b, a.*);
 }
 
-fn cofactor(m: Matrix, row: usize, col: usize) f64 {
+fn minorDet(m: Matrix, row: usize, col: usize, reverse: bool) f64 {
     var minor: [3]Point3 = undefined;
     var j: usize = 0;
     for (m, 0..) |values, i| {
@@ -139,20 +139,25 @@ fn cofactor(m: Matrix, row: usize, col: usize) f64 {
         minor[j] = point(v[0], v[1], v[2]);
         j += 1;
     }
-    const d = dot3(minor[0], cross3(minor[1], minor[2]));
-    return if ((row + col) % 2 == 0) d else -d;
+    const normal = if (reverse) cross3(minor[2], minor[1]) else cross3(minor[1], minor[2]);
+    return dot3(minor[0], normal);
 }
 pub fn determinant(m: Matrix) f64 {
-    var d: f64 = 0;
-    for (0..4) |j| d += m[0][j] * cofactor(m, 0, j);
+    var d = m[0][0] * minorDet(m, 0, 0, false);
+    for (1..4) |j| {
+        const term = m[0][j] * minorDet(m, 0, j, false);
+        d = if (j % 2 == 0) d + term else d - term;
+    }
     return d;
 }
 pub fn adjoint(m: Matrix, out: *Matrix) void {
-    var result: Matrix = undefined;
+    // libgeometry expands the adjoint's minors down their first column.
+    // Transpose before expansion to preserve rounding under cancellation.
+    const columns = transpose(m);
     for (0..4) |i| for (0..4) |j| {
-        result[j][i] = cofactor(m, i, j);
+        // Reverse the differences inside odd cofactors to preserve signed zero.
+        out[i][j] = minorDet(columns, i, j, (i + j) % 2 != 0);
     };
-    out.* = result;
 }
 pub fn invertmat(m: Matrix, out: *Matrix) f64 {
     const d = determinant(m);
@@ -549,4 +554,55 @@ test "viewport rectangle and quaternion rotation on a child space" {
     const pixel = xformpoint(point(1, 2, 3), null, child);
     try std.testing.expectEqual(point(114.25, 24.625, 3), pixel);
     try std.testing.expect(closept3(point(2, 3, 1), xformpoint(pixel, base, null), 1e-14));
+}
+
+test "adjoint column expansion preserves inverse point and plane transforms" {
+    // plan9port invertmat returns determinant 1 even though expanding the
+    // upper left cofactor along its first row loses the final unit.
+    const m = Matrix{
+        .{ 0, 1, 0, 0 },
+        .{ 1, 1e16, 0, 1 },
+        .{ 0, 1, 1, 0 },
+        .{ 0, 1, 1e16, -1 },
+    };
+    var inverse = m;
+    try std.testing.expectEqual(1, invertmat(inverse, &inverse));
+    try std.testing.expectEqual(Matrix{
+        .{ -1, 1, -1e16, 1 },
+        .{ 1, 0, 0, 0 },
+        .{ -1, 0, 1, 0 },
+        .{ -1e16, 0, 1e16, -1 },
+    }, inverse);
+    try std.testing.expect(!std.math.signbit(inverse[1][2]));
+    var s = Space{};
+    xform(&s, m);
+    const p = Point3{ .x = 1, .y = 0, .z = 0, .w = 0 };
+    try std.testing.expectEqual(Point3{ .x = -1, .y = 1, .z = -1, .w = -1e16 }, xformpoint(p, &s, null));
+    try std.testing.expectEqual(point(-1, 1, -1e16), xformplane(p, null, &s));
+}
+
+test "perspective maps near and far planes and preserves points at infinity" {
+    var s = Space{};
+    try persp(&s, 90, 2, 10);
+    // xformpointd maps the whole frustum without clipping to its bounds.
+    for ([_]struct { f64, f64 }{ .{ -2, 4 }, .{ 2, -1 }, .{ 10, 1 }, .{ 12, 13.0 / 12.0 } }) |case| {
+        const p = xformpointd(point(2, case[0], -4), null, &s);
+        try std.testing.expectApproxEqAbs(case[1], p.y, 1e-14);
+        try std.testing.expectEqual(1, p.w);
+    }
+    const infinity = xformpointd(point(2, 0, -4), null, &s);
+    try std.testing.expectEqual(0, infinity.w);
+    try std.testing.expectEqual(-5, infinity.y);
+    try std.testing.expectApproxEqAbs(2, infinity.x, 1e-14);
+    try std.testing.expectApproxEqAbs(-4, infinity.z, 1e-14);
+    for ([_]struct { f64, f64, f64 }{ .{ 2, 0.4, 0.4 }, .{ 10, 2, -2 } }) |case| {
+        const plane = xformplane(.{ .x = 0, .y = 1, .z = 0, .w = -case[0] }, null, &s);
+        try std.testing.expectApproxEqAbs(case[1], plane.y, 1e-14);
+        try std.testing.expectApproxEqAbs(case[2], plane.w, 1e-14);
+    }
+    const saved = s;
+    try std.testing.expectError(error.BadPerspective, persp(&s, 180, 2, 10));
+    try std.testing.expectError(error.BadPerspective, persp(&s, 90, 0, 10));
+    try std.testing.expectError(error.BadPerspective, persp(&s, 90, 10, 10));
+    try std.testing.expectEqual(saved, s);
 }
