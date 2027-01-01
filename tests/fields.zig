@@ -213,3 +213,33 @@ test "lib9 null directory, stat sizing and short writes" {
         d.uid = "user";
     }
 }
+
+extern fn convM2D([*]const u8, c_uint, *Dir, ?[*]u8) c_uint;
+test "lib9 convM2D reads exactly one record with optional string storage" {
+    const stat: p9.ninep.Stat = .{ .name = "abc", .uid = "α", .gid = "x", .length = 37 };
+    var buf: [80]u8 = @splat(0xaa);
+    const size = try stat.convD2M(&buf);
+    buf[0] = 0;
+    try t.expect(!p9.ninep.Stat.statcheck(buf[0..size]));
+    for (0..buf.len + 1) |n| {
+        var d: Dir = undefined;
+        var expected: [32]u8 = @splat(0xcc);
+        var got = expected;
+        const count = convM2D(&buf, @intCast(n), &d, &expected);
+        if (count == 0) {
+            try t.expectError(error.ShortBuffer, p9.ninep.Stat.convM2D(buf[0..n], &got));
+            continue;
+        }
+        const parsed = try p9.ninep.Stat.convM2D(buf[0..n], &got);
+        try t.expectEqual(count, parsed.consumed);
+        try t.expectEqualSlices(u8, &expected, &got);
+        try t.expectEqualStrings(std.mem.span(d.uid), parsed.entry.uid);
+        try t.expectEqualStrings(std.mem.span(d.name), parsed.entry.name);
+    }
+    const numeric = try p9.ninep.Stat.convM2D(&buf, null);
+    try t.expectEqual(size, numeric.consumed);
+    try t.expectEqual(37, numeric.entry.length);
+    try t.expectEqualStrings("", numeric.entry.name);
+    var short: [3]u8 = undefined;
+    try t.expectError(error.ShortBuffer, p9.ninep.Stat.convM2D(&buf, &short));
+}

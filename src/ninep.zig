@@ -105,6 +105,28 @@ pub const Stat = struct {
         return (try self.cStrings().encode(buf)).len;
     }
 
+    /// Read one directory entry. Like convM2D, ignore the advertised
+    /// record size and return the bytes consumed. With no string storage
+    /// only the numeric fields are retained. Use decode for strict framing.
+    pub fn convM2D(buf: Bytes, strings: ?[]u8) !struct { entry: Stat, consumed: usize } {
+        var c = Cursor{ .input = buf };
+        var value: Stat = .{};
+        try c.stat(&value, false);
+        var pos: usize = 0;
+        inline for (.{ "name", "uid", "gid", "muid" }) |key| {
+            const field = &@field(value, key);
+            if (strings) |dest| {
+                if (dest.len - pos <= field.len) return error.ShortBuffer;
+                const end = pos + field.len;
+                @memmove(dest[pos..end], field.*);
+                dest[end] = 0;
+                field.* = dest[pos..end];
+                pos = end + 1;
+            } else field.* = "";
+        }
+        return .{ .entry = value, .consumed = c.pos };
+    }
+
     pub fn statcheck(buf: Bytes) bool {
         _ = decode(buf) catch return false;
         return true;
@@ -113,13 +135,13 @@ pub const Stat = struct {
     pub fn encode(self: Stat, buf: []u8) !Bytes {
         var c = Cursor{ .output = buf };
         var value = self;
-        try c.stat(&value);
+        try c.stat(&value, true);
         return buf[0..c.pos];
     }
     pub fn decode(buf: Bytes) !Stat {
         var c = Cursor{ .input = buf };
         var value: Stat = .{};
-        try c.stat(&value);
+        try c.stat(&value, true);
         if (c.pos != buf.len) return error.InvalidLength;
         return value;
     }
@@ -194,7 +216,7 @@ const Cursor = struct {
         try c.int(&q.version);
         try c.int(&q.path);
     }
-    fn stat(c: *Cursor, s: *Stat) !void {
+    fn stat(c: *Cursor, s: *Stat, check_size: bool) !void {
         var size: u16 = 0;
         try c.int(&size);
         try c.int(&s.kind);
@@ -208,7 +230,7 @@ const Cursor = struct {
         try c.bytes(u16, &s.uid);
         try c.bytes(u16, &s.gid);
         try c.bytes(u16, &s.muid);
-        if (c.output) |buf| std.mem.writeInt(u16, buf[0..2], std.math.cast(u16, c.pos - 2) orelse return error.InvalidLength, .little) else if (size != c.pos - 2) return error.InvalidLength;
+        if (c.output) |buf| std.mem.writeInt(u16, buf[0..2], std.math.cast(u16, c.pos - 2) orelse return error.InvalidLength, .little) else if (check_size and size != c.pos - 2) return error.InvalidLength;
     }
     fn frame(c: *Cursor, m: *Message) !void {
         var size: u32 = 0;
