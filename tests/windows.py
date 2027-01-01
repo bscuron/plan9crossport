@@ -190,6 +190,18 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     run(nine, ["tr", "a", "A"], b"abc\n", output=b"Abc\n")
     (cwd / "dictionary").write_bytes(b"apple\nberry\ncherry\n")
     run(nine, ["look", "be", "dictionary"], output=b"berry\n")
+    extended = b"\xf8\x88\x80\x80\x80\xfc\x84\x80\x80\x80\x80"
+    run(nine, ["tcs"], extended, output=extended)
+    run(nine, ["sprog", "-v"], b"Calling\nphonogram\ncardiograms\nwrongg\n",
+        output=b"+l+ing+ing\tCalling\n-ph+m\tphonogram\n-ph+m+s\tcardiograms\nwrongg\n")
+    saved = env.copy()
+    try:
+        env["flagfmt"] = "a,b x "
+        run(nine, ["getflags", "-ab", "one", "two", "tail"],
+            output=b"flaga=()\nflagb=()\nflaga=1\nflagb=(one two)\n*=(tail)\nstatus=''\n")
+    finally:
+        env.clear()
+        env.update(saved)
     before_zero = bytes(range(1, 256)) * 33
     run(nine, ["zerotrunc", "-ignored"], before_zero + raw, output=before_zero)
     run(prefix / "bin" / ("zerotrunc" + ext), [], b"abc\r\n\x1a", output=b"abc\r\n\x1a")
