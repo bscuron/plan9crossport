@@ -1,7 +1,9 @@
 const std = @import("std");
 const Io = std.Io;
 const regexp = @import("regexp.zig");
-const errorText = @import("metadata.zig").errorText;
+const metadata = @import("metadata.zig");
+const bio = @import("bio.zig");
+const fmtString = @import("utf.zig").fmtString;
 const Args = []const [:0]const u8;
 
 fn usage() u8 {
@@ -39,7 +41,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, argv: Args, _: *Io.Writer) !u8 {
                     if (flag == 'f') stem = value;
                     if (flag == 'e') pattern = value;
                     if (flag == 's') extension = value;
-                    if (flag == 'n' or flag == 'l') lines = @max(1, @import("filesystem.zig").number(value, 10));
+                    if (flag == 'n' or flag == 'l') lines = @intCast(@max(1, @import("strtol.zig").atoi(value)));
                     break;
                 },
                 else => return usage(),
@@ -48,7 +50,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, argv: Args, _: *Io.Writer) !u8 {
     }
     if (args.len > 1) return usage();
     const input = if (args.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, args[0], .{}) catch |err| {
-        std.debug.print("split: can't open {s}: {s}\n", .{ args[0], errorText(err) });
+        std.debug.print("split: can't open {f}: {s}\n", .{ fmtString(args[0]), metadata.errorText(metadata.pathError(io, args[0], err)) });
         return 1;
     };
     defer if (args.len != 0) input.close(io);
@@ -63,19 +65,15 @@ pub fn run(io: Io, alloc: std.mem.Allocator, argv: Args, _: *Io.Writer) !u8 {
             return 1;
         };
     }
-    var foldbuf: [8192]u8 = undefined;
-    var inbuf: [8192]u8 = undefined;
-    var reader = input.readerStreaming(io, &inbuf);
-    var outbuf: [8192]u8 = undefined;
-    var output: ?Io.File.Writer = null;
-    defer if (output) |writer| writer.file.close(io);
+    var foldbuf: [bio.buffer_size]u8 = undefined;
+    var reader: bio.Input = undefined;
+    reader.init(io, input);
+    defer reader.term();
+    var output: ?bio.Writer = null;
+    defer if (output) |*writer| writer.term() catch {};
     var index: usize = 0;
     var remaining: u32 = 0;
-    while (true) {
-        const line = reader.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
-            error.EndOfStream, error.StreamTooLong => break,
-            error.ReadFailed => return err,
-        };
+    while (reader.bio.rdline('\n') catch null) |line| {
         var capture: ?[]const u8 = null;
         var rotate = remaining == 0;
         if (regex) |*re| {
@@ -90,8 +88,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, argv: Args, _: *Io.Writer) !u8 {
         if (rotate) {
             if (capture != null or index < 26 * 26) {
                 if (output) |*writer| {
-                    try writer.flush();
-                    writer.file.close(io);
+                    writer.term() catch {};
                     output = null;
                 }
                 const name = if (capture) |name|
@@ -99,11 +96,10 @@ pub fn run(io: Io, alloc: std.mem.Allocator, argv: Args, _: *Io.Writer) !u8 {
                 else
                     try std.fmt.allocPrint(alloc, "{s}{s}", .{ stem, suffix(index) });
                 defer alloc.free(name);
-                const file = Io.Dir.cwd().createFile(io, name, .{}) catch |err| {
-                    std.debug.print("grep: can't create {s}: {s}\n", .{ name, errorText(err) });
+                output = bio.Writer.open(io, .cwd(), name) catch |err| {
+                    std.debug.print("grep: can't create {f}: {s}\n", .{ fmtString(name), metadata.errorText(metadata.pathError(io, name, err)) });
                     return 1;
                 };
-                output = file.writerStreaming(io, &outbuf);
                 if (capture == null) index += 1;
                 if (regex != null and exclude) continue;
             } else if (index == 26 * 26) {
@@ -112,14 +108,18 @@ pub fn run(io: Io, alloc: std.mem.Allocator, argv: Args, _: *Io.Writer) !u8 {
             }
             remaining = lines;
         }
-        if (output) |*writer| try writer.interface.writeAll(line);
+        if (output) |*writer| writer.write(line) catch {};
         if (regex == null) remaining -= 1;
     }
     // Brdline stops at an incomplete or oversized line. Copy the rest to
     // the last open piece, even when the piece already has its line quota.
-    if (output) |*writer| {
-        if (regex == null) _ = try reader.interface.streamRemaining(&writer.interface);
-        try writer.flush();
+    if (regex == null) {
+        var buf: [256]u8 = undefined;
+        while (true) {
+            const n = reader.bio.read(&buf) catch break;
+            if (n == 0) break;
+            if (output) |*writer| writer.write(buf[0..n]) catch {};
+        }
     }
     return 0;
 }

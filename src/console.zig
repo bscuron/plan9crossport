@@ -131,21 +131,20 @@ pub fn clog(io: Io, zone: ?Str, name: Str, args: Args) !u8 {
     defer if (!stdin) input.close(io);
     var log = openLog(io, name, args[1]);
     defer if (log) |file| file.close(io);
-    var buffer: [8192]u8 = undefined;
-    var r = input.readerStreaming(io, &buffer);
+    var r: @import("bio.zig").Input = undefined;
+    r.init(io, input);
+    defer r.term();
     while (true) {
-        const line = r.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
-            error.EndOfStream, error.ReadFailed => break,
-            error.StreamTooLong => {
-                r.interface.toss(r.interface.bufferedLen());
-                continue;
-            },
+        const line = (r.bio.rdline('\n') catch break) orelse {
+            if (r.bio.line_len == 0) break;
+            r.bio.flush();
+            continue;
         };
         var stamp: [128]u8 = undefined;
         var d = Io.Writer.fixed(&stamp);
         try @import("calendar.zig").writeDate(io, zone, Io.Timestamp.now(io, .real).toSeconds(), &d);
         // lib9 %s may expand each malformed byte to a three-byte Runeerror.
-        var bytes: [buffer.len * 3 + 22]u8 = undefined;
+        var bytes: [r.buffer.len * 3 + 22]u8 = undefined;
         const msg = try std.fmt.bufPrint(&bytes, "{s}: {f}\n", .{ stamp[0..19], utf.fmtString(line[0 .. line.len - 1]) });
         // An initial open failure behaves like a failed write. Reopen
         // once per complete record and ignore failure of the retry.
