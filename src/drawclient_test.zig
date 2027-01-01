@@ -105,6 +105,27 @@ test "libdraw initdraw selects explicit, environment and built-in fonts" {
     const server = env.get("P9_TEST_DEVDRAW") orelse return error.SkipZigTest;
     const unicode = "src/font/lucm/unicode.9.font";
     const missing = "src/font/no-such-font";
+    {
+        try env.put("font", missing);
+        var d: Display = undefined;
+        const base = try d.initDisplay(t.io, t.allocator, &.{server}, &env, .{ .size = "180x150", .title = "display-only" });
+        defer d.close();
+        try t.expect(d.default_font == null and d.fonts.first == null and d.window == null);
+        try t.expect(d.dpi > 0);
+        try t.expectEqual(0, base.id);
+        try t.expectEqual(draw.Rect(0, 0, 180, 150), base.r);
+        try t.expectEqual(2, d.image_id);
+        for ([_]bool{ true, false }, 1..) |white, id| {
+            const im = try d.constant(white);
+            try t.expectEqual(id, im.id);
+            try t.expectEqual(draw.GREY1, im.chan);
+            try t.expect(im.repl);
+        }
+        const window = try d.getWindow(.backup);
+        try t.expectEqual(3, window.id);
+        try t.expect(base == &d.base_image.?);
+        try t.expectEqual(base.r, window.r);
+    }
     const Case = struct { setting: ?[]const u8 = null, name: ?[]const u8 = null, height: i32 };
     for ([_]Case{
         .{ .height = 15 },

@@ -26,7 +26,8 @@ fonts: std.DoublyLinkedList = .{},
 subfont_cache: TextFont.LocalFont.SubfontCache,
 default_font: ?*TextFont = null,
 clicks: ?VisibleClicks = null,
-window: ?struct { base: Image, stack: Screen, image: Image } = null,
+base_image: ?Image = null,
+window: ?struct { stack: Screen, image: Image } = null,
 
 pub fn open(io: Io, a: Alloc, argv: []const Str, env: ?*const std.process.Environ.Map, size: Str, title: Str) !Display {
     return openClient(io, a, argv, env, size, title, false);
@@ -50,14 +51,23 @@ pub const Setup = struct {
     font: ?Str = null,
 };
 
+/// Initialize image zero and the two replicated constants without
+/// creating a window or selecting fonts. The display owns the returned
+/// image and preserves its address across getWindow calls.
+pub fn initDisplay(d: *Display, io: Io, a: Alloc, argv: []const Str, env: ?*const std.process.Environ.Map, setup: Setup) !*Image {
+    d.* = try openClient(io, a, argv, env, setup.size, setup.title, setup.trace);
+    errdefer d.close();
+    d.base_image = try d.screenImage();
+    _ = try d.constant(true);
+    _ = try d.constant(false);
+    return &d.base_image.?;
+}
+
 /// Initialize in place so the window and font retain a stable display
 /// address. The caller supplies uninitialized storage and closes it once.
 pub fn initDraw(d: *Display, io: Io, a: Alloc, argv: []const Str, env: *const std.process.Environ.Map, setup: Setup) !*Image {
-    d.* = try openClient(io, a, argv, env, setup.size, setup.title, setup.trace);
+    const base = try d.initDisplay(io, a, argv, env, setup);
     errdefer d.close();
-    const base = try d.screenImage();
-    _ = try d.constant(true);
-    _ = try d.constant(false);
     // geninitdraw registers an independent built-in face before the
     // selected font, even when both names are *default*. Both track DPI.
     const root = env.get("PLAN9");
@@ -65,7 +75,7 @@ pub fn initDraw(d: *Display, io: Io, a: Alloc, argv: []const Str, env: *const st
     // An explicitly provided name (even an empty one) overrides $font.
     const spec = setup.font orelse env.get("font") orelse "*default*";
     d.default_font = if (root) |dir| try d.openFontAt(dir, spec) else try d.openFont(spec);
-    const screen = try d.attachWindow(.none, base);
+    const screen = try d.attachWindow(.none, base.*);
     if (std.mem.startsWith(u8, env.get("visibleclicks") orelse "", "1"))
         d.clicks = try VisibleClicks.init(d, screen.chan, d.default_font.?);
     return screen;
@@ -864,6 +874,7 @@ pub const Image = struct {
     }
     pub fn free(im: Image) !void {
         try im.display.release('f', im.id, im.window);
+        if (im.id == 0) im.display.base_image = null;
     }
     // Consume complete compressed scanline blocks, leaving any following
     // image in the caller's buffer. The server decodes each Y payload.
@@ -1657,7 +1668,9 @@ fn attachWindow(d: *Display, refresh: Refresh, initial: ?Image) !*Image {
     d.window = null;
     // As in libdraw, release image zero before J, but keep the old
     // window alive until its replacement screen has been allocated.
-    if (old) |w| try w.base.free();
+    if (initial == null) {
+        if (d.base_image) |base| try base.free();
+    }
     var release_stack = old != null;
     var release_window = old != null;
     errdefer {
@@ -1683,7 +1696,8 @@ fn attachWindow(d: *Display, refresh: Refresh, initial: ?Image) !*Image {
         try im.genDraw(im.r, white, draw.ZP, null, draw.ZP, .SoverD);
         try d.flush();
     }
-    d.window = .{ .base = base, .stack = stack, .image = im };
+    d.base_image = base;
+    d.window = .{ .stack = stack, .image = im };
     if (initial != null) return &d.window.?.image;
     var node = d.fonts.first;
     while (node) |n| : (node = n.next) {

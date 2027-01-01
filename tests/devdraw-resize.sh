@@ -1528,6 +1528,24 @@ void main(int argc, char **argv) {
   int i, resized;
   ARGBEGIN{}ARGEND
   winsize = "180x150";
+  if(argc>0 && !strcmp(argv[0],"display")){
+    display=_initdisplay(nil,"display-only");
+    if(!display || display->screenimage || display->defaultfont || display->firstfont ||
+       display->windows || display->imageid!=2 || display->dpi<=0)
+      sysfatal("display-only startup: %r");
+    Image *base=display->image;
+    if(!base || base->id || !eqrect(base->r,Rect(0,0,180,150)) ||
+       display->white->id!=1 || display->black->id!=2 ||
+       display->white->chan!=GREY1 || display->black->chan!=GREY1 ||
+       !display->white->repl || !display->black->repl ||
+       display->opaque!=display->white || display->transparent!=display->black)
+      sysfatal("display-only images");
+    display->screenimage=base;
+    if(getwindow(display,Refbackup)<0 || display->image!=base || screen->id!=3)
+      sysfatal("display-only attach: %r");
+    closedisplay(display);
+    exits(nil);
+  }
   if(argc>0){
     int height=atoi(argv[0]);
     if(initdraw(nil,argc>1 ? argv[1] : nil,"initdraw-check")<0){
@@ -1756,6 +1774,7 @@ cmp "$tmp/ref.pixels.scaled" "$tmp/port.pixels.scaled"
 zig test src/drawclient_test.zig -lc --test-filter 'libdraw named attachment' --test-filter 'libdraw initdraw' --test-no-exec -femit-bin="$tmp/layers"
 for drawserver in "$PLAN9/bin/devdraw" "$bin/devdraw"; do
     export PLAN9_DISPLAY=x11 DEVDRAW="$drawserver"
+    font=src/font/no-such-font timeout 5s "$tmp/client" display
     timeout 5s "$tmp/client" 15
     font=src/font/lucm/unicode.9.font timeout 5s "$tmp/client" 17
     font=src/font/no-such-font timeout 5s "$tmp/client" 15 '*default*'
