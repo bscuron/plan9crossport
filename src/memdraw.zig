@@ -846,18 +846,18 @@ fn greyScanlineChannel(channel: u32) u32 {
 // readcmap fetches whole bytes at the component offsets, even when
 // the fields share a byte. Source and destination follow the same rule.
 const IndexedAlpha = struct {
-    map: u5 = 0,
-    alpha: u5 = 0,
+    map: u8 = 0,
+    alpha: u8 = 0,
 
     fn init(depth: u8, chan: u32) ?IndexedAlpha {
-        if (depth != 16 or !hasChannel(chan, 5) or !alphaChannel(chan)) return null;
+        if (depth < 16 or !hasChannel(chan, 5) or !alphaChannel(chan)) return null;
         var fields: IndexedAlpha = .{};
         var desc = chan;
-        var shift: u5 = 0;
+        var shift: u8 = 0;
         while (desc != 0) : (desc >>= 8) {
             switch ((desc >> 4) & 15) {
-                4 => fields.alpha = shift & 8,
-                5 => fields.map = shift & 8,
+                4 => fields.alpha = shift / 8,
+                5 => fields.map = shift / 8,
                 else => {},
             }
             shift += @intCast(desc & 15);
@@ -865,8 +865,12 @@ const IndexedAlpha = struct {
         return fields;
     }
 
-    fn rgba(fields: IndexedAlpha, pixel: u32) u32 {
-        return (draw.cmap2rgb(@truncate(pixel >> fields.map)) << 8) | ((pixel >> fields.alpha) & 255);
+    fn rgba(fields: IndexedAlpha, bytes: []const u8, start: usize) u32 {
+        // Keep each component in this row even when a repeated odd
+        // width or a high component offset would cross its end in C.
+        const map = bytes[(start + fields.map) % bytes.len];
+        const alpha = bytes[(start + fields.alpha) % bytes.len];
+        return (draw.cmap2rgb(map) << 8) | alpha;
     }
 };
 
@@ -874,24 +878,28 @@ fn wideMap(chan: u32, depth: u8) bool {
     return depth > 8 and hasChannel(chan, 5) and !alphaChannel(chan);
 }
 
-// Without alpha, readcmap starts at the clipped pixel's address but
-// advances by one byte per sample, including padding. genconv repeats
+// readcmap advances by two bytes per sample with alpha, one byte
+// otherwise, regardless of the pixel's actual width. genconv repeats
 // the first image-width samples for boolean copies.
 const PaletteRow = struct {
     start: ?usize = null,
     count: usize = 0,
 
-    fn next(row: *PaletteRow, im: Image, at: P, boolean: bool) u32 {
+    fn next(row: *PaletteRow, im: Image, at: P, boolean: bool, fields: ?IndexedAlpha) u32 {
         if (row.start == null) row.start = im.bit(at) / 8;
         const first = row.start.?;
         const base = first - first % im.stride;
         // readcmap wraps at byteaddr(r.max.x), even if the backing
         // image has wider scanlines than this view.
         const width = @as(usize, @intCast(draw.Dx(im.r))) * (im.depth / 8);
-        const index = base + (first - base + row.count) % width;
+        const index = first - base + row.count;
+        if (fields) |f| {
+            row.count += 2;
+            return f.rgba(im.data[base..][0..width], index);
+        }
         row.count += 1;
         if (boolean and row.count == draw.Dx(im.r)) row.count = 0;
-        return decode(draw.CMAP8, im.data[index]);
+        return decode(draw.CMAP8, im.data[base + index % width]);
     }
 };
 
@@ -1059,7 +1067,7 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
     const dst_chan = if (solid) dst.chan else if (packed_color or indexed) scanlineChannel(dst) else grey_chan;
     const dst_map = if (!solid) IndexedAlpha.init(dst.depth, dst_chan) else null;
     const palette_dst = !solid and wideMap(dst_chan, dst.depth);
-    const palette_grey = palette_dst and hasChannel(dst_chan, 3);
+    const palette_grey = (palette_dst or dst_map != null) and hasChannel(dst_chan, 3);
     const write_chan = if (palette_grey)
         greyScanlineChannel(ignoreMap(dst.chan, false))
     else if (indexed and !solid and !packed_color)
@@ -1070,7 +1078,7 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
     const packed_tile = if (src.depth < 8 and solid) source_tile else null;
     const read_chan = if (solid) src.chan else scanlineChannel(src);
     const src_map = if (!solid) IndexedAlpha.init(src.depth, read_chan) else null;
-    const palette_source = !solid and wideMap(read_chan, src.depth);
+    const palette_source = !solid and (wideMap(read_chan, src.depth) or src_map != null);
     const mask_chan = if (stencil) |m| scanlineChannel(m) else 0;
     const palette_mask = if (stencil) |m| wideMap(mask_chan, m.depth) else false;
     const raw_copy = same_format and (boolean_copy or (full_mask and (op == .S or op == .SoverD)));
@@ -1101,15 +1109,14 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
     // readbyte also uses a finite alpha mask directly when the source
     // does not share the destination storage.
     const live_mask = mask_alias and (aligned or (!source_alias and !mask.?.repl and use_alpha and byteChannels(mask.?.chan)));
-    // For mixed palette destinations, readcmap takes one contiguous
-    // byte per pixel starting at the first clipped pixel. Preserve the
-    // indices before writebyte overwrites them with wider pixels.
-    const indices = if (palette_dst and !raw_copy and !boolean_copy and !zero_tile and
-        (palette_grey or hasChannel(dst_chan, 0) or hasChannel(dst_chan, 1) or hasChannel(dst_chan, 2)))
-    blk: {
+    // Preserve the packed indices before writebyte overwrites them
+    // with wider pixels. Two-byte indexed alpha already reads in place.
+    const mixed = palette_dst and (palette_grey or hasChannel(dst_chan, 0) or hasChannel(dst_chan, 1) or hasChannel(dst_chan, 2));
+    const indices = if ((mixed or (dst_map != null and dst.depth > 16)) and !raw_copy and !boolean_copy and !zero_tile) blk: {
         if (!clipInput(&r, src, wrappedSub(sp, rect.min))) return;
         if (stencil) |m| if (!clipInput(&r, m, wrappedSub(mp, rect.min))) return;
-        break :blk try dst.a.alloc(u8, @intCast(draw.Dx(r)));
+        const n: usize = @intCast(draw.Dx(r));
+        break :blk try dst.a.alloc(u8, if (dst_map != null) n * (dst.depth / 8) else n);
     } else null;
     defer if (indices) |bytes| dst.a.free(bytes);
     var iy = r.min.y;
@@ -1150,7 +1157,7 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
                     grey_byte = grey_alpha and !grey_byte;
                     break :blk sample;
                 }
-                const v = if (palette_mask) mask_palette.next(input, at, false) else decode(mask_chan, input.pixel(at));
+                const v = if (palette_mask) mask_palette.next(input, at, false, null) else decode(mask_chan, input.pixel(at));
                 break :blk @truncate(if (use_alpha) v else encode(draw.GREY8, v));
             } else 255;
             // C buffers the current row before composing. Keep the
@@ -1158,7 +1165,7 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
             // when a replicated source wraps onto another row.
             const row = if (source_alias and src.repl and rowWasWritten(source, dst, r, y, source_point, reverse)) source else src;
             // Advance the palette cursor even under a zero mask sample.
-            const palette_color = if (palette_source and !raw_copy) palette.next(row, source_point, boolean_copy) else null;
+            const palette_color = if (palette_source and !raw_copy) palette.next(row, source_point, boolean_copy, src_map) else null;
             if (zero_tile or ((boolean_copy or solid_masked) and coverage == 0)) continue;
             if (raw_copy) {
                 const live = live_copy and storageRow(dst, source, source_point) == y;
@@ -1167,7 +1174,6 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
             }
             const s = palette_color orelse blk: {
                 const bits = packed_tile orelse row.pixel(source_point);
-                if (src_map) |fields| break :blk fields.rgba(bits);
                 const color = decode(read_chan, bits);
                 if (missing == 0) break :blk color;
                 const fill = if (solid) 0xaaaaaaaa else (bits & 255) * 0x01010101;
@@ -1176,11 +1182,14 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
             // readbyte converts color to grey before multiplying by
             // coverage. Converting after the blend changes rounding.
             const input = if (convert_grey) (encode(draw.GREY8, s) * 0x01010100) | (s & 255) else s;
-            const pixel = dst.pixel(p);
-            const background = if (indices) |bytes| blk: {
-                const mapped = decode(draw.CMAP8, bytes[@intCast(x - r.min.x)]);
-                break :blk if (palette_grey) decode(draw.GREY8, encode(draw.GREY8, mapped)) else mapped;
-            } else if (dst_map) |fields| fields.rgba(pixel) else decode(dst_chan, pixel);
+            const i: usize = @intCast(x - r.min.x);
+            const mapped = if (dst_map) |fields|
+                if (indices) |bytes| fields.rgba(bytes, 2 * i) else fields.rgba(dst.data, dst.bit(p) / 8)
+            else if (indices) |bytes|
+                decode(draw.CMAP8, bytes[i])
+            else
+                decode(dst_chan, dst.pixel(p));
+            const background = if (palette_grey) (encode(draw.GREY8, mapped) * 0x01010100) | (mapped & 255) else mapped;
             const color = compositeLayout(input, background, coverage, op, layout);
             dst.put(p, encode(write_chan, color));
         }
@@ -3226,6 +3235,65 @@ test "mixed palette destinations read indices before writing expanded channels" 
                 try memimagedraw(dst, r, src, draw.Pt(-3, 1), mask, draw.Pt(2, -1), @fromBackingInt(@intCast(op)));
                 crc.update(dst.data);
             }
+        }
+        try std.testing.expectEqual(case[1], crc.final());
+    }
+}
+
+test "indexed alpha scanlines advance in byte pairs for wider pixels" {
+    const a = std.testing.allocator;
+    const r = draw.Rect(0, 0, 32, 4);
+    var grey = try Image.init(a, r, draw.GREY8);
+    defer grey.deinit();
+    var rgb = try Image.init(a, r, draw.RGB16);
+    defer rgb.deinit();
+    // C unloadmemimage CRCs for clipped palette-to-color, palette-to-grey,
+    // and masked and unmasked color-to-palette draws.
+    const cases = [_]struct { []const u8, u32 }{
+        .{ "m8a8x8", 0x4087a24 },    .{ "a8m8x8", 0xbba9e615 },
+        .{ "x8m8a8", 0xc64127f1 },   .{ "k8m8a8", 0x825449f0 },
+        .{ "m8k8a8", 0xe4f9f7d },    .{ "r8a8m8", 0xc329a799 },
+        .{ "m8a8g8", 0x84bc6853 },   .{ "m8a8r8g8", 0x9099dc54 },
+        .{ "r8m8a8b8", 0xccf9eb72 }, .{ "a8m8k8x8", 0xfbf50e4 },
+        .{ "m8a4k4", 0x869cc61e },   .{ "k4a4m8", 0xacc82ea3 },
+    };
+    for (cases) |case| {
+        var pal = try Image.init(a, r, draw.strtochan(case[0]));
+        defer pal.deinit();
+        var crc = std.hash.Crc32.init();
+        for ([_]Image{ rgb, grey, pal, pal }, 0..) |dst, mode| {
+            const src = if (mode >= 2) rgb else pal;
+            for (0..12) |op| {
+                grey.fill(0xbbbbbbff);
+                for (src.data, 0..) |*b, i| b.* = @intCast((11 + i * 59) % 128);
+                for (dst.data, 0..) |*b, i| b.* = @intCast((13 + i * 45) % 128);
+                try memimagedraw(dst, draw.Rect(1, 0, 30, 4), src, draw.Pt(2, 1), if (mode % 2 == 0) grey else null, draw.Pt(2, -1), @fromBackingInt(@intCast(op)));
+                crc.update(dst.data);
+            }
+        }
+        try std.testing.expectEqual(case[1], crc.final());
+    }
+}
+
+test "repeated indexed alpha reads wrap after the final byte pair" {
+    const a = std.testing.allocator;
+    var dst = try Image.init(a, draw.Rect(0, 0, 32, 4), draw.RGB16);
+    defer dst.deinit();
+    // Even row lengths and low field offsets keep C's reads in bounds.
+    const cases = [_]struct { []const u8, u32 }{
+        .{ "x8m8a8", 0x0fe2c092 }, .{ "x8x8a8m8", 0x54c65753 },
+    };
+    for (cases) |case| {
+        var src = try Image.init(a, draw.Rect(0, 0, 6, 2), draw.strtochan(case[0]));
+        defer src.deinit();
+        src.repl = true;
+        src.clipr = draw.Rect(-100, -100, 100, 100);
+        for (src.data, 0..) |*b, i| b.* = @intCast((11 + i * 59) % 128);
+        var crc = std.hash.Crc32.init();
+        for (0..12) |op| {
+            for (dst.data, 0..) |*b, i| b.* = @intCast((13 + i * 45) % 128);
+            try memimagedraw(dst, draw.Rect(1, 0, 30, 4), src, draw.Pt(2, 1), null, draw.ZP, @fromBackingInt(@intCast(op)));
+            crc.update(dst.data);
         }
         try std.testing.expectEqual(case[1], crc.final());
     }
