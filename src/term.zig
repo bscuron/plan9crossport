@@ -103,8 +103,7 @@ const Text = struct {
     fn rune(t: *Text, i: usize) u21 {
         return if (i < t.output.items.len) t.output.items[i] else t.input.items[i - t.output.items.len];
     }
-    fn label(t: *Text) !void {
-        const msg = t.osc.items;
+    fn label(t: *Text, msg: Str) !void {
         if (msg.len == 0 or msg[0] != ';' or msg.len > 4096) return;
         const title = msg[1..];
         if (std.mem.eql(u8, title, "*9term-hold+")) {
@@ -227,19 +226,22 @@ const Text = struct {
     fn receive(t: *Text, data: Str) !void {
         if (data.len != 0) t.keep_thumb = false;
         const boundary = t.output.items.len;
-        for (data) |byte| {
-            // Unix 9term removes only the Plan 9 title and hold messages.
-            // Preserve ordinary escape bytes, even when a read splits the
-            // prefix. ConPTY uses CSI sequences to position console text.
-            if (!t.conpty and ((t.escape == .esc and byte != ']') or
-                (t.escape == .osc and t.osc.items.len == 0 and byte != ';')))
-            {
-                if (t.cr) t.rewindLine();
-                t.cr = false;
-                try t.output.append(t.a, 27);
-                if (t.escape == .osc) try t.output.append(t.a, ']');
-                t.escape = .none;
+        // 9term.c label scans backwards within one PTY read, removing
+        // only the last message. Incomplete prefixes stay in the text.
+        var skip_start = data.len;
+        var skip_end = data.len;
+        if (!t.conpty) {
+            if (std.mem.lastIndexOfScalar(u8, data, 7)) |bell| {
+                if (std.mem.lastIndexOf(u8, data[0..bell], "\x1b];")) |start| {
+                    try t.label(data[start + 2 .. bell]);
+                    skip_start = start;
+                    skip_end = bell + 1;
+                }
             }
+        }
+        for (data, 0..) |byte, index| {
+            if (index >= skip_start and index < skip_end) continue;
+            // ConPTY escape sequences can span multiple reads.
             switch (t.escape) {
                 .esc => {
                     if (byte == ']') t.osc.clearRetainingCapacity();
@@ -268,19 +270,19 @@ const Text = struct {
                 },
                 .osc => {
                     if (byte == 7) {
-                        try t.label();
+                        try t.label(t.osc.items);
                         t.escape = .none;
                     } else if (byte == 27) t.escape = .osc_end else if (t.osc.items.len <= 4096) try t.osc.append(t.a, byte);
                     continue;
                 },
                 .osc_end => {
-                    if (byte == 92) try t.label();
+                    if (byte == 92) try t.label(t.osc.items);
                     t.escape = if (byte == '\\') .none else .osc;
                     continue;
                 },
                 .none => {},
             }
-            if (byte == 27) {
+            if (t.conpty and byte == 27) {
                 t.escape = .esc;
                 continue;
             }
@@ -1439,6 +1441,21 @@ test "9term Unix transcript keeps literal controls except title and hold" {
     try std.testing.expectEqualStrings("work", t.title.items);
 }
 
+test "9term Unix title recognition is confined to the last message in each read" {
+    const a = std.testing.allocator;
+    var t = Text{ .a = a, .conpty = false };
+    defer t.deinit();
+    try t.receive("A\x1b];split");
+    try t.receive("label\x07B");
+    try t.receive("C\x1b];one\x07D\x1b];two\x07E");
+    try t.receive("F\x1b];incomplete");
+    try t.receive("G");
+    const encoded = try t.encode(0, t.len());
+    defer a.free(encoded);
+    try std.testing.expectEqualStrings("A\x1b];splitlabel\x07BC\x1b];one\x07DEF\x1b];incompleteG", encoded);
+    try std.testing.expectEqualStrings("two", t.title.items);
+}
+
 test "9term Unix carriage returns at and within write boundaries" {
     const a = std.testing.allocator;
     var t = Text{ .a = a, .conpty = false };
@@ -1510,7 +1527,7 @@ test "9term OSC directories and hold, completion and nested double clicks" {
     defer tmp.cleanup();
     try tmp.dir.createDir(t.io, "work", .default_dir);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "work/hello", .data = "" });
-    var text = Text{ .a = t.allocator };
+    var text = Text{ .a = t.allocator, .conpty = true };
     defer text.deinit();
     try text.receive("ab {cd {ef} gh}\nabc\n\x1b];wor");
     try text.receive("k/-host\x07\x1b];*9term-hold+\x07");
