@@ -82,9 +82,8 @@ fn columnSpan(tok: Token) u32 {
 
 // A bare flag is 1. With an explicit value libhtml uses decimal conversion.
 fn flag(tok: Token, key: Str) i64 {
-    const value = tok.attribute(key) orelse return 0;
-    if (value.len == 0) return 1;
-    return signedDecimal(value);
+    const entry = tok.attributeEntry(key) orelse return 0;
+    return signedDecimal(entry.string() orelse return 1);
 }
 
 // utils.c _Strtol accumulates a signed long and checks each step for
@@ -545,8 +544,7 @@ const ListType = enum {
 };
 
 fn signedNumber(tok: Token, key: Str, default: i32) i32 {
-    const value = tok.attribute(key) orelse return default;
-    return if (value.len == 0) default else signedDecimal(value);
+    return signedDecimal(tok.value(key) orelse return default);
 }
 
 // The formatter and structured parser both follow build.c's unusual
@@ -656,10 +654,10 @@ const Builder = struct {
         const fields = .{ "id", "class", "style", "title" };
         var seen: [fields.len]bool = @splat(false);
         attributes: while (attrs.next()) |entry| {
-            const raw = if (consumed) "" else entry.value;
+            const raw = if (consumed) null else entry.string();
             if (SEvent.lookup(entry.key)) |kind| {
                 const e = try b.a.create(SEvent);
-                e.* = .{ .type = kind, .script = if (raw.len == 0) null else raw };
+                e.* = .{ .type = kind, .script = raw };
                 tail.* = e;
                 tail = &e.next;
                 continue;
@@ -668,7 +666,7 @@ const Builder = struct {
             // occurrence even when its value is empty.
             inline for (fields, 0..) |key, i| {
                 if (std.ascii.eqlIgnoreCase(key, entry.key)) {
-                    if (!seen[i] and raw.len != 0) @field(gen, key) = raw;
+                    if (!seen[i]) @field(gen, key) = raw;
                     seen[i] = true;
                     continue :attributes;
                 }
@@ -682,6 +680,7 @@ const Builder = struct {
 
     fn tagged(b: *Builder, tok: Token, data: Item.Data) !*Item {
         const item = try b.add(data);
+        if (b.skipping) return item;
         // ISINDEX first transfers attribute values to its prompt, then
         // builds the synthetic control from the same, now empty, attributes.
         item.genattr = try b.metadata(tok, tok.is("isindex"));
@@ -959,6 +958,7 @@ const Builder = struct {
 
     fn url(b: *Builder, tok: Token, key: Str) !?Str {
         const value = tok.value(key) orelse return null;
+        if (value.len == 0) return null; // removeallwhite duplicates via _Strdup
         if (std.mem.findAny(u8, value, white) == null) return value;
         const buf = try b.a.alloc(u8, value.len);
         var n: usize = 0;
@@ -1111,7 +1111,7 @@ const Builder = struct {
             scan.* = ahead;
         }
         if (result.items.len == 0) return null;
-        const trimmed = std.mem.trim(u8, result.items, white);
+        const trimmed = std.mem.trim(u8, result.items, " \t\n\r");
         return if (trimmed.len == 0) result.items else trimmed;
     }
 
@@ -1224,7 +1224,7 @@ const Builder = struct {
         defer b.anchor = old;
         var map: ?*Map = null;
         if (tok.value("usemap")) |value| {
-            if (value[0] == '#') {
+            if (std.mem.startsWith(u8, value, "#")) {
                 map = try b.getMap(value[1..]);
                 if (old == 0) try b.link(null, null, b.doc.target);
             }
@@ -1640,7 +1640,7 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             if (open) {
                 var sz = b.sizes.top() orelse 2;
                 if (tok.value("size")) |input| {
-                    sz = switch (input[0]) {
+                    sz = switch (if (input.len == 0) 0 else input[0]) {
                         '+' => 2 +% b.size_adjust +% signedDecimal(input[1..]),
                         '-' => 2 +% b.size_adjust -% signedDecimal(input[1..]),
                         else => signedDecimal(input) -% 1,
