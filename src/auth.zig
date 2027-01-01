@@ -6,14 +6,68 @@ const utf = @import("utf.zig");
 const Str = []const u8;
 
 pub const Attr = struct {
-    kind: enum { nameval, query, default } = .nameval,
+    pub const Kind = enum { nameval, query, default };
+    kind: Kind = .nameval,
     name: ?Str,
     val: Str = "",
 };
 
+fn clone(arena: std.mem.Allocator, attr: Attr) !Attr {
+    return .{
+        .kind = attr.kind,
+        .name = if (attr.name) |name| try arena.dupe(u8, std.mem.sliceTo(name, 0)) else null,
+        .val = try arena.dupe(u8, std.mem.sliceTo(attr.val, 0)),
+    };
+}
+
+/// Prepend one attribute, duplicating its name and value. The tail's
+/// strings remain in their original arena, just as for a linked list.
+pub fn mkattr(arena: std.mem.Allocator, kind: Attr.Kind, name: Str, val: Str, next: []const Attr) ![]Attr {
+    const attrs = try arena.alloc(Attr, next.len + 1);
+    attrs[0] = try clone(arena, .{ .kind = kind, .name = name, .val = val });
+    @memcpy(attrs[1..], next);
+    return attrs;
+}
+
+/// Copy the full list and all its strings into an independent arena.
+pub fn copyattr(arena: std.mem.Allocator, attrs: []const Attr) ![]Attr {
+    const copy = try arena.alloc(Attr, attrs.len);
+    for (copy, attrs) |*dst, src| dst.* = try clone(arena, src);
+    return copy;
+}
+
+fn named(attr: Attr, name: Str) bool {
+    const key = attr.name orelse return false;
+    return std.mem.eql(u8, std.mem.sliceTo(key, 0), std.mem.sliceTo(name, 0));
+}
+
+/// Remove every matching attribute in place, including unanswered queries.
+/// Discarded strings are released with the caller's arena.
+pub fn delattr(attrs: []Attr, name: Str) []Attr {
+    var kept: usize = 0;
+    for (attrs) |attr| {
+        if (named(attr, name)) continue;
+        attrs[kept] = attr;
+        kept += 1;
+    }
+    return attrs[0..kept];
+}
+
+pub fn findattr(attrs: []const Attr, name: Str) ?*const Attr {
+    for (attrs) |*attr| {
+        if (attr.kind != .query and named(attr.*, name)) return attr;
+    }
+    return null;
+}
+
+pub fn strfindattr(attrs: []const Attr, name: Str) ?Str {
+    const attr = findattr(attrs, name) orelse return null;
+    return std.mem.sliceTo(attr.val, 0);
+}
+
 /// The result and its decoded strings live in the caller's arena.
 /// Tokenization precedes splitting, so the first '=' wins even in quotes.
-pub fn parseattr(arena: std.mem.Allocator, text: ?Str) ![]const Attr {
+pub fn parseattr(arena: std.mem.Allocator, text: ?Str) ![]Attr {
     const input = std.mem.sliceTo(text orelse return &.{}, 0);
     const copy = try arena.dupe(u8, input);
     var tokens: [256]Str = undefined;
@@ -32,12 +86,8 @@ pub fn parseattr(arena: std.mem.Allocator, text: ?Str) ![]const Attr {
     // Discard only answered queries. Keep repeated values and repeated
     // unanswered questions in their original order.
     var kept: usize = 0;
-    next: for (attrs) |attr| {
-        if (attr.kind == .query) {
-            for (attrs) |other| {
-                if (other.kind != .query and std.mem.eql(u8, other.name.?, attr.name.?)) continue :next;
-            }
-        }
+    for (attrs) |attr| {
+        if (attr.kind == .query and findattr(attrs, attr.name.?) != null) continue;
         attrs[kept] = attr;
         kept += 1;
     }
@@ -62,6 +112,11 @@ pub fn attrfmt(out: *std.Io.Writer, field: utf.StringFormat, attrs: []const Attr
     try field.fmtstrcpy(out, buf[@min(used, 1)..used]);
 }
 
+pub const _mkattr = mkattr;
+pub const _copyattr = copyattr;
+pub const _delattr = delattr;
+pub const _findattr = findattr;
+pub const _strfindattr = strfindattr;
 pub const _parseattr = parseattr;
 pub const _attrfmt = attrfmt;
 
@@ -127,4 +182,53 @@ test "attribute token and formatted output limits" {
     try t.expectEqual(8190, out.end);
     try t.expectEqualStrings("x='y ", buf[0..5]);
     try t.expectEqual('\'', buf[out.end - 1]);
+}
+
+test "attribute construction and copy retain independent names and values" {
+    const t = std.testing;
+    var destination = std.heap.ArenaAllocator.init(t.allocator);
+    defer destination.deinit();
+    const copy = blk: {
+        var source = std.heap.ArenaAllocator.init(t.allocator);
+        defer source.deinit();
+        const a = source.allocator();
+        var name = "shade".*;
+        var val = "ocean".*;
+        var attrs = try parseattr(a, "shade=red size? label=first label=second Size=2 empty=");
+        attrs = try mkattr(a, .default, &name, &val, attrs);
+        attrs = try mkattr(a, .query, &name, "", attrs);
+        name[0] = 'X';
+        val[0] = 'Y';
+        try t.expectEqualStrings("ocean", strfindattr(attrs, "shade").?);
+        const result = try copyattr(destination.allocator(), attrs);
+        for (attrs, result) |original, item| {
+            try t.expect(original.name.?.ptr != item.name.?.ptr);
+            if (item.val.len != 0) try t.expect(original.val.ptr != item.val.ptr);
+        }
+        break :blk result;
+    };
+
+    try t.expect(findattr(copy, "shade") == &copy[1]);
+    try t.expectEqual(.default, copy[1].kind);
+    try t.expectEqualStrings("ocean", strfindattr(copy, "shade").?);
+    try t.expectEqualStrings("first", strfindattr(copy, "label").?);
+    try t.expectEqualStrings("", strfindattr(copy, "empty").?);
+    try t.expect(strfindattr(copy, "size") == null);
+    try t.expectEqualStrings("2", strfindattr(copy, "Size").?);
+
+    var attrs = delattr(copy, "shade");
+    var buf: [128]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buf);
+    try attrfmt(&out, .{}, attrs);
+    try t.expectEqualStrings("size? label=first label=second Size=2 empty=''", out.buffered());
+    attrs = delattr(attrs, "label");
+    attrs = delattr(attrs, "size");
+    attrs = delattr(attrs, "missing");
+    out.end = 0;
+    try attrfmt(&out, .{}, attrs);
+    try t.expectEqualStrings("Size=2 empty=''", out.buffered());
+    attrs = delattr(attrs, "Size");
+    attrs = delattr(attrs, "empty");
+    try t.expectEqual(0, attrs.len);
+    try t.expect(findattr(attrs, "size") == null);
 }
