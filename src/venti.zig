@@ -474,10 +474,18 @@ pub const Version = enum { v02, v04 };
 pub fn negotiate(in: *Io.Reader, out: *Io.Writer) !Version {
     try out.writeAll("venti-04:02-libventi\n");
     try out.flush();
-    const line = try in.takeDelimiterInclusive('\n');
-    if (line.len > 1024 or !mem.startsWith(u8, line, "venti-")) return error.InvalidVersion;
-    const end = mem.indexOfScalar(u8, line[6..], '-') orelse return error.InvalidVersion;
-    var versions = mem.splitScalar(u8, line[6..][0..end], ':');
+    // vtreadversion reserves room for both the newline and a trailing NUL.
+    const prefix = "venti-";
+    var line: [1024]u8 = undefined;
+    var n: usize = 0;
+    while (n < line.len - 1) : (n += 1) {
+        const c = try in.takeByte();
+        if (c == '\n') break;
+        if (c < ' ' or c > 0x7f or (n < prefix.len and prefix[n] != c)) return error.InvalidVersion;
+        line[n] = c;
+    } else return error.InvalidVersion;
+    if (n < prefix.len) return error.InvalidVersion;
+    var versions = mem.tokenizeAny(u8, line[prefix.len..n], ":-");
     while (versions.next()) |v| {
         if (mem.eql(u8, v, "04")) return .v04;
         if (mem.eql(u8, v, "02")) return .v02;
@@ -490,6 +498,72 @@ pub fn putLength(out: *Io.Writer, version: Version, n: usize) !void {
 }
 pub fn getLength(in: *Io.Reader, version: Version) !u32 {
     return if (version == .v02) try in.takeInt(u16, .big) else try in.takeInt(u32, .big);
+}
+
+/// Synchronous packet transport. The streams belong to the caller and must
+/// outlive this connection. Keep the peer's identifier after clearing Thello.
+pub const VtConn = struct {
+    in: *Io.Reader,
+    out: *Io.Writer,
+    state: enum { alloc, connected, closed } = .alloc,
+    version: Version = .v04,
+    uid: [1024]u8 = undefined,
+    uid_len: usize = 0,
+    debug: bool = false,
+};
+
+pub fn vtconn(in: *Io.Reader, out: *Io.Writer) VtConn {
+    return .{ .in = in, .out = out };
+}
+
+pub fn vtversion(z: *VtConn) !void {
+    if (z.state != .alloc) return error.BadSessionState;
+    errdefer z.state = .closed;
+    z.version = try negotiate(z.in, z.out);
+    z.state = .connected;
+}
+
+/// Send exactly one packet, consuming its fragments even on failure.
+pub fn vtsend(z: *VtConn, p: *Packet) !void {
+    defer p.trim(0, 0) catch unreachable;
+    if (z.state != .connected) return error.NotConnected;
+    errdefer z.state = .closed;
+    try putLength(z.out, z.version, p.len);
+    try p.writeTo(z.out);
+    try z.out.flush();
+}
+
+/// Receive a single frame, limiting the amount allocated before reading data.
+pub fn vtrecv(z: *VtConn, a: Alloc, max_packet: usize) !Packet {
+    if (z.state != .connected) return error.NotConnected;
+    errdefer z.state = .closed;
+    var remaining = try getLength(z.in, z.version);
+    if (remaining > max_packet or remaining > std.math.maxInt(c_int)) return error.PacketTooLarge;
+    var p = Packet.init(a);
+    errdefer p.deinit();
+    while (remaining > 0) {
+        const n = @min(remaining, 9 * 1024);
+        try z.in.readSliceAll(try p.trailer(n));
+        remaining -= n;
+    }
+    return p;
+}
+
+pub fn vtsrvhello(z: *VtConn, a: Alloc) !void {
+    // Header, two counted strings, strength and two byte-counted lists.
+    var wire = try vtrecv(z, a, 2 + 2 * (2 + 1024) + 1 + 2 * (1 + 255));
+    defer wire.deinit();
+    const n = wire.len;
+    var call = try vtfcallunpack(&wire);
+    defer vtfcallclear(&call);
+    if (z.debug) std.debug.print("venti: request {d} tag {d}, {d} bytes\n", .{ @backingInt(call.msgtype), call.tag, n - 2 });
+    if (call.msgtype != .Thello or call.tag != 0) return error.InvalidHello;
+    if (!mem.eql(u8, call.version.?, if (z.version == .v02) "02" else "04")) return error.InvalidVersion;
+    z.uid_len = call.uid.?.len;
+    @memcpy(z.uid[0..z.uid_len], call.uid.?);
+    var reply = try vtfcallpack(a, &.{ .msgtype = .Rhello, .sid = "anonymous" });
+    defer reply.deinit();
+    try vtsend(z, &reply);
 }
 
 /// One outstanding request per connection. Reads fill a caller-supplied
@@ -1173,4 +1247,47 @@ test "Venti RPC bad lengths leave unconsumed bytes in place" {
     try t.expectEqual(4, p.len);
     try t.expectError(error.NullString, vtfcallpack(t.allocator, &.{ .msgtype = .Rerror }));
     try t.expectError(error.UnknownPacketType, vtfcallpack(t.allocator, &.{ .msgtype = .Rgoodbye }));
+}
+
+test "Venti transport negotiates once, retains the hello UID and closes on a bad frame" {
+    const t = std.testing;
+    var in = Io.Reader.fixed("venti-02\n" ++
+        "\x00\x0f\x04\x00\x00\x0202\x00\x04user\x01\x00\x00" ++
+        "\x00\x03abc\x00\x05short");
+    var bytes: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&bytes);
+    var conn = vtconn(&in, &out);
+    try t.expectError(error.NotConnected, vtrecv(&conn, t.allocator, 8));
+    try vtversion(&conn);
+    try t.expectError(error.BadSessionState, vtversion(&conn));
+    try vtsrvhello(&conn, t.allocator);
+    try t.expectEqualStrings("user", conn.uid[0..conn.uid_len]);
+    var data = try vtrecv(&conn, t.allocator, 3);
+    defer data.deinit();
+    try vtsend(&conn, &data);
+    try t.expectEqual(0, data.len);
+    try t.expectEqualStrings("venti-04:02-libventi\n\x00\x0f\x05\x00\x00\x09anonymous\x00\x00\x00\x03abc", out.buffered());
+    try t.expectError(error.PacketTooLarge, vtrecv(&conn, t.allocator, 4));
+    try data.append("discard");
+    try t.expectError(error.NotConnected, vtsend(&conn, &data));
+    try t.expectEqual(0, data.len);
+}
+
+test "Venti transport discards oversize 02 sends and incomplete 04 receives" {
+    const t = std.testing;
+    var in = Io.Reader.fixed("venti-02-test\nventi-04-test\n\x00\x01\x00\x01short");
+    var bytes: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&bytes);
+    var conn = vtconn(&in, &out);
+    try vtversion(&conn);
+    var p = Packet.init(t.allocator);
+    defer p.deinit();
+    @memset(try p.trailer(65536), 1);
+    try t.expectError(error.PacketTooLarge, vtsend(&conn, &p));
+    try t.expectEqual(0, p.len);
+    try t.expect(conn.state == .closed);
+    conn = vtconn(&in, &out);
+    try vtversion(&conn);
+    try t.expectError(error.EndOfStream, vtrecv(&conn, t.allocator, 65537));
+    try t.expect(conn.state == .closed);
 }
