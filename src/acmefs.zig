@@ -4559,6 +4559,21 @@ const View = struct {
         }
         const end = v.ncol - 1;
         std.mem.copyForwards(u32, v.columns[column..end], v.columns[column + 1 .. v.ncol]);
+        // rows.c rowclose widens only the next column, or the previous
+        // one when removing the last. Include the freed divider, and
+        // freeze pixel widths before changing the number of columns.
+        if (end != 0 and draw.Dx(v.target.r) >= 50 * v.ncol) {
+            var widths = v.widths;
+            var left: i32 = 0;
+            for (0..v.ncol) |i| {
+                const right = if (i == end) v.target.r.max.x else v.pane(i + 1).min.x;
+                widths[i] = right - left - column_base;
+                left = right;
+            }
+            const neighbor = if (column == end) column - 1 else column + 1;
+            widths[neighbor] += widths[column] + column_base;
+            v.widths = widths;
+        }
         std.mem.copyForwards(i32, v.widths[column..end], v.widths[column + 1 .. v.ncol]);
         const headers = &h.headers;
         if (headers[column + 1].text) |*t| t.deinit(h.a);
@@ -13576,6 +13591,28 @@ test "Acme Delcol warns all dirty files, refuses clients, and disposes only the 
     try t.expectEqual(0, keep.column);
     try t.expectEqual(keep.id, v.focus);
     try t.expectEqual(1, v.ncol);
+}
+
+test "Acme Delcol leaves unrelated divider positions unchanged" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 2400, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    for ([_]i32{ 2016, 1440, 1440 }, 0..) |divider, column| {
+        v.ncol = 1;
+        v.addColumn();
+        v.addColumn();
+        try t.expectEqual(1440, v.pane(1).min.x);
+        try t.expectEqual(2016, v.pane(2).min.x);
+        try v.headerCommand(column + 1, "Delcol", null);
+        try t.expectEqual(2, v.ncol);
+        try t.expectEqual(divider, v.pane(1).min.x);
+        try t.expectEqual(divider - v.divider, v.pane(0).max.x);
+    }
 }
 
 test "Acme B2 Delcol in an empty column leaves neighboring files and their tags intact" {
