@@ -47,6 +47,7 @@ const HtmlTitle = struct {
         affiliation: ?Io.Writer.Allocating = null,
     };
     title: ?Io.Writer.Allocating = null,
+    abstract: ?Io.Writer.Allocating = null,
     authors: [9]Author = undefined, // AX calls A1 through A9.
     count: usize = 0,
     discard: Io.Writer.Allocating = undefined,
@@ -72,8 +73,25 @@ const HtmlTitle = struct {
         return &h.discard.writer;
     }
 
+    fn beginAbstract(h: *HtmlTitle, a: Allocator, args: Str) !*Io.Writer {
+        h.abstract = .init(a);
+        const out = &h.abstract.?.writer;
+        var rest = args;
+        const label = if (args.len == 0) "ABSTRACT" else argument(&rest);
+        // AB inherits the title's vertical spacing until the heading is
+        // complete. Only AU restores normal justification and point size.
+        if (h.title != null) {
+            try out.writeAll(".vs 14\n");
+            if (h.count == 0) try out.writeAll(".na\n");
+        }
+        if (h.count > 0) try out.writeAll(".nf\n");
+        if (!eq(label, "no") and !eq(label, "-")) try out.print(".ce 1\n.ft 2\n{s}\n.sp\n", .{label});
+        try out.writeAll(".ce 0\n.fi\n.ft 1\n.in 360u\n.ll 3960u\n.ps 10\n.vs 12\n.ti +5n\n");
+        return out;
+    }
+
     fn emit(h: *HtmlTitle, out: *Io.Writer) !void {
-        if (h.title == null and h.count == 0) return;
+        if (h.title == null and h.count == 0 and h.abstract == null) return;
         // Diversions use the spacing in force when captured, while the
         // blank lines around them use TX or AX's spacing on replay.
         try out.writeAll(".wh 0\n.ll 4320u\n.ce 1000\n");
@@ -96,10 +114,77 @@ const HtmlTitle = struct {
                 try out.writeAll(".vs 12\n\n");
             }
         }
-        try out.writeAll("\n");
+        if (h.abstract == null) try out.writeAll("\n");
         if (h.count == 1 and h.authors[0].affiliation == null) try out.writeAll(".sp 0.5\n");
-        if (h.title != null) try out.writeAll(".sp 2\n.sp\n");
+        if (h.title != null) try out.writeAll(".sp 2\n");
+        if (h.abstract) |*abstract| {
+            try out.writeAll(abstract.written());
+            try out.writeAll(".br\n.ad b\n.in 0\n.ll 4320u\n");
+            if (h.title != null and h.count == 0) try out.writeAll(".vs 15\n");
+            try out.writeAll("\n");
+        }
+        if (h.title != null) try out.writeAll(".sp\n");
         try out.writeAll(".ce 0\n.ps 10\n.ft 1\n.vs 12\n.wh 0 NP\n");
+    }
+};
+
+// DS uses a keep diversion, while ID, LD and CD write directly.
+// A block display adds a nested diversion for the block itself.
+const HtmlDisplay = struct {
+    keep: ?Io.Writer.Allocating = null,
+    parent: *Io.Writer = undefined,
+    block: bool = false,
+    depth: usize = 0,
+
+    fn begin(d: *HtmlDisplay, a: Allocator, parent: *Io.Writer, cmd: Str, args: Str) !*Io.Writer {
+        var fields = args;
+        var out = parent;
+        const kind = if (eq(cmd, "DS")) argument(&fields) else cmd[0..1];
+        if (eq(cmd, "DS")) {
+            try out.writeAll(".br\n");
+            // Nested keeps share the outer diversion (tmac.skeep IK).
+            if (d.depth == 0) {
+                d.parent = parent;
+                d.keep = .init(a);
+                out = &d.keep.?.writer;
+                try out.writeAll(".wh 0\n.nr kF \\n(.f\n");
+            }
+            d.depth += 1;
+            try out.writeAll(".ll 4320u\n.ft 1\n.ps 10\n.vs 12\n");
+        }
+        d.block = eq(kind, "B");
+        try out.writeAll(".nf\n.nr OI \\n(.i\n");
+        if (kind.len == 0 or eq(kind, "I") or eq(kind, "C") or eq(kind, "L") or d.block) try out.writeAll(".sp 60u\n");
+        if (kind.len == 0 or eq(kind, "I")) {
+            const indent = argument(&fields);
+            if (indent.len == 0 or eq(indent, "I")) try out.writeAll(".in +0.5i\n") else try out.print(".in +{s}n\n", .{indent});
+        } else if (eq(kind, "C")) try out.writeAll(".ce 1000\n");
+        if (d.block and d.keep == null) try out.writeAll(".wh 0\n");
+        if (d.block and d.keep != null) try out.writeAll(".vs 12u\n\n.vs 12\n");
+        return out;
+    }
+
+    fn end(d: *HtmlDisplay, current: *Io.Writer) !*Io.Writer {
+        var out = current;
+        try out.writeAll(".ce 0\n.in \\n(OIu\n");
+        if (d.block) try out.writeAll("\n");
+        d.depth -|= 1;
+        if (d.depth > 0) {
+            try out.writeAll(".sp 60u\n.fi\n");
+            return out;
+        }
+        if (d.keep) |*keep| {
+            out = d.parent;
+            try out.writeAll(keep.written());
+            // htmlroff replays the trailing blank line in the keep
+            // environment, whose initial line height is 12 device units.
+            try out.writeAll(".vs 12u\n\n.vs 12\n");
+            try out.writeAll(".ft \\n(kF\n");
+        }
+        if (d.keep != null or d.block) try out.writeAll(".if \\n(pT .wh 0 NP\n");
+        d.* = .{};
+        try out.writeAll(".sp 60u\n.fi\n");
+        return out;
     }
 };
 
@@ -111,6 +196,8 @@ pub const Manuscript = struct {
         var out = &buffer.writer;
         var header = HtmlTitle{};
         var body_started = false;
+        var in_abstract = false;
+        var display = HtmlDisplay{};
         var lines = std.mem.splitScalar(u8, input, '\n');
         var headings: [8]usize = @splat(0);
         var first = true;
@@ -128,7 +215,7 @@ pub const Manuscript = struct {
         if (terminal) try out.writeAll(".uf 4\n");
         // tmac.s installs NP at page position zero. In htmlroff this runs
         // on the first text, after any spacing and temporary indent requests.
-        if (html) try out.writeAll(".ft 1\n.ll 3960u\n.de NP\n.sp 360u\n.ti 0\n..\n.wh 0 NP\n");
+        if (html) try out.writeAll(".ft 1\n.ll 3960u\n.nr pT 1\n.de NP\n.nr pT 0\n.sp 360u\n.ti 0\n..\n.wh 0 NP\n");
         var continued = false;
         if (!html and !terminal) try out.writeAll(".sp 1i\n");
         while (lines.next()) |line| {
@@ -143,7 +230,25 @@ pub const Manuscript = struct {
             const args = std.mem.trim(u8, line[n..], " \t");
             const heading = eq(cmd, "SH") or eq(cmd, "NH");
             const paragraph = eq(cmd, "PP") or eq(cmd, "LP") or eq(cmd, "IP") or eq(cmd, "QP") or (html and (eq(cmd, "IE") or eq(cmd, "QS") or eq(cmd, "QE")));
-            if (html and !body_started and (heading or paragraph or eq(cmd, "RS"))) {
+            if (html and !body_started and eq(cmd, "AB")) {
+                out = try header.beginAbstract(a, args);
+                in_abstract = true;
+                continue;
+            }
+            if (in_abstract) {
+                if (eq(cmd, "AE")) {
+                    out = &buffer.writer;
+                    try out.writeAll(".ll 4320u\n");
+                    if (header.title != null and header.count == 0) try out.writeAll(".na\n");
+                    in_abstract = false;
+                    continue;
+                }
+                if (eq(cmd, "PP") or eq(cmd, "LP")) {
+                    try out.writeAll(if (eq(cmd, "PP")) ".ps 10\n.ft 1\n.sp 36u\n.ti +5n\n" else ".ti 360u\n.ps 10\n.ft 1\n.sp 36u\n");
+                    continue;
+                }
+            }
+            if (html and !body_started and !in_abstract and (heading or paragraph or eq(cmd, "RS"))) {
                 body_started = true;
                 out = &buffer.writer;
                 try header.emit(out);
@@ -298,7 +403,11 @@ pub const Manuscript = struct {
                 if (args.len == 0) try out.print(".ft {c}\n", .{face}) else try out.print("\\f{c}{s}\\fP\n", .{ face, std.mem.trim(u8, args, "\"") });
                 continue;
             }
-            if (eq(cmd, "DS") or eq(cmd, "LD") or eq(cmd, "ID") or eq(cmd, "CD")) {
+            if (eq(cmd, "DS") or eq(cmd, "LD") or eq(cmd, "ID") or eq(cmd, "CD") or (html and eq(cmd, "BD"))) {
+                if (html) {
+                    out = try display.begin(a, out, cmd, args);
+                    continue;
+                }
                 active = true;
                 try out.writeAll(if (terminal) ".sp\n.nf\n" else ".sp 60u\n.nf\n");
                 if (!eq(args, "L") and !eq(cmd, "LD") and !eq(args, "C") and !eq(cmd, "CD")) try out.writeAll(if (terminal) ".in 8n\n" else ".in 0.5i\n");
@@ -306,6 +415,10 @@ pub const Manuscript = struct {
                 continue;
             }
             if (eq(cmd, "DE")) {
+                if (html) {
+                    out = try display.end(out);
+                    continue;
+                }
                 try out.writeAll(if (terminal) ".ce 0\n.fi\n.in 0\n.sp\n" else ".ce 0\n.fi\n.in 0\n.sp 60u\n");
                 continue;
             }
@@ -332,7 +445,9 @@ pub const Manuscript = struct {
                 continue;
             }
             if (eq(cmd, "AB")) {
-                if (terminal) {
+                if (html) {
+                    try out.writeAll(".br\n.ce 1\n.sp\nABSTRACT\n.sp\n.sp\n.in +360u\n.ll -360u\n");
+                } else if (terminal) {
                     if (title) try out.print(".sp {d}\n", .{title_after - 3});
                     try out.writeAll(".ft 4\n.ce\nABSTRACT\n.ft R\n.sp\n.in 10n\n.ll 50n\n");
                     first = false;
@@ -341,7 +456,9 @@ pub const Manuscript = struct {
                 continue;
             }
             if (eq(cmd, "AE")) {
-                if (terminal) {
+                if (html) {
+                    try out.writeAll(".br\n.in 0\n.ll 4320u\n.vs 12\n");
+                } else if (terminal) {
                     try out.writeAll(".in 0\n.ll 60n\n");
                     if (title) try out.writeAll(".sp 2\n");
                     title = false;
@@ -360,6 +477,7 @@ pub const Manuscript = struct {
         }
         // When a title diversion remains open, the end-of-input spacer
         // is also diverted and never appears in the document.
+        if (in_abstract) try buffer.writer.writeAll(".tm Syntax error: no .AE\n");
         if (html and out != &buffer.writer) try buffer.writer.writeAll(".ns\n");
         if (active and terminal and running.footer[1].len == 0) running.footer[1] = stamp orelse try date(io, a);
         return .{ .body = buffer.written(), .running = running };

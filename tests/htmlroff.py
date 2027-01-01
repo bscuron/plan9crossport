@@ -418,6 +418,34 @@ for document in (
 ):
     check(document, "-ms")
 
+# AB diverts the abstract until the first paragraph or heading.
+for document in (
+    ".AB\nSummary\n.AE\n.PP\nbody",
+    '.AB "Executive summary"\nSummary\n.AE\n.LP\nbody',
+    ".AB -\nSummary\n.AE\n.LP\nbody",
+    ".AB\nSummary\n.PP\nNext\n.LP\nLast\n.AE\n.LP\nBody",
+    ".AB\nSummary\n.AE",
+    ".AB\nSummary",
+    ".TL\nTitle\n.AB no\nSummary\n.AE\n.PP\nbody",
+    ".TL\nTitle\n.AU\nName\n.AB\nSummary\n.AE\n.PP\nbody",
+    '.TL\nTitle\n.AU\nName\n.AI\nPlace\n.AB "Editor note"\n.B word\n.AE\n.SH\nHeading',
+    ".LP\nintro\n.AB\nSummary\n.AE\n.PP\nbody",
+):
+    check(document, "-ms")
+
+# DS uses a keep, while ID, LD and CD begin directly.
+for display in ("DS", "DS L", "DS I 4", "DS I 1i", "DS C", "DS B", "LD", "ID 1i", "CD", "BD"):
+    check(f".LP\nstart\n.{display}\na  b\nc\n.DE\n.PP\nend", "-ms")
+for document in (
+    ".DS\na\n.DE\n.DS\nb\n.DE\n.PP\nend",
+    ".LP\nstart\n.DS\none\n.DS L\ntwo\n.DE\nthree\n.DE\nend",
+    ".LP\nstart\n.RS\n.DS I 1i\na\n.DE\nback",
+    ".LP\nstart\n.DS\nabc",
+    ".LP\nstart\n.DS\n.B\nabc\n.DE\nend",
+    ".BD\nfoo\n.DE\nend",
+):
+    check(document, "-ms")
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     src = root / "doc"
