@@ -18,6 +18,8 @@ pub fn build(b: *std.Build) void {
         mod.linkSystemLibrary("advapi32", .{});
         mod.linkSystemLibrary("ws2_32", .{});
         library.linkSystemLibrary("ws2_32", .{});
+        mod.linkSystemLibrary("dnsapi", .{});
+        library.linkSystemLibrary("dnsapi", .{});
     }
     const exe = b.addExecutable(.{ .name = "9", .root_module = mod });
     const installed = b.addInstallArtifact(exe, .{});

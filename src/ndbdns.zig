@@ -6,7 +6,7 @@ const Alloc = std.mem.Allocator;
 const Str = []const u8;
 const max_dns = 4096;
 
-const Type = enum(u16) {
+pub const Type = enum(u16) {
     ip = 1,
     ns,
     md,
@@ -37,6 +37,7 @@ extern "c" fn res_search(name: [*:0]const u8, class: c_int, kind: c_int, answer:
 
 fn systemSearch(name: [:0]const u8, kind: Type, answer: *[max_dns]u8) !c_int {
     switch (@import("builtin").os.tag) {
+        .windows => return @import("ndbdnswin.zig").search(name, kind, answer),
         .openbsd, .freebsd, .netbsd, .dragonfly, .linux, .macos => return res_search(name.ptr, 1, @backingInt(kind), answer, answer.len),
         else => return error.ResolverUnavailable,
     }
@@ -191,7 +192,7 @@ const Packet = struct {
     }
 };
 
-fn unpack(a: Alloc, bytes: Str) !?ndb.Entry {
+pub fn unpack(a: Alloc, bytes: Str) !?ndb.Entry {
     var p = Packet{ .bytes = bytes, .end = bytes.len, .arena = a };
     _ = try p.take(4);
     const questions = try p.number(u16);
@@ -293,4 +294,8 @@ test "DNS strings are bounded and malformed lengths cannot consume the next reco
     try t.expectEqualStrings("%H%", entry.fields[3].value);
     const malformed = comptime header(2) ++ rrData(.txt, "\x06abc") ++ rrData(.ns, owner_ptr);
     try t.expectError(error.CorruptDnsPacket, unpack(a, malformed));
+}
+
+test {
+    _ = @import("ndbdnswin.zig");
 }
