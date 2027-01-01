@@ -280,6 +280,11 @@ hidden-window restoration passed on both managers.
   407×267 body. A terminal sweep only 70 pixels wide was canceled.
   Previously Zig launched no program before the gesture and accepted
   the undersized rectangle. Both managers now pass these cases.
+  The `PlacedTerm` and `IconTerm` cases skip the sweep with USPosition
+  and an iconic PPosition respectively. Both managers now report the
+  initial 240×150 geometry at (245,150) with a synthetic ConfigureNotify
+  even for the hidden terminal. Zig previously accepted a 59×25 pull
+  on the positioned terminal. Both now reject it and accept 100×50.
   Like upstream, rio associates New with the next window carrying
   WM_CLASS. An unrelated mapping can race a slow launch.
 * RIO-23 to 25 and 29. Click the inactive left border of overlapping

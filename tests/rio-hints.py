@@ -23,8 +23,9 @@ int main(int argc, char **argv) {
     XClassHint class = {.res_name = "probe", .res_class = argv[1]};
     XSetClassHint(d, w, &class);
     XSizeHints sz = {.flags=PSize, .width=240, .height=150, .x=x, .y=y};
-    if (!strcmp(argv[1], "position")) sz.flags |= USPosition;
-    if (!strcmp(argv[1], "icon")) {
+    if (!strcmp(argv[1], "position") || !strcmp(argv[1], "PlacedTerm")) sz.flags |= USPosition;
+    if (!strcmp(argv[1], "icon") || !strcmp(argv[1], "IconTerm")) {
+        if (!strcmp(argv[1], "IconTerm")) sz.flags |= PPosition;
         XWMHints wm = {.flags=StateHint, .initial_state=IconicState};
         XSetWMHints(d, w, &wm);
     }
@@ -67,7 +68,7 @@ int main(int argc, char **argv) {
         XEvent e;
         XNextEvent(d, &e);
         if (e.type == ConfigureNotify && e.xconfigure.send_event &&
-            (!strcmp(argv[1], "move") || !strcmp(argv[1], "Term"))) {
+            (!strcmp(argv[1], "move") || !strcmp(argv[1], "Term") || !strcmp(argv[1], "PlacedTerm") || !strcmp(argv[1], "IconTerm"))) {
             XConfigureEvent *c = &e.xconfigure;
             FILE *out = fopen("config", "a");
             fprintf(out, "%d %d %d %d %d %d\n", c->x, c->y, c->width, c->height,
@@ -311,7 +312,7 @@ def exercise(manager, kind=None):
                 e = launch(1, "Term", redirect=True)
                 sweep(0, e)
                 return
-            if kind in ("App", "Term", "TinyTerm", "GridTerm", "ChordTerm", "AbortTerm"):
+            if kind in ("App", "Term", "PlacedTerm", "IconTerm", "TinyTerm", "GridTerm", "ChordTerm", "AbortTerm"):
                 rio = run(manager, "-term", f"exec ./probe {kind} 245 150 >started")
                 time.sleep(.8)
                 s.click(3, 600, 250)
@@ -338,6 +339,17 @@ def exercise(manager, kind=None):
                         assert dimensions(w) == ([254, 154, 300, 105], True), dimensions(w)
                     else:
                         assert sp.run(["xwininfo", "-id", w], env=env, capture_output=True).returncode
+                elif kind == "IconTerm":
+                    assert dimensions(w) == ([245, 150, 240, 150], False), dimensions(w)
+                    assert (cwd / "config").read_text().splitlines() == ["245 150 240 150 1 1"]
+                elif kind == "PlacedTerm":
+                    assert dimensions(w) == ([245, 150, 240, 150], True)
+                    assert (cwd / "config").read_text().splitlines() == ["245 150 240 150 1 1"]
+                    # A positioned terminal also rejects a 59x25 corner pull.
+                    s.drag(1, 487, 302, -179, -123)
+                    assert dimensions(w) == ([245, 150, 240, 150], True), dimensions(w)
+                    s.drag(1, 487, 302, -138, -98)
+                    assert dimensions(w) == ([245, 150, 100, 50], True), dimensions(w)
                 elif kind == "App":
                     assert dimensions(w) == ([245, 150, 240, 150], True)
                 else:
@@ -743,5 +755,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("move", "aspect", "ChordTerm", "AbortTerm", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
+    for kind in sys.argv[2:] or ("move", "aspect", "ChordTerm", "AbortTerm", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)
