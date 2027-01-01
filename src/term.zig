@@ -552,8 +552,7 @@ const Text = struct {
 // Like wselect, only a completed point click primes a double-click.
 // Preserve the expanded selection through sub-three-pixel mouse jitter.
 const Selection = struct {
-    last: ?usize = null,
-    released: u32 = 0,
+    released: ?u32 = null,
     start: ?d.Point = null,
     expanded: bool = false,
     clicked: usize = 0,
@@ -598,8 +597,11 @@ const Selection = struct {
         if (press) {
             s.start = pos;
             s.clicked = at;
-            s.expanded = s.last == at and t.anchor == t.end and time -% s.released < 500;
-            s.last = null;
+            // wselect compares selectq with the current q0. A key or
+            // incoming output may have moved it since the first click.
+            s.expanded = t.anchor == t.end and at == t.cursor and
+                s.released != null and time -% s.released.? < 500;
+            s.released = null;
             if (s.expanded) t.doubleClick(at) else {
                 t.anchor = at;
                 t.end = at;
@@ -615,8 +617,7 @@ const Selection = struct {
     }
     fn release(s: *Selection, t: *Text, time: u32) void {
         if (s.start == null) return;
-        s.last = if (!s.expanded and t.anchor == t.end) t.anchor else null;
-        s.released = time;
+        s.released = if (!s.expanded and t.anchor == t.end) time else null;
         s.start = null;
         s.outside = null;
     }
