@@ -299,6 +299,14 @@ pub const Screen = struct {
             }
         }
     }
+    // memunload walks clear layers until the read reaches a screen or
+    // a backed window. Only the requested area is saved by memlhide.
+    pub fn unloaded(s: *Screen, l: *Layer, area: R) ?R {
+        const physical = draw.rectaddpt(area, l.delta());
+        if (l.clear and l.delta().x & @as(i32, 7 / l.image.depth) == 0) return physical;
+        if (!l.clear and l.refresh == null) s.saveArea(l, physical);
+        return null;
+    }
     // memload on an aligned clear window bypasses drawing clips.
     pub fn loaded(s: *Screen, l: *Layer, area: R) ?R {
         if (!l.clear or !draw.rectinrect(l.screenr, s.image.r)) return null;
