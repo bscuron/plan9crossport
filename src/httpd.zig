@@ -439,10 +439,14 @@ pub const AcceptHeaders = struct {
 /// Write only the successful response prefix. The caller supplies additional
 /// headers and the final blank line, as in libhttpd/okheaders.c.
 pub fn hokheaders(out: *Io.Writer, req: *const Request, stamp: u32) !void {
+    try successPrefix(out, stamp, connectionLine(req));
+}
+
+fn successPrefix(out: *Io.Writer, stamp: u32, connection: Str) !void {
     try out.writeAll("HTTP/1.1 200 OK\r\nServer: Plan9\r\nDate: ");
     try hdatefmt(out, stamp);
     try out.writeAll("\r\n");
-    try out.writeAll(connectionLine(req));
+    try out.writeAll(connection);
 }
 
 /// Codes and messages from libhttpd/fail.c. HOK is a success sentinel,
@@ -637,13 +641,23 @@ pub fn hbodypush(in: *Hio, len: u64, transfer: []const HFields) !Hio {
 /// Parse non-credential fields into the request arena. HTTP/0.9 has
 /// no header block. The caller supplies the domain for hostless clients.
 pub fn hparseheaders(req: *HttpReq, in: *Hio, out: *Io.Writer, stamp: u32, domain: ?Str) !HttpHead {
+    var head = HttpHead{};
+    try parseHeadersInto(&head, req, in, out, stamp, domain);
+    return head;
+}
+
+fn parseHeadersInto(head: *HttpHead, req: *HttpReq, in: *Hio, out: *Io.Writer, stamp: u32, domain: ?Str) !void {
     const a = req.arena.allocator();
-    if (req.vermaj == 0) return .{ .host = if (domain) |d| try a.dupe(u8, d) else null };
+    if (req.vermaj == 0) {
+        head.host = if (domain) |d| try a.dupe(u8, d) else null;
+        return;
+    }
     var buf: [Hio.size]u8 = undefined;
     if (req.line.len >= buf.len) return error.HeaderTooLong;
     const raw = try hgethead(in, buf[req.line.len..], true);
-    var head = legacy_headers.parse(a, buf[req.line.len..][0..raw.len], req.isHttp11()) catch |err| switch (err) {
+    head.* = legacy_headers.parse(a, buf[req.line.len..][0..raw.len], req.isHttp11()) catch |err| switch (err) {
         error.HeaderSyntax => {
+            head.closeit = true;
             try failureReply(out, stamp, .HSyntax, "", "Connection: close\r\n", std.mem.eql(u8, req.meth, "HEAD"));
             return error.InvalidRequest;
         },
@@ -658,7 +672,118 @@ pub fn hparseheaders(req: *HttpReq, in: *Hio, out: *Io.Writer, stamp: u32, domai
     } else if (domain) |d| {
         if (head.host == null) head.host = try a.dupe(u8, d);
     }
-    return head;
+}
+
+/// Legacy libhttpd connection over borrowed streams. Request allocations
+/// and header fields live until cleanup. The streams outlive all requests.
+pub const HConnect = struct {
+    allocator: Alloc,
+    hin: Hio,
+    hout: Hio,
+    req: ?HttpReq = null,
+    head: HttpHead = .{},
+    reqtime: u32 = 0,
+    domain: ?Str = null,
+
+    pub fn init(a: Alloc, in: *Io.Reader, out: *Io.Writer) HConnect {
+        return .{ .allocator = a, .hin = Hio.reader(in), .hout = Hio.writer(out) };
+    }
+
+    pub fn deinit(c: *HConnect) void {
+        c.cleanup() catch {};
+        c.* = undefined;
+    }
+
+    /// Flush pending bytes and the final chunk before reusing the
+    /// connection. Release the request even if the transport failed.
+    pub fn cleanup(c: *HConnect) !void {
+        defer {
+            if (c.req) |*r| r.deinit();
+            c.req = null;
+            c.head = .{};
+        }
+        try c.hout.xferenc(false);
+    }
+
+    fn send(c: *HConnect, reply: Str) !void {
+        _ = try c.hout.write(reply);
+        try c.hout.flush();
+    }
+
+    pub fn parseReq(c: *HConnect, stamp: u32) !void {
+        if (c.req != null) {
+            try c.fail(.HInternal, "");
+            return error.RequestActive;
+        }
+        c.reqtime = stamp;
+        var reply = Io.Writer.Allocating.init(c.allocator);
+        defer reply.deinit();
+        c.req = hparsereq(c.allocator, &c.hin, &reply.writer, stamp) catch |err| {
+            if (reply.written().len != 0) try c.send(reply.written());
+            return err;
+        };
+    }
+
+    pub fn parseHeaders(c: *HConnect) !void {
+        const req = if (c.req) |*r| r else return error.NoRequest;
+        var reply = Io.Writer.Allocating.init(c.allocator);
+        defer reply.deinit();
+        parseHeadersInto(&c.head, req, &c.hin, &reply.writer, c.reqtime, c.domain) catch |err| {
+            if (reply.written().len != 0) try c.send(reply.written());
+            return err;
+        };
+    }
+
+    /// Consume the returned body before parsing the next request.
+    pub fn body(c: *HConnect) !Hio {
+        if (c.req == null) return error.NoRequest;
+        return hbodypush(&c.hin, c.head.contlen, c.head.transenc);
+    }
+
+    fn connection(c: *const HConnect) Str {
+        if (c.head.closeit) return "Connection: close\r\n";
+        return if (c.req.?.isHttp11()) "" else keep_alive_header;
+    }
+
+    pub fn okHeaders(c: *HConnect) !void {
+        if (c.req == null) return error.NoRequest;
+        var buf: [160]u8 = undefined;
+        var out = Io.Writer.fixed(&buf);
+        try successPrefix(&out, c.reqtime, c.connection());
+        _ = try c.hout.write(out.buffered());
+    }
+
+    pub fn fail(c: *HConnect, reason: HReason, detail: Str) !void {
+        const req = if (c.req) |*r| r else return error.NoRequest;
+        var reply = Io.Writer.Allocating.init(c.allocator);
+        defer reply.deinit();
+        try failureReply(&reply.writer, c.reqtime, reason, detail, c.connection(), std.mem.eql(u8, req.meth, "HEAD"));
+        try c.send(reply.written());
+    }
+
+    pub fn requestAllocator(c: *HConnect) !Alloc {
+        return if (c.req) |*req| req.arena.allocator() else error.NoRequest;
+    }
+};
+
+pub const hreqcleanup = HConnect.cleanup;
+
+pub fn halloc(c: *HConnect, n: usize) ![]u8 {
+    const buf = try (try c.requestAllocator()).alloc(u8, n);
+    @memset(buf, 0);
+    return buf;
+}
+
+pub fn hstrdup(c: *HConnect, s: Str) ![:0]u8 {
+    return (try c.requestAllocator()).dupeSentinel(u8, std.mem.sliceTo(s, 0), 0);
+}
+
+pub fn hlower(s: []u8) []u8 {
+    for (s) |*ch| {
+        if (ch.* == 0) break;
+        ch.* = std.ascii.toLower(ch.*);
+    }
+    return s;
 }
 
 /// Legacy libhttpd request state. Owns the original line and decoded fields.
@@ -1548,4 +1673,73 @@ test "libhttpd percent H stops after the final complete entity" {
     try httpfmt(&out.writer, &input);
     try std.testing.expectEqual(65530, out.written().len);
     try std.testing.expect(std.mem.endsWith(u8, out.written(), "&amp;&amp;"));
+}
+
+test "libhttpd HConnect cleanup finishes chunks and preserves pipelined input" {
+    const t = std.testing;
+    var in = Io.Reader.fixed("POST /one HTTP/1.0\r\nHost: FIRST\r\nContent-Length: 2\r\nConnection: User-Agent, keep-alive\r\nUser-Agent: ignored\r\n\r\nXY" ++
+        "HEAD /two HTTP/1.1\r\nHost: SECOND\r\nConnection: close\r\nUser-Agent: second\r\n\r\n");
+    var buf: [1024]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var c = HConnect.init(t.allocator, &in, &out);
+    defer c.deinit();
+    try c.parseReq(0);
+    try c.parseHeaders();
+    try t.expectEqualStrings("/one", c.req.?.uri);
+    try t.expectEqualStrings("first", c.head.host.?);
+    try t.expect(c.head.client == null and c.head.persist);
+    var body = try c.body();
+    try t.expectEqualStrings("XY", body.readBuf(null).?);
+    try t.expectEqualStrings(&@as([10]u8, @splat(0)), try halloc(&c, 10));
+    const copy = try hstrdup(&c, "AbC\x00ignored");
+    try t.expectEqualStrings("abc", hlower(copy));
+    try c.okHeaders();
+    _ = try c.hout.write("Transfer-Encoding: chunked\r\n\r\n");
+    try c.hout.xferenc(true);
+    _ = try c.hout.write("abc");
+    try hreqcleanup(&c);
+    try t.expect(c.req == null and c.head.host == null and !c.head.persist);
+    try t.expectError(error.NoRequest, halloc(&c, 1));
+    try c.parseReq(1);
+    try c.parseHeaders();
+    try t.expectEqualStrings("/two", c.req.?.uri);
+    try t.expectEqualStrings("second", c.head.host.?);
+    try t.expectEqualStrings(" second", c.head.client.?);
+    try t.expect(c.head.closeit and !c.head.persist);
+    try c.fail(.HNotFound, c.req.?.uri);
+    try c.cleanup();
+    try c.cleanup();
+    try t.expectEqualStrings("HTTP/1.1 200 OK\r\nServer: Plan9\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nConnection: Keep-Alive\r\n" ++
+        "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n" ++
+        "HTTP/1.1 404 Not Found\r\nDate: Thu, 01 Jan 1970 00:00:01 GMT\r\nServer: Plan9\r\nContent-Type: text/html\r\nContent-Length: 131\r\nConnection: close\r\n\r\n", out.buffered());
+    try t.expectError(error.EndOfStream, c.parseReq(2));
+}
+
+test "libhttpd HConnect active request check and malformed header retain state until cleanup" {
+    const t = std.testing;
+    var in = Io.Reader.fixed("GET / HTTP/1.1\r\nHost: local\r\nRange: {bad}\r\n\r\n");
+    var buf: [1024]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var c = HConnect.init(t.allocator, &in, &out);
+    defer c.deinit();
+    try c.parseReq(0);
+    try t.expectError(error.RequestActive, c.parseReq(1));
+    try t.expect(std.mem.startsWith(u8, out.buffered(), "HTTP/1.1 500 Internal Error\r\n"));
+    out.end = 0;
+    try t.expectError(error.InvalidRequest, c.parseHeaders());
+    try t.expect(c.head.closeit);
+    try t.expect(std.mem.startsWith(u8, out.buffered(), "HTTP/1.1 400 Bad Request\r\n"));
+    try c.cleanup();
+    try t.expect(!c.head.closeit and c.req == null);
+}
+
+test "libhttpd HConnect releases request memory on a failed flush" {
+    var in = Io.Reader.fixed("GET /\n");
+    var out = Io.Writer.fixed(&.{});
+    var c = HConnect.init(std.testing.allocator, &in, &out);
+    defer c.deinit();
+    try c.parseReq(0);
+    try c.okHeaders();
+    try std.testing.expectError(error.WriteFailed, c.cleanup());
+    try std.testing.expect(c.req == null and c.hout.isError());
 }
