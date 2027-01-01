@@ -183,10 +183,9 @@ const Box = struct {
     fn rect(b: Box) Rect {
         return .{ .left = b.x, .top = b.y, .right = b.x + b.w, .bottom = b.y + b.h };
     }
-    fn interactive(b: Box, host: HWND) Box {
+    fn interactive(box: Box, host: HWND) Box {
         // Preserve the grab offset when the pointer reaches a screen edge.
         // Fall back to placement only if the entire frame would disappear.
-        const box = Box{ .x = b.x, .y = b.y, .w = @max(64, b.w), .h = @max(48, b.h) };
         if (active) |m| {
             for (m.areas.items) |r| {
                 if (box.x < r.right and box.x + box.w > r.left and box.y < r.bottom and box.y + box.h > r.top) return box;
@@ -309,16 +308,18 @@ const Drag = struct {
             if (xoff >= 0 and xoff <= xlimit and yoff >= 0 and yoff <= ylimit) return b;
             d.pulled = true;
         }
-        if (d.left) {
-            const shift = @min(p.x - b.x, b.w - 64);
-            b.x += shift;
-            b.w -= shift;
-        } else if (d.right) b.w = p.x - b.x;
-        if (d.top) {
-            const shift = @min(p.y - b.y, b.h - 48);
-            b.y += shift;
-            b.h -= shift;
-        } else if (d.bottom) b.h = p.y - b.y;
+        // pullcalc permits dragging through the far side. Keep the
+        // opposite outer edge fixed and normalize each axis independently.
+        if (d.left or d.right) {
+            const fixed = if (d.left) b.x + b.w else b.x;
+            b.x = @min(p.x, fixed);
+            b.w = @max(p.x, fixed) - b.x;
+        }
+        if (d.top or d.bottom) {
+            const fixed = if (d.top) b.y + b.h else b.y;
+            b.y = @min(p.y, fixed);
+            b.h = @max(p.y, fixed) - b.y;
+        }
         return b;
     }
 };
@@ -1072,6 +1073,12 @@ const Manager = struct {
             return true;
         };
         const b = drag.rect(p);
+        // As in sweepdrag, reject a client smaller than four pixels.
+        // Keep tracking through zero so the pointer can cross the edge.
+        if (drag.down != 0x204 and (b.w < 2 * border + 4 or b.h < 2 * border + 4)) {
+            if (msg == 0x200) ui.preview(host, b.x, b.y, b.w, b.h) else m.cancel();
+            return true;
+        }
         if (msg == 0x200) {
             const box = b.interactive(host);
             if (m.live_resize and drag.down != 0x204 and !std.meta.eql(c.box, box)) {

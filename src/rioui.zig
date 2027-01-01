@@ -337,9 +337,11 @@ fn open(host: HWND, button: u32, p: Point, ui: Ui, version: bool) void {
             if (@as(i32, @intCast(state.n + 1)) * row + 4 > area.bottom - area.top) break;
             var text: [256:0]u16 = @splat(0);
             if (GetWindowTextW(h, &text, text.len) <= 0) _ = GetClassNameW(h, &text, text.len);
+            // manage.c chooses a fallback before truncating at a colon.
+            const named = text[0] != 0;
             const end = std.mem.sliceTo(std.mem.sliceTo(&text, 0), ':').len;
             text[end] = 0;
-            state.add(if (end > 0) &text else wide("no label"), 201 + i);
+            state.add(if (named) &text else wide("no label"), 201 + i);
         }
     }
     if (state.n == 0) return;

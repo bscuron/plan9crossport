@@ -67,6 +67,10 @@ reference was plan9port at `5eb5c9fa`.
   -36 and measured 4 under Wine. The adjusted Windows test now passes
   with the left edge at -36, including after restart. Fully invisible
   frames still fall back to the nearest work area.
+  Pulling the left frame 154 pixels past the right outer edge left a
+  56-pixel client on the original side under Wine. As in the X11 pull
+  test, the controller now expects a 146-pixel client on the far side.
+  It crosses back with the other edge to recover the original rectangle.
 
 * RIO-06, 14 and 15. Run `python3 tests/rio-hints.py /path/to/rio`.
   Two new Xlib clients at (0,0) had content origins (4,4) and (24,24)
@@ -171,8 +175,10 @@ hidden-window restoration passed on both managers.
   3 before button 1. It now checks both action and desktop menus
   stay mapped through the last release, remember the cancelled row,
   ignore the wheel while grabbed and dismiss on an outside release.
-  Hidden entries use up to 255 UTF-16 units, stop at a colon and fall
-  back to class then no label.
+  Hidden entries use up to 255 UTF-16 units. Like manage.c, rio
+  chooses a fallback before truncating at a colon. The controller
+  renames a hidden client and checks that a leading colon gives an
+  empty label and restoring the longer name expands the next menu.
   Native icon labels and X11 WM_ICON_NAME are not interchangeable.
 * RIO-W7. Like the App fixture on X11, a nonterminal Windows test
   client launched with a shell redirection should appear immediately
