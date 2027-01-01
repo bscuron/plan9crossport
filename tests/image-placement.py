@@ -18,11 +18,22 @@ def check(program, data, spec):
     with private_display(plan9) as (screen, env, cwd):
         env["PLAN9_DISPLAY"] = "x11"
         (cwd / "input").write_bytes(data)
-        p = sp.Popen([program, "-W", spec, "input"], cwd=cwd, env=env)
+        if spec is not None:
+            x, y, width, height = 20, 30, 320, 240
+        elif program.name in ("yuv", "ico"):
+            x, y, width, height = 0, 0, 900, 600
+        else:
+            x, y, width, height = 0, 0, 16, 16
+        flags = [] if spec is None else ["-W", spec]
+        files = ["input"]
+        if program.name == "ppm":
+            (cwd / "second").write_bytes(b"P6\n32 24\n255\n" + b"\0\xff\0" * (32 * 24))
+            files.append("second")
+        p = sp.Popen([program, *flags, *files], cwd=cwd, env=env)
         try:
             for _ in range(80):
                 tree = sp.check_output(["xwininfo", "-root", "-tree"], env=env, text=True)
-                match = re.search(r'(0x[0-9a-f]+).*320x240\+20\+30', tree)
+                match = re.search(rf'(0x[0-9a-f]+).* {width}x{height}\+{x}\+{y}', tree)
                 if match:
                     break
                 time.sleep(.05)
@@ -30,8 +41,29 @@ def check(program, data, spec):
                 raise AssertionError((program, spec, tree))
             hints = sp.check_output(["xprop", "-id", match[1], "WM_NORMAL_HINTS"], env=env)
             time.sleep(.4)
-            shot = screen.snapshot(program.name)
-            return hints, b"".join(shot.row(20, y, 320) for y in range(30, 270))
+
+            def pixels(stage):
+                shot = screen.snapshot(program.name + stage)
+                return b"".join(shot.row(x, row, width) for row in range(y, y + height))
+
+            frame = pixels("-initial")
+            if program.name == "ico":
+                screen.move(x + 10, y + 24)
+                time.sleep(.15)
+                hover = pixels("-hover")
+                assert hover != frame
+                frame += hover
+            if program.name == "ppm":
+                screen.x.XSetInputFocus(screen.display, int(match[1], 16), 2, 0)
+                screen.type(" ")
+                if spec is None:
+                    width, height = 32, 24
+                tree = sp.check_output(["xwininfo", "-root", "-tree"], env=env, text=True)
+                assert f" {width}x{height}+{x}+{y}" in tree, tree
+                second = pixels("-second")
+                assert second[:3] == b"\0\xff\0"
+                frame += second
+            return hints, frame
         finally:
             p.kill()
             p.wait()
@@ -50,14 +82,15 @@ with private_display(plan9) as (_, env, cwd):
 
 for i, (fmt, data) in enumerate(images.items()):
     spec = "320x240@20,30" if i % 2 == 0 else "20 30 340 270"
-    a, b = (check(directory / fmt, data, spec) for directory in (source, ported))
-    assert a[0] == b[0], (fmt, a[0], b[0])
-    if fmt == "bmp":
-        # bmp.c's eresized never draws the loaded image. Keep the port's
-        # visible BMP at the same origin as the other RGB viewers.
-        assert b[1][:3] == b"\xff\0\0"
-    elif fmt != "ico":  # ico uses a thumbnail browser.
-        assert a[1] == b[1], (fmt, sum(x != y for x, y in zip(a[1], b[1])))
+    for geometry in (spec, None):
+        a, b = (check(directory / fmt, data, geometry) for directory in (source, ported))
+        assert a[0] == b[0], (fmt, a[0], b[0])
+        if fmt == "bmp":
+            # bmp.c's eresized never draws the loaded image. Keep the port's
+            # visible BMP at the same origin as the other RGB viewers.
+            assert b[1][:3] == b"\xff\0\0"
+        else:
+            assert a[1] == b[1], (fmt, sum(x != y for x, y in zip(a[1], b[1])))
 
 # Formats converted without a display must not parse -W.
 for flag in ("-9", "-c", "-d"):
