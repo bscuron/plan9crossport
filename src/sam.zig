@@ -215,6 +215,7 @@ const Editor = struct {
     modified: bool = false,
     stamp: ?Stamp = null,
     quiet: bool = true,
+    undo_dot: ?Range = null,
     substitution: ?Range = null,
     transfer_dot: ?struct { at: usize, runes: usize, local: bool = false } = null,
     scratch: Alloc = std.heap.page_allocator,
@@ -628,6 +629,7 @@ const Editor = struct {
     fn beginChanges(e: *Editor) void {
         e.unordered = false;
         e.changes.clearRetainingCapacity();
+        e.undo_dot = null;
         e.substitution = null;
         e.transfer_dot = null;
     }
@@ -738,7 +740,7 @@ const Editor = struct {
     }
 
     fn apply(e: *Editor, old: Range, output: Str, log: []const RangeEdit) void {
-        e.checkpointReserved(old);
+        e.checkpointReserved(e.undo_dot orelse old);
         e.history.items[e.history.items.len - 1].range_log = log;
         e.mark = e.editedRange(e.mark, log, output, false);
         if (e.transfer_dot) |dot| {
@@ -867,6 +869,13 @@ const Editor = struct {
         // The edit log adjusts both existing selections as it applies.
     }
     fn executeAt(e: *Editor, group: *ChangeGroup, rest: Parser, initial: Range, depth: usize, addr: ?Range) anyerror!void {
+        // filemark saves dot at the first logged edit. Loops, braces and
+        // conditionals install their own dot before invoking a subcommand.
+        // Keep the outer selection for rollback if the group later fails.
+        const capture = depth > 0 and !e.acme_edit and e.changes.items.len == 0;
+        defer {
+            if (capture and e.undo_dot == null and e.changes.items.len != 0) e.undo_dot = initial;
+        }
         var p = rest;
         p.skip();
         const cmd = p.take();
@@ -3087,5 +3096,29 @@ test "sam redo replays a selection made after a move" {
         try t.expectEqual(first, e.dot);
         try e.command("u-1");
         try t.expectEqual(span(e.text.len, e.text.len), e.dot);
+    }
+}
+
+test "sam undo restores the selection at the first logged change in nested commands" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    const original = "a二é\nλβδ\n123\n";
+    for ([_]struct { Str, Str }{
+        .{ ",x/./s/β/long/\n", "β" },
+        .{ ",x g/2/1d\n", "123\n" },
+        .{ ",y/\\n/d\n", "a二é" },
+        .{ ",v/missing/d\n", original },
+        .{ "1{\nd\n}\n", "a二é\n" },
+        .{ ",x {\ng/2/d\n}\n", "123\n" },
+    }) |case| {
+        var e = Editor{ .a = a, .out = &out.writer, .text = original, .dot = span(0, 0) };
+        var input = Io.Reader.fixed(case[0]);
+        try e.command((try readCommand(a, &input, 0)).?);
+        try e.command("u");
+        try t.expectEqualStrings(original, e.text);
+        try t.expectEqualStrings(case[1], e.text[e.dot.start..e.dot.end]);
     }
 }
