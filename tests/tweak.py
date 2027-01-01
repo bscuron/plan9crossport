@@ -51,7 +51,11 @@ def exercise(exe, data, extra, sweep):
                     capture("magnified")
                     screen.move(300, 180)
                     screen.button(3, True)
+                    frames["menu-origin"] = screen.pointer_state()[:2]
+                    capture("menu-open")
                     screen.move(300, 234)  # Select copy.
+                    time.sleep(.2)
+                    capture("menu-copy")
                     screen.button(3, False)
                     frames["copy-pointer"] = screen.pointer("copy-pointer")
                     screen.move(7, 24)
@@ -68,6 +72,17 @@ def exercise(exe, data, extra, sweep):
                     capture("copied")
                     frames["restored"] = screen.pointer("restored")
                     assert frames["copied"] != frames["magnified"]
+                    # Reopen on the last hit, clamped to the bottom right.
+                    screen.move(836, 396)
+                    screen.button(3, True)
+                    frames["edge-origin"] = screen.pointer_state()[:2]
+                    capture("menu-edge")
+                    screen.move(700, 250)
+                    time.sleep(.2)
+                    capture("menu-outside")
+                    screen.button(3, False)
+                    capture("menu-canceled")
+                    assert frames["menu-canceled"] == frames["copied"]
                     return frames, None
 
                 capture("initial")

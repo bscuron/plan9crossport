@@ -631,7 +631,7 @@ const View = struct {
     }
 };
 
-const Menu = @import("viewmenu.zig").Menu;
+const Menu = @import("memmenu.zig");
 const items = [_]Str{ "open", "read", "write", "copy", "char", "pixels", "close", "exit" };
 const Action = enum { open, read, write, copy, char, pixels, close, exit };
 const Field = enum { mag, but1, but2, @"invert-on-copy", file, depth, r, @"offset(hex)", n, height, ascent, left, width, iwidth, open, char };
@@ -658,6 +658,7 @@ const Editor = struct {
     buttons: [2]u8 = .{ 0, 255 },
     invert: bool = false,
     menu: ?Menu = null,
+    last_hit: i32 = 0,
     action: ?Action = null,
     prompt: ?Prompt = null,
     input: [1024]u8 = undefined,
@@ -741,7 +742,7 @@ const Editor = struct {
         fill(screen, d.Rect(1, bottom, screen.r.max.x, screen.r.max.y), 0xffffff);
         if (e.message_visible or e.prompt != null) try line(screen, font, bottom, msg);
         e.preview(screen, font);
-        if (e.menu) |m| try m.draw(screen, font, 0);
+        if (e.menu) |m| try m.draw(screen, font, &items);
     }
 
     fn ask(e: *Editor, field: Field, index: ?usize) void {
@@ -982,12 +983,16 @@ const Editor = struct {
         e.previous = buttons;
         if (e.prompt != null) return false;
         if (e.menu) |*menu| {
-            menu.hit(p);
-            if (buttons & 4 != 0) return false;
-            const selection = menu.selected;
+            if (buttons & 4 != 0) {
+                _ = menu.motion(p);
+                return false;
+            }
+            const selection = menu.layout.select(p);
+            const offset = menu.layout.offset;
             e.menu = null;
             if (buttons != 0 or selection == null) return false;
-            const action: Action = @fromBackingInt(@intCast(selection.?));
+            e.last_hit = offset + selection.?;
+            const action: Action = @fromBackingInt(@intCast(e.last_hit));
             if (action == .open) e.ask(.open, null) else if (action != .exit or e.confirm()) {
                 e.action = action;
             }
@@ -1073,7 +1078,7 @@ const Editor = struct {
             return false;
         }
         if (buttons == 4) {
-            e.menu = Menu.open(s, p, 4, 0, items.len, &items, font);
+            e.menu = try Menu.open(s, font, &items, p, e.last_hit);
             return false;
         }
         if (buttons != 1 and buttons != 2) return false;
@@ -1179,11 +1184,16 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, _: Str, argv: 
             },
             .mouse => |m| {
                 dirty = m.buttons != 0 or e.previous != 0 or e.source != null;
+                const was_open = e.menu != null;
                 const exit = e.mouse(screen, &font, d.Pt(m.x, m.y), m.buttons) catch |err| {
                     e.say("{s}", .{@errorName(err)});
                     continue;
                 };
                 if (exit) return 0;
+                if (!was_open) if (e.menu) |menu| {
+                    const item = menu.layout.item(menu.selected.?);
+                    win.warp(d.divpt(d.addpt(item.min, item.max), 2));
+                };
             },
         }
     }
@@ -1314,4 +1324,33 @@ test "tweak copy edges snap to magnified pixels and reject crossing a fold" {
     _ = try e.mouse(screen, &font, d.Pt(24, second.y + 18), 1);
     try t.expect(e.source == null);
     try t.expect(!doc.modified);
+}
+
+test "tweak scrolls a short menu and keeps the last action after cancellation" {
+    const t = std.testing;
+    var font = try Font.open(t.io, t.allocator, "*default*");
+    defer font.deinit();
+    var screen = try mem.Image.init(t.allocator, d.Rect(0, 0, 200, 80), d.XRGB32);
+    defer screen.deinit();
+    var e = Editor{ .io = t.io, .a = t.allocator };
+    defer e.deinit();
+    _ = try e.mouse(screen, &font, d.Pt(110, 30), 4);
+    const track = e.menu.?.layout.track;
+    try t.expectEqual(4, e.menu.?.layout.shown);
+    _ = try e.mouse(screen, &font, d.subpt(track.max, d.Pt(1, 1)), 4);
+    try t.expectEqual(4, e.menu.?.layout.offset);
+    const row = e.menu.?.layout.item(1);
+    const at = d.divpt(d.addpt(row.min, row.max), 2);
+    _ = try e.mouse(screen, &font, at, 4);
+    _ = try e.mouse(screen, &font, at, 0);
+    try t.expectEqual(Action.pixels, e.action.?);
+    try t.expectEqual(Pointer.pixel, e.pointer());
+    _ = try e.mouse(screen, &font, at, 1);
+    _ = try e.mouse(screen, &font, at, 0);
+    _ = try e.mouse(screen, &font, d.Pt(199, 79), 4);
+    try t.expectEqual(5, e.menu.?.layout.offset + e.menu.?.selected.?);
+    _ = try e.mouse(screen, &font, d.ZP, 4);
+    _ = try e.mouse(screen, &font, d.ZP, 0);
+    try t.expect(e.action == null);
+    try t.expectEqual(5, e.last_hit);
 }
