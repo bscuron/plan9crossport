@@ -6933,10 +6933,12 @@ const View = struct {
             if (r.start < w.origin or r.start > end) return;
             break :blk r.end;
         } else w.dot.start;
-        if (target < w.origin or target > end or
-            (target == end and end < w.doc.body.items.len) or
-            !draw.ptinrect(frame.pointOfChar(if (insertion == null) frame.p0 else runes(w.doc.body.items[w.origin..target])), frame.r))
-        {
+        // textshow counts visible runes. A caret exactly at the right
+        // edge is still visible at EOF, unless a trailing newline fills
+        // the last row and the caret needs another one.
+        const at_eof = target == end and end == w.doc.body.items.len;
+        const needs_row = at_eof and end != 0 and w.doc.body.items[end - 1] == '\n' and frame.nlines == frame.maxlines;
+        if (target < w.origin or target > end or (target == end and (!at_eof or needs_row))) {
             // textshow gives a program reading events more context above
             // the match. Avoid scrolling back when following a forward jump.
             const lines = if (w.readers != 0) 3 * frame.maxlines / 4 else frame.maxlines / 4;
@@ -9324,6 +9326,35 @@ test "Acme Page Down stays on a single body row" {
     w.origin = 106;
     try v.key(0xf00f);
     try t.expectEqual(6, w.origin);
+}
+
+test "Acme End keeps an exact-width final line visible unless a newline needs another row" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", "*default*");
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 790, 170), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    for (0..7) |_| try w.doc.body.appendSlice(a, "hello\n");
+    try w.doc.body.appendNTimes(a, 'a', 86);
+    w.dot = .{ .start = 1, .end = 3 };
+    try v.typeKey(0xf018);
+    try t.expectEqual(0, w.origin);
+    try t.expectEqual(Range{ .start = 1, .end = 3 }, w.dot);
+
+    // A newline right at the edge is visible too. Only the insertion
+    // point after that newline lies outside the frame.
+    const last = w.doc.body.items.len;
+    try w.doc.body.append(a, '\n');
+    w.dot = .{ .start = last, .end = last + 1 };
+    try v.reveal(w);
+    try t.expectEqual(0, w.origin);
+    try v.typeKey(0xf018);
+    try t.expectEqual("hello\n".len * 6, w.origin);
+    try t.expectEqual(Range{ .start = last, .end = last + 1 }, w.dot);
 }
 
 test "Acme pages preserve selection and Home and End scroll long UTF-8 lines in a narrow pane" {
