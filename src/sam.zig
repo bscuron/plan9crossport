@@ -183,6 +183,8 @@ const Editor = struct {
     limit: ?Range = null,
     acme_address: bool = false,
     acme_edit: bool = false,
+    acme_views: usize = 1,
+    acme_renamed: bool = false,
     allow_marks: bool = true,
     nested: ?*AcmeNested = null,
     unordered: bool = false,
@@ -691,6 +693,34 @@ const Editor = struct {
         const err = e.acmeError(format, args);
         return if (err == error.AcmeDiagnostic) error.AcmeSyntax else err;
     }
+    fn acmeFilename(e: *Editor, token: Str) !void {
+        const menu = e.owner.?;
+        // collecttoken(wordx) preserves leading blanks. A bare f prints
+        // the name, while f followed only by blanks clears it.
+        if (token.len != 0 and e.nested != null) {
+            var words = std.mem.tokenizeAny(u8, token, " \t");
+            const file = words.next() orelse "";
+            if (words.next()) |extra| return e.acmeSyntax("newline expected (saw {s})", .{extra[0..next(extra, 0)]});
+            if (std.mem.findAny(u8, file, "\x00\r\n") != null) return error.BadName;
+            const name = if (file.len == 0 or std.fs.path.isAbsolute(file)) file else blk: {
+                const dir = if (std.mem.endsWith(u8, e.name, "/")) e.name else std.fs.path.dirname(e.name) orelse "";
+                if (std.fs.path.isAbsolute(dir)) break :blk try std.fs.path.resolve(e.a, &.{ dir, file });
+                const buf = if (dir.len == 0) try e.a.dupe(u8, file) else try std.mem.concat(e.a, u8, &.{ dir, "/", file });
+                if (@import("builtin").os.tag == .windows) std.mem.replaceScalar(u8, buf, '\\', '/');
+                break :blk @import("path.zig").cleanname(buf);
+            };
+            if (name.len != 0) for (menu.files.items) |other| {
+                if (other == e or !std.mem.eql(u8, other.name, name)) continue;
+                for (0..other.acme_views) |_| try e.out.print("warning: duplicate file name \"{s}\"\n", .{name});
+            };
+            if (!std.mem.eql(u8, e.name, name)) {
+                e.name = name;
+                e.acme_renamed = true;
+                e.modified = true;
+            }
+        } else if (std.mem.trim(u8, token, " \t").len != 0) return error.Command;
+        try e.out.print("{c}+{c} {s}\n", .{ @as(u8, if (e.modified) '\'' else ' '), @as(u8, if (menu.current == e) '.' else ' '), e.name });
+    }
     fn acmeTransfer(e: *Editor, target: *Editor, p: *Parser, quoted: bool, source: Range, moving: bool) !void {
         // Acme parses a simple destination address. Copy uses its end,
         // but move checks the whole destination for overlap in this file.
@@ -717,6 +747,7 @@ const Editor = struct {
         const cmd = p.take();
         if (e.acme_edit) switch (cmd) {
             '=' => return e.acmePosition(addr orelse initial, p.s),
+            'f' => return if (addr != null) error.NoAddress else e.acmeFilename(p.s),
             '!', 'k', 'n', 'q' => return e.acmeSyntax("unknown command {c}", .{cmd}),
             '}' => return e.acmeSyntax("right brace with no left brace", .{}),
             else => {},
@@ -768,11 +799,6 @@ const Editor = struct {
             },
             '!', '|', '>', '<' => try (e.shell orelse return error.Command).run(e, cmd, p.s, d),
             'w', 'e', 'r', 'n', 'f' => {
-                if (e.acme_edit and cmd == 'f' and p.s.len == 0) {
-                    const menu = e.owner.?;
-                    try e.out.print("{c}+{c} {s}\n", .{ @as(u8, if (e.modified) '\'' else ' '), @as(u8, if (menu.current == e) '.' else ' '), e.name });
-                    return;
-                }
                 if (depth > 0 and cmd != 'r') return error.Command;
                 try e.fileCommand(cmd, p.s, addr orelse if (cmd == 'w') span(0, e.text.len) else d);
             },
@@ -1531,6 +1557,7 @@ pub const AcmeLog = struct {
 };
 
 pub const AcmeFile = struct {
+    views: usize = 1,
     nested: AcmeNested = .{},
     name: Str,
     text: Str,
@@ -1549,7 +1576,7 @@ pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script:
     const editors = try arena.alloc(Editor, files.len);
     for (files, editors) |f, *e| {
         if (f.dot.start > f.dot.end or f.dot.end > f.text.len) return error.Address;
-        e.* = .{ .a = arena, .scratch = scratch, .out = &output.writer, .name = f.name, .text = f.text, .dot = f.dot, .modified = f.dirty, .loaded = true, .owner = &menu, .acme_edit = true, .allow_marks = false };
+        e.* = .{ .a = arena, .scratch = scratch, .out = &output.writer, .name = f.name, .text = f.text, .dot = f.dot, .modified = f.dirty, .acme_views = f.views, .loaded = true, .owner = &menu, .acme_edit = true, .allow_marks = false };
         try menu.files.append(arena, e);
     }
     if (local) {
@@ -1577,7 +1604,7 @@ pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script:
             return output.writer.writeAll(menu.acme_error.?);
         };
         for (files) |file| if (file.nested.op != 0) {
-            for (files, editors) |f, *e| if (e.changes.items.len != 0 or e.revision != 0 or !std.mem.eql(u8, f.text, e.text)) return error.MixedCommands;
+            for (files, editors) |f, *e| if (e.acme_renamed or e.changes.items.len != 0 or e.revision != 0 or !std.mem.eql(u8, f.text, e.text)) return error.MixedCommands;
             if (reader.bufferedLen() != 0) return error.MixedCommands;
             break;
         };
@@ -1586,6 +1613,7 @@ pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script:
     for (files, editors) |*f, *e| {
         if (!e.unordered and AcmeNested.unordered(f.nested.ranges.items))
             try output.writer.writeAll("warning: changes out of sequence\n");
+        f.name = e.name;
         f.text = e.text;
         f.dot = e.dot;
     }
