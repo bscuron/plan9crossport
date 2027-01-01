@@ -52,6 +52,7 @@ pub const Command = enum {
     yesterday,
     idiff,
     listen1,
+    sftpcache,
     dial,
     db,
     acid,

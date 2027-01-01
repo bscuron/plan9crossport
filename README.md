@@ -284,6 +284,7 @@ are separate processes and require an installation of their own.
 | `mount`, `unmount`, `vmount` | Choose Linux 9P, FUSE or read-only NFS mounting tools. Native mount privileges may be needed |
 | `dial [-e] address` | Relay standard input and output over TCP, UDP or a Unix socket. A `unix!` path can also name an existing read/write file. With `-e`, keep reading after the input ends |
 | `listen1 [-v] address cmd [args...]` | Run one child per TCP or Unix connection with all three standard streams connected to the caller. Use `-v` to log calls on the listener’s stdout |
+| `sftpcache [-D] system` | Share a persistent batch session via `$NAMESPACE/system.sftp`. Requires an external sftp that prints the legacy `sftp> ` prompt after each command. Modern OpenSSH generally omits this prompt. |
 | `vmount0 [-v] [-h hexhandle] address mountpoint` | Mount a read-only NFSv3 export by file handle on Linux, OpenBSD, FreeBSD or NetBSD. Use an IPv4 host or `udp!host!port` or `tcp!host!port` (default UDP port 2049). Requires mount privileges. Kernel mounts remain untested |
 | `mnihongo` | Embed Japanese bitmap glyphs as PostScript masks in ditroff streams |
 | `db [-q] [file]` | Read-only file and expression display. Read an ELF load address with `0x1000?8b`, print an expression with `1+2*3=D` or quit with `$q`. Other files use byte offsets. |
