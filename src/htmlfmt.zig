@@ -60,6 +60,57 @@ fn validInput(item: html.Item) bool {
     return true;
 }
 
+fn floating(item: html.Item) bool {
+    const alignment = item.attribute("align") orelse "";
+    return std.ascii.eqlIgnoreCase(alignment, "left") or std.ascii.eqlIgnoreCase(alignment, "right");
+}
+
+// libhtml collects the cell contents separately, then places the entire
+// table at its closing tag. Text outside cells stays in the parent flow.
+const Table = struct {
+    const Cell = struct {
+        output: Io.Writer.Allocating,
+        content: Render,
+    };
+    parent: *Render,
+    aligned: bool,
+    caption: bool = false,
+    cells: std.ArrayList(*Cell) = .empty,
+
+    fn beginCell(t: *Table) !*Render {
+        const parent = t.parent;
+        const cell = try parent.a.create(Cell);
+        cell.output = Io.Writer.Allocating.init(parent.a);
+        cell.content = .{ .a = parent.a, .out = &cell.output.writer, .opts = parent.opts, .anchor = parent.anchor };
+        try t.cells.append(parent.a, cell);
+        return &cell.content;
+    }
+
+    fn finish(t: Table, closed: bool) !*Render {
+        const parent = t.parent;
+        if (t.cells.items.len == 0) return parent;
+        // Floats and tables implicitly closed at EOF omit the initial break.
+        if (closed and !t.aligned) parent.newline(1);
+        for (t.cells.items) |cell| {
+            const text = cell.output.written();
+            if (text.len == 0) {
+                parent.newline(1);
+                continue;
+            }
+            if (cell.content.leading_break) parent.breaks = @min(2, parent.breaks + 1);
+            try parent.flushBreaks();
+            try parent.out.writeAll(text);
+            parent.column = cell.content.column;
+            parent.newline(1);
+        }
+        if (parent.anchor != null) {
+            try parent.link();
+            parent.newline(1);
+        } else if (closed) parent.newline(2);
+        return parent;
+    }
+};
+
 const Render = struct {
     a: Allocator,
     out: *Io.Writer,
@@ -67,12 +118,20 @@ const Render = struct {
     column: usize = 0,
     breaks: usize = 0,
     pre: bool = false,
-    form: bool = false,
+    leading_break: bool = false,
     anchor: ?Str = null,
     lists: std.ArrayList(List) = .empty,
 
     fn newline(r: *Render, n: usize) void {
         r.breaks = @max(n, r.breaks);
+    }
+    fn flushBreaks(r: *Render) !void {
+        if (r.breaks == 0) return;
+        if (r.column != 0) {
+            try r.out.splatByteAll('\n', r.breaks);
+        } else r.leading_break = true;
+        r.breaks = 0;
+        r.column = 0;
     }
     fn word(r: *Render, text: Str) !void {
         if (text.len == 0) return;
@@ -84,11 +143,7 @@ const Render = struct {
         }
         const spacing = std.mem.findScalar(u8, ".,:;'\") ]}>!?", text[0]) == null;
         if (r.column > 0 and r.column + @as(usize, @intFromBool(spacing)) + width > r.opts.width) r.newline(1);
-        if (r.breaks > 0) {
-            if (r.column != 0) try r.out.splatByteAll('\n', r.breaks);
-            r.breaks = 0;
-            r.column = 0;
-        }
+        try r.flushBreaks();
         if (r.column > 0 and spacing) {
             try r.out.writeByte(' ');
             r.column += 1;
@@ -124,11 +179,20 @@ const Render = struct {
             try r.textRun(try std.fmt.allocPrint(r.a, "[{s}]", .{try r.url(href)}));
         }
     }
-    fn render(r: *Render, data: Str) !void {
+    fn render(root: *Render, data: Str) !void {
+        var r = root;
         if (std.ascii.findIgnoreCase(data, "<meta") != null and std.ascii.findIgnoreCase(data, "charset=") != null) r.opts.encoding = .utf8;
+        // libhtml discards the page when the outer frameset closes.
+        // Only buffer the document when that can actually happen.
+        var pending = Io.Writer.Allocating.init(root.a);
+        const destination = root.out;
+        if (std.ascii.findIgnoreCase(data, "</frameset") != null) root.out = &pending.writer;
+        defer root.out = destination;
+        var framesets: usize = 0;
         var scanner = html.Scanner{ .rest = data };
         var hidden: ?Str = null;
-        var tables: usize = 0;
+        var tables: std.ArrayList(Table) = .empty;
+        var form = false;
         while (scanner.next()) |item| {
             const end = item.kind == .end;
             if (hidden) |name| {
@@ -141,27 +205,55 @@ const Render = struct {
                 if (std.mem.trim(u8, decoded, " \t\r\n").len != 0) try r.link();
                 continue;
             }
-            if (item.is("script") or item.is("style") or item.is("title") or (tables > 0 and item.is("caption"))) {
+            if (item.is("frameset")) {
+                if (!end) {
+                    framesets += 1;
+                } else if (framesets > 0) {
+                    framesets -= 1;
+                    if (framesets == 0) return;
+                }
+            } else if (item.is("table")) {
+                if (end) {
+                    if (tables.pop()) |t| r = try t.finish(true);
+                } else try tables.append(root.a, .{ .parent = r, .aligned = floating(item) });
+            } else if (item.is("tr") or item.is("td") or item.is("th")) {
+                if (tables.items.len == 0) continue;
+                const t = &tables.items[tables.items.len - 1];
+                r = if (end or item.is("tr")) t.parent else try t.beginCell();
+            } else if (item.is("caption")) {
+                if (tables.items.len == 0 or end) continue;
+                const t = &tables.items[tables.items.len - 1];
+                if (!t.caption and !item.self_closing) hidden = item.text;
+                t.caption = true;
+            } else if (item.is("script") or item.is("style") or item.is("title") or item.is("noframes")) {
                 if (!end and !item.self_closing) hidden = item.text;
             } else if (item.is("a")) {
                 if (end) r.anchor = null else if (r.opts.links) {
                     r.anchor = item.attribute("href");
                 }
             } else if (item.is("img") and !end) {
-                const alignment = item.attribute("align") orelse "";
-                const floating = std.ascii.eqlIgnoreCase(alignment, "left") or std.ascii.eqlIgnoreCase(alignment, "right");
+                const float = floating(item);
                 const src = item.attribute("src") orelse continue;
                 // Floating content runs through a nested render call, with
                 // its own line width but sharing the outer text buffer.
-                if (floating and r.opts.links and r.breaks == 0) r.column = 0;
+                if (float and r.opts.links and r.breaks == 0) r.column = 0;
                 if (r.opts.links) try r.textRun(try std.fmt.allocPrint(r.a, "[image {s}]", .{try r.url(src)}));
                 try r.link();
-                if (floating) r.newline(1);
+                if (float) r.newline(1);
+            } else if (item.is("isindex")) {
+                r.newline(2);
+                if (!end) {
+                    const prompt = item.attribute("prompt") orelse "Index search terms:";
+                    try r.textRun(try html.decode(r.a, prompt, r.opts.encoding));
+                    try r.link();
+                    if (r.opts.links) try r.word("[formfield]");
+                    r.newline(2);
+                }
             } else if (item.is("form")) {
-                r.form = !end;
+                form = !end;
                 r.newline(2);
             } else if (item.is("input") or item.is("select") or item.is("textarea")) {
-                if (!end and r.form) {
+                if (!end and form) {
                     if (!item.is("input") and !item.self_closing) hidden = item.text;
                     if (r.opts.links and (!item.is("input") or validInput(item))) {
                         try r.word("[formfield]");
@@ -170,8 +262,10 @@ const Render = struct {
                 }
             } else if (item.is("hr")) {
                 r.newline(1);
-                try r.word("=======");
-                r.newline(2);
+                if (!end) {
+                    try r.word("=======");
+                    r.newline(2);
+                }
             } else if (item.is("ol") or item.is("ul") or item.is("dir") or item.is("menu")) {
                 if (end) _ = r.lists.pop() else try r.lists.append(r.a, .{
                     .style = List.typeOf(item, if (item.is("ol")) "1" else "disc"),
@@ -189,12 +283,11 @@ const Render = struct {
                 r.newline(2);
             } else if (item.is("p") or item.is("blockquote") or item.is("dl") or item.is("address") or (item.text.len == 2 and std.ascii.toLower(item.text[0]) == 'h' and item.text[1] >= '1' and item.text[1] <= '6')) {
                 r.newline(2);
-            } else if (item.is("table")) {
-                if (end) tables -|= 1 else tables += 1;
-                r.newline(if (end) 2 else 1);
-            } else if (item.is("br") or item.is("div") or item.is("tr") or item.is("td") or item.is("th") or item.is("dt") or item.is("dd")) r.newline(1);
+            } else if ((item.is("br") and !end) or item.is("center") or item.is("div") or item.is("dt") or item.is("dd")) r.newline(1);
         }
+        while (tables.pop()) |t| r = try t.finish(false);
         if (r.column > 0) try r.out.writeByte('\n');
+        if (root.out != destination) try destination.writeAll(pending.written());
     }
 };
 

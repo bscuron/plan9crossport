@@ -189,7 +189,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/hget.c` | 1 | Partial (HTTP only. Alternate network mounts, authentication, cookies, TLS, FTP and retry logic pending) |
 | `src/cmd/hist.c` | 1 | Partial (file versions, dated searches and diffs. Forced scans end at gaps beyond ten days) |
 | `src/cmd/hoc` | 7 | Partial (block statement boundaries, streamed long lines, lib9 decimal conversion, read lookahead, procedure and intrinsic syntax checks, diagnostic line numbers, input recovery and separate call and operand stack limits. Parser nesting and floating point rounding may differ) |
-| `src/cmd/htmlfmt` | 5 | Partial (form fields, table captions, floating images, nested lists, legacy alphabetic and Roman markers and diagnostics compared with plan9port. Complex tables and malformed markup differ) |
+| `src/cmd/htmlfmt` | 5 | Partial (form fields, table captions, floating images, nested lists, legacy alphabetic and Roman markers and diagnostics compared with plan9port. Compared nested and floating tables, omitted cell ends, text outside cells, per-cell links and lists, framesets, center and isindex prompts. Empty isindex prompts are handled safely where the reference aborts. Some malformed markup and native validation remain) |
 | `src/cmd/htmlroff` | 28 | Partial (HTML backend for shared roff interpreter. Macro packages, extended requests and symbols pending) |
 | `src/cmd/idiff.c` | 1 | Partial. Interactive merge and rc escapes. EOF cancels the merge. |
 | `src/cmd/import.c` | 1 | Partial (SSH import and export, -R remote helper, foreground only, diagnostics to stderr) |
