@@ -252,6 +252,24 @@ with tempfile.TemporaryDirectory() as home:
         compare("eqn", data=f".EQ\n{expression}\n.EN\n".encode())
     compare("eqn", "-d$$", data=b'here $include "eqdefs" frac(A,B)$.\n')
     compare("eqn", data=b".lf 42 example\n.EQ\ninclude term.eq\n.EN\n")
+    compare("eqn", "-d$$", data=b"left $x +\ny$ and $z$\nnext\n")
+    compare("eqn", "-d[]", data=b".lf\t42\tchapter extra\n[a\n+\nb\n= c] and [d]\n")
+    compare("eqn", "-d$$", data=b".lf8\n$x +\ninclude term.eq\n$.\n")
+    compare("eqn", "-s12", "-d$$", data=b"$x\n+\ny$ then $z\nover 3$.\n")
+    compare("eqn", "-d$$", data=b"one $x$ at EOF")
+    compare("eqn", data=b"complete\nunfinished")
+    compare("eqn", "-", data=b"stdin\n", normalize_program=True)
+    compare("eqn", "-d$$", data=b'word $"A\\"$B"\t+\n\tx$.\n')
+    compare("eqn", "-Q", data=b".EQ\nx\n.EN\n", normalize_program=True)
+    previous = env.get("TYPESETTER")
+    env["TYPESETTER"] = "cat"
+    data = b".EQ\nifdef cat !sqrt x! ifdef post !y!\n.EN\n"
+    compare("eqn", data=data)
+    compare("eqn", "-Tpost", data=data)
+    if previous is None:
+        del env["TYPESETTER"]
+    else:
+        env["TYPESETTER"] = previous
     compare("eqn", "absent.eq", normalize_program=True)
     for expression in ('include absent.eq', 'include "missing name"', 'x include absent.eq y'):
         compare("eqn", data=f".EQ\n{expression}\n.EN\n".encode(), normalize_program=True)
