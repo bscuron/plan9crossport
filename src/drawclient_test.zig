@@ -99,9 +99,43 @@ test "devdraw resize notification precedes the new screen attachment" {
     try t.expectEqualStrings("         64          48 ", info[72..96]);
 }
 
+test "libdraw initdraw selects explicit, environment and built-in fonts" {
+    var env = try t.environ.createMap(t.allocator);
+    defer env.deinit();
+    const server = env.get("P9_TEST_DEVDRAW") orelse return error.SkipZigTest;
+    const unicode = "src/font/lucm/unicode.9.font";
+    const missing = "src/font/no-such-font";
+    const Case = struct { setting: ?[]const u8 = null, name: ?[]const u8 = null, height: i32 };
+    for ([_]Case{
+        .{ .height = 15 },
+        .{ .setting = unicode, .height = 17 },
+        .{ .setting = missing, .name = "*default*", .height = 15 },
+        .{ .setting = missing, .height = 0 },
+        .{ .setting = unicode, .name = "", .height = 0 },
+    }) |case| {
+        if (case.setting) |setting| try env.put("font", setting) else {
+            _ = env.swapRemove("font");
+        }
+        var d: Display = undefined;
+        const setup = Display.Setup{ .size = "180x150", .title = "initdraw-check", .font = case.name };
+        if (case.height == 0) {
+            try t.expectError(error.FileNotFound, d.initDraw(t.io, t.allocator, &.{server}, &env, setup));
+            continue;
+        }
+        const screen = try d.initDraw(t.io, t.allocator, &.{server}, &env, setup);
+        defer d.close();
+        try t.expectEqual(3, screen.id);
+        const f = d.default_font.?;
+        try t.expectEqual(draw.Pt(18, case.height), try f.measure(.{ .utf8 = "AA" }, 2));
+        try t.expect(screen == try d.getWindow(.backup));
+        try t.expect(f == d.default_font.?);
+        f.deinit();
+        try t.expect(d.default_font == null);
+    }
+}
+
 test "libdraw named attachment, public screen, stacking and window origins" {
-    // Only the layer test can opt in to the reference X11 server. Keep
-    // the other process tests (particularly the clipboard) headless.
+    // Opt in to X11 only for private fixtures. Keep clipboard tests headless.
     var env = try t.environ.createMap(t.allocator);
     defer env.deinit();
     var empty = std.process.Environ.Map.init(t.allocator);
