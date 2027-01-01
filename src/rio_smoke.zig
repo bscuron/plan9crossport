@@ -515,13 +515,15 @@ extern "user32" fn SetPropW(HWND, Wide, win.HANDLE) callconv(.winapi) i32;
 extern "user32" fn GetPropW(HWND, Wide) callconv(.winapi) ?win.HANDLE;
 extern "user32" fn mouse_event(u32, u32, u32, u32, usize) callconv(.winapi) void;
 const activate_helper = 0x8002;
-const leaked_button = wide("RioTestReshapeButton");
+const leaked_button = wide("RioTestPickButton");
 const control_titles = [_]Wide{ wide("rio-reshape-pick"), wide("rio-reshape-start") };
 
 fn controls() !void {
     const instance = GetModuleHandleW(null) orelse return error.NoModule;
+    var survivor: HWND = undefined;
     for (control_titles, [_]i32{ 90, 690 }) |title, x| {
         const top = CreateWindowExW(0x40000, wide("STATIC"), title, 0x90000100, x, 150, 400, 400, null, null, instance, null) orelse return error.CreateWindow;
+        survivor = top;
         _ = CreateWindowExW(0, wide("BUTTON"), title, 0x50000000, 20, 20, 330, 320, top, null, instance, null) orelse return error.CreateControl;
     }
     const timer = SetTimer(null, 0, 45000, null);
@@ -550,7 +552,8 @@ fn controls() !void {
             continue;
         }
         if (msg.id >= 0x204 and msg.id <= 0x20e) {
-            if (SetPropW(msg.hwnd.?, leaked_button, @ptrFromInt(1)) == 0) return error.MarkButton;
+            // Retain evidence of a leaked click after Delete closes the target.
+            if (SetPropW(survivor, leaked_button, @ptrFromInt(1)) == 0) return error.MarkButton;
         }
         _ = DispatchMessageW(&msg);
     }
@@ -569,15 +572,21 @@ fn moveTo(window: HWND, x: i32, y: i32) !void {
     return error.UnexpectedInputTarget;
 }
 
-fn beginReshape(manager_pid: u32, host: HWND, foreground: HWND, target: HWND, first: bool) !void {
+fn chooseAction(manager_pid: u32, host: HWND, index: i32, count: i32) !void {
     try moveTo(host, 610, 90);
     {
         mouse_event(8, 0, 0, 0, 0);
         defer mouse_event(16, 0, 0, 0, 0);
         const popup = try waitForWindow(manager_pid, wide("Plan9RioMenu"));
-        try moveTo(popup, 610, if (first) 106 else 90);
+        var r: Rect = undefined;
+        if (GetWindowRect(popup, &r) == 0) return error.MenuMissing;
+        const row = @divExact(r.bottom - r.top - 4, count);
+        try moveTo(popup, 610, r.top + 2 + index * row + @divTrunc(row, 2));
     }
     Sleep(200);
+}
+fn beginPick(manager_pid: u32, host: HWND, foreground: HWND, target: HWND, index: i32) !void {
+    try chooseAction(manager_pid, host, index, 5);
     // Reproduce background capture, where Windows may deliver clicks
     // over a foreign HWND to that application instead of rio.
     if (PostMessageW(foreground, activate_helper, manager_pid, 0) == 0) return error.HelperActivation;
@@ -587,7 +596,7 @@ fn beginReshape(manager_pid: u32, host: HWND, foreground: HWND, target: HWND, fi
 
 // Disposable desktop only. Exercise the native mouse queue from opening
 // the menu through the final release. No WM_COMMAND or forwarded clicks.
-fn realReshape(init: std.process.Init, rio_exe: []const u8) !void {
+fn realPicks(init: std.process.Init, rio_exe: []const u8) !void {
     const a = init.arena.allocator();
     const path = try std.process.executablePathAlloc(init.io, a);
     var helper = try std.process.spawn(init.io, .{ .argv = &.{ path, "--controls" } });
@@ -637,7 +646,7 @@ fn realReshape(init: std.process.Init, rio_exe: []const u8) !void {
     // of a chord should reach the foreground controls or change desktops.
     const Stage = enum { target, pick, aim, sweep };
     for ([_]Stage{ .target, .pick, .aim, .sweep }) |stage| {
-        try beginReshape(manager_pid, host, top[1], buttons[0], stage == .target);
+        try beginPick(manager_pid, host, top[1], buttons[0], 1);
         if (stage == .aim or stage == .sweep) {
             mouse_event(8, 0, 0, 0, 0);
             mouse_event(16, 0, 0, 0, 0);
@@ -663,19 +672,19 @@ fn realReshape(init: std.process.Init, rio_exe: []const u8) !void {
             Sleep(100);
         }
         Sleep(200);
-        for (top, buttons, before) |h, button, box| {
-            if (GetPropW(button, leaked_button) != null or GetPropW(h, leaked_button) != null) return error.CancelReachedControl;
+        if (GetPropW(top[1], leaked_button) != null) return error.CancelReachedControl;
+        for (top, before) |h, box| {
             if (IsWindowVisible(h) == 0) return error.CancelSwitchedDesktop;
             try expectBox(h, box);
         }
     }
-    try beginReshape(manager_pid, host, top[1], buttons[0], false);
+    try beginPick(manager_pid, host, top[1], buttons[0], 1);
     // A fast click can finish between two 16 ms capture polls.
     mouse_event(8, 0, 0, 0, 0);
     mouse_event(16, 0, 0, 0, 0);
     Sleep(200);
     for (top, 0..) |h, i| try expectBox(h, before[i]);
-    if (GetPropW(buttons[0], leaked_button) != null) return error.PickReachedControl;
+    if (GetPropW(top[1], leaked_button) != null) return error.PickReachedControl;
 
     try moveTo(buttons[1], 920, 420);
     var red = false;
@@ -701,18 +710,73 @@ fn realReshape(init: std.process.Init, rio_exe: []const u8) !void {
         }
     }
     Sleep(200);
-    for (buttons) |button| if (GetPropW(button, leaked_button) != null) return error.SweepReachedControl;
+    if (GetPropW(top[1], leaked_button) != null) return error.SweepReachedControl;
     try expectBox(top[1], before[1]);
     try expectBox(top[0], .{ .left = 164, .top = 244, .right = 916, .bottom = 416 });
     if (!red) return error.MissingRedOutline;
     std.debug.print("two-stage Reshape over foreign child controls passed\n", .{});
+
+    // Move starts on the press and tracks across a held interval. A
+    // timer must not infer release when the hook swallowed the press.
+    try beginPick(manager_pid, host, top[1], buttons[0], 2);
+    {
+        mouse_event(8, 0, 0, 0, 0);
+        defer mouse_event(16, 0, 0, 0, 0);
+        Sleep(100);
+        if (SetCursorPos(180, 320) == 0) return error.CursorMove;
+        Sleep(100);
+    }
+    Sleep(200);
+    if (GetPropW(top[1], leaked_button) != null) return error.MoveReachedControl;
+    const moved = Rect{ .left = 124, .top = 214, .right = 876, .bottom = 386 };
+    try expectBox(top[0], moved);
+    try expectBox(top[1], before[1]);
+
+    // Delete and Hide require the same client at both endpoints.
+    for ([_]i32{ 3, 4 }) |action| {
+        try beginPick(manager_pid, host, top[1], buttons[0], action);
+        {
+            mouse_event(8, 0, 0, 0, 0);
+            defer mouse_event(16, 0, 0, 0, 0);
+            try moveTo(buttons[1], 920, 420);
+        }
+        Sleep(200);
+        for (top) |h| if (IsWindowVisible(h) == 0) return error.CrossClientPick;
+        if (GetPropW(top[1], leaked_button) != null) return error.PickReachedControl;
+    }
+    try beginPick(manager_pid, host, top[1], buttons[0], 4);
+    mouse_event(8, 0, 0, 0, 0);
+    mouse_event(16, 0, 0, 0, 0);
+    try expectFrames(manager_pid, 4);
+    if (IsWindow(top[0]) == 0 or IsWindowVisible(top[0]) != 0) return error.WrongClientHidden;
+    try chooseAction(manager_pid, host, 5, 6);
+    try expectFrames(manager_pid, 8);
+    try expectBox(top[0], moved);
+    if (GetPropW(top[1], leaked_button) != null) return error.HideReachedControl;
+
+    // Shift on release must never kill an adopted process and its
+    // other windows, even when Delete is selected through a grab.
+    try beginPick(manager_pid, host, top[1], buttons[0], 3);
+    mouse_event(8, 0, 0, 0, 0);
+    keybd_event(0x10, 0x2a, 0, 0);
+    Sleep(50);
+    mouse_event(16, 0, 0, 0, 0);
+    keybd_event(0x10, 0x2a, 2, 0);
+    for (0..50) |_| {
+        if (IsWindow(top[0]) == 0) break;
+        Sleep(50);
+    } else return error.DeleteMissedTarget;
+    if (IsWindowVisible(top[1]) == 0) return error.WrongClientClosed;
+    if (GetPropW(top[1], leaked_button) != null) return error.DeleteReachedControl;
+    try expectBox(top[1], before[1]);
+    std.debug.print("Move, Hide and Delete over foreign child controls passed\n", .{});
 }
 
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     if (args.len == 2 and std.mem.eql(u8, args[1], "--controls")) return controls();
-    if (args.len == 3 and std.mem.eql(u8, args[1], "--reshape")) return realReshape(init, args[2]);
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--reshape")) return realPicks(init, args[2]);
     if (args.len == 3 and std.mem.eql(u8, args[1], "--child")) return child(init, args[2]);
     if (args.len != 2) return error.ExpectedRioExecutable;
     const path = try std.process.executablePathAlloc(init.io, a);

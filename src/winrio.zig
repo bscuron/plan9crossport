@@ -96,13 +96,13 @@ fn tabHook(code: i32, message: usize, data: isize) callconv(.winapi) isize {
 }
 
 // Background capture cannot guarantee a pick over a foreign window.
-// During Reshape consume button edges (including wheel ticks), leaving
+// During menu picks consume button edges (including wheel ticks), leaving
 // motion and hit testing to the normal message loop. Consumed events
 // need not update GetAsyncKeyState, so track the chord here for ungrab.
-fn reshapeButton(code: i32, message: usize, data: isize) callconv(.winapi) isize {
+fn pickButton(code: i32, message: usize, data: isize) callconv(.winapi) isize {
     if (code == 0 and message >= 0x201 and message <= 0x20e) {
         if (active) |m| if (m.host) |host| {
-            if (m.grabbingReshape()) {
+            if (m.grabbingPick()) {
                 const Mouse = extern struct { point: Point, data: u32 };
                 const event: *const Mouse = @ptrFromInt(@as(usize, @bitCast(data)));
                 const mask: usize = switch (message) {
@@ -113,13 +113,16 @@ fn reshapeButton(code: i32, message: usize, data: isize) callconv(.winapi) isize
                     else => 0, // wheel ticks have no separate release
                 };
                 const buttons = switch (message) {
-                    0x201, 0x204, 0x207, 0x20b => m.reshape_buttons | mask,
-                    else => m.reshape_buttons & ~mask,
+                    0x201, 0x204, 0x207, 0x20b => m.pick_buttons | mask,
+                    else => m.pick_buttons & ~mask,
                 };
                 var p = event.point;
                 _ = MapWindowPoints(null, host, &p, 1);
-                if (PostMessageW(host, ui.grab_message, message | (buttons << 16), ui.mousePoint(p.x, p.y)) != 0) {
-                    m.reshape_buttons = buttons;
+                // selectwin reports Shift at release, even if the key is
+                // already up by the time Delete handles the queued click.
+                const keys = if (message == 0x205 and m.select == 4 and GetAsyncKeyState(0x10) < 0) buttons | 4 else buttons;
+                if (PostMessageW(host, ui.grab_message, message | (keys << 16), ui.mousePoint(p.x, p.y)) != 0) {
+                    m.pick_buttons = buttons;
                     return 1;
                 }
             }
@@ -576,8 +579,8 @@ const Manager = struct {
     live_resize: bool,
     select: ?usize = null,
     picked: ?HWND = null,
-    reshape_hook: ?Handle = null,
-    reshape_buttons: usize = 0,
+    pick_hook: ?Handle = null,
+    pick_buttons: usize = 0,
     adopt_pid: ?u32 = null,
     debug: bool = false,
     last_report: ?HWND = null,
@@ -956,22 +959,25 @@ const Manager = struct {
         c.desktop = m.desktop;
         c.state = .mapped;
     }
-    fn grabbingReshape(m: *Manager) bool {
-        return m.reshape_hook != null and (m.select == 11 or ui.sweeping() or ui.draining());
+    fn picking(m: *Manager) bool {
+        return m.select != null or ui.sweeping() or (m.drag != null and m.drag.?.down == 0x204);
     }
-    fn releaseReshape(m: *Manager) void {
-        const hook = m.reshape_hook orelse return;
-        m.reshape_hook = null;
-        m.reshape_buttons = 0;
+    fn grabbingPick(m: *Manager) bool {
+        return m.pick_hook != null and (m.picking() or ui.draining());
+    }
+    fn releasePick(m: *Manager) void {
+        const hook = m.pick_hook orelse return;
+        m.pick_hook = null;
+        m.pick_buttons = 0;
         _ = UnhookWindowsHookEx(hook);
     }
     fn selectTarget(m: *Manager, host: HWND, id: usize) void {
-        m.releaseReshape();
+        m.releasePick();
         m.select = id;
         m.picked = null;
         captureForeground(host);
         _ = SetCapture(host);
-        if (id == 11) m.reshape_hook = SetWindowsHookExW(14, reshapeButton, m.instance, 0);
+        m.pick_hook = SetWindowsHookExW(14, pickButton, m.instance, 0);
         _ = SetTimer(host, 2, 16, null);
         ui.grabPointer(host, .target);
     }
@@ -1057,9 +1063,9 @@ const Manager = struct {
     // over its own windows. Follow the gesture across client windows until
     // its button comes up, including after Move changes selection to drag.
     fn checkSelection(m: *Manager, host: HWND) void {
-        // During Reshape, keep the outline tracking the desktop cursor
+        // During a menu pick, keep the outline tracking the desktop cursor
         // even if Windows granted only a background grab.
-        if ((m.reshape_hook == null and GetCapture() != host) or
+        if ((m.pick_hook == null and GetCapture() != host) or
             (m.select == null and m.drag == null and !ui.sweeping()))
         {
             _ = KillTimer(host, 2);
@@ -1071,13 +1077,13 @@ const Manager = struct {
             // Crossing a foreign client can restore its class cursor.
             // Keep rio's original grab cursor until the button comes up.
             d.pointer();
-            const pressed = GetAsyncKeyState(d.key()) < 0;
+            const pressed = m.pick_hook != null or GetAsyncKeyState(d.key()) < 0;
             _ = m.motion(host, if (pressed) 0x200 else d.down + 1, p, false);
             return;
         }
         // Consumed button messages need not update GetAsyncKeyState.
         // Use the timer only for motion when the grab supplies both edges.
-        if (m.reshape_hook != null) {
+        if (m.pick_hook != null) {
             if (m.select != null) {
                 ui.pointer(.target);
             } else {
@@ -1221,7 +1227,7 @@ const Manager = struct {
         if (!std.meta.eql(c.box, d.base)) c.place(d.base);
     }
     fn endGesture(m: *Manager) void {
-        m.releaseReshape();
+        m.releasePick();
         m.select = null;
         m.picked = null;
         if (m.host) |host| _ = KillTimer(host, 2);
@@ -1291,7 +1297,7 @@ fn frameProc(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
 }
 fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
     const m = active orelse return DefWindowProcW(hwnd, msg, w, l);
-    defer if (!m.grabbingReshape()) m.releaseReshape();
+    defer if (!m.grabbingPick()) m.releasePick();
     if (msg == 0x21) return 3; // MA_NOACTIVATE
     if (msg == 0x20) {
         if (m.drag) |drag| {
@@ -1307,15 +1313,16 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
         // A delayed client event must never open a new menu.
         const button: u32 = @intCast(w & 0xffff);
         const tracking = button <= 0x209 and (m.select != null or m.drag != null or ui.sweeping());
-        if (button >= 0x201 and button <= 0x20e and (tracking or m.grabbingReshape()))
+        if (button >= 0x201 and button <= 0x20e and (tracking or m.grabbingPick()))
             return procedure(hwnd, button, w >> 16, l);
         return 0;
     }
     // selectwin, sweep and sweepdrag cancel on any other button.
     // Like ungrab, swallow the rest of a chord until all buttons are up.
-    if ((m.select == 11 or ui.sweeping()) and msg >= 0x201 and msg <= 0x20e and msg != 0x204 and msg != 0x205) {
+    if (m.picking() and msg >= 0x201 and msg <= 0x20e and msg != 0x204 and msg != 0x205) {
         m.select = null;
         m.picked = null;
+        m.drag = null;
         ui.cancelButtons(hwnd, w);
         return 0;
     }
@@ -1469,7 +1476,7 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     }
     _ = ShowWindow(input_window.?, 4);
     manager.host = host;
-    defer manager.releaseReshape();
+    defer manager.releasePick();
     tab_held = false;
     const keys = SetWindowsHookExW(13, tabHook, instance, 0);
     if (keys == null) std.debug.print("rio: could not grab Alt+Tab\n", .{});
