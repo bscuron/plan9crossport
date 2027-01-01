@@ -22,18 +22,41 @@ pub const DMDIR = 0x80000000;
 /// As in lib9/open.c, ORCLOSE removes the name immediately. Close the
 /// returned descriptor with File.close, including for directory opens.
 pub fn p9open(io: Io, dir: Io.Dir, name: []const u8, mode: u32) !Io.File {
-    return openAt(io, dir, name, mode, null);
+    return openAt(io, dir, name, mode, .open);
 }
 
 pub fn p9create(io: Io, dir: Io.Dir, name: []const u8, mode: u32, perm: u32) !Io.File {
-    return openAt(io, dir, name, mode, perm);
+    return openAt(io, dir, name, mode, .{ .create = perm });
 }
 
-fn openAt(io: Io, dir: Io.Dir, name: []const u8, mode: u32, perm: ?u32) !Io.File {
+/// The lib9 opentemp interface accepts open flags. Reserve the new name
+/// exclusively with those flags so an intervening path replacement cannot
+/// redirect the open to another file.
+pub fn opentemp(io: Io, dir: Io.Dir, template: []u8, mode: u32) !Io.File {
+    const candidate = try @import("path.zig").TempName.init(template);
+    for (0..128) |_| {
+        const name = try candidate.next(io);
+        return openAt(io, dir, name, mode, .temporary) catch |err| switch (err) {
+            error.PathAlreadyExists => continue,
+            else => return err,
+        };
+    }
+    return error.PathAlreadyExists;
+}
+
+const Action = union(enum) { open, create: u32, temporary };
+
+fn openAt(io: Io, dir: Io.Dir, name: []const u8, mode: u32, action: Action) !Io.File {
+    const perm: ?u32 = switch (action) {
+        .open => null,
+        .create => |bits| bits,
+        .temporary => 0o600,
+    };
+    const temporary = action == .temporary;
     const creating_dir = (perm orelse 0) & DMDIR != 0;
     const creating_file = perm != null and !creating_dir;
     const common: u32 = OCEXEC | ORCLOSE | OLOCK;
-    const extra: u32 = if (creating_file) OEXCL else ONONBLOCK;
+    const extra: u32 = if (creating_file and !temporary) OEXCL else ONONBLOCK;
     if (creating_dir) {
         if (mode & ~common != OREAD) return error.BadDirectoryMode;
     } else if (mode & ~(common | 3 | OTRUNC | ODIRECT | OAPPEND | extra) != 0 or mode & 3 == OEXEC) {
@@ -44,9 +67,9 @@ fn openAt(io: Io, dir: Io.Dir, name: []const u8, mode: u32, perm: ?u32) !Io.File
         try dir.createDir(io, name, if (windows) .default_dir else .fromMode(@intCast(perm.? & 0o777)));
     }
     const file = if (windows)
-        try openWindows(io, dir, name, mode, creating_file)
+        try openWindows(io, dir, name, if (temporary) mode | OEXCL else mode, creating_file, temporary)
     else
-        try openPosix(io, dir, name, mode, if (creating_file) perm else null);
+        try openPosix(io, dir, name, mode, if (creating_file) perm else null, temporary);
     if (mode & ORCLOSE != 0) {
         // remove(3) accepts either a file or an empty directory. Failure
         // (for example a nonempty directory) does not invalidate the open.
@@ -58,13 +81,13 @@ fn openAt(io: Io, dir: Io.Dir, name: []const u8, mode: u32, perm: ?u32) !Io.File
     return file;
 }
 
-fn openPosix(io: Io, dir: Io.Dir, name: []const u8, mode: u32, perm: ?u32) !Io.File {
+fn openPosix(io: Io, dir: Io.Dir, name: []const u8, mode: u32, perm: ?u32, temporary: bool) !Io.File {
     const access = mode & 3;
     var flags: posix.O = .{
         .ACCMODE = @fromBackingInt(@intCast(access)),
         .CREAT = perm != null,
-        .TRUNC = perm != null or mode & OTRUNC != 0,
-        .EXCL = mode & OEXCL != 0,
+        .TRUNC = (perm != null and !temporary) or mode & OTRUNC != 0,
+        .EXCL = temporary or mode & OEXCL != 0,
         .APPEND = mode & OAPPEND != 0,
         .NONBLOCK = mode & ONONBLOCK != 0,
         .CLOEXEC = mode & OCEXEC != 0,
@@ -72,6 +95,7 @@ fn openPosix(io: Io, dir: Io.Dir, name: []const u8, mode: u32, perm: ?u32) !Io.F
     // u.h defines O_DIRECT as zero on systems without it.
     if (@hasField(posix.O, "DIRECT")) flags.DIRECT = mode & ODIRECT != 0;
     const fd = try posix.openat(dir.handle, name, flags, @intCast((perm orelse 0) & 0o7777));
+    errdefer if (temporary) dir.deleteFile(io, name) catch {};
     var file = Io.File{ .handle = fd, .flags = .{ .nonblocking = flags.NONBLOCK } };
     errdefer file.close(io);
     if (mode & OLOCK != 0) {
@@ -94,9 +118,10 @@ fn openPosix(io: Io, dir: Io.Dir, name: []const u8, mode: u32, perm: ?u32) !Io.F
     return file;
 }
 
-/// Request APPEND_DATA without WRITE_DATA so the kernel selects the end
-/// of the file for each write, including writes from independent handles.
-fn appendWindows(dir: Io.Dir, name: []const u8, mode: u32, create: bool) !Io.File {
+/// Request only the access needed for a read-only temporary file or an
+/// append handle. APPEND_DATA without WRITE_DATA leaves positioning to
+/// the kernel on every write, including writes from independent handles.
+fn openSpecialWindows(dir: Io.Dir, name: []const u8, mode: u32, create: bool) !Io.File {
     const w = std.os.windows;
     const wide = try Io.Threaded.sliceToPrefixedFileW(dir.handle, name, .{});
     const path = wide.span();
@@ -108,7 +133,7 @@ fn appendWindows(dir: Io.Dir, name: []const u8, mode: u32, create: bool) !Io.Fil
     switch (w.ntdll.NtCreateFile(
         &handle,
         .{
-            .SPECIFIC = .{ .FILE = .{ .READ_DATA = mode & 3 == ORDWR, .APPEND_DATA = true, .READ_ATTRIBUTES = true } },
+            .SPECIFIC = .{ .FILE = .{ .READ_DATA = mode & 3 != OWRITE, .APPEND_DATA = mode & 3 != OREAD, .READ_ATTRIBUTES = true } },
             .STANDARD = .{ .SYNCHRONIZE = true },
         },
         &.{
@@ -158,22 +183,23 @@ fn lockWindows(file: Io.File, shared: bool) !void {
         };
 }
 
-fn openWindows(io: Io, dir: Io.Dir, name: []const u8, mode: u32, create: bool) !Io.File {
+fn openWindows(io: Io, dir: Io.Dir, name: []const u8, mode: u32, create: bool, temporary: bool) !Io.File {
     if (mode & ONONBLOCK != 0) return error.UnsupportedMode;
     const access: Io.Dir.OpenFileOptions.Mode = switch (mode & 3) {
         OREAD => .read_only,
         OWRITE => .write_only,
         else => .read_write,
     };
-    if (!create and mode & OTRUNC != 0 and access == .read_only) return error.AccessDenied;
+    if ((!create or temporary) and mode & OTRUNC != 0 and access == .read_only) return error.AccessDenied;
     // Match the status flags left by lib9 after its OCEXEC handling.
     const append = access != .read_only and mode & (OAPPEND | OCEXEC) == OAPPEND;
-    const file = if (append) try appendWindows(dir, name, mode, create) else if (create) blk: {
+    const file = if (append or (temporary and access == .read_only)) try openSpecialWindows(dir, name, mode, create) else if (create) blk: {
         const created = try dir.createFile(io, name, .{ .read = access == .read_write, .exclusive = mode & OEXCL != 0 });
         if (access != .read_only) break :blk created;
         defer created.close(io);
         break :blk try dir.openFile(io, name, .{});
     } else try dir.openFile(io, name, .{ .mode = access });
+    errdefer if (temporary) dir.deleteFile(io, name) catch {};
     errdefer file.close(io);
     if (!append and !create and mode & OTRUNC != 0) try file.setLength(io, 0);
     if (mode & OLOCK != 0) try lockWindows(file, access == .read_only);
@@ -284,6 +310,30 @@ pub fn sendfd(io: Io, socket: Io.File, file: Io.File) !void {
 pub fn recvfd(io: Io, socket: Io.File) !Io.File {
     if (!fdpass.supported) return error.Unsupported;
     return fdpass.receive(io, stream(socket));
+}
+
+/// Close a native file and report delayed write errors. DirectoryReader
+/// owns its descriptor and closes it through DirectoryReader.close.
+pub fn p9close(file: Io.File) !void {
+    if (windows) {
+        if (std.os.windows.ntdll.NtClose(file.handle) != .SUCCESS) return error.CloseFailed;
+        return;
+    }
+    // Never retry close after EINTR: the number may already be reused.
+    switch (posix.errno(posix.system.close(file.handle))) {
+        .SUCCESS => {},
+        .BADF => return error.BadDescriptor,
+        .IO => return error.InputOutput,
+        else => return error.CloseFailed,
+    }
+}
+
+pub const p9write = write;
+
+/// Read exactly one 9P record without buffering bytes of the next frame.
+pub fn read9pmsg(io: Io, file: Io.File, buf: []u8) !usize {
+    var reader = file.readerStreaming(io, &.{});
+    return @import("ninep.zig").read9pmsg(&reader.interface, buf);
 }
 
 /// Read through short transfers. EOF before any data returns zero.
@@ -1088,4 +1138,58 @@ test "p9pipe carries byte streams both ways and delivers EOF after the last dupl
         try t.expectEqualStrings("a\x00b", buf[0..3]);
         try t.expectEqual(0, try readn(t.io, peer, &buf));
     }
+}
+
+test "opentemp uses open flags, private permissions and immediate removal" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = tmp.dir;
+    var invalid = "tmp.XXXXX".*;
+    try t.expectError(error.InvalidTemplate, opentemp(t.io, d, &invalid, ORDWR));
+    var bad_mode = "bad.XXXXXX".*;
+    try t.expectError(error.UnsupportedMode, opentemp(t.io, d, &bad_mode, OWRITE | OEXCL));
+    try t.expectError(error.FileNotFound, d.statFile(t.io, &bad_mode, .{}));
+    for ([_]u32{ OREAD, OWRITE, ORDWR }) |mode| {
+        var template = "trial.XXXXXXXX\x00tail".*;
+        const file = try opentemp(t.io, d, &template, mode);
+        const name = std.mem.sliceTo(&template, 0);
+        try t.expectEqualStrings("trial.", name[0..6]);
+        try t.expectEqualStrings("\x00tail", template[name.len..]);
+        const info = try d.statFile(t.io, name, .{});
+        if (!windows) {
+            try t.expectEqual(0, info.permissions.toMode() & 0o077);
+            const flags = posix.system.fcntl(file.handle, posix.F.GETFL, @as(usize, 0));
+            try t.expectEqual(mode, @as(u32, @intCast(flags & 3)));
+        }
+        try p9close(file);
+    }
+    var temp = "private.XXXXXX".*;
+    const file = try opentemp(t.io, d, &temp, ORDWR | OAPPEND | ORCLOSE);
+    defer file.close(t.io);
+    try t.expectError(error.FileNotFound, d.statFile(t.io, &temp, .{}));
+    try t.expectEqual(3, try p9write(t.io, file, "abc"));
+    _ = try p9seek(file, 0, .start);
+    try t.expectEqual(1, try p9write(t.io, file, "d"));
+    var buf: [4]u8 = undefined;
+    try t.expectEqual(4, try file.readPositionalAll(t.io, &buf, 0));
+    try t.expectEqualStrings("abcd", &buf);
+}
+
+test "descriptor read9pmsg stops at record boundaries and tolerates truncated headers" {
+    if (!windows and !fdpass.supported) return error.SkipZigTest;
+    const t = std.testing;
+    const pipe = try p9pipe();
+    defer pipe[1].close(t.io);
+    {
+        defer pipe[0].close(t.io);
+        _ = try p9write(t.io, pipe[0], "\x05\x00\x00\x00a\x05\x00\x00\x00b\x03");
+    }
+    var buf: [10]u8 = undefined;
+    for ("ab") |c| {
+        try t.expectEqual(5, try read9pmsg(t.io, pipe[1], &buf));
+        try t.expectEqual(c, buf[4]);
+    }
+    try t.expectEqual(0, try read9pmsg(t.io, pipe[1], &buf));
+    if (!windows) try t.expectError(error.BadDescriptor, p9close(.{ .handle = -1, .flags = .{ .nonblocking = false } }));
 }
