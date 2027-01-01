@@ -74,7 +74,8 @@ pub fn readipifc(a: Alloc, network: ?Str, old: ?*Ipifc, index: i32) !?*Ipifc {
     var list = List{ .a = a, .index = index };
     errdefer freeipifc(a, list.head);
     switch (os) {
-        .linux, .openbsd, .freebsd, .netbsd, .dragonfly, .macos => try unixInterfaces(&list),
+        .linux => try linuxInterfaces(&list),
+        .openbsd, .freebsd, .netbsd, .dragonfly, .macos => try unixInterfaces(&list),
         .windows => try windowsInterfaces(&list),
         else => return error.NotImplemented,
     }
@@ -131,16 +132,134 @@ fn socketAddress(sa: *const std.c.sockaddr, v4: bool) Address {
     return if (v4) ip.v4tov6(bytes[4..8].*) else bytes[8..24].*;
 }
 
-fn linuxMtu(dev: Str) u32 {
-    const linux = std.os.linux;
-    const fd = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
-    if (linux.errno(fd) != .SUCCESS) return 0;
-    defer _ = linux.close(@intCast(fd));
-    var req = std.mem.zeroes(linux.ifreq);
-    const n = @min(req.ifrn.name.len - 1, dev.len);
-    @memcpy(req.ifrn.name[0..n], dev[0..n]);
-    if (linux.ioctl(@intCast(fd), linux.SIOCGIFMTU, @intFromPtr(&req)) != 0) return 0;
-    return @intCast(@max(0, req.ifru.mtu));
+const linux = std.os.linux;
+const AddrMsg = extern struct {
+    family: u8,
+    prefix: u8,
+    flags: u8 = 0,
+    scope: u8 = 0,
+    index: u32,
+};
+
+// Both netlink messages and their attributes use native byte order and
+// four-byte padding. Lengths include the header but omit the padding.
+fn record(comptime H: type, bytes: *Str) !struct { header: H, data: Str } {
+    if (bytes.len < @sizeOf(H)) return error.InterfaceReadFailed;
+    const h = std.mem.bytesToValue(H, bytes.*[0..@sizeOf(H)]);
+    if (h.len < @sizeOf(H) or h.len > bytes.len) return error.InterfaceReadFailed;
+    const data = bytes.*[@sizeOf(H)..h.len];
+    bytes.* = bytes.*[@min(bytes.len, std.mem.alignForward(usize, h.len, 4))..];
+    return .{ .header = h, .data = data };
+}
+
+fn linuxLink(list: *List, data: Str) !void {
+    if (data.len < @sizeOf(linux.ifinfomsg)) return error.InterfaceReadFailed;
+    const link = std.mem.bytesToValue(linux.ifinfomsg, data[0..@sizeOf(linux.ifinfomsg)]);
+    if (link.index < 0) return error.InterfaceReadFailed;
+    var attrs = data[@sizeOf(linux.ifinfomsg)..];
+    var name: Str = "nil";
+    var ether: [6]u8 = @splat(0);
+    var mtu: u32 = 0;
+    while (attrs.len != 0) {
+        const attr = try record(linux.rtattr, &attrs);
+        switch (attr.header.type.link) {
+            .IFNAME => name = std.mem.sliceTo(attr.data, 0),
+            .MTU => if (attr.data.len >= 4) {
+                mtu = std.mem.bytesToValue(u32, attr.data[0..4]);
+            },
+            .ADDRESS => if (link.type == 1 and attr.data.len == 6) {
+                ether = attr.data[0..6].*;
+            },
+            else => {},
+        }
+    }
+    const ifc = try list.interface(@intCast(link.index), name) orelse return;
+    ifc.mtu = mtu;
+    ifc.rp.linkmtu = mtu;
+    ifc.ether = ether;
+}
+
+fn linuxAddress(list: *List, data: Str) !void {
+    if (data.len < @sizeOf(AddrMsg)) return error.InterfaceReadFailed;
+    const msg = std.mem.bytesToValue(AddrMsg, data[0..@sizeOf(AddrMsg)]);
+    var link = list.head;
+    while (link) |node| : (link = node.next) if (node.index == msg.index) break;
+    const ifc = link orelse return;
+    var attrs = data[@sizeOf(AddrMsg)..];
+    var address: ?Str = null;
+    var local: ?Str = null;
+    var cache: ?Str = null;
+    while (attrs.len != 0) {
+        const attr = try record(linux.rtattr, &attrs);
+        switch (attr.header.type.addr) {
+            .ADDRESS => address = attr.data,
+            .LOCAL => local = attr.data,
+            .CACHEINFO => cache = attr.data,
+            else => {},
+        }
+    }
+    const raw = address orelse local orelse {
+        _ = try ifc.add(list.a, ip.IPnoaddr, ip.IPnoaddr);
+        return;
+    };
+    const v4 = msg.family == linux.AF.INET;
+    if (!v4 and msg.family != linux.AF.INET6) return;
+    const size: u8 = if (v4) 4 else 16;
+    if (raw.len < size or msg.prefix > size * 8) return error.InterfaceReadFailed;
+    const addr = if (v4) ip.v4tov6(raw[0..4].*) else raw[0..16].*;
+    // Linux.c copies only whole prefix bytes.
+    const mask = ip.mask((16 - size + msg.prefix / 8) * 8);
+    const item = try ifc.add(list.a, addr, mask);
+    if (cache) |info| {
+        if (info.len < 16) return error.InterfaceReadFailed;
+        item.preflt = std.mem.bytesToValue(u32, info[0..4]);
+        item.validlt = std.mem.bytesToValue(u32, info[4..8]);
+    }
+}
+
+fn linuxReply(list: *List, buf: Str) !bool {
+    var bytes = buf;
+    while (bytes.len != 0) {
+        const msg = try record(linux.nlmsghdr, &bytes);
+        if (msg.header.flags & linux.NLM_F_DUMP_INTR != 0) return error.InterfaceReadFailed;
+        switch (msg.header.type) {
+            .DONE => return true,
+            .RTM_NEWLINK => try linuxLink(list, msg.data),
+            .RTM_NEWADDR => try linuxAddress(list, msg.data),
+            else => return error.InterfaceReadFailed,
+        }
+    }
+    return false;
+}
+
+fn linuxInterfaces(list: *List) !void {
+    const sock = linux.socket(linux.AF.NETLINK, linux.SOCK.RAW | linux.SOCK.CLOEXEC, linux.NETLINK.ROUTE);
+    if (linux.errno(sock) != .SUCCESS) return error.InterfaceReadFailed;
+    const fd: i32 = @intCast(sock);
+    defer _ = linux.close(fd);
+    const kernel = linux.sockaddr.nl{ .pid = 0, .groups = 0 };
+    const Request = extern struct { header: linux.nlmsghdr, family: u32 = 0 };
+    for ([_]linux.NetlinkMessageType{ .RTM_GETLINK, .RTM_GETADDR }) |kind| {
+        const req = Request{ .header = .{
+            .len = @sizeOf(Request),
+            .type = kind,
+            .flags = linux.NLM_F_REQUEST | linux.NLM_F_DUMP,
+            .seq = 1,
+            .pid = 0,
+        } };
+        if (linux.sendto(fd, std.mem.asBytes(&req), @sizeOf(Request), 0, @ptrCast(&kernel), @sizeOf(linux.sockaddr.nl)) != @sizeOf(Request))
+            return error.InterfaceReadFailed;
+        while (true) {
+            var buf: [32768]u8 = undefined;
+            var from: linux.sockaddr.nl = undefined;
+            var len: linux.socklen_t = @sizeOf(linux.sockaddr.nl);
+            const n = linux.recvfrom(fd, &buf, buf.len, linux.MSG.TRUNC, @ptrCast(&from), &len);
+            if (linux.errno(n) == .INTR) continue;
+            if (n == 0 or n > buf.len or len != @sizeOf(linux.sockaddr.nl) or from.pid != 0)
+                return error.InterfaceReadFailed;
+            if (try linuxReply(list, buf[0..n])) break;
+        }
+    }
 }
 
 fn unixInterfaces(list: *List) !void {
@@ -155,16 +274,7 @@ fn unixInterfaces(list: *List) !void {
         if (index <= 0) continue;
         const ifc = try list.interface(@intCast(index), std.mem.span(name)) orelse continue;
         const bytes: [*]const u8 = @ptrCast(sa);
-        if (os == .linux) {
-            if (sa.family == std.os.linux.AF.PACKET) {
-                // sockaddr_ll contains hardware type, length and address.
-                if (std.mem.readInt(u16, bytes[8..10], @import("builtin").cpu.arch.endian()) == 1 and bytes[11] == 6)
-                    ifc.ether = bytes[12..18].*;
-                ifc.mtu = linuxMtu(std.mem.span(name));
-                ifc.rp.linkmtu = ifc.mtu;
-                continue;
-            }
-        } else if (sa.family == 18) { // AF_LINK
+        if (sa.family == 18) { // AF_LINK
             // sockaddr_dl stores the device name before the MAC.
             const start: usize = 8 + @as(usize, bytes[5]);
             if (bytes[4] == 6 and bytes[6] == 6 and start + 6 <= bytes[0])
@@ -186,12 +296,6 @@ fn unixInterfaces(list: *List) !void {
         if (!v4 and (os == .macos or os == .freebsd or os == .dragonfly)) continue;
         var mask = if (item.mask) |m| socketAddress(m, v4) else ip.IPnoaddr;
         if (v4) @memset(mask[0..12], 255);
-        if (os == .linux) {
-            // Linux.c uses ifa_prefixlen/8 and copies whole bytes only.
-            for (&mask) |*b| if (b.* != 255) {
-                b.* = 0;
-            };
-        }
         _ = try ifc.add(list.a, socketAddress(sa, v4), mask);
     }
 }
@@ -282,7 +386,7 @@ test "interface selection skips mapped loopback, zero IP and absent Ethernet" {
 
 test "local interface snapshots replace lists and filter by index" {
     const t = std.testing;
-    if (os != .windows and !@import("builtin").link_libc) return error.SkipZigTest;
+    if (os != .windows and os != .linux and !@import("builtin").link_libc) return error.SkipZigTest;
     var owned = try readipifc(t.allocator, null, null, -1);
     defer freeipifc(t.allocator, owned);
     const all = owned orelse return error.SkipZigTest;
@@ -298,4 +402,73 @@ test "local interface snapshots replace lists and filter by index" {
     const one = owned orelse return error.SkipZigTest;
     try t.expect(one.next == null);
     try t.expectEqual(index, one.index);
+}
+
+test "Linux netlink dumps preserve address ordering, peer address and cache lifetimes" {
+    const t = std.testing;
+    var list = List{ .a = t.allocator, .index = 7 };
+    defer freeipifc(t.allocator, list.head);
+
+    const Link = extern struct {
+        header: linux.nlmsghdr,
+        link: linux.ifinfomsg,
+        name: linux.rtattr = .{ .len = 7, .type = .{ .link = .IFNAME } },
+        value: [4]u8 = .{ 'e', '0', 0, 0 },
+        mtu: linux.rtattr = .{ .len = 8, .type = .{ .link = .MTU } },
+        size: u32 = 1500,
+        mac: linux.rtattr = .{ .len = 10, .type = .{ .link = .ADDRESS } },
+        ether: [8]u8 = .{ 2, 0, 0, 1, 2, 3, 0, 0 },
+    };
+    var first = Link{
+        .header = .{ .len = @sizeOf(Link), .type = .RTM_NEWLINK, .flags = 2, .seq = 1, .pid = 0 },
+        .link = .{ .family = 0, .type = 1, .index = 1, .flags = 0, .change = 0 },
+    };
+    try t.expect(!try linuxReply(&list, std.mem.asBytes(&first)));
+    try t.expect(list.head == null);
+    first.link.index = 7;
+    try t.expect(!try linuxReply(&list, std.mem.asBytes(&first)));
+    const ifc = list.head.?;
+    try t.expectEqualStrings("e0", std.mem.sliceTo(&ifc.dev, 0));
+    try t.expectEqual(1500, ifc.mtu);
+    try t.expectEqual(first.ether[0..6].*, ifc.ether);
+
+    const Reply = extern struct {
+        header: linux.nlmsghdr,
+        msg: AddrMsg = .{ .family = linux.AF.INET, .prefix = 29, .index = 7 },
+        peer: linux.rtattr = .{ .len = 8, .type = .{ .addr = .ADDRESS } },
+        remote: [4]u8 = .{ 192, 0, 2, 10 },
+        local: linux.rtattr = .{ .len = 8, .type = .{ .addr = .LOCAL } },
+        own: [4]u8 = .{ 192, 0, 2, 11 },
+        cache: linux.rtattr = .{ .len = 20, .type = .{ .addr = .CACHEINFO } },
+        info: [4]u32 = .{ 120, 0xffffffff, 1, 2 },
+        end: linux.nlmsghdr = .{ .len = 16, .type = .DONE, .flags = 2, .seq = 1, .pid = 0 },
+    };
+    var reply = Reply{ .header = .{ .len = @offsetOf(Reply, "end"), .type = .RTM_NEWADDR, .flags = 2, .seq = 1, .pid = 0 } };
+    try t.expect(try linuxReply(&list, std.mem.asBytes(&reply)));
+    const addr = ifc.lifc.?;
+    try t.expectEqual(ip.v4tov6(reply.remote), addr.ip);
+    try t.expectEqual(ip.mask(120), addr.mask);
+    try t.expectEqual(120, addr.preflt);
+    try t.expectEqual(0xffffffff, addr.validlt);
+    reply.peer.type.addr = .BROADCAST;
+    try t.expect(try linuxReply(&list, std.mem.asBytes(&reply)));
+    try t.expectEqual(ip.v4tov6(reply.own), addr.next.?.ip);
+    // Reuse the same message storage for a 16-byte IPv6 address.
+    reply.msg.family = linux.AF.INET6;
+    reply.msg.prefix = 65;
+    reply.peer.type.addr = .ADDRESS;
+    reply.peer.len = 20;
+    reply.header.len = 44;
+    const v6 = [_]u8{ 0x20, 1, 0x0d, 0xb8, 0, 0, 0, 1, 0x80, 0, 0, 0, 0, 0, 0, 2 };
+    var packet = std.mem.asBytes(&reply)[0..44].*;
+    @memcpy(packet[28..44], &v6);
+    try t.expect(!try linuxReply(&list, &packet));
+    const last = addr.next.?.next.?;
+    try t.expectEqual(v6, last.ip);
+    try t.expectEqual(ip.mask(64), last.mask);
+    try t.expectEqual(0, last.validlt);
+
+    reply.peer.len = 0;
+    try t.expectError(error.InterfaceReadFailed, linuxReply(&list, std.mem.asBytes(&reply)));
+    try t.expectError(error.InterfaceReadFailed, linuxReply(&list, std.mem.asBytes(&reply)[0..23]));
 }
