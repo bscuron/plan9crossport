@@ -677,3 +677,17 @@ The Zig tests reserve ID 0 for the root. The first walk failure needs
 no clunk. Failed opens and creates clunk the walked fid. Tremove consumes
 the fid even if it fails. Every path returns the number to the free list.
 The loopback ramfs test also creates, writes, reopens and removes a file.
+
+### lib9p read-only fid dispatch
+
+Run the C mntgen Srv over private stdin and stdout with no namespace
+posting. Negotiate 9P2000 with msize 128 and attach fid 1. Send the
+requests in the mntgen read-only fid test in order. The first read
+succeeds before open. A duplicate open reports a protocol botch and
+a subsequent walk cannot clone the open fid. A rejected remove still
+consumes the fid, so the final clunk reports an unknown fid.
+
+With the C read callback replaced by one that fills the requested
+buffer, a 1000-byte request at offset zero returns 104 bytes. The Zig
+fontsrv test uses a cached 120-byte descriptor and checks the same
+limit before and after opening the file.

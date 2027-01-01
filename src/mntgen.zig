@@ -79,7 +79,7 @@ const Host = struct {
     }
 };
 
-const Fid = struct { path: u64 = 0, dir: ?lib.DirReader = null };
+const Fid = struct { path: u64 = 0, state: lib.ReadOnlyFid = .{} };
 
 fn failure(reason: Str) Msg {
     return .{ .kind = .Rerror, .ename = reason };
@@ -98,7 +98,6 @@ const Session = struct {
         s.fids = .empty;
     }
     fn walk(s: *Session, t: *const Msg, fid: Fid) !Msg {
-        if (fid.dir != null) return failure("walk of open file");
         const same = t.fid == t.newfid;
         if (!same and s.fids.contains(t.newfid)) return failure("duplicate fid");
         const h = s.host;
@@ -144,11 +143,10 @@ const Session = struct {
             else => {},
         }
         const f = s.fids.getPtr(t.fid) orelse return failure("unknown fid");
+        if (f.state.check(t, true)) |reason| return failure(reason);
         switch (t.kind) {
             .Twalk => return s.walk(t, f.*),
             .Topen => {
-                if (t.mode != 0 or f.dir != null) return failure("permission denied");
-                f.dir = .{};
                 return .{ .kind = .Ropen, .qid = qid(f.path) };
             },
             .Tstat => {
@@ -156,10 +154,9 @@ const Session = struct {
                 return .{ .kind = .Rstat, .stat = e.stat().encode(&s.buf) catch return failure("stat too large") };
             },
             .Tread => {
-                if (f.dir == null) return failure("permission denied");
                 if (f.path != 0) return .{ .kind = .Rread };
-                const buf = s.buf[0..@min(t.count, s.limit - 11)];
-                return .{ .kind = .Rread, .data = f.dir.?.read(t.offset, buf, h, Host.generate) catch return failure("bad offset") };
+                const buf = s.buf[0..lib.ReadOnlyFid.readCount(t.count, s.limit)];
+                return .{ .kind = .Rread, .data = f.state.dir.read(t.offset, buf, h, Host.generate) catch return failure("bad offset") };
             },
             .Tclunk, .Tremove => {
                 h.drop(f.path);
@@ -221,4 +218,37 @@ test "an outstanding clone keeps a generated directory alive after disconnect" {
     try t.expectEqualStrings("example", entry.name);
     _ = try b.dispatch(&.{ .kind = .Tclunk, .fid = 3 }, t.io);
     try t.expectEqual(0, (try b.dispatch(&read, t.io)).data.len);
+}
+
+test "mntgen uses lib9p read-only fid checks before dispatching callbacks" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .root = .{ .name = "/", .time = 0, .path = 0 } };
+    defer h.deinit();
+    var s = Session{ .host = &h };
+    defer s.reset();
+    _ = try s.dispatch(&.{ .kind = .Tattach, .fid = 1 }, t.io);
+    const Case = struct { Msg, []const u8 };
+    for ([_]Case{
+        .{ .{ .kind = .Tcreate }, "create prohibited" },
+        .{ .{ .kind = .Topen, .mode = 1 }, "is a directory" },
+        .{ .{ .kind = .Topen, .mode = 64 }, "permission denied" },
+        .{ .{ .kind = .Twrite }, "write on fid with open mode 0xffffffff" },
+        .{ .{ .kind = .Tread, .count = 90 }, "" },
+        .{ .{ .kind = .Topen }, "" },
+        .{ .{ .kind = .Topen }, "9P protocol botch" },
+        .{ .{ .kind = .Twalk }, "cannot clone open fid" },
+        .{ .{ .kind = .Tcreate }, "9P protocol botch" },
+        .{ .{ .kind = .Tread, .count = 1 << 31 }, "9P protocol botch" },
+        .{ .{ .kind = .Tread, .offset = 1 << 63 }, "bad offset" },
+        .{ .{ .kind = .Twrite }, "write on fid with open mode 0x0" },
+        .{ .{ .kind = .Twstat }, "wstat prohibited" },
+        .{ .{ .kind = .Tremove }, "remove prohibited" },
+        .{ .{ .kind = .Tclunk }, "unknown fid" },
+    }) |case| {
+        var request = case[0];
+        request.fid = 1;
+        const r = try s.dispatch(&request, t.io);
+        try t.expectEqual(case[1].len != 0, r.kind == .Rerror);
+        try t.expectEqualStrings(case[1], r.ename);
+    }
 }
