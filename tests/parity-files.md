@@ -895,3 +895,17 @@ tree lifecycle test invoke attach four times and report sizes 8216
 then 256. Unknown afids and duplicate fids fail before the callback.
 The rejected attach releases fid 2. Both bob and ann can subsequently
 attach to private using afid 1, but only ann can open the directory.
+
+### lib9p flush callbacks
+
+Run a C Srv with read and flush callbacks over private pipes. Hold
+reads on tag 7. Acknowledge flushes 8, 9 and 15 from the callback,
+which queues them behind tags 7, 8 and 11 respectively. Unknown tag
+99 causes an immediate reply to flush 10. Tag 11 flushes itself and
+stays pending. For flush 12, complete the held read with cancelled
+before acknowledging the flush. For flush 14, return finished on the
+held read and defer the flush reply. Accept a new read on tag 7.
+Read 20 completes flush 14, replies reused on tag 7, then returns EOF.
+The Zig wire test checks all five callback calls and the twelve reply
+tags. Neither tag 11 nor tag 15 gets a reply. Connection teardown
+releases both without retaining a self-reference.
