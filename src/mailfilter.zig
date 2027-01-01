@@ -252,73 +252,144 @@ const Equiv = struct {
         return false;
     }
 
-    fn addresses(e: *const Equiv, value: Str, out: *Io.Writer) !void {
-        // Only strip leading bang paths in address nodes. Keep the original
-        // spelling and folding of phrases, comments, quotes and groups.
-        var copied: usize = 0;
-        var start: ?usize = null;
-        var angle = false;
-        var quoted = false;
-        var comment: usize = 0;
-        var escaped = false;
-        var space = false;
-        var phrase = false;
-        for (0..value.len + 1) |i| {
-            const c = if (i == value.len) ',' else value[i];
-            if (escaped) {
-                escaped = false;
+    const Token = struct {
+        start: usize,
+        end: usize,
+        // Zero denotes a word, otherwise the RFC punctuation byte.
+        kind: u8,
+    };
+
+    fn tokenize(a: Alloc, text: Str) ![]const Token {
+        var tokens: std.ArrayList(Token) = .empty;
+        var i: usize = 0;
+        while (i < text.len) {
+            if (std.ascii.isWhitespace(text[i])) {
+                i += 1;
                 continue;
             }
-            if (c == '\\') {
-                escaped = true;
+            // yywhite retains nested comments as part of the whitespace
+            // after a token. They are copied when concatenating addresses.
+            if (text[i] == '(') {
+                var depth: usize = 1;
+                i += 1;
+                while (depth != 0 and i < text.len) : (i += 1) switch (text[i]) {
+                    '\\' => i += @intFromBool(i + 1 < text.len),
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    else => {},
+                };
                 continue;
             }
-            if (comment > 0) {
-                if (c == '(') comment += 1;
-                if (c == ')') comment -= 1;
-                continue;
-            }
-            if (c == '"') quoted = !quoted;
-            if (quoted) continue;
-            if (c == '(') {
-                comment = 1;
-                continue;
-            }
-            if (c == '<' or (c == ':' and !angle)) {
-                angle = c == '<';
-            } else if (c == '>' or ((c == ',' or c == ';') and !angle)) {
-                if (angle and c == '>' and i > 0 and value[i - 1] == '<') {
-                    // nobody() in smtp/rfc822.y replaces an empty route.
-                    try out.writeAll(value[copied .. i - 1]);
-                    try out.writeAll("pOsTmAsTeR");
-                    copied = i + 1;
-                } else if (start != null and !phrase) {
-                    var pos = start.?;
-                    while (std.mem.cutScalar(u8, value[pos..i], '!')) |pair| {
-                        if (!e.hosts.contains(pair[0])) break;
-                        pos += pair[0].len + 1;
-                    }
-                    if (pos != start.?) {
-                        try out.writeAll(value[copied..start.?]);
-                        copied = pos;
-                    }
-                }
-                angle = false;
+            const start = i;
+            const punctuation = "@<>:,;";
+            const kind = if (std.mem.findScalar(u8, punctuation, text[i]) != null) text[i] else 0;
+            if (kind != 0) {
+                i += 1;
             } else {
-                if (std.ascii.isWhitespace(c)) {
-                    space = start != null;
-                } else {
-                    if (space) phrase = true;
-                    if (start == null) start = i;
+                var quoted = false;
+                while (i < text.len) : (i += 1) {
+                    const c = text[i];
+                    if (c == '\\') {
+                        i += @intFromBool(i + 1 < text.len);
+                    } else if (c == '"') {
+                        quoted = !quoted;
+                    } else if (!quoted and (c == '(' or std.ascii.isWhitespace(c) or std.mem.findScalar(u8, punctuation, c) != null)) break;
                 }
-                continue;
             }
-            start = null;
-            phrase = false;
-            space = false;
+            try tokens.append(a, .{ .start = start, .end = i, .kind = kind });
         }
-        try out.writeAll(value[copied..]);
+        return tokens.items;
     }
+
+    const AddressParser = struct {
+        value: Str,
+        tokens: []const Token,
+        i: usize = 0,
+        copied: usize = 0,
+        out: *Io.Writer,
+        equiv: *const Equiv,
+
+        fn take(p: *AddressParser, kind: u8) bool {
+            if (p.i == p.tokens.len or p.tokens[p.i].kind != kind) return false;
+            p.i += 1;
+            return true;
+        }
+
+        fn route(p: *AddressParser) !bool {
+            const start = p.i;
+            const routed = p.take('@');
+            if (routed) {
+                if (!p.take(0)) return false;
+                while (p.take(',')) {
+                    if (!p.take('@') or !p.take(0)) return false;
+                }
+                if (!p.take(':')) return false;
+            }
+            if (!p.take(0)) return false;
+            if (routed and (p.i == p.tokens.len or p.tokens[p.i].kind != '@')) return false;
+            while (p.take('@')) {
+                if (!p.take(0)) return false;
+            }
+
+            const address = p.tokens[start..p.i];
+            try p.out.writeAll(p.value[p.copied..address[0].start]);
+            // smtp/rfc822.y concat moves intervening whitespace and
+            // nested comments after the joined address, in input order.
+            var first = p.value[address[0].start..address[0].end];
+            while (std.mem.cutScalar(u8, first, '!')) |pair| {
+                if (!p.equiv.hosts.contains(pair[0])) break;
+                first = pair[1];
+            }
+            try p.out.writeAll(first);
+            for (address[1..]) |token| try p.out.writeAll(p.value[token.start..token.end]);
+            for (address[0 .. address.len - 1], address[1..]) |l, r| try p.out.writeAll(p.value[l.end..r.start]);
+            p.copied = address[address.len - 1].end;
+            return true;
+        }
+
+        fn parse(p: *AddressParser, key: Str) !?usize {
+            const name = if (std.ascii.startsWithIgnoreCase(key, "resent-")) key[7..] else key;
+            const destination_field = std.ascii.eqlIgnoreCase(name, "to") or std.ascii.eqlIgnoreCase(name, "cc") or std.ascii.eqlIgnoreCase(name, "bcc");
+            const route_only = std.ascii.eqlIgnoreCase(key, "return_path");
+            const groups = destination_field or std.ascii.eqlIgnoreCase(name, "reply-to");
+            const list = groups or std.ascii.eqlIgnoreCase(key, "from");
+            var depth: usize = 0;
+            if (p.tokens.len != 0 or !destination_field) while (true) {
+                const start = p.i;
+                if (!route_only) while (p.take(0)) {};
+                if (groups and p.i > start and p.take(':')) {
+                    if (!p.take(';')) {
+                        depth += 1;
+                        continue;
+                    }
+                } else if (!route_only and p.take('<')) {
+                    if (p.take('>')) {
+                        try p.out.writeAll(p.value[p.copied..p.tokens[p.i - 2].start]);
+                        try p.out.writeAll("pOsTmAsTeR");
+                        p.copied = p.tokens[p.i - 1].end;
+                    } else if (!try p.route() or !p.take('>')) return null;
+                } else {
+                    if (p.i > start + 1 or (p.i > start and p.i < p.tokens.len and p.tokens[p.i].kind == ':')) return null;
+                    p.i = start;
+                    if (!try p.route()) return null;
+                    // A bare mailbox word needs a delimiter to distinguish
+                    // it from the beginning of a display phrase.
+                    if (!route_only and p.i == start + 1) {
+                        if (p.i == p.tokens.len and !std.mem.endsWith(u8, p.value, "\n")) return null;
+                        if (p.i < p.tokens.len and p.tokens[p.i].kind == '>') return null;
+                    }
+                }
+                while (depth > 0 and p.take(';')) depth -= 1;
+                if (!list or !p.take(',')) break;
+            };
+            if (depth != 0) return null;
+            // A completed field can reduce before an unexpected word.
+            // rfc822cruft resumes at node->end + 1 in that case.
+            const end = if (p.i < p.tokens.len) p.tokens[p.i].start else p.value.len;
+            try p.out.writeAll(p.value[p.copied..end]);
+            return end;
+        }
+    };
 
     fn rewrite(e: *const Equiv, a: Alloc, raw: Str, headers: *Headers) !Str {
         // rfc822cruft reconstructs parsed fields before routing. A failed
@@ -354,18 +425,11 @@ const Equiv = struct {
             const address = addressField(key);
             if ((date or std.ascii.eqlIgnoreCase(key, "resent-date")) and body.len == 0) continue;
             if (address) {
-                if (!validAddress(key, body, raw[next - 1] == '\n')) continue;
-                // An addr-spec containing @ reduces before an unexpected
-                // following word. rfc822cruft resumes at node->end + 1.
-                if (std.mem.findScalar(u8, body, '@') != null and std.mem.findAny(u8, body, "<>,(\"") == null) {
-                    var words = std.mem.tokenizeAny(u8, value, " \t\r\n");
-                    const first = words.next().?;
-                    if (std.mem.findScalar(u8, first, '@') != null and words.rest().len != 0) {
-                        const tail = words.rest().len;
-                        value = value[0 .. value.len - tail];
-                        field_end = next - tail + 1;
-                    }
-                }
+                var normalized = Io.Writer.Allocating.init(a);
+                var parser = AddressParser{ .value = value, .tokens = try tokenize(a, value), .equiv = e, .out = &normalized.writer };
+                const end_offset = try parser.parse(key) orelse continue;
+                if (end_offset != value.len) field_end = next - (value.len - end_offset) + 1;
+                value = normalized.written();
             }
 
             // smtp/rfc822.y missing() restores a skipped run just once.
@@ -379,7 +443,7 @@ const Equiv = struct {
             headers.mime = headers.mime or std.ascii.eqlIgnoreCase(key, "mime-version");
             if (address) {
                 try out.writer.writeAll(field[0 .. colon + 1]);
-                try e.addresses(value, &out.writer);
+                try out.writer.writeAll(value);
             } else try out.writer.writeAll(field);
             if (field_end != next or field[field.len - 1] != '\n') try out.writer.writeByte('\n');
             consumed = field_end;
@@ -388,36 +452,6 @@ const Equiv = struct {
         if (consumed == raw.len or raw[consumed] != '\n') try out.writer.writeByte('\n');
         try out.writer.writeAll(raw[consumed..]);
         return out.written();
-    }
-
-    fn validAddress(key: Str, value: Str, terminated: bool) bool {
-        const name = if (std.ascii.startsWithIgnoreCase(key, "resent-")) key[7..] else key;
-        if (value.len == 0) {
-            return std.ascii.eqlIgnoreCase(name, "to") or std.ascii.eqlIgnoreCase(name, "cc") or std.ascii.eqlIgnoreCase(name, "bcc");
-        }
-        // A bare word needs a following delimiter to reduce to a mailbox.
-        // Multiple words are a phrase and need an angle address.
-        if (std.mem.findAny(u8, value, "@<,:\"") == null) {
-            var comment: usize = 0;
-            var words: usize = 0;
-            var in_word = false;
-            for (value) |c| {
-                if (c == '(') comment += 1;
-                if (comment != 0) {
-                    if (c == ')') comment -= 1;
-                    in_word = false;
-                    continue;
-                }
-                if (std.ascii.isWhitespace(c)) {
-                    in_word = false;
-                } else if (!in_word) {
-                    words += 1;
-                    in_word = true;
-                }
-            }
-            return terminated and words == 1;
-        }
-        return true;
     }
 };
 
@@ -722,4 +756,30 @@ test "filter reconstructs the header separator and strips NULs only from parsed 
         var headers: Headers = .{};
         try std.testing.expectEqualStrings(pair[1], try equiv.rewrite(a, pair[0], &headers));
     }
+}
+
+test "filter joins address nodes before routing and moves comments and folds after the address" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const equiv = try Equiv.load(a, "outer\n");
+    var msg = Envelope{ .sender = "sender", .date = null, .raw = "From: outer!a (one (two)) @ (three) b\n" ++
+        "To: Friends: \"A, B\" <outer!joe @ here>, < (empty) >;\n" ++
+        "Cc: x\t@\n y\nReply-To: <@site, @domain: outer!bob@abc>\n\nbody\n" };
+    msg.raw = try equiv.rewrite(a, msg.raw, &msg.headers);
+    try std.testing.expectEqualStrings("From: a@b (one (two))  (three) \n" ++
+        "To: Friends: \"A, B\" <joe@here  >, pOsTmAsTeR;\n" ++
+        "Cc: x@y\t\n \nReply-To: <@site,@domain:outer!bob@abc  >\n\nbody\n", msg.raw);
+    try std.testing.expectEqualStrings("match", try destination(a, &msg, &.{ "reader", "main", "^From: a@b", "match" }, true, false));
+}
+
+test "filter rejects incomplete routes and treats Sender as one mailbox" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const equiv: Equiv = .{};
+    var headers: Headers = .{};
+    const raw = "From: <a b>\nTo: x@@y\nSubject: hi\nSender: a @ b, c\n\n";
+    try std.testing.expectEqualStrings("BadHeader: From: <a b>\nTo: x@@y\nSubject: hi\nSender: a@b  \n\n c\n\n", try equiv.rewrite(a, raw, &headers));
+    try std.testing.expect(!headers.from);
 }
