@@ -456,7 +456,16 @@ const Line = struct {
     }
 
     fn write(line: Line, w: *Io.Writer) !void {
-        try w.writeAll(line.text);
+        // Bwrite drains a full block only when another byte is needed.
+        // Keep large lines from bypassing that boundary via writev.
+        var rest = line.text;
+        while (rest.len != 0) {
+            if (w.end == w.buffer.len) try w.flush();
+            const n = if (w.buffer.len == w.end) rest.len else @min(rest.len, w.buffer.len - w.end);
+            try w.writeAll(rest[0..n]);
+            rest = rest[n..];
+        }
+        if (w.end == w.buffer.len) try w.flush();
         try w.writeByte('\n');
     }
 };
@@ -702,6 +711,20 @@ const Sorter = struct {
         return true;
     }
 
+    fn finish(s: *Sorter, w: *Io.Writer) !u8 {
+        // lineout exits silently on Bwrite failure. main ignores the
+        // result of Bterm, including a short final block write.
+        s.output(w) catch |err| {
+            if (err != error.WriteFailed) return err;
+            w.end = 0;
+            return 1;
+        };
+        w.flush() catch {
+            w.end = 0;
+        };
+        return 0;
+    }
+
     fn output(s: *Sorter, w: *Io.Writer) !void {
         if (s.temp != null) {
             try s.spill();
@@ -734,7 +757,7 @@ pub fn run(io: Io, alloc: Allocator, tmp: Str, args: Args, out: *Io.Writer) !u8 
     for (opts.files.items) |path| {
         const stdin = std.mem.eql(u8, path, "-");
         const file = if (stdin) Io.File.stdin() else Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
-            std.debug.print("sort: open {s}: {s}\n", .{ path, @import("metadata.zig").errorText(err) });
+            std.debug.print("sort: open {f}: {s}\n", .{ utf.fmtString(path), @import("metadata.zig").errorText(err) });
             return 1;
         };
         defer if (!stdin) file.close(io);
@@ -754,15 +777,14 @@ pub fn run(io: Io, alloc: Allocator, tmp: Str, args: Args, out: *Io.Writer) !u8 
     if (opts.verbose) std.debug.print("=========\n", .{});
     if (opts.output) |path| {
         const file = Io.Dir.cwd().createFile(io, path, .{}) catch |err| {
-            std.debug.print("sort: create {s}: {s}\n", .{ path, @import("metadata.zig").errorText(err) });
+            std.debug.print("sort: create {f}: {s}\n", .{ utf.fmtString(path), @import("metadata.zig").errorText(err) });
             return 1;
         };
         defer file.close(io);
-        var writer = file.writerStreaming(io, &buf);
-        try sorter.output(&writer.interface);
-        try writer.interface.flush();
-    } else try sorter.output(out);
-    return 0;
+        var writer = file.writerStreaming(io, buf[0..8192]);
+        return sorter.finish(&writer.interface);
+    }
+    return sorter.finish(out);
 }
 
 test "sort numeric keys retain precision and honor exponent signs" {
@@ -850,4 +872,11 @@ test "sort decodes complete runes in month and mapped field keys" {
     try std.testing.expectEqualStrings("Aλ\x00", try fields.key(a, "aλb"));
     const second = Position{ .field = 1 };
     try std.testing.expectEqual(2, second.offset("a\xffb", 0xfffd, false, false));
+}
+
+test "sort line write handles a full fixed writer" {
+    var buf: [2]u8 = undefined;
+    var writer = Io.Writer.fixed(&buf);
+    const line = Line{ .text = "abc", .key = "abc" };
+    try std.testing.expectError(error.WriteFailed, line.write(&writer));
 }
