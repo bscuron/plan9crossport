@@ -517,6 +517,12 @@ hidden-window restoration passed on both managers.
   Both managers restored focus to B on release. Subsequent Alt-Tab
   presses visited A, B, D in the reference and A, D, B in Zig.
   Restoring focus now preserves the existing client order.
+  The `owner-remap-0` through `owner-remap-3` cases withdraw C while
+  D remains visible. Each Shift-Alt-Tab rotates one entry, starting
+  with withdrawn C. After two rotations and a remap, six Alt-Tab
+  presses gave ABCABC in C and BDACBD in Zig. Both now produce ABCABC.
+  With three rotations the first Alt-Tab raises the current dialog D
+  and the sequence is DACDAC.
 * Windows menu selection. With two tiled clients, choose Delete and
   press and release over different clients. Neither closes. Hiding
   the inactive client keeps the other focused. Restoring from the

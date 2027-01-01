@@ -34,8 +34,8 @@ def exercise(case):
             time.sleep(.25)
             return w
 
-        def tab():
-            keys = [0xffe9, 0xff09]
+        def tab(reverse=False):
+            keys = [0xffe9] + ([0xffe1] if reverse else []) + [0xff09]
             for down, codes in [(1, keys), (0, reversed(keys))]:
                 for sym in codes:
                     code = x.XKeysymToKeycode(d, C.c_ulong(sym))
@@ -75,6 +75,27 @@ def exercise(case):
             b = create("B")
             check("start")
             s.move(1000, 300)
+            if case.startswith("owner-remap-"):
+                count = int(case.rsplit("-", 1)[1])
+                c = create("C")
+                create("D", owner=c)
+                check("dialog", "D", "ABCD")
+                s.click(1, 720, 150)
+                check("owner", "C", "ABCD")
+                x.XWithdrawWindow(d, c, 0)
+                check("withdraw", "D", "ABD")
+                # The first reverse rotation moves the withdrawn owner.
+                for _ in range(count):
+                    tab(True)
+                    check("reverse", "D", "ABD")
+                x.XMapWindow(d, c)
+                check("remap", "D", "ABCD")
+                for expected in ("ABDCAB", "ABDCAB", "ABCABC", "DACDAC")[count]:
+                    tab()
+                    check("forward", expected, "ABCD")
+                assert rio.poll() is None
+                print(case, "passed", flush=True)
+                return
             if case == "owner-destroy":
                 c = create("C", owner=b)
                 dialog = create("D", owner=a)
@@ -198,5 +219,6 @@ def exercise(case):
 
 
 for case in sys.argv[2:] or ("before", "after", "owner-destroy", "dual", "sweep", "terminal", "desktop", "hide",
+                              "owner-remap-0", "owner-remap-1", "owner-remap-2", "owner-remap-3",
                               "menu-unmap", "menu-withdraw", "sweep-unmap", "sweep-withdraw"):
     exercise(case)
