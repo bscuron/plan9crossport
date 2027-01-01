@@ -913,7 +913,23 @@ void drawreplies(void) {
     freeimage(tile);
     freeimage(base);
 }
+void descriptors(void) {
+    char data[100]="010\n0x9\t0101 0x42 -01\n9x15.0000 67 0x10ffff 123.1\n\0ignored";
+    char bad[][100]={"8 0 0 1 a", "32768 1 0 1 a", "8 7", "8 7 0 1\n", "8 7 1 0 a",
+                     "8 7 +1 2 a", "8 7 0 0x110000 a", "8 7 #comment\n0 1 a"};
+    Font *f=buildfont(nil,data,"probe.font");
+    if(!f || f->height!=8 || f->ascent!=9 || f->nsub!=2 ||
+       f->sub[0]->min!=65 || f->sub[0]->max!=66 || f->sub[0]->offset!=-1 ||
+       strcmp(f->sub[0]->name,"9x15.0000") || f->sub[1]->max!=0x10ffff ||
+       f->sub[1]->offset!=0 || strcmp(f->sub[1]->name,"123.1"))
+        sysfatal("buildfont descriptor: %r");
+    freefont(f);
+    for(int i=0;i<nelem(bad);i++)
+        if(buildfont(nil,bad[i],"probe.font"))
+            sysfatal("buildfont accepted invalid descriptor %d",i);
+}
 void displayformats(void) {
+    descriptors();
     int depth=screen->depth;
     int limits[]={0,1,2,4,8,32}, widths[]={4,5,6,7,8,8};
     for(int i=0; i<nelem(limits); i++){
@@ -1282,7 +1298,7 @@ for depth in 1 2 4 8; do
         printf '\000\000\000\000\000'
     } >"$tmp/mask$depth"
 done
-printf '4 3\n65 65 mask1\n66 66 broken\n67 67 mask8\n' >"$P9_TEST_FONT.bad"
+printf '04\n0x3\t0101 0x41 mask1 66\n0x42 broken 0103 67 mask8\n' >"$P9_TEST_FONT.bad"
 printf 'bad' >"$tmp/broken"
 cp "$tmp/mask8" "$tmp/mask8b"
 mv "$tmp/mask8" "$tmp/mask8.3"
