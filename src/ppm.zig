@@ -114,21 +114,36 @@ const Parser = struct {
         p.bytes = p.bytes[1..];
         return c;
     }
-    fn skip(p: *Parser) !void {
+    // readppm.c's Bgetch replaces a comment and its terminating
+    // newline with a single separator. Binary samples use next directly.
+    fn text(p: *Parser) !u8 {
+        const ch = try p.next();
+        if (ch != '#') return ch;
+        const end = std.mem.findScalar(u8, p.bytes, '\n') orelse {
+            p.bytes = "";
+            return error.EndOfStream;
+        };
+        p.bytes = p.bytes[end + 1 ..];
+        return '\n';
+    }
+    fn bit(p: *Parser) !u32 {
         while (true) {
-            p.bytes = std.mem.trimStart(u8, p.bytes, " \r\n\t");
-            if (p.bytes.len == 0) return error.EndOfStream;
-            if (p.bytes[0] != '#') return;
-            p.bytes = p.bytes[std.mem.findScalar(u8, p.bytes, '\n') orelse return error.EndOfStream ..];
+            const ch = try p.text();
+            if (ch == '0' or ch == '1') return ch - '0';
         }
     }
     fn number(p: *Parser) !u32 {
-        try p.skip();
-        const i = std.mem.findAny(u8, p.bytes, " \r\n\t#") orelse p.bytes.len;
-        const value = try std.fmt.parseInt(u32, p.bytes[0..i], 10);
-        p.bytes = p.bytes[i..];
-        if (p.bytes.len != 0 and p.bytes[0] != '#') p.bytes = p.bytes[1..];
-        return value;
+        // Skip non-digits, then consume exactly one separator. Further
+        // whitespace after the last number belongs to the raw raster.
+        var ch = try p.text();
+        while (!std.ascii.isDigit(ch)) ch = try p.text();
+        var n: u32 = 0;
+        while (std.ascii.isDigit(ch)) {
+            if (n > (std.math.maxInt(i32) - @as(u32, ch - '0')) / 10) return error.Overflow;
+            n = n * 10 + (ch - '0');
+            ch = p.text() catch break;
+        }
+        return n;
     }
 };
 pub const Options = struct {
@@ -149,7 +164,7 @@ pub fn read(a: Alloc, bytes: Str, opt: Options) !mem.Image {
     const width = p.number() catch return error.BadFormat;
     const height = p.number() catch return error.BadFormat;
     const max = if (bitmap) @as(u32, 1) else p.number() catch return error.BadFormat;
-    if (width == 0 or height == 0 or max == 0 or max > 65535 or width > 0x7fffffff or height > 0x7fffffff) return error.BadFormat;
+    if (width == 0 or height == 0 or max == 0) return error.BadFormat;
     const min_bytes = if (kind == '4') (@as(u64, width) + 7) / 8 else width;
     if (min_bytes * height > p.bytes.len) return error.EndOfStream;
     var source = Samples{ .p = &p, .kind = kind, .grey = grey, .bitmap = bitmap, .max = max };
@@ -173,12 +188,7 @@ const Samples = struct {
         var rgb: Triple = undefined;
         for (0..if (grey) @as(usize, 1) else 3) |i| {
             const n: u32 = switch (kind) {
-                '1' => blk: {
-                    try p.skip();
-                    const ch = try p.next();
-                    if (ch != '0' and ch != '1') return error.BadFormat;
-                    break :blk ch - '0';
-                },
+                '1' => try p.bit(),
                 '4' => blk: {
                     // The pinned reader starts at bit 6 and pads the eighth pixel.
                     if (x % 8 == 0) bits = (try p.next()) << 1;
@@ -189,8 +199,9 @@ const Samples = struct {
                 '2', '3' => try p.number(),
                 else => try p.next(),
             };
-            if (n > max) return error.BadFormat;
-            rgb[i] = @intCast((if (bitmap) max - n else n) * 255 / max);
+            // The C reader scales each sample before storing it in a uchar.
+            const scaled = @as(u64, if (bitmap) max - n else n) * 255 / max;
+            rgb[i] = @as(u8, @truncate(scaled));
         }
         if (grey) rgb = @splat(rgb[0]);
         self.bits = bits;
@@ -397,7 +408,7 @@ const Input = struct {
         return switch (self.format) {
             .ppm => read(self.a, data, self.opt) catch |err| {
                 const reason: Str = switch (err) {
-                    error.BadFormat, error.InvalidCharacter, error.Overflow => "bad file format",
+                    error.BadFormat, error.Overflow => "bad file format",
                     error.EndOfStream => "error reading file",
                     else => return err,
                 };
@@ -547,4 +558,17 @@ fn show(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, n
         }
     }
     return input.status;
+}
+
+test "PPM decimal scanning, byte scaling and binary delimiters" {
+    const t = std.testing;
+    const opts: Options = .{ .chan = d.GREY8 };
+    var pgm = try read(t.allocator, "P2 2x1 (3): 4,-5", opts);
+    defer pgm.deinit();
+    try t.expectEqualSlices(u8, &.{ 84, 169 }, pgm.data);
+    var raw = try read(t.allocator, "P5 3 1 255#grey\n\n# ", opts);
+    defer raw.deinit();
+    try t.expectEqualSlices(u8, "\n# ", raw.data);
+    try t.expectError(error.BadFormat, read(t.allocator, "P2 2147483648 1 9 7", opts));
+    try t.expectError(error.EndOfStream, read(t.allocator, "P1 3 1 1#truncated", opts));
 }
