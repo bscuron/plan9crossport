@@ -390,3 +390,27 @@ with tempfile.TemporaryDirectory() as tmp:
         (root / "oed2").write_bytes(b"<e>" + text)
         compare("oed", "-D", "-c", "#0p")
         compare("oed", "-D", "-c", "#0h")
+
+    # A missing TI leaves the numbered prefix pending. An empty TI flushes
+    # that prefix. Their differing columns affect wrapping of the next title.
+    title = b"b" * 53 + b" wrap"
+    second = b"$$\nTI " + title + b"\n"
+    for first, head in ((b"$$\nTX blank title\n", b""),
+                        (b"$$\nTI\nTX desc\n", b"\n"),
+                        (b"$$\nTI Begin\0stop\nTX next\n", b"Begin\0stop TX next\n"),
+                        (b"$$\nTI name\nTX text\0tail\nAB desc\nTX two\n", b"name\n"),
+                        (b"$$\nTI name\nCA\nCA role_actor\nTX\nTX two\n", b"name\n")):
+        (root / "movie/data").write_bytes(first + second + b"$$\n")
+        (root / "movtindex").write_text(f"first\t0\nsecond\t{len(first)}\n")
+        for cmd in ("#0p", "#0h", "/.*/H", "/.*/P", "/.*/R"):
+            compare("movie", "-c", cmd)
+        check_index("movie", b"0\t" + head + f"{len(first)}\t".encode() + title
+                    + f"\n{len(first)+len(second)}\t".encode())
+
+    # NUL stops the search for more tags, but soutpiece still prints the
+    # remaining field bytes. Unknown tag names go through lib9 formatting.
+    for first in (b"me some\0one\ndf rest\n", b"me other\ndf a\0b\nzz unknown\nex end\n",
+                  b"me third\n\xffx ignored\ndf word\n", b"me more\nx\0 unknown\nxx end\n"):
+        (root / "slang").write_bytes(first + b"me end\n")
+        for cmd in ("#0p", "#0r", "#0h"):
+            compare("slang", "-D", "-c", cmd)

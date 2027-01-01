@@ -12,26 +12,35 @@ fn piece(p: anytype, text: Str, slang_entry: bool) !void {
     }
 }
 
+// mget and sget both use strchr. NUL ends the search for more tags,
+// but outpiece still prints the full byte range of the last value.
+fn newline(text: Str, from: usize) ?usize {
+    const pos = std.mem.findAnyPos(u8, text, from, "\x00\n") orelse return null;
+    return if (text[pos] == '\n') pos else null;
+}
+
 // mget searches after a newline (skipping the $$ record header). A space
 // at the start of the next line continues the value of the current tag.
 fn movieField(rest: *Str, tag: Str) ?Str {
-    var text = rest.*;
-    while (std.mem.findScalar(u8, text, '\n')) |e| {
-        text = text[e + 1 ..];
-        if (text.len < 3 or !std.mem.startsWith(u8, text, tag)) continue;
-        const value = text[3..];
-        var pos: usize = 0;
-        while (std.mem.findScalarPos(u8, value, pos, '\n')) |end| {
-            if (end + 1 == value.len or value[end + 1] != ' ') {
-                rest.* = value[end..];
-                return value[0..end];
-            }
-            pos = end + 1;
+    const text = rest.*;
+    var start: ?usize = null;
+    var pos: usize = 0;
+    while (newline(text, pos)) |end| {
+        pos = end + 1;
+        if (pos == text.len) break;
+        if (start) |begin| {
+            if (text[pos] == ' ') continue;
+            rest.* = text[end..];
+            return text[@min(begin, end)..end];
         }
-        rest.* = "";
-        return value[0..value.len -| 1];
+        // The two-letter tag alone is enough to select a field. Search
+        // from its start so an empty TI line cannot swallow the next tag.
+        if (std.mem.startsWith(u8, text[pos..], tag)) start = pos + 3;
     }
-    return null;
+    const begin = start orelse return null;
+    rest.* = "";
+    const last = text.len - 1;
+    return text[@min(begin, last)..last];
 }
 
 fn first(entry: Str, tag: Str) ?Str {
@@ -144,10 +153,9 @@ pub fn slang(p: anytype, entry: Str, cmd: u8) !void {
     var start: usize = 0;
     var current: ?Tag = null;
     while (pos < entry.len) {
-        const end = std.mem.findScalarPos(u8, entry, pos, '\n') orelse entry.len;
-        const line = entry[pos..end];
-        if (line.len >= 3 and line[2] == ' ') {
-            const tag = std.meta.stringToEnum(Tag, line[0..2]);
+        if (entry.len - pos >= 3 and entry[pos + 2] == ' ') {
+            const name = entry[pos..][0..2];
+            const tag = std.meta.stringToEnum(Tag, name);
             if (tag != null) {
                 if (current) |old| {
                     // sget includes the newline before the next field.
@@ -156,10 +164,20 @@ pub fn slang(p: anytype, entry: Str, cmd: u8) !void {
                 }
                 current = tag;
                 start = pos + 3;
-            } else if (p.debug_offset != null) std.debug.print("{s}: tag {s}\n\n", .{ p.program, line[0..2] });
+            } else if (p.debug_offset != null) std.debug.print("{s}: tag {f}\n\n", .{ p.program, @import("utf.zig").fmtString(name) });
+            pos += 3;
         }
-        pos = end + 1;
+        pos = (newline(entry, pos) orelse break) + 1;
     }
     if (current) |tag| try slangPiece(p, tag, entry[start..@max(start, entry.len -| 1)], cmd == 'h');
     try p.nl(0);
+}
+
+test "movie field search distinguishes empty, missing and embedded NUL" {
+    try std.testing.expect(first("$$\nTX text\n", "TI") == null);
+    try std.testing.expectEqualStrings("", first("$$\nTI\nTX text\n", "TI").?);
+    const record = "$$\nTI title\ntx ignored\nTX first\n continued\x00tail\nTX next\n";
+    var rest: Str = record;
+    try std.testing.expectEqualStrings("first\n continued\x00tail\nTX next", movieField(&rest, "TX").?);
+    try std.testing.expect(movieField(&rest, "TX") == null);
 }

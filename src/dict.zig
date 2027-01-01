@@ -294,18 +294,16 @@ const Session = struct {
         const all = cmd != command_char;
         if (all) s.current = 0;
         if (s.debug and all and cmd == 'a') try s.out.print("{d} entries, cur=1\n", .{s.offsets.items.len});
+        // execcmd keeps one line length for the entire command. A
+        // missing movie title leaves the numbered prefix on this line.
+        var p = Printer{ .out = s.out, .oed_values = &s.oed_values, .robert_files = s.robert_files };
         while (s.current < s.offsets.items.len) {
             const pos = s.offsets.items[s.current];
             s.current += 1;
             if (all) try s.out.print("{d}\t", .{s.current});
             if (cmd == 'a') try s.out.print("#{d}\n", .{pos}) else {
-                var p = Printer{
-                    .out = s.out,
-                    .oed_values = &s.oed_values,
-                    .offset = pos,
-                    .robert_files = s.robert_files,
-                    .col = if (all) 4 + @as(usize, @intFromBool(s.current > 10)) else 0,
-                };
+                p.offset = pos;
+                if (all) p.col += 4 + @as(usize, @intFromBool(s.current > 10));
                 if (s.debug) p.debug_offset = pos;
                 if (s.entryBytes(pos)) |entry| {
                     try p.print(s.format, entry, cmd);
@@ -313,7 +311,10 @@ const Session = struct {
                     std.debug.print("dict: couldn't seek to entry\n", .{});
                     try p.nl(0);
                 }
-                if (all and cmd != 'h') try s.out.writeByte('\n');
+                if (all and cmd != 'h') {
+                    try s.out.writeByte('\n');
+                    p.col = 0;
+                }
             }
             if (!all) break;
         }
@@ -436,7 +437,7 @@ fn runImpl(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
             };
             if (debug != 0) p.debug_offset = pos;
             try p.print(info.format, book[pos..end], 'h');
-            if (info.format != .roget) try p.nl(0);
+            if (info.format != .roget and info.format != .movie) try p.nl(0);
             pos = end;
         }
         return 0;
