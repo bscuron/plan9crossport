@@ -168,3 +168,26 @@ with tempfile.TemporaryDirectory() as tmp:
         check(b"a\nab\ncd\n.\n" + cmd)
     for cmd in (b"1", b"1dp", b"w dest", b"g/a/p", b"1s/a/X/p"):
         check(b"a\nab\ncd\n.\n" + cmd, seekable=True)
+
+    # ARGBEGIN ignores unknown flags, accepts grouped o, and leaves a
+    # lone dash for the separate quiet-mode test even after --.
+    for filename in ("src", "-x", "-o", "--"):
+        (Path(tmp) / filename).write_bytes(b"one\ntwo\n")
+    for args in (("-x", "src"), ("-s", "-", "src"), ("-Z",), ("--", "-o"),
+                 ("--", "--"), ("--", "-", "-x"), ("-", "-o"), ("-x", "--", "-x")):
+        check(b"f\n,p\nw dest\nQ\n", *args)
+    for args in (("-o",), ("-xo", "src"), ("-oo",), ("-x", "-o", "-"),
+                 ("-o", "--", "src"), ("-λo", "-x")):
+        check("α\nβ\n.\nf\n,p\nw\n1w dest\nQ\n".encode(), *args)
+
+    # Initial filenames are copied as bytes, then printed rune by rune,
+    # including when the savedfile limit cuts through the final rune.
+    check(b"f\nr\nQ\n", "x" * 126 + "λ")
+    if os.name == "posix":
+        for name in (b"bad\xff", b"bad\xe2\x82", b"bad\x80name"):
+            check(b"f\nr\nQ\n", name)
+            try:
+                (Path(tmp) / os.fsdecode(name)).write_bytes(b"one\n")
+            except OSError:
+                continue
+            check(b"f\nr\n,p\nw dest\nQ\n", name)

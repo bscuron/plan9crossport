@@ -134,6 +134,24 @@ const Editor = struct {
         return .{ .id = e.counter, .text = text };
     }
 
+    // putst decodes even incomplete final bytes with chartorune.
+    // Keep the original savedfile bytes for subsequent file operations.
+    fn printName(e: *Editor, name: Str) !void {
+        e.list_column = 0;
+        var rest = name;
+        while (utf.decode(rest)) |r| {
+            try utf.write(e.out, r.value);
+            rest = rest[r.width..];
+        }
+        try e.out.writeByte('\n');
+    }
+
+    fn reportError(e: *Editor) !void {
+        try e.out.writeByte('?');
+        try e.printName(e.failed_path);
+        e.failed_path = "";
+    }
+
     fn print(e: *Editor, first: usize, last: usize, mode: u8) !void {
         if (first == 0 or first > last or last > e.lines.items.len) return error.Address;
         for (e.lines.items[first - 1 .. last], first..) |line, i| {
@@ -661,10 +679,7 @@ const Editor = struct {
                 }
                 if (path.len == 0 and op != 'f') return error.NoFile;
                 if (e.saved.len == 0 or op == 'e' or op == 'E' or op == 'f') e.saved = path;
-                if (op == 'f') {
-                    e.list_column = 0;
-                    return e.out.print("{s}\n", .{path});
-                }
+                if (op == 'f') return e.printName(path);
                 if (op == 'e' or op == 'E') {
                     e.lines.clearRetainingCapacity();
                     e.marks = @splat(0);
@@ -713,9 +728,7 @@ const Editor = struct {
             };
             e.command(s, input, false) catch |err| {
                 if (err == error.WriteFailed or err == error.OutOfMemory) return err;
-                e.list_column = 0;
-                try e.out.print("?{s}\n", .{e.failed_path});
-                e.failed_path = "";
+                try e.reportError();
                 // The original error handler seeks stdin to its end. This
                 // terminates command files but leaves interactive pipes open.
                 if (e.seekable) {
@@ -735,11 +748,18 @@ pub fn run(io: Io, gpa: Allocator, env: *const Env, argv: []const [:0]const u8, 
     var errbuf: [8192]u8 = undefined;
     var stderr = Io.File.stderr().writerStreaming(io, &errbuf);
     var e = Editor{ .io = io, .a = arena.allocator(), .gpa = gpa, .env = env, .out = out, .stdout = out };
-    if (args.len > 0 and std.mem.eql(u8, args[0], "-o")) {
-        e.verbose = false;
-        e.out = &stderr.interface;
-        e.saved = "/dev/stdout";
+    // ARGBEGIN accepts grouped options. Only o has a switch case,
+    // so all other flags are consumed silently. A lone dash ends
+    // option processing and is handled separately as quiet mode.
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const arg = args[0];
         args = args[1..];
+        if (std.mem.eql(u8, arg, "--")) break;
+        if (std.mem.findScalar(u8, arg[1..], 'o') != null) {
+            e.verbose = false;
+            e.out = &stderr.interface;
+            e.saved = "/dev/stdout";
+        }
     }
     if (args.len > 0 and std.mem.eql(u8, args[0], "-")) {
         e.verbose = false;
@@ -752,8 +772,7 @@ pub fn run(io: Io, gpa: Allocator, env: *const Env, argv: []const [:0]const u8, 
         if (e.out == out) e.saved = args[0][0..@min(args[0].len, 127)];
         e.command(if (e.out != out) "a" else "r", &input.interface, false) catch |err| {
             if (err == error.WriteFailed or err == error.OutOfMemory) return err;
-            try e.out.print("?{s}\n", .{e.failed_path});
-            e.failed_path = "";
+            try e.reportError();
             if (e.seekable) input.interface = Io.Reader.fixed("");
         };
     }
