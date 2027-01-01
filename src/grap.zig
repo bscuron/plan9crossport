@@ -133,7 +133,8 @@ const Coordinate = struct {
 // grap/input.c collects graph input across pictures in a 200-byte
 // buffer. At EOF fgets leaves that buffer intact for the error context.
 const History = struct {
-    data: [200]u8 = @splat(0),
+    const capacity = 200;
+    data: [capacity]u8 = @splat(0),
     pos: usize = 0,
 
     fn add(h: *History, source: Str) void {
@@ -183,7 +184,7 @@ const Fault = struct {
         const pos = @intFromPtr(rest.ptr) - @intFromPtr(fault.source.ptr);
         if (pos <= fault.source.len) fault.offset = pos;
     }
-    fn report(fault: Fault, program: Str, file: Str, first: usize, original: Str, eof: ?*const History) struct { line: usize, rest: Str } {
+    fn report(fault: Fault, history_pos: usize, program: Str, file: Str, first: usize, original: Str, eof: ?*const History) struct { line: usize, rest: Str } {
         const prefix = fault.source[0..fault.offset];
         const line_count = std.mem.countScalar(u8, prefix, '\n');
         var input = original;
@@ -199,7 +200,14 @@ const Fault = struct {
         const at_eof = next and rest.len == 0 and eof != null;
         const tail = if (next) std.mem.sliceTo(rest, '\n') else line[stop..];
         if (next) rest = rest[@min(tail.len + 1, rest.len)..];
-        const text = fault.expanded_line orelse line[0..stop];
+        // eprint scans backward only to the beginning of the current
+        // 200-byte buffer, even when a long tick list spans several wraps.
+        const position = history_pos + fault.offset;
+        const available = if (next and !fault.newline_lookahead)
+            position % History.capacity
+        else
+            (position -| 1) % History.capacity + 1;
+        const text = fault.expanded_line orelse line[stop -| available..stop];
         var split = text.len;
         if (!next or fault.newline_lookahead) while (split > 0) {
             split -= 1;
@@ -339,13 +347,15 @@ const Graph = struct {
         }
     }
     fn tick(c: *Coordinate, out: *Writer, sides: u8, inward: u8, grid: bool, desc: Str, t: Tick, inside: bool, labels: u8) !void {
+        // sidelog() treats a list without a side as x for validation,
+        // even though maketick() will not draw any lines for that list.
+        const use_log = ((sides & 3 != 0 or sides == 0) and c.x.log) or (sides & 12 != 0 and c.y.log);
+        const v = if (use_log) try (if (c.x.log) c.x else c.y).convert(t.v) else t.v;
         var buf: [1000]u8 = undefined;
         const label = if (t.label) |str| str else try std.fmt.bufPrint(&buf, "{s}{f}", .{ if (t.v < 0) "\\" else "", g(t.v) });
         for ([_]u8{ 1, 2, 4, 8 }, 0..) |bit, i| {
             if (sides & bit == 0) continue;
             const horizontal = i < 2;
-            const use_log = (sides & 3 != 0 and c.x.log) or (sides & 12 != 0 and c.y.log);
-            const v = if (use_log) try (if (c.x.log) c.x else c.y).convert(t.v) else t.v;
             const reverse = grid or inward & bit != 0;
             const dirs = [_]Str{ "down", "up", "left", "right" };
             const dir = dirs[if (reverse) i ^ 1 else i];
@@ -644,7 +654,9 @@ const Graph = struct {
                         '-' => x - step,
                         else => x + step,
                     };
-                    if (!std.math.isFinite(next_x) or (if (descending) next_x >= x else next_x <= x)) break;
+                    // Non-progressing iterators reach the same 200-tick
+                    // limit as a long explicit list in savetick().
+                    if (!std.math.isFinite(next_x)) break;
                     x = next_x;
                 }
             } else {
@@ -672,7 +684,12 @@ const Graph = struct {
                 if ((sides == 1 or sides == 2) and !c.y.explicit) c.x.extend(t.v);
                 if ((sides == 4 or sides == 8) and !c.x.explicit) c.y.extend(t.v);
                 const labels = if (explicit and t.label == null) 0 else sides & ~suppress;
-                try tick(c, graph.body, sides, if (inward) sides else 0, grid, line_style, t, inward, labels);
+                tick(c, graph.body, sides, if (inward) sides else 0, grid, line_style, t, inward, labels) catch |err| {
+                    if (err == error.InvalidLogarithm) {
+                        graph.fault.message = try std.fmt.allocPrint(graph.alloc, "can't take log of tick value {f}", .{g(t.v)});
+                    }
+                    return err;
+                };
             }
             line_style = "";
         }
@@ -786,7 +803,9 @@ const Graph = struct {
                 graph.fault.message = if (err == error.DivisionByZero) "division by 0" else "mod division by 0";
                 if (eq(op, "print") and l.rest.len == 0) graph.fault.printed = graph.expr.grap_fallback;
             }
-            if (l.rest.len != 0 and err != error.InvalidLogarithm) {
+            if (err == error.TooManyTicks) graph.fault.message = "too many ticks (200)";
+            const tick_statement = eq(op, "ticks") or eq(op, "grid");
+            if (l.rest.len != 0 and (err != error.InvalidLogarithm or tick_statement)) {
                 _ = l.take();
                 graph.fault.mark(l.rest);
                 graph.fault.newline_lookahead = err == error.InvalidStyle or err == error.InvalidTicks or err == error.MissingLabel;
@@ -1034,12 +1053,13 @@ const Context = struct {
             if (drawing) |source| {
                 const eof = before.len == 0;
                 if (!eof and (!std.mem.startsWith(u8, line, ".G2") or end == before.len)) continue;
+                const history_pos = c.history.pos;
                 c.history.add(source[0 .. source.len - rest.len]);
                 // At EOF only statements terminated by a newline have been parsed.
                 const size = if (!eof) source.len - before.len else if (std.mem.findScalarLast(u8, source, '\n')) |idx| idx + 1 else 0;
                 if (c.debug) |d| d.terminator = line;
                 c.picture(source[0..size], !eof) catch |err| switch (err) {
-                    error.CopyFailed, error.InvalidLogarithm, error.DivisionByZero, error.ModuloByZero, error.UndefinedVariable, error.AxisAsNumber, error.UnknownStatement, error.Syntax, error.InvalidCoordinate, error.InvalidTicks, error.MissingLabel, error.InvalidStyle, error.UnknownFunction => {
+                    error.CopyFailed, error.TooManyTicks, error.InvalidLogarithm, error.DivisionByZero, error.ModuloByZero, error.UndefinedVariable, error.AxisAsNumber, error.UnknownStatement, error.Syntax, error.InvalidCoordinate, error.InvalidTicks, error.MissingLabel, error.InvalidStyle, error.UnknownFunction => {
                         try c.trace.emit(c.out, c.fault.offset);
                         try c.out.flush();
                         var report_file = name;
@@ -1061,9 +1081,9 @@ const Context = struct {
                             }
                             c.fault.source = report_source;
                         }
-                        const resume_at = c.fault.report(c.program, report_file, report_first, report_source, if (eof and resume_outer == null) &c.history else null);
+                        const resume_at = c.fault.report(history_pos, c.program, report_file, report_first, report_source, if (eof and resume_outer == null) &c.history else null);
                         c.history = .{};
-                        if (err == error.InvalidLogarithm or err == error.CopyFailed) return error.GraphFailed;
+                        if (err == error.InvalidLogarithm or err == error.TooManyTicks or err == error.CopyFailed) return error.GraphFailed;
                         try c.out.print(".PE\n.lf {d}\n", .{resume_at.line});
                         n = resume_at.line - 1;
                         rest = if (resume_outer) |pos| source[@min(pos, source.len)..] else resume_at.rest;
@@ -1272,4 +1292,21 @@ test "grap log log leaves explicit ranges for both axes" {
     try c.process(".G1\ncoord log log x 1,100 y 1,100\n1 1\n10 10\n.G2\n", "-");
     try std.testing.expect(std.mem.find(u8, out.written(), "at xy_gg(0,0)") != null);
     try std.testing.expect(std.mem.find(u8, out.written(), "at xy_gg(1,1)") != null);
+}
+
+test "grap limits each explicit tick list to 200 entries" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Writer.Allocating.init(a);
+    var context = Context{ .io = t.io, .alloc = a, .out = &out.writer, .lib = null };
+    const full = comptime blk: {
+        var list: Str = "ticks bottom at 1";
+        for (1..200) |_| list = list ++ ",1";
+        break :blk list;
+    };
+    try context.picture(full ++ " at 2\n", true);
+    try t.expectError(error.TooManyTicks, context.picture(full ++ ",1\n", true));
+    try t.expectEqualStrings("too many ticks (200)", context.fault.message);
 }
