@@ -913,6 +913,24 @@ void drawreplies(void) {
     freeimage(tile);
     freeimage(base);
 }
+void displayformats(void) {
+    int depth=screen->depth;
+    int limits[]={0,1,2,4,8,32}, widths[]={4,5,6,7,8,8};
+    for(int i=0; i<nelem(limits); i++){
+        screen->depth=limits[i];
+        Font *f=openfont(display,getenv("P9_TEST_FONT"));
+        if(!f || stringwidth(f,"A")!=widths[i] || stringwidth(f,"B")!=9)
+            sysfatal("subfont depth %d: %r",limits[i]);
+        freefont(f);
+    }
+    screen->depth=depth;
+    Image *base=allocimage(display,Rect(0,0,8,8),GREY8,0,DBlack);
+    Screen *stack=allocscreen(base,display->black,0);
+    if(!stack || allocwindow(stack,base->r,Refbackup,DWhite)!=nil)
+        sysfatal("expected incompatible window channel: %r");
+    freescreen(stack);
+    freeimage(base);
+}
 void fontdpi(void) {
     #define FACE "src/font/lucm/latin1.9.font"
     display->dpi=198;
@@ -1048,6 +1066,7 @@ void main(int argc, char **argv) {
     draw(screen,screen->r,display->black,nil,ZP);
     if(flushimage(display,1)<0)sysfatal("flush %r");
   }
+  displayformats();
   fontdpi();
   clientops();
   curves();
@@ -1149,6 +1168,14 @@ server=$!
 sleep 1
 kill -0 "$server"
 unset font visibleclicks
+# Different advances identify the selected subfont independently of its name.
+export P9_TEST_FONT="$tmp/choices.font"
+printf '20 16\n65 65 65 choices\n66 66 66 *default*\n' >"$P9_TEST_FONT"
+cp src/font/fixed/4x6.0000 "$tmp/choices"
+cp src/font/fixed/5x7.0000 "$tmp/choices.0"
+cp src/font/fixed/6x10.0000 "$tmp/choices.1"
+cp src/font/fixed/7x13.0000 "$tmp/choices.2"
+cp src/font/fixed/8x13.0000 "$tmp/choices.3"
 P9_TEST_CURVES="$tmp/ref.pixels" PLAN9_DISPLAY=x11 DEVDRAW="$PLAN9/bin/devdraw" timeout 10s "$tmp/client" >"$tmp/ref"
 P9_TEST_CURVES="$tmp/port.pixels" PLAN9_DISPLAY=x11 DEVDRAW="$bin/devdraw" timeout 10s "$tmp/client" >"$tmp/port"
 diff -u "$tmp/ref" "$tmp/port"
