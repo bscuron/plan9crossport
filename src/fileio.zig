@@ -488,6 +488,101 @@ pub fn dirfstat(io: Io, a: std.mem.Allocator, file: Io.File) !OwnedStat {
     return .{ .entry = entry, .arena = arena };
 }
 
+/// Apply lib9's writable fields. A failed operation does not prevent the
+/// remaining updates, including the final rename using the original path.
+pub fn dirwstat(io: Io, dir: Io.Dir, path: []const u8, changes: Stat) !void {
+    return writeStat(io, .{ .path = .{ .dir = dir, .name = path } }, changes);
+}
+
+/// Like dirwstat, except changes.name has no effect on an open descriptor.
+pub fn dirfwstat(io: Io, file: Io.File, changes: Stat) !void {
+    return writeStat(io, .{ .fd = file }, changes);
+}
+
+fn writeStat(io: Io, source: StatSource, changes: Stat) !void {
+    const none = Stat.nulldir();
+    var failure: ?anyerror = null;
+    if (changes.mode != none.mode) changeMode(io, source, changes.mode) catch |err| {
+        failure = err;
+    };
+    if (changes.mtime != none.mtime) changeTime(io, source, changes.mtime) catch |err| {
+        failure = failure orelse err;
+    };
+    if (changes.length != none.length) changeLength(io, source, changes.length) catch |err| {
+        failure = failure orelse err;
+    };
+    const name = std.mem.sliceTo(changes.name, 0);
+    if (source == .path and name.len != 0) {
+        const old = source.path;
+        const prefix = if (std.mem.findLastAny(u8, old.name, if (windows) "/\\" else "/")) |i| old.name[0 .. i + 1] else "";
+        var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+        const dest = std.fmt.bufPrint(&buffer, "{s}{s}", .{ prefix, name }) catch return failure orelse error.NameTooLong;
+        old.dir.rename(old.name, old.dir, dest, io) catch |err| {
+            failure = failure orelse err;
+        };
+    }
+    if (failure) |err| return err;
+}
+
+fn changeMode(io: Io, source: StatSource, mode: u32) !void {
+    if (windows) {
+        const file = switch (source) {
+            .path => |p| try meta.openAttributes(p.dir, p.name, true),
+            .fd => |f| f,
+        };
+        defer if (source == .path) file.close(io);
+        // Windows maps the three write bits to its read-only attribute.
+        const w = std.os.windows;
+        var info: w.FILE.BASIC_INFORMATION = undefined;
+        var status: w.IO_STATUS_BLOCK = undefined;
+        if (w.ntdll.NtQueryInformationFile(file.handle, &status, &info, @sizeOf(w.FILE.BASIC_INFORMATION), .Basic) != .SUCCESS)
+            return error.AccessDenied;
+        var attrs = info.FileAttributes;
+        attrs.READONLY = mode & 0o222 == 0;
+        attrs.NORMAL = false;
+        if (@as(u32, @bitCast(attrs)) == 0) attrs.NORMAL = true;
+        return file.setPermissions(io, @fromBackingInt(@bitCast(attrs)));
+    }
+    const permissions: Io.File.Permissions = .fromMode(@intCast(mode & 0o7777));
+    switch (source) {
+        .path => |p| try p.dir.setFilePermissions(io, p.name, permissions, .{}),
+        .fd => |f| try f.setPermissions(io, permissions),
+    }
+}
+
+fn changeTime(io: Io, source: StatSource, seconds: u32) !void {
+    const stamp: Io.File.SetTimestamp = .{ .new = .{ .nanoseconds = @as(i96, seconds) * std.time.ns_per_s } };
+    switch (source) {
+        .path => |p| {
+            if (windows) {
+                const file = try meta.openAttributes(p.dir, p.name, false);
+                defer file.close(io);
+                return file.setTimestamps(io, .{ .access_timestamp = stamp, .modify_timestamp = stamp });
+            }
+            // Dir.setTimestamps treats ENOENT as unexpected on some hosts.
+            _ = try p.dir.statFile(io, p.name, .{});
+            try p.dir.setTimestamps(io, p.name, .{ .access_timestamp = stamp, .modify_timestamp = stamp });
+        },
+        .fd => |f| try f.setTimestamps(io, .{ .access_timestamp = stamp, .modify_timestamp = stamp }),
+    }
+}
+
+fn changeLength(io: Io, source: StatSource, length: u64) !void {
+    if (length > std.math.maxInt(i64)) return error.FileTooBig;
+    // Opening a named pipe for a path-based truncate must not wait for a reader.
+    const file = switch (source) {
+        .path => |p| try p9open(io, p.dir, p.name, if (windows) OWRITE else OWRITE | ONONBLOCK),
+        .fd => |f| f,
+    };
+    defer if (source == .path) file.close(io);
+    if (!windows and source == .fd) {
+        // File.setLength assumes a writable file descriptor.
+        const flags = posix.system.fcntl(file.handle, posix.F.GETFL, @as(usize, 0));
+        if (posix.errno(flags) != .SUCCESS or flags & 3 == OREAD) return error.AccessDenied;
+    }
+    try file.setLength(io, length);
+}
+
 /// A dirread result owns its names and remains valid after further reads,
 /// seeks and closing the reader.
 pub const Directory = struct {
@@ -711,5 +806,96 @@ test "dirstat owns names and dirfstat preserves file metadata after unlink" {
         try t.expectEqualStrings("sample/sub/", sub.entry.name);
         try t.expectEqual(0, sub.entry.length);
         try t.expectEqual(0x80, sub.entry.qid.kind);
+    }
+}
+
+test "dirfwstat ignores name and atime, dirwstat renames last even when truncation fails" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = tmp.dir;
+    try d.createDirPath(t.io, "sample");
+    const fd = try p9create(t.io, d, "sample/data", ORDWR, 0o600);
+    defer fd.close(t.io);
+    try fd.writeStreamingAll(t.io, "abc");
+    var x = Stat.nulldir();
+    x.name = "ignored";
+    x.mode = 0o640;
+    x.mtime = 1234567890;
+    x.atime = 11;
+    try dirfwstat(t.io, fd, x);
+    const before = try d.statFile(t.io, "sample/data", .{});
+    try t.expectEqual(1234567890, meta.seconds(before, false));
+    try t.expectEqual(1234567890, meta.seconds(before, true));
+    if (!windows) try t.expectEqual(0o640, before.permissions.toMode() & 0o777);
+    x = Stat.nulldir();
+    x.length = 1;
+    x.name = "new";
+    try dirwstat(t.io, d, "sample/data", x);
+    try t.expectEqual(1, (try d.statFile(t.io, "sample/new", .{})).size);
+    x.length = std.math.maxInt(u64) - 1;
+    x.mode = 0o600;
+    x.name = "later";
+    try t.expectError(error.FileTooBig, dirwstat(t.io, d, "sample/new", x));
+    const late = try d.statFile(t.io, "sample/later", .{});
+    try t.expectEqual(1, late.size);
+    if (!windows) try t.expectEqual(0o600, late.permissions.toMode() & 0o777);
+    x = Stat.nulldir();
+    x.atime = 22;
+    x.uid = "unrelated";
+    try dirwstat(t.io, d, "absent", x);
+    x.mtime = 1234567891;
+    try dirwstat(t.io, d, "sample/later", x);
+    const updated = try fd.stat(t.io);
+    try t.expectEqual(x.mtime, meta.seconds(updated, true));
+    try t.expectEqual(x.mtime, meta.seconds(updated, false));
+    x = Stat.nulldir();
+    x.length = 8;
+    try dirfwstat(t.io, fd, x);
+    try t.expectEqual(8, (try fd.stat(t.io)).size);
+}
+
+test "dirfwstat reports a read-only truncate without discarding earlier changes" {
+    if (windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "data", .data = "123" });
+    const file = try p9open(t.io, tmp.dir, "data", OREAD);
+    defer file.close(t.io);
+    var changes = Stat.nulldir();
+    changes.mtime = 1000000000;
+    changes.length = 0;
+    try t.expectError(error.AccessDenied, dirfwstat(t.io, file, changes));
+    const info = try file.stat(t.io);
+    try t.expectEqual(3, info.size);
+    try t.expectEqual(changes.mtime, meta.seconds(info, false));
+}
+
+test "Windows dirwstat changes read-only without dropping existing attributes" {
+    if (!windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = tmp.dir;
+    const file = try p9create(t.io, d, "data", ORDWR, 0o600);
+    defer file.close(t.io);
+    const w = std.os.windows;
+    const attrs = w.FILE.ATTRIBUTE{ .HIDDEN = true };
+    try file.setPermissions(t.io, @fromBackingInt(@bitCast(attrs)));
+    var before: w.FILE.BASIC_INFORMATION = undefined;
+    var iosb: w.IO_STATUS_BLOCK = undefined;
+    try t.expectEqual(.SUCCESS, w.ntdll.NtQueryInformationFile(file.handle, &iosb, &before, @sizeOf(w.FILE.BASIC_INFORMATION), .Basic));
+    // Some filesystems ignore HIDDEN. Compare the flags the host stored.
+    var changes = Stat.nulldir();
+    for ([_]u32{ 0o444, 0o644 }) |mode| {
+        changes.mode = mode;
+        try dirwstat(t.io, d, "data", changes);
+        var info: w.FILE.BASIC_INFORMATION = undefined;
+        var status: w.IO_STATUS_BLOCK = undefined;
+        try t.expectEqual(.SUCCESS, w.ntdll.NtQueryInformationFile(file.handle, &status, &info, @sizeOf(w.FILE.BASIC_INFORMATION), .Basic));
+        try t.expectEqual(mode == 0o444, info.FileAttributes.READONLY);
+        try t.expectEqual(before.FileAttributes.HIDDEN, info.FileAttributes.HIDDEN);
+        try t.expectEqual(before.FileAttributes.ARCHIVE, info.FileAttributes.ARCHIVE);
     }
 }

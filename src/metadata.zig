@@ -47,6 +47,37 @@ pub fn errorText(err: anyerror) []const u8 {
     };
 }
 
+// A write-only file handle excludes directories. Request just the
+// attribute right so Windows can timestamp both files and directories.
+pub fn openAttributes(dir: Io.Dir, name: []const u8, read: bool) !Io.File {
+    const w = std.os.windows;
+    const wide = try Io.Threaded.sliceToPrefixedFileW(dir.handle, name, .{});
+    const path = wide.span();
+    var handle: w.HANDLE = undefined;
+    var result: w.IO_STATUS_BLOCK = undefined;
+    switch (w.ntdll.NtCreateFile(
+        &handle,
+        .{ .SPECIFIC = .{ .FILE = .{ .WRITE_ATTRIBUTES = true, .READ_ATTRIBUTES = read } }, .STANDARD = .{ .SYNCHRONIZE = true } },
+        &.{
+            .RootDirectory = if (Io.Dir.path.isAbsoluteWindowsWtf16(path)) null else dir.handle,
+            .ObjectName = @constCast(&w.UNICODE_STRING.init(path)),
+        },
+        &result,
+        null,
+        .{ .NORMAL = true },
+        .VALID_FLAGS,
+        .OPEN,
+        .{ .IO = .SYNCHRONOUS_NONALERT },
+        null,
+        0,
+    )) {
+        .SUCCESS => return .{ .handle = handle, .flags = .{ .nonblocking = false } },
+        .OBJECT_NAME_NOT_FOUND, .OBJECT_PATH_NOT_FOUND => return error.FileNotFound,
+        .ACCESS_DENIED => return error.AccessDenied,
+        else => return error.InputOutput,
+    }
+}
+
 extern "kernel32" fn GetFileAttributesW([*:0]const u16) callconv(.winapi) u32;
 
 pub fn windowsReadOnlyW(path: [*:0]const u16) bool {
