@@ -608,6 +608,9 @@ const Sorter = struct {
                 break :blk try std.fmt.allocPrint(s.alloc, "{s}/sort-{x}.tmp", .{ dir, random });
             };
             const file = Io.Dir.cwd().createFile(s.io, path, .{
+                // Identity checks below inspect this same handle before
+                // closing it. Windows requires attribute read access.
+                .read = @import("builtin").os.tag == .windows,
                 .exclusive = true,
                 .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600),
             }) catch |err| {
