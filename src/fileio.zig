@@ -94,24 +94,89 @@ fn openPosix(io: Io, dir: Io.Dir, name: []const u8, mode: u32, perm: ?u32) !Io.F
     return file;
 }
 
+/// Request APPEND_DATA without WRITE_DATA so the kernel selects the end
+/// of the file for each write, including writes from independent handles.
+fn appendWindows(dir: Io.Dir, name: []const u8, mode: u32, create: bool) !Io.File {
+    const w = std.os.windows;
+    const wide = try Io.Threaded.sliceToPrefixedFileW(dir.handle, name, .{});
+    const path = wide.span();
+    var handle: w.HANDLE = undefined;
+    var result: w.IO_STATUS_BLOCK = undefined;
+    const disposition: w.FILE.CREATE_DISPOSITION = if (create)
+        (if (mode & OEXCL != 0) .CREATE else .OVERWRITE_IF)
+    else if (mode & OTRUNC != 0) .OVERWRITE else .OPEN;
+    switch (w.ntdll.NtCreateFile(
+        &handle,
+        .{
+            .SPECIFIC = .{ .FILE = .{ .READ_DATA = mode & 3 == ORDWR, .APPEND_DATA = true, .READ_ATTRIBUTES = true } },
+            .STANDARD = .{ .SYNCHRONIZE = true },
+        },
+        &.{
+            .RootDirectory = if (Io.Dir.path.isAbsoluteWindowsWtf16(path)) null else dir.handle,
+            .ObjectName = @constCast(&w.UNICODE_STRING.init(path)),
+        },
+        &result,
+        null,
+        .{ .NORMAL = true },
+        .VALID_FLAGS,
+        disposition,
+        .{ .NON_DIRECTORY_FILE = true, .IO = .SYNCHRONOUS_NONALERT },
+        null,
+        0,
+    )) {
+        .SUCCESS => return .{ .handle = handle, .flags = .{ .nonblocking = false } },
+        .OBJECT_NAME_COLLISION => return error.PathAlreadyExists,
+        .OBJECT_NAME_NOT_FOUND, .OBJECT_PATH_NOT_FOUND => return error.FileNotFound,
+        .FILE_IS_A_DIRECTORY => return error.IsDir,
+        .ACCESS_DENIED => return error.AccessDenied,
+        .SHARING_VIOLATION => return error.FileBusy,
+        else => return error.InputOutput,
+    }
+}
+
+// LockFileEx takes a byte range. Cover the whole file and fail immediately,
+// as lib9 does with an F_SETLK lock of length zero.
+fn lockWindows(file: Io.File, shared: bool) !void {
+    const w = std.os.windows;
+    const api = struct {
+        const Overlapped = extern struct {
+            internal: usize = 0,
+            high: usize = 0,
+            offset: u64 = 0,
+            event: ?w.HANDLE = null,
+        };
+        extern "kernel32" fn LockFileEx(w.HANDLE, u32, u32, u32, u32, *Overlapped) callconv(.winapi) i32;
+    };
+    var op: api.Overlapped = .{};
+    const fail_immediately = 1;
+    const exclusive = 2;
+    const flags: u32 = if (shared) fail_immediately else fail_immediately | exclusive;
+    if (api.LockFileEx(file.handle, flags, 0, 0xffffffff, 0x7fffffff, &op) == 0)
+        return switch (w.GetLastError()) {
+            .LOCK_VIOLATION => error.WouldBlock,
+            else => error.LockFailed,
+        };
+}
+
 fn openWindows(io: Io, dir: Io.Dir, name: []const u8, mode: u32, create: bool) !Io.File {
-    if (mode & (ONONBLOCK | OAPPEND) != 0) return error.UnsupportedMode;
+    if (mode & ONONBLOCK != 0) return error.UnsupportedMode;
     const access: Io.Dir.OpenFileOptions.Mode = switch (mode & 3) {
         OREAD => .read_only,
         OWRITE => .write_only,
         else => .read_write,
     };
     if (!create and mode & OTRUNC != 0 and access == .read_only) return error.AccessDenied;
-    const file = if (create) blk: {
+    // Match the status flags left by lib9 after its OCEXEC handling.
+    const append = access != .read_only and mode & (OAPPEND | OCEXEC) == OAPPEND;
+    const file = if (append) try appendWindows(dir, name, mode, create) else if (create) blk: {
         const created = try dir.createFile(io, name, .{ .read = access == .read_write, .exclusive = mode & OEXCL != 0 });
         if (access != .read_only) break :blk created;
         defer created.close(io);
         break :blk try dir.openFile(io, name, .{});
     } else try dir.openFile(io, name, .{ .mode = access });
     errdefer file.close(io);
-    if (!create and mode & OTRUNC != 0) try file.setLength(io, 0);
-    if (mode & OLOCK != 0 and !try file.tryLock(io, if (access == .read_only) .shared else .exclusive))
-        return error.WouldBlock;
+    if (!append and !create and mode & OTRUNC != 0) try file.setLength(io, 0);
+    if (mode & OLOCK != 0) try lockWindows(file, access == .read_only);
     return file;
 }
 
@@ -256,10 +321,61 @@ test "lib9 create truncates existing files and ignores failed removal of nonempt
     try d.writeFile(t.io, .{ .sub_path = "sub/file", .data = "old contents" });
     const dir = try p9open(t.io, d, "sub", OREAD | ORCLOSE);
     defer dir.close(t.io);
-    try d.access(t.io, "sub/file", .{});
+    _ = try d.statFile(t.io, "sub/file", .{});
     const f = try p9create(t.io, d, "sub/file", OWRITE | ORCLOSE, 0o600);
     defer f.close(t.io);
     try t.expectEqual(0, (try f.stat(t.io)).size);
-    try t.expectError(error.FileNotFound, d.access(t.io, "sub/file", .{}));
+    try t.expectError(error.FileNotFound, d.statFile(t.io, "sub/file", .{}));
     try f.writeStreamingAll(t.io, "still writable");
+}
+
+test "append follows concurrent writers and preserves create and truncate modes" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = tmp.dir;
+    try t.expectError(error.FileNotFound, p9open(t.io, d, "data", OWRITE | OAPPEND));
+    const initial = try p9create(t.io, d, "data", OWRITE | OAPPEND | OEXCL, 0o600);
+    try initial.writeStreamingAll(t.io, "old");
+    initial.close(t.io);
+    try t.expectError(error.PathAlreadyExists, p9create(t.io, d, "data", OWRITE | OAPPEND | OEXCL, 0o600));
+    const a = try p9create(t.io, d, "data", ORDWR | OAPPEND, 0o600);
+    defer a.close(t.io);
+    const b = try p9open(t.io, d, "data", OWRITE | OAPPEND);
+    defer b.close(t.io);
+    try a.writeStreamingAll(t.io, "abc");
+    try b.writeStreamingAll(t.io, "d");
+    try a.writeStreamingAll(t.io, "ef");
+    var bytes: [6]u8 = undefined;
+    try t.expectEqual(6, try a.readPositionalAll(t.io, &bytes, 0));
+    try t.expectEqualStrings("abcdef", &bytes);
+    const trunc = try p9open(t.io, d, "data", OWRITE | OAPPEND | OTRUNC);
+    defer trunc.close(t.io);
+    try b.writeStreamingAll(t.io, "b");
+    try trunc.writeStreamingAll(t.io, "a");
+    try t.expectEqual(2, try a.readPositionalAll(t.io, &bytes, 0));
+    try t.expectEqualStrings("ba", bytes[0..2]);
+    const reset = try p9open(t.io, d, "data", OWRITE | OAPPEND | OCEXEC);
+    defer reset.close(t.io);
+    try reset.writeStreamingAll(t.io, "r");
+    try t.expectEqual(2, try a.readPositionalAll(t.io, &bytes, 0));
+    try t.expectEqualStrings("ra", bytes[0..2]);
+}
+
+test "Windows lib9 shared locks block an independent writer until the last reader closes" {
+    if (!windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = tmp.dir;
+    try d.writeFile(t.io, .{ .sub_path = "locked", .data = "123" });
+    {
+        const a = try p9open(t.io, d, "locked", OREAD | OLOCK);
+        defer a.close(t.io);
+        const b = try p9open(t.io, d, "locked", OREAD | OLOCK);
+        b.close(t.io);
+        try t.expectError(error.WouldBlock, p9open(t.io, d, "locked", OWRITE | OLOCK));
+    }
+    const writer = try p9open(t.io, d, "locked", OWRITE | OLOCK);
+    writer.close(t.io);
 }
