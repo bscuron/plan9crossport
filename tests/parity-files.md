@@ -240,3 +240,24 @@ Sending 1>cat after the first filter sent the original one to +Errors
 and left ONE in the editor. The port now checks mixed filter input,
 output and Undo in one group. Groups combining shell commands with
 file reads or substitutions remain open.
+
+## Command arguments and tab widths
+
+Run `python3 tests/acme-commands.py ../plan9port` and repeat with
+`zig-out`. The fixture uses the same private Xvfb layout and 9P reads.
+The existing one-word and argument command cases from CMD-01 and CMD-02
+already run immediately at 47188aa4. The extra CMD-16, CMD-34, CMD-35
+and CMD-39 probes exposed these differences.
+
+* `Tab 010` gave 72 pixels in the reference and 90 in the port. The
+  original accepts base-zero digit prefixes and ignores later words.
+  A leading plus requests the current setting.
+* Sweeping `Tab 3` and chording with a selected 6 gave 54 pixels in
+  plan9port. The port treated the two numbers as one invalid argument.
+  `Look target` keeps the explicit search term when chorded.
+* The reference printed the two supplied include paths as `. .. ` with
+  a trailing space and accepted the first word of `Indent ON extra`.
+  The port printed absolute paths and ignored the global indent command.
+
+These checks now pass on both editors. The event reply restrictions
+described above still apply.

@@ -165,7 +165,7 @@ const Window = struct {
     frame_end: usize = 0,
     reveal_output: bool = false,
     indent: ?bool = null,
-    tabstop: ?u16 = null,
+    tabstop: ?u31 = null,
     id: u32,
     number: Str,
     tag: Buffer = .empty,
@@ -460,7 +460,12 @@ const Window = struct {
             };
             errdefer h.a.free(full);
             if (info.kind != .directory) return error.NotDir;
-            try w.includes.append(h.a, full);
+            // winaddincl retains the spelling of a path found in Acme's cwd.
+            try w.includes.ensureUnusedCapacity(h.a, 1);
+            if (i == 0) {
+                w.includes.appendAssumeCapacity(try h.a.dupe(u8, dir));
+                h.a.free(full);
+            } else w.includes.appendAssumeCapacity(full);
             return;
         }
     }
@@ -2773,7 +2778,8 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     h.command_env = env;
     const root = env.get("PLAN9") orelse std.fs.path.dirname(bin) orelse ".";
     h.root = root;
-    h.tabstop = std.fmt.parseInt(u16, env.get("tabstop") orelse "4", 10) catch 4;
+    const tabs = @import("strtol.zig").number(env.get("tabstop") orelse "4", false).value;
+    h.tabstop = if (tabs == 0 or tabs > std.math.maxInt(u16)) 4 else @intCast(tabs);
     const display = env.get("PLAN9_DISPLAY") orelse "";
     const graphical = (@import("builtin").os.tag == .windows and display.len == 0) or @import("window.zig").enabled(env);
     const desktop = if (graphical and !h.explicit_size) try @import("window.zig").desktop(io, a, env) else @import("window.zig").Desktop{ .size = h.size };
@@ -3720,10 +3726,31 @@ const View = struct {
         return false;
     }
     fn selectedCommand(v: *View, owner: ?*Window, selected: Str) !void {
+        return v.selectedWithArgument(owner, selected, null);
+    }
+    fn selectedWithArgument(v: *View, owner: ?*Window, selected: Str, chord: ?Str) !void {
         const text = std.mem.trim(u8, selected, " \t\r\n");
         const end = std.mem.findAny(u8, text, " \t\r\n") orelse text.len;
         const cmd = text[0..end];
-        const arg = std.mem.trimStart(u8, text[end..], " \t\r\n");
+        const inline_arg = std.mem.trimStart(u8, text[end..], " \t\r\n");
+        // exec.c passes the B2-B1 argument separately. Each builtin decides
+        // which source takes precedence, even when both were supplied.
+        const arg = if (inline_arg.len != 0 and (eq(cmd, "Look") or eq(cmd, "Dump") or eq(cmd, "Load")))
+            inline_arg
+        else
+            chord orelse inline_arg;
+        if (eq(cmd, "Indent")) {
+            const value = if (chord != null and arg.len > 0) arg else commandWord(inline_arg);
+            const on = eq(value, "ON");
+            if (on or eq(value, "OFF") or eq(value, "OF")) {
+                v.host.autoindent = on;
+                for (v.host.windows.items) |view| view.indent = null;
+                try v.host.warn("Indent {s}\n", .{if (on) "ON" else "OFF"});
+            } else if (owner) |w| {
+                if (runes(value) >= 2) w.indent = eq(value, "on");
+            }
+            return;
+        }
         if (eq(cmd, "Dump") or eq(cmd, "Load")) return v.dumpCommand(eq(cmd, "Dump"), arg);
         if (eq(cmd, "Local")) {
             if (arg.len != 0) try Command.launch(v.host, owner, arg, null, null, null, .local);
@@ -3762,6 +3789,13 @@ const View = struct {
             }
             return;
         };
+        if (eq(cmd, "Tab")) {
+            const value = if (arg.len > 0) arg else inline_arg;
+            const n = if (value.len > 0 and std.ascii.isDigit(value[0])) @import("strtol.zig").atoi(value) else 0;
+            if (n > 0) w.tabstop = @intCast(n) else return v.execute(w, "Tab");
+            return;
+        }
+        if (arg.len == 0 and chord != null and (eq(cmd, "Get") or eq(cmd, "Put") or eq(cmd, "Look"))) return;
         if (arg.len == 0 and v.builtin(cmd)) return v.execute(w, cmd);
         if (eq(cmd, "Get") or eq(cmd, "Put")) {
             const h = v.host;
@@ -3780,27 +3814,9 @@ const View = struct {
             return;
         }
         if (eq(cmd, "Incl")) {
-            var paths = std.mem.tokenizeAny(u8, arg, " \t");
-            while (paths.next()) |dir| w.addInclude(v.host, dir) catch |err| {
-                const h = v.host;
-                const name = try v.editPath(w, h.a, dir);
-                defer h.a.free(name);
-                var buf: [256]u8 = undefined;
-                try h.warn("{s}: {s}\n", .{ name, Host.reason(@errorName(err), &buf) });
-            };
-            return;
-        }
-        if (eq(cmd, "Tab")) {
-            const n = std.fmt.parseInt(u16, arg, 10) catch 0;
-            if (n != 0) w.tabstop = n else return v.execute(w, "Tab");
-            return;
-        }
-        if (eq(cmd, "Indent")) {
-            if (eq(arg, "ON") or eq(arg, "OFF")) {
-                v.host.autoindent = eq(arg, "ON");
-                for (v.host.windows.items) |view| view.indent = null;
-                try v.host.warn("Indent {s}\n", .{arg});
-            } else if (arg.len >= 2) w.indent = eq(arg, "on");
+            if (chord) |dir| try v.includeDirectory(w, dir);
+            var paths = std.mem.tokenizeAny(u8, inline_arg, " \t\r\n");
+            while (paths.next()) |dir| try v.includeDirectory(w, dir);
             return;
         }
         if (eq(cmd, "Edit")) return v.submitLocal(w, .edit, arg);
@@ -3808,6 +3824,15 @@ const View = struct {
         if (eq(cmd, "Font")) return w.fontCommand(v.host, arg);
         if (v.builtin(cmd)) return v.execute(w, cmd);
         return v.submitLocal(w, .run, text);
+    }
+    fn includeDirectory(v: *View, w: *Window, dir: Str) !void {
+        const h = v.host;
+        w.addInclude(h, dir) catch |err| {
+            const name = try v.editPath(w, h.a, dir);
+            defer h.a.free(name);
+            var buf: [256]u8 = undefined;
+            try h.warn("{s}: {s}\n", .{ name, Host.reason(@errorName(err), &buf) });
+        };
     }
     fn sendSelection(v: *View, w: *Window) !void {
         // Acme Send pastes into the same window at EOF.
@@ -3829,8 +3854,7 @@ const View = struct {
             if (w.includes.items.len == 0) return;
             const paths = try std.mem.join(v.host.a, " ", w.includes.items);
             defer v.host.a.free(paths);
-            try v.host.output(0, paths);
-            return v.host.output(0, "\n");
+            return v.host.warn("{s} \n", .{paths});
         }
         if (eq(cmd, "Tab") or eq(cmd, "ID")) {
             const a = v.host.a;
@@ -4283,7 +4307,9 @@ const View = struct {
     }
     fn includeCandidate(v: *View, dir: Str, needle: Str) !?Str {
         const a = v.host.a;
-        const path = try std.fs.path.resolve(a, &.{ dir, needle });
+        const base = if (std.fs.path.isAbsolute(dir)) null else try std.process.currentPathAlloc(v.host.io, a);
+        defer if (base) |cwd| a.free(cwd);
+        const path = if (base) |cwd| try std.fs.path.resolve(a, &.{ cwd, dir, needle }) else try std.fs.path.resolve(a, &.{ dir, needle });
         errdefer a.free(path);
         if (try v.lookupExists(path)) return path;
         a.free(path);
@@ -4326,16 +4352,20 @@ const View = struct {
         const cmd = commandWord(needle);
         const argtext = if (eq(cmd, "Look") or eq(cmd, "Kill")) src.text else src.path orelse src.text;
         if (std.mem.findScalar(u8, needle, 0) != null or std.mem.findScalar(u8, argtext, 0) != null) return error.InvalidCommand;
+        for ([_]Str{ "Tab", "Indent", "Look", "Edit", "Incl", "Dump", "Load", "Put", "Get" }) |name| {
+            if (eq(cmd, name)) return v.selectedWithArgument(w, needle, argtext);
+        }
         var line = Io.Writer.Allocating.init(v.host.a);
         defer line.deinit();
         try line.writer.print("{s} ", .{needle});
-        if (eq(commandWord(needle), "Local")) {
+        if (eq(cmd, "Local")) {
             try @import("flags.zig").quote(&line.writer, argtext);
-            const script = std.mem.trimStart(u8, line.written()["Local".len..], " \t");
+            const command = std.mem.trimStart(u8, line.written(), " \t\r\n");
+            const script = std.mem.trimStart(u8, command["Local".len..], " \t\r\n");
             if (script.len != 0) try Command.launch(v.host, w, script, null, null, if (src.location.len == 0) null else src.location, .local);
             return;
         }
-        if (v.builtin(commandWord(needle))) {
+        if (v.builtin(cmd)) {
             try line.writer.writeAll(argtext);
             return v.selectedCommand(w, line.written());
         }
@@ -6095,7 +6125,7 @@ const View = struct {
         }
         // These commands require an executing window in exec.c.
         for ([_]Str{ "Del", "Delete", "Get", "Put", "Font", "ID", "Incl", "Look", "Send", "Tab", "Undo", "Redo" }) |name| if (eq(command, name)) return;
-        const owner = if (eq(command, "New") or eq(command, "Local")) null else if (eq(command, "Edit")) selected else v.host.get(v.focus);
+        const owner = if (eq(command, "New") or eq(command, "Local") or eq(command, "Indent")) null else if (eq(command, "Edit")) selected else v.host.get(v.focus);
         if (argument) |arg| {
             const src = try arg.resolve(v);
             defer src.deinit(v.host.a);
@@ -8079,6 +8109,42 @@ test "Acme Tab, Indent, ID and Send act on the selected document and view" {
     try t.expectEqual(.none, v.prompt);
     try t.expectEqualStrings("  x\n  ", w.doc.body.items);
     try t.expectEqual(0, h.active_commands);
+}
+
+test "Acme builtin arguments follow exec.c rather than concatenating selected words" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .top = font.height + 1, .target = try Image.init(a, draw.Rect(0, 0, 800, 400), draw.XRGB32) };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    try w.replace(&h, zero, "one two three");
+    w.dot = zero;
+    try v.executeArgument(w, "Look two", .{ .text = "one", .location = "" });
+    try t.expectEqualStrings("two", w.doc.body.items[w.dot.start..w.dot.end]);
+    try v.executeArgument(w, "Tab 3", .{ .text = "6", .location = "" });
+    try t.expectEqual(6, w.tabstop.?);
+    for ([_]Str{ "Tab 6extra", "Tab 010", "Tab 5 junk", "Tab 0x7" }, [_]u31{ 6, 8, 5, 7 }) |cmd, n| {
+        try v.selectedCommand(w, cmd);
+        try t.expectEqual(n, w.tabstop.?);
+    }
+    try v.selectedCommand(w, "Tab +7");
+    try t.expectEqualStrings(": Tab 7\n", h.get(h.error_window.?).?.doc.body.items);
+    try v.selectedCommand(w, "Indent on extra");
+    try t.expect(w.indent.?);
+    try v.headerCommand(0, "Indent off", null);
+    try t.expect(w.indent.?);
+    try v.headerCommand(0, "Indent ON extra", null);
+    try t.expect(w.indent == null and h.autoindent);
+    try v.executeArgument(w, "Indent on", .{ .text = "off", .location = "" });
+    try t.expect(!w.indent.?);
+    try v.executeArgument(w, "Incl ..", .{ .text = ".", .location = "" });
+    try v.selectedCommand(w, "Incl");
+    try t.expectEqualStrings(": Tab 7\nIndent ON\n. .. \n", h.get(h.error_window.?).?.doc.body.items);
 }
 
 test "Acme Incl resolves angle-bracket names most recent first and inherits search paths" {
