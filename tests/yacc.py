@@ -201,3 +201,25 @@ int yylex(void) { static int i, t[] = {65, 960, 9, 92, 0}; return t[i++]; }
 void yyerror(char *s) { puts(s); }
 int main(void) { return yyparse(); }
 """, execute=True)
+
+# Empty literals can take code zero or a private token code according
+# to the last name that wrote byte two of the shared yacc token buffer.
+for prefix in ("", "A", "AB", "ABC", "'x'", "'xy'", "AB C", "ABC D", "'xy' 'x'"):
+    compare("%token " + prefix + " '' B\n%%\ns: ;\n")
+for name in ("a", "ab", "abc"):
+    compare('%%\n' + name + ': "" | \'x\';\n', ("-d", "-D4", "-S", "-v", "test.y"))
+for grammar in (
+    "%%\ns: 'x' %prec '+';\n", "%%\ns: 'x' %prec '';\n",
+    "%left 'x'\n%right \"x\"\n%%\ns:'x';\n",
+    "%token <n> 'x'\n%token <n> \"x\"\n%%\ns:;\n",
+    "%token <n> 'x'\n%type <y> 'x'\n%%\ns:;\n",
+):
+    compare(grammar)
+compare(prologue + r"""%token '' N
+%%
+s: "" N { puts("matched"); };
+%%
+int yylex(void) { static int i, t[] = {N-1, N, 0}; return t[i++]; }
+void yyerror(char *s) { puts(s); }
+int main(void) { return yyparse(); }
+""", execute=True)

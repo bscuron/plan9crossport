@@ -38,6 +38,13 @@ const Lexer = struct {
     rest: Str,
     line: usize = 1,
     location: ?*usize = null,
+    // gettok reuses a name buffer. An empty literal writes a space
+    // and a NUL, then defin tests the untouched byte at offset two
+    // to distinguish rune zero from an auto-numbered token.
+    third_byte_set: bool = false,
+    fn noteName(l: *Lexer, len: usize) void {
+        if (len >= 2) l.third_byte_set = len > 2;
+    }
     fn where(l: Lexer) void {
         if (l.location) |line| line.* = l.line;
     }
@@ -70,6 +77,7 @@ const Lexer = struct {
         }
         var n: usize = 1;
         while (n < s.len and identifierChar(s[n])) n += 1;
+        l.noteName(n - 1);
         const tok = l.take(n);
         for ([_]Str{ "%binary", "%left", "%nonassoc", "%prec", "%right", "%start", "%term", "%token", "%type", "%union" }) |name| {
             if (std.ascii.eqlIgnoreCase(tok[1..], name[1..])) return name;
@@ -128,17 +136,20 @@ const Lexer = struct {
                 '<' => {
                     const end = std.mem.findAny(u8, s, ">\n") orelse return error.UnclosedTag;
                     if (s[end] != '>') return error.UnclosedTag;
+                    l.noteName(end - 1);
                     return l.take(end + 1);
                 },
                 '{', '=' => return l.action(),
                 '"', '\'' => {
                     const token = l.take(try quoted(s));
                     if (has(token, '\n')) return error.UnclosedLiteral;
+                    l.noteName(token.len - 1);
                     return token;
                 },
                 else => {
                     var n: usize = 1;
                     while (n < s.len and identifierChar(s[n])) n += 1;
+                    if (identifier(s)) l.noteName(n);
                     return l.take(n);
                 },
             }
@@ -181,7 +192,11 @@ const Grammar = struct {
         for (g.symbols.items) |symbol| if (symbol.tag.len != 0) return false;
         return true;
     }
-    fn intern(g: *Grammar, s: Str) !usize {
+    fn spelling(g: *Grammar, name: Str) !Str {
+        if (!has("'\"", name[0])) return name;
+        return std.mem.concat(g.a, u8, &.{ " ", debugName(name) });
+    }
+    fn intern(g: *Grammar, s: Str, lexer: *const Lexer) !usize {
         if (s.len == 0) return error.MissingSymbol;
         if (g.map.get(s)) |id| return id;
         const id = g.symbols.items.len;
@@ -194,8 +209,12 @@ const Grammar = struct {
             alias[0] = if (s[0] == '\'') '"' else '\'';
             alias[alias.len - 1] = alias[0];
             try g.map.put(g.a, alias, id);
-            if (raw.len == 0) return error.InvalidLiteral;
-            if (raw[0] == '\\' and raw.len > 1) {
+            if (raw.len == 0) {
+                if (lexer.third_byte_set) {
+                    sym.code = g.next_code;
+                    g.next_code += 1;
+                } else sym.code = 0;
+            } else if (raw[0] == '\\' and raw.len > 1) {
                 if (raw.len == 2) {
                     sym.code = switch (raw[1]) {
                         'n' => '\n',
@@ -226,11 +245,11 @@ const Grammar = struct {
         return id;
     }
     fn declarations(g: *Grammar, l: *Lexer) !void {
-        _ = try g.intern("$end");
+        _ = try g.intern("$end", l);
         g.symbols.items[0].code = 0;
-        _ = try g.intern("error");
+        _ = try g.intern("error", l);
         g.symbols.items[1].code = 0xe000;
-        _ = try g.intern("$accept");
+        _ = try g.intern("$accept", l);
         try g.rules.append(g.a, .{ .lhs = 2 });
         var prec: usize = 0;
         while (true) {
@@ -249,7 +268,7 @@ const Grammar = struct {
             if (eq(t, "%start")) {
                 const name = try l.next();
                 if (!identifier(name)) return g.fail("bad %start construction", .{});
-                g.start = try g.intern(name);
+                g.start = try g.intern(name, l);
                 continue;
             }
             if (t.len == 0) return g.fail("unexpected EOF before %", .{});
@@ -284,14 +303,14 @@ const Grammar = struct {
                 }
                 if (!identifier(tok)) return error.UnknownDeclaration;
                 const known = g.map.contains(tok);
-                const id = try g.intern(tok);
+                const id = try g.intern(tok, l);
                 previous = id;
                 const sym = &g.symbols.items[id];
                 if (!typed and known and sym.code == null) return g.fail("{s} defined earlier as nonterminal", .{tok});
-                if (assoc != .none and sym.assoc != .none) return g.fail("redeclaration of precedence of {s}", .{tok});
+                if (assoc != .none and sym.assoc != .none) return g.fail("redeclaration of precedence of {s}", .{try g.spelling(tok)});
                 if (tag.len != 0 and sym.tag.len != 0) {
-                    if (!typed) return g.fail("redeclaration of type of {s}", .{tok});
-                    if (!eq(tag, sym.tag)) return g.fail("type redeclaration of {s} {s}", .{ if (sym.code == null) @as(Str, "nonterminal") else "token", tok });
+                    if (!typed) return g.fail("redeclaration of type of {s}", .{try g.spelling(tok)});
+                    if (!eq(tag, sym.tag)) return g.fail("type redeclaration of {s} {s}", .{ if (sym.code == null) @as(Str, "nonterminal") else "token", try g.spelling(tok) });
                 }
                 if (tag.len != 0) sym.tag = tag;
                 if (!typed and sym.code == null) {
@@ -402,7 +421,7 @@ const Grammar = struct {
                 continue;
             }
             if (!eq(t, "|")) {
-                lhs = try g.intern(t);
+                lhs = try g.intern(t, &l);
                 if (g.symbols.items[lhs.?].code != null) return error.TerminalOnLeft;
                 if (g.start == null) g.start = lhs;
                 if (!eq(try l.next(), ":")) return error.MissingColon;
@@ -415,7 +434,7 @@ const Grammar = struct {
                 if (eq(tok, "%prec")) {
                     const name = try look.next();
                     if (!identifier(name)) return g.fail("illegal %prec syntax", .{});
-                    const id = g.map.get(name) orelse return g.fail("{s} should have been defined earlier", .{name});
+                    const id = if (has("'\"", name[0])) try g.intern(name, &look) else g.map.get(name) orelse return g.fail("{s} should have been defined earlier", .{name});
                     if (g.symbols.items[id].code == null) return g.fail("nonterminal {s} illegal after %prec", .{name});
                     rule.prec = g.symbols.items[id].prec;
                     l = look;
@@ -423,7 +442,7 @@ const Grammar = struct {
                 }
                 if (tok.len == 0 or has(";|%", tok[0]) or eq(try look.peek(), ":")) break;
                 if (rule.action.len != 0) {
-                    const aux = try g.intern(try std.fmt.allocPrint(g.a, "$${d}", .{g.rules.items.len}));
+                    const aux = try g.intern(try std.fmt.allocPrint(g.a, "$${d}", .{g.rules.items.len}), &l);
                     try g.rules.append(g.a, .{ .lhs = aux, .source = rule.source, .action = rule.action, .line = rule.line });
                     try rhs.append(g.a, aux);
                     rule.action = "";
@@ -434,7 +453,7 @@ const Grammar = struct {
                     g.line = rule.line;
                     rule.action = try g.rewrite(rule.lhs, rhs.items, if (tok[0] == '=') tok[1..] else tok);
                 } else {
-                    const id = try g.intern(tok);
+                    const id = try g.intern(tok, &look);
                     try rhs.append(g.a, id);
                     const sym = g.symbols.items[id];
                     if (sym.code != null) rule.prec = sym.prec;
