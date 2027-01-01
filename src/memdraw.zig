@@ -16,6 +16,9 @@ pub const Image = struct {
     depth: u8,
     stride: usize,
     data: []u8,
+    // bytesperline can include one byte beyond the last pixel to the
+    // left of x=0. Keep this byte per row without changing pixel stride.
+    padding: []u8 = &.{},
 
     pub fn init(a: Alloc, r: R, chan: u32) !Image {
         const depth = draw.chantodepth(chan);
@@ -28,10 +31,14 @@ pub const Image = struct {
         const stride: usize = @intCast(-@divFloor(-@as(i64, r.max.x) * depth, 8) - @divFloor(@as(i64, r.min.x) * depth, 8));
         const size = try std.math.mul(usize, stride, @intCast(h));
         const data = try a.alloc(u8, size);
+        errdefer a.free(data);
+        const padding = try a.alloc(u8, if (draw.bytesperline(r, depth) > stride) @intCast(h) else 0);
         @memset(data, 0);
-        return .{ .a = a, .r = r, .clipr = r, .chan = chan, .depth = depth, .stride = stride, .data = data };
+        @memset(padding, 0);
+        return .{ .a = a, .r = r, .clipr = r, .chan = chan, .depth = depth, .stride = stride, .data = data, .padding = padding };
     }
     pub fn deinit(im: *Image) void {
+        im.a.free(im.padding);
         im.a.free(im.data);
         im.* = undefined;
     }
@@ -67,7 +74,13 @@ pub const Image = struct {
         return decode(im.chan, im.pixel(p));
     }
     pub fn fill(im: Image, color: u32) void {
-        const value = encode(im.chan, color);
+        var value = encode(im.chan, color);
+        // memfillcolor repeats the pixel across full words, including
+        // unused edge bits. The 24-bit path fills only whole pixels.
+        var bits = im.depth;
+        while (bits < 8) : (bits *= 2) value |= value << @intCast(bits);
+        if (bits != 24) @memset(im.padding, @truncate(value));
+        if (bits == 8) return @memset(im.data, @truncate(value));
         var y = im.r.min.y;
         while (y < im.r.max.y) : (y += 1) {
             var x = im.r.min.x;
@@ -75,6 +88,72 @@ pub const Image = struct {
         }
     }
 };
+
+const RowLayout = struct {
+    start: usize,
+    stride: usize,
+    count: usize,
+    left: u8,
+    right: u8,
+
+    fn init(im: Image, r: R) !RowLayout {
+        if (!draw.rectinrect(r, im.r) or r.min.x >= r.max.x or r.min.y >= r.max.y) return error.InvalidRectangle;
+        const stride = draw.bytesperline(r, im.depth);
+        const start = im.bit(r.min) / 8;
+        // As in load.c, masks apply to the first and last *encoded*
+        // bytes. The last one may be the extra byte of a negative row.
+        const left: u3 = @intCast(@mod(@as(i64, r.min.x) * im.depth, 8));
+        const right: u3 = @intCast(@mod(-@as(i64, r.max.x) * im.depth, 8));
+        return .{ .start = start, .stride = stride, .count = try std.math.mul(usize, stride, @intCast(draw.Dy(r))), .left = @as(u8, 255) >> left, .right = @as(u8, 255) << right };
+    }
+
+    fn transfer(rows: RowLayout, im: Image, data: anytype, comptime mode: enum { read, load, replace }) !usize {
+        if (data.len < rows.count) return error.EndOfStream;
+        const first = rows.start / im.stride;
+        const width = @min(rows.stride, im.stride - rows.start % im.stride);
+        const padded = width < rows.stride;
+        var pos: usize = 0;
+        var offset = rows.start;
+        while (pos < rows.count) : (pos += rows.stride) {
+            const row = im.data[offset..][0..width];
+            const bytes = data[pos..][0..rows.stride];
+            const tail = if (padded) &im.padding[first + pos / rows.stride] else &row[width - 1];
+            if (mode == .read) {
+                @memmove(bytes[0..width], row);
+                if (padded) bytes[width] = tail.*;
+            } else {
+                const before = row[0];
+                const after = tail.*;
+                @memmove(row, bytes[0..width]);
+                if (padded) tail.* = bytes[width];
+                if (mode == .load) {
+                    row[0] ^= (row[0] ^ before) & ~rows.left;
+                    tail.* ^= (tail.* ^ after) & ~rows.right;
+                }
+            }
+            offset += im.stride;
+        }
+        return rows.count;
+    }
+};
+
+pub fn unloadmemimage(im: Image, r: R, out: []u8) !usize {
+    return (try RowLayout.init(im, r)).transfer(im, out, .read);
+}
+
+pub fn loadmemimage(im: Image, r: R, data: []const u8) !usize {
+    return (try RowLayout.init(im, r)).transfer(im, data, .load);
+}
+
+pub fn cloadmemimage(im: Image, r: R, data: []const u8) !usize {
+    const rows = try RowLayout.init(im, r);
+    const decoded = try im.a.alloc(u8, rows.count);
+    defer im.a.free(decoded);
+    const consumed = try unpack(decoded, rows.stride, data, false);
+    // cload.c writes whole bytes, including neighboring edge bits.
+    _ = try rows.transfer(im, decoded, .replace);
+    return consumed;
+}
 
 fn spread(v: u32, bits: u8) u32 {
     var n = bits;
@@ -205,9 +284,7 @@ pub fn readWithDiagnostic(a: Alloc, in: *Io.Reader, d: *ReadDiagnostic) !Image {
         var wire = try paddedRows(im, stride);
         defer wire.deinit();
         try readPixels(a, in, d, wire, compressed, legacy);
-        for (0..@intCast(draw.Dy(r))) |y| {
-            @memcpy(im.data[y * im.stride ..][0..im.stride], wire.data[y * stride ..][0..im.stride]);
-        }
+        _ = try (try RowLayout.init(im, r)).transfer(im, wire.data, .replace);
     }
     return im;
 }
@@ -215,6 +292,7 @@ pub fn readWithDiagnostic(a: Alloc, in: *Io.Reader, d: *ReadDiagnostic) !Image {
 fn paddedRows(im: Image, stride: usize) !Image {
     var wire = im;
     wire.stride = stride;
+    wire.padding = &.{};
     wire.data = try im.a.alloc(u8, try std.math.mul(usize, stride, @intCast(draw.Dy(im.r))));
     @memset(wire.data, 0);
     return wire;
@@ -238,6 +316,16 @@ fn readPixels(a: Alloc, in: *Io.Reader, d: *ReadDiagnostic, im: Image, compresse
         if (legacy) for (im.data) |*p| {
             p.* = ~p.*;
         };
+        // Raw reads use loadmemimage on a fresh image. Bits outside
+        // the rectangle retain their initial zero value.
+        if (im.depth < 8) {
+            const rows = try RowLayout.init(im, r);
+            var pos: usize = 0;
+            while (pos < rows.count) : (pos += rows.stride) {
+                im.data[pos] &= rows.left;
+                im.data[pos + rows.stride - 1] &= rows.right;
+            }
+        }
         return;
     }
     var y = r.min.y;
@@ -306,6 +394,47 @@ test "sub-byte rows use absolute x alignment and preserve neighbors" {
     try std.testing.expectEqualSlices(u8, &.{ 0x01, 0xb0 }, im.data);
     try std.testing.expectEqual(0xaaaaaaff, im.rgba(draw.Pt(0, 0)));
 }
+test "packed transfers preserve libmemdraw edge masks and encoded padding" {
+    const t = std.testing;
+    // Captured with C loadmemimage/unloadmemimage on a 0x96 background.
+    // Each tuple gives image and transfer bounds followed by the bytes
+    // returned for three rows. Some negative rows end in a padding byte.
+    const cases = [_]struct { u32, i32, i32, i32, i32, []const u8 }{
+        .{ draw.GREY1, -6, 6, -5, -2, "\x96\x82\x8a" },
+        .{ draw.GREY1, -17, -8, -15, -10, "\x97\x42\xe9\x92\xbb\xe6" },
+        .{ draw.GREY2, -9, -4, -7, -5, "\x97\x42\xa9\x92\xbb\xe6" },
+        .{ draw.GREY4, -5, -2, -5, -2, "\x97\x40\x69\x92\xbb\xe4\x9d\x36\x5f" },
+        .{ draw.GREY1, -13, 5, -9, 3, "\x97\x40\x76\x96\xbb\xf6\x97\x36\x56" },
+    };
+    const input = "\x17\x40\x69\x92\xbb\xe4\x0d\x36\x5f";
+    for (cases) |case| {
+        const chan, const l, const r, const x, const y, const expected = case;
+        var im = try Image.init(t.allocator, draw.Rect(l, -3, r, 2), chan);
+        defer im.deinit();
+        @memset(im.data, 0x96);
+        @memset(im.padding, 0x96);
+        const region = draw.Rect(x, -2, y, 1);
+        const n = expected.len;
+        var actual: [9]u8 = undefined;
+        try t.expectError(error.EndOfStream, loadmemimage(im, region, input[0 .. n - 1]));
+        try t.expectEqual(n, try loadmemimage(im, region, input));
+        try t.expectEqual(n, try unloadmemimage(im, region, &actual));
+        try t.expectEqualSlices(u8, expected, actual[0..n]);
+
+        const width = n / 3;
+        var compressed: [13]u8 = undefined;
+        var w = Io.Writer.fixed(&compressed);
+        for (0..3) |i| {
+            try w.writeByte(@intCast(127 + width));
+            try w.writeAll(input[i * width ..][0..width]);
+        }
+        try w.writeByte('r');
+        try t.expectEqual(n + 3, try cloadmemimage(im, region, w.buffered()));
+        _ = try unloadmemimage(im, region, &actual);
+        try t.expectEqualSlices(u8, input[0..n], actual[0..n]);
+    }
+}
+
 test "compressed blocks allow overlapping references but stay inside a row" {
     var data: [8]u8 = undefined;
     _ = try unpack(&data, 4, &.{ 128, 'a', 0, 0, 4, 0 }, false);
@@ -382,9 +511,7 @@ pub fn writeImage(im: Image, out: *Io.Writer, compressed: bool) !void {
     if (im.stride == stride) return writePixels(im, out, compressed);
     var wire = try paddedRows(im, stride);
     defer wire.deinit();
-    for (0..@intCast(draw.Dy(im.r))) |y| {
-        @memcpy(wire.data[y * stride ..][0..im.stride], im.data[y * im.stride ..][0..im.stride]);
-    }
+    _ = try unloadmemimage(im, im.r, wire.data);
     try writePixels(wire, out, compressed);
 }
 
@@ -1091,6 +1218,7 @@ test "negative file rows retain libdraw stride without padding the pixel buffer"
     var im = try readmemimage(t.allocator, &raw);
     defer im.deinit();
     try t.expectEqualStrings("ABCDEFGH", im.data);
+    try t.expectEqualStrings("xy", im.padding);
     var compressed = Io.Writer.Allocating.init(t.allocator);
     defer compressed.deinit();
     try writememimage(im, &compressed.writer);
@@ -1098,6 +1226,7 @@ test "negative file rows retain libdraw stride without padding the pixel buffer"
     var decoded = try readmemimage(t.allocator, &input);
     defer decoded.deinit();
     try t.expectEqualStrings(im.data, decoded.data);
+    try t.expectEqualStrings("xy", decoded.padding);
 }
 
 // CRCs cover every GREY8 byte (including the untouched border) after

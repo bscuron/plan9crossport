@@ -88,25 +88,26 @@ pub fn flush(d: *Display) !void {
     try d.writeDraw("v");
 }
 fn transfer(d: *Display, id: u32, im: mem.Image, upload: bool) !void {
-    if (im.stride == 0 or im.stride > 1024 * 1024) return error.InvalidStride;
-    const batch = 1024 * 1024 / im.stride;
+    const stride = draw.bytesperline(im.r, im.depth);
+    if (stride == 0 or stride > 1024 * 1024) return error.InvalidStride;
+    const batch = 1024 * 1024 / stride;
     var buf = Io.Writer.Allocating.init(d.a);
     defer buf.deinit();
     var y = im.r.min.y;
     while (y < im.r.max.y) {
         const end: i32 = @intCast(@min(@as(i64, y) + @as(i64, @intCast(batch)), im.r.max.y));
-        const offset = @as(usize, @intCast(y - im.r.min.y)) * im.stride;
-        const data = im.data[offset..][0 .. @as(usize, @intCast(end - y)) * im.stride];
+        const area = draw.Rect(im.r.min.x, y, im.r.max.x, end);
+        const n = @as(usize, @intCast(end - y)) * stride;
         buf.writer.end = 0;
         try buf.writer.writeByte(if (upload) 'y' else 'r');
         try buf.writer.writeInt(u32, id, .little);
         for ([_]i32{ im.r.min.x, y, im.r.max.x, end }) |v| try buf.writer.writeInt(i32, v, .little);
-        if (upload) try buf.writer.writeAll(data);
+        if (upload) _ = try mem.unloadmemimage(im, area, try buf.writer.writableSlice(n));
         try d.writeDraw(buf.written());
         if (!upload) {
-            const reply = try d.readDraw(@intCast(data.len));
-            if (reply.len != data.len) return error.ShortRead;
-            @memcpy(data, reply);
+            const reply = try d.readDraw(@intCast(n));
+            if (reply.len != n) return error.ShortRead;
+            _ = try mem.loadmemimage(im, area, reply);
         }
         y = end;
     }
