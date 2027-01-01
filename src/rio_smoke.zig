@@ -856,6 +856,44 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8) !void {
     if (!red) return error.MissingRedOutline;
     std.debug.print("two-stage Reshape over foreign child controls passed\n", .{});
 
+    // Like the X11 move-chord probe, release button 3 first and scroll
+    // over a foreign control while the cancelling button is still down.
+    const Move = enum { menu, missed, border };
+    for ([_]Move{ .menu, .missed, .border }) |start| {
+        if (start == .border) {
+            const edge = WindowFromPoint(.{ .x = 162, .y = 310 }) orelse return error.MissingEdge;
+            var pid_edge: u32 = 0;
+            _ = GetWindowThreadProcessId(edge, &pid_edge);
+            if (pid_edge != manager_pid or edge == host) return error.MissingEdge;
+            try moveTo(edge, 162, 310);
+        } else {
+            try beginPick(manager_pid, host, top[1], buttons[0], 2);
+            if (start == .missed) try moveTo(host, 610, 140);
+        }
+        mouse_event(8, 0, 0, 0, 0);
+        Sleep(120);
+        if (SetCursorPos(310, 315) == 0) {
+            mouse_event(16, 0, 0, 0, 0);
+            return error.CursorMove;
+        }
+        Sleep(100);
+        mouse_event(2, 0, 0, 0, 0);
+        mouse_event(16, 0, 0, 0, 0);
+        {
+            defer mouse_event(4, 0, 0, 0, 0);
+            try moveTo(buttons[1], 920, 420);
+            mouse_event(0x800, 0, 0, @bitCast(@as(i32, -120)), 0);
+            Sleep(100);
+        }
+        Sleep(150);
+        if (GetPropW(top[1], leaked_button) != null) {
+            std.debug.print("Move chord leaked after {s} pick\n", .{@tagName(start)});
+            return error.MoveChordLeaked;
+        }
+        try expectBox(top[0], .{ .left = 164, .top = 244, .right = 916, .bottom = 416 });
+        try expectBox(top[1], before[1]);
+    }
+
     // Move starts on the press and tracks across a held interval. A
     // timer must not infer release when the hook swallowed the press.
     try beginPick(manager_pid, host, top[1], buttons[0], 2);
