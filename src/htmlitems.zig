@@ -859,8 +859,8 @@ const Builder = struct {
         try b.textItem(input[start..]);
     }
 
-    fn text(b: *Builder, raw: Str, terminated: bool) !void {
-        var s = try html.decodeData(b.a, raw, terminated);
+    fn text(b: *Builder, input: Str) !void {
+        var s = input;
         if (b.skip_white) {
             const trimmed = std.mem.trimStart(u8, s, white);
             if (trimmed.len == 0) return;
@@ -1059,7 +1059,7 @@ const Builder = struct {
         var ahead = scan.*;
         while (ahead.next()) |tok| {
             if (tok.kind != .text) break;
-            try result.appendSlice(b.a, try html.decodeData(b.a, tok.text, ahead.rest.len != 0));
+            try result.appendSlice(b.a, try tok.decodeText(b.a, ahead.rest.len != 0));
             scan.* = ahead;
         }
         if (result.items.len == 0) return null;
@@ -1420,7 +1420,7 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         const tok = try raw.decodeAttributes(a);
         const open = tok.kind == .start;
         if (tok.kind == .text) {
-            if (!b.skipping) try b.text(tok.text, scan.rest.len != 0);
+            if (!b.skipping) try b.text(try tok.decodeText(a, scan.rest.len != 0));
         } else if (open and tok.is("title")) {
             doc.doctitle = try b.pcdata(&scan);
         } else if (tok.is("script") or tok.is("style") or tok.is("noframes")) {
