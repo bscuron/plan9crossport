@@ -58,6 +58,12 @@ with tempfile.TemporaryDirectory() as d:
                    b"v" * 90 + b" sys=a\nsys=a tag=next\n")
     for attr in ("tag", "prev", "absent"):
         query(db, "sys", "a", attr)
+    # Repeated queries restore the first cached hit and continue after
+    # that entry when the requested attribute is only present later.
+    index = mkhash(db, "sys")
+    query(db, "sys", "a", "tag", "3")
+    query(db, "sys", "a", "absent", "3")
+    index.unlink()
 
     child = Path(d) / "child"
     child.write_bytes(b"sys=a n=child\nsys=a n=again\n")

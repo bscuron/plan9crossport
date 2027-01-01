@@ -245,18 +245,28 @@ const Source = struct {
 
     fn indexFor(src: Source, io: Io, a: Alloc, attr: Str) !?Index {
         const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ src.path, attr[0..@min(attr.len, Ndbalen - 1)] });
+        defer a.free(name);
         const bytes = Io.Dir.cwd().readFileAlloc(io, name, a, .limited(chain + 8)) catch return null;
-        return Index.init(bytes, src.mtime);
+        return Index.init(bytes, src.mtime) orelse {
+            a.free(bytes);
+            return null;
+        };
     }
 
-    fn at(src: Source, a: Alloc, off: usize) !?Entry {
-        var entries = src.entries;
-        while (entries.len != 0) {
-            const mid = entries.len / 2;
-            const e = entries[mid];
-            if (e.offset == off) return e;
-            entries = if (e.offset < off) entries[mid + 1 ..] else entries[0..mid];
+    fn position(src: Source, off: usize) usize {
+        var lo: usize = 0;
+        var hi = src.entries.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (src.entries[mid].offset < off) lo = mid + 1 else hi = mid;
         }
+        return lo;
+    }
+
+    fn at(src: Source, a: Alloc, off: usize, cursor: ?*usize) !?Entry {
+        const i = src.position(off);
+        if (cursor) |c| c.* = @min(i + 1, src.entries.len);
+        if (i < src.entries.len and src.entries[i].offset == off) return src.entries[i];
         if (off >= src.bytes.len or (off != 0 and src.bytes[off - 1] != '\n')) return null;
         const hit = try parseBounded(a, src.bytes[off..], @import("bio.zig").buffer_size, true);
         if (hit.len == 0) return null;
@@ -270,7 +280,7 @@ const Source = struct {
             var matches: std.ArrayList(Entry) = .empty;
             var offsets = index.lookup(val);
             while (offsets.next()) |off| {
-                const e = try src.at(a, off) orelse break;
+                const e = try src.at(a, off, null) orelse break;
                 if (e.match(key, val) != null) try matches.append(a, e);
             }
             return matches.items;
@@ -285,9 +295,7 @@ const Source = struct {
 /// are resolved against the opening file and are never recursive.
 /// A null path marks an exact spelling of the original file name. A
 /// relative name resolving to the same file opens a second copy.
-fn configuredPaths(io: Io, a: Alloc, main: *Source, out: *Io.Writer) ![]const ?Str {
-    const config = try main.candidates(io, a, "database", "", out);
-    const path = main.path;
+fn configuredPaths(a: Alloc, path: Str, config: []const Entry) ![]const ?Str {
     var paths: std.ArrayList(?Str) = .empty;
     for (config) |entry| {
         if (entry.match("database", "") == null) continue;
@@ -308,7 +316,7 @@ fn configuredPaths(io: Io, a: Alloc, main: *Source, out: *Io.Writer) ![]const ?S
 fn sources(io: Io, a: Alloc, path: Str, out: *Io.Writer) ![]Source {
     var main = try Source.load(io, a, path);
     var files: std.ArrayList(Source) = .empty;
-    const paths = try configuredPaths(io, a, &main, out);
+    const paths = try configuredPaths(a, path, try main.candidates(io, a, "database", "", out));
     try files.append(a, main);
     for (paths) |name| {
         if (name == null) {
@@ -337,6 +345,21 @@ pub const Ndb = struct {
     inode: Io.File.INode = 0,
     version: u32 = 0,
     cursor: usize = 0,
+    generation: usize = 0,
+    nohash: bool = false,
+    cache: std.ArrayList(Cached) = .empty,
+
+    /// The cursor borrows the query strings and writer. Returned entries
+    /// remain valid until their source file is reopened or closed.
+    pub fn search(db: *Ndb, key: Str, value: Str, log: *Io.Writer) FileSearch {
+        return .{ .file = db, .key = key, .value = value, .log = log };
+    }
+
+    fn flushCache(db: *Ndb) void {
+        for (db.cache.items) |item| item.deinit(db.gpa);
+        db.cache.deinit(db.gpa);
+        db.cache = .empty;
+    }
 
     fn openOne(io: Io, gpa: Alloc, path: Str) !*Ndb {
         const db = try gpa.create(Ndb);
@@ -355,12 +378,120 @@ pub const Ndb = struct {
     }
 };
 
+const Position = struct {
+    cursor: usize = 0,
+    offsets: ?Index.Offsets = null,
+    index: ?usize = null,
+
+    fn advance(pos: *Position, db: *Ndb, key: Str, value: Str) !?Entry {
+        pos.index = null;
+        while (true) {
+            const entry = if (pos.offsets) |*offsets| blk: {
+                const off = offsets.next() orelse return null;
+                break :blk try db.source.at(db.arena.allocator(), off, &db.cursor) orelse return null;
+            } else blk: {
+                db.cursor = pos.cursor;
+                const e = ndbparse(db) orelse return null;
+                pos.cursor = db.cursor;
+                break :blk e;
+            };
+            pos.index = entry.match(key, value) orelse continue;
+            return entry;
+        }
+    }
+};
+
+// Like ndbcache.c, cache only the first hit and its continuation. Entries
+// and indexes borrow the immutable snapshot, so eviction needs to release
+// only the key and value. Reopening the file invalidates every position.
+const Cached = struct {
+    key: Str,
+    value: Str,
+    position: Position,
+    entry: ?Entry,
+
+    fn deinit(item: Cached, a: Alloc) void {
+        a.free(item.key);
+        a.free(item.value);
+    }
+};
+
+pub const FileSearch = struct {
+    file: ?*Ndb,
+    key: Str,
+    value: Str,
+    log: *Io.Writer,
+    position: Position = .{},
+    generation: ?usize = null,
+    index: ?usize = null,
+
+    fn first(s: *FileSearch, db: *Ndb) !?Entry {
+        const info = if (db.file) |file| file.stat(db.io) catch null else null;
+        if (info == null or info.?.inode != db.inode or Ndb.qidVersion(info.?) != db.version)
+            try ndbreopen(db);
+        s.generation = db.generation;
+        for (db.cache.items, 0..) |item, i| {
+            if (!eq(item.key, s.key) or !eq(item.value, s.value)) continue;
+            _ = db.cache.orderedRemove(i);
+            db.cache.insertAssumeCapacity(0, item);
+            s.position = item.position;
+            return item.entry;
+        }
+        const a = db.arena.allocator();
+        var index: ?Index = null;
+        if (!db.nohash) {
+            index = db.source.indexes.get(s.key) orelse null;
+            if (index == null) {
+                index = try db.source.indexFor(db.io, a, s.key);
+                if (index != null) try db.source.indexes.put(a, try a.dupe(u8, s.key), index);
+            }
+        }
+        s.position = .{ .offsets = if (index) |h| h.lookup(s.value) else null };
+        const hit = if (index == null and db.source.bytes.len > 128 * 1024) blk: {
+            try s.log.print("Missing or out of date hash file {s}.{s}.\n", .{ db.path, s.key });
+            break :blk null;
+        } else try s.position.advance(db, s.key, s.value);
+        const key = try db.gpa.dupe(u8, s.key);
+        errdefer db.gpa.free(key);
+        const value = try db.gpa.dupe(u8, s.value);
+        errdefer db.gpa.free(value);
+        if (db.cache.items.len == 128) db.cache.pop().?.deinit(db.gpa);
+        try db.cache.insert(db.gpa, 0, .{ .key = key, .value = value, .position = s.position, .entry = hit });
+        return hit;
+    }
+
+    pub fn next(s: *FileSearch) !?Entry {
+        s.index = null;
+        while (s.file) |db| : (s.file = db.next) {
+            if (s.generation) |n| if (n != db.generation) return error.DatabaseReopened;
+            const hit = if (s.generation == null) try s.first(db) else try s.position.advance(db, s.key, s.value);
+            if (hit) |entry| {
+                s.index = s.position.index;
+                return entry;
+            }
+            s.generation = null;
+        }
+        return null;
+    }
+
+    pub fn nextValue(s: *FileSearch, attr: Str) !?Str {
+        while (try s.next()) |entry| {
+            if (entry.lookup(s.index.?, attr)) |value| return value;
+        }
+        return null;
+    }
+};
+
 pub fn ndbopen(io: Io, gpa: Alloc, path: Str, out: *Io.Writer) !*Ndb {
     const main = try Ndb.openOne(io, gpa, path);
     var first = main;
     var last = main;
     errdefer ndbclose(first);
-    for (try configuredPaths(io, main.arena.allocator(), &main.source, out)) |name| {
+    var config = main.search("database", "", out);
+    const hit = try config.next();
+    main.cursor = 0;
+    const entry = hit orelse return main;
+    for (try configuredPaths(main.arena.allocator(), main.path, &.{entry})) |name| {
         if (name == null) {
             if (first == main and main.next != null) {
                 first = main.next.?;
@@ -385,6 +516,7 @@ pub fn ndbclose(head: ?*Ndb) void {
     while (link) |db| {
         link = db.next;
         if (db.file) |file| file.close(db.io);
+        db.flushCache();
         db.arena.deinit();
         db.gpa.free(db.path);
         db.gpa.destroy(db);
@@ -403,6 +535,8 @@ pub fn ndbreopen(db: *Ndb) !void {
     if (db.file) |file| file.close(db.io);
     db.file = null;
     db.cursor = 0;
+    db.flushCache();
+    db.generation +%= 1;
     _ = db.arena.reset(.free_all);
     db.source = .{ .path = db.path, .entries = &.{}, .bytes = "", .mtime = 0 };
     const file = try Io.Dir.cwd().openFile(db.io, db.path, .{});
@@ -491,30 +625,31 @@ pub fn run(io: Io, gpa: Alloc, root: ?Str, argv: Args, out: *Io.Writer, ip: bool
         const prefix = root orelse std.fs.path.dirname(try std.process.executableDirPathAlloc(io, a)) orelse ".";
         path = try std.fs.path.join(a, &.{ prefix, "ndb", "local" });
     }
-    const files = sources(io, a, path.?, out) catch {
-        std.debug.print("no db files\n", .{});
-        return 1;
-    };
     if (ip) {
+        const files = sources(io, a, path.?, out) catch {
+            std.debug.print("no db files\n", .{});
+            return 1;
+        };
         const db = Lookup{ .a = a, .indexed = .{ .io = io, .files = files, .log = out } };
         if (try ipInfo(db, args[0], args[1], args[2..])) |entry| {
             for (entry.fields) |field| try field.print(out);
         }
         try out.writeByte('\n');
     } else {
+        const db = ndbopen(io, gpa, path.?, out) catch {
+            std.debug.print("no db files\n", .{});
+            return 1;
+        };
+        defer ndbclose(db);
         const count = if (args.len == 4) @max(0, @import("strtol.zig").atoi(args[3])) else 1;
-        if (count == 0) return 0;
-        const result = if (args.len >= 3) args[2] else null;
-        for (files) |*file| {
-            // ndbopen has already reported a missing database index.
-            var discard = Io.Writer.Discarding.init(&.{});
-            const log = if (eq(file.path, path.?) and eq(args[0], "database") and args[1].len == 0) &discard.writer else out;
-            const entries = try file.candidates(io, a, args[0], args[1], log);
-            if (result) |attr| {
-                const value = ndbgetvalue(entries, null, args[0], args[1], attr, null) orelse continue;
-                for (0..count) |_| try out.print("{s}\n", .{value});
-                return 0;
-            } else try query(entries, args[0], args[1], null, out);
+        for (0..count) |_| {
+            var matches = db.search(args[0], args[1], out);
+            if (args.len >= 3) {
+                if (try matches.nextValue(args[2])) |value| try out.print("{s}\n", .{value});
+            } else while (try matches.next()) |entry| {
+                for (entry.fields) |field| try field.print(out);
+                try out.writeByte('\n');
+            }
         }
     }
     return 0;
@@ -1056,4 +1191,45 @@ test "ndbnew and ndbsetval own the visible bytes and preserve long values" {
     const blank = try ndbnew(a, null, null);
     try t.expectEqualStrings("", blank.attr);
     try t.expectEqualStrings("", blank.value);
+}
+
+test "file searches cache first hits, resume across files and reread changed sources" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "main" });
+    defer t.allocator.free(path);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "main", .data = "database file=child\nsys=a tag=first\nsys=b tag=skip\nsys=a tag=second\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "child", .data = "tag=other\n sys=a tag=third\n" });
+    var log = Io.Writer.Discarding.init(&.{});
+    const db = try ndbopen(t.io, t.allocator, path, &log.writer);
+    defer ndbclose(db);
+    try t.expectEqual(1, db.cache.items.len);
+    for (0..2) |_| {
+        var matches = db.search("sys", "a", &log.writer);
+        for ([_]Str{ "first", "second", "third" }) |tag|
+            try t.expectEqualStrings(tag, (try matches.nextValue("tag")).?);
+        try t.expect(try matches.next() == null);
+        try t.expectEqual(2, db.cache.items.len);
+        try t.expectEqual(1, db.next.?.cache.items.len);
+    }
+    var cached = db.search("sys", "a", &log.writer);
+    try t.expectEqualStrings("first", (try cached.nextValue("tag")).?);
+    try t.expect(ndbparse(db) == null);
+    for (0..130) |i| {
+        var buf: [8]u8 = undefined;
+        var miss = db.search("sys", try std.fmt.bufPrint(&buf, "{d}", .{i}), &log.writer);
+        try t.expect(try miss.next() == null);
+    }
+    try t.expectEqual(128, db.cache.items.len);
+    try t.expectEqualStrings("129", db.cache.items[0].value);
+    try t.expectEqualStrings("2", db.cache.items[127].value);
+    try t.expectEqualStrings("second", (try cached.nextValue("tag")).?);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "main", .data = "sys=a tag=updated\n" });
+    try tmp.dir.setTimestamps(t.io, "main", .{ .modify_timestamp = .{ .new = .fromNanoseconds(1000000000) } });
+    var fresh = db.search("sys", "a", &log.writer);
+    try t.expectEqualStrings("updated", (try fresh.nextValue("tag")).?);
+    try t.expectEqual(1, db.cache.items.len);
+    try t.expectError(error.DatabaseReopened, cached.next());
+    try t.expectEqualStrings("third", (try fresh.nextValue("tag")).?);
 }
