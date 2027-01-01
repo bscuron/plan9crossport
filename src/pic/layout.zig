@@ -994,6 +994,18 @@ pub const Layout = struct {
         o.exit = self.pos;
         try self.finish(o, names);
     }
+    fn ifCondition(self: *Layout, l: *Lexer) !f64 {
+        if (!self.grap or !quoted(l.peek())) return self.value(l, 1);
+        // grap.y reduces bare string comparisons as a left-recursive
+        // if_expr. Parenthesized comparisons enter the numeric grammar.
+        var result = try self.value(l, 3);
+        while (eq(l.peek(), "&&") or eq(l.peek(), "||")) {
+            const op = l.take();
+            const rhs = try self.value(l, 3);
+            result = if (op[0] == '&') boolean(result != 0 and rhs != 0) else boolean(result != 0 or rhs != 0);
+        }
+        return result;
+    }
     pub fn control(self: *Layout, ctx: anytype, l: *Lexer, word: Str, level: usize, consumed: bool) anyerror!bool {
         if (!consumed and (eq(word, "for") or eq(word, "if"))) _ = l.take();
         if (eq(word, "for")) {
@@ -1034,7 +1046,7 @@ pub const Layout = struct {
             return true;
         }
         if (eq(word, "if")) {
-            const condition = try self.value(l, 1);
+            const condition = try self.ifCondition(l);
             const cond = condition != 0;
             try l.expect("then");
             const yes = try @import("expand.zig").body(l);
