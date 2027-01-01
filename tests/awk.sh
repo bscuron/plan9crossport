@@ -53,3 +53,29 @@ compare 'BEGIN{s="A-B\t";print match(s,/[A-Z-]+/),RLENGTH,match(s,/\t/),RLENGTH;
 compare 'BEGIN{s="abc";print split(s,t,/./),t[1],t[2];print split(s,t,"."),t[1]; print split(s,t,//),t[1]}'
 compare 'BEGIN{print split("x  y",t,/ /),t[2];print split("",t,/ /);print split("",t," ")}'
 compare 'BEGIN{print "\x41!", "\x0042c", "\101";print match("a.b",/\x2e/),RLENGTH}'
+
+# Field splitting saves FS at read time. A later update affects split()
+# immediately, while assigning or substituting $0 uses the saved value.
+printf 'x:y z\nx:y z\n' >"$tmp/inputs"
+compare 'BEGIN{FS=":";$0="a:b";print NF,$1,$2}{FS=" ";$0="a:b c";print NF,$1,$2,split($0,a),a[1],a[2]}'
+compare 'BEGIN{FS=":"}{FS=" ";sub(/z/,"z");print NF,$1,$2,$3}'
+compare 'BEGIN{FS=":";getline line;FS=" ";$0=line;print NF,$1,$2}'
+compare 'BEGIN{FS=":";getline line < ARGV[1];FS=" ";$0=line;print NF,$1,$2}' "$tmp/inputs"
+
+# Record regex separators restart on the remaining text. split() keeps
+# the original start of string, including when it defaults to FS.
+printf 'aaab\nabc\n\n' >"$tmp/inputs"
+compare 'BEGIN{FS="^a"}{print NF,$NF,split($0,a),a[1],a[2],split($0,b,/^a/),b[2]}'
+compare 'BEGIN{FS="^."}{print NF,$1,$2,$3,split($0,a,FS),a[2]}'
+compare 'BEGIN{FS="a*"}{print NF,$1,$2,split($0,a,FS),a[1],a[2]}'
+
+# Plain one-character separators also recognize newline. An empty
+# separator yields rune-sized values with numeric attributes on digits.
+printf 'a:b\nc:d\n\n1:2\n3:4\n' >"$tmp/inputs"
+compare 'BEGIN{RS="";FS=":"}{print NF,$1,$2,$3,$4,split($0,a,":"),a[3]}'
+compare 'BEGIN{print split("a:b\nc:d\n",a,":"),a[1],a[2],a[3],a[4],a[5]}'
+printf '02界\n' >"$tmp/inputs"
+compare 'BEGIN{FS=""}{print NF,($1?1:0),($2<10),$3,split($0,a,""),(a[1]?1:0),(a[2]<10),a[3]}'
+printf 'a b\000c d\n\000hidden\nvisible\n' >"$tmp/inputs"
+compare '{print NR,NF,length($0),$0,$2}'
+compare -F "$(printf '%099d' 0)" '{print NF,$1}'
