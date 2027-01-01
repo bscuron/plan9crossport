@@ -338,6 +338,29 @@ with tempfile.TemporaryDirectory() as home:
         (root / "bad.eq").write_text(body)
         for parent in ("include middle.eq", 'include "bad.eq"'):
             compare("eqn", data=f"preface\n.EQ\n{parent}\n.EN\n".encode(), normalize_program=True)
+    # Error context after a macro comes from lexer pushback followed
+    # by the physical file, skipping unused replacement text.
+    (root / "bad.eq").write_text('define bad !include "absent"!\nbad + y\n')
+    (root / "baddefs.eq").write_text('define bad !include "absent"!\n')
+    for expression in (
+        'define bad !include "absent"!\nbad', 'define bad !include "absent" + b!\nbad xyz',
+        'define bad !include absent!\n{bad} next', 'define bad !include "$1"!\nbad(absent)',
+        'define bad !include $1!\nbad(absent)\nnext', 'define bad !delim x!\nbad',
+        'define bad !delim $1!\nbad(x)', 'define bad !delim $1 !\nbad(x) abc',
+        'define bad !include "$1"! define call !bad($1)!\ncall(absent) + y',
+        'define bad !include "absent"! define nest !bad!\nnest(1)',
+        'define bad !include "absent"! define nest !bad!\nifdef post !nest!',
+        'define bad !include "absent"! define nest !x + bad + y!\nnest',
+        'define bad !delim $1! define pass !bad($1) z! pass(x)',
+        'define bad !gfont abcdefghijklmnopqrstuvwxyz!\nbad z',
+        'ifdef post !include "absent"! xyz', 'ifdef post !delim x! xyz',
+        'include bad.eq', 'include baddefs.eq\nbad z', 'define inc !include "bad.eq"!\ninc end',
+    ):
+        compare("eqn", data=f".EQ\n{expression}\n.EN\n".encode(), normalize_program=True)
+    for expression in ('define bad !include "absent"! bad + y',
+                       'define bad !include "$1"! bad(absent)', 'define bad !delim x! bad + y'):
+        compare("eqn", "-d$$", data=b"before $" + expression.encode() + b"$ after\n",
+                normalize_program=True)
     tables = [
         ("c s l, l l l", "header\tend\na\tb\tc"),
         ("c s s, l n l", "wide heading\nb\t2.3\tc"),
