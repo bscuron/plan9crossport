@@ -3,9 +3,9 @@
 set -eu
 bin=$(cd "${1:-zig-out/bin}" && pwd)
 tmp=$(mktemp -d)
-trap 'rm -f "$tmp"/one/cat "$tmp"/one/9.rc "$tmp"/two/cat "$tmp"/ref "$tmp"/out; rmdir "$tmp/one" "$tmp/two" "$tmp"' EXIT
+trap 'rm -f "$tmp"/redirect/* "$tmp"/one/cat "$tmp"/one/9.rc "$tmp"/two/cat "$tmp"/ref "$tmp"/out; rmdir "$tmp/one" "$tmp/two" "$tmp/redirect" "$tmp"' EXIT
 cd "$tmp"
-mkdir one two
+mkdir one two redirect
 for dir in one two; do
     printf '#!/bin/sh\necho "%s $*"\n' "$dir" > "$dir/cat"
     chmod +x "$dir/cat"
@@ -60,4 +60,40 @@ for launcher in 9 9.rc; do
     test "$result" = "$root $root/bin:$original"
     result=$(PLAN9=$root PATH="$root/bin:$original" "$bin/$launcher" rc -c 'echo $PATH')
     test "$result" = "$root/bin:$original"
+done
+
+# rc attaches bracketed file descriptors to the arrow, even without
+# surrounding spaces. Keep the two output streams distinct for comparison.
+cd redirect
+cat >both <<'EOF'
+#!/bin/sh
+printf 'out\n'
+printf 'err\n' >&2
+EOF
+chmod +x both
+for script in \
+    '/bin/echo err >[1=2]' \
+    '>[1=2] /bin/echo prefix' \
+    './both >[2=1]' \
+    './both >[2]log >[1=2]' \
+    './both >[1=2] >[2]log' \
+    './both >[2=1] >log' \
+    './both >log >[2=1]' \
+    './both >[2]log; ./both >>[2]log' \
+    './both >[2=1] | /bin/cat' \
+    './both >[2=1] >log | /bin/cat' \
+    './both >[2=]' \
+    'x=`{./both >[2=1]}; /bin/echo $x' \
+    '/bin/echo hi >[1]log; /bin/cat <[0]log >[1=2]'
+do
+    : >log
+    ref_status=0
+    "$PLAN9/bin/rc" -c "$script" >ref 2>ref.err || ref_status=$?
+    mv log ref.log
+    : >log
+    out_status=0
+    "$bin/rc" -c "$script" >out 2>out.err || out_status=$?
+    test "$ref_status" = "$out_status"
+    test ! -e '[1=2]'
+    cmp ref out && cmp ref.err out.err && cmp ref.log log || { echo "$script"; exit 1; }
 done

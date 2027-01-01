@@ -68,6 +68,12 @@ fn tokens(a: Alloc, script: Str) !Words {
                 if (quoted) return error.UnclosedQuote;
             },
         }
+        // rc/lex.c consumes an adjacent descriptor specification as
+        // part of the arrow. A space before '[' leaves a filename.
+        if ((c == '<' or c == '>') and i < script.len and script[i] == '[') {
+            i = (std.mem.indexOfScalarPos(u8, script, i, ']') orelse return error.BadRedirect) + 1;
+            _ = try Redirect.parse(script[start..i]);
+        }
         try list.append(a, script[start..i]);
     }
     return list.items;
@@ -86,10 +92,44 @@ fn closing(words: Words) !usize {
     return error.UnclosedGroup;
 }
 
+const Redirect = struct {
+    fd: usize,
+    source: ?usize = null,
+    close: bool = false,
+
+    fn descriptor(digits: Str) !usize {
+        if (digits.len == 0) return error.BadRedirect;
+        for (digits) |ch| if (!std.ascii.isDigit(ch)) return error.BadRedirect;
+        const n = std.fmt.parseInt(usize, digits, 10) catch return error.BadRedirect;
+        if (n > 2) return error.BadRedirect;
+        return n;
+    }
+
+    fn parse(word: Str) !Redirect {
+        const open = std.mem.findScalar(u8, word, '[') orelse return .{ .fd = if (word[0] == '<') 0 else 1 };
+        const spec = word[open + 1 .. word.len - 1];
+        if (std.mem.cutScalar(u8, spec, '=')) |pair| {
+            const fd = try descriptor(pair[0]);
+            if (pair[1].len == 0) return .{ .fd = fd, .close = true };
+            const source = try descriptor(pair[1]);
+            if ((fd == 0) != (source == 0)) return error.BadRedirect;
+            return .{ .fd = fd, .source = source };
+        }
+        const fd = try descriptor(spec);
+        if ((fd == 0) != (word[0] == '<')) return error.BadRedirect;
+        return .{ .fd = fd };
+    }
+};
+
+fn arrow(word: Str) Str {
+    if (word.len == 0 or (word[0] != '<' and word[0] != '>')) return word;
+    return word[0..(std.mem.findScalar(u8, word, '[') orelse word.len)];
+}
+
 fn separator(words: Words, delimiters: Words) !usize {
     var i: usize = 0;
     while (i < words.len) : (i += 1) {
-        if (is(words[i], delimiters)) break;
+        if (is(arrow(words[i]), delimiters)) break;
         if (is(words[i], &.{ "(", "{" })) i += try closing(words[i..]);
     }
     return i;
@@ -489,7 +529,7 @@ const Shell = struct {
             }
             return;
         }
-        if (std.mem.cutScalar(u8, cmd, '=')) |pair| {
+        if (if (arrow(cmd).len == cmd.len) std.mem.cutScalar(u8, cmd, '=') else null) |pair| {
             if (pair[0].len == 0) return error.Syntax;
             var n: usize = 1;
             const value = if (eq(pair[1], "`") and words.len > 1 and eq(words[1], "{")) blk: {
@@ -655,6 +695,13 @@ const Shell = struct {
         }
     }
 
+    fn forwardOutput(sh: *Shell, relays: *Io.Group, source: *?Io.File, file: Io.File) !void {
+        const copy = try @import("fileio.zig").p9dup(file, null);
+        errdefer copy.close(sh.io);
+        try relays.concurrent(sh.io, relay, .{ sh.io, source.*.?, copy });
+        source.* = null;
+    }
+
     fn spawn(sh: *Shell, argv: []Str, options: std.process.SpawnOptions) !std.process.Child {
         const program = argv[0];
         defer argv[0] = program;
@@ -795,29 +842,41 @@ const Shell = struct {
             const end = try separator(rest, &.{"|"});
             const more = end < rest.len;
             var argv: std.ArrayList(Str) = .empty;
-            var input: ?Io.File = null;
-            defer if (input) |f| f.close(sh.io);
-            var output: ?Io.File = null;
-            defer if (output) |f| f.close(sh.io);
+            var opened: std.ArrayList(Io.File) = .empty;
+            defer for (opened.items) |file| file.close(sh.io);
+            var streams = [3]std.process.SpawnOptions.StdIo{ .inherit, if (more or sh.capture) .pipe else .inherit, .inherit };
             if (expanded) |values| try argv.appendSlice(sh.a, values);
             var i: usize = if (expanded != null) end else 0;
             while (i < end) : (i += 1) {
                 const word = rest[i];
-                if (is(word, &.{ "<", ">", ">>" })) {
+                const op = arrow(word);
+                if (is(op, &.{ "<", ">", ">>" })) {
+                    const redir = try Redirect.parse(word);
+                    if (redir.close) {
+                        streams[redir.fd] = .close;
+                        continue;
+                    }
+                    if (redir.source) |source| {
+                        // A duplicate refers to the stream as it exists now,
+                        // even if another arrow later changes its source.
+                        if (source == redir.fd) continue;
+                        streams[redir.fd] = if (streams[source] == .inherit)
+                            .{ .file = if (source == 1) Io.File.stdout() else Io.File.stderr() }
+                        else
+                            streams[source];
+                        continue;
+                    }
                     i += 1;
-                    if (i >= end) return error.Syntax;
+                    if (i >= end or is(arrow(rest[i]), &.{ "<", ">", ">>" })) return error.Syntax;
                     const paths = try sh.expandAll(rest[i .. i + 1]);
                     if (paths.len != 1) return error.BadRedirect;
                     const path = try std.fs.path.resolve(sh.a, &.{ sh.cwd, paths[0] });
-                    if (eq(word, "<")) {
-                        if (input != null) return error.BadRedirect;
-                        input = try Io.Dir.cwd().openFile(sh.io, path, .{});
-                    } else {
-                        if (output != null) return error.BadRedirect;
-                        const append = eq(word, ">>");
-                        output = try Io.Dir.cwd().createFile(sh.io, path, .{ .truncate = !append });
-                        if (append) try sh.io.vtable.fileSeekTo(sh.io.userdata, output.?, try output.?.length(sh.io));
-                    }
+                    try opened.ensureUnusedCapacity(sh.a, 1);
+                    const append = eq(op, ">>");
+                    const file = if (eq(op, "<")) try Io.Dir.cwd().openFile(sh.io, path, .{}) else try Io.Dir.cwd().createFile(sh.io, path, .{ .truncate = !append });
+                    opened.appendAssumeCapacity(file);
+                    streams[redir.fd] = .{ .file = file };
+                    if (append) try sh.io.vtable.fileSeekTo(sh.io.userdata, file, try file.length(sh.io));
                 } else {
                     const len = try separator(rest[i..end], &.{ "<", ">", ">>" });
                     try argv.appendSlice(sh.a, try sh.expandAll(rest[i..][0..len]));
@@ -828,22 +887,68 @@ const Shell = struct {
             const previous = children.getLastOrNull();
             const pipe = if (previous) |p| p.stdout else null;
             try children.ensureUnusedCapacity(sh.a, 1);
-            const bridge = @import("builtin").os.tag == .windows and pipe != null and input == null;
+            const bridge = windows and pipe != null and streams[0] == .inherit;
+            if (streams[0] == .inherit and previous != null) {
+                streams[0] = if (bridge) .pipe else if (pipe) |f| .{ .file = f } else .ignore;
+            }
+            const stderr_pipe = streams[2] == .pipe;
+            const merge = stderr_pipe and streams[1] == .pipe;
+            var forward: [2]?Io.File = .{ null, null };
+            if (windows) {
+                // Windows spawn reopens .file, which fails for anonymous
+                // pipes and loses shared offsets for duplicated files.
+                for (streams[1..], 0..) |*stream, index| {
+                    if (stream.* == .file) {
+                        forward[index] = stream.file;
+                        stream.* = .pipe;
+                    }
+                }
+            } else if (merge) {
+                // POSIX spawn applies stdout before stderr.
+                streams[2] = .{ .file = Io.File.stdout() };
+            } else if (streams[2] == .file and streams[2].file.handle == Io.File.stdout().handle and streams[1] != .inherit) {
+                // Preserve the original stdout for >[2=1] >file.
+                try opened.ensureUnusedCapacity(sh.a, 1);
+                const saved = try @import("fileio.zig").p9dup(Io.File.stdout(), null);
+                opened.appendAssumeCapacity(saved);
+                const p = std.posix;
+                if (p.errno(p.system.fcntl(saved.handle, p.F.SETFD, @as(usize, p.FD_CLOEXEC))) != .SUCCESS) return error.CloseOnExec;
+                streams[2] = .{ .file = saved };
+            }
             var child = sh.spawn(argv.items, .{
                 .cwd = .{ .path = sh.cwd },
                 .argv = argv.items,
                 .environ_map = &child_env,
-                .stdin = if (bridge) .pipe else if (input orelse pipe) |f| .{ .file = f } else .inherit,
-                .stdout = if (output) |f| .{ .file = f } else if (more or sh.capture) .pipe else .inherit,
+                .stdin = streams[0],
+                .stdout = streams[1],
+                .stderr = streams[2],
             }) catch |err| {
                 const message = @import("metadata.zig").errorText(err);
                 std.debug.print("{s}: {s}\n", .{ argv.items[0], message });
                 sh.status = 1;
                 return;
             };
+            errdefer child.kill(sh.io);
+            if (windows) {
+                const handles = [2]*?Io.File{ &child.stdout, &child.stderr };
+                for (forward, handles) |dest, source| {
+                    const file = dest orelse continue;
+                    try sh.forwardOutput(&relays, source, file);
+                }
+                if (merge) {
+                    const pair = try @import("fileio.zig").p9pipe();
+                    defer pair[1].close(sh.io);
+                    errdefer pair[0].close(sh.io);
+                    for (handles) |source| try sh.forwardOutput(&relays, source, pair[1]);
+                    child.stdout = pair[0];
+                }
+            }
+            if (stderr_pipe and !merge) {
+                child.stdout = child.stderr;
+                child.stderr = null;
+            }
             if (pipe) |f| {
                 if (bridge) {
-                    errdefer child.kill(sh.io);
                     try relays.concurrent(sh.io, relay, .{ sh.io, f, child.stdin.? });
                     child.stdin = null;
                 } else f.close(sh.io);
@@ -1018,4 +1123,20 @@ test "rc lists, quotes, control flow, functions and positional arguments" {
     const code = "x=(a b); fn show { echo $1^'!' }; for(i in $x) show $i; if (~ $2 b*) echo $#x $x(2) 'it''s'";
     try std.testing.expectEqual(0, try run(std.testing.io, std.testing.allocator, &Env.init(std.testing.allocator), &.{ "-c", code, "a", "bee" }, &out));
     try std.testing.expectEqualStrings("a!\nb!\n2 b it's\n", out.buffered());
+}
+
+test "rc descriptor redirects consume only an adjacent bracket specification" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const words = try tokens(a, "echo err >[1=2]suffix >>[2]log <[0]input > [1=2] '>[1=2]'");
+    const expected = [_]Str{ "echo", "err", ">[1=2]", "suffix", ">>[2]", "log", "<[0]", "input", ">", "[1=2]", "'>[1=2]'" };
+    try t.expectEqual(expected.len, words.len);
+    for (expected, words) |want, got| try t.expectEqualStrings(want, got);
+    try t.expectEqual(Redirect{ .fd = 1, .source = 2 }, try Redirect.parse(words[2]));
+    try t.expectEqual(Redirect{ .fd = 2 }, try Redirect.parse(words[4]));
+    try t.expectEqual(Redirect{ .fd = 2, .close = true }, try Redirect.parse(">[2=]"));
+    for ([_]Str{ ">[1=2", ">[a]", ">[1=-1]", ">[1=2=1]", ">[]", ">[2=3]" }) |bad|
+        try t.expectError(error.BadRedirect, tokens(a, bad));
 }
