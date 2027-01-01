@@ -95,6 +95,30 @@ pub const Anchor = struct { next: ?*Anchor, index: usize, name: ?Str, href: ?Str
 pub const DestAnchor = struct { next: ?*DestAnchor, index: usize, name: Str, item: *Item };
 pub const Itext = struct { s: Str, fnt: u8, fg: u32, ul: u8, voff: u8 = 128 };
 pub const Irule = struct { alignment: Align, size: u32, noshade: bool, wspec: Dimen };
+pub const Map = struct {
+    next: ?*Map,
+    name: Str,
+    areas: ?*Area = null,
+
+    fn finish(m: *Map) void {
+        var current = m.areas;
+        m.areas = null;
+        while (current) |area| {
+            current = area.next;
+            area.next = m.areas;
+            m.areas = area;
+        }
+    }
+};
+
+pub const Area = struct {
+    next: ?*Area,
+    shape: enum { rect, circle, poly },
+    href: ?Str,
+    target: usize,
+    coords: []const Dimen,
+};
+
 pub const Iimage = struct {
     imsrc: Str,
     altrep: ?Str,
@@ -106,6 +130,7 @@ pub const Iimage = struct {
     border: u8,
     ctlid: i32 = -1,
     usemap: ?Str,
+    map: ?*Map,
     ismap: bool,
     nextimage: ?*Iimage,
 };
@@ -136,6 +161,7 @@ pub const Docinfo = struct {
     anchors: ?*Anchor = null,
     dests: ?*DestAnchor = null,
     images: ?*Iimage = null,
+    maps: ?*Map = null,
 
     pub fn deinit(doc: *Docinfo) void {
         doc.arena.deinit();
@@ -147,6 +173,7 @@ const Builder = struct {
     doc: *Docinfo,
     a: std.mem.Allocator,
     last: ?*Item = null,
+    current_map: ?*Map = null,
     anchor: usize = 0,
     serial: usize = 0,
     state: u32 = IFwrap,
@@ -266,13 +293,46 @@ const Builder = struct {
         b.anchor = b.serial;
     }
 
+    fn getMap(b: *Builder, name: Str) !*Map {
+        var m = b.doc.maps;
+        while (m) |entry| : (m = entry.next) {
+            if (std.mem.eql(u8, name, entry.name)) return entry;
+        }
+        const entry = try b.a.create(Map);
+        entry.* = .{ .name = name, .next = b.doc.maps };
+        b.doc.maps = entry;
+        return entry;
+    }
+
+    fn area(b: *Builder, tok: Token) !void {
+        // build.c prepends to the head map, even for a reopened older map.
+        const map = b.doc.maps orelse return;
+        const shape = try b.attr(tok, "shape") orelse "";
+        const eq = std.ascii.eqlIgnoreCase;
+        var dims: [240]Dimen = undefined; // SMALLBUFSIZE in setdimarray
+        var count: usize = 0;
+        var coords = std.mem.tokenizeAny(u8, try b.attr(tok, "coords") orelse "", "," ++ white);
+        while (count < dims.len) : (count += 1) {
+            dims[count] = Dimen.parse(coords.next() orelse break);
+        }
+        const entry = try b.a.create(Area);
+        entry.* = .{
+            .next = map.areas,
+            .shape = if (eq(shape, "circ") or eq(shape, "circle")) .circle else if (eq(shape, "poly") or eq(shape, "polygon")) .poly else .rect,
+            .href = try b.url(tok, "href"),
+            .target = try b.target(tok),
+            .coords = try b.a.dupe(Dimen, dims[0..count]),
+        };
+        map.areas = entry;
+    }
+
     fn image(b: *Builder, tok: Token) !void {
         const old = b.anchor;
         defer b.anchor = old;
-        var map: ?Str = null;
+        var map: ?*Map = null;
         if (try b.attr(tok, "usemap")) |value| {
             if (value[0] == '#') {
-                map = value[1..];
+                map = try b.getMap(value[1..]);
                 if (old == 0) try b.link(null, null, b.doc.target);
             }
         }
@@ -289,7 +349,8 @@ const Builder = struct {
             .hspace = @truncate(number(tok, "hspace", if (floating) 2 else 0)),
             .vspace = @truncate(number(tok, "vspace", 0)),
             .border = @truncate(number(tok, "border", if (b.anchor != 0) 2 else 0)),
-            .usemap = map,
+            .usemap = if (map) |m| m.name else null,
+            .map = map,
             .ismap = tok.attribute("ismap") != null,
             .nextimage = b.doc.images,
         };
@@ -351,6 +412,12 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
                 d.* = .{ .next = doc.dests, .index = b.serial, .name = dest, .item = try b.add(.{ .spacer = .none }) };
                 doc.dests = d;
             }
+        } else if (tok.is("map")) {
+            if (open) {
+                if (try b.attr(tok, "name")) |name| b.current_map = try b.getMap(name);
+            } else if (b.current_map) |map| map.finish();
+        } else if (open and tok.is("area")) {
+            try b.area(tok);
         } else if (open and tok.is("img")) {
             try b.image(tok);
         } else if (open and tok.is("hr")) {
@@ -489,4 +556,45 @@ test "libhtml splits long words by rune and retains input independently" {
     try std.testing.expectEqualStrings(bytes[0..202], first.data.text.s);
     try std.testing.expectEqualStrings(bytes[0..202], first.next.?.data.text.s);
     try std.testing.expectEqualStrings(bytes[0..22], first.next.?.next.?.data.text.s);
+}
+
+test "libhtml local images share maps before and after definition" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<base target=_parent><img src=X usemap=#a><map name=a>" ++
+        "<area shape=circ href=' A B ' target=_blank coords='1, 2,30%'>" ++
+        "<area shape=polygon coords='0 1 2 3'><area shape=rect coords='-1,12.3cm,,*'>" ++
+        "<area nohref></map><img src=y usemap=#a>", "", .utf8);
+    defer doc.deinit();
+    const map = doc.maps.?;
+    try t.expect(map.next == null);
+    try t.expectEqualStrings("a", map.name);
+    try t.expect(doc.images.?.map == map);
+    try t.expect(doc.images.?.nextimage.?.map == map);
+    const circle = map.areas.?;
+    try t.expectEqual(.circle, circle.shape);
+    try t.expectEqualStrings("AB", circle.href.?);
+    try t.expectEqual(3, circle.target);
+    try t.expectEqual(3, circle.coords.len);
+    try t.expectEqual(0x4000001e, circle.coords[2].kindspec);
+    const polygon = circle.next.?;
+    try t.expectEqual(.poly, polygon.shape);
+    try t.expectEqual(2, polygon.target);
+    try t.expectEqual(4, polygon.coords.len);
+    const rect = polygon.next.?;
+    try t.expectEqual(.rect, rect.shape);
+    try t.expectEqual(3, rect.coords.len);
+    for ([_]u32{ 0, 0x200001e4, 0x60000001 }, rect.coords) |expected, d| try t.expectEqual(expected, d.kindspec);
+    try t.expect(rect.next.?.href == null);
+    try t.expectEqual(0, rect.next.?.coords.len);
+}
+
+test "libhtml area insertion when a map name is reused" {
+    var doc = try parsehtml(std.testing.allocator, "<map name=first><area href=one></map><map name=second><area coords='1,2,3'></map>" ++
+        "<map name=first><area href=three></map>", "", .utf8);
+    defer doc.deinit();
+    const second = doc.maps.?;
+    try std.testing.expectEqualStrings("second", second.name);
+    try std.testing.expectEqualStrings("three", second.areas.?.href.?);
+    try std.testing.expectEqual(3, second.areas.?.next.?.coords.len);
+    try std.testing.expectEqualStrings("one", second.next.?.areas.?.href.?);
 }
