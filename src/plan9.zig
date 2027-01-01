@@ -14,6 +14,7 @@ pub const acme = @import("acme.zig");
 pub const ip = @import("ip.zig");
 pub const ndb = @import("ndb.zig");
 pub const regexp = @import("regexp.zig");
+pub const fields = @import("fields.zig");
 pub const bio = @import("bio.zig");
 pub const string = @import("string.zig");
 pub const memdraw = @import("memdraw.zig");
@@ -91,6 +92,7 @@ test {
     _ = frame;
     _ = memdraw;
     _ = memlayer;
+    _ = fields;
     _ = bio;
     _ = string;
     _ = regexp;

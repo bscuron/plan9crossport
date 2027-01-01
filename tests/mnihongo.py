@@ -20,7 +20,7 @@ for cmd in ((nine, "mnihongo"), (nine.with_name("mnihongo"),)):
         p = subprocess.run(cmd, env=env, input=data, capture_output=True, timeout=10)
         assert (p.returncode, p.stdout, p.stderr) == (0, expected, b""), (cmd, p.stdout[:60], p.stderr)
 
-    data = b"x font 03 Jp\nf0x3\nH1e2h20V230cZ\nx font 3 Other\ncZ\n"
+    data = b"x 'font' 03 'Jp'\nf0x3\nH1e2h20V230cZ\nx font 3 Other\ncZ\n"
     out = subprocess.check_output(cmd, env=env, input=data, timeout=10)
     assert out.count(b"x X PS save 120 230 m\n") == 1, out
     assert out.endswith(b"x font 3 Other\ncZ\n"), out

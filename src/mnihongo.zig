@@ -29,7 +29,7 @@ const Bio = @import("bio.zig").Biobuf;
 const utf = @import("utf.zig");
 const atoi = @import("strtol.zig").atoi;
 
-fn token(in: *Bio, tmp: *std.Io.Writer.Allocating, line: bool) !Str {
+fn token(in: *Bio, tmp: *std.Io.Writer.Allocating, line: bool) ![]u8 {
     tmp.writer.end = 0;
     while (try in.getc()) |c| {
         if (!line and (c == ' ' or c == '\t' or c == '\n')) {
@@ -96,13 +96,12 @@ fn filter(font: *Font, alloc: std.mem.Allocator, in: *Bio, out: *Writer) !u8 {
                 const line = try token(in, &tmp, true);
                 try out.print("{c}{f}", .{ c, utf.fmtString(line) });
                 if (c != 'x') continue;
-                var fields = std.mem.tokenizeAny(u8, line, " \t\r\n");
-                const op = fields.next() orelse continue;
-                if (op[0] != 'f') continue;
-                const field = fields.next() orelse continue;
-                if (!std.ascii.isDigit(field[0])) continue;
-                const pos = atoi(field);
-                const name = fields.next() orelse continue;
+                var fields: [10]Str = undefined;
+                if (@import("fields.zig").tokenize(line, &fields) < 3) continue;
+                if (fields[0].len == 0 or fields[0][0] != 'f') continue;
+                if (fields[1].len == 0 or !std.ascii.isDigit(fields[1][0])) continue;
+                const pos = atoi(fields[1]);
+                const name = fields[2];
                 if (std.mem.startsWith(u8, name, "Jp")) jp = pos else if (jp == pos) {
                     jp = -1;
                 }
