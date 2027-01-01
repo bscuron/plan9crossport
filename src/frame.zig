@@ -44,6 +44,7 @@ pub const Frame = struct {
     nlines: usize = 0,
     end: Point,
     full: bool = false,
+    modified: bool = false,
     // Keep both rune positions addressable in clients that edit DOS files.
     join_crlf: bool = false,
     pub fn init(a: Alloc, font: *Font, rect: Rect) !Frame {
@@ -86,18 +87,21 @@ pub const Frame = struct {
         const buttons = mouse.buttons;
         if (buttons == 0) return;
         var anchor = f.charOfPoint(draw.Pt(mouse.x, mouse.y));
-        var reverse = false;
+        var target = anchor;
+        f.modified = false;
         f.select(anchor, anchor);
         while (mouse.buttons == buttons) {
             const pt = draw.Pt(mouse.x, mouse.y);
             const lines = if (scroll == null) 0 else f.scrollLines(pt);
             if (lines != 0) {
                 try scroll.?.call(f, lines, scroll.?.context);
-                anchor = if (reverse) f.p1 else f.p0;
+                // From a caret, anchor the new range at the end in the
+                // direction of scrolling. Otherwise preserve drag direction.
+                anchor = if (target < anchor or (target == anchor and lines > 0)) f.p1 else f.p0;
             }
-            const target = f.charOfPoint(pt);
+            target = f.charOfPoint(pt);
             f.select(anchor, target);
-            reverse = target < anchor;
+            f.modified = false;
             if (lines != 0) try scroll.?.call(f, 0, scroll.?.context);
             try renderer.redraw(f);
             // Continue auto-scrolling while the pointer is stationary.
@@ -136,11 +140,12 @@ pub const Frame = struct {
         return if (n < f.count()) f.cells.items[n].point else f.end;
     }
     pub fn charOfPoint(f: *const Frame, pt: Point) usize {
-        if (pt.y < f.r.min.y) return 0;
-        const y = pt.y - @mod(pt.y - f.r.min.y, f.font.height);
+        // _frgrid rounds toward the first row on either side of its top.
+        const y = @as(i64, pt.y) - @rem(@as(i64, pt.y) - f.r.min.y, f.font.height);
+        const x = @min(pt.x, f.r.max.x);
         for (f.cells.items, 0..) |cell, i| {
             if (cell.point.y > y) return i;
-            if (cell.point.y == y and (cell.rune == '\n' or pt.x < cell.point.x + cell.width)) {
+            if (cell.point.y == y and (cell.rune == '\n' or x < cell.point.x + cell.width)) {
                 if (f.join_crlf and cell.rune == '\n' and i != 0 and f.cells.items[i - 1].rune == '\r') return i - 1;
                 return i;
             }
@@ -148,7 +153,7 @@ pub const Frame = struct {
         return f.count();
     }
     pub fn insert(f: *Frame, index: usize, text: []const u8) !void {
-        if (index > f.count()) return error.InvalidAddress;
+        if (index > f.count() or text.len == 0) return;
         var added: std.ArrayList(Cell) = .empty;
         defer added.deinit(f.a);
         var rest = text;
@@ -160,14 +165,18 @@ pub const Frame = struct {
         if (f.p0 >= index) f.p0 += added.items.len;
         if (f.p1 >= index) f.p1 += added.items.len;
         try f.layout();
+        f.modified = true;
     }
-    pub fn delete(f: *Frame, start: usize, end: usize) !usize {
-        if (start > end or end > f.count()) return error.InvalidAddress;
+    pub fn delete(f: *Frame, start: usize, limit: usize) !usize {
+        if (start >= f.count() or start == limit) return 0;
+        if (start > limit) return error.InvalidAddress;
+        const end = @min(limit, f.count());
         const lines = f.nlines;
         f.cells.replaceRangeAssumeCapacity(start, end - start, &.{});
         f.p0 -= @min(f.p0, end) -| start;
         f.p1 -= @min(f.p1, end) -| start;
         try f.layout();
+        f.modified = true;
         return lines -| f.nlines;
     }
     fn layout(f: *Frame) !void {
@@ -313,4 +322,79 @@ test "drag through anchor, scroll above frame, then stop at chord" {
     try f.trackSelection(&events, &mouse, &events, .{ .call = Controller.scroll, .context = &events });
     try std.testing.expectEqual(5, events.frames);
     try std.testing.expectEqual(5, mouse.buttons);
+}
+
+test "frcharofpt rounds rows above and below a nonzero frame origin" {
+    var font = try Font.open(std.testing.io, std.testing.allocator, "src/font/fixed/unicode.9x15.font");
+    defer font.deinit();
+    var f = try Frame.init(std.testing.allocator, &font, draw.Rect(3, 5, 48, 54));
+    defer f.deinit();
+    f.maxtab = 27;
+    try f.insert(0, "ab\tcdx\npq");
+
+    // frcharofpt from plan9port with fixed 9x15 metrics.
+    const xs = [_]i32{ -5, 3, 11, 12, 21, 29, 30, 39, 48, 70 };
+    const first = [10]usize{ 0, 0, 0, 1, 2, 2, 3, 4, 5, 5 };
+    const cases = [_]struct { i32, [10]usize }{
+        .{ -10, @splat(0) },
+        .{ -9, first },
+        .{ 4, first },
+        .{ 19, first },
+        .{ 20, .{ 5, 5, 5, 6, 6, 6, 6, 6, 6, 6 } },
+        .{ 35, .{ 7, 7, 7, 8, 9, 9, 9, 9, 9, 9 } },
+        .{ 50, @splat(9) },
+    };
+    for (cases) |case| for (xs, case[1]) |x, want|
+        try std.testing.expectEqual(want, f.charOfPoint(draw.Pt(x, case[0])));
+}
+
+test "frselect scroll from caret and edits past visible text" {
+    const Controller = struct {
+        buttons: u32 = 1,
+        fn event(self: *@This()) !Window.Event {
+            defer self.buttons = 0;
+            return .{ .mouse = .{ .x = 39, .y = 51, .buttons = @intCast(self.buttons), .time = 1 } };
+        }
+        fn waitEvent(_: *@This(), _: i32) !bool {
+            return true;
+        }
+        fn scroll(f: *Frame, lines: i32, _: ?*anyopaque) !void {
+            try std.testing.expect(!f.modified);
+            if (lines == 0) {
+                try std.testing.expectEqual([2]usize{ 4, 9 }, [2]usize{ f.p0, f.p1 });
+                return;
+            }
+            try std.testing.expectEqual(1, lines);
+            try std.testing.expectEqual([2]usize{ 1, 1 }, [2]usize{ f.p0, f.p1 });
+            f.select(2, 4);
+            f.modified = true;
+        }
+        fn redraw(_: *@This(), f: *Frame) !void {
+            try std.testing.expect(!f.modified);
+        }
+    };
+    var font = try Font.open(std.testing.io, std.testing.allocator, "src/font/fixed/unicode.9x15.font");
+    defer font.deinit();
+    var f = try Frame.init(std.testing.allocator, &font, draw.Rect(3, 5, 48, 54));
+    defer f.deinit();
+    f.maxtab = 27;
+    try f.insert(0, "ab\tcdx\npq");
+    try std.testing.expect(f.modified);
+    var events = Controller{};
+    var mouse = Window.Mouse{ .x = 12, .y = 5, .buttons = 1, .time = 0 };
+    try f.trackSelection(&events, &mouse, &events, .{ .call = Controller.scroll, .context = null });
+    try f.insert(99, "x");
+    try f.insert(1, "");
+    try std.testing.expectEqual(0, try f.delete(99, 100));
+    try std.testing.expectEqual(0, try f.delete(2, 2));
+    try std.testing.expect(!f.modified);
+    try std.testing.expectEqual([2]usize{ 4, 9 }, [2]usize{ f.p0, f.p1 });
+    f.select(1, 8);
+    try std.testing.expectEqual(2, try f.delete(3, 100));
+    try std.testing.expect(f.modified);
+    try std.testing.expectEqual([2]usize{ 1, 3 }, [2]usize{ f.p0, f.p1 });
+    try std.testing.expectEqual(draw.Pt(30, 5), f.end);
+    try f.insert(1, "xy");
+    try std.testing.expectEqual([2]usize{ 3, 5 }, [2]usize{ f.p0, f.p1 });
+    try std.testing.expectEqual(draw.Pt(48, 5), f.end);
 }
