@@ -1214,6 +1214,23 @@ pub fn main(init: std.process.Init) !void {
     } else return error.DeleteFailed;
     try expectFocus(second, "Delete restores prior focus");
     std.debug.print("three-client focus history passed\n", .{});
+    // Windows can activate a surviving border strip when the foreground
+    // client closes. Force that activation before Delete to exercise the
+    // same fallback without depending on the native stacking order.
+    var survivor: Rect = undefined;
+    if (GetWindowRect(first, &survivor) == 0) return error.LostClient;
+    var prev_strip: ?HWND = null;
+    while (FindWindowExW(null, prev_strip, wide("Plan9RioFrame"), null)) |edge| {
+        prev_strip = edge;
+        var frame_pid: u32 = 0;
+        var r: Rect = undefined;
+        _ = GetWindowThreadProcessId(edge, &frame_pid);
+        if (frame_pid != manager_pid or IsWindowVisible(edge) == 0 or GetWindowRect(edge, &r) == 0) continue;
+        if (r.right != survivor.left or r.top != survivor.top or r.bottom != survivor.bottom) continue;
+        _ = SetForegroundWindow(edge);
+        try expectFocus(edge, "surviving border");
+        break;
+    } else return error.MissingEdge;
     // A focus change while this request is queued must never close an
     // unrelated application. Require the expected HWND in the manager too.
     if (PostMessageW(w, 0x111, 4, @bitCast(@intFromPtr(second))) == 0) return error.PostFailed;

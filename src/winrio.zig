@@ -816,6 +816,10 @@ const Manager = struct {
             m.fallback();
         } else if (activated) |h| {
             m.update(h);
+        } else if (m.current == null) {
+            // DestroyWindow can activate a surviving strip *after* the
+            // nofocus sink was selected. A frame is never a key target.
+            if (foreground) |h| if (m.ownsFrame(h)) m.noFocus();
         }
         _ = EnumWindows(discover, 0);
         if (m.debug and m.last_report != foreground) {
@@ -844,6 +848,11 @@ const Manager = struct {
         m.hidden.deinit(m.a);
         _ = CloseHandle(m.job);
     }
+    fn ownsFrame(m: *Manager, h: HWND) bool {
+        const c = m.client(h) orelse return false;
+        var pid: u32 = 0;
+        return c.hwnd != h and GetWindowThreadProcessId(h, &pid) == GetCurrentThreadId();
+    }
     fn noFocus(m: *Manager) void {
         m.update(null);
         // Windows may have activated another client automatically.
@@ -852,7 +861,7 @@ const Manager = struct {
         const sink = input_window orelse return;
         if (GetForegroundWindow()) |h| {
             if (h == sink) return;
-            if (h != m.host) {
+            if (h != m.host and !m.ownsFrame(h)) {
                 const c = m.client(h) orelse return;
                 if (c.window() != h) return;
             }
