@@ -31,7 +31,16 @@ pub const Size = struct {
         return .{ .w = @intCast(w), .h = @intCast(h) };
     }
 };
-pub const Winsize = struct { name: Str, spec: Str };
+pub const Winsize = struct { name: Str, spec: ?Str = null };
+
+// eresized(0) asks devdraw to resize to each new image. A window
+// manager resize (eresized(1)) only repaints the existing image.
+fn resizeToImage(win: *Window, im: Image) !void {
+    const width = d.Dx(im.r);
+    const height = d.Dy(im.r);
+    if (width > 8192 or height > 8192) return;
+    try win.requestResize(@intCast(width), @intCast(height));
+}
 
 pub const View = struct {
     border: i32 = 0,
@@ -59,7 +68,7 @@ pub const View = struct {
     }
     fn reset(v: *View, s: Image, im: Image, inset: ?i32) void {
         const margin = inset orelse return v.fit(s, im);
-        // -W preserves the native image scale. YUV alone adds
+        // The image viewers preserve native scale. YUV alone adds
         // a two-pixel border inside a five-pixel margin.
         v.* = .{
             .offset = d.Pt(margin + @divTrunc(d.Dx(im.r), 2) - @divTrunc(d.Dx(s.r), 2), margin + @divTrunc(d.Dy(im.r), 2) - @divTrunc(d.Dy(s.r), 2)),
@@ -91,7 +100,7 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
     defer im.deinit();
     var win: Window = undefined;
     const dims = if (size) |request|
-        try @import("window.zig").openSized(&win, io, a, env, request.name, request.name, request.spec) orelse return error.BadWindowSize
+        try @import("window.zig").openSized(&win, io, a, env, request.name, request.name, request.spec orelse "") orelse return error.BadWindowSize
     else default: {
         const natural = Size{ .w = @intCast(std.math.clamp(d.Dx(im.r) +| 14, 96, 960)), .h = @intCast(std.math.clamp(d.Dy(im.r) +| 14, 96, 740)) };
         try win.openResizable(io, a, env, title, natural.w, natural.h);
@@ -99,6 +108,8 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
     };
     const inset: ?i32 = if (size == null) null else if (std.mem.eql(u8, title, "yuv")) 7 else 0;
     defer win.close();
+    const auto_resize = if (size) |request| request.spec == null and inset == 0 else false;
+    if (auto_resize) try resizeToImage(&win, im);
     var canvas = try Image.init(a, d.Rect(0, 0, dims.w, dims.h), d.XRGB32);
     defer canvas.deinit();
     var view = View{};
@@ -149,9 +160,13 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
                 const frame = task.?.await(io);
                 task = null;
                 const next = try frame orelse return false;
-                if (d.Dx(next.r) != d.Dx(im.r) or d.Dy(next.r) != d.Dy(im.r)) view.reset(canvas, next, inset);
+                const changed = d.Dx(next.r) != d.Dx(im.r) or d.Dy(next.r) != d.Dy(im.r);
                 im.deinit();
                 im = next;
+                if (changed) {
+                    if (auto_resize) try resizeToImage(&win, im);
+                    view.reset(canvas, im, inset);
+                }
                 dirty = true;
                 stepping = false;
                 continue;
@@ -252,6 +267,7 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
         const next = try mem.readmemimage(a, &src);
         im.deinit();
         im = next;
+        if (auto_resize) try resizeToImage(&win, im);
         view.reset(canvas, im, inset);
         dirty = true;
     }

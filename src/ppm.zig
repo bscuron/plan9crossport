@@ -284,7 +284,7 @@ fn show(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, n
     var decode_only = false;
     var quiet = false;
     const viewer = @import("imageview.zig");
-    var size: ?viewer.Winsize = null;
+    var size = viewer.Winsize{ .name = name };
     var selected = false;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const flags = args[0][1..];
@@ -297,7 +297,7 @@ fn show(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, n
                     defer args = args[1..];
                     break :blk args[0];
                 };
-                size = .{ .name = name, .spec = val };
+                size.spec = val;
                 break;
             },
             '9' => raw = true,
