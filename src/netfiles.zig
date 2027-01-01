@@ -3,6 +3,7 @@ const std = @import("std");
 const Io = std.Io;
 const Alloc = std.mem.Allocator;
 const Str = []const u8;
+const sftp = @import("netfilesftp.zig");
 const client = @import("client.zig");
 const acme = @import("acme.zig");
 const Message = @import("plumb.zig").Message;
@@ -69,6 +70,7 @@ const App = struct {
     a: Alloc,
     user: Str,
     ns: Str,
+    env: *const std.process.Environ.Map,
     acme_addr: Str,
     debug: Debug,
     debug_mutex: Io.Mutex = .init,
@@ -118,7 +120,23 @@ const App = struct {
     }
     fn fetch(app: *App, a: Alloc, target: Target) !Buffer {
         var output = Io.Writer.Allocating.init(a);
-        const dir = try client.fetchBuffer(app.io, a, app.user, try app.address(a, target), target.path, &output.writer);
+        const addr = try app.address(a, target);
+        const path = addr["unix!".len..];
+        const dir = if (try sftp.local(app.io, path))
+            try client.fetchBuffer(app.io, a, app.user, addr, target.path, &output.writer)
+        else blk: {
+            var kind = Io.Writer.Allocating.init(a);
+            if (try sftp.run(app.io, a, app.env, .netfilestat, false, target.service, path, target.path, null, &kind.writer) != 0)
+                return error.StatFailed;
+            if (eq(kind.written(), "nonexistent\n")) return error.MissingLeaf;
+            const directory = eq(kind.written(), "directory\n");
+            if (!directory and !eq(kind.written(), "file\n")) return error.StatFailed;
+            var names = Io.Writer.Allocating.init(a);
+            if (try sftp.run(app.io, a, app.env, .netfileget, directory, target.service, path, target.path, null, if (directory) &names.writer else &output.writer) != 0)
+                return error.GetFailed;
+            if (directory) try @import("columns.zig").arrange(a, names.written(), &output.writer);
+            break :blk directory;
+        };
         app.debugTransfer(if (dir) "netfileget -d" else "netfileget", target);
         return .{ .name = if (dir) try std.mem.concat(a, u8, &.{ target.name, "/" }) else target.name, .body = output.written() };
     }
@@ -230,7 +248,14 @@ const App = struct {
                         var body = Io.Writer.Allocating.init(a);
                         try w.read("body", &body.writer);
                         app.debugTransfer("netfileput", target);
-                        try client.putBuffer(app.io, app.user, try app.address(a, target), target.path, body.written());
+                        const addr = try app.address(a, target);
+                        const service_path = addr["unix!".len..];
+                        if (try sftp.local(app.io, service_path)) {
+                            try client.putBuffer(app.io, app.user, addr, target.path, body.written());
+                        } else {
+                            var unused = Io.Writer.fixed(&.{});
+                            if (try sftp.run(app.io, a, app.env, .netfileput, false, target.service, service_path, target.path, body.written(), &unused) != 0) return error.PutFailed;
+                        }
                     }
                     try w.ctl("clean\n");
                 } else return false;
@@ -262,7 +287,7 @@ pub fn run(io: Io, gpa: Alloc, user: Str, env: *const std.process.Environ.Map, a
     defer setup.deinit();
     const a = setup.allocator();
     const ns = try @import("namespace.zig").getns(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"));
-    var app = App{ .io = io, .a = gpa, .user = user, .ns = ns, .acme_addr = try std.fmt.allocPrint(a, "unix!{s}/acme", .{ns}), .debug = debug };
+    var app = App{ .io = io, .a = gpa, .user = user, .ns = ns, .env = env, .acme_addr = try std.fmt.allocPrint(a, "unix!{s}/acme", .{ns}), .debug = debug };
     defer app.windows.deinit(gpa);
     defer app.workers.cancel(io);
     var session: client.Session = undefined;

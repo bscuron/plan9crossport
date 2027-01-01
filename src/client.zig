@@ -1016,7 +1016,7 @@ pub fn netfile(io: Io, alloc: std.mem.Allocator, user: Str, env: *const std.proc
     const path = try std.fs.path.join(a, &.{ ns, args[0] });
     const sftp = @import("netfilesftp.zig");
     if (!try sftp.local(io, path))
-        return sftp.run(io, a, env, cmd, directory, args[0], path, args[1], out);
+        return sftp.run(io, a, env, cmd, directory, args[0], path, args[1], null, out);
     const address = try std.fmt.allocPrint(a, "unix!{s}", .{path});
     const opts = Options{ .address = address, .operation = if (directory) .ls else if (cmd == .netfileput) .write else .read, .mark_directories = directory };
     if (cmd == .netfilestat) {

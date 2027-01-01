@@ -34,7 +34,21 @@ retry(){
 for svc in local plumb acme; do retry test -S "$NAMESPACE/$svc"; done
 "$bin/9p" create local/message
 printf 'αβγ\n' | "$bin/netfileput" local message
-"$bin/Netfiles" -D >"$NAMESPACE/netfiles.log" &
+# A batch-only service alongside the posted 9P server. Keep the editor
+# isolated from the host's real SSH configuration.
+cat >"$NAMESPACE/sftp" <<'SFTP'
+#!/bin/sh
+test "$3" = fixture || exit 1
+while read -r action remote localpath; do
+    case "$action" in
+    -cd) echo 'is not a directory' >&2 ;;
+    -get) echo 'remote body' >"$localpath" ;;
+    *) exit 1 ;;
+    esac
+done
+SFTP
+chmod 700 "$NAMESPACE/sftp"
+PATH="$NAMESPACE" "$bin/Netfiles" -D >"$NAMESPACE/netfiles.log" &
 pids="$! $pids"
 retry "$bin/plumb" -d netfileedit -a 'addr=#1,#2' /n/local/message 2>"$NAMESPACE/startup.log" || { cat "$NAMESPACE/startup.log" >&2; exit 1; }
 locate(){
@@ -105,3 +119,7 @@ retry locate /n/local/
 if test -z "${2:-}"; then
     test "$("$bin/9p" read acme/index | grep -c '/n/local/message ')" -eq 1
 fi
+
+"$bin/plumb" -d netfileedit /n/fixture/message
+retry locate /n/fixture/message
+retry read_equals body 'remote body'

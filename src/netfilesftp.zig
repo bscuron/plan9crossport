@@ -97,7 +97,7 @@ pub fn local(io: Io, path: Str) !bool {
     return true;
 }
 
-pub fn run(io: Io, a: Alloc, env: *const Env, cmd: Command, directory: bool, system: Str, path: Str, remote: Str, out: *Io.Writer) !u8 {
+pub fn run(io: Io, a: Alloc, env: *const Env, cmd: Command, directory: bool, system: Str, path: Str, remote: Str, body: ?Str, out: *Io.Writer) !u8 {
     if (system[0] == '-' or std.mem.findAny(u8, system, "\r\n") != null) return error.InvalidService;
     const target = try argument(a, remote);
     const transfer = cmd != .netfilestat and !directory;
@@ -115,7 +115,7 @@ pub fn run(io: Io, a: Alloc, env: *const Env, cmd: Command, directory: bool, sys
             var wb: [8192]u8 = undefined;
             var in = Io.File.stdin().readerStreaming(io, &rb);
             var w = file.writerStreaming(io, &wb);
-            _ = try in.interface.streamRemaining(&w.interface);
+            if (body) |data| try w.interface.writeAll(data) else _ = try in.interface.streamRemaining(&w.interface);
             try w.interface.flush();
             break :blk try std.fmt.allocPrint(a, "put {s} {s}\n", .{ quoted, target });
         }
