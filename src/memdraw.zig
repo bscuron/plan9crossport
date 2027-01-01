@@ -2061,9 +2061,15 @@ fn stamp(dst: Image, center: P, radius: i32, src: Image, sp: P, op: Op, kind: en
     // and writes left-to-right, unlike an unmasked memmove.
     const copy_row = src.data.ptr == dst.data.ptr and src.stride == dst.stride and
         src.r.min.y == dst.r.min.y and sp.y == center.y and !src.repl and src.depth >= 8 and !alphaChannel(src.chan) and src.chan == dst.chan;
-    // Alpha composition repacks even transparent corners when the
-    // destination has ignored bits. Keep the mask in that case.
-    const direct = dst.layer_target == null and op == .SoverD and !(alphaChannel(src.chan) and hasPadding(dst.chan)) and
+    // Alpha composition repacks even transparent corners, clearing
+    // ignored fields and the palette or RGB fields skipped by writebyte.
+    const repack = hasPadding(dst.chan) or (hasChannel(dst.chan, 5) and dst.chan != draw.CMAP8) or
+        (hasChannel(dst.chan, 3) and greyScanlineChannel(dst.chan) != dst.chan);
+    // readcmap advances by one byte (two with alpha). On wider
+    // images even the masked-out samples determine the next index.
+    const alpha = alphaChannel(src.chan);
+    const padded_map = src.depth > @as(u8, if (alpha) 16 else 8) and hasChannel(scanlineChannel(src), 5);
+    const direct = dst.layer_target == null and op == .SoverD and !(alpha and repack) and !padded_map and
         (!src.sharesStorage(dst) or copy_row);
     // Line discs start at (0,0), ellipse brushes at (-radius,-radius).
     // Preserve the original mask alignment after clipping the allocation.
@@ -3504,5 +3510,66 @@ test "round line caps and polyline joins read overlapping image views" {
             }
             try std.testing.expectEqual(expected, crc.final());
         }
+    }
+}
+
+fn checkRoundStrokes(dst: Image, src: Image, sp: P, crc: *std.hash.Crc32) !void {
+    const points = [_]P{ draw.Pt(6, 6), draw.Pt(24, 13), draw.Pt(13, 18), draw.Pt(3, 10) };
+    for ([_]bool{ false, true }) |poly| {
+        for (dst.data, 0..) |*b, i| b.* = @intCast((73 + i * 45 + i / 13) % 128);
+        if (poly) try mempoly(dst, &points, 0, 1, 3, src, sp, .SoverD) else try memline(dst, points[0], points[1], 1, 1, 4, src, sp, .SoverD);
+        crc.update(dst.data);
+    }
+}
+
+test "round caps repack transparent corners of mixed channel images" {
+    const a = std.testing.allocator;
+    const sp = draw.Pt(3, 1);
+    // CRCs from C memimageline and mempoly over opaque and translucent
+    // RGBA tiles. Only the single opaque pixel uses chardraw.
+    const cases = [_]struct { []const u8, u32 }{
+        .{ "m8", 0xcff61b79 },     .{ "m8a8", 0xebe818da },   .{ "a8m8", 0xb18fb9ea },
+        .{ "r8m8", 0x118f7ddc },   .{ "m8r8", 0x256c08fe },   .{ "r8k8", 0x4986d292 },
+        .{ "k8r8", 0x31615a7c },   .{ "k8a8r8", 0x401ebbd5 }, .{ "r8m8a8", 0x739c3cdf },
+        .{ "a8k8m8", 0xa46086ca }, .{ "r8", 0xd369ad9c },     .{ "r8g8", 0xc5c74ef1 },
+    };
+    for (cases) |case| {
+        var dst = try Image.init(a, draw.Rect(0, 0, 32, 24), draw.strtochan(case[0]));
+        defer dst.deinit();
+        dst.clipr = draw.Rect(1, 1, 30, 22);
+        var crc = std.hash.Crc32.init();
+        for ([_]i32{ 1, 2 }) |width| {
+            var src = try Image.init(a, draw.Rect(0, 0, width, 1), draw.RGBA32);
+            defer src.deinit();
+            src.repl = true;
+            src.clipr = draw.Rect(-100, -100, 100, 100);
+            for ([_]u32{ 255, 128 }) |alpha| {
+                src.fill(0x63534500 | alpha);
+                try checkRoundStrokes(dst, src, sp, &crc);
+            }
+        }
+        try std.testing.expectEqual(case[1], crc.final());
+    }
+}
+
+test "palette sources start at the clipped disc rectangle on every scanline" {
+    const a = std.testing.allocator;
+    var dst = try Image.init(a, draw.Rect(0, 0, 32, 24), draw.RGB16);
+    defer dst.deinit();
+    dst.clipr = draw.Rect(1, 1, 30, 22);
+    // C unloadmemimage CRCs for the same strokes with indexed sources.
+    const cases = [_]struct { []const u8, u32 }{
+        .{ "m8", 0xdf93fb2c },       .{ "m8a8", 0x782116d9 },   .{ "a8m8", 0xe85957f0 },
+        .{ "r8m8", 0x36d682be },     .{ "m8r8", 0x36d682be },   .{ "x8x8m8", 0x1377c6a5 },
+        .{ "m8x8x8x8", 0x3bfc1013 }, .{ "x8m8a8", 0xad64e77c }, .{ "m8a8x8", 0xb0b016ff },
+        .{ "x8a8x8m8", 0xb2a34b3b },
+    };
+    for (cases) |case| {
+        var src = try Image.init(a, dst.r, draw.strtochan(case[0]));
+        defer src.deinit();
+        for (src.data, 0..) |*b, i| b.* = @intCast((11 + i * 59) % 128);
+        var crc = std.hash.Crc32.init();
+        try checkRoundStrokes(dst, src, draw.Pt(5, 5), &crc);
+        try std.testing.expectEqual(case[1], crc.final());
     }
 }
