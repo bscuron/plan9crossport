@@ -3831,7 +3831,7 @@ const View = struct {
         }
         const visible_text = text[tagstate.origin..];
         if (hit) |point| {
-            if (v.header_sweep == null and !draw.ptinrect(point, f.r)) return;
+            if (v.header_sweep == null and !(active and v.buttons == 1) and !draw.ptinrect(point, f.r)) return;
             const at = tagstate.origin + advance(visible_text, 0, selectionPoint(f, point));
             if (v.buttons & 1 != 0) {
                 if (!active) v.tag_anchor = at;
@@ -3967,7 +3967,7 @@ const View = struct {
             v.fill(draw.insetrect(square, v.divider), if (w.modified()) 0x000099 else 0xeaffff);
         }
         if (hit) |point| {
-            if (v.sweep == null and !draw.ptinrect(point, rect)) {
+            if (v.sweep == null and !(v.tagging and v.buttons == 1) and !draw.ptinrect(point, rect)) {
                 // The gap beside the tag square still belongs to the tag.
                 if (point.x < left + v.scroll_width or point.x >= rect.min.x or point.y < rect.min.y or point.y >= rect.max.y) return;
             }
@@ -7335,18 +7335,17 @@ const View = struct {
             v.tagging = false;
             v.header = null;
         }
+        // frselect keeps the original tag but uses the actual pointer
+        // position, including rows above and below its frame.
         if (v.tagging and m.buttons & 1 != 0) {
             const owner = v.activeWindow();
             if (v.header) |index| {
                 const band: Band = if (index == 0) .row else .column;
                 const col = if (index == 0) 0 else @min(index - 1, v.visible() - 1);
-                const rect = v.area(col, band, owner);
-                return v.tag(col, band, owner, draw.Pt(@max(rect.min.x + v.text_gutter, @min(m.x, rect.max.x - 1)), std.math.clamp(m.y, rect.min.y, rect.max.y - 1)));
+                return v.tag(col, band, owner, draw.Pt(m.x, m.y));
             }
             const col = @min(v.selected, v.visible() - 1);
-            const rect = v.area(col, .file, owner);
-            const left = rect.min.x + v.text_gutter;
-            return v.tag(col, .file, owner, draw.Pt(@max(left, @min(m.x, rect.max.x - 1)), std.math.clamp(m.y, rect.min.y, rect.max.y - 1)));
+            return v.tag(col, .file, owner, draw.Pt(m.x, m.y));
         }
         if (m.buttons & 1 == 0) v.anchor = null;
         if (m.buttons == 0) v.chord = false;
@@ -8450,6 +8449,44 @@ test "Acme double-click selects body delimiters across independent execute and l
         for ([_]u32{ 1, 0, button, 0, 1, 0 }, 0..) |buttons, j|
             try v.mouse(.{ .buttons = buttons, .x = x, .y = y, .time = @intCast(i * 1000 + j * 25) });
         try t.expectEqualStrings(expected, w.doc.body.items[w.dot.start..w.dot.end]);
+    }
+}
+
+test "Acme tag drags into other rows reach the original frame boundaries" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const w = try v.newWindow();
+    const content = "left λabc right";
+    try w.replace(&h, zero, content);
+    try w.write(&h, .tag, content);
+    try w.syncMenu(&h);
+    for (0..2) |i| try h.headers[i].init(a, content);
+    for ([_]View.Band{ .row, .column, .file }, 0..) |band, i| {
+        const rect = v.area(0, band, w);
+        const text = if (i == 2) w.tag.items else h.headers[i].contents(i);
+        const dot = if (i == 2) &w.tag_dot else &h.headers[i].dot;
+        const pos = std.mem.find(u8, text, "λabc").?;
+        const x = rect.min.x + v.text_gutter + try font.stringWidth(text[0..pos]) + 1;
+        const y = rect.min.y + 2;
+        const time: u32 = @intCast(i * 1000);
+        for ([_]u32{ 1, 0, 1 }, 0..) |buttons, j|
+            try v.mouse(.{ .buttons = buttons, .x = x, .y = y, .time = time + @as(u32, @intCast(j)) });
+        try t.expectEqualStrings("λabc", text[dot.start..dot.end]);
+        try v.mouse(.{ .buttons = 1, .x = x + 5, .y = y, .time = time + 3 });
+        try v.mouse(.{ .buttons = 1, .x = x, .y = v.bodyArea(0, w).min.y + 10, .time = time + 4 });
+        try t.expectEqual(Range{ .start = pos, .end = text.len }, dot.*);
+        if (i != 0) {
+            try v.mouse(.{ .buttons = 1, .x = x, .y = 0, .time = time + 5 });
+            try t.expectEqual(Range{ .start = 0, .end = pos }, dot.*);
+        }
+        try v.mouse(.{ .buttons = 0, .x = x, .y = 0, .time = time + 6 });
     }
 }
 
