@@ -256,29 +256,160 @@ const Source = struct {
     }
 };
 
-fn sources(io: Io, a: Alloc, path: Str, out: *Io.Writer) ![]Source {
-    var main = try Source.load(io, a, path);
-    var files: std.ArrayList(Source) = .empty;
+/// Only the first database entry controls ordering. Relative includes
+/// are resolved against the opening file and are never recursive.
+/// A null path marks an exact spelling of the original file name. A
+/// relative name resolving to the same file opens a second copy.
+fn configuredPaths(io: Io, a: Alloc, main: *Source, out: *Io.Writer) ![]const ?Str {
     const config = try main.candidates(io, a, "database", "", out);
-    try files.append(a, main);
+    const path = main.path;
+    var paths: std.ArrayList(?Str) = .empty;
     for (config) |entry| {
         if (entry.match("database", "") == null) continue;
         for (entry.fields) |f| {
             if (!eq(f.attr, "file")) continue;
             if (eq(f.value, path)) {
-                if (files.items.len > 1 and eq(files.items[0].path, path)) {
-                    _ = files.orderedRemove(0);
-                    try files.append(a, main);
-                }
+                try paths.append(a, null);
                 continue;
             }
             const name = if (std.fs.path.isAbsolute(f.value) or std.fs.path.dirname(path) == null) f.value else try std.fs.path.join(a, &.{ std.fs.path.dirname(path).?, f.value });
-            const child = Source.load(io, a, name) catch continue;
-            try files.append(a, child);
+            try paths.append(a, name);
         }
         break;
     }
+    return paths.items;
+}
+
+fn sources(io: Io, a: Alloc, path: Str, out: *Io.Writer) ![]Source {
+    var main = try Source.load(io, a, path);
+    var files: std.ArrayList(Source) = .empty;
+    const paths = try configuredPaths(io, a, &main, out);
+    try files.append(a, main);
+    for (paths) |name| {
+        if (name == null) {
+            if (files.items.len > 1 and eq(files.items[0].path, path)) {
+                _ = files.orderedRemove(0);
+                try files.append(a, main);
+            }
+            continue;
+        }
+        const child = Source.load(io, a, name.?) catch continue;
+        try files.append(a, child);
+    }
     return files.items;
+}
+
+/// Each file owns its handle, parse cursor and arena. Entries returned by
+/// ndbparse borrow this arena until the file is reopened or closed.
+pub const Ndb = struct {
+    io: Io,
+    gpa: Alloc,
+    path: Str,
+    next: ?*Ndb = null,
+    arena: std.heap.ArenaAllocator,
+    file: ?Io.File = null,
+    source: Source,
+    inode: Io.File.INode = 0,
+    version: u32 = 0,
+    cursor: usize = 0,
+
+    fn openOne(io: Io, gpa: Alloc, path: Str) !*Ndb {
+        const db = try gpa.create(Ndb);
+        errdefer gpa.destroy(db);
+        const name = try gpa.dupe(u8, path);
+        errdefer gpa.free(name);
+        db.* = .{ .io = io, .gpa = gpa, .path = name, .arena = .init(gpa), .source = undefined };
+        errdefer db.arena.deinit();
+        try ndbreopen(db);
+        return db;
+    }
+
+    fn qidVersion(info: Io.File.Stat) u32 {
+        const seconds = info.mtime.toSeconds() +% info.ctime.toSeconds();
+        return @truncate(@as(u64, @bitCast(seconds)));
+    }
+};
+
+pub fn ndbopen(io: Io, gpa: Alloc, path: Str, out: *Io.Writer) !*Ndb {
+    const main = try Ndb.openOne(io, gpa, path);
+    var first = main;
+    var last = main;
+    errdefer ndbclose(first);
+    for (try configuredPaths(io, main.arena.allocator(), &main.source, out)) |name| {
+        if (name == null) {
+            if (first == main and main.next != null) {
+                first = main.next.?;
+                last.next = main;
+                main.next = null;
+                last = main;
+            }
+            continue;
+        }
+        const child = Ndb.openOne(io, gpa, name.?) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        last.next = child;
+        last = child;
+    }
+    return first;
+}
+
+pub fn ndbclose(head: ?*Ndb) void {
+    var link = head;
+    while (link) |db| {
+        link = db.next;
+        if (db.file) |file| file.close(db.io);
+        db.arena.deinit();
+        db.gpa.free(db.path);
+        db.gpa.destroy(db);
+    }
+}
+
+/// Append a disjoint chain, transferring ownership to the returned head.
+pub fn ndbcat(head: ?*Ndb, tail: ?*Ndb) ?*Ndb {
+    var last = head orelse return tail;
+    while (last.next) |next| last = next;
+    last.next = tail;
+    return head;
+}
+
+pub fn ndbreopen(db: *Ndb) !void {
+    if (db.file) |file| file.close(db.io);
+    db.file = null;
+    db.cursor = 0;
+    _ = db.arena.reset(.free_all);
+    db.source = .{ .path = db.path, .entries = &.{}, .size = 0, .mtime = 0 };
+    const file = try Io.Dir.cwd().openFile(db.io, db.path, .{});
+    errdefer file.close(db.io);
+    const info = try file.stat(db.io);
+    var reader = file.reader(db.io, &.{});
+    const a = db.arena.allocator();
+    const bytes = try reader.interface.allocRemaining(a, .unlimited);
+    db.source.entries = try parse(a, bytes);
+    db.source.size = bytes.len;
+    db.source.mtime = @import("metadata.zig").seconds(info, false);
+    db.inode = info.inode;
+    db.version = Ndb.qidVersion(info);
+    db.file = file;
+}
+
+pub fn ndbparse(db: *Ndb) ?Entry {
+    if (db.cursor >= db.source.entries.len) return null;
+    defer db.cursor += 1;
+    return db.source.entries[db.cursor];
+}
+
+pub fn ndbchanged(head: ?*const Ndb) bool {
+    const first = head orelse return false;
+    const file = first.file orelse return false;
+    // Plan9port stats the head descriptor even when checking later links.
+    const info = file.stat(first.io) catch return false;
+    var link = head;
+    while (link) |db| : (link = db.next) {
+        if (db.inode != info.inode or db.version != Ndb.qidVersion(info)) return true;
+    }
+    return false;
 }
 
 /// ndbparse reads the first file in the database's configured order.
@@ -823,4 +954,39 @@ test "ndbipinfo keeps host lines ahead of inherited network attributes" {
     const fallback = (try ndbipinfo(a, db, "ip", "10.2.3.4", &.{ "ip", "@ipmask", "ipmask" })).?;
     try t.expectEqual(2, fallback.fields.len);
     try t.expectEqualStrings("/104", fallback.lookup(0, "ipmask").?);
+}
+
+test "ndbopen orders files and ndbreopen only rewinds one cursor" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "main" });
+    defer t.allocator.free(path);
+    const config = try std.fmt.allocPrint(t.allocator, "database file=missing file=child file=\"{s}\"\nsys=parent\n", .{path});
+    defer t.allocator.free(config);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "main", .data = config });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "child", .data = "sys=one\nsys=two\n" });
+    var log = Io.Writer.Discarding.init(&.{});
+    const db = try ndbopen(t.io, t.allocator, path, &log.writer);
+    defer ndbclose(db);
+    try t.expectEqualStrings("one", ndbparse(db).?.fields[0].value);
+    try t.expectEqualStrings("two", ndbparse(db).?.fields[0].value);
+    try t.expect(ndbparse(db) == null);
+    const parent = db.next.?;
+    try t.expectEqualStrings("database", ndbparse(parent).?.fields[0].attr);
+    try t.expect(ndbchanged(db));
+    try t.expect(!ndbchanged(parent));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "child", .data = "sys=updated\n" });
+    try ndbreopen(db);
+    try t.expectEqualStrings("updated", ndbparse(db).?.fields[0].value);
+    try t.expectEqualStrings("parent", ndbparse(parent).?.fields[0].value);
+    try tmp.dir.setTimestamps(t.io, "main", .{ .modify_timestamp = .{ .new = .fromNanoseconds(1000000000) } });
+    try t.expect(ndbchanged(parent));
+    try ndbreopen(parent);
+    try t.expect(!ndbchanged(parent));
+    try t.expectEqualStrings("database", ndbparse(parent).?.fields[0].attr);
+    const extra = try ndbopen(t.io, t.allocator, db.path, &log.writer);
+    try t.expect(ndbcat(db, extra) == db);
+    try t.expect(parent.next == extra);
+    try t.expectEqualStrings("updated", ndbparse(extra).?.fields[0].value);
 }
