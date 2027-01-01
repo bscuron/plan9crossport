@@ -17,13 +17,17 @@ const Pixels = struct {
     masks: [3]u32,
     legacy_masks: bool = false,
     runs: ?[]const u16 = null,
+    // The indexed and 24-bit loaders read one byte at a time and
+    // cast Bgetc's EOF to uchar. The 16/32-bit loaders use Bread.
+    fn byteAt(p: Pixels, offset: usize) u8 {
+        return if (offset < p.bytes.len) p.bytes[offset] else 255;
+    }
     pub fn pixel(p: Pixels, x: usize, y: usize) ![3]i32 {
         const start = (if (p.bottom_up) p.height - y - 1 else y) * p.stride;
-        const row = if (p.runs == null) p.bytes[start..][0..p.stride] else "";
         if (p.depth <= 8) {
             const index: usize = if (p.runs) |runs| runs[start + x] else blk: {
                 const shift: u3 = @intCast(8 - p.depth - x * p.depth % 8);
-                break :blk (row[x * p.depth / 8] >> shift) & @as(u8, @intCast((@as(u16, 1) << @intCast(p.depth)) - 1));
+                break :blk (p.byteAt(start + x * p.depth / 8) >> shift) & @as(u8, @intCast((@as(u16, 1) << @intCast(p.depth)) - 1));
             };
             if (index == skipped) return @splat(0);
             const off = index * p.entry;
@@ -31,7 +35,8 @@ const Pixels = struct {
             return .{ p.palette[off + 2], p.palette[off + 1], p.palette[off] };
         }
         const off = x * (p.depth / 8);
-        if (p.depth == 24) return .{ row[off + 2], row[off + 1], row[off] };
+        if (p.depth == 24) return .{ p.byteAt(start + off + 2), p.byteAt(start + off + 1), p.byteAt(start + off) };
+        const row = p.bytes[start..][0..p.stride];
         var v: u32 = if (p.depth == 16) le(u16, row, off) else le(u32, row, off);
         // load_32 uses c[1] for both the second and high bytes.
         if (p.legacy_masks and p.depth == 32) v = (v & 0xffffff) | (@as(u32, row[off + 1]) << 24);
@@ -111,7 +116,18 @@ fn decode(a: std.mem.Allocator, bytes: Str, opt: ppm.Options, legacy: bool) !mem
     const depth = le(u16, bytes, if (old) 24 else 28);
     switch (depth) {
         1, 4, 8, 16, 24, 32 => {},
-        else => return error.BadDepth,
+        else => {
+            if (!legacy) return error.BadDepth;
+            // ReadBMP leaves its calloc'd RGB buffer untouched when
+            // there is no loader for this bit depth.
+            if (@as(u64, width) * height > 64 * 1024 * 1024) return error.ImageTooLarge;
+            const Black = struct {
+                pub fn pixel(_: @This(), _: usize, _: usize) ![3]i32 {
+                    return @splat(0);
+                }
+            };
+            return ppm.convert(a, width, height, false, opt, Black{});
+        },
     }
     const mode = if (old) 0 else le(u32, bytes, 30);
     var p = Pixels{ .bytes = bytes[offset..], .palette = bytes[14 + size .. offset], .entry = if (old) 3 else 4, .depth = depth, .height = height, .stride = (@as(usize, width) * depth + 31) / 32 * 4, .bottom_up = h > 0, .masks = if (depth == 16) .{ 0x7c00, 0x3e0, 31 } else .{ 0xff0000, 0xff00, 255 } };
@@ -145,7 +161,11 @@ fn decode(a: std.mem.Allocator, bytes: Str, opt: ppm.Options, legacy: bool) !mem
         if (offset < 66) return error.BadMask;
         for (&p.masks, 0..) |*mask, i| mask.* = le(u32, bytes, 54 + 4 * i);
     } else if (!legacy and mode != 0) return error.BadCompression;
-    if (p.runs == null and p.stride > p.bytes.len / height) return error.Truncated;
+    if (p.runs == null and p.stride > p.bytes.len / height) {
+        if (!legacy or depth == 16 or depth == 32) return error.Truncated;
+        // Do not let a short header trigger an unbounded EOF fill.
+        if (@as(u64, width) * height > 64 * 1024 * 1024) return error.ImageTooLarge;
+    }
     return ppm.convert(a, width, height, false, opt, p);
 }
 test "RLE4 absolute, alternating and row padding" {
@@ -180,4 +200,27 @@ test "BMP short bitfields keep standard masks" {
     var im = try readCommand(a, &bytes, .{ .chan = @import("draw.zig").RGB24 });
     defer im.deinit();
     try std.testing.expectEqualSlices(u8, "abc", im.data);
+}
+
+test "only the BMP command fills missing bytes and unhandled depths" {
+    const t = std.testing;
+    var bytes: [56]u8 = @splat(0);
+    @memcpy(bytes[0..2], "BM");
+    bytes[10] = 54;
+    bytes[14] = 40;
+    bytes[18] = 1;
+    bytes[22] = 1;
+    bytes[26] = 1;
+    bytes[28] = 24;
+    @memcpy(bytes[54..], "ab");
+    const opt = ppm.Options{ .chan = @import("draw.zig").RGB24 };
+    try t.expectError(error.Truncated, read(t.allocator, &bytes, opt));
+    var padded = try readCommand(t.allocator, &bytes, opt);
+    defer padded.deinit();
+    try t.expectEqualSlices(u8, "ab\xff", padded.data);
+    bytes[28] = 2;
+    try t.expectError(error.BadDepth, read(t.allocator, &bytes, opt));
+    var blank = try readCommand(t.allocator, &bytes, opt);
+    defer blank.deinit();
+    try t.expectEqualSlices(u8, &.{ 0, 0, 0 }, blank.data);
 }

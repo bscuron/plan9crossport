@@ -30,6 +30,17 @@ pictures = [
     bmp(4, 2, 4, 1, b"\0\3\x01\x20\0\1", colors),
     bmp(24, 1, 2, 1, b"abcdefgh"),
     bmp(24, 0, 2, 1, b"abcdefgh", offset=54),
+    # Bgetc returns -1 at EOF. Row padding can be missing, and
+    # truncated channels and palette indices are filled with 0xff.
+    bmp(24, 0, 2, 1, b"abcdef", offset=54),
+    bmp(24, 0, 2, 2, b"abcdefghij", offset=54),
+    bmp(1, 0, 2, 2, b"\x40\0\0\0", colors),
+    bmp(4, 0, 2, 1, b"\x12", colors * 4, offset=208),
+    bmp(8, 0, 2, 1, b"\x02", colors * 64, offset=1168),
+    # The readbmp.c switch has no default. A depth without a loader
+    # keeps the zero-filled RGB buffer, whatever the pixel data.
+    bmp(2, 0, 2, 1, b"abcd", colors),
+    bmp(48, 0, 2, 1, b"abcdefghijkl"),
 ]
 with tempfile.TemporaryDirectory() as cwd:
     for i, data in enumerate(pictures):
