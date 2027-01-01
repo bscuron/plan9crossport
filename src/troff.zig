@@ -23,6 +23,27 @@ fn takeWord(s: *Str) Str {
     s.* = trim(s.*[end..]);
     return word;
 }
+// Split the condition before expanding it so skipped branches have no side
+// effects. A measured label can contain spaces, including in man macros.
+fn conditionWord(s: *Str) Str {
+    const input = trim(s.*);
+    var i: usize = 0;
+    while (i < input.len) {
+        if (input[i] == ' ' or input[i] == '\t') break;
+        if (input[i] == '\\' and i + 1 < input.len) {
+            if (input[i + 1] == 'w' and i + 2 < input.len) {
+                const body = input[i + 3 ..];
+                const end = std.mem.findScalar(u8, body, input[i + 2]) orelse {
+                    i = input.len;
+                    break;
+                };
+                i += 4 + end;
+            } else i += 2;
+        } else i += 1;
+    }
+    s.* = trim(input[i..]);
+    return input[0..i];
+}
 fn name(s: *Str) Str {
     if (s.len == 0) return "";
     var len: usize = 1;
@@ -275,6 +296,21 @@ const Formatter = struct {
     patterns: @import("troff/hyphen.zig") = .{},
     adjust: Adjust = .both,
     spacing: i64 = 120,
+    line_spacing: i64 = 1,
+    prior_line_spacing: i64 = 1,
+    trap_runs: usize = 0,
+    numbering: struct {
+        enabled: bool = false,
+        step: i64 = 1,
+        gap: i64 = 1,
+        indent: i64 = 0,
+        width: i64 = 3,
+        suppress: i64 = 0,
+        style: Style = .{},
+    } = .{},
+    margin: ?Glyph = null,
+    margin_state: enum { fresh, used, once } = .fresh,
+    margin_gap: i64 = 100,
     length: i64 = 4680,
     title_length: i64 = 4680,
     justify_from_end: bool = false,
@@ -318,6 +354,7 @@ const Formatter = struct {
         if (f.terminal()) {
             f.hy = 0;
             f.spacing = 1;
+            f.margin_gap = 2;
             f.length = 65;
             f.title_length = 65;
         }
@@ -402,6 +439,7 @@ const Formatter = struct {
         return result.value_ptr;
     }
     fn builtin(f: *Formatter, key: Str) ?i64 {
+        if (eq(key, ".L")) return f.line_spacing;
         if (eq(key, ".d")) if (f.diversion) |div| return div.height * (if (f.terminal()) @as(i64, 40) else 1);
         const keys = [_]Str{ ".s", ".f", ".v", ".l", ".i", ".o", ".p", ".u", ".j", ".T", "%", "nl", ".d", ".$" };
         const vals = [_]i64{ f.style.size, @intCast(f.style.face), f.spacing, f.length, f.indent, f.d.offset, f.d.page_len, @intFromBool(f.fill), @intFromBool(f.adjust != .left), 1, f.d.page, f.d.y, f.d.y, @intCast(f.params.len) };
@@ -609,6 +647,7 @@ const Formatter = struct {
             f.pending = 0;
             f.position = 0;
             f.temp = null;
+            f.trap_runs +%= 1;
             try f.fire(t.key);
             try f.appendWord();
             try f.flush(false);
@@ -674,6 +713,31 @@ const Formatter = struct {
         }
     }
 
+    // donum in n7.c reserves a fixed field outside the text measure.
+    // .nn suppresses the number and freezes the counter. A non-multiple
+    // of the .nm interval reserves the same field but advances the counter.
+    fn numberLine(f: *Formatter, left: i64) !i64 {
+        const opts = &f.numbering;
+        const reg = try f.number("ln");
+        const digit_width = try f.d.width(opts.style, "1", false);
+        const n = reg.value;
+        if (opts.suppress > 0) {
+            opts.suppress -= 1;
+        } else {
+            reg.value +|= 1;
+            if (@rem(n, opts.step) == 0) {
+                const digits = try std.fmt.allocPrint(f.d.a, "{d}", .{n});
+                f.line.items[0].gap += left + opts.gap * digit_width;
+                const prefix = try f.line.addManyAt(f.d.a, 0, digits.len);
+                for (prefix, 0..) |*g, i| {
+                    const code = digits[i..][0..1];
+                    g.* = .{ .style = opts.style, .code = code, .width = try f.d.width(opts.style, code, false) };
+                }
+                return (opts.indent + @max(0, opts.width - @as(i64, @intCast(digits.len)))) * digit_width;
+            }
+        }
+        return left + (opts.indent + opts.width + opts.gap) * digit_width;
+    }
     fn flush(f: *Formatter, justify: bool) !void {
         if (f.line.items.len == 0) {
             f.pending = 0;
@@ -699,7 +763,25 @@ const Formatter = struct {
                 };
             }
         }
+        if (f.margin) |glyph| {
+            var mark = glyph;
+            var extent = f.temp orelse f.indent;
+            for (f.line.items) |g| extent += g.width + g.gap;
+            mark.gap = @max(0, f.length - extent + f.margin_gap);
+            try f.line.append(f.d.a, mark);
+            if (f.margin_state == .once) f.margin = null else f.margin_state = .used;
+        }
+        if (f.numbering.enabled) left = try f.numberLine(left);
+        const traps = f.trap_runs;
         try f.output(f.line.items, left, f.spacing);
+        // Extra newlines belong to tbreak, not .sp, empty lines or
+        // titles. Stop as soon as a trap takes over the page.
+        var lines = f.line_spacing;
+        while (lines > 1 and traps == f.trap_runs) : (lines -= 1) {
+            if (f.fuel == 0) return error.ExpansionTooLarge;
+            f.fuel -= 1;
+            try f.output(&.{}, 0, f.spacing);
+        }
         f.temp = null;
         f.position = 0;
         f.pending = 0;
@@ -1053,7 +1135,7 @@ const Formatter = struct {
         if (f.macros.get(cmd)) |body| return f.invoke(body, line_text, depth);
         if (eq(cmd, "if") or eq(cmd, "ie") or eq(cmd, "el")) {
             const yes = if (eq(cmd, "el")) !f.last_condition else blk: {
-                var test_expr = try f.expand(takeWord(&line_text), 0, false);
+                var test_expr = try f.expand(conditionWord(&line_text), 0, false);
                 break :blk f.condition(&test_expr);
             };
             if (eq(cmd, "ie")) f.last_condition = yes;
@@ -1197,6 +1279,46 @@ const Formatter = struct {
         }
         if (eq(cmd, "ps")) {
             f.size(arg);
+            return;
+        }
+        if (eq(cmd, "ls")) {
+            const old = f.line_spacing;
+            f.line_spacing = if (arg.len == 0) f.prior_line_spacing else std.math.clamp(f.relative(arg, 'u', old), 1, 100000);
+            f.prior_line_spacing = old;
+            return;
+        }
+        if (eq(cmd, "nn")) {
+            f.numbering.suppress = @max(1, f.value(arg, 'u'));
+            return;
+        }
+        if (eq(cmd, "nm")) {
+            const opts = &f.numbering;
+            opts.enabled = arg.len != 0;
+            opts.suppress = 0;
+            if (!opts.enabled) return;
+            const reg = try f.number("ln");
+            if (std.mem.findScalar(u8, "+-.0123456789", arg[0]) != null)
+                reg.value = @max(0, f.relative(arg, 'u', reg.value));
+            for ([_]*i64{ &opts.step, &opts.gap, &opts.indent, &opts.width }, [_]i64{ 1, 0, 0, 3 }) |setting, minimum| {
+                const item = takeWord(&line_text);
+                if (item.len == 0) break;
+                if (std.mem.findScalar(u8, "+-.0123456789", item[0]) != null)
+                    setting.* = std.math.clamp(f.value(item, 'u'), minimum, 100000);
+            }
+            opts.style = f.style;
+            return;
+        }
+        if (eq(cmd, "mc")) {
+            if (arg.len == 0) {
+                if (f.margin_state == .used) f.margin = null else f.margin_state = .once;
+                return;
+            }
+            const special = starts(arg, "\\(") and arg.len >= 4;
+            const code = if (special) arg[2..4] else arg[0..utf.decode(arg).?.width];
+            f.margin = .{ .style = f.style, .code = code, .special = special, .width = try f.d.width(f.style, code, special) };
+            f.margin_state = .fresh;
+            const gap = takeWord(&line_text);
+            if (gap.len != 0) f.margin_gap = @max(0, f.value(gap, 'm'));
             return;
         }
         if (eq(cmd, "vs")) {
@@ -1349,6 +1471,12 @@ const Formatter = struct {
         } else try f.process(input, depth);
     }
     fn finish(f: *Formatter) !void {
+        // An explicit break at the bottom has already advanced to the
+        // next page. A line filled by the final flush does not advance.
+        if (f.d.active and f.d.y >= f.d.page_len) {
+            try f.pageStart();
+            try f.d.startPage(f.style);
+        }
         if (f.end_macro.len > 0) try f.fire(f.end_macro);
         try f.appendWord();
         try f.flush(false);

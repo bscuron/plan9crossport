@@ -135,6 +135,117 @@ page=\n% (\g%)
 ROFF
 compare nroff
 compare troff
+cat >"$tmp/in" <<'ROFF'
+.pl 10v
+.nf
+.nr X 4 2
+.if \w'a b'u>0 wide
+.if !\w'has spaces'u>0 skipped \n+X
+after \nX
+ROFF
+compare nroff
+compare troff
+cat >"$tmp/in" <<'ROFF'
+.pl 24
+.nf
+.ll 14m
+.nm 1
+.ls 2
+hello
+world
+.nn 2
+after \n(ln
+
+next \n(ln
+foo \n(ln
+.ls
+.mc | 1m
+.nm +2 2 2 1 4
+.in 2m
+help
+me
+.nn
+hello
+world
+.nm
+last
+.mc
+end
+ROFF
+compare nroff
+compare troff
+cat >"$tmp/in" <<'ROFF'
+.pl 20
+.ll 10m
+.nf
+start \n(ln ls=\n(.L
+.mc *
+.nm 8 1 1 0
+A
+.nn
+skip
+B
+.nn 2
+twice
+two
+next
+.mc
+.nm +3
+more
+.nm
+last \n(ln
+.mc !
+.mc
+see
+no
+ROFF
+compare nroff
+compare troff
+cat >"$tmp/in" <<'ROFF'
+.pl 10v
+.nf
+.ls 2
+one \n(.L
+.ls +1
+two \n(.L
+.ls
+three \n(.L
+.ls
+four \n(.L
+.ls 0
+five \n(.L
+ROFF
+compare nroff
+compare troff
+cat >"$tmp/in" <<'ROFF'
+.pl 10v
+.nf
+.de TR
+.ls 1
+trap
+..
+.wh 2v TR
+.ls 3
+one
+two
+three
+ROFF
+compare nroff
+compare troff
+cat >"$tmp/in" <<'ROFF'
+.pl 6v
+.ll 8m
+.nf
+.nm 1
+.ls 2
+.mc | 1m
+.if \w'a b'u>0 wide
+.nn
+skip
+after
+ROFF
+compare nroff
+compare troff
 # Exercise the installed section 1 macros and fonts, including page breaks,
 # measured option labels, examples, nested font changes and empty paragraphs.
 export PLAN9="$(cd "$ref/.." && pwd)"
