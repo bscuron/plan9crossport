@@ -425,11 +425,15 @@ pub fn label(w: *Window, title: Str) !void {
     try w.output.interface.flush();
 }
 pub fn present(w: *Window, im: Image) !void {
-    if (im.depth != 32 or im.stride != @as(usize, w.width) * 4 or im.r.max.y != w.height) return error.WrongFrame;
+    // After a devdraw resize the old backing store remains visible until
+    // the first flush. PutImage clips it to the new drawable bounds.
+    const width: u32 = if (w.devdraw != null) @intCast(im.r.max.x) else w.width;
+    const height: usize = if (w.devdraw != null) @intCast(im.r.max.y) else w.height;
+    if (im.depth != 32 or im.stride != width * 4 or im.r.max.y != height or im.stride > w.limit - 24) return error.WrongFrame;
     var y: usize = 0;
-    while (y < w.height) {
-        const rows = @min((w.limit - 24) / im.stride, w.height - y);
-        try w.request(72, 2, &.{ w.id, w.id + 1, @as(u32, w.width) | (@as(u32, @intCast(rows)) << 16), @as(u32, @intCast(y)) << 16, 24 << 8 }, im.data[y * im.stride .. (y + rows) * im.stride]);
+    while (y < height) {
+        const rows = @min((w.limit - 24) / im.stride, height - y);
+        try w.request(72, 2, &.{ w.id, w.id + 1, width | (@as(u32, @intCast(rows)) << 16), @as(u32, @intCast(y)) << 16, 24 << 8 }, im.data[y * im.stride .. (y + rows) * im.stride]);
         y += rows;
     }
     try w.output.interface.flush();
