@@ -1,4 +1,4 @@
-"""Compare terminal manual block lines with the reference tbl and nroff pipeline."""
+"""Compare terminal manual block lines and horizontal rules with the reference tbl and nroff pipeline."""
 import os
 from pathlib import Path
 import subprocess
@@ -8,9 +8,10 @@ reference = Path(os.environ.get("PLAN9", "../plan9port")).resolve()
 man = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute().with_name("man")
 
 
-def check(spec, text, before=""):
+def check(spec, text, before="", *, block=True):
+    rows = f"T{{\n{text}\nT}}" if block else text
     source = (f".TH BLOCK 1\n.SH TABLE\n{before}.TS\n{spec}.\n"
-              f"T{{\n{text}\nT}}\n.TE\n.SH END\n").encode()
+              f"{rows}\n.TE\n.SH END\n").encode()
     page.write_bytes(source)
 
     def run(program, *args, data=None, root=reference):
@@ -48,3 +49,12 @@ with tempfile.TemporaryDirectory() as tmp:
     check("l", "one two three four five six", ".ll 24n\n")
     check("l", "one two\n.\\\" comment\nthree")
     check("l", "short\\ word longer\\ word")
+
+    for spec in ("l l", "l2 l", "l4 l", "l5 l"):
+        for rule in ("_", "=", "_\tX", "X\t_", "=\tX", "X\t=", "_\t_", "=\t=",
+                     "\\_\tX", "X\t\\_", "_\t=", "=\t_"):
+            check(spec, f"left\tright\n{rule}\na\tb", block=False)
+    for spec in ("l l,_ _,l l", "l l,= =,l l"):
+        check(spec, "left\tright\na\tb", block=False)
+    for rule in ("_", "=", "x\t_\ty", "x\t=\ty", "_\t_\tz", "x\t=\t="):
+        check("l l l", f"left\tright\tend\n{rule}\na\tb\tc", block=False)

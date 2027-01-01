@@ -604,9 +604,19 @@ const Table = struct {
         t.rows = rows;
     }
 
+    // nroff draws the second stroke of a double rule over the first.
+    fn terminalRule(out: *Io.Writer, count: usize, double: bool) !void {
+        try out.splatByteAll('_', count);
+        if (double) {
+            try out.splatByteAll(8, count);
+            try out.splatByteAll('_', count);
+        }
+    }
+
     // For man -n, resolve the same tab stops and decimal alignment in
     // terminal columns without emitting typesetter field-control requests.
     fn terminal(t: *Table) !void {
+        if (t.cols.len == 0) return error.BadFormat;
         try t.spans(true);
         if (t.blocks > 0) {
             try t.fillBlocks();
@@ -618,7 +628,7 @@ const Table = struct {
         @memset(columns, .{});
         for (t.rows.items) |row| {
             for (row.cells, 0..) |cell, i| {
-                if (cell.fmt.zero_width) continue;
+                if (cell.fmt.zero_width or cell.stroke() != 0) continue;
                 const col = &columns[i];
                 if (cell.after) |after| {
                     col.left = @max(col.left, width(cell.text));
@@ -636,6 +646,7 @@ const Table = struct {
                 const start = row.spanStart(end) orelse continue;
                 var available = column.size;
                 for (columns[start..end], t.cols[start..end]) |part, f| available += part.size + f.gap;
+                if (row.cells[start].stroke() != 0) continue;
                 const extra = width(row.cells[start].text) -| available;
                 const count = end - start;
                 for (columns[start + 1 .. end + 1], 0..) |*part, offset| part.size += extra / count + @as(usize, @intFromBool(offset < extra % count));
@@ -650,9 +661,16 @@ const Table = struct {
             col.start = edge;
             edge += col.size + spec.gap;
         }
+        const table_width = edge - t.cols[t.cols.len - 1].gap;
         const out = t.out;
         try out.writeAll(".nf\n");
         for (t.rows.items) |row| {
+            if (row.fullRule()) {
+                try out.writeAll("\\&");
+                try terminalRule(out, table_width, row.raw[0] == '=');
+                try out.writeByte('\n');
+                continue;
+            }
             if (row.raw.len != 0) {
                 try out.print("{s}\n", .{row.raw});
                 continue;
@@ -670,6 +688,20 @@ const Table = struct {
             try out.writeAll("\\&");
             var pos: usize = 0;
             for (row.cells, 0..) |cell, i| {
+                const stroke = cell.stroke();
+                if (stroke != 0) {
+                    const short = starts(cell.text, "\\");
+                    if (!short and i > 0 and row.stroke(i - 1) == stroke) continue;
+                    var last = i;
+                    while (last + 1 < row.cells.len and (row.continues(last) or (!short and row.cells[last + 1].stroke() == stroke))) last += 1;
+                    // nroff rounds each half of the gap down to a whole cell.
+                    const left = columns[i].start - if (short or i == 0) 0 else t.cols[i - 1].gap / 2;
+                    const right = columns[last].start + columns[last].size + if (short or last + 1 == columns.len) 0 else t.cols[last].gap / 2;
+                    try out.splatByteAll(' ', left -| pos);
+                    try terminalRule(out, right - left, stroke == '=');
+                    pos = right;
+                    continue;
+                }
                 const tail = cell.after orelse "";
                 if (cell.text.len + tail.len == 0) continue;
                 const col = columns[i];
