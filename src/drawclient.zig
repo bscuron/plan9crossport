@@ -244,10 +244,44 @@ pub const Subfont = struct {
         try out.writeAll(f.table);
     }
 
+    fn glyphRect(c: Str) draw.Rectangle {
+        return draw.Rect(std.mem.readInt(u16, c[0..2], .little), c[2], std.mem.readInt(u16, c[6..8], .little), c[3]);
+    }
+
+    // Direct subfont strings use the rune as the index, without a fallback glyph.
+    fn nextGlyph(f: Subfont, rest: *Str) ?Str {
+        while (rest.len != 0 and rest.*[0] != 0) {
+            const rune = @import("utf.zig").decode(rest.*).?;
+            rest.* = rest.*[rune.width..];
+            if (rune.value < f.count()) return f.table[6 * @as(usize, rune.value) ..];
+        }
+        return null;
+    }
+
+    pub fn stringSize(f: Subfont, s: Str) draw.Point {
+        var rest = s;
+        var width: i32 = 0;
+        while (f.nextGlyph(&rest)) |c| width +%= c[5];
+        return draw.Pt(width, f.height);
+    }
+
+    pub fn string(f: Subfont, dst: Image, origin: draw.Point, color: Image, s: Str) !draw.Point {
+        var rest = s;
+        var p = origin;
+        while (f.nextGlyph(&rest)) |c| {
+            const r = glyphRect(c);
+            const left: i8 = @bitCast(c[4]);
+            const offset = draw.Pt(p.x +% left -% r.min.x, p.y);
+            try dst.genDraw(draw.rectaddpt(r, offset), color, r.min, f.bits, r.min, .SoverD);
+            p.x +%= c[5];
+        }
+        return p;
+    }
+
     pub fn cacheGlyph(f: Subfont, cache: FontCache, slot: u16, index: usize) !void {
         if (index >= f.count()) return error.BadCharacter;
         const c = f.table[6 * index ..];
-        const r = draw.Rect(std.mem.readInt(u16, c[0..2], .little), c[2], std.mem.readInt(u16, c[6..8], .little), c[3]);
+        const r = glyphRect(c);
         const baseline = try std.math.sub(i32, cache.ascent, f.ascent);
         try cache.load(slot, f.bits, r, baseline, @bitCast(c[4]), c[5]);
     }

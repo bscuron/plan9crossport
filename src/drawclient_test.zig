@@ -432,6 +432,30 @@ fn checkImageFiles(d: *Display) !void {
     try d.unloadImage(bits.id, actual);
     try t.expectEqualSlices(u8, original.bits.data, actual.data);
 
+    // Direct strings skip absent runes and stop at NUL. Compare the server
+    // mask blits with the local renderer, including the accented glyph.
+    var font = try @import("font.zig").Font.embedded(t.io, t.allocator, file);
+    defer font.deinit();
+    const sample = "A🚀é\x00Z";
+    const start = draw.Pt(2, 1);
+    const canvas = try d.allocImage(draw.Rect(0, 0, 24, sub.height + 2), draw.GREY8, false, 0x000000ff);
+    defer canvas.free() catch {};
+    var expected = try mem.Image.init(t.allocator, canvas.r, canvas.chan);
+    defer expected.deinit();
+    @memset(expected.data, 0);
+    var end = start;
+    for ([_]u21{ 'A', 'é' }) |rune| {
+        const glyph = (try font.glyphExact(rune)).?;
+        glyph.render(expected, end, canvas.r, 0xffffffff);
+        end.x += glyph.advance;
+    }
+    try t.expectEqual(draw.Pt(end.x - start.x, sub.height), sub.stringSize(sample));
+    try t.expectEqual(end, try sub.string(canvas, start, try d.constant(true), sample));
+    var rendered = try mem.Image.init(t.allocator, canvas.r, canvas.chan);
+    defer rendered.deinit();
+    try d.unloadImage(canvas.id, rendered);
+    try t.expectEqualSlices(u8, expected.data, rendered.data);
+
     // The upload limit is larger than the readback limit. Cross
     // both packet boundaries without splitting a row.
     const rect = draw.Rect(0, 0, 8000, 10);
