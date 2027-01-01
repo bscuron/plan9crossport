@@ -271,6 +271,17 @@ with tempfile.TemporaryDirectory() as tmp:
     Path(tmp, "nested").write_text('copy "bad"\nprint 7\n')
     Path(tmp, "bad_eof").write_text('copy "missing"\n')
     Path(tmp, "nested_eof").write_text('print 2\ncopy "bad_eof"\n')
+    # Assignment is an expression even in a high-precedence operand.
+    # The complete RHS is evaluated, including comparisons and side effects.
+    for expr in ("1+x=2*3", "2*x=3+4", "3^x=2+1", "2==x=2", "-x=2+3",
+                 "0||x=2+3", "0&&x=5", "1||x=7", "2+x=3<4", "1+x=y=3",
+                 "1+x=2&&0", "1+(x=2)*3", "1+x=2,4", "x=1<3,4",
+                 "(1<2)<3", "1<(2<3)", "1<2&&3<4", "1<2||3<4"):
+        documents.append(f".PS\nx=9\ny=8\nprint {expr}\nprint x\nprint y\n.PE\n")
+    # A second, unparenthesized comparison is a syntax error at that token.
+    for op in ("<", ">", "<=", ">=", "==", "!="):
+        documents.append(f".PS\nprint 1<2{op}3\nprint 7\n.PE\n")
+    documents.append(".PS\nprint 1+scale=2\nprint boxwid\nbox\n.PE\n")
     # Forward block searches visit children in opening order. Reverse
     # searches and all shape searches jump across completed blocks.
     for query in ("first []", "2nd []", "3rd []", "last []", "2nd last []",
