@@ -1025,7 +1025,9 @@ pub const Layout = struct {
                     '/' => current / by,
                     else => current + by,
                 };
-                if (next <= n) return error.BadIncrement;
+                // grap endfor applies the step to the value left by the
+                // body, which may deliberately revisit earlier indices.
+                if (next <= n and (!self.grap or next <= current)) return error.BadIncrement;
                 n = next;
             }
             try self.vars.map.put(self.a, index, n);

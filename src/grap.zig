@@ -190,6 +190,7 @@ const Fault = struct {
     printed: ?f64 = null,
     printed_text: ?Str = null,
     expanded_line: ?Str = null,
+    loop_context: ?Str = null,
     newline_lookahead: bool = false,
     at_terminator: bool = false,
     quoted_lookahead: bool = false,
@@ -213,7 +214,7 @@ const Fault = struct {
         const next = stop == line.len and !fault.quoted_lookahead;
         const at = first + line_count + @as(usize, @intFromBool(next));
         const at_eof = next and rest.len == 0 and eof != null;
-        const tail = if (next) std.mem.sliceTo(rest, '\n') else line[stop..];
+        const tail = if (fault.loop_context != null) "" else if (next) std.mem.sliceTo(rest, '\n') else line[stop..];
         if (next) rest = rest[@min(tail.len + 1, rest.len)..];
         // eprint scans backward only to the beginning of the current
         // 200-byte buffer, even when a long tick list spans several wraps.
@@ -222,7 +223,7 @@ const Fault = struct {
             position % History.capacity
         else
             (position -| 1) % History.capacity + 1;
-        const text = fault.expanded_line orelse line[stop -| available..stop];
+        const text = fault.loop_context orelse fault.expanded_line orelse line[stop -| available..stop];
         var split = text.len;
         if (!next or fault.newline_lookahead) while (split > 0) {
             split -= 1;
@@ -247,6 +248,7 @@ fn graphLine(input: Lexer) ?struct { raw: Str, rest: Str } {
     return .{ .raw = raw, .rest = l.rest[raw.len..] };
 }
 const Graph = struct {
+    for_depth: usize = 0,
     debug: ?*Debug = null,
     fault: *Fault,
     alloc: Alloc,
@@ -785,6 +787,12 @@ const Graph = struct {
     pub fn forHeader(graph: *Graph, key: Str, from: f64, to: f64, op: u8, by: f64, body: Str) !void {
         if (graph.debug) |d| _ = try d.delimited(body, "loop body");
         try graph.body.print("# for {s} from {f} to {f} by {c} {f} \n", .{ key, g(from), g(to), op, g(by) });
+        // grap/for.c reserves the first slot of its ten-entry stack.
+        if (graph.for_depth >= 9) {
+            graph.fault.mark(body[body.len..]);
+            graph.fault.message = "for loop nested too deep";
+            return error.TooManyLoops;
+        }
         if (from > to * 1.001) {
             if (graph.debug) |d| try d.newline();
         }
@@ -805,6 +813,9 @@ const Graph = struct {
         try graph.parseBody(if (value != 0) yes else no orelse return, depth, null);
     }
     pub fn parseBody(graph: *Graph, body: Str, depth: usize, iteration: ?usize) anyerror!void {
+        const saved_depth = graph.for_depth;
+        if (iteration != null) graph.for_depth += 1;
+        defer graph.for_depth = saved_depth;
         var inner = Lexer{ .rest = body };
         const d = graph.debug orelse return graph.parse(&inner, depth);
         const saved = d.rest;
@@ -854,7 +865,18 @@ const Graph = struct {
                 graph.code = true;
                 continue;
             }
-            if (try graph.expr.control(graph, l, l.peek(), depth, false)) continue;
+            const control = l.rest;
+            const handled = graph.expr.control(graph, l, l.peek(), depth, false) catch |err| {
+                // The active loop runs from a pushed string. Its diagnostic
+                // stops at the body delimiter, before returning to the caller.
+                if (err == error.TooManyLoops and graph.fault.loop_context == null) {
+                    const command = control[0 .. control.len - l.rest.len];
+                    const offset = if (std.mem.findScalarLast(u8, command, '\n')) |i| i + 1 else 0;
+                    graph.fault.loop_context = command[offset..];
+                }
+                return err;
+            };
+            if (handled) continue;
             const start = l.rest;
             while (l.peek().len != 0 and !eq(l.peek(), ";")) _ = l.take();
             if (depth == 0) graph.fault.mark(std.mem.trimStart(u8, l.rest, " \t\r"));
@@ -1173,7 +1195,7 @@ const Context = struct {
                 const size = if (!eof) source.len - before.len else if (std.mem.findScalarLast(u8, source, '\n')) |idx| idx + 1 else 0;
                 if (c.debug) |d| d.terminator = line;
                 c.picture(source[0..size], !eof) catch |err| switch (err) {
-                    error.CopyFailed, error.TooManyTicks, error.InvalidLogarithm, error.DivisionByZero, error.ModuloByZero, error.UndefinedVariable, error.AxisAsNumber, error.UnknownStatement, error.Syntax, error.InvalidCoordinate, error.InvalidTicks, error.MissingLabel, error.InvalidStyle, error.UnknownFunction => {
+                    error.CopyFailed, error.TooManyLoops, error.TooManyTicks, error.InvalidLogarithm, error.DivisionByZero, error.ModuloByZero, error.UndefinedVariable, error.AxisAsNumber, error.UnknownStatement, error.Syntax, error.InvalidCoordinate, error.InvalidTicks, error.MissingLabel, error.InvalidStyle, error.UnknownFunction => {
                         try c.trace.emit(c.out, c.fault.offset);
                         try c.out.flush();
                         var report_file = name;
@@ -1200,7 +1222,7 @@ const Context = struct {
                         }
                         const resume_at = c.fault.report(history_pos, c.program, report_file, report_first, report_source, if ((eof or c.fault.at_terminator) and resume_outer == null) &c.history else null);
                         c.history = .{};
-                        if (err == error.InvalidLogarithm or err == error.TooManyTicks or err == error.CopyFailed) return error.GraphFailed;
+                        if (err == error.InvalidLogarithm or err == error.TooManyTicks or err == error.TooManyLoops or err == error.CopyFailed) return error.GraphFailed;
                         try c.out.print(".PE\n.lf {d}\n", .{resume_at.line});
                         n = resume_at.line - 1;
                         rest = if (resume_outer) |pos| source[@min(pos, source.len)..] else resume_at.rest;
@@ -1462,4 +1484,35 @@ test "grap bare definitions and forwarded argument lists use the input stack" {
             try std.testing.expect(std.mem.find(u8, out.written(), markers) != null);
         }
     }
+}
+
+test "grap loops step from a reassigned index and bound active for frames" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Writer.Allocating.init(a);
+    var c = Context{ .io = t.io, .alloc = a, .out = &out.writer, .lib = null };
+    try c.picture(
+        \\flag=0
+        \\for i=1 to 3 do {plot i at i,1; if i == 2 && flag == 0 then {i=0; flag=1}}
+        \\plot i at 4,2
+        \\
+    , true);
+    const points =
+        \\"1" at xy_gg(1,1)
+        \\"2" at xy_gg(2,1)
+        \\"1" at xy_gg(1,1)
+        \\"2" at xy_gg(2,1)
+        \\"3" at xy_gg(3,1)
+        \\"4" at xy_gg(4,2)
+        \\
+    ;
+    try t.expect(std.mem.find(u8, out.written(), points) != null);
+    var nested: Str = "plot 1 at 1,1";
+    for (0..9) |_| nested = try std.mem.concat(a, u8, &.{ "for j=1 to 1 do {", nested, "}" });
+    try c.picture(try std.mem.concat(a, u8, &.{ "if 1 then {", nested, "}\n" }), true);
+    try t.expectError(error.TooManyLoops, c.picture(try std.mem.concat(a, u8, &.{ "for k=1 to 1 do {", nested, "}\n" }), true));
+    try t.expectEqualStrings("for loop nested too deep", c.fault.message);
+    try t.expectEqualStrings("for j=1 to 1 do {plot 1 at 1,1}", c.fault.loop_context.?);
 }
