@@ -61,6 +61,20 @@ def exercise(server, env, cwd):
     write(b"s" + words(0, 0, 1) + bytes(32) + b"\1\0", short)
     write(b"x" + words(0, 0, 1) + bytes(32) + b"\1\0" + words(99, 0, 0), short)
     write(b"l" + words(1, 0) + b"\1\0" + bytes(26), "character index out of range")
+    # The font cache is only four rows tall. Its stencil clips the
+    # requested glyph even when the metrics extend beyond the image.
+    write(b"l" + words(1, 0) + bytes(2) + words(0, 2, 4, 6, 0, 0) + bytes(2))
+    # The copy at y=256 misses the cache, but FChar stores its top and
+    # bottom as bytes, selecting rows 0 and 1 on the next text draw.
+    write(image(9) + image(10))
+    write(b"y" + words(1, 0, 0, 4, 4) + b"\xff" * 16)
+    write(b"y" + words(9, 0, 0, 4, 4) + bytes(16))
+    write(b"l" + words(1, 9) + bytes(2) + words(0, 256, 4, 258, 0, 0) + b"\0\4")
+    write(b"s" + words(10, 9, 1, 0, 0, 0, 0, 4, 4, 0, 0) + b"\1\0\0\0")
+    write(b"r" + words(10, 0, 0, 4, 4))
+    tag = len(requests) + 1
+    requests.append(packet(tag, 20, struct.pack(">I", 16)))
+    replies.append(packet(tag, 21, string(bytes(8) + b"\xff" * 8)))
     write(b"n" + words(2) + b"\0", short)
     write(b"n" + words(2) + b"\1x", "no image with that name")
     publish = b"N" + words(1) + b"\1\1x"

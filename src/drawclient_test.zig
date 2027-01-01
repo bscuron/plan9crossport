@@ -699,6 +699,16 @@ fn checkCurves(d: *Display, reference: ?[]const u8, font_spec: ?[]const u8) !voi
         const overlap = try d.openFont(spec);
         defer overlap.deinit();
         try t.expectEqual(pt(77, 1), try overlap.string(dst, pt(25, 1), dst.r, "CCDEFGH", fg, null, .SoverD));
+        var path: [std.fs.max_path_bytes]u8 = undefined;
+        const raised = try d.openFont(try std.fmt.bufPrint(&path, "{s}.top", .{spec}));
+        defer raised.deinit();
+        const lowered = try d.openFont(try std.fmt.bufPrint(&path, "{s}.bottom", .{spec}));
+        defer lowered.deinit();
+        const tile_ink = Display.FontCache.Paint{ .image = ink };
+        try t.expectEqual(pt(39, 18), try raised.string(dst, pt(3, 18), dst.r, "'Agj", tile_ink, null, .SoverD));
+        try t.expectEqual(pt(110, 14), try lowered.string(dst, pt(74, 14), dst.r, "'Agj", tile_ink, null, .SoverD));
+        raised.loadHiDpi();
+        try t.expectEqual(pt(75, 40), try raised.string(dst, pt(3, 40), dst.r, "'Agj", tile_ink, null, .SoverD));
     }
     var pixels = try mem.Image.init(t.allocator, dst.r, dst.chan);
     defer pixels.deinit();
