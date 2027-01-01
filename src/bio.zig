@@ -2,10 +2,83 @@
 const std = @import("std");
 pub const buffer_size = 8192;
 
+const Io = std.Io;
+pub const Whence = enum { start, current, end };
+
+fn target(file: Io.File, io: Io, pos: u64, delta: i64, base: Whence) !u64 {
+    const origin: u64 = switch (base) {
+        .start => 0,
+        .current => pos,
+        .end => (try file.stat(io)).size,
+    };
+    const dest = @as(i128, origin) + delta;
+    if (dest < 0 or dest > std.math.maxInt(i64)) return error.InvalidOffset;
+    return @intCast(dest);
+}
+
+/// File-backed Binit and Bopen. The reader and its buffer must stay at the
+/// same address from initialization until term.
+pub const Input = struct {
+    file_reader: Io.File.Reader,
+    buffer: [buffer_size]u8,
+    bio: Biobuf,
+    owned: bool,
+
+    pub fn init(self: *Input, io: Io, file: Io.File) void {
+        self.file_reader = file.readerStreaming(io, &self.buffer);
+        self.bio = .{ .reader = &self.file_reader.interface };
+        self.owned = false;
+    }
+
+    pub fn open(self: *Input, io: Io, dir: Io.Dir, path: []const u8) !void {
+        self.init(io, try dir.openFile(io, path, .{}));
+        self.owned = true;
+    }
+
+    pub fn offset(self: *const Input) u64 {
+        return self.file_reader.logicalPos();
+    }
+
+    pub fn seek(self: *Input, delta: i64, base: Whence) !u64 {
+        const r = &self.file_reader;
+        const pos = try target(r.file, r.io, self.offset(), delta, base);
+        const start = r.pos - r.interface.end;
+        // Bseek can reposition in the current buffer even on a pipe.
+        if (base != .end and pos >= start and pos <= r.pos) {
+            r.interface.seek = @intCast(pos - start);
+        } else {
+            try r.io.vtable.fileSeekTo(r.io.userdata, r.file, pos);
+            r.interface.seek = 0;
+            r.interface.end = 0;
+            r.pos = pos;
+        }
+        self.bio.rune_size = 0;
+        return pos;
+    }
+
+    pub fn term(self: *Input) void {
+        if (self.owned) self.file_reader.file.close(self.file_reader.io);
+        self.* = undefined;
+    }
+};
+
 pub const Biobuf = struct {
     reader: *std.Io.Reader,
     line_len: usize = 0,
     rune_size: usize = 0,
+
+    pub fn read(b: *Biobuf, dest: []u8) !usize {
+        return b.reader.readSliceShort(dest);
+    }
+
+    pub fn buffered(b: *const Biobuf) usize {
+        return b.reader.bufferedLen();
+    }
+
+    pub fn flush(b: *Biobuf) void {
+        b.reader.tossBuffered();
+        b.rune_size = 0;
+    }
 
     pub fn getc(b: *Biobuf) !?u8 {
         return b.reader.takeByte() catch |err| switch (err) {
@@ -144,7 +217,7 @@ test "Brdstr joins refills, strips optional delimiters and counts binary bytes" 
     try t.expectEqual(0, b.line_len);
 }
 
-/// The caller owns the file and must flush before closing it. Like Bwrite,
+/// Use open for an owned file or initialize io and file to borrow one. Like Bwrite,
 /// writing exactly one buffer does not flush until a further byte arrives.
 pub const Writer = struct {
     io: std.Io,
@@ -153,6 +226,27 @@ pub const Writer = struct {
     used: usize = 0,
     committed: u64 = 0,
     active: bool = true,
+    owned: bool = false,
+
+    pub fn open(io: Io, dir: Io.Dir, path: []const u8) !Writer {
+        return .{ .io = io, .file = try dir.createFile(io, path, .{}), .owned = true };
+    }
+
+    pub fn term(w: *Writer) !void {
+        defer {
+            if (w.owned) w.file.close(w.io);
+            w.* = undefined;
+        }
+        try w.flush();
+    }
+
+    pub fn seek(w: *Writer, delta: i64, base: Whence) !u64 {
+        try w.flush();
+        const pos = try target(w.file, w.io, w.committed, delta, base);
+        try w.io.vtable.fileSeekTo(w.io.userdata, w.file, pos);
+        w.committed = pos;
+        return pos;
+    }
 
     pub fn buffered(w: *const Writer) usize {
         return if (w.active) w.used else 0;
@@ -247,4 +341,43 @@ test "Bgetrune handles lookahead, pushback and incomplete input" {
     r = std.Io.Reader.fixed("\xf0");
     try t.expect(try b.getrune() == null);
     try t.expectEqual(0, r.bufferedLen());
+}
+
+test "file-backed Bio seeks, owns open files and borrows initialized files" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var w = try Writer.open(t.io, tmp.dir, "file");
+        try w.write("abcdef\n");
+        try t.expectEqual(2, try w.seek(-5, .current));
+        try w.write("CD");
+        try t.expectEqual(7, try w.seek(0, .end));
+        try w.write("tail");
+        try w.term();
+    }
+    var input: Input = undefined;
+    try input.open(t.io, tmp.dir, "file");
+    defer input.term();
+    try t.expectEqualStrings("abCDef\n", (try input.bio.rdline('\n')).?);
+    try t.expectEqual(7, input.offset());
+    try t.expectEqual(2, try input.seek(-5, .current));
+    try t.expectEqual('C', (try input.bio.getc()).?);
+    try t.expectEqual(0, try input.seek(0, .start));
+    try t.expectError(error.InvalidOffset, input.seek(-1, .current));
+    try t.expectEqual(7, try input.seek(-4, .end));
+    var bytes: [8]u8 = undefined;
+    try t.expectEqual(4, try input.bio.read(&bytes));
+    try t.expectEqualStrings("tail", bytes[0..4]);
+    try t.expectEqual(0, input.bio.buffered());
+    try t.expectEqual(0, try input.seek(0, .start));
+    try t.expectEqual('a', (try input.bio.getc()).?);
+    input.bio.flush();
+    try t.expectEqual(11, input.offset());
+    const file = try tmp.dir.openFile(t.io, "file", .{});
+    defer file.close(t.io);
+    var borrowed: Input = undefined;
+    borrowed.init(t.io, file);
+    borrowed.term();
+    try t.expectEqual(11, (try file.stat(t.io)).size);
 }

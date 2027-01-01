@@ -191,7 +191,7 @@ pub const String = struct {
 };
 
 pub const InputStack = struct {
-    const Frame = struct { file: Io.File, reader: Io.File.Reader, buffer: [8192]u8 };
+    const Frame = @import("bio.zig").Input;
     a: Alloc,
     io: Io,
     base: Io.Dir,
@@ -207,15 +207,14 @@ pub const InputStack = struct {
         if (stack.depth == stack.frames.len) return error.IncludesTooDeep;
         const frame = try stack.a.create(Frame);
         errdefer stack.a.destroy(frame);
-        frame.file = try stack.base.openFile(stack.io, path, .{});
-        frame.reader = frame.file.readerStreaming(stack.io, &frame.buffer);
+        try frame.open(stack.io, stack.base, path);
         stack.frames[stack.depth] = frame;
         stack.depth += 1;
     }
     fn pop(stack: *InputStack) void {
         stack.depth -= 1;
         const frame = stack.frames[stack.depth];
-        frame.file.close(stack.io);
+        frame.term();
         stack.a.destroy(frame);
     }
     pub fn deinit(stack: *InputStack) void {
@@ -224,7 +223,7 @@ pub const InputStack = struct {
     pub fn next(stack: *InputStack, dest: *String) !?Str {
         while (stack.depth != 0) {
             const frame = stack.frames[stack.depth - 1];
-            const line = try dest.logicalLine(&frame.reader.interface, .stack) orelse {
+            const line = try dest.logicalLine(frame.bio.reader, .stack) orelse {
                 stack.pop();
                 continue;
             };
