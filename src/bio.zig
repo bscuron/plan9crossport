@@ -331,11 +331,6 @@ const Exit = struct {
     var lock: std.atomic.Mutex = .unlocked;
     var pid = std.atomic.Value(i32).init(-1);
 
-    extern "c" fn atexit(callback: *const fn () callconv(.c) void) c_int;
-    fn callback() callconv(.c) void {
-        flushAtExit();
-    }
-
     fn acquire() void {
         while (!lock.tryLock()) std.atomic.spinLoopHint();
     }
@@ -352,7 +347,7 @@ const Exit = struct {
         acquire();
         defer lock.unlock();
         if (pid.load(.monotonic) == -1) {
-            if (builtin.link_libc) _ = atexit(callback);
+            _ = @import("exits.zig").p9atexit(flushAtExit);
             pid.store(processId(), .release);
         }
         for (&slots) |*slot| {
@@ -391,8 +386,8 @@ const Exit = struct {
 };
 
 /// Flush remaining writers in registration order at process shutdown.
-/// The command dispatcher defers this for targets without libc atexit.
-/// Standalone programs without libc can do the same in main.
+/// Registered with lib9 on the first writer. Standalone programs without
+/// libc can defer termination.run() or this function in main.
 pub fn flushAtExit() void {
     // lib9 atexit handlers belong to the process that installed them.
     const pid = Exit.pid.load(.acquire);
