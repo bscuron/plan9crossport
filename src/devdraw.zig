@@ -459,20 +459,16 @@ pub const Device = struct {
             }
         }
     }
-    const PolygonSpans = struct {
-        device: *Device,
-        target: u32,
-        source: u32,
-        dst: Image,
-
-        pub fn paint(s: PolygonSpans, rect: Rect, src: Image, origin: Point, op: mem.Op) !void {
-            var area = rect;
-            var sp = origin;
-            var mp = draw.ZP;
-            if (!try s.device.clipLayerInputs(s.target, s.source, null, &area, &sp, &mp)) return;
-            try mem.memimagedraw(s.dst, area, src, sp, null, draw.ZP, op);
-        }
-    };
+    fn clipSpan(span: *const mem.LayerTarget, mask: ?Image, area: *Rect, sp: *Point, mp: *Point) !bool {
+        const d: *Device = @ptrCast(@alignCast(span.context));
+        return d.clipLayerInputs(span.target, span.source, mask, area, sp, mp);
+    }
+    fn prepareSpans(d: *Device, span: *mem.LayerTarget, dst: *Image, target: u32, source: u32) !void {
+        if (!d.views.contains(try d.resolve(target))) return;
+        span.* = .{ .context = d, .target = target, .source = source, .clipr = dst.clipr, .clip = clipSpan };
+        dst.clipr = (try d.image(target)).clipr;
+        dst.layer_target = span;
+    }
     fn saveLayerSource(context: *anyopaque, id: StorageId, area: Rect) void {
         const d: *Device = @ptrCast(@alignCast(context));
         d.saveSource(d.views.get(id).?, area, false);
@@ -1040,7 +1036,7 @@ pub const Device = struct {
                 },
                 'p', 'P' => {
                     const target = try number(&r);
-                    const dst = try d.drawable(target);
+                    var dst = try d.drawable(target);
                     defer d.syncScreen(target, .capture);
                     const n = @as(usize, try r.takeInt(u16, .little)) + 1;
                     const left = try number(&r);
@@ -1061,16 +1057,20 @@ pub const Device = struct {
                     d.op = .SoverD;
                     if (cmd == 'p') {
                         try mem.mempoly(dst, vertices, left, right, radius, src, sp, op);
-                    } else if (src.repl and d.views.contains(try d.resolve(target))) {
-                        const spans = PolygonSpans{ .device = d, .target = target, .source = source, .dst = dst };
-                        try mem.fillPolygon((try d.image(target)).*, vertices, @bitCast(left), src, sp, op, spans);
-                    } else try mem.memfillpoly(dst, vertices, @bitCast(left), src, sp, op);
+                    } else {
+                        var spans: mem.LayerTarget = undefined;
+                        if (src.repl) try d.prepareSpans(&spans, &dst, target, source);
+                        try mem.memfillpoly(dst, vertices, @bitCast(left), src, sp, op);
+                    }
                 },
                 'e', 'E' => {
                     const target = try number(&r);
-                    const dst = try d.drawable(target);
+                    var dst = try d.drawable(target);
                     defer d.syncScreen(target, .capture);
-                    const src = try d.drawImage(try number(&r), .source);
+                    const source = try number(&r);
+                    const src = try d.drawImage(source, .source);
+                    var spans: mem.LayerTarget = undefined;
+                    if (src.repl) try d.prepareSpans(&spans, &dst, target, source);
                     const center = try point(&r);
                     const a = try r.takeInt(i32, .little);
                     const b = try r.takeInt(i32, .little);
