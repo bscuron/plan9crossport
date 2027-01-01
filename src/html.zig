@@ -9,6 +9,7 @@ pub const Item = struct {
     kind: enum { text, start, end },
     text: Str,
     attrs: Str = "",
+    decoded: []const Attributes.Entry = &.{},
     self_closing: bool = false,
 
     pub fn is(item: Item, name: Str) bool {
@@ -16,24 +17,54 @@ pub const Item = struct {
     }
 
     pub fn attributes(item: Item) Attributes {
-        return .{ .rest = item.attrs };
+        return .{ .rest = item.attrs, .decoded = item.decoded };
     }
 
     pub fn attribute(item: Item, name: Str) ?Str {
+        // gettag prepends each attribute. _tokaval therefore sees the
+        // final occurrence, including an empty or boolean attribute.
         var attrs_it = item.attributes();
+        var found: ?Str = null;
         while (attrs_it.next()) |entry| {
-            if (std.ascii.eqlIgnoreCase(name, entry.key)) return entry.value;
+            if (std.ascii.eqlIgnoreCase(name, entry.key)) found = entry.value;
         }
-        return null;
+        return found;
+    }
+
+    pub fn value(item: Item, name: Str) ?Str {
+        const val = item.attribute(name) orelse return null;
+        return if (val.len == 0) null else val;
+    }
+
+    // The document arena holds decoded values so every consumer sees
+    // the same text, including numeric and enumerated attribute readers.
+    pub fn decodeAttributes(item: Item, arena: std.mem.Allocator) !Item {
+        if (std.mem.findAny(u8, item.attrs, "&\t\r\n") == null) return item;
+        var entries: std.ArrayList(Attributes.Entry) = .empty;
+        var it = item.attributes();
+        while (it.next()) |entry| {
+            const val = try decodeToken(arena, entry.value, .attribute);
+            try entries.append(arena, .{ .key = entry.key, .value = val });
+        }
+        var result = item;
+        result.attrs = "";
+        result.decoded = entries.items;
+        return result;
     }
 };
 
 /// Iteration retains source order and repeated attributes.
 pub const Attributes = struct {
     rest: Str,
+    decoded: []const Entry = &.{},
     pub const Entry = struct { key: Str, value: Str };
 
     pub fn next(it: *Attributes) ?Entry {
+        if (it.decoded.len != 0) {
+            const entry = it.decoded[0];
+            it.decoded = it.decoded[1..];
+            return entry;
+        }
         // gettag recovers at the next alphabetic attribute name or
         // bracket. A '<' inside an unquoted value is still data.
         while (it.rest.len != 0 and !std.ascii.isAlphabetic(it.rest[0])) {
@@ -60,7 +91,15 @@ pub const Attributes = struct {
                 rest = rest[end..];
                 if (rest.len != 0 and rest[0] == q) rest = rest[1..];
             } else {
-                const end = std.mem.findAny(u8, rest, whitespace ++ ">") orelse rest.len;
+                var end: usize = 0;
+                while (end < rest.len and rest[end] != '>' and !std.ascii.isWhitespace(rest[end])) {
+                    // ampersand can consume a line break which would
+                    // otherwise end this unquoted value.
+                    if (rest[end] == '&') {
+                        if (entity(rest[end + 1 ..], false)) |e| end += e.size;
+                    }
+                    end += 1;
+                }
                 value = rest[0..end];
                 rest = rest[end..];
             }
@@ -235,13 +274,21 @@ fn nextRune(input: *Str, encoding: Encoding) ?u21 {
 
 /// Decode a document before tokenization, preserving literal ampersands.
 pub fn sourceText(a: std.mem.Allocator, s: Str, encoding: Encoding) !Str {
+    return source(a, s, encoding, false);
+}
+
+pub fn sourceMarkup(a: std.mem.Allocator, s: Str, encoding: Encoding) !Str {
+    return source(a, s, encoding, true);
+}
+
+fn source(a: std.mem.Allocator, s: Str, encoding: Encoding, markup: bool) !Str {
     var result = std.Io.Writer.Allocating.init(a);
     errdefer result.deinit();
     var input = s;
     var cr = false;
     while (nextRune(&input, encoding)) |r| {
         const skip = cr and r == '\n';
-        cr = r == '\r';
+        cr = !markup and r == '\r';
         if (skip or (r < ' ' and !std.ascii.isWhitespace(@intCast(r)))) continue;
         try utf.write(&result.writer, if (cr) '\n' else r);
     }
@@ -249,7 +296,7 @@ pub fn sourceText(a: std.mem.Allocator, s: Str, encoding: Encoding) !Str {
 }
 
 pub fn decode(a: std.mem.Allocator, s: Str, encoding: Encoding) !Str {
-    const normalized = try sourceText(a, s, encoding);
+    const normalized = try sourceMarkup(a, s, encoding);
     defer a.free(normalized);
     return decodeEntities(a, normalized);
 }
@@ -427,19 +474,62 @@ pub fn decodeEntities(a: std.mem.Allocator, s: Str) !Str {
 // At the end of a borrowed slice the following tag or attribute
 // delimiter terminates an entity. The end of the document does not.
 pub fn decodeData(a: std.mem.Allocator, s: Str, terminated: bool) !Str {
+    return decodeToken(a, s, if (terminated) .data else .final_data);
+}
+
+fn decodeToken(a: std.mem.Allocator, s: Str, kind: enum { data, final_data, attribute }) !Str {
+    const attr = kind == .attribute;
     var result = std.Io.Writer.Allocating.init(a);
     errdefer result.deinit();
     var input = s;
-    while (std.mem.findScalar(u8, input, '&')) |index| {
+    while (std.mem.findAny(u8, input, if (attr) "&\r\n\t" else "&\r")) |index| {
         try result.writer.writeAll(input[0..index]);
+        const c = input[index];
         input = input[index + 1 ..];
-        if (entity(input, terminated)) |e| {
-            if (e.rune != 0) try utf.write(&result.writer, e.rune);
-            input = input[e.size..];
-        } else try result.writer.writeByte('&');
+        if (c == '&') {
+            if (entity(input, kind != .final_data)) |e| {
+                if (attr and e.rune == 0) return result.toOwnedSlice();
+                if (e.rune != 0) try utf.write(&result.writer, e.rune);
+                input = input[e.size..];
+            } else try result.writer.writeByte('&');
+        } else if (attr) {
+            if (c != '\r') try result.writer.writeByte(' ');
+        } else if (!std.mem.startsWith(u8, input, "\n")) try result.writer.writeByte('\n');
     }
     try result.writer.writeAll(input);
     return result.toOwnedSlice();
+}
+
+test "libhtml attributes normalize literal whitespace before expanding entities" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    for ([_]Str{
+        "title='a\tb\nc\rd\r\ne&#9;f&#10;g&#13;h'",
+        "title='A&amp\nB&#33\nC&copy'",
+        "title=a&amp\nb",
+        "title='a&#0;b'",
+        "title=first TITLE=last",
+        "title=first title=''",
+    }, [_]Str{ "a b cd e\tf\ng\rh", "A&B!C©", "a&b", "a", "last", "" }) |attrs, expected| {
+        var scan = Scanner{ .rest = try std.mem.concat(arena.allocator(), u8, &.{ "<a ", attrs, ">" }) };
+        const tag = try scan.next().?.decodeAttributes(arena.allocator());
+        try t.expectEqualStrings(expected, tag.attribute("title").?);
+        try t.expect(scan.next() == null);
+    }
+}
+
+test "libhtml decodes attributes once for fields, direct lookups and generic metadata" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<form><input type='pa&#115;sword' size='&#52;' name='a&#x26;amp;'></form>" ++
+        "<hr title='first\tvalue' title=last><a href=old HREF='next&amp;more'>go</a>", "", .utf8);
+    defer doc.deinit();
+    const field = doc.forms.?.fields.?;
+    try t.expectEqual(.password, field.ftype);
+    try t.expectEqual(4, field.size);
+    try t.expectEqualStrings("a&amp;", field.name.?);
+    try t.expectEqualStrings("first value", doc.items.?.next.?.genattr.?.title.?);
+    try t.expectEqualStrings("next&more", doc.anchors.?.href.?);
 }
 
 test "libhtml ampersand accepts prefixes, numeric punctuation and optional delimiters" {
