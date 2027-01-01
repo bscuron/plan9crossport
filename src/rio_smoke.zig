@@ -162,7 +162,9 @@ fn menuChords(host: HWND, pid: u32) !void {
 
 fn actionRow(host: HWND, pid: u32, index: i32, count: i32) !void {
     try mouse(host, 0x204, 210, 220);
-    const menu = try waitForWindow(pid, wide("Plan9RioMenu"));
+    try releaseRow(host, try waitForWindow(pid, wide("Plan9RioMenu")), index, count);
+}
+fn releaseRow(host: HWND, menu: HWND, index: i32, count: i32) !void {
     var popup: Rect = undefined;
     var area: Rect = undefined;
     if (GetWindowRect(host, &area) == 0 or GetWindowRect(menu, &popup) == 0) return error.MenuMissing;
@@ -175,6 +177,32 @@ fn actionRow(host: HWND, pid: u32, index: i32, count: i32) !void {
         Sleep(50);
     }
     return error.MenuStuck;
+}
+
+fn grabbedTabs(host: HWND, pid: u32, first: HWND, second: HWND) !void {
+    try menuMouse(host, 0x207, 16, 220);
+    const desktop = try waitForWindow(pid, wide("Plan9RioMenu"));
+    altTab(false);
+    if (GetForegroundWindow() == first or IsWindow(desktop) == 0) return error.EarlyDesktopTab;
+    try menuMouse(host, 0x208, 0, 10);
+    try expectFocus(first, "Alt+Tab after desktop menu");
+
+    // Releasing over Hide continues the grab until a client is picked
+    // or the selection is cancelled. Preserve the order and direction
+    // of the two key presses across that transition.
+    try mouse(host, 0x204, 210, 220);
+    const actions = try waitForWindow(pid, wide("Plan9RioMenu"));
+    altTab(false);
+    try releaseRow(host, actions, 4, 5);
+    altTab(true);
+    if (GetForegroundWindow() == second) return error.EarlySelectionTab;
+    try menuMouse(host, 0x201, 1, 220);
+    try menuMouse(host, 0x202, 0, 220);
+    try expectFocus(second, "Alt+Tab after cancelling Hide");
+    // Shift+Alt+Tab lowered second while keeping keyboard focus.
+    altTab(false);
+    try expectFocus(second, "Alt+Tab after queued lower");
+    std.debug.print("Alt+Tab during menus and target selection passed\n", .{});
 }
 
 fn inactiveActions(host: HWND, pid: u32, first: HWND, title: Wide) !void {
@@ -276,18 +304,23 @@ fn altTab(shift: bool) void {
 fn pullEdge(host: HWND, pid: u32, x: i32, y: i32, to_x: i32, to_y: i32) !void {
     var area: Rect = undefined;
     if (GetWindowRect(host, &area) == 0) return error.LostClient;
-    var after: ?HWND = null;
-    while (FindWindowExW(null, after, wide("Plan9RioFrame"), null)) |edge| {
-        after = edge;
-        var owner: u32 = 0;
-        var r: Rect = undefined;
-        _ = GetWindowThreadProcessId(edge, &owner);
-        if (owner != pid or IsWindowVisible(edge) == 0 or GetWindowRect(edge, &r) == 0) continue;
-        if (x < r.left or x >= r.right or y < r.top or y >= r.bottom) continue;
-        const press = (@as(isize, y - r.top) << 16) | (x - r.left);
-        const end = (@as(isize, to_y - area.top) << 16) | (to_x - area.left);
-        if (PostMessageW(edge, 0x201, 1, press) == 0 or PostMessageW(host, 0x200, 1, end) == 0 or PostMessageW(host, 0x202, 0, end) == 0) return error.PostFailed;
-        return;
+    // The client can reach its new rectangle before syncFrame has
+    // repositioned the four strips after the previous drag.
+    for (0..60) |_| {
+        var after: ?HWND = null;
+        while (FindWindowExW(null, after, wide("Plan9RioFrame"), null)) |edge| {
+            after = edge;
+            var owner: u32 = 0;
+            var r: Rect = undefined;
+            _ = GetWindowThreadProcessId(edge, &owner);
+            if (owner != pid or IsWindowVisible(edge) == 0 or GetWindowRect(edge, &r) == 0) continue;
+            if (x < r.left or x >= r.right or y < r.top or y >= r.bottom) continue;
+            const press = (@as(isize, y - r.top) << 16) | (x - r.left);
+            const end = (@as(isize, to_y - area.top) << 16) | (to_x - area.left);
+            if (PostMessageW(edge, 0x201, 1, press) == 0 or PostMessageW(host, 0x200, 1, end) == 0 or PostMessageW(host, 0x202, 0, end) == 0) return error.PostFailed;
+            return;
+        }
+        Sleep(50);
     }
     return error.MissingEdge;
 }
@@ -459,6 +492,7 @@ pub fn main(init: std.process.Init) !void {
     try send(w, 3);
     try expectFocus(second, "Next");
     std.debug.print("focus passed\n", .{});
+    try grabbedTabs(w, GetProcessId(rio.id.?), first, second);
     altTab(false);
     try expectFocus(first, "Alt+Tab");
     altTab(true);

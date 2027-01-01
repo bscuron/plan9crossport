@@ -1242,7 +1242,6 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
             lowerDesktop(hwnd);
         },
         0x1a, 0x7e => placeDesktop(hwnd),
-        shuffle_message => if (!m.busy) m.shuffle(w != 0),
         0x111 => m.command(hwnd, w & 0xffff, l),
         0x20a => {
             const delta: i16 = @bitCast(@as(u16, @truncate(w >> 16)));
@@ -1373,13 +1372,26 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
     };
     placeDesktop(host);
     if (SetTimer(host, 1, 100, null) == 0) return error.Timer;
+    var queued_tabs: std.ArrayList(bool) = .empty;
+    defer queued_tabs.deinit(a);
     while (!manager.exit) {
         var msg: Message = undefined;
         if (GetMessageW(&msg, null, 0, 0) <= 0) break;
         if (debug and msg.id != 0x113) std.debug.print("rio: hwnd {?*} message 0x{x}\n", .{ msg.hwnd, msg.id });
         if (msg.hwnd == input_window and msg.id == 0x100) msg.hwnd = host;
-        _ = TranslateMessage(&msg);
-        _ = DispatchMessageW(&msg);
+        if (msg.hwnd == host and msg.id == shuffle_message) {
+            try queued_tabs.append(a, msg.w != 0);
+        } else {
+            _ = TranslateMessage(&msg);
+            _ = DispatchMessageW(&msg);
+        }
+        // C's mouse grabs leave key presses queued. Check after dispatch
+        // because releasing a menu can synchronously start a selection
+        // and releasing that selection can start a sweep.
+        if (queued_tabs.items.len != 0 and manager.select == null and manager.drag == null and !ui.menuOpen() and !ui.sweeping()) {
+            for (queued_tabs.items) |lower| manager.shuffle(lower);
+            queued_tabs.clearRetainingCapacity();
+        }
     }
     return 0;
 }

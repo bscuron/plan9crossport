@@ -171,7 +171,11 @@ hidden-window restoration passed on both managers.
   a press at y=300. Both now keep the same menu visible through the
   chord and remember the row. Both also process Alt-Tab after the menu
   closes or a Hide target selection ends. Zig previously moved focus
-  with the desktop menu still open.
+  with the desktop menu still open. The Windows controller reproduced
+  that early activation under Wine. It now checks that the switch waits
+  for the desktop menu to close. It also queues Alt-Tab in the actions
+  menu and Shift-Alt-Tab while Hide is awaiting a target. After cancellation
+  the next Alt-Tab raises the newly lowered client, confirming key order.
 * RIO-11 did not reproduce. Pressing button 2 during a button 1
   right-edge pull and releasing it first canceled the resize in both
   builds, leaving the original 360×230 client unchanged.
