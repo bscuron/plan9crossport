@@ -305,7 +305,6 @@ fn text(p: *Parser, b: *Box, token: Str, font: Str) !void {
     }
     if (eq(token, "~")) return w.writeAll("\\ \n");
     if (eq(token, "^")) return w.writeAll("\\|\n");
-    if (eq(token, "\t")) return w.writeAll("\\t\n");
     for (names) |name| if (eq(token, name[0])) return w.print("{s}\n", .{name[1]});
     var prev: Str = "";
     var i: usize = 0;
@@ -976,21 +975,32 @@ const Context = struct {
         while (s.len > 0) {
             const start = s;
             defer source.advance(start[0 .. start.len - s.len]);
-            if (has(" \n\r", s[0])) {
+            if (has(" \t\n\r", s[0])) {
                 s = s[1..];
                 continue;
             }
-            if (has("{}~^\t", s[0])) {
+            if (has("{}~^", s[0])) {
                 try tokens.append(ctx.a, .{ .word = s[0..1] });
                 s = s[1..];
                 continue;
             }
             if (s[0] == '"') {
+                // Inside quoted text eqn removes only a backslash
+                // protecting a literal quote, preserving troff escapes.
+                var value = Io.Writer.Allocating.init(ctx.a);
+                var chunk: usize = 0;
                 var i: usize = 1;
-                while (i < s.len and s[i] != '"') : (i += 1) if (s[i] == '\\' and i + 1 < s.len) {
-                    i += 1;
-                };
-                try tokens.append(ctx.a, .{ .word = s[0..i] });
+                while (i < s.len and s[i] != '"') : (i += 1) {
+                    if (s[i] == '\\' and i + 1 < s.len) {
+                        if (s[i + 1] == '"') {
+                            try value.writer.writeAll(s[chunk..i]);
+                            chunk = i + 1;
+                        }
+                        i += 1;
+                    }
+                }
+                if (chunk != 0) try value.writer.writeAll(s[chunk..i]);
+                try tokens.append(ctx.a, .{ .word = if (chunk == 0) s[0..i] else value.written() });
                 s = s[@min(i + 1, s.len)..];
                 continue;
             }
@@ -1131,7 +1141,8 @@ const Context = struct {
         var lines = std.mem.splitScalar(u8, input, '\n');
         var n: usize = 0;
         while (lines.next()) |line| {
-            if (lines.index == null and line.len == 0) break;
+            // getline discards ordinary text if EOF ends the line.
+            if (lines.index == null and !(ctx.delim.len == 2 and has(line, ctx.delim[0]))) break;
             n += 1;
             if (starts(line, ".EQ")) {
                 try w.print("{s}\n", .{line});
@@ -1152,6 +1163,7 @@ const Context = struct {
                     try expression.writer.print("{s}\n", .{part});
                 } else return error.MissingEquationEnd;
             } else if (ctx.delim.len == 2 and has(line, ctx.delim[0])) {
+                const begin = n - 1;
                 const str: usize = if (ctx.absolute) 12 else 11;
                 if (ctx.absolute) try w.writeAll(".nr 11 \\n(.s\n");
                 try w.print(".rm {d} \n", .{str});
@@ -1159,27 +1171,52 @@ const Context = struct {
                 while (std.mem.findScalar(u8, rest, ctx.delim[0])) |i| {
                     if (i != 0) try w.print(".as {d} \"{s}\n", .{ str, rest[0..i] });
                     ctx.history.add(rest[0 .. i + 1]);
-                    rest = rest[i + 1 ..];
-                    const stop = try inlineEnd(rest, ctx.delim[1]);
+                    // Inline equations are lexed from the input stream,
+                    // then getline resumes just past the closing delimiter.
+                    const end = if (lines.index) |pos| pos - 1 else input.len;
+                    const start = end - rest.len + i + 1;
+                    const stop = start + try inlineEnd(input[start..], ctx.delim[1]);
+                    const expression = input[start..stop];
                     ctx.source.line = n - 1;
-                    ctx.source.tail = rest[stop..];
-                    if (try ctx.emit(rest[0..stop], str + 1)) |box| try w.print(".as {d} \\*({d}\n.lf {d}\n", .{ str, box, n });
-                    ctx.history.add(rest[stop .. stop + 1]);
-                    rest = rest[stop + 1 ..];
+                    n += std.mem.countScalar(u8, expression, '\n');
+                    lines.index = stop + 1;
+                    rest = lines.next().?;
+                    ctx.source.tail = input[stop .. stop + 1 + rest.len];
+                    if (try ctx.emit(expression, str + 1)) |box| try w.print(".as {d} \\*({d}\n.lf {d}\n", .{ str, box, n });
+                    ctx.history.add(input[stop .. stop + 1]);
                     if (ctx.delim.len != 2) break;
                 }
                 ctx.history.add(rest);
-                ctx.history.add("\n");
-                if (rest.len > 0) try w.print(".as {d} \"{s}\n", .{ str, rest });
+                if (lines.index == null) {
+                    n -= 1;
+                    // The original appends its EOF byte to a trailing
+                    // fragment when an inline equation lacks a final LF.
+                    try w.print(".as {d} \"{s}\xff", .{ str, rest });
+                } else {
+                    ctx.history.add("\n");
+                    try w.print(".as {d} \"{s}\n", .{ str, rest });
+                }
                 if (str == 12) try w.writeAll("\\s\\n(11");
                 try w.print("\\*({d}\n.lf {d}\n", .{ str, n + 1 });
+                if (n > begin + 3 and ctx.delim.len == 2)
+                    std.debug.print("eqn warning: multi-line {c}...{c}, file {s}:{d},{d}\n", .{ ctx.delim[0], ctx.delim[1], ctx.source.file, begin, n });
             } else {
                 ctx.history.add(line);
                 ctx.history.add("\n");
-                if (starts(line, ".lf ")) {
-                    var fields = std.mem.tokenizeAny(u8, line[4..], " \t");
-                    if (fields.next()) |num| n = std.fmt.parseInt(usize, num, 10) catch n;
-                    if (fields.next()) |name| ctx.source.file = name;
+                if (starts(line, ".lf")) {
+                    var fields = std.mem.tokenizeAny(u8, line[3..], " \t\r");
+                    if (fields.next()) |num| {
+                        if (std.fmt.parseInt(u31, num, 10)) |value| {
+                            n = value;
+                            try w.print(".lf {d}", .{n});
+                            if (fields.next()) |name| {
+                                ctx.source.file = name;
+                                try w.print(" {s}", .{name});
+                            }
+                            try w.writeByte('\n');
+                            continue;
+                        } else |_| {}
+                    }
                 }
                 try w.print("{s}\n", .{line});
             }
@@ -1194,13 +1231,13 @@ pub fn manual(io: Io, a: Allocator, input: Str) !Str {
     return generated.written();
 }
 
-pub fn run(io: Io, alloc: Allocator, program: Str, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, program: Str, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var ctx = Context{ .io = io, .program = program, .a = a, .out = out };
+    var ctx = Context{ .io = io, .program = program, .a = a, .out = out, .device = env.get("TYPESETTER") orelse "post" };
     var args = argv;
-    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+    while (args.len > 0 and args[0].len != 0 and args[0][0] == '-') {
         const arg = args[0];
         args = args[1..];
         switch (arg[1]) {
@@ -1217,17 +1254,14 @@ pub fn run(io: Io, alloc: Allocator, program: Str, argv: []const [:0]const u8, o
                 ctx.delta = std.fmt.parseInt(u8, arg[2..], 10) catch return error.Usage;
                 ctx.delta_set = true;
             },
-            'T' => {
-                const device = arg[2..];
-                ctx.device = device;
-                ctx.min_points = if (eq(device, "post")) 4 else if (eq(device, "cat")) 6 else 5;
-                ctx.lower_radical = eq(device, "cat") or eq(device, "aps");
-            },
+            'T' => ctx.device = arg[2..],
             'f' => ctx.quoted_font = arg[2..],
             'm' => {}, // settype overrides minsize in plan9port.
-            else => return error.Usage,
+            else => std.debug.print("{s}: unknown option {s}\n", .{ program, arg }),
         }
     }
+    ctx.min_points = if (eq(ctx.device, "post")) 4 else if (eq(ctx.device, "cat")) 6 else 5;
+    ctx.lower_radical = eq(ctx.device, "cat") or eq(ctx.device, "aps");
     const paths: []const [:0]const u8 = if (args.len == 0) &.{"-"} else args;
     for (paths) |path| {
         const input = if (eq(path, "-")) blk: {
