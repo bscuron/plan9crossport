@@ -26,10 +26,16 @@ pub fn main(init: std.process.Init) !void {
     var stdout: std.Io.File.Writer = .initStreaming(.stdout(), init.io, &buf);
     var targets = html.TargetMap.init(init.gpa);
     defer targets.deinit();
-    for (args[1..]) |input| {
+    const inspect = args.len > 1 and std.mem.eql(u8, args[1], "--items");
+    for (args[if (inspect) @as(usize, 2) else 1..]) |input| {
         var doc = try html.parsehtmlWithTargets(init.gpa, input, "source", .utf8, &targets);
         defer doc.deinit();
-        try document(&stdout.interface, &doc);
+        if (inspect) {
+            const out = &stdout.interface;
+            try html.printitems(out, doc.items, "items");
+            const valid = try html.validitems(out, doc.items);
+            try out.print("valid {d}\n", .{@intFromBool(valid)});
+        } else try document(&stdout.interface, &doc);
     }
     try stdout.interface.flush();
 }

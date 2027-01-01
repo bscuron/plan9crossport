@@ -272,6 +272,11 @@ pub const Genattr = struct {
 
 pub const Item = struct {
     next: ?*Item = null,
+    width: usize = 0,
+    height: usize = 0,
+    ascent: i32 = 0,
+    float_x: i32 = 0,
+    float_y: i32 = 0,
     anchorid: usize,
     genattr: ?*Genattr = null,
     state: u32,
