@@ -43,17 +43,17 @@ pub fn parse(a: Alloc, bytes: Str) ![]const Entry {
         const line = pos;
         var s = bytes[pos..][0..len];
         pos += len + 1;
-        if (s.len == 0 or s[0] == '#') continue;
-        if (s[0] != ' ' and s[0] != '\t' and fields.items.len != 0) {
+        if (s.len != 0 and s[0] == '#') continue;
+        if (fields.items.len != 0 and (s.len == 0 or std.mem.indexOfScalar(u8, " \t\r", s[0]) == null)) {
             try db.append(a, .{ .fields = try fields.toOwnedSlice(a), .offset = start });
             start = line;
         }
         while (true) {
-            s = std.mem.trimStart(u8, s, " \t");
+            s = std.mem.trimStart(u8, s, " \t\r");
             if (s.len == 0 or s[0] == '#') break;
-            const stop = std.mem.indexOfAny(u8, s, "= \t") orelse s.len;
+            const stop = std.mem.indexOfAny(u8, s, "= \t\r") orelse s.len;
             const attr = s[0..@min(stop, 31)];
-            s = std.mem.trimStart(u8, s[stop..], " \t");
+            s = std.mem.trimStart(u8, s[stop..], " \t\r");
             var value: Str = "";
             if (s.len != 0 and s[0] == '=') {
                 s = s[1..];
@@ -63,7 +63,7 @@ pub fn parse(a: Alloc, bytes: Str) ![]const Entry {
                     value = s[0..end];
                     s = s[@min(end + 1, s.len)..];
                 } else if (s.len != 0 and s[0] != '#') {
-                    const end = std.mem.indexOfAny(u8, s, " \t") orelse s.len;
+                    const end = std.mem.indexOfAny(u8, s, " \t\r") orelse s.len;
                     value = s[0..end];
                     s = s[end..];
                 }
@@ -218,6 +218,76 @@ fn ipQuery(a: Alloc, db: []const Entry, args: Args, out: *Io.Writer) !void {
     try out.writeByte('\n');
 }
 
+const chain = 1 << 23;
+const empty = chain | 1;
+
+/// A Plan 9 hash file has an eight-byte header and little-endian 24-bit
+/// offsets. Chain offsets are relative to the end of the header.
+pub const Index = struct {
+    table: Str,
+    length: usize,
+
+    pub fn init(data: Str, mtime: u32) ?Index {
+        if (data.len < 8 or std.mem.readInt(u32, data[0..4], .little) != mtime) return null;
+        const length = std.mem.readInt(u32, data[4..8], .little);
+        if (length == 0 or length > (data.len - 8) / 3) return null;
+        return .{ .table = data[8..], .length = length };
+    }
+
+    fn slot(index: Index, off: usize) u24 {
+        return std.mem.readInt(u24, index.table[off..][0..3], .little);
+    }
+
+    pub fn lookup(index: Index, value: Str) Offsets {
+        return .{
+            .index = index,
+            .ptr = index.slot(hash(value, index.length) * 3),
+            .min_chain = index.length * 3,
+        };
+    }
+
+    pub const Offsets = struct {
+        index: Index,
+        ptr: u24,
+        min_chain: usize,
+
+        pub fn next(it: *Offsets) ?usize {
+            const ptr = it.ptr;
+            it.ptr = empty;
+            if (ptr == empty) return null;
+            if (ptr & chain == 0) return ptr;
+            const off: usize = ptr & ~@as(u24, chain);
+            // mkhash appends pairs in order. Reject cycles, overlaps and
+            // truncated pairs before following the next link.
+            if (off < it.min_chain or off % 3 != 0 or off + 6 > it.index.table.len) return null;
+            const entry = it.index.slot(off);
+            if (entry & chain != 0) return null;
+            it.min_chain = off + 6;
+            it.ptr = it.index.slot(off + 3);
+            return entry;
+        }
+    };
+};
+
+test "ndb index follows collisions and stops on stale or broken chains" {
+    const t = std.testing;
+    var bytes: [23]u8 = @splat(0);
+    bytes[0] = 17;
+    bytes[4] = 1;
+    for ([_]u24{ chain | 3, 0, chain | 9, 33, 1024 }, 0..) |v, i| std.mem.writeInt(u24, bytes[8 + i * 3 ..][0..3], v, .little);
+    try t.expect(Index.init(&bytes, 18) == null);
+    try t.expect(Index.init(bytes[0..10], 17) == null);
+    var it = Index.init(&bytes, 17).?.lookup("a");
+    for ([_]usize{ 0, 33, 1024 }) |off| try t.expectEqual(off, it.next().?);
+    try t.expect(it.next() == null);
+    std.mem.writeInt(u24, bytes[14..17], chain | 3, .little);
+    it = Index.init(&bytes, 17).?.lookup("a");
+    try t.expectEqual(0, it.next().?);
+    try t.expect(it.next() == null);
+    it = Index.init(bytes[0..16], 17).?.lookup("a");
+    try t.expect(it.next() == null);
+}
+
 pub fn hash(value: Str, length: usize) usize {
     var h: u64 = 0;
     for (value) |ch| h = h *% 13 +% ch -% 'a';
@@ -237,8 +307,6 @@ pub fn mkhash(io: Io, gpa: Alloc, args: Args) !u8 {
         std.debug.print("mkhash: can't open {s}\n", .{args[0]});
         return 1;
     };
-    const chain = 1 << 23;
-    const empty = chain | 1;
     if (before.size >= chain) return error.FileTooBig;
     const entries = try parse(a, try cwd.readFileAlloc(io, args[0], a, .limited(chain)));
     var length: usize = 1;
