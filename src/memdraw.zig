@@ -635,6 +635,19 @@ fn compositeLayout(src: u32, dst: u32, coverage: u8, op: Op, layout: u32) u32 {
         .D, .DoverS => 255,
         else => 0,
     };
+    if (layout != 0 and layout <= 0xff) {
+        // For a direct single-byte destination, readbyte points all RGB
+        // components at offset zero. The calculators write red, green
+        // and blue in sequence, each reading the preceding result.
+        var byte = encode(layout, dst);
+        inline for (.{ 24, 16, 8 }) |shift| {
+            byte = div255(fs * ((src >> shift) & 255) + fd * byte) & 255;
+        }
+        if (layout == comptime draw.strtochan("a8")) {
+            byte = div255(fs * (src & 255) + fd * byte) & 255;
+        }
+        return byte * 0x01010101;
+    }
     if (layout != 0 and fs + fd > 255) {
         const s = encode(layout, src);
         const d = encode(layout, dst);
@@ -812,7 +825,15 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
     const solid = solid_fill or solid_masked;
     const missing = if (src.depth >= 8 and (solid or (!src.repl and !convert_grey and byteChannels(src.chan)))) missingRgb(src.chan) else 0;
     const src_layout = rgbaLayout(src);
-    const layout = if (src_layout == rgbaLayout(dst)) src_layout else 0;
+    // Solid fills and boolean copies convert to the target format
+    // directly. Only three calculators reread the shared alpha byte
+    // after storing RGB. The others use the original destination alpha.
+    const shared_byte = !dst.repl and !solid and !boolean_copy and switch (dst.chan) {
+        draw.strtochan("r8"), draw.strtochan("g8"), draw.strtochan("b8") => true,
+        draw.strtochan("a8") => op == .DinS or op == .DoutS or op == .SoverD,
+        else => false,
+    };
+    const layout = if (shared_byte) dst.chan else if (src_layout == rgbaLayout(dst)) src_layout else 0;
     const use_alpha = if (stencil) |m| alphaChannel(m.chan) else false;
     // GREY1 aligned copies read the mask in byte traversal order.
     // readbyte also uses a finite alpha mask directly when the source
@@ -923,6 +944,51 @@ test "overflow in packed alpha scanlines follows C component pairs" {
                 for ([_]?Image{ null, mask, grey }) |stencil| {
                     for (0..12) |op| {
                         for (dst.data, 0..) |*byte, i| byte.* = if (c < 2 and out == draw.RGBA32 and i % 4 == 0) 255 else @truncate(13 + i * 45);
+                        try memimagedraw(dst, r, src, draw.ZP, stencil, draw.ZP, @fromBackingInt(@intCast(op)));
+                        crc.update(dst.data);
+                    }
+                }
+            }
+        }
+        try std.testing.expectEqual(expected, crc.final());
+    }
+}
+
+test "single-byte RGB and alpha destinations share component writes like libmemdraw" {
+    const a = std.testing.allocator;
+    const r = draw.Rect(0, 0, 16, 2);
+    var mask = try Image.init(a, r, draw.GREY1);
+    defer mask.deinit();
+    @memcpy(mask.data, &[_]u8{ 0x53, 0xba, 0x62, 0x55 });
+    var grey = try Image.init(a, r, draw.GREY8);
+    defer grey.deinit();
+    grey.fill(0xbbbbbbff);
+
+    // C unloadmemimage bytes for opaque tiles, repeated scanlines
+    // and finite sources with all twelve operators.
+    const names = [_][]const u8{ "r8", "g8", "b8", "a8" };
+    const checksums = [_]u32{ 0x65c88164, 0x836fe294, 0xd5a0206c, 0x0b88be5f };
+    for (names, checksums) |name, expected| {
+        var dst = try Image.init(a, r, draw.strtochan(name));
+        defer dst.deinit();
+        var crc = std.hash.Crc32.init();
+        for ([_]u32{ draw.RGB16, draw.RGBA32, draw.GREY8 }) |chan| {
+            for ([_]R{ draw.Rect(0, 0, 1, 1), draw.Rect(0, 0, 7, 2), r }, 0..) |bounds, kind| {
+                var src = try Image.init(a, bounds, chan);
+                defer src.deinit();
+                for (src.data, 0..) |*byte, i| {
+                    const value = i * 57 + 81;
+                    byte.* = if (chan != draw.RGBA32)
+                        @truncate(value)
+                    else if (i % 4 != 0)
+                        @intCast(value % 193)
+                    else if (kind == 0) 255 else 192;
+                }
+                src.repl = kind < 2;
+                src.clipr = r;
+                for ([_]?Image{ null, mask, grey }) |stencil| {
+                    for (0..12) |op| {
+                        for (dst.data, 0..) |*byte, i| byte.* = @truncate(13 + i * 45);
                         try memimagedraw(dst, r, src, draw.ZP, stencil, draw.ZP, @fromBackingInt(@intCast(op)));
                         crc.update(dst.data);
                     }
