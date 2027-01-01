@@ -339,3 +339,17 @@ each trial. Invoke Undo in the first view and Putall in the row tag.
 The reference restores the shared file's modification flag from the
 undo record. It computes each window's dirty flag from the last Put
 sequence separately.
+
+### Unmarked appends across saved versions
+
+Use a disposable file starting with `Undo\nRedo\n`. Append `a` to
+`1/body`, send `put` and `nomark` to `1/ctl`, then append `b` and `c`
+separately. The reference keeps all three letters in one Undo group.
+The tag shows Undo without Put. Redo restores `abc` and reports clean
+in `ctl` even though the disk still contains only the first letter.
+
+Send `mark`, append `λ`, send `put`, Undo and append `Ω`. The reference
+keeps Redo available. Redo produces `abcλΩ`. Undo, mark and append `x`
+to start a different history branch. Redo now leaves `abcΩx` intact.
+The port retains its existing guard against stale byte offsets for
+unmarked replacements away from the end of the buffer.
