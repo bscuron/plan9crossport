@@ -546,6 +546,13 @@ pub const Machine = struct {
         if (negative) try m.divide(a, '/');
     }
 
+    // subt negates its first operand before checking for a second.
+    fn negateTop(m: *Machine, a: Allocator) !void {
+        var n = try (try m.pop(a)).num(a);
+        if (!n.mantissa.eqlZero()) n.mantissa.negate();
+        try m.push(.{ .number = n });
+    }
+
     fn command(m: *Machine, a: Allocator, in: *const Input, cmd: u8) anyerror!void {
         switch (cmd) {
             ' ', '\n' => {},
@@ -553,11 +560,8 @@ pub const Machine = struct {
             '/', '%' => try m.divide(a, cmd),
             '^' => try m.raise(a),
             '+', '-', '*' => {
-                // subt negates the top operand before testing for a second.
                 if (cmd == '-' and m.stack.items.len == 1) {
-                    var n = try (try m.pop(a)).num(a);
-                    if (!n.mantissa.eqlZero()) n.mantissa.negate();
-                    try m.push(.{ .number = n });
+                    try m.negateTop(a);
                     return error.Empty;
                 }
                 const pair_ = try m.pair(a);
@@ -638,6 +642,13 @@ pub const Machine = struct {
                     return m.out.writeAll("!\n");
                 }
                 const op = if (cmd == '!') try in.takeByte() else cmd;
+                // cond calls subt before reading a key. On underflow it
+                // still enters execute with the remaining block, if any.
+                if (m.stack.items.len < 2) {
+                    if (m.stack.items.len == 1) try m.negateTop(a);
+                    try m.out.writeAll("stack empty\n");
+                    return m.executeTop(a, in);
+                }
                 const key = try registerKey(in);
                 const pair_ = try m.pair(a);
                 const order = try pair_[1].order(a, pair_[0]);

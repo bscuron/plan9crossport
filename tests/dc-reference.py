@@ -135,3 +135,9 @@ for scale in (0, 1, 3, 5, 10):
 script += b"9999999999999999999999999k Kp\n"
 assert result(reference, script) == result(candidate, script)
 print("dc matched exponent underflow, division by zero and scale recovery")
+
+script = b"".join(value + op + b"3pc\n"
+                  for op in (b"=", b"<", b">", b"!=", b"!<", b"!>")
+                  for value in (b"", b"0", b"1", b"2", b"_3", b"1.0"))
+assert result(reference, script) == result(candidate, script)
+print("dc matched comparison underflow without consuming the register key")
