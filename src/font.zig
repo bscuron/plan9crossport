@@ -91,21 +91,27 @@ pub const Font = struct {
     pub fn openAt(io: Io, gpa: Alloc, root: Str, path: Str) !Font {
         return openDpiAt(io, gpa, root, path, false);
     }
+    pub const FontScale = struct { scale: i32, base: Str };
+
+    /// libdraw parsefontscale accepts only decimal digits immediately
+    /// followed by '*'. Other prefixes belong to the filename.
+    pub fn parseFontScale(name: Str) FontScale {
+        const plain = FontScale{ .scale = 1, .base = name };
+        const parts = std.mem.cutScalar(u8, name, '*') orelse return plain;
+        for (parts[0]) |c| if (!std.ascii.isDigit(c)) return plain;
+        const scale = std.fmt.parseInt(i32, parts[0], 10) catch return plain;
+        if (scale <= 0) return plain;
+        return .{ .scale = scale, .base = parts[1] };
+    }
+
     /// Select the alternate name after a comma for high DPI displays. Without
     /// one, double the requested fontsrv size or expand the bitmap pixels.
     pub fn openDpiAt(io: Io, gpa: Alloc, root: Str, spec: Str, high: bool) !Font {
         const pair = std.mem.cutScalar(u8, spec, ',');
-        var path = if (pair) |names| (if (high) names[1] else names[0]) else spec;
-        var factor: i32 = 1;
-        if (std.mem.cutScalar(u8, path, '*')) |scaled| {
-            if (scaled[0].len > 0) {
-                const n = std.fmt.parseInt(u8, scaled[0], 10) catch 0;
-                if (n != 0) {
-                    factor = n;
-                    path = scaled[1];
-                }
-            }
-        }
+        const parsed = parseFontScale(if (pair) |names| (if (high) names[1] else names[0]) else spec);
+        var path = parsed.base;
+        var factor = parsed.scale;
+        if (factor > std.math.maxInt(i16)) return error.BadFont;
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         if (high and pair == null) {
             if (std.mem.startsWith(u8, path, "/mnt/font/")) {
@@ -117,9 +123,12 @@ pub const Font = struct {
             } else factor *= 2;
         }
         var f = try openBase(io, gpa, root, path);
+        errdefer f.deinit();
+        // Font metrics are signed shorts in libdraw. Reject unrepresentable
+        // dimensions before they can wrap into an invalid drawing size.
+        f.height = std.math.cast(i16, @as(i64, f.height) * factor) orelse return error.BadFont;
+        f.ascent = std.math.cast(i16, @as(i64, f.ascent) * factor) orelse return error.BadFont;
         f.scale = factor;
-        f.height *= factor;
-        f.ascent *= factor;
         return f;
     }
     fn openBase(io: Io, gpa: Alloc, root: Str, path: Str) !Font {
@@ -406,7 +415,8 @@ pub const Font = struct {
             const ch = sf.table[6 * index ..];
             const rect = draw.Rect(std.mem.readInt(u16, ch[0..2], .little), ch[2], std.mem.readInt(u16, ch[6..8], .little), ch[3]);
             if (!draw.rectinrect(rect, sf.bits.r)) return error.BadSubfont;
-            return .{ .image = sf.bits, .rect = rect, .bearing = @as(i32, @as(i8, @bitCast(ch[4]))) * f.scale, .advance = @as(i32, ch[5]) * f.scale, .baseline = f.ascent - sf.ascent * f.scale, .scale = f.scale };
+            const baseline = std.math.cast(i32, f.ascent - @as(i64, sf.ascent) * f.scale) orelse return error.BadSubfont;
+            return .{ .image = sf.bits, .rect = rect, .bearing = @as(i32, @as(i8, @bitCast(ch[4]))) * f.scale, .advance = @as(i32, ch[5]) * f.scale, .baseline = baseline, .scale = f.scale };
         }
         if (fallback and rune != 0) return f.lookup(0, false, cache);
         return null;
@@ -510,6 +520,25 @@ test "read X11 9x15 when installed" {
     const glyph = (try f.glyphExact('A')).?;
     try t.expect(std.mem.max(u8, glyph.image.data) > 0);
 }
+test "parsefontscale takes decimal prefixes and preserves literal filenames" {
+    const t = std.testing;
+    for ([_]Str{ "+2*face", "1_2*face", "0*face", " 3*face", "42", "*default*", "2147483648*face" }) |name| {
+        const parsed = Font.parseFontScale(name);
+        try t.expectEqual(1, parsed.scale);
+        try t.expectEqualStrings(name, parsed.base);
+    }
+    const nested = Font.parseFontScale("001*2*face");
+    try t.expectEqual(1, nested.scale);
+    try t.expectEqualStrings("2*face", nested.base);
+    var large = try Font.openAt(t.io, t.allocator, "src", "0256*src/font/lucm/latin1.9.font");
+    defer large.deinit();
+    try t.expectEqual(256, large.scale);
+    try t.expectEqual(15 * 256, large.height);
+    try t.expectEqual(13 * 256, large.ascent);
+    try t.expectError(error.BadFont, Font.openAt(t.io, t.allocator, "src", "2185**default*"));
+    try t.expectError(error.BadFont, Font.openDpiAt(t.io, t.allocator, "src", "2147483647**default*", true));
+}
+
 test "DPI pairing and integer scaling duplicate the source pixels" {
     const t = std.testing;
     var raw = try Font.openDpiAt(t.io, t.allocator, "src", "*default*,/mnt/font/Fixed/20/font", false);
