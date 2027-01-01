@@ -177,6 +177,16 @@ synthetic root button 3 from devdraw with CurrentTime. The reference
 kept the text visible. The manager now ignores the bounced press over
 the active client. The full comparison including nested creation and
 hidden-window restoration passed on both managers.
+* The `blit-focus` and `frame-focus` probes in `tests/rio-hints.py`
+  overlap two clients and check focus and border pixels in nostalgia
+  and ordinary mode. Both managers already drew three- and four-pixel
+  frames respectively. Shift-Alt-Tab in C rotated the client list
+  without lowering the frame. Zig used to expose the window behind it.
+  Both now keep the top frame visible and raise the next client on
+  Alt-Tab. Only an inactive client allows a border pull to begin on
+  its first interior row or column. At x=200, a 50-pixel pull left
+  places the content at x=153 in nostalgia mode and x=154 otherwise.
+  Zig previously left both at x=200.
 * The `grey` case in `tests/rio-hints.py` checks the 4×2 desktop tile,
   menu colors, red resize outline and focus borders under `-grey`.
   The tile and menu colors already matched. Only terminals launched
@@ -340,8 +350,8 @@ hidden-window restoration passed on both managers.
   manager, and exited with status 1 after SIGTERM. The port now
   matches those messages and statuses in tests/rio-tools.py. The
   system message after "can't open display" depends on the OS.
-* Focus history. In tests/rio-clients.py, focus A, B, C, lower two
-  windows with Shift-Alt-Tab and hide C. The reference restored B
+* Focus history. In tests/rio-clients.py, focus A, B, C, press
+  Shift-Alt-Tab twice and hide C. The reference restored B
   and Zig restored A. Hiding the only previously focused window
   activated an untouched client only in Zig. Both X11 probes now
   agree. In Wine the Windows manager also restored A after hiding

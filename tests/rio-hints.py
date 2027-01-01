@@ -113,6 +113,53 @@ def exercise(manager, kind=None):
             return geom, "IsViewable" in out
 
         try:
+            if kind in ("blit-focus", "frame-focus"):
+                blit = kind == "blit-focus"
+                rio = run(manager, *(["-nostalgia"] if blit else []))
+                time.sleep(.65)
+                a = probe("a", 200, 180)
+                b = probe("b", 320, 220)
+                def tab(reverse=False):
+                    keys = [0xffe9] + ([0xffe1] if reverse else []) + [0xff09]
+                    for down, codes in ((1, keys), (0, reversed(keys))):
+                        for sym in codes:
+                            code = s.x.XKeysymToKeycode(s.display, C.c_ulong(sym))
+                            s.xt.XTestFakeKeyEvent(s.display, code, down, C.c_ulong(15))
+                    s.x.XSync(s.display, 0)
+                    time.sleep(.25)
+                thickness = 3 if blit else 4
+                def observe(tag, active):
+                    shot = s.snapshot(tag)
+                    assert focus() == active
+                    left, right = ("55aaaa", "9eeeee") if active == a else ("9eeeee", "55aaaa")
+                    assert shot.color(199 - thickness, 240) == "4d4d4d"
+                    for i in range(thickness):
+                        assert shot.color(199-i, 240) == left
+                        assert shot.color(560+i, 240) == right
+                    # The left edge of B is covered by A only after Alt-Tab.
+                    assert shot.color(318, 240) == ("eeeeee" if active == a else right)
+                observe("start", b)
+                tab(True)
+                observe("reverse", b)
+                tab()
+                observe("forward", a)
+                # At the active client's origin the application gets input.
+                s.drag(1, 200, 245, -50, 0)
+                assert dimensions(a) == ([200, 180, 240, 150], True), dimensions(a)
+                s.click(1, 500, 300)
+                s.drag(1, 201, 245, -50, 0)
+                assert dimensions(a) == ([200, 180, 240, 150], True), dimensions(a)
+                # The inactive frame grab includes column and row zero.
+                s.click(1, 500, 300)
+                s.drag(1, 200, 245, -50, 0)
+                edge = 150 + thickness
+                assert dimensions(a) == ([edge, 180, 440-edge, 150], True), dimensions(a)
+                assert focus() == a
+                s.click(1, 500, 300)
+                s.drag(1, 250, 180, 0, -30)
+                assert dimensions(a) == ([edge, edge, 440-edge, 330-edge], True), dimensions(a)
+                assert focus() == a
+                return
             if kind == "grey":
                 rio = run(manager, "-grey", "-term", "exec ./probe HeldTerm 0 0 >started")
                 time.sleep(.7)
@@ -525,5 +572,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("grey", "renames", "small", "multinew", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
+    for kind in sys.argv[2:] or ("blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)
