@@ -204,6 +204,14 @@ const Manager = struct {
     fn sendProtocol(m: *Manager, id: u32, atom: u32, timestamp: u32, mask: u32) !void {
         try m.w.request(25, 0, &.{ id, mask, 33 | (32 << 8), id, m.atoms.protocols, atom, timestamp, 0, 0, 0 }, "");
     }
+    // sendconfig reports the logical client origin and requested border.
+    fn sendConfig(m: *Manager, id: u32, r: X.Rect, frame: i32) !void {
+        const c = &m.clients.items[m.find(id) orelse return];
+        const delta = frame - c.client_offset;
+        const xy = (@as(u32, @bitCast(r.x + delta)) & 0xffff) | (@as(u32, @bitCast(r.y + delta)) << 16);
+        const size = @as(u32, @intCast(r.width)) | (@as(u32, @intCast(r.height)) << 16);
+        try m.w.request(25, 0, &.{ id, 1 << 17, 22, id, id, 0, xy, size, c.border, 0 }, "");
+    }
     fn focusProtocol(m: *Manager, id: u32, active: bool) !void {
         const i = m.findAny(id) orelse return;
         const protocols = m.clients.items[i].protocols;
@@ -306,9 +314,7 @@ const Manager = struct {
         // A menu sweep includes both frame edges even if the client
         // had previously requested a borderless full-screen rectangle.
         var r = drag.rect(endpoint orelse p);
-        if (drag.original) |original| {
-            if (std.meta.eql(original, r)) return m.focus(id, true);
-        }
+        const unchanged = if (drag.original) |original| std.meta.eql(original, r) else false;
         r.width -= 2 * drag.border;
         r.height -= 2 * drag.border;
         const invalid = r.width < 4 or r.height < 4 or r.width > 65535 or r.height > 65535 or
@@ -316,14 +322,37 @@ const Manager = struct {
         if (action == .new) {
             if (invalid) return m.killClient(id);
             try m.manage(id, false, r);
+            try m.sendConfig(id, r, drag.border);
         } else if (!invalid) {
             const i = m.find(id) orelse return;
+            // Resizes already generate ConfigureNotify on the client in
+            // rio. Moving the frame alone needs an explicit notification.
+            const same_size = if (drag.original) |original|
+                original.width == r.width + 2 * drag.border and original.height == r.height + 2 * drag.border
+            else blk: {
+                const g = try m.q.dimensions(id);
+                break :blk r.width == X.half(&g, 16) and r.height == X.half(&g, 18);
+            };
+            // Translate the logical frame back to native window coordinates.
+            r.x += m.clients.items[i].client_offset;
+            r.y += m.clients.items[i].client_offset;
             if (drag.original == null and m.clients.items[i].outer == null) {
                 // Restore the native border in the same ConfigureWindow.
                 try m.w.request(12, 0, &.{ id, 31, @bitCast(r.x), @bitCast(r.y), @intCast(r.width), @intCast(r.height), @intCast(drag.border) }, "");
-            } else try r.configure(m.w, id);
+            } else if (!unchanged) try r.configure(m.w, id);
             try m.focus(id, true);
+            if (same_size) try m.sendConfig(id, r, drag.border);
         }
+    }
+    fn startDrag(m: *Manager, drag: Drag, c: *const Client) !void {
+        m.drag = drag;
+        // A client's CWBorderWidth request adds a one-pixel parent
+        // border. C calculates pulls and outlines from inside it.
+        m.drag.?.original.?.x -= c.client_offset;
+        m.drag.?.original.?.y -= c.client_offset;
+        m.drag.?.hints = c.hints;
+        try m.drag.?.motion(m.w, drag.from);
+        m.target = c.id;
     }
     fn press(m: *Manager, button: u8, target: u32, child: u32, p: Point, modifiers: u16) !void {
         if (m.menu.n != 0 or m.chord_end != null) return;
@@ -351,10 +380,7 @@ const Manager = struct {
             switch (action) {
                 .move => {
                     try m.w.request(30, 0, &.{ m.w.id + 14, 0, 0x200c }, "");
-                    m.drag = Drag.begin(button, p, try m.q.dimensions(id));
-                    m.drag.?.hints = m.clients.items[i].hints;
-                    try m.drag.?.motion(m.w, p);
-                    m.target = id;
+                    try m.startDrag(Drag.begin(button, p, try m.q.dimensions(id)), &m.clients.items[i]);
                 },
                 .reshape, .hide, .delete => m.target = id,
                 else => try m.cancel(),
@@ -369,10 +395,7 @@ const Manager = struct {
             const drag = Drag.begin(button, p, g);
             if (drag.onBorder(target != m.focused)) {
                 if (button > 3) return m.w.request(35, 0, &.{0}, "");
-                m.drag = drag;
-                m.drag.?.hints = m.clients.items[i].hints;
-                try m.drag.?.motion(m.w, p);
-                m.target = target;
+                try m.startDrag(drag, &m.clients.items[i]);
                 m.pending = if (button == 3) .move else .reshape;
                 // Replace the synchronous passive client grab with an
                 // asynchronous root grab for the whole gesture. Motion must
