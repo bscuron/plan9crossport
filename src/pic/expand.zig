@@ -97,9 +97,35 @@ pub const Expansion = struct {
     text: Str = "",
     body: Str = "",
     args: []const Str = &.{},
+    // An argument can be consumed as part of another invocation before
+    // the scanner sees any bytes of that invocation's replacement.
+    inputs: []const Expansion = &.{},
+    following: Str = "",
+    count: usize = 1,
+    end: usize = 0,
 };
 pub const Events = std.ArrayList(Expansion);
-fn substitute(a: Alloc, text: Str, args: []const Str, events: ?*Events, base: usize) !Str {
+// Transfer argument pushes and pops through unchanged stretches of
+// input. Calls consume their own slice, then subsequent offsets shift
+// by the difference between the invocation and replacement lengths.
+const Pending = struct {
+    rest: []Expansion,
+    fn take(p: *Pending, until: usize) []Expansion {
+        var n: usize = 0;
+        while (n < p.rest.len and p.rest[n].offset < until) n += 1;
+        const result = p.rest[0..n];
+        p.rest = p.rest[n..];
+        return result;
+    }
+    fn emit(p: *Pending, a: Alloc, out: *Events, until: usize, at_output: usize) !void {
+        for (p.take(until)) |event| {
+            var copy = event;
+            copy.offset = at_output -| (until - event.offset);
+            try out.append(a, copy);
+        }
+    }
+};
+fn substitute(a: Alloc, text: Str, args: []const Str, events: ?*Events) !Str {
     var sub: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
@@ -112,7 +138,7 @@ fn substitute(a: Alloc, text: Str, args: []const Str, events: ?*Events, base: us
         const index = try std.fmt.parseInt(usize, text[start .. i + 1], 10);
         if (index > 0 and index <= args.len) {
             const arg = args[index - 1];
-            const offset = base + sub.items.len;
+            const offset = sub.items.len;
             if (events) |e| {
                 try e.append(a, .{ .offset = offset, .kind = .argument, .text = arg });
                 try e.append(a, .{ .offset = offset + (arg.len -| 1), .kind = .end_string });
@@ -147,9 +173,10 @@ pub const Definitions = struct {
     source: ?struct { out: *std.Io.Writer, file: Str, line: usize } = null,
     pub fn expand(self: *Definitions, io: std.Io, a: Alloc, input: Str, depth: usize) anyerror!Str {
         const origin: ?mapping.Origin = if (self.source) |src| .{ .file = src.file, .first = src.line, .input = input } else null;
-        return self.expandAt(io, a, input, depth, 0, origin);
+        return self.expandAt(io, a, input, depth, 0, origin, &.{});
     }
-    fn expandAt(self: *Definitions, io: std.Io, a: Alloc, input: Str, depth: usize, base: usize, origin: ?mapping.Origin) anyerror!Str {
+    fn expandAt(self: *Definitions, io: std.Io, a: Alloc, input: Str, depth: usize, base: usize, origin: ?mapping.Origin, inputs: []Expansion) anyerror!Str {
+        var pending = Pending{ .rest = inputs };
         if (depth >= 40) return error.RecursionLimit;
         var l = Lexer{ .rest = input };
         const history = if (self.trace) |trace| trace.history else null;
@@ -249,9 +276,9 @@ pub const Definitions = struct {
                         const n = try thruFields(a, line, &args);
                         if (n == 0) continue;
                         if (until) |stop| if (std.mem.eql(u8, args[0], stop)) break;
-                        const sub = try substitute(a, text, args[0..n], null, 0);
+                        const sub = try substitute(a, text, args[0..n], null);
                         const row = if (self.trace) |trace| if (child) |loc| try trace.replace(a, base + result.items.len, loc, loc.input.len -| after) else null else null;
-                        try result.appendSlice(a, try self.expandAt(io, a, sub, depth + 1, base + result.items.len, child));
+                        try result.appendSlice(a, try self.expandAt(io, a, sub, depth + 1, base + result.items.len, child, &.{}));
                         if (row) |event| self.trace.?.changes.items[event].replacement_end = base + result.items.len;
                         if (!std.mem.endsWith(u8, sub, "\n")) try result.append(a, '\n');
                         if (result.items.len > 64 * 1024 * 1024) return error.ExpansionLimit;
@@ -262,7 +289,7 @@ pub const Definitions = struct {
                     if (self.trace) |trace| if (origin) |loc| try trace.record(a, base + result.items.len, loc, input.len - data.len, null);
                 } else if (data.len != 0) {
                     // Whole-file expansion keeps multiline definitions together.
-                    try result.appendSlice(a, try self.expandAt(io, a, data, depth + 1, start, child));
+                    try result.appendSlice(a, try self.expandAt(io, a, data, depth + 1, start, child, &.{}));
                     if (!std.mem.endsWith(u8, data, "\n")) try result.append(a, '\n');
                 }
                 if (file != null) {
@@ -278,17 +305,36 @@ pub const Definitions = struct {
                 var args: [32]Str = undefined;
                 const n = try arguments(&l, &args, self.grap);
                 const here = base + result.items.len;
+                var call: usize = 0;
+                var local: Events = .empty;
+                var following = l.rest;
                 if (self.events) |e| {
-                    const after_name = ws + word.len;
+                    const first = input.len - before.len + ws;
+                    const last = input.len - l.rest.len;
+                    try pending.emit(a, e, first, here);
+                    // Bare identifiers look one character ahead, which
+                    // may return to the calling source.
+                    const raw = pending.take(last + @intFromBool(n == 0));
+                    for (raw) |*r| {
+                        r.offset -= first;
+                        if (r.kind == .resume_char or r.kind == .end_macro) following = r.text;
+                    }
+                    call = e.items.len;
                     try e.append(a, .{
                         .offset = here,
                         .kind = .call,
-                        .text = before[ws..@min(after_name + 1, before.len)],
+                        .text = input[first..last],
                         .body = text,
                         .args = try a.dupe(Str, args[0..n]),
+                        .inputs = raw,
+                        .following = following,
                     });
                 }
-                const sub = try substitute(a, text, args[0..n], self.events, here);
+                const sub = try substitute(a, text, args[0..n], if (self.events != null) &local else null);
+                if (self.events != null) {
+                    if (n == 0) try local.append(a, .{ .offset = sub.len -| 1, .kind = .end_string });
+                    try local.append(a, .{ .offset = sub.len, .kind = if (n == 0) .resume_char else .end_macro, .text = following });
+                }
                 if (history) |h| {
                     h.add(input[recorded .. input.len - l.rest.len]);
                     recorded = input.len - l.rest.len;
@@ -301,11 +347,11 @@ pub const Definitions = struct {
                         if (loc.input.ptr == input.ptr) event = try trace.replace(a, here, loc, offset);
                     }
                 }
-                try result.appendSlice(a, try self.expandAt(io, a, sub, depth + 1, here, origin));
+                try result.appendSlice(a, try self.expandAt(io, a, sub, depth + 1, here, origin, local.items));
                 if (self.events) |e| {
                     const end = base + result.items.len;
-                    if (n == 0) try e.append(a, .{ .offset = @max(here, end -| 1), .kind = .end_string });
-                    try e.append(a, .{ .offset = end, .kind = if (n == 0) .resume_char else .end_macro, .text = l.rest });
+                    e.items[call].count = e.items.len - call;
+                    e.items[call].end = end;
                 }
                 if (event) |index| self.trace.?.changes.items[index].replacement_end = base + result.items.len;
             } else try result.appendSlice(a, word);
@@ -314,6 +360,7 @@ pub const Definitions = struct {
         if (history) |h| {
             if (self.trace.?.failure == null) h.add(input[recorded..]);
         }
+        if (self.events) |e| try pending.emit(a, e, input.len + 1, base + result.items.len + 1);
         return result.items;
     }
 };
