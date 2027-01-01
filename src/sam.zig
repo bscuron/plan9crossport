@@ -714,6 +714,8 @@ const Editor = struct {
                 for (0..other.acme_views) |_| try e.out.print("warning: duplicate file name \"{s}\"\n", .{name});
             };
             if (!std.mem.eql(u8, e.name, name)) {
+                // A pending operation still refers to the earlier tag.
+                if (e.nested.?.op != 0) return error.MixedCommands;
                 e.name = name;
                 e.acme_renamed = true;
                 e.modified = true;
@@ -766,6 +768,9 @@ const Editor = struct {
         if (!conditional and cmd != '=' and cmd != 'k' and cmd != 'w' and cmd != '>' and cmd != '!' and cmd != 'm' and cmd != 't') e.dot = d;
         if ((depth > 0 or group.file_loop) and std.mem.findScalar(u8, "<>|erw", cmd) != null) {
             if (e.nested) |plan| {
+                // cmdname marks the file immediately, so w_cmd refuses
+                // even an explicit destination after a rename.
+                if (e.acme_renamed and cmd == 'w') return e.acmeError("can't write file with pending modifications", .{});
                 const where = if (cmd == 'e' or (cmd == 'w' and addr == null)) span(0, e.text.len) else d;
                 // Move earlier literal changes into the deferred stream
                 // only when this group actually needs file or shell I/O.
@@ -1604,7 +1609,10 @@ pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script:
             return output.writer.writeAll(menu.acme_error.?);
         };
         for (files) |file| if (file.nested.op != 0) {
-            for (files, editors) |f, *e| if (e.acme_renamed or e.changes.items.len != 0 or e.revision != 0 or !std.mem.eql(u8, f.text, e.text)) return error.MixedCommands;
+            for (files, editors) |f, *e| {
+                if (e.acme_renamed and (f.nested.op != 'r' or f.nested.ranges.items.len != 1)) return error.MixedCommands;
+                if (e.changes.items.len != 0 or e.revision != 0 or !std.mem.eql(u8, f.text, e.text)) return error.MixedCommands;
+            }
             if (reader.bufferedLen() != 0) return error.MixedCommands;
             break;
         };
