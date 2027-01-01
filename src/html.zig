@@ -1278,3 +1278,28 @@ test "libhtml script data omits NUL and a final solitary angle bracket" {
     try t.expectEqualStrings("z", scan.next().?.text);
     try t.expect(scan.next() == null);
 }
+
+test "libhtml layout tags and per-item form control data match html.h" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "a<hr><img src=x><form><input name=q><input type=image src=x></form>" ++
+        "<table><tr><td>a</table><img src=y align=left><table align=right><tr><td>cell</table>&nbsp;", "", .utf8);
+    defer doc.deinit();
+    var current = doc.items;
+    var control: u8 = 0;
+    for ([_]u8{ 0, 1, 2, 3, 3, 4, 5, 5, 6 }) |expected| {
+        const item = current.?;
+        try t.expectEqual(expected, @backingInt(item.tag()));
+        if (item.tag() == .formfield) {
+            const field = item.data.formfield;
+            try t.expect(item.form_aux == null);
+            item.form_aux = &control;
+            try t.expectEqual(-1, field.ctlid);
+            if (field.image) |img| try t.expect(img.aux == null);
+        }
+        if (item.floating) |wrapper| {
+            try t.expectEqual(if (wrapper.side == .left) items.Item.Tag.image else .table, wrapper.item.tag());
+        }
+        current = item.next;
+    }
+    try t.expect(current == null);
+}

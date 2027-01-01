@@ -27,6 +27,7 @@ pub const Tablecol = struct {
 };
 
 pub const Tablerow = struct {
+    next: ?*Tablerow = null,
     cells: ?*Tablecell = null,
     alignment: Alignment = .{},
     background: Background,
@@ -77,6 +78,8 @@ pub const Table = struct {
     caption: ?*h.Item = null,
     caption_place: h.Align = .bottom,
     caption_lay: ?*Lay = null,
+    // newtable clears this immediately after assigning the opening token.
+    tabletok: ?*const @import("html.zig").Item = null,
     caph: usize = 0,
     availw: usize = 0,
     totw: usize = 0,
@@ -86,6 +89,17 @@ pub const Table = struct {
     pub fn finish(table: *Table, a: std.mem.Allocator, rows: []Tablerow) !void {
         table.rows = rows;
         table.nrow = rows.len;
+        // finish_table copies the parsing list into an array before
+        // reversing each cell list. The copied next pointers still refer
+        // to the earlier parsing records, whose heads are the last cells.
+        if (rows.len > 1) {
+            const previous = try a.dupe(Tablerow, rows[0 .. rows.len - 1]);
+            for (previous, rows[1..], 0..) |*record, *row, i| {
+                record.flags = 0;
+                record.next = if (i == 0) null else &previous[i - 1];
+                row.next = record;
+            }
+        }
         // Rows and global cell lists were built by prepending. Restore both
         // orders before exposing the document. Only the last cell of the
         // final row gets build.c's explicit rowspan adjustment.
@@ -367,4 +381,32 @@ test "libhtml a body color change in a cell preserves the outer foreground" {
     try t.expectEqual(0x8000, first.content.?.next.?.data.text.fg);
     try t.expectEqual(0xff0000, first.next.?.content.?.data.text.fg);
     try t.expectEqual(0xff0000, doc.items.?.next.?.data.text.fg);
+}
+
+test "libhtml finished table rows keep the original parsing links" {
+    var doc = try h.parsehtml(t.allocator, "<table><tr><td>a<td>b<tr><td>c<td>d</tr><tr><td>e<td>f</table>", "", .utf8);
+    defer doc.deinit();
+    const table = doc.tables.?;
+    try t.expect(table.tabletok == null);
+    const rows = table.rows;
+    try t.expectEqual(3, rows.len);
+    try t.expect(rows[0].next == null);
+    for (rows, 0..) |row, i| try t.expectEqual(2 * i + 1, row.cells.?.cellid);
+    const previous = rows[2].next.?;
+    try t.expectEqual(0, previous.flags);
+    try t.expectEqual(4, previous.cells.?.cellid);
+    try t.expect(previous.cells == rows[1].cells.?.nextinrow);
+    try t.expect(previous.next == rows[1].next);
+    try t.expectEqual(2, previous.next.?.cells.?.cellid);
+    try t.expect(previous.next.?.next == null);
+}
+
+test "libhtml an empty row cannot reopen the preceding row" {
+    var doc = try h.parsehtml(t.allocator, "<table><tr><td>a<tr></tr><td>b</table>", "", .utf8);
+    defer doc.deinit();
+    const table = doc.tables.?;
+    try t.expectEqual(2, table.nrow);
+    try t.expectEqual(1, table.ncol);
+    try t.expectEqual(1, table.grid[0][0].?.cellid);
+    try t.expectEqual(2, table.grid[1][0].?.cellid);
 }
