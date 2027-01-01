@@ -195,6 +195,35 @@ const Parser = struct {
         return .{ .lo = lo, .hi = hi };
     }
 
+    // rclass splits off partial 4096-rune pages, then compares each
+    // UTF-8 byte independently. Across four-byte lead bytes this repeats
+    // the same second-byte range for every lead, even when it is empty.
+    fn grepPages(p: *Parser, start: usize) !void {
+        const ranges = &p.re.ranges;
+        const page = 0x1000;
+        const lead = 0x40000;
+        var index = ranges.items.len;
+        while (index > start) {
+            index -= 1;
+            const r = ranges.items[index];
+            if (r.hi < lead or r.lo == r.hi) continue;
+            const low = std.mem.alignForward(u21, r.lo, page);
+            const end = std.mem.alignBackward(u21, r.hi + 1, page);
+            if (low >= end or low / lead == (end - 1) / lead) continue;
+
+            _ = ranges.swapRemove(index);
+            if (low > r.lo) try ranges.append(p.re.alloc, .{ .lo = r.lo, .hi = low - 1 });
+            if (end <= r.hi) try ranges.append(p.re.alloc, .{ .lo = end, .hi = r.hi });
+            const first = low % lead;
+            const last = (end - 1) % lead;
+            if (first > last) continue;
+            var base = low - first;
+            while (base < end) : (base += lead) {
+                try ranges.append(p.re.alloc, .{ .lo = base + first, .hi = base + last });
+            }
+        }
+    }
+
     fn rangeLess(_: void, a: Range, b: Range) bool {
         return a.lo < b.lo or (a.lo == b.lo and a.hi < b.hi);
     }
@@ -221,6 +250,7 @@ const Parser = struct {
             low = next;
         }
         if (negated) try ranges.append(p.re.alloc, try grepRange(low, 0xffff));
+        try p.grepPages(start);
         return .{ .class = .{ .start = start, .end = ranges.items.len, .negated = false } };
     }
 
@@ -989,6 +1019,17 @@ test "grep distinguishes a malformed byte from a replacement rune" {
     try t.expect(try m.matches("\xff"));
     try t.expect(!try m.matches("\xfe"));
     try t.expect(!try m.matches("�"));
+}
+
+test "grep compares supplementary class endpoints byte by byte" {
+    const t = std.testing;
+    var m = try Matcher.init(t.allocator, "^[\u{10000}-\u{50fff}]+$", .{ .grep = true });
+    defer m.deinit();
+    try t.expect(try m.matches("\u{10000}\u{50fff}"));
+    try t.expect(!try m.matches("\u{20000}"));
+    var empty = try Matcher.init(t.allocator, "[\u{30000}-\u{40fff}]", .{ .grep = true });
+    defer empty.deinit();
+    try t.expect(!try empty.matches("\u{30000}\u{40fff}\xff"));
 }
 
 test "grep repeats literal bytes and whole classes" {
