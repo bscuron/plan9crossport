@@ -23,7 +23,7 @@ const Address = union(enum) {
             .none => true,
             .last => e.input.last,
             .line => |n| e.input.number == n,
-            .expression => |re| try re.find(e.pattern.items, 0) != null,
+            .expression => |re| try re.find(e.pattern.bytes.items, 0) != null,
         };
     }
 };
@@ -449,24 +449,61 @@ fn list(w: *Io.Writer, text: Str) !void {
     try w.writeByte('\n');
 }
 
-fn replace(a: Allocator, buf: *Bytes, text: Str, append: bool) !void {
-    if (append) try buf.append(a, '\n') else buf.clearRetainingCapacity();
-    try buf.appendSlice(a, text);
-}
+// G and H check the limit after copying each nonzero rune. At the
+// boundary spend/hspend points at the final rune, not past it. Commands
+// scanning to NUL still see that rune, but putline and the next append
+// use the shorter length. Keep the whole rune even when y changes its
+// byte width, without relying on storage beyond the reference buffers.
+const Space = struct {
+    bytes: Bytes = .empty,
+    clipped: bool = false,
+
+    fn written(space: Space) Str {
+        const text = space.bytes.items;
+        if (!space.clipped) return text;
+        var end = text.len - 1;
+        while (end > 0 and text[end] & 0xc0 == 0x80) end -= 1;
+        return text[0..end];
+    }
+
+    fn reset(space: *Space, append: bool, a: Allocator) !void {
+        space.bytes.items.len = if (append) space.written().len else 0;
+        space.clipped = false;
+        if (append) try space.bytes.append(a, '\n');
+    }
+
+    fn copy(space: *Space, a: Allocator, text: Str, append: bool) !void {
+        try space.reset(append, a);
+        var end = text.len;
+        if (append) {
+            var left = @as(usize, line_size) -| runeCount(space.bytes.items);
+            end = 0;
+            while (utf.decode(text[end..])) |r| {
+                end += r.width;
+                if (left <= 1) {
+                    space.clipped = true;
+                    break;
+                }
+                left -= 1;
+            }
+        }
+        try space.bytes.appendSlice(a, text[0..end]);
+    }
+};
 
 const Editor = struct {
     p: *Program,
     input: Input,
     w: *Io.Writer,
-    pattern: Bytes = .empty,
-    hold: Bytes = .empty,
+    pattern: Space = .{},
+    hold: Space = .{},
     queue: std.ArrayList(*Command) = .empty,
     replaced: bool = false,
 
     fn read(e: *Editor, append: bool) !bool {
         e.replaced = false;
-        if (append) try e.pattern.append(e.p.gpa, '\n') else e.pattern.clearRetainingCapacity();
-        return e.input.next(e.p.gpa, &e.pattern);
+        try e.pattern.reset(append, e.p.gpa);
+        return e.input.next(e.p.gpa, &e.pattern.bytes);
     }
 
     fn line(e: *Editor, s: Str) !void {
@@ -496,7 +533,7 @@ const Editor = struct {
         defer result.deinit();
         var at: usize = 0;
         var start: usize = 0;
-        const text = e.pattern.items;
+        const text = e.pattern.bytes.items;
         var remaining: ?usize = null;
         var written: usize = 0;
         var at_bol = true;
@@ -547,7 +584,7 @@ const Editor = struct {
         }
         if (remaining != null) {
             try result.writer.writeAll(text[at..]);
-            try replace(a, &e.pattern, result.written(), false);
+            try e.pattern.copy(a, result.written(), false);
             e.replaced = true;
         }
         return remaining != null;
@@ -556,8 +593,8 @@ const Editor = struct {
     fn execute(e: *Editor) !void {
         const a = e.p.gpa;
         defer e.input.close();
-        defer e.pattern.deinit(a);
-        defer e.hold.deinit(a);
+        defer e.pattern.bytes.deinit(a);
+        defer e.hold.bytes.deinit(a);
         defer e.queue.deinit(a);
         while (try e.read(false)) {
             var pc: usize = 0;
@@ -570,7 +607,7 @@ const Editor = struct {
                     if (c.op == '{') pc = c.target;
                     continue;
                 }
-                const text = e.pattern.items;
+                const text = e.pattern.bytes.items;
                 switch (c.op) {
                     '{' => {},
                     '=' => try e.w.print("{d}\n", .{e.input.number}),
@@ -594,7 +631,8 @@ const Editor = struct {
                         if (c.op == 'D') {
                             if (std.mem.findScalar(u8, text, '\n')) |n| {
                                 @memmove(text[0 .. text.len - n - 1], text[n + 1 ..]);
-                                e.pattern.items.len -= n + 1;
+                                e.pattern.bytes.items.len -= n + 1;
+                                e.pattern.clipped = false;
                                 pc = 0;
                                 continue;
                             }
@@ -602,11 +640,15 @@ const Editor = struct {
                         deleted = true;
                         break;
                     },
-                    'h', 'H' => try replace(a, &e.hold, text, c.op == 'H'),
-                    'g', 'G' => try replace(a, &e.pattern, e.hold.items, c.op == 'G'),
-                    'x' => std.mem.swap(Bytes, &e.pattern, &e.hold),
+                    'h', 'H' => try e.hold.copy(a, text, c.op == 'H'),
+                    'g', 'G' => try e.pattern.copy(a, e.hold.bytes.items, c.op == 'G'),
+                    'x' => {
+                        std.mem.swap(Space, &e.pattern, &e.hold);
+                        e.pattern.clipped = false;
+                        e.hold.clipped = false;
+                    },
                     'i' => try e.line(c.value),
-                    'p' => try e.line(text),
+                    'p' => try e.line(e.pattern.written()),
                     'P' => try e.line(std.mem.sliceTo(text, '\n')),
                     'q' => {
                         stop = true;
@@ -614,19 +656,19 @@ const Editor = struct {
                     },
                     'l' => try list(e.w, text),
                     'N', 'n' => {
-                        if (c.op == 'n' and !e.p.quiet) try e.line(text);
+                        if (c.op == 'n' and !e.p.quiet) try e.line(e.pattern.written());
                         try e.drain();
                         if (!try e.read(c.op == 'N')) return;
                     },
                     's', 'w' => {
                         if (c.op == 's' and !try e.substitute(c)) continue;
-                        if (c.print != 0) try e.line(if (c.print == 'P') std.mem.sliceTo(e.pattern.items, '\n') else e.pattern.items);
+                        if (c.print != 0) try e.line(if (c.print == 'P') std.mem.sliceTo(e.pattern.bytes.items, '\n') else e.pattern.bytes.items);
                         // The P flag jumps to the first-line print command,
                         // bypassing the optional write that follows p.
                         if (c.print == 'P') continue;
-                        if (c.write_stdout) try e.line(e.pattern.items);
+                        if (c.write_stdout) try e.line(e.pattern.written());
                         if (c.file) |f| {
-                            try f.interface.writeAll(e.pattern.items);
+                            try f.interface.writeAll(e.pattern.written());
                             try f.interface.writeByte('\n');
                             if (e.p.flush) try f.interface.flush();
                         }
@@ -639,12 +681,13 @@ const Editor = struct {
                             try utf.write(&out.writer, c.map.get(r.value) orelse r.value);
                             rest = rest[r.width..];
                         }
-                        try replace(a, &e.pattern, out.written(), false);
+                        e.pattern.bytes.clearRetainingCapacity();
+                        try e.pattern.bytes.appendSlice(a, out.written());
                     },
                     else => unreachable,
                 }
             }
-            if (!deleted and !e.p.quiet) try e.line(e.pattern.items);
+            if (!deleted and !e.p.quiet) try e.line(e.pattern.written());
             try e.drain();
             if (stop) return;
         }
@@ -715,8 +758,8 @@ test "sed ranges, branches, backreferences and transliteration" {
     var buf: [128]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
     var e = Editor{ .p = &p, .input = .{ .io = p.io, .files = &.{}, .stdin = false }, .w = &w };
-    defer e.pattern.deinit(a);
-    try e.pattern.appendSlice(a, "aab ab");
+    defer e.pattern.bytes.deinit(a);
+    try e.pattern.bytes.appendSlice(a, "aab ab");
     try std.testing.expect(try e.substitute(&p.code.items[1]));
-    try std.testing.expectEqualStrings("b-aa b-a", e.pattern.items);
+    try std.testing.expectEqualStrings("b-aa b-a", e.pattern.bytes.items);
 }

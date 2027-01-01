@@ -132,3 +132,16 @@ with tempfile.TemporaryDirectory() as tmp:
         check("/[" + pattern_text + "]/p")
     for flags in ("p", "P", "pP"):
         check("-n", "N;s/a/A/" + flags + "w out", existing=b"old")
+
+    # G and H count runes, including the separating newline. At the
+    # boundary putline omits the last copied rune, while a copy sees it.
+    for unit in ("a", "λ", "🐈"):
+        for n in (4095, 4096):
+            data = (unit * n + "\n").encode()
+            for script in ("h;G", "h;G;h;g", "h;G;G", "H;H;g", "h;G;p"):
+                check(script, data=data)
+            check("h;G;w out", data=data, existing=b"")
+        for n in (8190, 8191, 8192):
+            check("H;g", data=(unit * n + "\n").encode())
+    check("h;G;y/a/λ/", data=b"a" * 4096 + b"\n")
+    check("1h;2G", data=("λ" * 98 + "\n" + "a" * 8100 + "\n").encode())
