@@ -103,9 +103,13 @@ const Function = struct {
 };
 
 const Parser = struct {
+    const stack_limit = 150;
     lexer: Lexer,
     token: Token,
-    depth: usize = 0,
+    // yaccpars starts with the initial state and the reduced list.
+    // Each recursive parse retains the grammar symbols to its left:
+    // one for a unary operator, two for "expr op", etc.
+    depth: usize = 2,
 
     machine: *Machine,
     defining: ?Str = null,
@@ -177,21 +181,23 @@ const Parser = struct {
         if (sym == .read) {
             try args.append(a, try p.node(.{ .kind = .variable, .name = try p.ident() }));
         } else if (sym == .intrinsic) {
-            try args.append(a, try p.expression(1));
+            try args.append(a, try p.expression(2, 1));
         } else if (!eq(p.token.text, ")")) {
             while (true) {
-                try args.append(a, try p.expression(1));
+                try args.append(a, try p.expression(if (args.items.len == 0) 3 else 5, 1));
                 if (!try p.accept(",")) break;
             }
         }
+        const call_slots: usize = if (sym == .read or sym == .intrinsic) 4 else 5;
+        if (p.depth + call_slots > stack_limit) return error.ParserStack;
         try p.expect(")");
         return p.node(.{ .kind = .call, .name = name, .children = args.items });
     }
 
-    fn expression(p: *Parser, min: u8) anyerror!*Node {
-        if (p.depth >= 128) return error.Nesting;
-        p.depth += 1;
-        defer p.depth -= 1;
+    fn expression(p: *Parser, pending: usize, min: u8) anyerror!*Node {
+        if (p.depth + pending >= stack_limit) return error.ParserStack;
+        p.depth += pending;
+        defer p.depth -= pending;
         const token = p.token;
         var lhs: *Node = undefined;
         switch (token.kind) {
@@ -211,13 +217,15 @@ const Parser = struct {
                 if (token.text.len == 0 or std.mem.findScalar(u8, "(!+-", token.text[0]) == null) return error.Syntax;
                 _ = try p.take();
                 if (eq(token.text, "(")) {
-                    lhs = try p.node(.{ .kind = .group, .children = &.{try p.expression(1)} });
+                    lhs = try p.node(.{ .kind = .group, .children = &.{try p.expression(1, 1)} });
+                    // The closing token shifts before (expr) reduces.
+                    if (p.depth + 3 > stack_limit) return error.ParserStack;
                     try p.expect(")");
                 } else if (eq(token.text, "++") or eq(token.text, "--")) {
                     const variable = try p.node(.{ .kind = .variable, .name = try p.ident() });
                     lhs = try p.node(.{ .kind = .unary, .name = token.text, .children = &.{variable} });
                 } else if (eq(token.text, "-") or eq(token.text, "!")) {
-                    lhs = try p.node(.{ .kind = .unary, .name = token.text, .children = &.{try p.expression(7)} });
+                    lhs = try p.node(.{ .kind = .unary, .name = token.text, .children = &.{try p.expression(1, 7)} });
                 } else return error.Syntax;
             },
             else => return error.Syntax,
@@ -228,59 +236,59 @@ const Parser = struct {
             if (level < min) break;
             _ = try p.take();
             if (level == 1 and lhs.kind != .variable) return error.Syntax;
-            const rhs = try p.expression(if (level == 1 or level == 8) level else level + 1);
+            const rhs = try p.expression(2, if (level == 1 or level == 8) level else level + 1);
             lhs = try p.node(.{ .kind = if (level == 1) .assignment else .binary, .name = op, .children = &.{ lhs, rhs } });
         }
         return lhs;
     }
 
-    fn statement(p: *Parser) anyerror!*Node {
-        if (p.depth >= 128) return error.Nesting;
-        p.depth += 1;
-        defer p.depth -= 1;
+    fn statement(p: *Parser, pending: usize) anyerror!*Node {
+        if (p.depth + pending >= stack_limit) return error.ParserStack;
+        p.depth += pending;
+        defer p.depth -= pending;
         var children: std.ArrayList(*Node) = .empty;
         const a = p.lexer.arena;
         if (try p.accept("{")) {
             while (!try p.accept("}")) {
                 if (try p.accept("\n")) continue;
-                try children.append(a, try p.statement());
+                try children.append(a, try p.statement(2));
             }
             return p.node(.{ .kind = .block, .children = children.items });
         }
         if (try p.accept("print")) {
             while (true) {
-                const item = if (p.token.kind == .string) try p.node(.{ .kind = .string, .name = (try p.take()).text }) else try p.expression(1);
+                const item = if (p.token.kind == .string) try p.node(.{ .kind = .string, .name = (try p.take()).text }) else try p.expression(if (children.items.len == 0) 1 else 3, 1);
                 try children.append(a, item);
                 if (!try p.accept(",")) break;
             }
             return p.node(.{ .kind = .print, .children = children.items });
         }
         if (try p.accept("return")) {
-            if (p.token.kind != .end and !eq(p.token.text, "\n") and !eq(p.token.text, "}") and !eq(p.token.text, "else")) try children.append(a, try p.expression(1));
+            if (p.token.kind != .end and !eq(p.token.text, "\n") and !eq(p.token.text, "}") and !eq(p.token.text, "else")) try children.append(a, try p.expression(1, 1));
             if (p.defining == null) return error.ReturnOutside;
             return p.node(.{ .kind = .ret, .children = children.items });
         }
         if (try p.accept("for")) {
             try p.expect("(");
-            const start = try p.expression(1);
+            const start = try p.expression(2, 1);
             try p.expect(";");
-            const condition = try p.expression(1);
+            const condition = try p.expression(4, 1);
             try p.expect(";");
-            const update = try p.expression(1);
+            const update = try p.expression(6, 1);
             try p.expect(")");
-            return p.node(.{ .kind = .for_loop, .children = &.{ start, condition, update, try p.statement() } });
+            return p.node(.{ .kind = .for_loop, .children = &.{ start, condition, update, try p.statement(8) } });
         }
         const conditional = try p.accept("if");
         if (conditional or try p.accept("while")) {
             try p.expect("(");
-            try children.append(a, try p.expression(1));
+            try children.append(a, try p.expression(2, 1));
             try p.expect(")");
-            try children.append(a, try p.statement());
-            if (conditional and try p.accept("else")) try children.append(a, try p.statement());
+            try children.append(a, try p.statement(4));
+            if (conditional and try p.accept("else")) try children.append(a, try p.statement(7));
             return p.node(.{ .kind = if (conditional) .conditional else .loop, .children = children.items });
         }
         if (p.symbol() == .procedure) return p.call(.procedure);
-        return p.expression(1);
+        return p.expression(0, 1);
     }
 
     fn definition(p: *Parser, procedure: bool) !Function {
@@ -291,6 +299,8 @@ const Parser = struct {
         try p.expect("(");
         if (!try p.accept(")")) {
             while (true) {
+                // formals is right-recursive, retaining each "VAR ,".
+                if (p.depth + 4 + 2 * params.items.len + 1 > stack_limit) return error.ParserStack;
                 const param = try p.ident();
                 if (try seen.fetchPut(p.machine.gpa, param, params.items.len)) |previous| {
                     try shadowed.append(p.lexer.arena, previous.value);
@@ -300,7 +310,7 @@ const Parser = struct {
             }
             try p.expect(")");
         }
-        const body = try p.statement();
+        const body = try p.statement(6);
         if (p.token.kind != .end) return error.Syntax;
         return .{ .procedure = procedure, .params = params.items, .shadowed = shadowed.items, .body = body };
     }
@@ -580,7 +590,7 @@ const Machine = struct {
                 try m.functions.put(m.storage, name, function);
                 return;
             }
-            const stmt = try parser.statement();
+            const stmt = try parser.statement(0);
             if (parser.token.kind != .end) return error.Syntax;
             break :blk stmt;
         };
@@ -601,6 +611,7 @@ const Machine = struct {
         switch (err) {
             error.Undefined => std.debug.print("undefined variable {s}", .{m.context}),
             error.DivZero => std.debug.print("division by zero", .{}),
+            error.ParserStack => std.debug.print("yacc stack overflow", .{}),
             error.Nesting => std.debug.print("stack too deep", .{}),
             error.IntDomain => std.debug.print("argument out of domain", .{}),
             error.Domain => std.debug.print("{s} argument out of domain", .{m.context}),
