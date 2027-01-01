@@ -120,6 +120,30 @@ check(".ti\nx\n.in 2 3 4\n.ll 3 4\ny")
 check(".pl 2\n.pn 1\n.rt 0\n.bp\nx\n.bp\ny")
 check("a\\ b\n.ce 2\n\ncentered\nnext")
 
+# Font names, point sizes and their registers are read in input order.
+check(r"x\f[BI]one\f(CWtwo\fPthree\f0four")
+check(r"x\fπy\f(XXz\fP.")
+check(".ft B\na\n.ft I\nb\n.ft\nc")
+check(".fp 6 ItalicMono\n.ft ItalicMono\nx\\f[ItalicMono]y")
+check(".fp 3 ZZ\nx\\f(ZZy\\fBz")
+check(".ft 11\nx\n.ft X\nq\n.fp 0 Z\n.fp 4\nw")
+check(".ss 1\n.cs 1\n.bd 1\nx\\C'abc'y")
+check(".ps 2\nx\n.ps +10\ny\n.ps\nz\n.ps 500\na")
+check(r"x\s+2y\s0z\s44y\s(44z")
+check(r"x\s+(12y\s-(10z\s0q")
+check(r"x\sxy\s(a7z\s+rx\s+(a5y")
+check(r"x\s2ay")
+check("x\\s1\ny")
+check("x\\s+\ny")
+check("x\\f\ny")
+check(r"\n(.f \fB\n(.f \fP\n(.f \fP\n(.f")
+check(r"\n[.s] \n[.f] \n[.f0] \n[.s0]")
+check(r"\s+2\n(.s \fB\n[.f] \s0\n[.s0] \f0\n[.f0]")
+
+check(r"x\fBq\f\n(.fy")
+check(r"x\s12q\s\n(.sy")
+check(r"x\s(44q\s\n(.sy")
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     src = root / "doc"
