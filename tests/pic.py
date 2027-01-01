@@ -7,6 +7,44 @@ import tempfile
 reference = Path(os.environ["PLAN9"]).resolve() / "bin"
 nine = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute()
 documents = [
+    # The generators remember sizes and displacements even across .PS
+    # boundaries. The three stroke kinds share the last segment only.
+    """.PS
+line right 1 then up .75
+arrow same
+print Here
+.PE
+.PS
+line same
+print Here
+.PE
+""",
+    """.PS
+spline right 1 then up .75
+line same
+print Here
+.PE
+""",
+    """.PS
+box wid 2 ht 1
+circle wid 1
+ellipse rad .75 ht .5
+.PE
+.PS
+box same
+circle same
+ellipse same
+print Here
+.PE
+""",
+    '.PS\nlinewid=2\nup\nline same\nprint Here\n.PE\n',
+    '.PS\nline right 1 then\nprint Here\n.PE\n',
+    '.PS\nmove same\nprint Here\n.PE\n',
+    '.PS\nmove right 2 then by 1,2\nmove same\nprint Here\n.PE\n',
+    '.PS\nmove up 1\nline right 1\n.PE\n.PS\nline same\nmove same\nprint Here\n.PE\n',
+    '.PS\nellipse diam 1.5 ht .5\nprint Here\n.PE\n',
+    '.PS\nboxwid=2\nbox same\nprint Here\n.PE\n',
+    '.PS\narc rad 1\narc same\nprint Here\n.PE\n',
     """.PS
 A: box wid 2 ht 1 at 4,5
 B: box at 2,1

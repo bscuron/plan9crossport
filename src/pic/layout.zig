@@ -241,7 +241,17 @@ fn asPlace(p: P) P {
 fn dist(d: P) f64 {
     return @sqrt(d.x * d.x + d.y * d.y);
 }
+// Pic's primitive generators keep independent static dimensions across
+// pictures. Line, arrow and spline share the last segment vector.
+pub const Previous = struct {
+    line: P = .{ .x = 0.5 },
+    move: P = .{},
+    box: P = .{ .x = 0.75, .y = 0.5 },
+    circle: P = .{ .x = 0.5, .y = 0.5 },
+    ellipse: P = .{ .x = 0.75, .y = 0.5 },
+};
 pub const Layout = struct {
+    previous: Previous = .{},
     out: ?*std.Io.Writer = null,
     source_trace: ?*@import("trace.zig").Trace = null,
     expanded: Str = "",
@@ -260,15 +270,6 @@ pub const Layout = struct {
     depth: usize = 0,
     fn get(self: *Layout, key: Str) f64 {
         return self.vars.get(key);
-    }
-    fn previous(self: *Layout, kind: Kind) ?Object {
-        var i = self.objects.items.len;
-        while (i > 0) {
-            i -= 1;
-            const o = self.objects.items[i];
-            if (o.kind == kind) return o;
-        }
-        return null;
     }
     fn ordinal(word: Str) ?usize {
         if (eq(word, "first")) return 1;
@@ -612,8 +613,12 @@ pub const Layout = struct {
             } else if (eq(w, "ht") or eq(w, "height") or eq(w, "wid") or eq(w, "width")) {
                 const num = try self.value(l, 1);
                 const size = if (linear or kind == .arc) &o.head_size else &o.size;
-                if (w[0] == 'h') size.y = num else size.x = num;
-            } else if (eq(w, "rad") or eq(w, "radius")) radius = try self.value(l, 1) else if (eq(w, "diam") or eq(w, "diameter")) radius = (try self.value(l, 1)) / 2 else if (eq(w, "at") or eq(w, "from")) {
+                if (w[0] == 'h') size.y = num else if (kind == .circle) radius = num / 2 else size.x = num;
+            } else if (eq(w, "rad") or eq(w, "radius") or eq(w, "diam") or eq(w, "diameter")) {
+                radius = try self.value(l, 1);
+                if (w[0] == 'd') radius /= 2;
+                if (kind == .ellipse) o.size.x = radius * 2;
+            } else if (eq(w, "at") or eq(w, "from")) {
                 const p = try self.position(l);
                 if (linear or eq(w, "from")) start = p else at = p;
             } else if (eq(w, "with")) {
@@ -626,13 +631,15 @@ pub const Layout = struct {
                     }
                 }
             } else if (eq(w, "same")) {
-                if (self.previous(kind)) |prev| {
-                    o.size = prev.size;
-                    radius = prev.size.x / 2;
-                    if (linear and prev.path.len > 1) {
-                        delta = prev.path[prev.path.len - 1].sub(prev.path[0]);
+                switch (kind) {
+                    .line, .arrow, .spline, .move => {
+                        delta = if (kind == .move) self.previous.move else self.previous.line;
                         has = true;
-                    }
+                    },
+                    .box => o.size = self.previous.box,
+                    .ellipse => o.size = self.previous.ellipse,
+                    .circle => radius = self.previous.circle.x / 2,
+                    else => {},
                 }
             } else if (eq(w, "dotted") or eq(w, "dashed") or eq(w, "dot") or eq(w, "dash")) {
                 o.dot = w[1] == 'o';
@@ -641,7 +648,7 @@ pub const Layout = struct {
                 // The pinned linegen reads chop amounts but leaves its chop counter zero.
                 _ = try self.optional(l, self.get("circlerad"));
             } else if (eq(w, "then") or eq(w, "by") or eq(w, "to")) {
-                if (has) {
+                if (has and kind != .move) {
                     try steps.append(self.a, delta);
                     delta = .{};
                     has = false;
@@ -665,11 +672,11 @@ pub const Layout = struct {
         o.labels = labels.items;
         if (linear) {
             if (kind == .arrow and o.heads == 0) o.heads = 2;
-            if (!has and steps.items.len == 0) {
+            if (!has) {
                 delta = self.dir.mul(self.get(if (kind == .move) if (self.dir.x != 0) "movewid" else "moveht" else if (self.dir.x != 0) "linewid" else "lineht"));
-                has = true;
             }
-            if (has) try steps.append(self.a, delta);
+            if (kind == .move) self.previous.move = delta else self.previous.line = delta;
+            try steps.append(self.a, delta);
             o.path = try self.a.alloc(P, steps.items.len + 1);
             o.path[0] = start;
             for (steps.items, 0..) |step, i| o.path[i + 1] = o.path[i].add(step);
@@ -704,6 +711,12 @@ pub const Layout = struct {
             self.pos = end;
         } else {
             if (kind == .circle) o.size = .{ .x = radius * 2, .y = radius * 2 };
+            switch (kind) {
+                .box => self.previous.box = o.size,
+                .circle => self.previous.circle = o.size,
+                .ellipse => self.previous.ellipse = o.size,
+                else => {},
+            }
             const half = P{ .x = o.size.x * self.dir.x / 2, .y = o.size.y * self.dir.y / 2 };
             o.center = at orelse self.pos.add(half);
             if (with.len != 0) o.center = o.center.add(o.center.sub(o.anchor(with)));
