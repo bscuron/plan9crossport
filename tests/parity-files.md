@@ -924,3 +924,20 @@ With the C fontsrv xattach and xwalk1 callbacks and no available fonts,
 walk .. twice on the same fid to get the same lib9p error. Walking .
 on a different fid reports file not found. Walking .. then missing
 returns one qid and allows reuse of the new fid number for a clone.
+
+### lib9p tree auth callbacks
+
+Use a private C Srv with a synthetic auth callback, read and write
+callbacks, and a destroyfid counter. Initialize auth state before
+rejecting bob. For ann use ORDWR and QTAUTH with path 99. Read from
+hello with readstr and record a boolean when write is called. The
+attach test hook checks that boolean and matching usernames. These
+synthetic events check callback order only.
+
+Replay the 17 requests from the auth fid test at msize 128. Rejected
+auth releases the number. A duplicate skips the hook. The rejected
+attach leaves the auth fid live for read, write and the next attach.
+The 105-byte write reports 104. Reject reopening or cloning the open
+auth fid. After clunk, attach reports unknown fid. Reuse the number
+for another auth and check that remove reports remove prohibited.
+The destroy callback observes three auth states in total.
