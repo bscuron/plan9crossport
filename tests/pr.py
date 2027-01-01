@@ -9,7 +9,8 @@ nine = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute()
 
 def check(data, options, files=()):
     def run(*command):
-        result = subprocess.run([*command, *options.split(), *files], input=data, capture_output=True, timeout=20)
+        args = options.split() if isinstance(options, str) else options
+        result = subprocess.run([*command, *args, *files], input=data, capture_output=True, timeout=20)
         return result.returncode, result.stdout, result.stderr
 
     expected = run(reference)
@@ -146,3 +147,17 @@ with tempfile.TemporaryDirectory() as directory:
     for options in ("-t", "-t2", "-ta2", "-tm"):
         check(b"", options, [directory, path])
         check(b"", options, [path, directory])
+
+# Numbering skips a bare form feed, even on suppressed pages.
+for options in ("-t -l4 -n:2 -f +2", "-ta -l4 -n:1 +3", "-t -l3 -n:2 +2 -d"):
+    check(b"\f\f1234\n\f\fabc\n\nz\t13\nabc\n", options)
+
+# get() expands the requested tab character before recognizing a page
+# break. Buffered down columns still partition by physical newline first.
+# put() counts newlines used as separators against the page length.
+for data in (b"a\fb\ncd\f\nef\nzz", b"1\n2\n3\n4\n5\n6\n7\n8\n9\n"):
+    for column_mode in ("-t", "-t2", "-ta2", "-t2b"):
+        for option in ("-e\f3", "-e\n3", "-s\f", "-s\n", "-n\f2", "-n\n2"):
+            check(data, [column_mode, "-l3", option])
+
+check(b"1\n2\n3\n", ["-t2", "-l3", "-s\n"])
