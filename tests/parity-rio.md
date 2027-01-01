@@ -112,6 +112,10 @@ reference was plan9port at `5eb5c9fa`.
   the eight- and nine-word layouts. Both already let a dialog change
   owners while withdrawn, and let owners, dialogs and window group
   members hide independently. Those paths needed no change.
+  When hiding D returned focus to A, the reference skipped D's hidden
+  owner B. Withdrawing B and remapping it as an inactive dialog left
+  no client focused after A was hidden. Zig incorrectly returned focus
+  to B. The probe repeats the sequence with A and B exchanging roles.
   When the probe queued two XMapWindow requests for a dialog of an
   inactive owner, Zig gave the dialog focus on the second request.
   The reference raised the dialog and kept the current client focused.

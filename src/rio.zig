@@ -539,6 +539,7 @@ const Manager = struct {
         // Like client.c nofocus, skip clients that never held the focus.
         var previous: u32 = 0;
         var latest: u64 = 0;
+        var next: u64 = 0;
         var owner = m;
         for (m.screens) |*screen| {
             for (screen.manager.clients.items) |*c| {
@@ -551,7 +552,11 @@ const Manager = struct {
                     if (c.id != id) c.activation = 0;
                     if (id != 0 and id != c.id) continue;
                 }
-                if (activation <= latest) continue;
+                if (activation <= latest) {
+                    next = @max(next, activation);
+                    continue;
+                }
+                next = latest;
                 owner = &screen.manager;
                 previous = c.id;
                 latest = activation;
@@ -566,12 +571,15 @@ const Manager = struct {
                 }
             }
         }
-        // With no current client, a later activation starts a fresh
-        // revert chain. A remap must not resurrect the old one.
-        if (!switching and previous == 0) {
+        // On hide, active() removes the new current from the revert
+        // chain, then skips non-normal clients up to the next normal
+        // one. Remapping a skipped dialog must not restore that link.
+        // Withdrawal calls nofocus while the old current is still normal.
+        const hiding = if (m.findAny(m.focused)) |i| m.clients.items[i].state == .hidden else false;
+        if (!switching and (previous == 0 or hiding)) {
             for (m.screens) |*screen| {
                 for (screen.manager.clients.items) |*c| {
-                    if (c.desktop == m.desktop) c.activation = 0;
+                    if (c.desktop == m.desktop and c.state != .mapped and c.activation > next) c.activation = 0;
                 }
             }
         }
