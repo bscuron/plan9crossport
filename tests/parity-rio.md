@@ -264,6 +264,13 @@ hidden-window restoration passed on both managers.
   agree. In Wine the Windows manager also restored A after hiding
   C. The three-client test now checks B after both Hide and Delete
   and verifies that a missing menu font still permits startup.
+* Windows menu selection. With two tiled clients, choose Delete and
+  press and release over different clients. Neither closes. Hiding
+  the inactive client keeps the other focused. Restoring from the
+  first hidden row focuses that client. Deleting the inactive client
+  now leaves focus on the restored client. The pinned C manager and
+  Wine both passed this sequence. The controller posts both mouse
+  transitions to the same queue before opening the next menu.
 * Desktop focus. On one private Xvfb screen, focus A then B, switch
   to an empty desktop and return. Closing B leaves focus on rio's
   input window in the C reference. Closing B while away also leaves
