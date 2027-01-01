@@ -65,6 +65,21 @@ pub fn run(io: Io, a: std.mem.Allocator, name: []const u8, argv: Args, out: *Io.
     } else {
         try mem.memimagedraw(result, im.r, im, im.r.min, null, draw.ZP, .S);
     }
-    try mem.writeImage(result, out, compressed);
+    write(result, out, compressed) catch |err| {
+        if (err != error.WriteFailed or out.vtable.drain != Io.File.Writer.drain) return err;
+        out.end = 0;
+        // iconv.c ignores writememimage's return value, but checks raw scanlines.
+        if (compressed) return 0;
+        const writer: *Io.File.Writer = @alignCast(@fieldParentPtr("interface", out));
+        const cause = writer.err orelse return err;
+        const reason = if (cause == error.NotOpenForWriting) "Bad file descriptor" else metadata.errorText(cause);
+        std.debug.print("{s}: write failed: {s}\n", .{ name, reason });
+        return 1;
+    };
     return 0;
+}
+
+fn write(im: mem.Image, out: *Io.Writer, compressed: bool) !void {
+    try mem.writeImage(im, out, compressed);
+    try out.flush();
 }

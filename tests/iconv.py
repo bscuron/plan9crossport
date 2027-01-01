@@ -43,3 +43,25 @@ with tempfile.TemporaryDirectory() as tmp:
     check(b"", "--", path)
     path.write_bytes(image("k8"))
     check(b"", "-c", "k1", "--", path)
+
+if os.name == "posix":
+    import resource
+    import signal
+
+    def limited(cmd, flags, limit):
+        def cap():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
+        with tempfile.TemporaryFile() as dest:
+            p = subprocess.run([*cmd, *flags], input=image("k8"), stdout=dest,
+                               stderr=subprocess.PIPE, timeout=10, preexec_fn=cap)
+            dest.seek(0)
+            return (p.returncode, dest.read(),
+                    p.stderr.removeprefix(os.fsencode(cmd[-1]) + b": "))
+
+    for flags in ([], ["-u"]):
+        for limit in (0, 59, 60, 61, 70, 71, 76, 107, 108):
+            expected = limited((reference,), flags, limit)
+            for cmd in ((nine, "iconv"), (nine.with_name("iconv"),)):
+                assert limited(cmd, flags, limit) == expected, (cmd, flags, limit)
