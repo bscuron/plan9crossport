@@ -225,10 +225,14 @@ pub const InputStack = struct {
         return stack;
     }
     fn push(stack: *InputStack, path: Str) !void {
-        if (stack.depth == stack.frames.len) return error.IncludesTooDeep;
         const frame = try stack.a.create(Frame);
         errdefer stack.a.destroy(frame);
-        try frame.open(stack.io, stack.base, path);
+        // Bopen uses the process working directory for every level,
+        // including directives read from files in subdirectories.
+        try frame.open(stack.io, stack.base, std.mem.sliceTo(path, 0));
+        errdefer frame.term();
+        // An unsuccessful open needs no slot, even at maximum depth.
+        if (stack.depth == stack.frames.len) return error.IncludesTooDeep;
         stack.frames[stack.depth] = frame;
         stack.depth += 1;
     }
@@ -252,10 +256,14 @@ pub const InputStack = struct {
             dest.storage.pos -= line.len;
             if (std.mem.startsWith(u8, line, "#include ") or std.mem.startsWith(u8, line, "#include\t")) {
                 const path = std.mem.trimStart(u8, line[8..], " \t");
-                stack.push(path) catch |err| switch (err) {
-                    error.FileNotFound, error.AccessDenied => {},
-                    else => return err,
+                // The path aliases the destination until push returns.
+                const result = stack.push(path);
+                try dest.terminate();
+                result catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled, error.IncludesTooDeep => return err,
+                    else => {}, // s_rdinstack skips any failed Bopen.
                 };
+                continue;
             }
             try dest.terminate();
         }
@@ -446,4 +454,65 @@ test "s_read_line grows by the whole line and terminates at exact capacity" {
     try t.expectEqualStrings(second, (try s.readLine(&r)).?);
     try t.expectEqual(462, s.storage.bytes.len);
     try t.expectEqualStrings("prefix" ++ first ++ second, s.text());
+}
+
+test "nested include paths use the stack base and skip failed opens" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(t.io, "sub", .default_dir);
+    const long_name: [300]u8 = @splat('a');
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "sub/main",
+        .data = "first\n#include\tsub/second\n#include missing\n#include child/absent\n#include " ++ &long_name ++ "\nlast",
+    });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "sub/second",
+        .data = "#include child\n#include child\x00skip\n#include sub\\\n/child\nsecond",
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "child", .data = "base" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "sub/child", .data = "local" });
+    try t.expectError(error.FileNotFound, InputStack.init(t.allocator, t.io, tmp.dir, "missing"));
+    var stack = try InputStack.init(t.allocator, t.io, tmp.dir, "sub/main");
+    defer stack.deinit();
+    var s = try String.copy(t.allocator, "prefix");
+    defer s.deinit();
+    for ([_]Str{ "first", "base", "base", "local", "second", "last" }) |expected| {
+        try t.expectEqualStrings(expected, (try stack.next(&s)).?);
+    }
+    try t.expect(try stack.next(&s) == null);
+    try t.expectEqualStrings("prefixfirstbasebaselocalsecondlast", s.text());
+}
+
+test "all 32 include slots can unwind after a failed open" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for (0..32) |i| {
+        var name: [16]u8 = undefined;
+        var body: [32]u8 = undefined;
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = try std.fmt.bufPrint(&name, "d{d}", .{i}),
+            .data = try std.fmt.bufPrint(&body, "#include d{d}\n{d}", .{ i + 1, i }),
+        });
+    }
+    var s = try String.copy(t.allocator, "prefix");
+    defer s.deinit();
+    var stack = try InputStack.init(t.allocator, t.io, tmp.dir, "d0");
+    defer stack.deinit();
+    for (0..32) |i| {
+        var buf: [2]u8 = undefined;
+        try t.expectEqualStrings(try std.fmt.bufPrint(&buf, "{d}", .{31 - i}), (try stack.next(&s)).?);
+    }
+    try t.expect(try stack.next(&s) == null);
+    try t.expectEqual(60, s.len());
+
+    // A real 33rd input must be closed without indexing past the array.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "d32", .data = "excess" });
+    var full = try InputStack.init(t.allocator, t.io, tmp.dir, "d0");
+    defer full.deinit();
+    try t.expectError(error.IncludesTooDeep, full.next(&s));
+    try t.expectEqual(32, full.depth);
+    try t.expectEqualStrings(s.bytes(), s.text());
+    try t.expectEqualStrings("31", (try full.next(&s)).?);
 }
