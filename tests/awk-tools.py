@@ -130,6 +130,26 @@ with TemporaryDirectory() as path:
     (tmp / "newline").write_bytes(b'BEGIN{print /abcdefghijk\n}')
     (tmp / "eof").write_bytes(b'/[')
     for options in [
+        # Existing arrays are shared, scalar promotions are copied back
+        # on normal return, and omitted locals are private.
+        ('function f(a){a[1]=5;print length(b)} BEGIN{f(b);print length(b)}',),
+        ('function f(a){a[1]=5;print length(b)} BEGIN{f(b);print b[1]}',),
+        ('function f(a){a[1]=5;print length(b)} BEGIN{b=42;f(b);print length(b)}',),
+        ('function f(a,b){a[1]=1;b[2]=2} BEGIN{f(c,c);print length(c)}',),
+        ('function f(a,b){a[1]=1;b[2]=2} BEGIN{c[3]=3;f(c,c);print length(c)}',),
+        ('function f(a){a[1]=5} function g(b){f(b)} BEGIN{g(c);print length(c)}',),
+        ('function f(a){print length(a);a[1]=5} BEGIN{f();f()}',),
+        ('function f(x){x[2]=8;exit 3} BEGIN{f(b)}END{print length(b)}',),
+        ('function f(x){x[2]=8;exit 3} BEGIN{b[4]=7;f(b)}END{print length(b)}',),
+        ('function f(){exit 7} {print f();print 1} END{print NR}',),
+        ('function f(){exit 9} function g(){return f()} BEGIN{print "a",g()}END{print "end"}',),
+        ('function f(x){return x} BEGIN{\n print f(++i,++i),i\n}',),
+        ('function f(){} BEGIN{print f(++i),i}',),
+        ('function f(x){return x} BEGIN{print f(' + ','.join(['1'] * 50) + ')}',),
+        ('function f(x){return x} BEGIN{print f(f)}',),
+        ('BEGIN{print missing()}',), ('{x=missing(++i)}',),
+        ('BEGIN{x=1;x[2]=3}',), ('BEGIN{x[2]=3;print x}',),
+        ('BEGIN{x[2]=3;print x+1}',),
         # Keep a live cell across side effects and resolve subscripts once.
         ('BEGIN{a[0]=4;print a[i++]++,i,a[0],a[1]}',),
         ('BEGIN{a[1,1]=4;print ++a[++i,++j],i,j,a[1,1]}',),

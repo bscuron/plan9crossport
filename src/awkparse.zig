@@ -15,6 +15,10 @@ pub fn recordBuiltin(name: Str) bool {
     return oneOf(name, &.{ "length", "int", "sqrt", "cos", "sin", "log", "exp", "atan2", "tolower", "toupper", "rand", "srand", "fflush", "utf" });
 }
 
+pub fn builtin(name: Str) bool {
+    return recordBuiltin(name) or oneOf(name, &.{ "sprintf", "sub", "gsub", "close", "system", "split", "match", "index", "substr" });
+}
+
 pub const Node = struct {
     line: usize = 1,
     kind: enum { number, string, regex, name, field, array, getline, call, unary, postfix, binary, conditional, block, stmt, branch, loop, each, iterate },
@@ -38,6 +42,7 @@ pub const Function = struct { parameters: []const *Node, body: *Node };
 pub const Program = struct {
     rules: std.ArrayList(Rule) = .empty,
     functions: std.StringHashMapUnmanaged(Function) = .empty,
+    arrays: std.StringHashMapUnmanaged(void) = .empty,
 };
 
 const Token = struct {
@@ -136,6 +141,8 @@ const Parser = struct {
     printing: usize = 0,
     pattern_depth: usize = 0,
     violation: *Violation,
+    parameters: []const *Node = &.{},
+    arrays: std.StringHashMapUnmanaged(void) = .empty,
     line: usize = 1,
 
     fn restricted(p: *Parser, operation: Str) !void {
@@ -209,6 +216,20 @@ const Parser = struct {
         while (try p.take("\n") or try p.take(";")) {}
     }
     fn node(p: *Parser, value: Node) !*Node {
+        // makearr() marks globals at parse time. A formal argument can
+        // become an array only when the function actually uses it as one.
+        const array: ?Str = switch (value.kind) {
+            .array => value.text,
+            .binary => if (eq(value.text, "in")) value.y.?.text else null,
+            .call => if (eq(value.text, "split") and value.args.len >= 2) value.args[1].text else null,
+            .stmt => if (eq(value.text, "delete") and value.args.len == 1) value.args[0].text else null,
+            else => null,
+        };
+        if (array) |name| {
+            for (p.parameters) |param| {
+                if (eq(param.text, name)) break;
+            } else try p.arrays.put(p.a, name, {});
+        }
         const result = try p.a.create(Node);
         result.* = value;
         result.line = p.line - @as(usize, @intFromBool(p.is("\n")));
@@ -302,8 +323,7 @@ const Parser = struct {
                 if (eq(t.text, "system") and p.is("(")) try p.restricted("system");
                 // lex.c returns CALL for ordinary names only when '('
                 // immediately follows the name. Builtins are keywords.
-                const builtin = recordBuiltin(t.text) or oneOf(t.text, &.{ "sprintf", "sub", "gsub", "close", "system", "split", "match", "index", "substr" });
-                if ((p.token.adjacent or builtin) and try p.take("(")) return p.node(.{ .kind = .call, .text = t.text, .args = try p.list(")", t.text) });
+                if ((p.token.adjacent or builtin(t.text)) and try p.take("(")) return p.node(.{ .kind = .call, .text = t.text, .args = try p.list(")", t.text) });
                 if (recordBuiltin(t.text)) return p.node(.{ .kind = .call, .text = t.text });
                 return p.node(.{ .kind = .name, .text = t.text });
             },
@@ -456,9 +476,11 @@ pub fn parseChecked(a: Allocator, source: Str, violation: ?*Violation) !Program 
             try p.advance();
             try p.need("(");
             const parameters = try p.list(")", "");
+            p.parameters = parameters;
             report.function = name;
             try result.functions.put(a, name, .{ .parameters = parameters, .body = try p.statement() });
             report.function = "";
+            p.parameters = &.{};
             continue;
         }
         var rule = Rule{};
@@ -469,6 +491,7 @@ pub fn parseChecked(a: Allocator, source: Str, violation: ?*Violation) !Program 
         if (rule.phase != .record or p.is("{")) rule.action = try p.statement();
         try result.rules.append(a, rule);
     }
+    result.arrays = p.arrays;
     return result;
 }
 
