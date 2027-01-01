@@ -168,6 +168,14 @@ synthetic root button 3 from devdraw with CurrentTime. The reference
 kept the text visible. The manager now ignores the bounced press over
 the active client. The full comparison including nested creation and
 hidden-window restoration passed on both managers.
+* The `grey` case in `tests/rio-hints.py` checks the 4×2 desktop tile,
+  menu colors, red resize outline and focus borders under `-grey`.
+  The tile and menu colors already matched. Only terminals launched
+  with New inherited a preexisting _9WM_HOLD_MODE in C. Zig also
+  honored it on ordinary clients and immediately repainted inactive
+  borders on changes. Both managers now wait for focus on inactive
+  windows, ignore CARDINAL properties and use the first INTEGER.
+  The active hold border is 000099 and the inactive one is 005dbb.
 * X11 small-screen menus. On a 160×96 private display, the `small`
   probe in `tests/rio-hints.py` opens a menu at each opposite corner.
   Both managers already placed the top-left menu at (0,0). The bottom

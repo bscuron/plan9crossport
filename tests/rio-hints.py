@@ -47,6 +47,11 @@ int main(int argc, char **argv) {
         sz.width_inc=12; sz.height_inc=8;
         sz.win_gravity=SouthEastGravity;
     }
+    if (!strcmp(argv[1], "prehold") || !strcmp(argv[1], "HeldTerm")) {
+        long one = 1;
+        XChangeProperty(d, w, XInternAtom(d, "_9WM_HOLD_MODE", False), 19,
+                        32, PropModeReplace, (unsigned char *)&one, 1);
+    }
     XSetWMNormalHints(d, w, &sz);
     XSelectInput(d, w, StructureNotifyMask | ButtonPressMask);
     XMapWindow(d, w);
@@ -108,6 +113,60 @@ def exercise(manager, kind=None):
             return geom, "IsViewable" in out
 
         try:
+            if kind == "grey":
+                rio = run(manager, "-grey", "-term", "exec ./probe HeldTerm 0 0 >started")
+                time.sleep(.7)
+                atom = s.x.XInternAtom(s.display, b"_9WM_HOLD_MODE", 0)
+                def hold(w, prop_type, *values):
+                    data = (C.c_ulong * len(values))(*values)
+                    s.x.XChangeProperty(s.display, int(w, 0), atom, prop_type, 32, 0, data, len(values))
+                    s.x.XSync(s.display, 0)
+                    time.sleep(.2)
+                def borders(tag, left, right):
+                    shot = s.snapshot(tag)
+                    colors = shot.color(198, 140), shot.color(598, 140)
+                    assert colors == (left, right), (tag, colors)
+                    return shot
+                a = probe("prehold", 200, 100)
+                shot = borders("prehold", "55aaaa", "ffffff")
+                for y in range(2):
+                    for x in range(4):
+                        assert shot.color(x, y) == ("000000" if x == 2*y else "ffffff")
+                b = probe("ordinary", 600, 100)
+                borders("ordinary", "9eeeee", "55aaaa")
+                hold(a, 19, 1)
+                borders("inactive", "9eeeee", "55aaaa")
+                s.click(1, 255, 160)
+                borders("active", "000099", "9eeeee")
+                s.click(1, 655, 160)
+                borders("held", "005dbb", "55aaaa")
+                hold(a, 19, 0)
+                borders("inactive-reset", "005dbb", "55aaaa")
+                hold(b, 6, 1)
+                borders("cardinal", "005dbb", "55aaaa")
+                hold(b, 19, 1, 0)
+                borders("array", "005dbb", "000099")
+                s.move(842, 170)
+                s.button(1, True)
+                s.move(880, 170)
+                shot = borders("outline", "005dbb", "dd0000")
+                assert shot.color(878, 170) == "dd0000"
+                s.move(844, 170)
+                s.button(1, False)
+                s.move(600, 350)
+                s.button(3, True)
+                shot = borders("grey-menu", "005dbb", "000099")
+                assert shot.color(567, 342) == "88cc88"
+                assert shot.color(572, 350) == "448844"
+                assert shot.color(570, 366) == "e9ffe9"
+                s.button(3, False)
+                time.sleep(.6)
+                s.drag(3, 100, 400, 340, 230)
+                shot = borders("terminal", "005dbb", "005dbb")
+                assert shot.color(102, 460) == "000099"
+                s.click(1, 255, 160)
+                borders("reactivate", "55aaaa", "005dbb")
+                return
             if kind == "small":
                 rio = run(manager, "-virtuals", "8")
                 time.sleep(.7)
@@ -466,5 +525,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("renames", "small", "multinew", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
+    for kind in sys.argv[2:] or ("grey", "renames", "small", "multinew", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)
