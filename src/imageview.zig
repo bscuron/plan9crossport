@@ -81,46 +81,68 @@ pub const View = struct {
         v.offset = d.ZP;
     }
 };
+/// gif.c initializes draw once for the whole operand list. Retain only
+/// the window between files, leaving frame storage with each caller.
+pub const Session = struct {
+    window: Window = undefined,
+    dims: ?Size = null,
+
+    pub fn close(session: *Session) void {
+        if (session.dims != null) session.window.close();
+        session.dims = null;
+    }
+
+    pub fn playGif(session: *Session, io: Io, a: Alloc, env: *const Env, data: Str, size: Winsize, delays: []const i32, loops: u16) !bool {
+        return playInput(session, io, a, env, "gif", data, size, delays, loops, null, null);
+    }
+};
+
 pub fn display(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Winsize) !bool {
     return play(io, a, env, title, data, size, &.{}, 1);
 }
 pub fn play(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Winsize, delays: []const i32, loops: u16) !bool {
-    return playInput(io, a, env, title, data, size, delays, loops, null, null);
+    var session = Session{};
+    defer session.close();
+    return playInput(&session, io, a, env, title, data, size, delays, loops, null, null);
 }
 /// Live sources return a newly owned image or null on clean EOF. Queue at
 /// most one decoded frame while handling expose, resize and pause events.
 pub fn follow(io: Io, a: Alloc, env: *const Env, title: Str, size: ?Winsize, source: anytype) !bool {
-    return playInput(io, a, env, title, "", size, &.{}, 1, source, null);
+    var session = Session{};
+    defer session.close();
+    return playInput(&session, io, a, env, title, "", size, &.{}, 1, source, null);
 }
 /// Read the next file only when advancing beyond the last visited page.
 pub fn browse(io: Io, a: Alloc, env: *const Env, title: Str, size: Winsize, input: anytype) !bool {
     var pages = Io.Writer.Allocating.init(a);
     defer pages.deinit();
     if (!try input.nextPage(&pages.writer)) return false;
-    return playInput(io, a, env, title, pages.written(), size, &.{}, 1, null, .{ .input = input, .pages = &pages });
+    var session = Session{};
+    defer session.close();
+    return playInput(&session, io, a, env, title, pages.written(), size, &.{}, 1, null, .{ .input = input, .pages = &pages });
 }
 
-fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Winsize, delays: []const i32, loops: u16, source: anytype, files: anytype) !bool {
+fn playInput(session: *Session, io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Winsize, delays: []const i32, loops: u16, source: anytype, files: anytype) !bool {
     const live = @TypeOf(source) != @TypeOf(null);
     if (!live and data.len == 0) return false;
     var src = Io.Reader.fixed(data);
     var im = if (live) try source.frame() orelse return false else try mem.readmemimage(a, &src);
     defer im.deinit();
-    var win: Window = undefined;
-    const dims = if (size) |request|
-        try @import("window.zig").openSized(&win, io, a, env, request.name, request.name, request.spec orelse "") orelse return error.BadWindowSize
+    const win = &session.window;
+    const dims = session.dims orelse if (size) |request|
+        try @import("window.zig").openSized(win, io, a, env, request.name, request.name, request.spec orelse "") orelse return error.BadWindowSize
     else default: {
         const natural = Size{ .w = @intCast(std.math.clamp(d.Dx(im.r) +| 14, 96, 960)), .h = @intCast(std.math.clamp(d.Dy(im.r) +| 14, 96, 740)) };
         try win.openResizable(io, a, env, title, natural.w, natural.h);
         break :default natural;
     };
     const inset: ?i32 = if (size == null) null else if (std.mem.eql(u8, title, "yuv")) 7 else 0;
-    defer win.close();
+    session.dims = dims;
     const auto_resize = if (size) |request| request.spec == null and inset == 0 else false;
     const first = im.r;
     const gif = delays.len != 0 and std.mem.eql(u8, title, "gif");
     var native_gif = gif;
-    if (auto_resize) try resizeToImage(&win, first);
+    if (auto_resize) try resizeToImage(win, first);
     var canvas = try Image.init(a, d.Rect(0, 0, dims.w, dims.h), d.XRGB32);
     defer canvas.deinit();
     var view = View{};
@@ -187,7 +209,7 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
                 im = next;
                 // Each incoming field pair invokes eresized(0), even when
                 // its dimensions match the previous frame.
-                if (auto_resize) try resizeToImage(&win, im.r);
+                if (auto_resize) try resizeToImage(win, im.r);
                 if (changed) view.reset(canvas, im, inset);
                 dirty = true;
                 stepping = false;
@@ -213,7 +235,7 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
             const next = try mem.readmemimage(a, &src);
             im.deinit();
             im = next;
-            if (auto_resize) try resizeToImage(&win, if (gif) first else im.r);
+            if (auto_resize) try resizeToImage(win, if (gif) first else im.r);
             dirty = true;
             started = Io.Timestamp.now(io, .awake).toMilliseconds();
             continue;
@@ -223,6 +245,7 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
                 const next = try Image.init(a, d.Rect(0, 0, s.w, s.h), d.XRGB32);
                 canvas.deinit();
                 canvas = next;
+                session.dims = .{ .w = s.w, .h = s.h };
                 clear = true;
                 native_gif = gif;
                 view.reset(canvas, im, inset);
@@ -310,7 +333,7 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
         const next = try mem.readmemimage(a, &src);
         im.deinit();
         im = next;
-        if (auto_resize) try resizeToImage(&win, if (gif) first else im.r);
+        if (auto_resize) try resizeToImage(win, if (gif) first else im.r);
         view.reset(canvas, im, inset);
         dirty = true;
     }

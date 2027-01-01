@@ -13,7 +13,7 @@ ported = Path(os.environ.get("NINE", "zig-out/bin/9")).resolve().parent
 source = plan9 / "bin"
 
 
-def exercise(program, files, stay, finish, status=0):
+def exercise(program, files, stay, finish, status=0, resize=False):
     with private_display(plan9) as (screen, env, cwd):
         env["PLAN9_DISPLAY"] = "x11"
         for i, data in enumerate(files):
@@ -32,6 +32,17 @@ def exercise(program, files, stay, finish, status=0):
                 raise AssertionError((program, tree))
             screen.x.XSetInputFocus(screen.display, int(match[1], 16), 2, 0)
             time.sleep(.45)
+            if resize:
+                # gif.c calls initdraw only once, so a new file keeps
+                # the window's focus, position and user-selected size.
+                screen.x.XMoveResizeWindow(screen.display, int(match[1], 16), 20, 30, 150, 100)
+                screen.x.XSync(screen.display, 0)
+                time.sleep(.25)
+                screen.type("\n")
+                time.sleep(.3)
+                tree = sp.check_output(["xwininfo", "-root", "-tree"], env=env, text=True)
+                assert re.search(match[1] + r" .* 150x100\+20\+30", tree), tree
+                assert screen.snapshot("second").row(20, 30, 1) == b"\0\xff\0"
             for key in stay:
                 screen.type(key)
                 assert p.poll() is None, (program, key)
@@ -51,10 +62,13 @@ with private_display(plan9) as (_, env, cwd):
     raw = sp.check_output([source / "ppm", "-c"], input=ppm, cwd=cwd, env=env)
     png = sp.check_output([source / "topng"], input=raw, cwd=cwd, env=env)
     gif = sp.check_output([source / "togif"], input=raw, cwd=cwd, env=env)
+    green = sp.check_output([source / "ppm", "-c"], input=ppm.replace(b"\xff\0\0", b"\0\xff\0"), cwd=cwd, env=env)
+    second = sp.check_output([source / "togif"], input=green, cwd=cwd, env=env)
     (cwd / "frame").write_bytes(raw)
     finite = sp.check_output([source / "togif", "-l", "1", "-d", "50", "frame", "frame"], cwd=cwd, env=env)
 
 for directory in (source, ported):
+    exercise(directory / "gif", [gif, second], "", "q", resize=True)
     exercise(directory / "ppm", [ppm, ppm], "x", "x")
     exercise(directory / "gif", [gif], " x", "\n")
     exercise(directory / "gif", [finite], "", "x")
