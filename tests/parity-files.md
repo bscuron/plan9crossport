@@ -418,3 +418,17 @@ then becomes `#7,#11`. The second selection stays at `#7`.
 
 The original handles read `bcλ` at offset zero throughout. Reopen both
 after clunk to read `Ωabc` and the empty string respectively.
+
+### Empty wrsel and partial runes
+
+On a disposable file containing `Undo\nRedo\nabcλdef`, append `!`
+through `body`, execute Undo and set an empty selection at `#11`.
+Open `wrsel` and inspect the last two fields of `ctl`. They change
+from `0 1` to `1 0` immediately. Send separate writes of zero bytes,
+NUL, hex F0, hex 9F and zero bytes. Close the handle. The tag still
+shows Redo, but sending `dot=addr` refreshes it to Put, and Redo
+cannot restore the exclamation mark.
+
+Reopen `wrsel` and send `🦊λ` one byte at a time with an empty write
+after the second byte. Each rune appears only after its final byte.
+Clunk selects both runes, and one Undo restores the original file.

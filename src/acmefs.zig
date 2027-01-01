@@ -391,6 +391,11 @@ const Window = struct {
         };
         while (w.doc.changes.items.len > w.doc.revision) w.doc.changes.pop().?.free(a);
     }
+    fn markWithoutTag(w: *Window, h: *Host) !void {
+        for (w.doc.views.items) |view| if (!view.deleted) try view.checkMenu(h);
+        w.discardRedo(h.a);
+        w.doc.pending_mark = .deferred;
+    }
     fn recordChange(w: *Window, h: *Host, at: usize, old: Str, new: []u8, is_name: bool, was_modified: bool) void {
         w.discardRedo(h.a);
         w.doc.pending_mark = .none;
@@ -648,7 +653,7 @@ const Window = struct {
         w.doc.stamp = null;
         w.doc.generation +%= 1;
     }
-    // Drawing and 9P reads should not publish a same-name filemark.
+    // Drawing and 9P reads should not publish a deferred filemark.
     fn checkMenu(w: *Window, h: *Host) !void {
         if (w.doc.pending_mark != .deferred) try w.syncMenu(h);
     }
@@ -1129,11 +1134,7 @@ const Window = struct {
             } else if (std.mem.startsWith(u8, line, "name ")) {
                 // xfidctlwrite marks before winsetname compares names.
                 // An unchanged name clears Redo but skips winsettag.
-                if (eq(w.tag.items[0..w.name_len], line[5..])) {
-                    for (w.doc.views.items) |view| if (!view.deleted) try view.checkMenu(h);
-                    w.discardRedo(h.a);
-                    w.doc.pending_mark = .deferred;
-                } else try w.changeName(h, line[5..]);
+                if (eq(w.tag.items[0..w.name_len], line[5..])) try w.markWithoutTag(h) else try w.changeName(h, line[5..]);
             } else return error.BadControl;
         }
     }
@@ -1910,7 +1911,9 @@ const Fid = struct {
         }
         w.join_next = false;
         f.marked = w.dot.start != w.dot.end;
-        try w.replaceFrom(h, w.dot, "", 'F');
+        // xfidopen marks before cut, even when there is nothing to cut.
+        // The first complete output rune will supply the undo record.
+        if (f.marked) try w.replaceFrom(h, w.dot, "", 'F') else try w.markWithoutTag(h);
         f.output = w.dot;
         f.generation = w.doc.generation;
         h.changed = true;
@@ -9484,6 +9487,42 @@ test "Acme rdsel snapshots, multi-frame wrsel and empty filter output" {
     _ = try s.dispatch(&.{ .kind = .Topen, .fid = 2, .mode = 1 }, h.io);
     _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 2 }, h.io);
     try t.expectEqualStrings("xz", w.doc.body.items);
+}
+
+test "Acme empty wrsel clears Redo before the first complete output rune" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("one");
+    try w.write(&h, .body, "!");
+    try w.history(&h, false);
+    var s = Session{ .h = &h };
+    defer s.reset();
+    const open = Msg{ .kind = .Topen, .fid = 1, .mode = 1 };
+    const node = Node{ .kind = .wrsel, .id = w.id };
+    try s.fids.put(h.a, 1, .{ .node = node });
+    try t.expectEqual(.Ropen, (try s.dispatch(&open, h.io)).kind);
+    try t.expectEqual(0, w.doc.changes.items.len);
+    for ([_]Str{ "", "\x00", "\xf0", "\x9f", "" }) |part| {
+        try t.expectEqual(.Rwrite, (try s.dispatch(&.{ .kind = .Twrite, .fid = 1, .data = part }, h.io)).kind);
+    }
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
+    try w.checkMenu(&h);
+    try t.expectEqualStrings("one Del Snarf Redo | Look ", w.tag.items);
+    try w.control(&h, "dot=addr");
+    try t.expectEqualStrings("one Del Snarf Put | Look ", w.tag.items);
+    try w.history(&h, true);
+    try t.expectEqualStrings("", w.doc.body.items);
+
+    try s.fids.put(h.a, 1, .{ .node = node });
+    try t.expectEqual(.Ropen, (try s.dispatch(&open, h.io)).kind);
+    for ([_]Str{ "\xf0", "\x9f", "", "\xa6", "\x8a", "\xce", "\xbb", "" }) |part| {
+        try t.expectEqual(.Rwrite, (try s.dispatch(&.{ .kind = .Twrite, .fid = 1, .data = part }, h.io)).kind);
+    }
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
+    try t.expectEqualStrings("🦊λ", w.doc.body.items[w.dot.start..w.dot.end]);
+    try w.history(&h, false);
+    try t.expectEqualStrings("", w.doc.body.items);
 }
 
 test "Acme wrsel selects on clunk while Zerox rdsel snapshots survive shared edits" {
