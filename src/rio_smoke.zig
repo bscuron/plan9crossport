@@ -289,14 +289,37 @@ pub fn main(init: std.process.Init) !void {
     try visible(first, second, 1);
     try send(w, 6);
     try visible(first, second, 2);
-    for ([_]usize{ 102, 101 }) |desk| {
-        try send(w, 5);
-        try visible(first, second, if (desk == 102) 1 else 0);
-        try send(w, desk);
-        try visible(first, second, if (desk == 102) 0 else 1);
-        try send(w, 6);
-        try visible(first, second, if (desk == 102) 1 else 2);
-    }
+    // Move the second client to desktop 2 via Hide and Restore. Its
+    // partial tile must not expand to fill the otherwise empty desktop.
+    try expectFocus(second, "before desktop switch");
+    try send(w, 5);
+    try visible(first, second, 1);
+    try send(w, 102);
+    try visible(first, second, 0);
+    try send(w, 6);
+    try expectFocus(second, "desktop 2");
+    try visible(first, second, 1);
+    var on_second: Rect = undefined;
+    if (GetWindowRect(second, &on_second) == 0) return error.LostClient;
+    // Exercise the CLI as well as the direct restart command above.
+    // A targeted Hide is queued after restart, so the visibility check
+    // fails if restart changed desktops or lost the focused client.
+    var restart = try std.process.spawn(init.io, .{ .environ_map = &env, .argv = &.{ args[1], "restart" } });
+    if (!(try restart.wait(init.io)).success()) return error.RestartFailed;
+    if (PostMessageW(w, 0x111, 5, @bitCast(@intFromPtr(second))) == 0) return error.PostFailed;
+    try visible(first, second, 0);
+    try expectBox(second, on_second);
+    try expectBox(first, tiled);
+    // Restart again with a hidden client. A switch back must show
+    // only the independent window until the explicit Restore.
+    try send(w, 8);
+    try send(w, 101);
+    try visible(first, second, 1);
+    if (IsWindowVisible(first) == 0) return error.WrongDesktop;
+    try send(w, 6);
+    try visible(first, second, 2);
+    try expectBox(second, on_second);
+    std.debug.print("restart on desktop 2 preserved layout and hidden clients\n", .{});
     // Force focus onto the second client. Merely selecting the first
     // visible client on return must not pass this test.
     for (0..100) |i| {

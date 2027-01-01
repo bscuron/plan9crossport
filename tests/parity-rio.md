@@ -26,8 +26,14 @@ reference was plan9port at `5eb5c9fa`.
 * RIO-W1. The Windows controller moves a client and restarts the manager.
   Wine originally reported a 630×790 tiled client in place of the
   202×132 moved rectangle. The controller now checks the entire moved
-  rectangle before requesting Tile. The test restricts adoption of
-  independent clients to its own helper process.
+  rectangle before requesting Tile. It also moves a client to desktop 2,
+  runs `rio restart`, checks both rectangles, and restarts again while
+  that client is hidden. Returning to desktop 1 must reveal only the
+  independent client until Restore. This passed under Wine on a private
+  1280×800 Xvfb display. The test restricts adoption of independent
+  clients to its own helper process. X11 rio re-executes after returning
+  clients to their root coordinates. Windows rio keeps the process
+  alive so its job and virtual desktop assignments survive.
 * RIO-W2. A border drag from (330,92) to (230,112) on the private
   X11 display moved the left edge of the 9term client from 44 to -56
   in both implementations. The equivalent Windows Move test expected
