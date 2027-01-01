@@ -38,8 +38,9 @@ const Clipboard = struct {
     values: std.ArrayList(u8) = .empty,
     private_pasteboard: bool = false,
     devdraw_env: ?*const std.process.Environ.Map = null,
+    read_limit: usize,
     fn init(a: Alloc, w: *Window) !Clipboard {
-        return .{ .a = a, .w = w, .selection = try intern(w, "CLIPBOARD"), .utf8 = try intern(w, "UTF8_STRING"), .targets = try intern(w, "TARGETS"), .text = try intern(w, "TEXT"), .compound = try intern(w, "COMPOUND_TEXT"), .property = try intern(w, "_PLAN9_SNARF") };
+        return .{ .a = a, .w = w, .read_limit = w.limit - 24, .selection = try intern(w, "CLIPBOARD"), .utf8 = try intern(w, "UTF8_STRING"), .targets = try intern(w, "TARGETS"), .text = try intern(w, "TEXT"), .compound = try intern(w, "COMPOUND_TEXT"), .property = try intern(w, "_PLAN9_SNARF") };
     }
     // Some terminals request the MIME target with different capitalization.
     // Query on a separate connection so other requests remain queued.
@@ -72,7 +73,11 @@ const Clipboard = struct {
                 try w.request(18, 0, &.{ requestor, property, atom, 32, 4, c.utf8, string, c.text, c.compound }, "");
             } else try w.request(18, 0, &.{ requestor, property, atom, 32, 5, c.targets, string, c.utf8, c.text, c.compound }, "");
         } else if (target == string or target == c.utf8 or target == c.text or target == c.compound or try c.plainText(target)) {
-            const bytes = c.values.items;
+            // Xlib sends an empty property if even BIG-REQUESTS cannot
+            // fit the text. Preserve the original value for local reads.
+            const data = c.values.items;
+            const fits = data.len <= w.limit - 24 or 7 + (data.len + 3) / 4 <= w.big_words;
+            const bytes = if (fits) data else "";
             try w.request(18, 0, &.{ requestor, property, target, 8, @intCast(bytes.len) }, bytes);
         } else property = none;
         // SendEvent(event mask None) routes SelectionNotify to the requestor.
@@ -91,7 +96,7 @@ const Clipboard = struct {
                 31 => {
                     if (word(&msg, 12) != c.selection or word(&msg, 16) != target or pending) continue;
                     if (word(&msg, 20) != c.property) return false;
-                    try w.request(20, 1, &.{ w.id, c.property, 0, 0, @intCast(w.limit / 4 - 6) }, "");
+                    try w.request(20, 1, &.{ w.id, c.property, 0, 0, @intCast((c.read_limit + 3) / 4) }, "");
                     try w.output.interface.flush();
                     pending = true;
                 },
@@ -100,7 +105,7 @@ const Clipboard = struct {
                     const bytes = @as(usize, word(&msg, 4)) * 4;
                     const n = word(&msg, 16);
                     const kind = word(&msg, 8);
-                    if (bytes > w.limit - 24 or n > bytes or word(&msg, 12) != 0 or msg[1] != 8 or (kind != string and kind != c.utf8 and kind != c.text)) {
+                    if (n > c.read_limit or n > bytes or bytes - n > 3 or word(&msg, 12) != 0 or msg[1] != 8 or (kind != string and kind != c.utf8 and kind != c.text)) {
                         try w.input.interface.discardAll(bytes);
                         return false;
                     }
@@ -169,7 +174,10 @@ pub const Owner = struct {
         self.* = .{ .w = undefined, .clip = undefined };
         try self.w.openHidden(io, a, env);
         errdefer self.w.close();
-        if (data.len > self.w.limit - 24) return error.LargeClipboard;
+        if (data.len > self.w.limit - 24) {
+            if (!devdraw) return error.LargeClipboard;
+            try self.w.enableBigRequests(a);
+        }
         self.clip = try Clipboard.init(a, &self.w);
         try self.clip.values.appendSlice(a, data);
         errdefer self.clip.values.deinit(a);
@@ -212,19 +220,29 @@ pub const Owner = struct {
         a.destroy(self);
     }
 };
-pub fn read(io: Io, a: Alloc, env: *const std.process.Environ.Map, out: *std.ArrayList(u8), devdraw: bool) !void {
+pub fn read(io: Io, a: Alloc, env: *const std.process.Environ.Map, out: *std.ArrayList(u8), devdraw: bool, owner: ?*Owner) !Str {
     var w: Window = undefined;
     try w.openHidden(io, a, env);
     defer w.close();
     var clip = try Clipboard.init(a, &w);
     defer clip.values.deinit(a);
     if (devdraw) {
-        try w.request(23, 0, &.{primary}, ""); // GetSelectionOwner
-        try w.output.interface.flush();
-        const reply = try receive(&w);
-        if (reply[0] != 1) return error.UnexpectedReply;
-        if (word(&reply, 8) != none) clip.selection = primary;
+        // GetProperty replies are independent of the core request limit.
+        // Bound them by devdraw's 32 MiB frame including the string header.
+        clip.read_limit = 32 * 1024 * 1024 - 10;
+        for ([_]u32{ primary, clip.selection }) |selection| {
+            try w.request(23, 0, &.{selection}, ""); // GetSelectionOwner
+            try w.output.interface.flush();
+            const reply = try receive(&w);
+            if (reply[0] != 1) return error.UnexpectedReply;
+            const id = word(&reply, 8);
+            if (id == none) continue;
+            if (owner) |local| if (id == local.w.id) return local.clip.values.items;
+            clip.selection = selection;
+            break;
+        }
     }
     if (!try clip.fetch(clip.utf8)) _ = try clip.fetch(string);
     std.mem.swap(std.ArrayList(u8), out, &clip.values);
+    return out.items;
 }

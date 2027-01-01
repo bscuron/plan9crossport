@@ -43,7 +43,7 @@ pub fn read(c: *Clipboard, a: Alloc) !Str {
             const board = try @import("cocoa.zig").Pasteboard.init(false);
             defer board.deinit();
             try board.read(a, &c.data);
-        } else try X.read(d.io, a, d.env, &c.data, c.devdraw);
+        } else return X.read(d.io, a, d.env, &c.data, c.devdraw, c.owner);
     }
     return c.data.items;
 }

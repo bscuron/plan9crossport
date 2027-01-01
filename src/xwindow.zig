@@ -24,6 +24,7 @@ root_height: u16,
 hold_atom: u32,
 locale_atom: u32,
 limit: usize,
+big_words: u32,
 min_keycode: u8 = 8,
 max_keycode: u8 = 255,
 keys: [256][6]u32,
@@ -172,6 +173,7 @@ fn create(w: *Window, io: Io, gpa: Alloc, env: *const Env, title: Str, width: u1
     } else return error.UnsupportedFormat;
     w.id = u32le(setup[4..]);
     w.limit = @as(usize, u16le(setup[18..])) * 4;
+    w.big_words = 0;
     if (w.limit < 24 + @as(usize, width) * 4) return error.TooWide;
     if (!visible) {
         // Selection ownership needs a drawable but no mapped window,
@@ -276,12 +278,26 @@ pub fn enableEditorKeys(w: *Window) !void {
 pub fn close(w: *Window) void {
     w.stream.close(w.io);
 }
+// Negotiate before claiming a selection, while this connection has no
+// queued events. The extension length includes its extra 32-bit word.
+pub fn enableBigRequests(w: *Window, a: Alloc) !void {
+    const q = @import("xclient.zig").Query{ .w = w, .a = a };
+    const name = "BIG-REQUESTS";
+    const ext = try q.ask(98, &.{name.len}, name);
+    defer a.free(ext.data);
+    if (ext.msg[8] == 0) return;
+    const enabled = try q.ask(ext.msg[9], &.{}, "");
+    defer a.free(enabled.data);
+    w.big_words = u32le(enabled.msg[8..]);
+}
 pub fn request(w: *Window, op: u8, aux: u8, words: []const u32, data: Str) !void {
     const out = &w.output.interface;
     const len = 1 + words.len + (data.len + 3) / 4;
-    if (len > w.limit / 4) return error.LargeRequest;
+    const extended = len > w.limit / 4;
+    if (extended and len + 1 > w.big_words) return error.LargeRequest;
     try out.writeAll(&.{ op, aux });
-    try out.writeInt(u16, @intCast(len), .little);
+    try out.writeInt(u16, if (extended) 0 else @intCast(len), .little);
+    if (extended) try out.writeInt(u32, @intCast(len + 1), .little);
     for (words) |word| try out.writeInt(u32, word, .little);
     try out.writeAll(data);
     try out.splatByteAll(0, pad(data.len));

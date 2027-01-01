@@ -22,7 +22,7 @@ sleep 1
 kill -0 "$server"
 nine="${NINE:-zig-out/bin/9}"
 # Two independent graphical clients own and consume text, even while idle.
-PLAN9_DISPLAY=x11 timeout 15 python3 - "$nine" <<'PY'
+PLAN9_DISPLAY=x11 timeout 30 python3 - "$nine" <<'PY'
 import struct,sys,subprocess,time
 def string(s):
     return struct.pack(">I",len(s))+s
@@ -47,6 +47,20 @@ try:
         assert call(consumer,16)==string(data)
         assert call(producer,16)==string(data)
         assert subprocess.check_output(["xclip","-selection","clipboard","-out"],timeout=3)==data
+    # Xlib uses a 24-byte ChangeProperty header and an extra length
+    # word when BIG-REQUESTS is needed. Above that limit the owner still
+    # reads its text, while other clients receive an empty property.
+    info=subprocess.check_output(["xdpyinfo"],text=True,timeout=3)
+    limit=int(next(line for line in info.splitlines() if line.startswith("maximum request size:")).split()[-2])
+    core=65535*4-24
+    largest=limit-(28 if limit>65535*4 else 24)
+    for size in (core,core+1,largest,largest+1):
+        if size>32*1024*1024-10: continue
+        data=b"x"*(size-1)+b"!"
+        call(clients[0],18,string(data))
+        assert call(clients[0],16)==string(data),("local snarf",size)
+        expected=data if size<=largest else b""
+        assert call(clients[1],16)==string(expected),("remote snarf",size)
     # The byte count includes the suffix, but drawfcall exposes a C string.
     call(clients[0],18,string(b"visible\0suffix"))
     assert call(clients[0],16)==string(b"visible")
