@@ -3580,8 +3580,8 @@ const View = struct {
         const width = draw.Dx(v.target.r);
         const height = draw.Dy(v.target.r) - v.headerHeight(0);
         for (0..v.ncol) |i| {
-            const x = boundary(v.widths[0..v.ncol], i, @max(width, @as(i32, @intCast(v.ncol)) * 50), v.columnBase());
-            try out.print("{d:>11.7}{c}", .{ percent(x, @max(width, @as(i32, @intCast(v.ncol)) * 50)), if (i + 1 == v.ncol) @as(u8, '\n') else ' ' });
+            const x = v.pane(i).min.x;
+            try out.print("{d:>11.7}{c}", .{ percent(x, width), if (i + 1 == v.ncol) @as(u8, '\n') else ' ' });
         }
         try out.print("w {s}\n", .{h.headers[0].dumpLine(0)});
         for (0..v.ncol) |i| try out.print("c{d:>11} {s}\n", .{ i, h.headers[i + 1].dumpLine(i + 1) });
@@ -3741,10 +3741,11 @@ const View = struct {
     }
     // Divide the space left after the minimum tag and text sizes
     // proportionally. Keep those proportions when the desktop resizes.
-    // rowadd limits the old column's right edge before drawing Border.
-    // The new column may get just 50-Border pixels. Keep its weight positive.
+    // Only rowadd imposes a 50-pixel split limit. rowresize can make
+    // columns much narrower. Reserve the gutter and divider where possible
+    // while keeping a positive weight even for a minimum-width split.
     fn columnBase(v: *const View) i32 {
-        return @max(0, 49 - v.divider);
+        return @min(v.text_gutter + v.divider, @max(0, 49 - v.divider));
     }
     fn boundary(weights: []const i32, index: usize, span: i32, minimum: i32) i32 {
         if (index == 0) return 0;
@@ -3783,12 +3784,13 @@ const View = struct {
         // rowresize scales the right edge of each old column, then
         // inserts the border. Keep the final edge at the desktop edge.
         var widths = v.widths;
-        if (width != old_width and width >= 50 * v.ncol and old_width > 0) {
+        const minimum = v.columnBase() + 1;
+        if (width != old_width and width >= minimum * @as(i32, @intCast(v.ncol)) and old_width > 0) {
             var left: i32 = 0;
             for (0..v.ncol) |i| {
                 const remaining: i32 = @intCast(v.ncol - 1 - i);
                 const scaled: i32 = @intCast(@divTrunc(@as(i64, v.pane(i).max.x) * width, old_width));
-                const right = if (remaining == 0) width else std.math.clamp(scaled + v.divider, left + 50, width - 50 * remaining);
+                const right = if (remaining == 0) width else std.math.clamp(scaled + v.divider, left + minimum, width - minimum * remaining);
                 widths[i] = right - left - v.columnBase();
                 left = right;
             }
@@ -4564,7 +4566,7 @@ const View = struct {
         // rows.c rowclose widens only the next column, or the previous
         // one when removing the last. Include the freed divider, and
         // freeze pixel widths before changing the number of columns.
-        if (end != 0 and draw.Dx(v.target.r) >= 50 * v.ncol) {
+        if (end != 0 and draw.Dx(v.target.r) >= (v.columnBase() + 1) * @as(i32, @intCast(v.ncol))) {
             var widths = v.widths;
             var left: i32 = 0;
             for (0..v.ncol) |i| {
@@ -11804,6 +11806,36 @@ test "Acme resize and font redraw commit typing but preserve the caret and Escap
     try v.typeKey('X');
     try t.expect(std.mem.endsWith(u8, w.tag.items, "secondX\nthird"));
     try t.expectEqual(dot, w.dot);
+}
+
+test "Acme resizing scales narrow column edges independently of the split limit" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    v.ncol = 1;
+    v.addColumn();
+    v.dragColumn(1, 799);
+    for ([_]i32{ 420, 320, 800 }, [_]i32{ 373, 284, 707 }) |width, x| {
+        v.resize(try Image.init(a, draw.Rect(0, 0, width, 600), draw.XRGB32));
+        try t.expectEqual(x, v.pane(1).min.x);
+        try v.paint();
+    }
+    v.ncol = 1;
+    for (0..3) |_| v.addColumn();
+    for ([_]i32{ 500, 420, 800 }, [_][3]i32{
+        .{ 300, 420, 468 },
+        .{ 252, 353, 393 },
+        .{ 478, 670, 746 },
+    }) |width, starts| {
+        v.resize(try Image.init(a, draw.Rect(0, 0, width, 600), draw.XRGB32));
+        for (starts, 1..) |x, i| try t.expectEqual(x, v.pane(i).min.x);
+        try v.paint();
+    }
 }
 
 test "Acme resizing preserves complete rows and redistributes slack into the last pane" {
