@@ -3546,11 +3546,11 @@ const View = struct {
             // previous divider in place. Freeze widths before the split.
             var widths = v.widths;
             const last = v.ncol - 1;
-            for (0..last) |i| widths[i] = v.pane(i + 1).min.x - v.pane(i).min.x - column_base;
+            for (0..last) |i| widths[i] = v.pane(i + 1).min.x - v.pane(i).min.x - v.columnBase();
             const span = draw.Dx(v.pane(last));
-            const left = std.math.clamp(@divTrunc(3 * span, 5), 50, span - 50);
-            widths[last] = left - column_base;
-            widths[v.ncol] = span - left - column_base;
+            const left = std.math.clamp(@divTrunc(3 * span, 5) - v.divider, 50, span - 50) + v.divider;
+            widths[last] = left - v.columnBase();
+            widths[v.ncol] = span - left - v.columnBase();
             v.widths = widths;
         }
         v.selected = v.ncol;
@@ -3580,7 +3580,7 @@ const View = struct {
         const width = draw.Dx(v.target.r);
         const height = draw.Dy(v.target.r) - v.headerHeight(0);
         for (0..v.ncol) |i| {
-            const x = boundary(v.widths[0..v.ncol], i, @max(width, @as(i32, @intCast(v.ncol)) * 50), column_base);
+            const x = boundary(v.widths[0..v.ncol], i, @max(width, @as(i32, @intCast(v.ncol)) * 50), v.columnBase());
             try out.print("{d:>11.7}{c}", .{ percent(x, @max(width, @as(i32, @intCast(v.ncol)) * 50)), if (i + 1 == v.ncol) @as(u8, '\n') else ' ' });
         }
         try out.print("w {s}\n", .{h.headers[0].dumpLine(0)});
@@ -3711,7 +3711,7 @@ const View = struct {
             const width: f64 = @floatFromInt(draw.Dx(v.target.r));
             for (0..v.ncol) |i| {
                 const stop = if (i + 1 < v.ncol) starts[i + 1] else 100;
-                v.widths[i] = @intFromFloat(@max(1, 10 * ((stop - starts[i]) * width / 100 - column_base)));
+                v.widths[i] = @intFromFloat(@max(1, 10 * ((stop - starts[i]) * width / 100 - v.columnBase())));
             }
         }
         // coladd splits the previous last body for each command-line file.
@@ -3741,9 +3741,11 @@ const View = struct {
     }
     // Divide the space left after the minimum tag and text sizes
     // proportionally. Keep those proportions when the desktop resizes.
-    // rowadd allows either side of a split to shrink to 50 pixels.
-    // Use a base one pixel smaller so even that split has a positive weight.
-    const column_base = 49;
+    // rowadd limits the old column's right edge before drawing Border.
+    // The new column may get just 50-Border pixels. Keep its weight positive.
+    fn columnBase(v: *const View) i32 {
+        return @max(0, 49 - v.divider);
+    }
     fn boundary(weights: []const i32, index: usize, span: i32, minimum: i32) i32 {
         if (index == 0) return 0;
         if (index >= weights.len) return span;
@@ -3766,7 +3768,7 @@ const View = struct {
     fn pane(v: *const View, i: usize) draw.Rectangle {
         const widths = v.widths[0..v.visible()];
         const width = draw.Dx(v.target.r);
-        const minimum = @min(column_base, @divTrunc(width, @as(i32, @intCast(@max(1, widths.len)))));
+        const minimum = @min(v.columnBase(), @divTrunc(width, @as(i32, @intCast(@max(1, widths.len)))));
         return draw.Rect(boundary(widths, i, width, minimum), v.headerHeight(0), boundary(widths, i + 1, width, minimum) - v.dividerBefore(i + 1 < widths.len), v.target.r.max.y);
     }
     fn resize(v: *View, next: Image) void {
@@ -3787,7 +3789,7 @@ const View = struct {
                 const remaining: i32 = @intCast(v.ncol - 1 - i);
                 const scaled: i32 = @intCast(@divTrunc(@as(i64, v.pane(i).max.x) * width, old_width));
                 const right = if (remaining == 0) width else std.math.clamp(scaled + v.divider, left + 50, width - 50 * remaining);
-                widths[i] = right - left - column_base;
+                widths[i] = right - left - v.columnBase();
                 left = right;
             }
         }
@@ -4567,11 +4569,11 @@ const View = struct {
             var left: i32 = 0;
             for (0..v.ncol) |i| {
                 const right = if (i == end) v.target.r.max.x else v.pane(i + 1).min.x;
-                widths[i] = right - left - column_base;
+                widths[i] = right - left - v.columnBase();
                 left = right;
             }
             const neighbor = if (column == end) column - 1 else column + 1;
-            widths[neighbor] += widths[column] + column_base;
+            widths[neighbor] += widths[column] + v.columnBase();
             v.widths = widths;
         }
         std.mem.copyForwards(i32, v.widths[column..end], v.widths[column + 1 .. v.ncol]);
@@ -6942,8 +6944,8 @@ const View = struct {
             const removed = if (from + 1 == n) from else from + 1;
             std.mem.copyForwards(i32, starts[removed..n], starts[removed + 1 .. n + 1]);
             target = if (dest > from) dest else dest + 1;
-            const lo = starts[target - 1] + 50;
-            const hi = starts[target] - 50;
+            const lo = starts[target - 1] + 50 + v.divider;
+            const hi = starts[target] - v.dividerBefore(target < n - 1) - 50 + v.divider;
             if (lo > hi) return;
             std.mem.copyBackwards(i32, starts[target + 1 .. n + 1], starts[target..n]);
             starts[target] = std.math.clamp(x, lo, hi);
@@ -6970,12 +6972,12 @@ const View = struct {
         } else {
             // rowdragcol places the divider at the pointer, leaving
             // 80 pixels of text and a scrollbar on either side.
-            const lo = starts[from - 1] + 80 + v.scroll_width + v.divider;
-            const hi = starts[from + 1] - 80 - v.scroll_width;
+            const lo = starts[from - 1] + 80 + v.scroll_width;
+            const hi = v.pane(from).max.x - 80 - v.scroll_width;
             if (lo > hi) return;
-            starts[from] = std.math.clamp(x, lo - v.divider, hi - v.divider) + v.divider;
+            starts[from] = std.math.clamp(x, lo, hi) + v.divider;
         }
-        for (0..n) |j| v.widths[j] = starts[j + 1] - starts[j] - column_base;
+        for (0..n) |j| v.widths[j] = starts[j + 1] - starts[j] - v.columnBase();
         v.warp = draw.Pt(starts[target] + @divTrunc(v.scroll_width, 2), v.headerHeight(0) + @divTrunc(v.font.height, 2));
     }
     fn warpFile(v: *View, i: usize, w: *Window) void {
@@ -10273,8 +10275,8 @@ test "Acme dump round-trip restores dirty Unicode text, custom tags, fonts and c
     try client.control(&h, "dumpdir /sample path\ndump app\ndump app λ");
     try t.expectError(error.BadControl, client.control(&h, "dump \x00"));
     client.column = 1;
-    v.widths[0] = 520 - View.column_base;
-    v.widths[1] = 280 - View.column_base;
+    v.widths[0] = 520 - v.columnBase();
+    v.widths[1] = 280 - v.columnBase();
     try h.headers[0].init(a, "Newcol Exit λ");
     try h.headers[2].init(a, "New Δ");
     try v.saveDump(name);
@@ -13591,6 +13593,32 @@ test "Acme Delcol warns all dirty files, refuses clients, and disposes only the 
     try t.expectEqual(0, keep.column);
     try t.expectEqual(keep.id, v.focus);
     try t.expectEqual(1, v.ncol);
+}
+
+test "Acme column splits and edge drags account for Border after clamping" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 640, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    v.ncol = 1;
+    for (0..3) |_| v.addColumn();
+    try t.expectEqual(592, v.pane(3).min.x);
+    try t.expectEqual(48, draw.Dx(v.pane(3)));
+    v.addColumn();
+    try t.expectEqual(4, v.ncol);
+
+    v.resize(try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32));
+    for ([_]usize{ 2, 3, 3 }, [_]usize{ 1, 2, 0 }, [_]i32{ 799, 5, 799 }, [_]i32{ 710, 52, 672 }, [_]i32{ 710, 480, 752 }) |count, from, x, second, last| {
+        v.ncol = 1;
+        while (v.ncol < count) v.addColumn();
+        v.dragColumn(from, x);
+        try t.expectEqual(second, v.pane(1).min.x);
+        try t.expectEqual(last, v.pane(count - 1).min.x);
+    }
 }
 
 test "Acme Delcol leaves unrelated divider positions unchanged" {
