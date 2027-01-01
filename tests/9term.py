@@ -474,9 +474,19 @@ def menu(screen):
                   "Incorrect menu highlight " + label)
             check(im.color(left+2, cursor[1]+11) == "eaffea", "Incorrect menu fill " + label)
             if label == "first":
+                # menuhit keeps tracking through wheel and extra buttons.
+                # Releasing B2 first must still remember Snarf.
+                screen.button(5, True)
+                screen.button(5, False)
+                screen.button(3, True)
                 screen.move(x, y+34)
+                im = screen.snapshot("menu-chord")
+                check(im.color(left+2, y+34) == "448844",
+                      "Menu stopped tracking while middle was still down")
         finally:
             screen.button(2, False)
+            if label == "first":
+                screen.button(3, False)
 
 
 def chords(screen, cwd):

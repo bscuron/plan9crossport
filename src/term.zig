@@ -1171,6 +1171,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
     var win: Window = undefined;
     try win.openResizable(io, a, &env, "9term", size.w, size.h);
     defer win.close();
+    if (windows) win.notify_capture_loss = true;
     if (windows and rioMode(&env)) win.rio_pointers = true;
     try win.setCursor(cursors.bigarrow);
     var editor = Editor{ .io = io, .env = &env, .cook = cooked, .scroll = scroll };
@@ -1348,6 +1349,16 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                 const changed = mapped != buttons;
                 const pressed = mapped & ~buttons;
                 buttons = mapped;
+                // Capture loss cancels the gesture. It is not a release
+                // over the last highlighted menu item.
+                if (windows and m.cancelled) {
+                    menu = null;
+                    scrolling = null;
+                    selection = .{};
+                    chord = .none;
+                    dirty = true;
+                    continue;
+                }
                 const pos = d.Pt(m.x, m.y);
                 if (chord == .none and m.x >= 1 and m.x < 13 and (pressed == 1 or pressed == 2 or pressed == 4) and pressed == buttons) {
                     scrolling = .{ .button = pressed };
@@ -1369,12 +1380,15 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     continue;
                 }
                 if (menu) |*popup| {
-                    popup.select(pos);
-                    if (buttons != 2) {
-                        if (buttons == 0) if (popup.selected) |act| {
+                    // libdraw menuscan tracks while the opening button is
+                    // held, then returns the last highlighted item.
+                    if (buttons & 2 != 0) {
+                        popup.select(pos);
+                    } else {
+                        if (popup.selected) |act| {
                             last = act;
                             editor.action(act, &text, &grid, &session) catch |err| std.debug.print("9term: {s}\n", .{@errorName(err)});
-                        };
+                        }
                         menu = null;
                     }
                     dirty = true;
