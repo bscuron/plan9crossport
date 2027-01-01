@@ -716,3 +716,17 @@ and record its mtime. After a second, an explicit remove on the second
 file fid fails. Clunking the first file fid succeeds and removes the
 file without changing the recorded parent mtime. Clunking an unused
 fid also succeeds.
+
+### lib9p server fid pool
+
+Install a destroy callback on the C `allocfidpool` that logs the fid
+number and its aux label or blank. Allocate fid 4, label it one,
+close the allocation reference and retain a lookup. A duplicate
+allocation returns nil and logs a blank fid. Remove and close the
+map reference. A new lookup now returns nil and the destruction
+count is still one. Allocate fid 4 again, label it two, close the
+old lookup and close the new allocation reference. Freeing the pool
+completes the log in order of blank, one and two.
+
+The Zig tests cover that sequence and a fontsrv partial walk followed
+by clunk and ID reuse while a request retains the original cached data.

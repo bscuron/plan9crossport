@@ -85,6 +85,110 @@ test "distinguish clean EOF from truncated frame and enforce size" {
     try t.expectError(error.InvalidLength, receive(&r, &buf));
 }
 
+/// lib9p fid pool. The map and each request hold separate references.
+/// Pool operations synchronize membership and lifetime. The server remains
+/// responsible for synchronizing updates to the per-fid value.
+pub fn FidPool(comptime Value: type) type {
+    return struct {
+        const Pool = @This();
+        const Destroy = *const fn (*Fid) void;
+        pub const Fid = struct {
+            id: u32,
+            value: Value = .{},
+            allocator: std.mem.Allocator,
+            destroy: ?Destroy,
+            refs: std.atomic.Value(usize) = .init(1),
+
+            pub fn retain(f: *Fid) *Fid {
+                _ = f.refs.fetchAdd(1, .monotonic);
+                return f;
+            }
+            pub fn close(f: *Fid) void {
+                if (f.refs.fetchSub(1, .acq_rel) != 1) return;
+                if (f.destroy) |drop| drop(f);
+                f.allocator.destroy(f);
+            }
+        };
+
+        io: Io,
+        allocator: std.mem.Allocator,
+        destroy: ?Destroy = null,
+        mutex: Io.Mutex = .init,
+        map: std.AutoHashMapUnmanaged(u32, *Fid) = .empty,
+
+        /// On success the caller must close its reference. As in allocfid,
+        /// a duplicate destroys the unused blank fid and returns null.
+        pub fn alloc(pool: *Pool, id: u32) !?*Fid {
+            const f = try pool.allocator.create(Fid);
+            f.* = .{ .id = id, .allocator = pool.allocator, .destroy = pool.destroy };
+            var inserted = false;
+            defer if (!inserted) f.close();
+            pool.mutex.lockUncancelable(pool.io);
+            defer pool.mutex.unlock(pool.io);
+            const result = try pool.map.getOrPut(pool.allocator, id);
+            if (result.found_existing) return null;
+            result.value_ptr.* = f.retain();
+            inserted = true;
+            return f;
+        }
+
+        pub fn lookup(pool: *Pool, id: u32) ?*Fid {
+            pool.mutex.lockUncancelable(pool.io);
+            defer pool.mutex.unlock(pool.io);
+            const f = pool.map.get(id) orelse return null;
+            return f.retain();
+        }
+
+        /// Return the map's reference. The number can be reused immediately.
+        pub fn remove(pool: *Pool, id: u32) ?*Fid {
+            pool.mutex.lockUncancelable(pool.io);
+            defer pool.mutex.unlock(pool.io);
+            const pair = pool.map.fetchRemove(id) orelse return null;
+            return pair.value;
+        }
+
+        /// Drop all map references outside the lock, leaving an empty pool.
+        pub fn deinit(pool: *Pool) void {
+            pool.mutex.lockUncancelable(pool.io);
+            var old = pool.map;
+            pool.map = .empty;
+            pool.mutex.unlock(pool.io);
+            defer old.deinit(pool.allocator);
+            var it = old.valueIterator();
+            while (it.next()) |f| f.*.close();
+        }
+    };
+}
+
+test "fid removal releases the number before the last request releases its data" {
+    const t = std.testing;
+    const State = struct {
+        generation: u8 = 0,
+        var destroyed: [3]u8 = undefined;
+        var n: usize = 0;
+        fn destroy(f: *FidPool(@This()).Fid) void {
+            destroyed[n] = f.value.generation;
+            n += 1;
+        }
+    };
+    State.n = 0;
+    var pool = FidPool(State){ .io = t.io, .allocator = t.allocator, .destroy = State.destroy };
+    const first = (try pool.alloc(4)).?;
+    first.value.generation = 1;
+    first.close();
+    const pending = pool.lookup(4).?;
+    try t.expect(try pool.alloc(4) == null);
+    pool.remove(4).?.close();
+    try t.expect(pool.lookup(4) == null);
+    try t.expectEqual(1, State.n);
+    const second = (try pool.alloc(4)).?;
+    second.value.generation = 2;
+    pending.close();
+    second.close();
+    pool.deinit();
+    try t.expectEqualSlices(u8, &.{ 0, 1, 2 }, &State.destroyed);
+}
+
 /// lib9p dispatch for synthetic files with OREAD-only open callbacks and
 /// no create, write or wstat handlers. Check after the fid lookup. Remove
 /// still goes through the server so it can release the fid before replying.
