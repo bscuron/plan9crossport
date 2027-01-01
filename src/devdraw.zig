@@ -708,6 +708,26 @@ pub const Device = struct {
             stack.state.expose(read);
         }
     }
+    // memload follows byte-aligned clear windows without applying their
+    // clips. An unaligned layer or an obscured refresh window instead
+    // draws a temporary image using that layer's clip.
+    fn loadClip(d: *Device, id: StorageId) ?Rect {
+        var current = id;
+        var offset = draw.ZP;
+        while (d.views.get(current)) |v| {
+            const l = v.window;
+            if (!l.byteAligned() or (!l.clear and l.refresh != null)) {
+                var target = l.image;
+                d.clipWindow(current, &target, .target);
+                if (!draw.rectclip(&target.clipr, target.r)) return draw.ZR;
+                return draw.rectsubpt(target.clipr, offset);
+            }
+            if (!l.clear) return null;
+            offset = draw.addpt(offset, l.delta());
+            current = d.screens.getPtr(v.screen).?.base;
+        }
+        return null;
+    }
     fn transfer(d: *Device, r: *Io.Reader, op: u8) !void {
         const id = try number(r);
         const im = try d.drawable(id);
@@ -721,10 +741,20 @@ pub const Device = struct {
             _ = try mem.unloadmemimage(im, area, bytes);
             if (d.views.get(try d.resolve(id))) |v| d.saveSource(v, area, true);
         } else {
-            const load = if (op == 'y') mem.loadmemimage(im, area, r.buffered()) else mem.cloadmemimage(im, area, r.buffered());
+            const resolved = try d.resolve(id);
+            const clip = d.loadClip(resolved);
+            var temp: ?Image = if (clip != null) try Image.init(d.a, area, im.chan) else null;
+            defer if (temp) |*tmp| tmp.deinit();
+            const target = temp orelse im;
+            const load = if (op == 'y') mem.loadmemimage(target, area, r.buffered()) else mem.cloadmemimage(target, area, r.buffered());
             const consumed = load catch return error.BadWriteImage;
             r.toss(consumed);
-            var view = d.views.get(try d.resolve(id));
+            if (clip) |bounds| {
+                var dst = im;
+                dst.clipr = bounds;
+                try mem.memimagedraw(dst, area, target, area.min, null, area.min, .S);
+            }
+            var view = d.views.get(resolved);
             var loaded = area;
             while (view) |v| {
                 const stack = d.screens.getPtr(v.screen).?;

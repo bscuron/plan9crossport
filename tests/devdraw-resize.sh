@@ -352,6 +352,46 @@ void hiddenwrites(int clipped) {
         freeimage(base);
     }
 }
+void packedloads(int compressed) {
+    // Aligned and offset windows, covered backing and refresh windows,
+    // then an aligned child whose parent has a one-pixel offset.
+    ulong chan[]={GREY1,GREY2,GREY4};
+    for(int c=0;c<3;c++)for(int mode=0;mode<6;mode++){
+        Image *base=allocimage(display,Rect(0,0,16,4),chan[c],0,DBlack);
+        Screen *s=allocscreen(base,display->black,0);
+        // allocwindow always requests the display channel.
+        Image *win=_allocimage(nil,display,Rect(0,0,8,4),chan[c],0,DBlack,s->id,(mode==3 || mode==4)?Refnone:Refbackup);
+        if(!win)sysfatal("packed window: %r");
+        if(mode!=0 && mode!=4 && originwindow(win,ZP,Pt(1,0))<0)sysfatal("packed origin: %r");
+        Image *cover=mode>=2 && mode<=4?_allocimage(nil,display,Rect(6,0,8,4),chan[c],0,DBlack,s->id,Refbackup):nil;
+        if(mode>=2 && mode<=4 && !cover)sysfatal("packed cover: %r");
+        Screen *nested=mode==5?allocscreen(win,display->black,0):nil;
+        if(mode==5 && !nested)sysfatal("nested screen: %r");
+        Image *dst=nested?_allocimage(nil,display,win->r,chan[c],0,DBlack,nested->id,Refbackup):win;
+        if(!dst)sysfatal("nested: %r");
+        replclipr(win,0,Rect(2,0,6,4));
+        if(nested)replclipr(dst,0,Rect(0,0,1,4));
+        Rectangle r=Rect(0,1,8,2);
+        uchar block[29],row[8];
+        int n=bytesperline(r,win->depth);
+        snprint((char*)block,sizeof block,"%11d %11d ",r.max.y,n+1);
+        block[24]=128+n-1;
+        memset(block+25,0xff,n);
+        if(compressed){
+            if(cloadimage(dst,r,block,n+25)!=n+25)sysfatal("packed compressed: %r");
+        }else if(loadimage(dst,r,block+25,n)!=n)sysfatal("packed load: %r");
+        if(cover)freeimage(cover);
+        n=unloadimage(base,Rect(0,1,16,2),row,sizeof row);
+        if(n!=2*win->depth)sysfatal("packed read: %r");
+        print("packed %d %d %d",compressed,c,mode);
+        for(int x=0;x<n;x++)print(" %.2ux",row[x]);
+        print("\n");
+        if(nested){ freeimage(dst); freescreen(nested); }
+        freeimage(win);
+        freescreen(s);
+        freeimage(base);
+    }
+}
 void clippedbase(void) {
     Image *base,*a,*b;
     Screen *first,*second;
@@ -754,6 +794,8 @@ void main(int argc, char **argv) {
   unloadclip(1);
   loadclip(0);
   loadclip(1);
+  packedloads(0);
+  packedloads(1);
   hiddenwrites(0);
   hiddenwrites(1);
   freescreenbase();
