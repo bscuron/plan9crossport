@@ -55,30 +55,9 @@ fn announceTcp(io: std.Io, ip: net.IpAddress) !net.Socket {
 
     // Io's POSIX reuse_address also sets SO_REUSEPORT, allowing two
     // announcements on the same address to receive each other's calls.
-    const T = std.Io.Threaded;
-    const sys = posix.system;
-    var addr: T.PosixAddress = undefined;
-    const len = T.addressToPosix(&ip, &addr);
-    const rc = sys.socket(addr.any.family, posix.SOCK.STREAM, 0);
-    switch (posix.errno(rc)) {
-        .SUCCESS => {},
-        .MFILE => return error.ProcessFdQuotaExceeded,
-        .NFILE => return error.SystemFdQuotaExceeded,
-        .AFNOSUPPORT => return error.AddressFamilyUnsupported,
-        else => |e| return posix.unexpectedErrno(e),
-    }
-    const socket = net.Socket{ .handle = @intCast(rc), .address = ip };
+    const socket = try @import("tcpbind.zig").bind(io, ip);
     errdefer socket.close(io);
-    const one: i32 = 1;
-    _ = sys.setsockopt(socket.handle, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(i32));
-    switch (posix.errno(sys.bind(socket.handle, &addr.any, len))) {
-        .SUCCESS => {},
-        .ACCES, .PERM => return error.AccessDenied,
-        .ADDRINUSE => return error.AddressInUse,
-        .ADDRNOTAVAIL => return error.AddressUnavailable,
-        else => |e| return posix.unexpectedErrno(e),
-    }
-    switch (posix.errno(sys.listen(socket.handle, 8))) {
+    switch (posix.errno(posix.system.listen(socket.handle, 8))) {
         .SUCCESS => return socket,
         .ADDRINUSE => return error.AddressInUse,
         else => |e| return posix.unexpectedErrno(e),
