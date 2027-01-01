@@ -139,13 +139,24 @@ const Input = struct {
 
     // Bgetrune treats a failed read as the end of this stream. For
     // example, an open directory is empty, and other files still print.
-    fn hasData(in: *Input) bool {
-        if (in.eof) return false;
-        _ = in.reader.interface.peekByte() catch {
-            in.eof = true;
-            return false;
-        };
-        return true;
+    fn peekRune(in: *Input, offset: usize) ?utf.Rune {
+        if (in.eof) return null;
+        const reader = &in.reader.interface;
+        const lead = (reader.peek(offset + 1) catch return null)[offset];
+        const bytes = reader.peek(offset + utf.required(lead)) catch return null;
+        return utf.decode(bytes[offset..]);
+    }
+
+    fn pageReady(inputs: []Input) bool {
+        // get(0) refills the first file's one-rune lookahead before
+        // pr flushes the previous page. An exhausted first file gives
+        // a blank cell if another merged file still has a complete rune.
+        if (inputs[0].peekRune(0)) |r| {
+            _ = inputs[0].peekRune(r.width);
+            return true;
+        }
+        for (inputs[1..]) |*in| if (in.peekRune(0) != null) return true;
+        return false;
     }
 
     fn next(in: *Input, a: Allocator, o: *const Options) !?Record {
@@ -321,10 +332,8 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
     // which pushes back just the final byte of the first rune. The next
     // decode sees a lone continuation byte, or EOF if it was the last byte.
     if (down) {
-        const reader = &inputs[0].reader.interface;
-        const lead = reader.peekByte() catch return false;
-        const bytes = reader.peek(utf.required(lead)) catch return false;
-        reader.toss(utf.decode(bytes).?.width - 1);
+        const first = inputs[0].peekRune(0) orelse return false;
+        inputs[0].reader.interface.toss(first.width - 1);
         if (physical_rows == 0) return true;
     }
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -342,6 +351,10 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
     }
     var finished = false;
     while (!finished) {
+        if (!down) {
+            if (!Input.pageReady(inputs)) break;
+            try out.flush();
+        }
         // Suppressed pages skip numberLabel() but still emit separators
         // through put(), which increments Line before checking Fpage.
         const skipped = page + 1 < o.first;
@@ -372,7 +385,7 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
             }
             if (last < records.items.len) {
                 for (inputs) |*in| {
-                    if (in.hasData()) break;
+                    if (in.peekRune(0) != null) break;
                 } else records.items.len = last;
             }
         } else {
@@ -401,6 +414,8 @@ fn printPages(io: Io, alloc: Allocator, zone: ?Str, o: *const Options, inputs: [
         // actual emitted newlines before ending a buffered page.
         const rows = if (down) cols[0].len else (count + o.columns - 1) / o.columns;
         if (rows == 0) break;
+        // Down columns call nexbuf before the first get(0).
+        if (down) try out.flush();
         if (down and rows <= display_rows and cols[0][rows - 1].end == .eof) finished = true;
         page += 1;
         if (skipped) {
@@ -504,6 +519,8 @@ pub fn run(io: Io, alloc: Allocator, zone: ?Str, args: Args, out: *Io.Writer) !u
                 continue;
             };
             readers[opened] = .{ .file = f, .name = name, .reader = f.readerStreaming(io, &buffers[opened]) };
+            // mustopen reads the first rune of each merge file in order.
+            if (o.mode == .merge) _ = readers[opened].peekRune(0);
             opened += 1;
         }
         if (opened != group) continue;
