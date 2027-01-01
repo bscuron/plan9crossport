@@ -21,18 +21,87 @@ pub const Entry = struct {
         for (e.fields, 0..) |t, i| if (eq(t.attr, key) and eq(t.value, value)) return i;
         return null;
     }
-    /// Prefer the matching tuple's line, wrapping around to its beginning.
     pub fn lookup(e: Entry, index: usize, attr: Str) ?Str {
-        const line = e.fields[index].line;
-        for (e.fields[index..]) |t| {
-            if (t.line != line) break;
-            if (eq(t.attr, attr)) return t.value;
-        }
-        for (e.fields[0..index]) |t| if (t.line == line and eq(t.attr, attr)) return t.value;
-        for (e.fields) |t| if (eq(t.attr, attr)) return t.value;
-        return null;
+        return (ndbfindattr(e, index, attr) orelse return null).value;
     }
 };
+
+pub const Ndbvlen = 64;
+
+/// Prefer the matching tuple's line, wrapping around to its beginning.
+/// A null index searches in entry order. The result borrows the entry.
+pub fn ndbfindattr(e: Entry, index: ?usize, attr: Str) ?*const Tuple {
+    if (index) |i| {
+        const line = e.fields[i].line;
+        for (e.fields[i..]) |*t| {
+            if (t.line != line) break;
+            if (eq(t.attr, attr)) return t;
+        }
+        for (e.fields[0..i]) |*t| if (t.line == line and eq(t.attr, attr)) return t;
+    }
+    for (e.fields) |*t| if (eq(t.attr, attr)) return t;
+    return null;
+}
+
+fn copyValue(buf: *[Ndbvlen]u8, value: Str) void {
+    const n = @min(value.len, Ndbvlen - 1);
+    @memcpy(buf[0..n], value[0..n]);
+    @memset(buf[n..], 0);
+}
+
+pub fn ndblookval(e: Entry, index: ?usize, attr: Str, buf: *[Ndbvlen]u8) ?*const Tuple {
+    const field = ndbfindattr(e, index, attr) orelse return null;
+    copyValue(buf, field.value);
+    return field;
+}
+
+/// The cursor borrows a parsed database or an ordered index result.
+/// A match advances past its entire entry, including any duplicate keys.
+pub const Search = struct {
+    remaining: []const Entry,
+    index: ?usize = null,
+};
+
+pub fn ndbsearch(db: []const Entry, s: *Search, key: Str, val: Str) ?Entry {
+    s.* = .{ .remaining = db };
+    return ndbsnext(s, key, val);
+}
+
+pub fn ndbsnext(s: *Search, key: Str, val: Str) ?Entry {
+    while (s.remaining.len != 0) {
+        const entry = s.remaining[0];
+        s.remaining = s.remaining[1..];
+        s.index = entry.match(key, val) orelse continue;
+        return entry;
+    }
+    s.index = null;
+    return null;
+}
+
+/// The complete value and optional matching entry borrow the database.
+pub fn ndbgetvalue(db: []const Entry, search: ?*Search, key: Str, val: Str, attr: Str, found: ?*?Entry) ?Str {
+    var scratch: Search = undefined;
+    const s = search orelse &scratch;
+    if (found) |p| p.* = null;
+    var hit = ndbsearch(db, s, key, val);
+    while (hit) |entry| : (hit = ndbsnext(s, key, val)) {
+        const value = entry.lookup(s.index.?, attr) orelse continue;
+        if (found) |p| p.* = entry;
+        return value;
+    }
+    return null;
+}
+
+pub fn ndbgetval(db: []const Entry, search: ?*Search, key: Str, val: Str, attr: Str, buf: ?*[Ndbvlen]u8) ?Entry {
+    var entry: ?Entry = null;
+    const value = ndbgetvalue(db, search, key, val, attr, &entry) orelse {
+        if (buf) |b| b[0] = 0;
+        return null;
+    };
+    if (buf) |b| copyValue(b, value);
+    return entry;
+}
+
 /// Tuples borrow the input bytes. Use an arena for the database lifetime.
 pub fn parse(a: Alloc, bytes: Str) ![]const Entry {
     var db: std.ArrayList(Entry) = .empty;
@@ -165,13 +234,13 @@ fn flatten(a: Alloc, files: []const Source) ![]const Entry {
 }
 
 pub fn query(db: []const Entry, key: Str, val: Str, result: ?Str, out: *Io.Writer) !void {
-    for (db) |e| {
-        const i = e.match(key, val) orelse continue;
-        if (result) |attr| {
-            const value = e.lookup(i, attr) orelse continue;
-            try out.print("{s}\n", .{value});
-            return;
-        }
+    if (result) |attr| {
+        const value = ndbgetvalue(db, null, key, val, attr, null) orelse return;
+        return out.print("{s}\n", .{value});
+    }
+    var search: Search = undefined;
+    var hit = ndbsearch(db, &search, key, val);
+    while (hit) |e| : (hit = ndbsnext(&search, key, val)) {
         for (e.fields) |t| try t.print(out);
         try out.writeByte('\n');
     }
@@ -220,12 +289,9 @@ pub fn run(io: Io, gpa: Alloc, root: ?Str, argv: Args, out: *Io.Writer, ip: bool
             const log = if (eq(file.path, path.?) and eq(args[0], "database") and args[1].len == 0) &discard.writer else out;
             const entries = try file.candidates(io, a, args[0], args[1], log);
             if (result) |attr| {
-                for (entries) |entry| {
-                    const i = entry.match(args[0], args[1]) orelse continue;
-                    const value = entry.lookup(i, attr) orelse continue;
-                    for (0..count) |_| try out.print("{s}\n", .{value});
-                    return 0;
-                }
+                const value = ndbgetvalue(entries, null, args[0], args[1], attr, null) orelse continue;
+                for (0..count) |_| try out.print("{s}\n", .{value});
+                return 0;
             } else try query(entries, args[0], args[1], null, out);
         }
     }
@@ -559,4 +625,35 @@ test "ipattr treats hexadecimal-only names differently from alphabetic domains" 
     try t.expectEqualStrings("dom", ipattr("a.example"));
     try t.expectEqualStrings("ip", ipattr("2001:db8::1"));
     try t.expectEqualStrings("ip", ipattr("192.0.2.12"));
+}
+
+test "ndbgetvalue skips missing attributes and resumes at the next entry" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const long = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789tail";
+    const db = try parse(arena.allocator(), "sys=a other=x\ntag=default\n prev=one tag=early sys=a tag=" ++ long ++ " sys=a\nsys=a tag=next\n");
+    var search: Search = undefined;
+    var found: ?Entry = null;
+    try t.expectEqualStrings(long, ndbgetvalue(db, &search, "sys", "a", "tag", &found).?);
+    const e = found.?;
+    try t.expectEqual(3, search.index.?);
+    try t.expectEqualStrings("default", ndbfindattr(e, null, "tag").?.value);
+    try t.expectEqualStrings("one", ndbfindattr(e, search.index, "prev").?.value);
+
+    var buf: [Ndbvlen]u8 = @splat('!');
+    try t.expect(ndblookval(e, search.index, "absent", &buf) == null);
+    try t.expectEqual('!', buf[0]);
+    try t.expectEqualStrings(long, ndblookval(e, search.index, "tag", &buf).?.value);
+    try t.expectEqualStrings(long[0..63], std.mem.sliceTo(&buf, 0));
+    const next = ndbsnext(&search, "sys", "a").?;
+    try t.expectEqualStrings("next", next.lookup(search.index.?, "tag").?);
+    try t.expect(ndbsnext(&search, "sys", "a") == null);
+
+    try t.expectEqual(e.offset, ndbgetval(db, null, "sys", "a", "tag", &buf).?.offset);
+    try t.expectEqualStrings(long[0..63], std.mem.sliceTo(&buf, 0));
+    try t.expect(ndbgetval(db, null, "sys", "a", "absent", &buf) == null);
+    try t.expectEqual(0, buf[0]);
+    try t.expect(ndbgetvalue(db, null, "sys", "a", "absent", &found) == null);
+    try t.expect(found == null);
 }
