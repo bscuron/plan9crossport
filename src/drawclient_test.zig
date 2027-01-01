@@ -280,6 +280,7 @@ test "libdraw named attachment, public screen, stacking and window origins" {
         try t.expectEqual(cache_id, mixed.cache.?.image.id);
     }
     if (env.get("P9_TEST_FONT")) |spec| {
+        try checkRawReads(&d);
         if (env.get("P9_TEST_CURVES")) |reference| try checkPackedFiles(&d, reference);
         try checkPackedTransfer(&d);
         try checkScaledMetrics(&d, spec);
@@ -293,6 +294,35 @@ test "libdraw named attachment, public screen, stacking and window origins" {
         try checkDefaultSubfonts(&d);
         try checkDisplayFormats(&d, spec);
     }
+}
+
+fn checkRawReads(d: *Display) !void {
+    const Case = struct { width: usize, height: usize, bytes: usize, consumed: usize, err: ?anyerror };
+    for ([_]Case{
+        .{ .width = 65469, .height = 2, .bytes = 130938, .consumed = 0, .err = error.InvalidStride },
+        .{ .width = 65437, .height = 2, .bytes = 130874, .consumed = 65437, .err = error.InvalidStride },
+        .{ .width = 65436, .height = 2, .bytes = 130873, .consumed = 130872, .err = null },
+        .{ .width = 1000, .height = 66, .bytes = 65999, .consumed = 65999, .err = error.EndOfStream },
+    }) |case| {
+        const data = try d.a.alloc(u8, 60 + case.bytes);
+        defer d.a.free(data);
+        _ = try std.fmt.bufPrint(data, "         k8           0           0 {d:>11} {d:>11} ", .{ case.width, case.height });
+        @memset(data[60..], 0);
+        var input = std.Io.Reader.fixed(data);
+        const id = d.image_id;
+        if (case.err) |err| try t.expectError(err, d.readImage(&input)) else {
+            const im = try d.readImage(&input);
+            try im.free();
+        }
+        try t.expectEqual(60 + case.consumed, input.seek);
+        try t.expectEqual(id + 1, d.image_id);
+    }
+    var packed_input = std.Io.Reader.fixed("         k1          -3           0           6           1 \x00\x00");
+    const im = try d.readImage(&packed_input);
+    defer im.free() catch {};
+    var row: [2]u8 = undefined;
+    try t.expectEqual(2, try im.unloadImage(im.r, &row));
+    try t.expectEqualSlices(u8, &.{ 248, 3 }, &row);
 }
 
 fn checkPackedFiles(d: *Display, reference: []const u8) !void {
