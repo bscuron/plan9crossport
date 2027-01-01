@@ -374,6 +374,28 @@ check(".ds A abc def\n.if '\\*A'abc def' ok\n.if !'\\*A'abc def' no")
 check(".ie 0 ignored\n" * 20 + ".el yes")
 check(".ie 0 ignored\n" * 21 + "end", status=1)
 
+# Tabs advance to the next four-rune stop, including the zero-width
+# escape that tmac.s uses at the beginning of an IP label.
+check("\\w'abc'\tx")
+check("\tx\nα\tβ\tz\nab\tb\nabc\tc\n\\&\ttag")
+check(".nf\n\tindented\nx\t\ttwo tabs")
+for document in (
+    "plain\n.PP\nnext",
+    ".PP\nfirst\n.PP\nsecond\n.LP\nflush",
+    ".SH \"ignored\"\nHeading\nStill bold\n.LP\nbody",
+    ".NH\nA\n.NH 2\nB\n.NH 3\nC\n.NH\nD\n.NH 0\nE\n.PP\ntext",
+    ".QP\nfirst\n.LP\nbody\n.QP\nquote\n.IE\nrest",
+    ".QS\nfirst\n.PP\nnext\n.QE\nend",
+    ".LP\none\n.QS\nquote\n.QS\nnested\n.QE\nback\n.QE\nend",
+    ".LP\nx\n.RS\n.QP\nsecond\n.RE\nplain",
+    ".LP\nx\n.RS\n.SH\nsecond\n.RE\nplain",
+    ".QS\nquote\n.QE\n.PP\nend",
+    ".RS\n.PP\nnested\n.RE\n.PP\nback",
+    ".IP alpha 10\ntext\n.IP beta\ntext\n.PP\nend",
+    ".LP\nintro\n.IP α\none\n.IP xx\ntwo\n.IP abc\nthree\n.IP\nfour",
+):
+    check(document, "-ms")
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     src = root / "doc"

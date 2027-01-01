@@ -57,8 +57,12 @@ pub const Manuscript = struct {
         var item_width: usize = 5;
         var parents: [64]usize = undefined;
         var level: usize = 0;
+        var quotes: usize = 0;
         var item = false;
         if (terminal) try out.writeAll(".uf 4\n");
+        // tmac.s installs NP at page position zero. In htmlroff this runs
+        // on the first text, after any spacing and temporary indent requests.
+        if (html) try out.writeAll(".ll 3960u\n.de NP\n.sp 360u\n.ti 0\n..\n.wh 0 NP\n");
         var continued = false;
         if (!html and !terminal) try out.writeAll(".sp 1i\n");
         while (lines.next()) |line| {
@@ -103,26 +107,35 @@ pub const Manuscript = struct {
                 if (title and terminal) {
                     try out.print(".sp {d}\n", .{title_after});
                     title = false;
-                } else if (!first) try out.writeAll(".sp\n");
+                } else if (!first or html) try out.writeAll(".sp\n");
+                if (html) {
+                    const indent = base + quotes * 5;
+                    try out.print(".ll 4320u\n.in {d}n\n.ti {d}n\n", .{ indent, indent });
+                }
                 try out.writeAll(if (terminal) ".ul\n" else ".ft B\n");
                 if (eq(cmd, "NH")) {
                     const depth = std.math.clamp(std.fmt.parseInt(usize, args, 10) catch 1, 1, headings.len);
+                    if (html and eq(args, "0")) headings[0] = 0;
                     headings[depth - 1] += 1;
                     @memset(headings[depth..], 0);
-                    for (headings[0..depth], 0..) |v, i| {
+                    const visible = if (html) @min(5, depth) else depth;
+                    for (headings[0..visible], 0..) |v, i| {
                         if (i > 0) try out.writeByte('.');
                         try out.print("{d}", .{v});
                     }
-                    try out.writeAll(".  ");
+                    try out.writeAll(if (html) ".\n" else ".  ");
                 }
+                // SH and NH set a font for the following input until RT.
+                if (html) continue;
                 const label = if (eq(cmd, "SH") and args.len > 0) args else lines.next() orelse "";
                 try out.print("{s}\n.br\n.ft R\n", .{label});
                 first = false;
                 continue;
             }
-            if (eq(cmd, "PP") or eq(cmd, "LP") or eq(cmd, "IP") or eq(cmd, "QP")) {
+            if (eq(cmd, "PP") or eq(cmd, "LP") or eq(cmd, "IP") or eq(cmd, "QP") or (html and (eq(cmd, "IE") or eq(cmd, "QS") or eq(cmd, "QE")))) {
                 active = true;
                 item = eq(cmd, "IP");
+                if (html and eq(cmd, "QE")) quotes -|= 1;
                 try out.print(".br\n.fi\n.ul 0\n.in {d}n\n", .{base});
                 if (title) {
                     if (terminal) try out.print(".sp {d}\n", .{title_after}) else try out.writeAll(".sp 486u\n");
@@ -130,14 +143,32 @@ pub const Manuscript = struct {
                 } else if (!first or html) {
                     try out.writeAll(if (terminal) ".sp 1\n" else ".sp 36u\n");
                 }
-                if (first and html) try out.writeAll(".sp 360u\n");
+                if (html) {
+                    try out.writeAll(".ft 1\n.ll 4320u\n");
+                    const indent = base + quotes * 5;
+                    if (quotes > 0) try out.print(".in {d}n\n", .{indent});
+                    // QS calls LP before changing margins. Each LP resets
+                    // the line length but retains the current left indent.
+                    if (!item and !eq(cmd, "PP")) try out.print(".ti {d}n\n", .{indent});
+                    if (eq(cmd, "QS")) {
+                        quotes += 1;
+                        try out.writeAll(".in +5n\n.ll -5n\n");
+                    }
+                }
                 if (eq(cmd, "PP")) try out.writeAll(".ti +5n\n");
-                if (eq(cmd, "QP")) try out.writeAll(".in 5n\n");
+                if (eq(cmd, "QP")) {
+                    if (html) {
+                        try out.print(".in +5n\n.ll -5n\n.ti {d}n\n", .{base + quotes * 5 + 5});
+                    } else try out.writeAll(".in 5n\n");
+                }
                 if (eq(cmd, "IP")) {
                     var fields = args;
                     const tag = argument(&fields);
                     item_width = std.fmt.parseInt(u16, argument(&fields), 10) catch item_width;
-                    try out.print(".in {d}n\n.ti {d}n\n.ta {d}n\n{s}\t\\c\n", .{ base + item_width, base, item_width, tag });
+                    if (html) {
+                        try out.print(".in +{d}n\n", .{item_width});
+                        if (args.len > 0) try out.print(".ti {d}n\n\\&{s}\t\\c\n", .{ base, tag });
+                    } else try out.print(".in {d}n\n.ti {d}n\n.ta {d}n\n{s}\t\\c\n", .{ base + item_width, base, item_width, tag });
                 }
                 first = false;
                 continue;
@@ -177,6 +208,7 @@ pub const Manuscript = struct {
                 base += if (item) item_width else 5;
                 item = false;
                 item_width = 5;
+                if (html) try out.writeAll(".br\n.ft 1\n.ll 4320u\n");
                 if (eq(cmd, "QS")) try out.writeAll(".sp\n");
                 try out.print(".in {d}n\n", .{base});
                 continue;
@@ -187,6 +219,7 @@ pub const Manuscript = struct {
                     base = parents[level];
                 }
                 try out.print(".in {d}n\n", .{base});
+                if (html) try out.writeAll(".br\n.ft 1\n.ll 4320u\n");
                 if (eq(cmd, "QE")) try out.writeAll(".sp\n");
                 continue;
             }

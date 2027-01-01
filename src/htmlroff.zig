@@ -93,6 +93,7 @@ pub const Renderer = struct {
     prior_offset: i64 = 720,
     prior_length: i64 = 0,
     line_started: bool = false,
+    tab_column: u2 = 0, // runinput advances tabs to the next multiple of four runes.
     continued: bool = false,
     input_depth: u8 = 0,
     definition: ?Definition = null,
@@ -764,13 +765,18 @@ pub const Renderer = struct {
         try r.out.print("&#{d};", .{c});
     }
     fn literal(r: *Renderer, value: u21, fill: bool) !void {
+        if (value == '\t') {
+            const spaces = 4 - @as(usize, r.tab_column);
+            r.tab_column = 0;
+            for (0..spaces) |_| try r.put(if (fill) ' ' else 160);
+            return;
+        }
+        r.tab_column +%= 1;
         if (value == 39) {
             try r.out.writeAll("&rsquo;");
         } else if (value == 96) {
             try r.out.writeAll("&lsquo;");
-        } else if (!fill and value == ' ') try r.put(160) else if (value == '\t') {
-            for (0..3) |_| try r.put(if (fill) ' ' else 160);
-        } else try r.put(value);
+        } else if (!fill and value == ' ') try r.put(160) else try r.put(value);
     }
 
     // Like getqarg in htmlroff/t2.c, stop at MaxLine-1 runes or
@@ -841,6 +847,7 @@ pub const Renderer = struct {
                 s = s[next.width..];
                 if (next.value > 127) {
                     try r.style(f);
+                    r.tab_column +%= 1;
                     try r.put(next.value);
                     continue;
                 }
@@ -891,10 +898,14 @@ pub const Renderer = struct {
                         }
                     },
                     'C' => std.debug.print("htmlroff: {s}:{d}: ignoring {s}C\n", .{ r.source.path, r.source.line, r.escape }),
-                    '&', '%' => try r.open(f),
+                    '&', '%' => {
+                        try r.open(f);
+                        r.tab_column +%= 1;
+                    },
                     '|', '^', '{', '}' => continue,
                     ' ' => {
                         try r.style(f);
+                        r.tab_column +%= 1;
                         try r.put(160);
                     },
                     '0' => {
@@ -903,6 +914,7 @@ pub const Renderer = struct {
                     },
                     '<', '>', '@' => {
                         try r.style(f);
+                        r.tab_column +%= 1;
                         try r.out.writeByte(if (c == '@') '&' else c);
                     },
                     'c' => {
@@ -930,6 +942,7 @@ pub const Renderer = struct {
                         }
                         if (c == 'w') {
                             try r.style(f);
+                            r.tab_column +%= @truncate(std.fmt.count("{d}", .{arg.count}));
                             try r.out.print("{d}", .{arg.count});
                         }
                         if (arg.eof or arg.joined) return;
@@ -963,6 +976,7 @@ pub const Renderer = struct {
                             r.font_number = 1;
                             try r.changeFont(f);
                         }
+                        r.tab_column +%= 1;
                         try r.put(try r.lookup(f, name));
                         if (roman) {
                             r.font_number = saved;
@@ -972,6 +986,7 @@ pub const Renderer = struct {
                     },
                     else => {
                         try r.style(f);
+                        r.tab_column +%= 1;
                         try r.put(if (c == 'e' or c == '\\') utf.decode(escape).?.value else c);
                     },
                 }
@@ -989,6 +1004,7 @@ pub const Renderer = struct {
         try r.newline(f, false);
     }
     fn newline(r: *Renderer, f: anytype, generated: bool) !void {
+        r.tab_column = 0;
         if (!r.line_started) {
             try r.space(f.spacing);
         } else if (!f.fill or f.center > 0) try r.close();
