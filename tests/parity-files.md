@@ -704,3 +704,15 @@ directory, clone the fid with a zero-element walk. A read at the
 previous directory byte count on the clone returns EOF. A walk from
 the open root to the regular file allows reading without another
 open. Opening that walked fid reports `open on open file`.
+
+### ramfs parent permissions on remove and clunk
+
+Run the C `ramfs -i` over private pipes and attach once as the owner
+and again as visitor. Walk the built-in file as visitor and open it
+with ORCLOSE. The first attempt fails with permission denied. Change
+the root mode to 0777 through the owner fid, retry the open, and walk
+the same file on a separate visitor fid. Change the root mode to 0755
+and record its mtime. After a second, an explicit remove on the second
+file fid fails. Clunking the first file fid succeeds and removes the
+file without changing the recorded parent mtime. Clunking an unused
+fid also succeeds.

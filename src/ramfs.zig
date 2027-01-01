@@ -275,12 +275,18 @@ const Server = struct {
         if (f.mode != null) n.opens -= 1;
         if (!remove and (f.mode orelse 0) & 64 == 0) return null;
         const parent = &s.nodes[n.parent].?;
-        if (s.image != null or n.readonly or parent.readonly or f.index == 0 or !parent.permits(f.user, 2)) return denied;
+        if (s.image != null or n.readonly or parent.readonly or f.index == 0) return denied;
+        // ramfs ropen/rcreate already checked parent write access for
+        // ORCLOSE. Only an explicit rremove rechecks and timestamps it.
+        if ((remove or s.backend != null) and !parent.permits(f.user, 2)) return denied;
+        if (remove and s.backend == null) parent.stat.mtime = now;
         if (n.isDir()) for (s.nodes) |node| if (node) |other| {
             if (other.parent == f.index) return "directory not empty";
         };
-        parent.stat.mtime = now;
-        if (s.backend != null) parent.stat.qid.version +%= 1;
+        if (s.backend != null) {
+            parent.stat.mtime = now;
+            parent.stat.qid.version +%= 1;
+        }
         n.deinit(s.a);
         s.nodes[f.index] = null;
         return s.checkpoint();
@@ -511,7 +517,11 @@ const Server = struct {
             },
             else => {},
         }
-        const index = s.lookup(t.fid) orelse return if (s.image != null) "unassigned fid" else badfid;
+        const index = s.lookup(t.fid) orelse {
+            // ramfs newfid supplies a blank fid and rclunk accepts it.
+            if (t.kind == .Tclunk and s.image == null and s.backend == null) return null;
+            return if (s.image != null) "unassigned fid" else badfid;
+        };
         if (t.kind == .Tclunk or t.kind == .Tremove) return s.close(index, t.kind == .Tremove, now);
         const f = &s.fids.items[index];
         if (!s.valid(f)) return missing;
@@ -751,4 +761,34 @@ test "separate clients share nodes, release remove-on-close and reject stale fid
     try expect(.Rcreate, (try first.respond(&.{ .kind = .Tcreate, .fid = 1, .name = "tmp", .mode = 2, .perm = 0o666 }, 2)).kind);
     try expect(.Rerror, (try first.respond(&.{ .kind = .Tstat, .fid = 2 }, 2)).kind);
     try expect(.Rstat, (try first.respond(&.{ .kind = .Tstat, .fid = 1 }, 2)).kind);
+}
+
+test "ramfs checks parent permissions at ORCLOSE open and at explicit remove" {
+    const t = std.testing;
+    var s = try Server.init(t.allocator, "owner", 1);
+    defer s.deinit();
+    try t.expectEqual(.Rattach, (try s.respond(&.{ .kind = .Tattach, .fid = 1, .uname = "owner" }, 1)).kind);
+    try t.expectEqual(.Rattach, (try s.respond(&.{ .kind = .Tattach, .fid = 2, .uname = "visitor" }, 1)).kind);
+    var walk = Msg{ .kind = .Twalk, .fid = 2, .newfid = 3, .nwalk = 1 };
+    walk.names[0] = "file";
+    try t.expectEqual(.Rwalk, (try s.respond(&walk, 1)).kind);
+    const open_remove = Msg{ .kind = .Topen, .fid = 3, .mode = 64 };
+    try t.expectEqualStrings(denied, (try s.respond(&open_remove, 2)).ename);
+
+    var buf: [128]u8 = undefined;
+    var changes = p.Stat.nulldir();
+    changes.mode = dir | 0o777;
+    try t.expectEqual(.Rwstat, (try s.respond(&.{ .kind = .Twstat, .fid = 1, .stat = try changes.encode(&buf) }, 3)).kind);
+    try t.expectEqual(.Ropen, (try s.respond(&open_remove, 3)).kind);
+    walk.newfid = 4;
+    try t.expectEqual(.Rwalk, (try s.respond(&walk, 3)).kind);
+    changes.mode = dir | 0o755;
+    try t.expectEqual(.Rwstat, (try s.respond(&.{ .kind = .Twstat, .fid = 1, .stat = try changes.encode(&buf) }, 4)).kind);
+    try t.expectEqualStrings(denied, (try s.respond(&.{ .kind = .Tremove, .fid = 4 }, 5)).ename);
+    try t.expectEqual(.Rstat, (try s.respond(&.{ .kind = .Tstat, .fid = 3 }, 5)).kind);
+    try t.expectEqual(.Rclunk, (try s.respond(&.{ .kind = .Tclunk, .fid = 3 }, 6)).kind);
+    try t.expectEqualStrings(missing, (try s.respond(&walk, 7)).ename);
+    try t.expectEqual(4, s.nodes[0].?.stat.mtime);
+    try t.expectEqual(.Rclunk, (try s.respond(&.{ .kind = .Tclunk, .fid = 100 }, 8)).kind);
+    try t.expectEqualStrings(badfid, (try s.respond(&.{ .kind = .Tstat, .fid = 100 }, 8)).ename);
 }
