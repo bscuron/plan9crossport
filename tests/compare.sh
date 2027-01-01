@@ -1012,7 +1012,7 @@ printf 'apple\tfruit\t%%also\n' > "$tmp/see.terms"
 (
     launcher=$(cd "$(dirname "$nine")" && pwd)/9
     cd "$tmp"
-    trap 'rm -f see.terms' EXIT
+    trap 'rm -f see.terms foo[1-9] foo.see foo.regular foo.hier foo.all' EXIT
     "$launcher" make.index input > got
 )
 cmp src/index-test.txt "$tmp/got"

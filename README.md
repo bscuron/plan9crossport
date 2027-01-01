@@ -113,7 +113,8 @@ are separate processes and require an installation of their own.
 | `htmlfmt [-a] [-u url] [-c charset] [-l width] [files ...]` | Render HTML as wrapped text with optional URLs |
 | `spell [-abcvx] [-f dictionary] [files ...]` and `sprog [-abcCvx] [-f dictionary]` | Check roff text or one word per line with embedded American and British spelling tables. |
 | `dict [-Dk] [-d dict] [-c command] [word]` and `mkindex -d dict` | Search indexed dictionaries or generate headword offsets under `$dictpath` or `$PLAN9/dict`. Supports simple Russian, Webster, Roget, slang and movie records with partial formatting. |
-| `make.index [files ...]` | Format troff IX records, sort rotated entries and page ranges, and merge optional see.terms references in memory. |
+| `doclean`, `deroman`, `range.prep`, `rotate`, `range.sort`, `range.collapse`, `reroman`, `num.collapse`, `gen.key`, `see.prep`, `final.sort`, `hierarchy`, `format` | Run individual book index stages on files or standard input using the bundled awk and sort |
+| `make.index [files ...]` | Format troff IX records and merge cross-references from `see.terms`. Like the original, writes or replaces `foo1` through `foo9`, `foo.see`, `foo.regular`, `foo.hier` and `foo.all` in the working directory. |
 | `tbl [files ...]` | Translate troff tables with column widths, numeric alignment, fonts, centering, rules, boxes and custom separators. |
 | `eqn [-e] [-dxy] [files ...]` | Generate troff requests for display and inline equations with character spacing, definitions, fractions, radicals and scripts. |
 | `troff [-Na] [-Tutf] [-rname] [-mpackage] [files ...]` and `nroff` | Set paragraphs using UTF device metrics, ASCII or terminal output, simple macros, strings and numeric registers. |

@@ -290,7 +290,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .htmlfmt => return @import("htmlfmt.zig").run(io, alloc, args, out),
         .spell, .sprog => return @import("spell.zig").run(io, alloc, args, out, cmd == .spell),
         .dict, .mkindex => return @import("dict.zig").run(io, alloc, env, args, out, cmd == .mkindex),
-        .@"make.index" => return @import("bookindex.zig").run(io, alloc, args, out),
+        .@"make.index", .doclean, .deroman, .@"range.prep", .rotate, .@"range.sort", .@"range.collapse", .reroman, .@"num.collapse", .@"gen.key", .@"see.prep", .@"final.sort", .hierarchy, .format => return @import("bookindex.zig").run(io, alloc, env, cmd, args, out),
         .tbl => return @import("tbl.zig").run(io, alloc, args, out),
         .eqn => return @import("eqn.zig").run(io, alloc, args, out),
         .troff, .nroff => return @import("troff.zig").run(io, alloc, env, args, out, cmd == .nroff),
