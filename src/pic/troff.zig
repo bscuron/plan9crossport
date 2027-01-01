@@ -132,7 +132,7 @@ pub fn render(d: Device, drawing: *layout.Layout, params: Str, ending: Str, n: u
         try out.writeByte(' ');
         try number(out, v);
     }
-    try out.print("\n... 0.000i {f}i {f}i 0.000i\n.nr 00 \\n(.u\n.nf\n.PS {f}i {f}i {s}\n.lf {d}\n", .{ fixed(d.height), fixed(d.width), fixed(d.height), fixed(d.width), params, n });
+    try out.print("\n... {f}i {f}i {f}i {f}i\n.nr 00 \\n(.u\n.nf\n.PS {f}i {f}i {s}\n.lf {d}\n", .{ fixed(d.point(b.lo).x), fixed(d.height), fixed(d.width), fixed(d.point(b.hi).y), fixed(d.height), fixed(d.width), params, n });
     var previous = d.origin;
     for (drawing.objects.items) |o| {
         try primitive(d, o, previous);

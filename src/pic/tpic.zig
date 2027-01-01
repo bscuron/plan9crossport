@@ -16,17 +16,9 @@ const Device = struct {
     fn init(out: *Writer, drawing: *const layout.Layout, opts: []const u8, pen: *i32) Device {
         const b = drawing.bounds;
         const delta = b.hi.sub(b.lo);
-        const scale = drawing.vars.get("scale");
-        var width = delta.x / scale;
-        var height = delta.y / scale;
-        var options = std.mem.tokenizeAny(u8, opts, " \t");
-        if (options.next()) |s| {
-            width = std.fmt.parseFloat(f64, s) catch width;
-            if (delta.x != 0) height = width * delta.y / delta.x;
-            if (options.next()) |t| height = std.fmt.parseFloat(f64, t) catch height;
-        }
-        width *= 1000;
-        height *= 1000;
+        const size = device.pictureSize(drawing, opts);
+        const width = size.x * 1000;
+        const height = size.y * 1000;
         return .{
             .out = out,
             .origin = b.lo,
@@ -53,7 +45,7 @@ fn integer(v: f64) !i32 {
 fn fixed(out: *Writer, v: f64, comptime decimals: usize) !void {
     var buf: [600]u8 = undefined;
     const fmt: @import("../floatfmt.zig").Format = .{ .printf = true, .verb = 'f', .precision = decimals };
-    const str = if (std.math.isFinite(v)) try fmt.render(&buf, v) else try std.fmt.bufPrint(&buf, "{d}", .{v});
+    const str = if (std.math.isFinite(v)) try fmt.render(&buf, v) else device.nonfinite(v);
     for (str.len..@max(str.len, decimals + 3)) |_| try out.writeByte(' ');
     try out.writeAll(str);
 }

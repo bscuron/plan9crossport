@@ -98,9 +98,9 @@ const Context = struct {
             if (eof) return c.diagnose(name, first + std.mem.countScalar(u8, body, '\n'), "", null, "end of file inside .PS/.PE", .{});
             if (drawing.objects.items.len != 0) {
                 if (c.tex) {
-                    try @import("pic/tpic.zig").render(c.out, &drawing, options, &c.pen);
+                    try @import("pic/tpic.zig").render(c.out, &drawing, line[3..], &c.pen);
                 } else {
-                    const d = Device.init(c.out, &drawing, options, c.svg);
+                    const d = Device.init(c.out, &drawing, line[3..], c.svg);
                     if (c.svg) try @import("pic/svg.zig").render(d, drawing.objects.items) else try @import("pic/troff.zig").render(d, &drawing, line[3..], ending, n + 1);
                 }
             }
