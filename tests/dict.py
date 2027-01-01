@@ -1,4 +1,4 @@
-"""Exercise binary World and tagged Collins Thesaurus records without dictionary data."""
+"""Exercise World and Collins dictionary formats using synthetic records."""
 import os
 from pathlib import Path
 import struct
@@ -61,3 +61,35 @@ with tempfile.TemporaryDirectory() as tmp:
     for text in (bytes(range(0xfb)), b"\xfe" + pairs, b"\xff" + pairs):
         book.write_bytes(world(b"x", b"", text))
         compare("ce", "-c", "#0p")
+
+    # All six French, Spanish and Italian directions share the >tag< format.
+    first = b">H<cafe>ac<>X<food >[<hidden>]< >AA< >oe< >~~< >bad<\n"
+    second = b">H<n>TI<o>X<>B<bold>I<italic>R< >{<omit>]< >Di<>AC<\n"
+    for name in ("fe", "ef", "se", "es", "ie", "ei"):
+        (root / name).write_bytes(first + second + b">H<end>X<\n")
+        (root / (name + "index")).write_text(f"cafe\t0\nno\t{len(first)}\n")
+        compare(name, "-c", "/.*/P")
+    exercise("fe", f"0\tcafé\n{len(first)}\tño\n{len(first)+len(second)}\tend\n".encode())
+    compare("fe", "-D", "-c", "#0p")
+    letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    accents = b" ".join(bytes([c]) + b">" + tag + b"<" for c in letters
+                        for tag in (b"AC", b"GR", b"CI", b"UM", b"TI", b"CE"))
+    (root / "fe").write_bytes(b">H<" + accents + b">X<>~<>EL<>supe<>supo<>OE<\n>H<end>X<\n")
+    compare("fe", "-c", "#0h")
+    compare("fe", "-c", "#0p")
+
+    # German uses font switches, numeric symbols and overstruck accents.
+    first = b"\x05h\x06gru^:\x90\x05p\x06hello \x93 \xba1\xba \xba333\xba\r"
+    second = b"\x05h\x06bach\x05p\x06stream\r"
+    for name in ("ge", "eg"):
+        (root / name).write_bytes(first + second)
+        (root / (name + "index")).write_text(f"bach\t{len(first)}\ngruss\t0\n")
+        compare(name, "-c", "/.*/P")
+    exercise("ge", f"0\tgrüß\n{len(first)}\tbach\n".encode())
+    numbers = [1, 4, 7, 11, 69, 114, *range(340, 357), 384, 445, "0x45", "010"]
+    specials = b"".join(b"\xba" + str(n).encode() + b"\xba" for n in numbers)
+    accents = b" ".join(bytes([c, 94, mark]) for c in letters for mark in b"/\\:,~^")
+    symbols = bytes(c for c in range(256) if c not in (5, 6, 0xba))
+    (root / "ge").write_bytes(b"\x05h\x06" + accents + b"\x05p\x06" + specials + symbols + b"\r")
+    compare("ge", "-c", "#0h")
+    compare("ge", "-c", "#0p")

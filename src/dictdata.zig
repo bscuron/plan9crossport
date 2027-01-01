@@ -1,6 +1,6 @@
 // Dictionary catalogue and character names from Plan 9 dict/utils.c and pgw.c.
 const Str = []const u8;
-pub const Format = enum { simple, roget, pgw, slang, movie, thesaurus, world, other };
+pub const Format = enum { simple, roget, pgw, slang, movie, thesaurus, world, collins, german, other };
 pub const Book = struct { name: Str, desc: Str, path: Str, index: Str, format: Format };
 pub const books = [_]Book{
     .{ .name = "oed", .desc = "Oxford English Dictionary, 2nd Ed.", .path = "oed2", .index = "oed2index", .format = .other },
@@ -17,12 +17,12 @@ pub const books = [_]Book{
     .{ .name = "edu", .desc = "Wolters-Noordhoff English->Dutch", .path = "world/woltdata/sandic06.dat", .index = "world/woltdata/edindex", .format = .world },
     .{ .name = "fie", .desc = "WSOY Finnish->English", .path = "world/werndata/sandic32.dat", .index = "world/werndata/fieindex", .format = .world },
     .{ .name = "efi", .desc = "WSOY English->Finnish", .path = "world/werndata/sandic31.dat", .index = "world/werndata/efiindex", .format = .world },
-    .{ .name = "fe", .desc = "Collins French->English", .path = "fe", .index = "feindex", .format = .other },
-    .{ .name = "ef", .desc = "Collins English->French", .path = "ef", .index = "efindex", .format = .other },
-    .{ .name = "ge", .desc = "Collins German->English", .path = "ge", .index = "geindex", .format = .other },
-    .{ .name = "eg", .desc = "Collins English->German", .path = "eg", .index = "egindex", .format = .other },
-    .{ .name = "ie", .desc = "Collins Italian->English", .path = "ie", .index = "ieindex", .format = .other },
-    .{ .name = "ei", .desc = "Collins English->Italian", .path = "ei", .index = "eiindex", .format = .other },
+    .{ .name = "fe", .desc = "Collins French->English", .path = "fe", .index = "feindex", .format = .collins },
+    .{ .name = "ef", .desc = "Collins English->French", .path = "ef", .index = "efindex", .format = .collins },
+    .{ .name = "ge", .desc = "Collins German->English", .path = "ge", .index = "geindex", .format = .german },
+    .{ .name = "eg", .desc = "Collins English->German", .path = "eg", .index = "egindex", .format = .german },
+    .{ .name = "ie", .desc = "Collins Italian->English", .path = "ie", .index = "ieindex", .format = .collins },
+    .{ .name = "ei", .desc = "Collins English->Italian", .path = "ei", .index = "eiindex", .format = .collins },
     .{ .name = "je", .desc = "Sanshusha Japanese->English", .path = "world/sansdata/sandic18.dat", .index = "world/sansdata/jeindex", .format = .world },
     .{ .name = "jek", .desc = "Sanshusha Japanese->English (Kanji index)", .path = "world/sansdata/sandic18.dat", .index = "world/sansdata/jekindex", .format = .world },
     .{ .name = "ej", .desc = "Sanshusha English->Japanese", .path = "world/sansdata/sandic18.dat", .index = "world/sansdata/ejindex", .format = .world },
@@ -34,8 +34,8 @@ pub const books = [_]Book{
     .{ .name = "en", .desc = "Kunnskapforlaget English->Norwegian", .path = "world/kunndata/sandic27.dat", .index = "world/kunndata/enindex", .format = .world },
     .{ .name = "re", .desc = "Leon Ungier Russian->English", .path = "re", .index = "reindex", .format = .simple },
     .{ .name = "er", .desc = "Leon Ungier English->Russian", .path = "re", .index = "erindex", .format = .simple },
-    .{ .name = "se", .desc = "Collins Spanish->English", .path = "se", .index = "seindex", .format = .other },
-    .{ .name = "es", .desc = "Collins English->Spanish", .path = "es", .index = "esindex", .format = .other },
+    .{ .name = "se", .desc = "Collins Spanish->English", .path = "se", .index = "seindex", .format = .collins },
+    .{ .name = "es", .desc = "Collins English->Spanish", .path = "es", .index = "esindex", .format = .collins },
     .{ .name = "swe", .desc = "Esselte Studium Swedish->English", .path = "world/essedata/sandic34.dat", .index = "world/essedata/sweindex", .format = .world },
     .{ .name = "esw", .desc = "Esselte Studium English->Swedish", .path = "world/essedata/sandic33.dat", .index = "world/essedata/eswindex", .format = .world },
     .{ .name = "movie", .desc = "Movies -- by title", .path = "movie/data", .index = "movtindex", .format = .movie },

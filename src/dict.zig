@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const Str = []const u8;
 const utf = @import("utf.zig");
 const data = @import("dictdata.zig");
+const collins = @import("dictcollins.zig");
 const world = @import("dictworld.zig");
 const Matcher = @import("regexp.zig").Matcher;
 
@@ -28,6 +29,7 @@ fn folded(buf: []u8, s: Str) !Str {
 }
 fn nextEntry(format: data.Format, book: Str, start: usize) usize {
     if (start >= book.len) return book.len;
+    if (format == .german) return collins.germanEnd(book, start) orelse book.len;
     if (format == .world) return start + world.size(book[start..]);
     if (format == .pgw) {
         var rest = book[start + 1 ..];
@@ -44,6 +46,7 @@ fn nextEntry(format: data.Format, book: Str, start: usize) usize {
         const line = book[pos..][0 .. std.mem.findScalar(u8, book[pos..], '\n') orelse (book.len - pos)];
         if (switch (format) {
             .simple => true,
+            .collins => starts(line, ">H<") and pos + line.len < book.len,
             .thesaurus => starts(line, "*L") and pos + line.len < book.len,
             .slang => starts(line, "me "),
             .movie => starts(line, "$$"),
@@ -58,6 +61,7 @@ const Printer = struct {
     out: *Io.Writer,
     col: usize = 0,
     limit: usize = 60,
+    debug_offset: ?usize = null,
     // outchar counts every byte of raw records. outrune counts a single
     // column for each translated character, including non-ASCII runes.
     pub fn byte(p: *Printer, c: u8) !void {
@@ -282,6 +286,7 @@ const Printer = struct {
                 try p.nl(0);
             },
             .pgw => try p.pgw(entry, cmd),
+            .collins, .german => try collins.print(p, entry, cmd, format == .german),
             .world => try world.print(p, entry, cmd),
             .thesaurus => try p.thesaurus(entry, cmd),
             .roget => try p.roget(entry, cmd),
@@ -337,10 +342,11 @@ const Session = struct {
     }
     fn entryEnd(s: *Session, pos: usize) ?usize {
         if (pos >= s.book.len) return null;
+        if (s.format == .german) return collins.germanEnd(s.book, pos);
         const end = nextEntry(s.format, s.book, pos);
-        // thesnextoff requires a following *L line. Only mkindex falls
+        // Both tagged formats require a following header. Only mkindex falls
         // back to EOF when the marker is missing.
-        if (s.format == .thesaurus and end == s.book.len) return null;
+        if ((s.format == .thesaurus or s.format == .collins) and end == s.book.len) return null;
         if (s.format == .world and end - pos < 6) return null;
         return end;
     }
@@ -404,6 +410,7 @@ const Session = struct {
             if (all) try s.out.print("{d}\t", .{s.current});
             if (cmd == 'a') try s.out.print("#{d}\n", .{pos}) else {
                 var p = Printer{ .out = s.out, .col = if (all) 4 + @as(usize, @intFromBool(s.current > 10)) else 0 };
+                if (s.debug) p.debug_offset = pos;
                 if (s.entryEnd(pos)) |end| {
                     try p.print(s.format, s.book[pos..end], cmd);
                 } else {
@@ -476,6 +483,7 @@ pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
         try out.writeAll(switch (info.format) {
             .pgw => @embedFile("pgw-key.txt"),
             .slang, .movie, .thesaurus => "No key\n",
+            .collins, .german => "No pronunciation key yet\n",
             .other => return error.UnsupportedDictionary,
             else => "No pronunciation key.\n",
         });
@@ -492,6 +500,7 @@ pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
             const end = nextEntry(info.format, book, pos);
             try out.print("{d}\t", .{pos});
             var p = Printer{ .out = out, .col = 4, .limit = 2000 };
+            if (debug) p.debug_offset = pos;
             try p.print(info.format, book[pos..end], 'h');
             try p.nl(0);
             pos = end;
@@ -547,4 +556,21 @@ test "Collins and World headwords and record boundaries" {
     try printer.print(.world, binary, 'h');
     try printer.print(.world, binary, 'p');
     try std.testing.expectEqualStrings("café\ncafé (1) tea\n\nあ\nあ ․\n", out.buffered());
+}
+
+test "Paperback Collins headwords, accents, pronunciation tags and German symbols" {
+    var buf: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var printer = Printer{ .out = &out };
+    const french = ">H<cafe>ac<>X<>[<hidden>]<coffee\n>H<end>X<\n";
+    const end = nextEntry(.collins, french, 0);
+    try std.testing.expectEqualStrings(">H<end>X<\n", french[end..]);
+    try printer.print(.collins, french[0..end], 'h');
+    try printer.print(.collins, french[0..end], 'p');
+    const german = "\x05h\x06gru^:\x90\x05p\x06 \xba69\xba \xba333\xba\r";
+    try std.testing.expectEqual(german.len, nextEntry(.german, german ++ german, 0));
+    try std.testing.expectEqual(german.len, nextEntry(.german, german ++ "tail", 0));
+    try printer.print(.german, german, 'h');
+    try printer.print(.german, german, 'p');
+    try std.testing.expectEqualStrings("café\ncafé.  coffee\ngrüß\ngrüß ♦ \\N'333' \n", out.buffered());
 }
