@@ -587,3 +587,19 @@ the body offset is zero. The body still contains `aλbc` and the tag
 again contains `scratch-λ Del Snarf Undo Put | Look`. A regular
 `del` fails because the file is modified. Force deletion of this
 disposable window with `windel(w, 1)` or `Window.del(true)`.
+
+### libacme event channel
+
+Feed C `wineventchan` a private `Win` with the following event bytes
+buffered and an `fsread` stub returning EOF. The last record ends
+with a space and has no newline.
+
+```text
+MX1 1 2 0 \nMX0 3 0 3 Del\nKI0 1 0 1 x\nKI0 1 0 1\x20
+```
+
+The first two receives yield `MX 0 3 2 Del` and `KI 0 1 0 x`
+with the expanded range and original flag on the first event.
+The last receive yields nil. The Zig `Events.pump` test splits the
+expansion across two 9P reads and checks for a closed queue after
+the same pair of events.

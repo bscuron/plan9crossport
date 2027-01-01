@@ -581,6 +581,22 @@ pub const Events = struct {
             ev.offset += part.len;
         }
     }
+    /// Reader task for wineventchan. Use io.concurrent with a dedicated
+    /// Window connection, since the synchronous 9P client has one active fid.
+    /// The queue owns each event by value and closes in place of the nil
+    /// sentinel. Parser and transport errors are available to the task owner.
+    pub fn pump(ev: *Events, io: Io, channel: *Io.Queue(Event)) !void {
+        defer channel.close(io);
+        while (ev.next() catch |err| switch (err) {
+            error.TruncatedEvent => return,
+            else => return err,
+        }) |event| {
+            channel.putOne(io, event) catch |err| switch (err) {
+                error.Closed => return,
+                error.Canceled => return err,
+            };
+        }
+    }
     pub fn reply(ev: *Events, event: *const Event) !void {
         var buf: [64]u8 = undefined;
         var out = Io.Writer.fixed(&buf);
@@ -595,6 +611,35 @@ pub const Events = struct {
         try c.write(0, bytes);
     }
 };
+
+test "libacme event channel delivers complete events and ends on a partial final record" {
+    const t = std.testing;
+    const io = t.io;
+    var responses: [512]u8 = undefined;
+    var len: usize = 0;
+    for ([_]@import("ninep.zig").Message{
+        .{ .kind = .Rread, .data = "MX1 1 2 0 \nMX0 3 0 3 D" },
+        .{ .kind = .Rread, .data = "el\nKI0 1 0 1 x\nKI0 1 0 1 " },
+        .{ .kind = .Rread },
+    }) |msg| len += (try msg.encode(responses[len..])).len;
+    var input = Io.Reader.fixed(responses[0..len]);
+    var requests = Io.Writer.Allocating.init(t.allocator);
+    defer requests.deinit();
+    var w = Window{ .id = 7, .session = undefined, .event_open = true };
+    w.session.client = .{ .reader = &input, .writer = &requests.writer, .fid = 3 };
+    var ev = Events{ .window = &w };
+    var channel: Io.Queue(Event) = .init(&.{});
+    var reader = try io.concurrent(Events.pump, .{ &ev, io, &channel });
+    defer _ = reader.cancel(io) catch {};
+    const first = try channel.getOne(io);
+    const second = try channel.getOne(io);
+    try t.expectError(error.Closed, channel.getOne(io));
+    try reader.await(io);
+    try t.expectEqualStrings("Del", first.interpret().text);
+    try t.expectEqual(2, first.interpret().flag);
+    try t.expectEqualStrings("x", second.interpret().text);
+    try t.expectEqual(3, w.session.client.fid);
+}
 
 test "libacme reassembles split event headers, 256-rune expansions and chorded arguments" {
     const runes = comptime blk: {
