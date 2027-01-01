@@ -124,7 +124,7 @@ const Document = struct {
     changes: std.ArrayList(Window.Change) = .empty,
     revision: usize = 0,
     // filemark advances the sequence even before the first delta.
-    pending_mark: enum { none, unsaved, saved } = .none,
+    pending_mark: enum { none, deferred, unsaved, saved } = .none,
     saved_revision: ?usize = 0,
     dirty: bool = false,
     stamp: ?DiskState = null,
@@ -603,9 +603,14 @@ const Window = struct {
         w.doc.stamp = null;
         w.doc.generation +%= 1;
     }
+    // Drawing and 9P reads should not publish a same-name filemark.
+    fn checkMenu(w: *Window, h: *Host) !void {
+        if (w.doc.pending_mark != .deferred) try w.syncMenu(h);
+    }
     // Match winsettag1. Invalidate the generated words when a keyboard
     // edit touches them. Keep the user's command suffix after the bar.
     fn syncMenu(w: *Window, h: *Host) !void {
+        if (w.doc.pending_mark == .deferred) w.doc.pending_mark = .unsaved;
         const cached = if (h.editor) |v| v.hasTyping(w) else false;
         return w.updateMenu(h, cached);
     }
@@ -616,7 +621,7 @@ const Window = struct {
         const redo = menu_enabled and w.doc.revision < w.doc.changes.items.len;
         const changed = switch (w.doc.pending_mark) {
             .none => w.doc.saved_revision != w.doc.revision,
-            .unsaved => true,
+            .deferred, .unsaved => true,
             .saved => false,
         };
         const put = menu_enabled and w.name_len > 0 and (cached or changed);
@@ -959,7 +964,7 @@ const Window = struct {
         }
     }
     fn ctl(w: *Window, h: *Host, out: *Io.Writer, verbose: bool) !void {
-        try w.syncMenu(h);
+        try w.checkMenu(h);
         try out.print("{d:>11} {d:>11} {d:>11} {d:>11} {d:>11} ", .{ w.id, runes(w.tag.items), runes(w.doc.body.items), @intFromBool(w.isdir), @intFromBool(w.dirty) });
         if (!verbose) return;
         const width: u32 = @intCast(@max(0, w.frame_width orelse @as(i32, @intCast(h.size.w))));
@@ -1011,6 +1016,7 @@ const Window = struct {
                 w.tag.shrinkRetainingCapacity(end);
                 w.keep_tag_height = true;
                 w.tag_dot = zero;
+                if (w.doc.pending_mark == .deferred) try w.syncMenu(h);
             } else if (eq(line, "menu") or eq(line, "nomenu")) {
                 w.file_menu = eq(line, "menu");
                 w.menu_origin = 'F';
@@ -1062,7 +1068,13 @@ const Window = struct {
                     try view.syncMenu(h);
                 }
             } else if (std.mem.startsWith(u8, line, "name ")) {
-                try w.changeName(h, line[5..]);
+                // xfidctlwrite marks before winsetname compares names.
+                // An unchanged name clears Redo but skips winsettag.
+                if (eq(w.tag.items[0..w.name_len], line[5..])) {
+                    for (w.doc.views.items) |view| if (!view.deleted) try view.checkMenu(h);
+                    w.discardRedo(h.a);
+                    w.doc.pending_mark = .deferred;
+                } else try w.changeName(h, line[5..]);
             } else return error.BadControl;
         }
     }
@@ -1297,6 +1309,7 @@ const Window = struct {
                         t.len = w.tag.items.len;
                     }
                 };
+                if (bytes.len != 0 and w.doc.pending_mark == .deferred) try w.syncMenu(h);
             },
             .body => {
                 const end = w.doc.body.items.len;
@@ -2309,7 +2322,7 @@ const Session = struct {
         var out = Io.Writer.fixed(&s.buf);
         switch (n.kind) {
             .tag => {
-                try w.syncMenu(h);
+                try w.checkMenu(h);
                 return slice(w.tag.items, t.offset, buf.len);
             },
             .body => return slice(body, t.offset, buf.len),
@@ -4336,7 +4349,7 @@ const View = struct {
                 v.fill(r, 0xffffff);
             }
             for (s.windows[0..s.len]) |w| {
-                if (!(v.tagging and v.header == null and v.focus == w.id)) try w.syncMenu(v.host);
+                if (!(v.tagging and v.header == null and v.focus == w.id)) try w.checkMenu(v.host);
                 try v.tag(i, .file, w, null);
                 var r = v.slot(i, w);
                 const body = v.bodyArea(i, w);
@@ -13361,6 +13374,32 @@ test "Acme lookup events carry absolute filenames, addresses and source rune coo
             try t.expectEqualStrings(expected, e.expanded.text.bytes());
         }
     }
+}
+
+test "Acme ctl repeating the current name discards Redo without refreshing the tag" {
+    const t = std.testing;
+    var h = Host{ .io = t.io, .a = t.allocator, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("fileλ");
+    try w.write(&h, .body, "a");
+    try w.history(&h, false);
+    try w.write(&h, .ctl, "name fileλ\n");
+    try w.history(&h, true);
+    try t.expectEqualStrings("", w.doc.body.items);
+    try t.expect(!w.dirty);
+    var buf: [512]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try w.ctl(&h, &out, true);
+    try t.expect(std.mem.endsWith(u8, out.buffered(), "          1           0 "));
+    var s = Session{ .h = &h };
+    defer s.reset();
+    var tag = Fid{ .node = .{ .kind = .tag, .id = w.id } };
+    const read = Msg{ .kind = .Tread, .count = 256 };
+    try t.expectEqualStrings("fileλ Del Snarf Redo | Look ", try s.read(&tag, &read));
+    try w.control(&h, "menu");
+    try t.expectEqualStrings("fileλ Del Snarf Put | Look ", try s.read(&tag, &read));
+    try w.history(&h, false);
+    try t.expectEqualStrings("fileλ Del Snarf | Look ", try s.read(&tag, &read));
 }
 
 test "Acme ctl name and tag edits preserve directory status across Zerox and Redo" {
