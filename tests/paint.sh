@@ -209,10 +209,18 @@ int main(int argc, char **argv){
                 e.xbutton.x=100;
                 e.xbutton.y=60;
                 XSendEvent(d,w,False,ButtonPressMask,&e);
+                // libdraw returns the item highlighted while B2 is held.
+                // Drive the pointer into Paste before releasing Ctrl+B1.
+                e.xmotion.type=MotionNotify;
+                e.xmotion.state=ControlMask|Button1Mask;
+                e.xmotion.y=82;
+                XSendEvent(d,w,False,PointerMotionMask,&e);
                 e.xbutton.type=ButtonRelease;
+                e.xbutton.button=1;
                 e.xbutton.state=Button1Mask;
-                e.xbutton.y=82;
                 XSendEvent(d,w,False,ButtonReleaseMask,&e);
+                XSync(d,False);
+                usleep(200000);
                 key(d,w,0xff53);
                 e.xbutton.type=ButtonPress;
                 e.xbutton.x=17;
@@ -510,7 +518,8 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         if p.poll() is None: p.kill()
         p.wait()
-    assert open(result).read()=='dumb 9term abλc\n'
+    received=open(result).read()
+    assert received=='dumb 9term abλc\n',repr(received)
     before=list(map(int,open(result+'.before').read().split()))
     after=list(map(int,open(result+'.after').read().split()))
     assert len(after)==2 and all(x>y for x,y in zip(after,before)),(after,before)
