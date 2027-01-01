@@ -9875,7 +9875,7 @@ test "Putall commits pending typing even before the dirty flag is set" {
     h.editor = &v;
     defer h.editor = null;
     w.doc.dirty = false;
-    v.typed = .{ .id = w.id, .generation = w.doc.generation, .tag = false, .header = null, .span = .{ .start = 4, .end = 5 }, .len = 5 };
+    v.typed = .{ .id = w.id, .generation = w.doc.generation, .tag = false, .header = null, .span = .{ .start = 4, .end = 5 }, .len = 5, .cache_start = 4 };
     try v.execute(w, "Putall");
     try t.expect(!v.hasTyping(w));
     var buf: [64]u8 = undefined;
