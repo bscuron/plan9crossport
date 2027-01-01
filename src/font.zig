@@ -406,7 +406,12 @@ pub const Font = struct {
         next.sub = f.readFile(next.arena.allocator(), file) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             else => {
-                std.debug.print("getsubfont: can't read {s}: {s}\n", .{ file, @errorName(err) });
+                // _fontpipe can close without returning an error string.
+                // A failed walk never supplied a subfont to read.
+                if ((err == error.FileNotFound or err == error.NotDir) and std.mem.startsWith(u8, file, "/mnt/font/"))
+                    std.debug.print("getsubfont: can't open {s}: \n", .{file})
+                else
+                    std.debug.print("getsubfont: can't read {s}: {s}\n", .{ file, @errorName(err) });
                 return error.UnreadableSubfont;
             },
         };

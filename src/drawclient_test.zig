@@ -234,6 +234,15 @@ test "libdraw named attachment, public screen, stacking and window origins" {
         defer mixed.deinit();
         try t.expectEqual(draw.Pt(23, 24), try mixed.measure(.{ .utf8 = "AB" }, 2));
         try t.expectEqual(draw.GREY8, mixed.cache.?.image.chan);
+        const cache_id = mixed.cache.?.image.id;
+        const fallback = try d.openFont("*default*");
+        defer fallback.deinit();
+        d.default_font = fallback;
+        try t.expectEqual(draw.Pt(32, 24), try mixed.measure(.{ .utf8 = "ACA" }, 3));
+        try t.expectEqual(draw.Pt(9, 24), try mixed.measure(.{ .utf8 = "C" }, 1));
+        try t.expectEqual(draw.Pt(9, 24), try mixed.measure(.{ .utf8 = "D" }, 1));
+        try t.expectEqual(draw.Pt(14, 24), try mixed.measure(.{ .utf8 = "A" }, 1));
+        try t.expectEqual(cache_id, mixed.cache.?.image.id);
     }
     if (env.get("P9_TEST_FONT")) |spec| try checkDisplayFormats(&d, spec);
 }

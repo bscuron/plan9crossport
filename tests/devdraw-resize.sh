@@ -935,6 +935,11 @@ void displayformats(void) {
         Font *mixed=openfont(display,path);
         if(!mixed || stringwidth(mixed,"AB")!=23 || mixed->cacheimage->depth!=8)
             sysfatal("local descriptor and fontsrv subfont: %r");
+        Image *cache=mixed->cacheimage;
+        if(stringwidth(mixed,"ACA")!=32 || stringwidth(mixed,"C")!=9 ||
+           stringwidth(mixed,"D")!=9 || stringwidth(mixed,"A")!=14 ||
+           mixed->cacheimage!=cache)
+            sysfatal("missing virtual subfont fallback: %r");
         freefont(mixed);
     }
     int depth=screen->depth;
@@ -1296,7 +1301,7 @@ export P9_TEST_FONT="$tmp/choices.font"
 unset P9_TEST_VIRTUAL_FONT
 if [ -x "$PLAN9/bin/fontsrv" ] && [ -f /usr/X11R6/lib/X11/fonts/TTF/DejaVuSans.ttf ]; then
     export P9_TEST_VIRTUAL_FONT="$tmp/mixed.font"
-    printf '24 19\n65 65 1 /mnt/font/DejaVuSans/15a/x000040.bit\n66 66 66 *default*\n' > "$P9_TEST_VIRTUAL_FONT"
+    printf '24 19\n65 65 1 /mnt/font/DejaVuSans/15a/x000040.bit\n66 66 66 *default*\n67 67 /mnt/font/AbsentFace-9/15a/x000040.bit\n68 68 /mnt/font/DejaVuSans/15a/x000041.bit\n' > "$P9_TEST_VIRTUAL_FONT"
 fi
 # C has a missing file, D an invalid offset, and E and G zero-width glyphs.
 # Each also has a later usable range. Rune 0 maps to the default 'F'.
@@ -1352,7 +1357,14 @@ check_subfont_reads() {
         cat "$tmp/subfont.err" >&2
         return 1
     fi
-    sed "s/getsubfont: can't read .*//; /^$/d" "$tmp/subfont.err" >&2
+    if [ -n "${P9_TEST_VIRTUAL_FONT:-}" ]; then
+        if [ "$(grep -Fc "getsubfont: can't open /mnt/font/AbsentFace-9/15a/x000040.bit:" "$tmp/subfont.err")" != 2 ] ||
+           [ "$(grep -Fc "getsubfont: can't open /mnt/font/DejaVuSans/15a/x000041.bit:" "$tmp/subfont.err")" != 1 ]; then
+            cat "$tmp/subfont.err" >&2
+            return 1
+        fi
+    fi
+    sed "s/getsubfont: can't read .*//; s/getsubfont: can't open .*//; /^$/d" "$tmp/subfont.err" >&2
 }
 check_subfont_reads env PATH="$PLAN9/bin:$PATH" P9_TEST_CURVES="$tmp/ref.pixels" PLAN9_DISPLAY=x11 DEVDRAW="$PLAN9/bin/devdraw" timeout 10s "$tmp/client" >"$tmp/ref"
 check_subfont_reads env PATH="$PLAN9/bin:$PATH" P9_TEST_CURVES="$tmp/port.pixels" PLAN9_DISPLAY=x11 DEVDRAW="$bin/devdraw" timeout 10s "$tmp/client" >"$tmp/port"
