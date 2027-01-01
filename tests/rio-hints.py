@@ -98,7 +98,7 @@ def exercise(manager, kind=None):
         size = "1280x2304"
     elif kind == "scroll":
         size = "320x160"
-    with fixture["private_display"](Path(os.environ["PLAN9"]), second=kind in ("scroll", "multinew", "multigrab", "multipull", "multirestore", "multihover"), size=size) as (s, env, cwd):
+    with fixture["private_display"](Path(os.environ["PLAN9"]), second=kind in ("scroll", "multinew", "multigrab", "multipull", "multiclip", "multirestore", "multihover"), size=size) as (s, env, cwd):
         src = cwd / "hints.c"
         src.write_text(client)
         sp.run(["cc", "-I/usr/X11R6/include", str(src), "-L/usr/X11R6/lib", "-lX11",
@@ -277,13 +277,13 @@ def exercise(manager, kind=None):
                     s.xt.XTestFakeKeyEvent(s.display, code, 1, C.c_ulong(10))
                 assert menu(2, 60, 40) == (0, 40, -483, 32, 643, 16)
                 return
-            if kind in ("multinew", "multigrab", "multipull", "multirestore", "multihover"):
+            if kind in ("multinew", "multigrab", "multipull", "multiclip", "multirestore", "multihover"):
                 s.x.XRootWindow.restype = C.c_ulong
                 roots = [s.x.XRootWindow(s.display, i) for i in range(2)]
                 command = ('echo "$DISPLAY" >where; read kind dest <next; '
                            'if test -n "$dest"; then export DISPLAY="$dest"; fi; '
                            'exec ./probe "$kind" 0 0 >started')
-                if kind == "multipull":
+                if kind in ("multipull", "multiclip"):
                     s.x.XSetWindowBackground(s.display, roots[1], 0x335566)
                     s.x.XClearWindow(s.display, roots[1])
                     s.x.XSync(s.display, 0)
@@ -392,7 +392,7 @@ def exercise(manager, kind=None):
                     restore(0, a, 67, 112)
                     assert not dimensions(b)[1]
                     return
-                a = launch(1, "App")
+                a = launch(1, "move" if kind == "multiclip" else "App")
                 if kind == "multigrab":
                     b = launch(1, "App")
                     term = launch(1, "Term")
@@ -453,7 +453,7 @@ def exercise(manager, kind=None):
                     cross("released", confined=False)
                     return
                 b = launch(0, "App")
-                if kind == "multipull":
+                if kind in ("multipull", "multiclip"):
                     x, d = s.x, s.display
                     atom = x.XInternAtom(d, b"_9WM_HOLD_MODE", 0)
 
@@ -465,6 +465,46 @@ def exercise(manager, kind=None):
                         x.XDestroyImage(image)
                         return value
 
+                    if kind == "multiclip":
+                        x.XMoveResizeWindow(d, int(a, 0), 200, 100, 800, 600)
+                        x.XSync(d, 0)
+                        time.sleep(.3)
+                        assert dimensions(a) == ([200, 100, 800, 600], True)
+                        def edge(px, py, left, top, start):
+                            warp(1, px, py)
+                            xs = [i for i in range(-5, 5) if color(1, left+i, 300) == 0xdd0000]
+                            ys = [i for i in range(-5, 5) if color(1, 450, top+i) == 0xdd0000]
+                            assert xs == ys == list(range(start, start+4)), (xs, ys)
+                            assert color(0, left, 300) != 0xdd0000
+                        warp(1, 90, 340)
+                        s.button(3, True)
+                        warp(1, 90, 372)
+                        s.button(3, False)
+                        warp(1, 360, 250)
+                        s.button(3, True)
+                        # The frame is borderless but the outline still
+                        # extends four pixels outside the client.
+                        edge(360, 250, 200, 100, -4)
+                        edge(175, 170, 15, 20, -4)
+                        edge(120, 100, 760, 550, 0)
+                        s.button(3, False)
+                        time.sleep(.3)
+                        assert dimensions(a) == ([-44, -54, 800, 600], True), dimensions(a)
+                        assert color(1, 760, 300) == 0x335566
+                        # A second Move starts at the logical origin,
+                        # so the offset does not accumulate.
+                        warp(1, 780, 340)
+                        s.button(3, True)
+                        s.button(3, False)
+                        warp(1, 120, 100)
+                        s.button(3, True)
+                        edge(360, 250, 200, 100, -4)
+                        s.button(3, False)
+                        time.sleep(.3)
+                        assert dimensions(a) == ([196, 96, 800, 600], True), dimensions(a)
+                        assert (cwd / "config").read_text().splitlines() == [
+                            "-40 -50 800 600 0 1", "200 100 800 600 0 1"]
+                        return
                     assert color(0, 22, 80) == 0x55aaaa
                     assert color(1, 246, 80) == 0x9eeeee
                     assert color(1, 358, 80) == 0x335566
@@ -1383,5 +1423,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("grid-preview", "dynamic-grid", "legacy-grid", "reshape-cancel", "menu-unmap", "menu-destroy", "duplicates", "scroll", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multirestore", "multihover", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("grid-preview", "dynamic-grid", "legacy-grid", "reshape-cancel", "menu-unmap", "menu-destroy", "duplicates", "scroll", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multiclip", "multirestore", "multihover", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)

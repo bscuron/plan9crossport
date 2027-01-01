@@ -190,6 +190,12 @@ reference was plan9port at `5eb5c9fa`.
   before a sweep discards the terminal, but pressing it during a valid
   sweep keeps the rectangle reached at that press. C placed the
   terminal at (254,154) with a 300×105 body. Zig previously discarded it.
+* The `multiclip` case moves a borderless 800×600 client past each
+  edge of screen 1. C drew the outline four pixels outside the client
+  and Zig drew one pixel inside. Both now clip the four-pixel strips
+  to that screen and restore its background. After the first Move the
+  visible client starts at (-44,-54), while ConfigureNotify reports
+  (-40,-50). A second Move keeps the same four-pixel offset.
 * The `multipull` case cancels a border pull on screen 1 with a second
   button and tests both release orders. Both managers already kept
   focus on screen 0 and discarded the resize. Zig changed the active
