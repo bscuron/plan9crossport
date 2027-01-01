@@ -19,7 +19,7 @@ cleanup() {
         "$tmp"/src.sock "$tmp"/dst.sock "$tmp"/read.sock "$tmp"/archive.vac "$tmp"/dated.vac \
         "$tmp"/payload "$tmp"/out "$tmp"/dump "$tmp"/list "$tmp"/disk "$tmp"/record "$tmp"/fs "$tmp"/fossil.sock "$tmp"/mirror "$tmp"/arena \
         "$tmp"/original2 "$tmp"/index2 "$tmp"/index.sock "$tmp"/bounded.sock "$tmp"/index "$tmp"/bloom "$tmp"/index.conf "$tmp"/original
-    rm -f "$tmp/blocked/ref" "$tmp/restore/blocked" "$tmp/restore/payload"
+    rm -f "$tmp/dangling" "$tmp/blocked/ref" "$tmp/restore/blocked" "$tmp/restore/payload"
     rmdir "$tmp/blocked" "$tmp/restore" 2>/dev/null || :
     rmdir "$tmp"
 }
@@ -67,6 +67,17 @@ printf 'include payload\nexclude ...\n' >list
 "$nine" vac -x list -e payload -f archive.vac payload dump
 "$nine" unvac -t archive.vac >out
 test "$(cat out)" = payload
+# vac enables account lookup even under libthread. A dangling link uses
+# its own UID and GID, which can differ from the invoking user's group.
+ln -s absent dangling
+owned=$("$nine" vac payload dangling)
+"$nine" unvac -tv "$owned" >out
+for entry in payload dangling; do
+    actual=$(awk -v name="$entry" '$NF == name {print $2, $3}' out)
+    expected=$(LC_ALL=C ls -ld "$entry" | awk '{print $3, $4}')
+    test "$actual" = "$expected"
+done
+rm dangling
 # unvac matches the first filter, reports ignored links and continues
 # restoring other entries after a directory name conflicts with a file.
 mkdir blocked restore
