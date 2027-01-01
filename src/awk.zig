@@ -1356,7 +1356,7 @@ pub fn runProgram(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, a
     // Before the first action, the reference reports the program's end.
     e.last_line = 1 + std.mem.countScalar(u8, source, '\n');
     e.program = syntax.parseChecked(a, source, &violation) catch |err| {
-        if (err != error.UnsafeCommand and err != error.InvalidPattern and err != error.PatternNewline and err != error.PatternEof) return err;
+        if (err != error.UnsafeCommand and err != error.InvalidPattern and err != error.PatternNewline and err != error.PatternEof and err != error.IllegalJump) return err;
         const offset = source.len - violation.remaining;
         const before = source[0..offset];
         const after = source[offset..];
@@ -1371,14 +1371,16 @@ pub fn runProgram(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, a
                 patternEof(violation, lineno, true);
                 return 2;
             }
-            if (newline) {
+            if (err == error.IllegalJump) {
+                std.debug.print("awk: {s} at ", .{violation.operation});
+            } else if (newline) {
                 std.debug.print("awk: newline in regular expression {s}... at ", .{violation.operation});
             } else std.debug.print("awk: {s}\n source ", .{violation.operation});
             if (file and violation.eof == .none) {
                 std.debug.print("{s}:", .{files.items[index]});
             } else std.debug.print("line ", .{});
             std.debug.print("{d}", .{lineno});
-            if (newline and violation.function.len != 0) std.debug.print(" in function {s}", .{violation.function});
+            if ((newline or err == error.IllegalJump) and violation.function.len != 0) std.debug.print(" in function {s}", .{violation.function});
             // EOF removes the active -f name. A lookahead after the
             // synthetic slash leaves just a NUL in the context buffer.
             if (violation.eof == .lookahead) {
@@ -1392,8 +1394,19 @@ pub fn runProgram(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, a
             const tail = window[0 .. window.len - @intFromBool(window[window.len - 1] == '\n')];
             const context = if (std.mem.findScalarLast(u8, tail, '\n')) |i| window[i + 1 ..] else window;
             const mark = std.mem.findLastAny(u8, context, " \t\n") orelse 0;
-            const suffix = if (offset > 300) after[0 .. std.mem.findScalar(u8, after, '\n') orelse after.len] else "";
+            const suffix = if (offset > 300 or violation.read_suffix) after[0 .. std.mem.findScalar(u8, after, '\n') orelse after.len] else "";
             std.debug.print("\n context is\n\t{s} >>> {s} <<< {s}\n", .{ context[0..mark], context[mark..], suffix });
+            // eprint consumes the rest of the line after a pushed-back
+            // byte. Losing the closing brace causes two parser errors.
+            if (err == error.IllegalJump and violation.open[0] != 0 and std.mem.countScalar(u8, suffix, '}') >= violation.open[0]) {
+                for ([_]Str{ "syntax error", "illegal statement" }) |message| {
+                    std.debug.print("awk: {s} at ", .{message});
+                    if (file and suffix.len < after.len) std.debug.print("{s}:", .{files.items[index]}) else std.debug.print("line ", .{});
+                    std.debug.print("{d}", .{lineno + @as(usize, @intFromBool(suffix.len < after.len))});
+                    if (violation.function.len != 0) std.debug.print(" in function {s}", .{violation.function});
+                    std.debug.print("\n", .{});
+                }
+            }
             if (newline and !std.mem.allEqual(usize, &violation.open, 0) and std.mem.trim(u8, after, " \t\r\n").len == 0)
                 patternEof(violation, lineno + std.mem.countScalar(u8, after, '\n'), false);
             return 2;

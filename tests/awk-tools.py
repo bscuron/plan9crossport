@@ -129,7 +129,19 @@ with TemporaryDirectory() as path:
     (tmp / "badre").write_bytes(b'BEGIN{\n print /a|/\n}')
     (tmp / "newline").write_bytes(b'BEGIN{print /abcdefghijk\n}')
     (tmp / "eof").write_bytes(b'/[')
+    (tmp / "badjump").write_bytes(b'function f(){\n nextfile\n}\nBEGIN{ print "before" }')
     for options in [
+        ('function f(){next} BEGIN{print 1}',),
+        ('function f() { if (0) nextfile } BEGIN{print 1}',),
+        ('function f(){next;\nprint 1\n} BEGIN {print 1}',),
+        ('BEGIN{print "before";if(0)break}',),
+        ('BEGIN{if(0) continue;print "a"}',),
+        ('BEGIN{break;\n print 1\n}',),
+        ('BEGIN{while(0){break};break}',),
+        ('BEGIN{return 5}',), ('BEGIN{return 1\n}',), ('-f', 'badjump'),
+        ('BEGIN{do{if(++i<2)continue;break}while(i<3);print i}',),
+        ('BEGIN{a[1]=2;for(k in a){if(k)continue;break};print k}',),
+        ('BEGIN{for(i=0;i<4;i++){if(i==1)continue;if(i==3)break;print i}}',),
         ('BEGIN{print 1;next}END{print 3}',),
         ('BEGIN{getline x;nextfile}END{print 3}', 'first', 'second'),
         ('END{print 1;next;print 2}',), ('{next}END{print NR,FNR}',),

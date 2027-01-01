@@ -131,6 +131,7 @@ pub const Violation = struct {
     function: Str = "",
     open: [3]usize = @splat(0),
     eof: enum { none, slash, lookahead } = .none,
+    read_suffix: bool = false,
 };
 
 const Parser = struct {
@@ -140,6 +141,7 @@ const Parser = struct {
     depth: usize = 0,
     printing: usize = 0,
     pattern_depth: usize = 0,
+    loops: usize = 0,
     violation: *Violation,
     parameters: []const *Node = &.{},
     arrays: std.StringHashMapUnmanaged(void) = .empty,
@@ -381,6 +383,21 @@ const Parser = struct {
         return x;
     }
 
+    fn loopBody(p: *Parser) anyerror!*Node {
+        p.loops += 1;
+        defer p.loops -= 1;
+        return p.statement();
+    }
+
+    fn illegalJump(p: *Parser, message: Str) error{IllegalJump} {
+        p.violation.operation = message;
+        p.violation.remaining = p.rest.len;
+        // The C lexer reads one byte past a name, then pushes it
+        // back. This leaves a byte for eprint to find after the token.
+        p.violation.read_suffix = p.token.kind == .name;
+        return error.IllegalJump;
+    }
+
     fn statement(p: *Parser) anyerror!*Node {
         if (p.depth > 128) return error.TooDeep;
         p.depth += 1;
@@ -400,8 +417,8 @@ const Parser = struct {
             try p.need("(");
             const cond = try p.expr(1);
             try p.need(")");
+            if (eq(keyword, "while")) return p.node(.{ .kind = .loop, .y = cond, .body = try p.loopBody() });
             const body = try p.statement();
-            if (eq(keyword, "while")) return p.node(.{ .kind = .loop, .y = cond, .body = body });
             try p.breaks();
             return p.node(.{ .kind = .branch, .x = cond, .y = body, .z = if (try p.take("else")) try p.statement() else null });
         }
@@ -410,17 +427,17 @@ const Parser = struct {
             const x = if (p.is(";")) null else try p.expr(1);
             if (x != null and x.?.kind == .binary and eq(x.?.text, "in")) {
                 try p.need(")");
-                return p.node(.{ .kind = .each, .x = x.?.x, .y = x.?.y, .body = try p.statement() });
+                return p.node(.{ .kind = .each, .x = x.?.x, .y = x.?.y, .body = try p.loopBody() });
             }
             try p.need(";");
             const cond = if (p.is(";")) null else try p.expr(1);
             try p.need(";");
             const step = if (p.is(")")) null else try p.expr(1);
             try p.need(")");
-            return p.node(.{ .kind = .loop, .x = x, .y = cond, .z = step, .body = try p.statement() });
+            return p.node(.{ .kind = .loop, .x = x, .y = cond, .z = step, .body = try p.loopBody() });
         }
         if (try p.take("do")) {
-            const body = try p.statement();
+            const body = try p.loopBody();
             try p.breaks();
             try p.need("while");
             try p.need("(");
@@ -429,7 +446,19 @@ const Parser = struct {
             return p.node(.{ .kind = .iterate, .y = cond, .body = body });
         }
         if (p.token.kind == .name and oneOf(keyword, &.{ "print", "printf", "next", "nextfile", "break", "continue", "exit", "delete", "return" })) {
+            const in_function = p.violation.function.len != 0;
+            if (!in_function and eq(keyword, "return")) return p.illegalJump("return not in function");
             try p.advance();
+            // awkgram.y checks these jumps after reducing the terminator,
+            // including any newlines and the following lookahead token.
+            if (p.loops == 0 and oneOf(keyword, &.{ "break", "continue" })) {
+                try p.breaks();
+                return p.illegalJump(if (eq(keyword, "break")) "break illegal outside of loops" else "continue illegal outside of loops");
+            }
+            if (in_function and oneOf(keyword, &.{ "next", "nextfile" })) {
+                try p.breaks();
+                return p.illegalJump(if (eq(keyword, "next")) "next is illegal inside a function" else "nextfile is illegal inside a function");
+            }
             const print = oneOf(keyword, &.{ "print", "printf" });
             const parens = print and try p.take("(");
             const empty = p.is("}") or p.is(";") or p.is("\n") or p.token.kind == .eof or (print and (p.is(">") or p.is(">>") or p.is("|")));
