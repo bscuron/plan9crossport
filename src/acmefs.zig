@@ -333,9 +333,9 @@ const Window = struct {
         try w.replace(h, where, data);
     }
     fn replaceFrom(w: *Window, h: *Host, where: Range, data: Str, source: u8) !void {
-        return w.replacePair(h, where, data, source, source);
+        return w.replacePair(h, where, data, source, source, false);
     }
-    fn replacePair(w: *Window, h: *Host, where: Range, data: Str, remove: u8, insert: u8) !void {
+    fn replacePair(w: *Window, h: *Host, where: Range, data: Str, remove: u8, insert: u8, unmarked: bool) !void {
         if (where.start == where.end and data.len == 0) return;
         const old = try h.a.dupe(u8, w.doc.body.items[where.start..where.end]);
         errdefer h.a.free(old);
@@ -343,8 +343,30 @@ const Window = struct {
         errdefer h.a.free(new);
         try w.doc.changes.ensureUnusedCapacity(h.a, 1);
         const was_modified = w.doc.dirty;
+        const append = where.start == w.doc.body.items.len;
         try w.editPair(h, where, new, remove, insert);
-        w.recordChange(h, where.start, old, new, false, was_modified);
+        if (!unmarked) return w.recordChange(h, where.start, old, new, false, was_modified);
+
+        // With nomark, fileinsert and filedelete add a delta to the
+        // existing sequence even across Put. An append leaves the old
+        // Redo offsets valid. Other edits can invalidate byte positions.
+        if (!append) w.discardRedo(h.a);
+        const d = w.doc;
+        d.changes.insertAssumeCapacity(d.revision, .{
+            .at = where.start,
+            .before = old,
+            .after = .fromOwnedSlice(new),
+            .modified = was_modified,
+            .continued = true,
+            .edit_group = d.changes.items[d.revision - 1].edit_group,
+        });
+        // Move saved indices with their sequence, including any
+        // saved version in the retained Redo records.
+        if (d.saved_revision) |*n| n.* += @intFromBool(n.* >= d.revision);
+        for (d.views.items) |view| {
+            if (view.put_revision) |*n| n.* += @intFromBool(n.* >= d.revision);
+        }
+        d.revision += 1;
     }
     fn changeName(w: *Window, h: *Host, name: Str) !void {
         if (eq(name, w.tag.items[0..w.name_len])) return;
@@ -1194,7 +1216,8 @@ const Window = struct {
         if (where.start == where.end and text.len == 0) return;
         // nomark suppresses the automatic filemark. Writes share the
         // current sequence, or make no delta at all when it is zero.
-        if (w.nomark and w.doc.pending_mark == .none and w.doc.revision == 0) {
+        const unmarked = w.nomark and w.doc.pending_mark == .none;
+        if (unmarked and w.doc.revision == 0) {
             const append = where.start == w.doc.body.items.len;
             try w.editFrom(h, where, text, source);
             // An unrecorded replacement can invalidate the byte offsets
@@ -1202,9 +1225,8 @@ const Window = struct {
             if (!append) w.discardRedo(h.a);
             return;
         }
-        w.join_next = w.nomark and w.doc.pending_mark == .none;
-        defer w.join_next = false;
-        try w.replaceFrom(h, where, text, source);
+        w.join_next = false;
+        try w.replacePair(h, where, text, source, source, unmarked);
     }
     fn editFrom(w: *Window, h: *Host, where: Range, text: Str, source: u8) !void {
         return w.editPair(h, where, text, source, source);
@@ -2911,7 +2933,7 @@ const Command = struct {
             // wrsel truncates on open and writes the output through
             // the file server. Preserve both origins in one undo step.
             w.?.join_next = false;
-            try w.?.replacePair(h, job.where, result.out, 'E', 'F');
+            try w.?.replacePair(h, job.where, result.out, 'E', 'F', false);
             if (selected) w.?.dot = .{ .start = job.where.start, .end = job.where.start + result.out.len };
             return h.outputIn(job.id, job.output_dir, result.diagnostics);
         }
@@ -9304,6 +9326,47 @@ test "Acme log readers track separate offsets and start with new events" {
     for (0..300) |_| try t.expectEqualStrings("2 focus λ\n", (try s.dispatch(&.{ .kind = .Tread, .fid = 1, .count = 99 }, h.io)).data);
     _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
     try t.expectEqual(0, h.log_entries.items.len);
+}
+
+test "Acme 9P nomark keeps the saved sequence and preserves Redo on append" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "file" });
+    defer a.free(path);
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create(path);
+    try w.write(&h, .body, "a");
+    try w.control(&h, "put\nnomark");
+    try w.write(&h, .body, "b");
+    try w.write(&h, .body, "c");
+    try w.syncMenu(&h);
+    try t.expect(w.dirty and std.mem.find(u8, w.tag.items, "Snarf Undo |") != null);
+    try w.history(&h, false);
+    try t.expectEqualStrings("", w.doc.body.items);
+    try w.history(&h, true);
+    try t.expectEqualStrings("abc", w.doc.body.items);
+    try t.expect(!w.dirty and w.modified());
+    var buf: [32]u8 = undefined;
+    try t.expectEqualStrings("a", try tmp.dir.readFile(t.io, "file", &buf));
+
+    try w.control(&h, "mark");
+    try w.write(&h, .body, "λ");
+    try w.control(&h, "put");
+    try w.history(&h, false);
+    try w.write(&h, .body, "Ω");
+    try t.expectEqualStrings("abcΩ", w.doc.body.items);
+    try w.history(&h, true);
+    try t.expectEqualStrings("abcλΩ", w.doc.body.items);
+    try t.expect(!w.dirty);
+    try w.history(&h, false);
+    try w.control(&h, "mark");
+    try w.write(&h, .body, "x");
+    try w.history(&h, true);
+    try t.expectEqualStrings("abcΩx", w.doc.body.items);
+    try t.expect(w.dirty);
 }
 
 test "Acme 9P explicit marks group disjoint writes under nomark" {
