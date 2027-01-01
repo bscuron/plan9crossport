@@ -578,7 +578,7 @@ const Builder = struct {
             const raw = if (consumed) "" else entry.value;
             if (SEvent.lookup(entry.key)) |kind| {
                 const e = try b.a.create(SEvent);
-                e.* = .{ .type = kind, .script = if (raw.len == 0) null else try html.decodeEntities(b.a, raw) };
+                e.* = .{ .type = kind, .script = if (raw.len == 0) null else try html.decodeData(b.a, raw, true) };
                 tail.* = e;
                 tail = &e.next;
                 continue;
@@ -587,7 +587,7 @@ const Builder = struct {
             // occurrence even when its value is empty.
             inline for (fields, 0..) |key, i| {
                 if (std.ascii.eqlIgnoreCase(key, entry.key)) {
-                    if (!seen[i] and raw.len != 0) @field(gen, key) = try html.decodeEntities(b.a, raw);
+                    if (!seen[i] and raw.len != 0) @field(gen, key) = try html.decodeData(b.a, raw, true);
                     seen[i] = true;
                     continue :attributes;
                 }
@@ -783,8 +783,8 @@ const Builder = struct {
         try b.textItem(input[start..]);
     }
 
-    fn text(b: *Builder, raw: Str) !void {
-        var s = try html.decodeEntities(b.a, raw);
+    fn text(b: *Builder, raw: Str, terminated: bool) !void {
+        var s = try html.decodeData(b.a, raw, terminated);
         if (b.skip_white) {
             const trimmed = std.mem.trimStart(u8, s, white);
             if (trimmed.len == 0) return;
@@ -836,7 +836,7 @@ const Builder = struct {
     fn attr(b: *Builder, tok: Token, key: Str) !?Str {
         const value = tok.attribute(key) orelse return null;
         if (value.len == 0) return null;
-        return try html.decodeEntities(b.a, value);
+        return try html.decodeData(b.a, value, true);
     }
 
     fn url(b: *Builder, tok: Token, key: Str) !?Str {
@@ -982,7 +982,7 @@ const Builder = struct {
         var ahead = scan.*;
         while (ahead.next()) |tok| {
             if (tok.kind != .text) break;
-            try result.appendSlice(b.a, try html.decodeEntities(b.a, tok.text));
+            try result.appendSlice(b.a, try html.decodeData(b.a, tok.text, ahead.rest.len != 0));
             scan.* = ahead;
         }
         if (result.items.len == 0) return null;
@@ -1340,7 +1340,7 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
     while (scan.next()) |tok| {
         const open = tok.kind == .start;
         if (tok.kind == .text) {
-            if (!b.skipping) try b.text(tok.text);
+            if (!b.skipping) try b.text(tok.text, scan.rest.len != 0);
         } else if (open and tok.is("title")) {
             doc.doctitle = try b.pcdata(&scan);
         } else if (tok.is("script") or tok.is("style") or tok.is("noframes")) {
@@ -1415,7 +1415,7 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             b.block(true);
             b.skip_white = false;
             // Keep an explicitly empty prompt distinct from the default.
-            const value = if (tok.attribute("prompt")) |text| try html.decodeEntities(a, text) else "Index search terms:";
+            const value = if (tok.attribute("prompt")) |text| try html.decodeData(a, text, true) else "Index search terms:";
             const prompt = try b.add(b.textData(value));
             prompt.genattr = try b.metadata(tok, false);
             const f = try b.newForm(tok);

@@ -209,24 +209,216 @@ pub fn decode(a: std.mem.Allocator, s: Str, encoding: Encoding) !Str {
     return decodeEntities(a, normalized);
 }
 
+// libhtml/lex.c _chartab is distinct from the tcs entity set.
+// _Strncmpci folds only the input, so the uppercase table entries
+// cannot match. Binary search also misses the out-of-order ldots.
+const entities = std.StaticStringMap(u21).initComptime(.{
+    .{ "aacute", 225 },
+    .{ "acirc", 226 },
+    .{ "acute", 180 },
+    .{ "aelig", 230 },
+    .{ "agrave", 224 },
+    .{ "alpha", 945 },
+    .{ "amp", 38 },
+    .{ "aring", 229 },
+    .{ "atilde", 227 },
+    .{ "auml", 228 },
+    .{ "beta", 946 },
+    .{ "brvbar", 166 },
+    .{ "ccedil", 231 },
+    .{ "cdots", 8943 },
+    .{ "cedil", 184 },
+    .{ "cent", 162 },
+    .{ "chi", 967 },
+    .{ "copy", 169 },
+    .{ "curren", 164 },
+    .{ "ddots", 8945 },
+    .{ "deg", 176 },
+    .{ "delta", 948 },
+    .{ "divide", 247 },
+    .{ "eacute", 233 },
+    .{ "ecirc", 234 },
+    .{ "egrave", 232 },
+    .{ "emdash", 8212 },
+    .{ "emsp", 8195 },
+    .{ "endash", 8211 },
+    .{ "ensp", 8194 },
+    .{ "epsilon", 949 },
+    .{ "eta", 951 },
+    .{ "eth", 240 },
+    .{ "euml", 235 },
+    .{ "frac12", 189 },
+    .{ "frac14", 188 },
+    .{ "frac34", 190 },
+    .{ "gamma", 947 },
+    .{ "gt", 62 },
+    .{ "iacute", 237 },
+    .{ "icirc", 238 },
+    .{ "iexcl", 161 },
+    .{ "igrave", 236 },
+    .{ "iota", 953 },
+    .{ "iquest", 191 },
+    .{ "iuml", 239 },
+    .{ "kappa", 954 },
+    .{ "lambda", 955 },
+    .{ "laquo", 171 },
+    .{ "ldquo", 8220 },
+    .{ "lsquo", 8216 },
+    .{ "lt", 60 },
+    .{ "macr", 175 },
+    .{ "mdash", 8212 },
+    .{ "micro", 181 },
+    .{ "middot", 183 },
+    .{ "mu", 956 },
+    .{ "nbsp", 160 },
+    .{ "ndash", 8211 },
+    .{ "not", 172 },
+    .{ "ntilde", 241 },
+    .{ "nu", 957 },
+    .{ "oacute", 243 },
+    .{ "ocirc", 244 },
+    .{ "ograve", 242 },
+    .{ "omega", 969 },
+    .{ "omicron", 959 },
+    .{ "ordf", 170 },
+    .{ "ordm", 186 },
+    .{ "oslash", 248 },
+    .{ "otilde", 245 },
+    .{ "ouml", 246 },
+    .{ "para", 182 },
+    .{ "phi", 966 },
+    .{ "pi", 960 },
+    .{ "plusmn", 177 },
+    .{ "pound", 163 },
+    .{ "psi", 968 },
+    .{ "quad", 8193 },
+    .{ "quot", 34 },
+    .{ "raquo", 187 },
+    .{ "rdquo", 8221 },
+    .{ "reg", 174 },
+    .{ "rho", 961 },
+    .{ "rsquo", 8217 },
+    .{ "sect", 167 },
+    .{ "shy", 173 },
+    .{ "sigma", 963 },
+    .{ "sp", 8194 },
+    .{ "sup1", 185 },
+    .{ "sup2", 178 },
+    .{ "sup3", 179 },
+    .{ "szlig", 223 },
+    .{ "tau", 964 },
+    .{ "theta", 952 },
+    .{ "thinsp", 8201 },
+    .{ "thorn", 254 },
+    .{ "times", 215 },
+    .{ "trade", 8482 },
+    .{ "uacute", 250 },
+    .{ "ucirc", 251 },
+    .{ "ugrave", 249 },
+    .{ "uml", 168 },
+    .{ "upsilon", 965 },
+    .{ "uuml", 252 },
+    .{ "varepsilon", 8712 },
+    .{ "varphi", 981 },
+    .{ "varpi", 982 },
+    .{ "varrho", 1009 },
+    .{ "vdots", 8942 },
+    .{ "vsigma", 962 },
+    .{ "vtheta", 977 },
+    .{ "xi", 958 },
+    .{ "yacute", 253 },
+    .{ "yen", 165 },
+    .{ "yuml", 255 },
+    .{ "zeta", 950 },
+});
+
+const Entity = struct { rune: u21, size: usize };
+
+fn entity(input: Str, terminated: bool) ?Entity {
+    if (input.len == 0) return null;
+    var end: usize = 0;
+    var rune: u21 = undefined;
+    if (input[0] == '#') {
+        const hex = std.mem.startsWith(u8, input, "#x");
+        end = if (hex) 2 else 1;
+        const base: u8 = if (hex) 16 else 10;
+        var value: u32 = 0;
+        while (end < input.len) : (end += 1) {
+            const digit = std.fmt.charToDigit(input[end], base) catch break;
+            value = value *% base +% digit;
+        }
+        rune = if (value >= 127 and value <= 159) winchars[value - 127] else if (value > utf.max) 0xfffd else @intCast(value);
+    } else {
+        if (!std.ascii.isAlphabetic(input[0])) return null;
+        var key: [10]u8 = undefined; // longest name is varepsilon
+        while (end < input.len) : (end += 1) {
+            const c = input[end];
+            if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '.') break;
+            if (end < key.len) key[end] = std.ascii.toLower(c);
+        }
+        if (end == input.len and !terminated) return null;
+        var n = @min(end, key.len);
+        while (n != 0) : (n -= 1) {
+            if (entities.get(key[0..n])) |r| {
+                // Prefix matches leave both the suffix and terminator.
+                if (n != end) return .{ .rune = r, .size = n };
+                rune = r;
+                break;
+            }
+        } else return null;
+    }
+    if (end == input.len and !terminated) return null;
+    if (end < input.len) switch (input[end]) {
+        ';', '\r', '\n' => end += 1,
+        else => {},
+    };
+    return .{ .rune = rune, .size = end };
+}
+
 pub fn decodeEntities(a: std.mem.Allocator, s: Str) !Str {
+    return decodeData(a, s, false);
+}
+
+// At the end of a borrowed slice the following tag or attribute
+// delimiter terminates an entity. The end of the document does not.
+pub fn decodeData(a: std.mem.Allocator, s: Str, terminated: bool) !Str {
     var result = std.Io.Writer.Allocating.init(a);
     errdefer result.deinit();
     var input = s;
     while (std.mem.findScalar(u8, input, '&')) |index| {
         try result.writer.writeAll(input[0..index]);
         input = input[index + 1 ..];
-        if (std.mem.findScalar(u8, input[0..@min(input.len, 39)], ';')) |n| {
-            if (@import("tcs.zig").htmlEntity(input[0..n])) |r| {
-                try utf.write(&result.writer, r);
-                input = input[n + 1 ..];
-                continue;
-            }
-        }
-        try result.writer.writeByte('&');
+        if (entity(input, terminated)) |e| {
+            if (e.rune != 0) try utf.write(&result.writer, e.rune);
+            input = input[e.size..];
+        } else try result.writer.writeByte('&');
     }
     try result.writer.writeAll(input);
     return result.toOwnedSlice();
+}
+
+test "libhtml ampersand accepts prefixes, numeric punctuation and optional delimiters" {
+    const t = std.testing;
+    for ([_]Str{
+        "&AMP &AElig; &apos; &euro; &AMPersand; &notin; &ddots; &varepsilon; &ldots;",
+        "A&#147;x&#148; &#x80; &#127! &#0; &#X41; &#x; &#65abc;",
+        "a&amp\nb&#33\nc&amp",
+        "&amp; &amp &#x41",
+    }, [_]Str{
+        "& æ &apos; &euro; &ersand; ¬in; ⋱ ∈ &ldots;",
+        "A“x” • •!  X41;  Aabc;",
+        "a&b!c&amp",
+        "& & &#x41",
+    }) |input, expected| {
+        const decoded = try decodeEntities(t.allocator, input);
+        defer t.allocator.free(decoded);
+        try t.expectEqualStrings(expected, decoded);
+    }
+    var doc = try parsehtml(t.allocator, "<title>abc&copy</title><a href='a&AMP'>x&#65</a>", "", .utf8);
+    defer doc.deinit();
+    try t.expectEqualStrings("abc©", doc.doctitle.?);
+    try t.expectEqualStrings("xA", doc.items.?.data.text.s);
+    try t.expectEqualStrings("a&", doc.anchors.?.href.?);
 }
 
 test "HTML tags, quoted attributes, comments and raw script text" {
