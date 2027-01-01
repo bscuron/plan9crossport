@@ -31,6 +31,35 @@ void main(int argc, char **argv){
     fmtdoquote=needsrcquote;
     fmtinstall('P',swap);
     print("%A %R\n",a,r);
+    fmtinstall('H',encodefmt);
+    fmtinstall('F',vtfcallfmt);
+    VtFcall t = {0};
+    t.tag = 239;
+    t.error = "fixture";
+    t.version = "04";
+    t.uid = "someone";
+    t.sid = "test";
+    t.strength = 42;
+    t.crypto = score;
+    t.ncrypto = 3;
+    t.codec = score+3;
+    t.ncodec = 2;
+    t.auth = score;
+    t.nauth = 5;
+    t.rcrypto = 11;
+    t.rcodec = 99;
+    memmove(t.score,score,20);
+    t.blocktype = 16;
+    t.count = 0x80000001U;
+    t.data = packetalloc();
+    packetappend(t.data,score,4);
+    packetappend(t.data,score,3);
+    print("%F\\n",nil);
+    for(i=0;i<256;i++){
+        t.msgtype=i;
+        print("%30.2F\\n",&t);
+    }
+    packetfree(t.data);
     exits(nil);
 }
 """
@@ -53,7 +82,7 @@ pub fn main(init: std.process.Init) !void {
     try reg.installHandler('R',p.draw.Rfmt);
     try reg.installHandler('A',p.auth.attrConversion);
     try reg.installHandler('V',p.venti.vtscorefmt);
-    var buf: [4096]u8 = undefined;
+    var buf: [8192]u8 = undefined;
     var out = std.Io.Writer.fixed(&buf);
     try reg.print(&out,"%30.1P/%#.2R/%R\n",&.{.{.point=r.min},.{.rectangle=r},.{.rectangle=r}});
     try reg.print(&out,"<%A> <%16.8A> <%A>\n",&.{.{.attrs=attrs},.{.attrs=attrs},.{.attrs=&.{}}});
@@ -61,6 +90,24 @@ pub fn main(init: std.process.Init) !void {
     reg.doquote=p.quote.needsrcquote;
     try reg.installHandler('P',swap);
     try reg.print(&out,"%A %R\n",&.{.{.attrs=attrs},.{.rectangle=r}});
+    try reg.fmtinstall('H',p.format.encodefmt);
+    try reg.installHandler('F',p.venti.vtfcallfmt);
+    var data = p.venti.Packet.init(init.gpa);
+    defer data.deinit();
+    try data.append(score[0..4]);
+    try data.append(score[0..3]);
+    var t = p.venti.VtFcall{
+        .msgtype = .Rerror, .tag = 239, .@"error" = "fixture",
+        .version = "04", .uid = "someone", .sid = "test", .strength = 42,
+        .crypto = score[0..3], .codec = score[3..5], .auth = score[0..5],
+        .rcrypto = 11, .rcodec = 99, .score = score, .blocktype = 16,
+        .count = 0x80000001, .data = &data,
+    };
+    try reg.print(&out,"%F\\n",&.{.{.vtfcall=null}});
+    for (0..256) |code| {
+        t.msgtype = @enumFromInt(code);
+        try reg.print(&out,"%30.2F\\n",&.{.{.vtfcall=&t}});
+    }
     try std.Io.File.stdout().writeStreamingAll(init.io,out.buffered());
 }
 """
