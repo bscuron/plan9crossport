@@ -141,9 +141,9 @@ pub const Menu = struct {
         menu.selected = index;
         menu.drawn = false;
         try w.request(8, 0, &.{w.id}, "");
-        // C grabs the menu window, which inherits rio's desktop arrow.
-        // Our implicit grab can belong to the root or an inactive client.
-        try w.request(30, 0, &.{ w.id + 33, 0, 0x200c }, "");
+        // menuhit grabs the menu itself. An implicit client grab would
+        // disappear if the client withdrew before the final release.
+        try w.request(26, 0, &.{ w.id, 0x0101200c, 0, 0, 0 }, "");
     }
     pub fn expose(menu: *Menu) !void {
         if (menu.n == 0 or menu.draining) return;
@@ -217,10 +217,14 @@ pub const Menu = struct {
             menu.draining = true;
             return null;
         }
+        try menu.close();
+        return choice;
+    }
+    pub fn close(menu: *Menu) !void {
+        // Unmapping the grab window also releases its pointer grab.
         try menu.w.request(10, 0, &.{menu.w.id}, "");
         menu.n = 0;
         menu.draining = false;
-        return choice;
     }
 };
 test "menu release outside or below cancels" {

@@ -1038,6 +1038,10 @@ const Manager = struct {
         if (m.debug) std.debug.print("rio: screen {d} event {d} window 0x{x}\n", .{ m.screen, msg[0] & 127, id });
         switch (msg[0] & 127) {
             1 => if (msg[1] != 0) {
+                if (m.menu.n != 0) {
+                    try m.menu.close();
+                    return null;
+                }
                 const deferred_client = if (m.pending == .new) m.target else 0;
                 try m.cancel();
                 if (deferred_client != 0) try m.manage(deferred_client, false, null);

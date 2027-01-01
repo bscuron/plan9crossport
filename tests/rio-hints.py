@@ -836,6 +836,31 @@ def exercise(manager, kind=None):
                 s.move(1000, 500)
                 s.button(3, False)
                 return
+            if kind in ("menu-unmap", "menu-destroy"):
+                a = int(probe("source", 220, 170), 0)
+                b = probe("other", 630, 170)
+                x, d = s.x, s.display
+                # B would receive the release if A's grab disappeared.
+                x.XSelectInput(d, int(b, 0), 8)  # ButtonReleaseMask
+                x.XSync(d, 0)
+                s.move(320, 210)
+                s.button(3, True)
+                popup = s.pointer_state()[2]
+                if kind == "menu-unmap":
+                    x.XUnmapWindow(d, a)
+                else:
+                    x.XDestroyWindow(d, a)
+                x.XSync(d, 0)
+                time.sleep(.3)
+                assert popup and s.pointer_state()[2] == popup
+                s.move(700, 230)
+                s.button(3, False)
+                s.move(320, 210)
+                time.sleep(.25)
+                assert not s.pointer_state()[2] and focus() == b
+                # The canceled menu must also release deferred maps.
+                probe("later", 300, 390)
+                return
             if kind == "move-chord":
                 a = probe("move", 220, 170)
                 b = probe("other", 630, 170)
@@ -1249,5 +1274,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("duplicates", "scroll", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multirestore", "multihover", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("menu-unmap", "menu-destroy", "duplicates", "scroll", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multirestore", "multihover", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)
