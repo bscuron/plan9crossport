@@ -28,13 +28,19 @@ pub const Hints = struct {
     fn pair(data: []const u8, offset: usize) Point {
         return .{ .x = std.math.clamp(@as(i32, @bitCast(X.word(data, offset))), 0, 65535), .y = std.math.clamp(@as(i32, @bitCast(X.word(data, offset + 4))), 0, 65535) };
     }
+    pub fn normalFlags(data: []const u8) u32 {
+        // XGetWMNormalHints treats a partial extension as the old
+        // 15-word layout, without PBaseSize and PWinGravity.
+        if (data.len < 15 * 4) return 0;
+        const flags = X.word(data, 0);
+        return if (data.len < 18 * 4) flags & 0xff else flags;
+    }
     pub fn parse(data: []const u8) Hints {
         var h = Hints{};
-        if (data.len < 60) return h;
-        const flags = X.word(data, 0);
+        const flags = normalFlags(data);
         // rio uses PBaseSize in preference to PMinSize for both
         // the minimum and the origin of the resize grid.
-        if (flags & 256 != 0 and data.len >= 68) h.min = pair(data, 60) else if (flags & 16 != 0) h.min = pair(data, 20);
+        if (flags & 256 != 0) h.min = pair(data, 60) else if (flags & 16 != 0) h.min = pair(data, 20);
         if (flags & 32 != 0) h.max = pair(data, 28);
         if (flags & 64 != 0) h.step = pair(data, 36);
         return h;
@@ -224,6 +230,20 @@ pub fn motion(d: *Drag, w: *Window, p: Point) !void {
     }
     d.last = r;
 }
+test "base size requires the full WM_NORMAL_HINTS extension" {
+    var data: [18 * 4]u8 = @splat(0);
+    std.mem.writeInt(u32, data[0..4], 16 | 256 | 512, .little);
+    data[5 * 4] = 100;
+    data[15 * 4] = 75;
+    try std.testing.expectEqual(0, Hints.parse(data[0 .. 14 * 4]).min.x);
+    for (15..18) |words| {
+        const legacy = data[0 .. words * 4];
+        try std.testing.expectEqual(16, Hints.normalFlags(legacy));
+        try std.testing.expectEqual(100, Hints.parse(legacy).min.x);
+    }
+    try std.testing.expectEqual(75, Hints.parse(&data).min.x);
+}
+
 test "northwest resize keeps opposite corner and right button moves" {
     const d = Drag{ .button = 1, .from = .{ .x = 10, .y = 10 }, .original = .{ .x = 10, .y = 10, .width = 100, .height = 50 }, .left = true, .top = true };
     try std.testing.expectEqual(Rect{ .x = 20, .y = 0, .width = 90, .height = 60 }, d.rect(.{ .x = 20, .y = 0 }));

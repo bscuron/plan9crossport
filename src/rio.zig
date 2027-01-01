@@ -762,7 +762,8 @@ const Manager = struct {
         // Querying now could read a change queued after MapRequest.
         const parent = if (prior) |c| c.transient_for else try m.transientOwner(id);
         const normal = try m.hint(id, 40, 41, 18); // WM_NORMAL_HINTS, WM_SIZE_HINTS
-        const flags: u32 = if (normal.len >= 60 and X.word(normal, 0) != 0) X.word(normal, 0) else 8;
+        const hint_flags = Drag.Hints.normalFlags(normal);
+        const flags = if (hint_flags != 0) hint_flags else 8;
         const fixed = flags & (2 | 8) != 0 or (flags & (16 | 32) == (16 | 32) and X.word(normal, 20) == X.word(normal, 28) and X.word(normal, 24) == X.word(normal, 32));
         // manage.c only places unpositioned clients. A fixed-size
         // transient receives focus if its owner was already current.
