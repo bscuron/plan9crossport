@@ -119,7 +119,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .adict => return @import("adict.zig").run(io, alloc, user, env, args),
         .dhcpleases => return @import("dhcpleases.zig").run(io, alloc, env.get("PLAN9"), env.get("timezone"), out),
         .ndbquery, .ndbipquery => return @import("ndb.zig").run(io, alloc, env.get("PLAN9"), args, out, cmd == .ndbipquery),
-        .ndbmkhash => return @import("ndb.zig").mkhash(io, alloc, args),
+        .ndbmkhash => return @import("ndb.zig").mkhashOutput(io, alloc, args, out),
         .ndbmkdb => return @import("ndb.zig").mkdb(io, alloc, out),
         .quote1, .quote2 => return @import("wintext.zig").quote(io, alloc, user, env, args, out, cmd == .quote2),
         .web => return @import("desktop.zig").web(io, alloc, env, args),

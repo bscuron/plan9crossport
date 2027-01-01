@@ -74,24 +74,87 @@ pub fn parse(a: Alloc, bytes: Str) ![]const Entry {
     if (fields.items.len != 0) try db.append(a, .{ .fields = fields.items, .offset = start });
     return db.items;
 }
-pub fn open(io: Io, a: Alloc, path: Str) ![]const Entry {
-    const cwd = Io.Dir.cwd();
-    const main = try parse(a, try cwd.readFileAlloc(io, path, a, .unlimited));
-    var all: std.ArrayList(Entry) = .empty;
-    try all.appendSlice(a, main);
-    for (main) |entry| {
+const Source = struct {
+    path: Str,
+    entries: []const Entry,
+    size: usize,
+    mtime: u32,
+
+    fn load(io: Io, a: Alloc, path: Str) !Source {
+        const cwd = Io.Dir.cwd();
+        const info = try cwd.statFile(io, path, .{});
+        const bytes = try cwd.readFileAlloc(io, path, a, .unlimited);
+        return .{ .path = path, .entries = try parse(a, bytes), .size = bytes.len, .mtime = @import("metadata.zig").seconds(info, false) };
+    }
+
+    fn indexFor(src: Source, io: Io, a: Alloc, attr: Str) !?Index {
+        const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ src.path, attr[0..@min(attr.len, 31)] });
+        const bytes = Io.Dir.cwd().readFileAlloc(io, name, a, .limited(chain + 8)) catch return null;
+        return Index.init(bytes, src.mtime);
+    }
+
+    fn at(src: Source, off: usize) ?Entry {
+        var entries = src.entries;
+        while (entries.len != 0) {
+            const mid = entries.len / 2;
+            const e = entries[mid];
+            if (e.offset == off) return e;
+            entries = if (e.offset < off) entries[mid + 1 ..] else entries[0..mid];
+        }
+        return null;
+    }
+
+    fn candidates(src: Source, io: Io, a: Alloc, key: Str, val: Str, out: *Io.Writer) ![]const Entry {
+        if (try src.indexFor(io, a, key)) |index| {
+            var matches: std.ArrayList(Entry) = .empty;
+            var offsets = index.lookup(val);
+            while (offsets.next()) |off| {
+                const e = src.at(off) orelse break;
+                if (e.match(key, val) != null) try matches.append(a, e);
+            }
+            return matches.items;
+        }
+        if (src.size <= 128 * 1024) return src.entries;
+        try out.print("Missing or out of date hash file {s}.{s}.\n", .{ src.path, key });
+        return &.{};
+    }
+};
+
+fn sources(io: Io, a: Alloc, path: Str, out: *Io.Writer) ![]const Source {
+    const main = try Source.load(io, a, path);
+    var files: std.ArrayList(Source) = .empty;
+    try files.append(a, main);
+    for (try main.candidates(io, a, "database", "", out)) |entry| {
         if (entry.match("database", "") == null) continue;
         for (entry.fields) |f| {
             if (!eq(f.attr, "file")) continue;
-            const name = if (std.fs.path.isAbsolute(f.value)) f.value else try std.fs.path.join(a, &.{ std.fs.path.dirname(path) orelse ".", f.value });
-            if (eq(name, path)) continue;
-            const bytes = cwd.readFileAlloc(io, name, a, .unlimited) catch continue;
-            try all.appendSlice(a, try parse(a, bytes));
+            if (eq(f.value, path)) {
+                if (files.items.len > 1 and eq(files.items[0].path, path)) {
+                    _ = files.orderedRemove(0);
+                    try files.append(a, main);
+                }
+                continue;
+            }
+            const name = if (std.fs.path.isAbsolute(f.value) or std.fs.path.dirname(path) == null) f.value else try std.fs.path.join(a, &.{ std.fs.path.dirname(path).?, f.value });
+            const child = Source.load(io, a, name) catch continue;
+            try files.append(a, child);
         }
         break;
     }
+    return files.items;
+}
+
+pub fn open(io: Io, a: Alloc, path: Str) ![]const Entry {
+    var discard = Io.Writer.Discarding.init(&.{});
+    return flatten(a, try sources(io, a, path, &discard.writer));
+}
+
+fn flatten(a: Alloc, files: []const Source) ![]const Entry {
+    var all: std.ArrayList(Entry) = .empty;
+    for (files) |file| try all.appendSlice(a, file.entries);
     return all.items;
 }
+
 pub fn query(db: []const Entry, key: Str, val: Str, result: ?Str, out: *Io.Writer) !void {
     for (db) |e| {
         const i = e.match(key, val) orelse continue;
@@ -130,13 +193,30 @@ pub fn run(io: Io, gpa: Alloc, root: ?Str, argv: Args, out: *Io.Writer, ip: bool
         const prefix = root orelse std.fs.path.dirname(try std.process.executableDirPathAlloc(io, a)) orelse ".";
         path = try std.fs.path.join(a, &.{ prefix, "ndb", "local" });
     }
-    const db = open(io, a, path.?) catch {
+    const files = sources(io, a, path.?, out) catch {
         std.debug.print("no db files\n", .{});
         return 1;
     };
-    if (ip) try ipQuery(a, db, args, out) else {
-        const count = if (args.len == 4) std.fmt.parseInt(usize, args[3], 10) catch 0 else 1;
-        for (0..count) |_| try query(db, args[0], args[1], if (args.len >= 3) args[2] else null, out);
+    if (ip) {
+        try ipQuery(a, try flatten(a, files), args, out);
+    } else {
+        const count = if (args.len == 4) @max(0, @import("strtol.zig").atoi(args[3])) else 1;
+        if (count == 0) return 0;
+        const result = if (args.len >= 3) args[2] else null;
+        for (files) |file| {
+            // ndbopen has already reported a missing database index.
+            var discard = Io.Writer.Discarding.init(&.{});
+            const log = if (eq(file.path, path.?) and eq(args[0], "database") and args[1].len == 0) &discard.writer else out;
+            const entries = try file.candidates(io, a, args[0], args[1], log);
+            if (result) |attr| {
+                for (entries) |entry| {
+                    const i = entry.match(args[0], args[1]) orelse continue;
+                    const value = entry.lookup(i, attr) orelse continue;
+                    for (0..count) |_| try out.print("{s}\n", .{value});
+                    return 0;
+                }
+            } else try query(entries, args[0], args[1], null, out);
+        }
     }
     return 0;
 }
@@ -294,6 +374,11 @@ pub fn hash(value: Str, length: usize) usize {
     return @intCast(h % length);
 }
 pub fn mkhash(io: Io, gpa: Alloc, args: Args) !u8 {
+    var discard = Io.Writer.Discarding.init(&.{});
+    return mkhashOutput(io, gpa, args, &discard.writer);
+}
+
+pub fn mkhashOutput(io: Io, gpa: Alloc, args: Args, out: *Io.Writer) !u8 {
     if (args.len != 2) {
         std.debug.print("mkhash: usage file attribute\n", .{});
         return 1;
@@ -308,7 +393,14 @@ pub fn mkhash(io: Io, gpa: Alloc, args: Args) !u8 {
         return 1;
     };
     if (before.size >= chain) return error.FileTooBig;
-    const entries = try parse(a, try cwd.readFileAlloc(io, args[0], a, .limited(chain)));
+    const files = try sources(io, a, args[0], out);
+    // A database entry can put another file first. Never install its
+    // offsets as the index for the requested file.
+    if (!std.meta.eql(before, stamp.get(io, files[0].path) orelse return error.FileNotFound)) {
+        std.debug.print("mkhash: {s} changed underfoot\n", .{args[0]});
+        return 1;
+    }
+    const entries = files[0].entries;
     var length: usize = 1;
     for (entries) |entry| for (entry.fields) |t| {
         if (eq(t.attr, args[1])) length += 2;
