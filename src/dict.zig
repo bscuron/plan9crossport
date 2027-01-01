@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const Str = []const u8;
 const utf = @import("utf.zig");
 const data = @import("dictdata.zig");
+const ahd = @import("dictahd.zig");
 const oed = @import("dictoed.zig");
 const robert = @import("dictrobert.zig");
 const collins = @import("dictcollins.zig");
@@ -31,6 +32,7 @@ fn folded(buf: []u8, s: Str) !Str {
 }
 fn nextEntry(format: data.Format, book: Str, start: usize) usize {
     if (start >= book.len) return book.len;
+    if (format == .ahd) return ahd.next(book, start) orelse book.len;
     if (format == .oed) return oed.next(book, start);
     if (format == .robert) return @min(book.len, ((start + 1) & ~@as(usize, 15)) + 16);
     if (format == .robertv) return robert.flexEnd(book, start) orelse book.len;
@@ -67,6 +69,7 @@ const Printer = struct {
     robert_files: ?*robert.Files = null,
     col: usize = 0,
     limit: usize = 60,
+    offset: usize = 0,
     debug_offset: ?usize = null,
     // outchar counts every byte of raw records. outrune counts a single
     // column for each translated character, including non-ASCII runes.
@@ -300,7 +303,7 @@ const Printer = struct {
             .thesaurus => try p.thesaurus(entry, cmd),
             .roget => try p.roget(entry, cmd),
             .slang, .movie => try p.tagged(entry, cmd, format == .movie),
-            .other => return error.UnsupportedDictionary,
+            .ahd => try ahd.print(p, entry, cmd),
         }
     }
 };
@@ -355,6 +358,7 @@ const Session = struct {
         // past the last entry therefore yields an empty record.
         if (s.format == .oed and pos >= s.book.len) return pos +| 1;
         if (pos >= s.book.len) return null;
+        if (s.format == .ahd) return ahd.next(s.book, pos);
         if (s.format == .robertv) return robert.flexEnd(s.book, pos);
         if (s.format == .german) return collins.germanEnd(s.book, pos);
         const end = nextEntry(s.format, s.book, pos);
@@ -424,7 +428,7 @@ const Session = struct {
             s.current += 1;
             if (all) try s.out.print("{d}\t", .{s.current});
             if (cmd == 'a') try s.out.print("#{d}\n", .{pos}) else {
-                var p = Printer{ .out = s.out, .robert_files = s.robert_files, .col = if (all) 4 + @as(usize, @intFromBool(s.current > 10)) else 0 };
+                var p = Printer{ .out = s.out, .offset = pos, .robert_files = s.robert_files, .col = if (all) 4 + @as(usize, @intFromBool(s.current > 10)) else 0 };
                 if (s.debug) p.debug_offset = pos;
                 if (s.entryEnd(pos)) |end| {
                     try p.print(s.format, if (pos < s.book.len) s.book[pos..end] else "", cmd);
@@ -510,7 +514,7 @@ fn runImpl(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
             .pgw => @embedFile("pgw-key.txt"),
             .slang, .movie, .thesaurus => "No key\n",
             .collins, .german => "No pronunciation key yet\n",
-            .other => return error.UnsupportedDictionary,
+            .ahd => "No pronunciations.\n",
             else => "No pronunciation key.\n",
         });
         return 0;
@@ -525,7 +529,7 @@ fn runImpl(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
         while (pos < book.len) {
             const end = nextEntry(info.format, book, pos);
             try out.print("{d}\t", .{pos});
-            var p = Printer{ .out = out, .robert_files = &files, .col = 4, .limit = 2000 };
+            var p = Printer{ .out = out, .offset = pos, .robert_files = &files, .col = 4, .limit = 2000 };
             if (debug) p.debug_offset = pos;
             try p.print(info.format, book[pos..end], 'h');
             try p.nl(0);
@@ -626,4 +630,17 @@ test "OED entry boundaries, headword spaces and nested transliteration" {
     try printer.print(.oed, first, 'p');
     try printer.print(.oed, second, 'r');
     try std.testing.expectEqualStrings("café \n†café(αβ₂γ)\n" ++ second, out.buffered());
+}
+
+test "AHD absolute offsets, headword tag and final NL marker" {
+    var book = "prefix!%@2@%caf\x82%@EH@% 50% off%@NL@%".*;
+    for (&book, 0..) |*b, i| b.* ^= @intCast(i >> 1);
+    const pos = "prefix!".len;
+    const end = nextEntry(.ahd, &book, pos);
+    try std.testing.expectEqual(book.len - "%@NL@%".len, end);
+    var buf: [100]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var printer = Printer{ .out = &out, .offset = pos };
+    for ("hpr") |cmd| try printer.print(.ahd, book[pos..end], cmd);
+    try std.testing.expectEqualStrings("café\ncafé 50% off\n%@2@%café%@EH@% 50% off\n", out.buffered());
 }

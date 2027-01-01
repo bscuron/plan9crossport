@@ -1,10 +1,10 @@
 // Dictionary catalogue and character names from Plan 9 dict/utils.c and pgw.c.
 const Str = []const u8;
-pub const Format = enum { simple, roget, pgw, slang, movie, thesaurus, world, collins, german, robert, robertv, oed, other };
+pub const Format = enum { simple, roget, pgw, slang, movie, thesaurus, world, collins, german, robert, robertv, oed, ahd };
 pub const Book = struct { name: Str, desc: Str, path: Str, index: Str, format: Format };
 pub const books = [_]Book{
     .{ .name = "oed", .desc = "Oxford English Dictionary, 2nd Ed.", .path = "oed2", .index = "oed2index", .format = .oed },
-    .{ .name = "ahd", .desc = "American Heritage Dictionary, 2nd College Ed.", .path = "ahd/DICT.DB", .index = "ahd/index", .format = .other },
+    .{ .name = "ahd", .desc = "American Heritage Dictionary, 2nd College Ed.", .path = "ahd/DICT.DB", .index = "ahd/index", .format = .ahd },
     .{ .name = "pgw", .desc = "Project Gutenberg Webster Dictionary", .path = "pgw", .index = "pgwindex", .format = .pgw },
     .{ .name = "thesaurus", .desc = "Collins Thesaurus", .path = "thesaurus", .index = "thesindex", .format = .thesaurus },
     .{ .name = "roget", .desc = "Project Gutenberg Roget's Thesaurus", .path = "roget", .index = "rogetindex", .format = .roget },
