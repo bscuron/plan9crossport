@@ -72,3 +72,54 @@ for data in (b"\xff", b"\xc0\xaf", b"a\xe2\x82", b"\x80x", b"x\x80",
              b"a\0b\n", b"\0a\n"):
     for options in ([], ["-l2"], ["-j"]):
         check(options, data)
+
+# Column and right margin additions are signed int expressions in printwords.
+for width, indent in (("2147483647", "1"), ("2147483646", "2"), ("2147483647", "-2")):
+    check(["-l", width, "-i", indent], b"one two\nthree four\n")
+
+if os.name == "posix":
+    import resource
+    import select
+    import signal
+
+    reference = root / "bin" / "fmt"
+    ports = ((nine, "fmt"), (nine.with_name("fmt"),))
+    with tempfile.TemporaryDirectory() as directory:
+        missing = Path(directory, os.fsdecode(b"missing\xff"))
+        check([missing])
+        path = Path(directory, "input")
+        path.write_bytes(b"word " * 2500 + b"last")
+
+        def limited(cmd, args):
+            def set_limit():
+                signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+                resource.setrlimit(resource.RLIMIT_FSIZE, (3, 3))
+
+            with tempfile.TemporaryFile(dir=directory) as dest:
+                p = subprocess.run([*cmd, *args], input=b"one two", stdout=dest,
+                                   stderr=subprocess.PIPE, preexec_fn=set_limit, timeout=10)
+                dest.seek(0)
+                return p.returncode, dest.read(), p.stderr.replace(os.fsencode(cmd[0]) + b":", b"fmt:")
+
+        for args in ([], [path], [path, missing, path]):
+            expected = limited((reference,), args)
+            for cmd in ports:
+                assert limited(cmd, args) == expected, (cmd, args)
+
+    def pipe(cmd):
+        # Even multiple complete output blocks are held until input EOF.
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as p:
+            try:
+                p.stdin.write(b"abcdefghij\n" * 1000)
+                p.stdin.flush()
+                assert not select.select([p.stdout], [], [], 0.2)[0], cmd
+                out, err = p.communicate(b"last", timeout=10)
+                return p.returncode, out, err
+            finally:
+                p.kill()
+                p.wait()
+
+    expected = pipe((reference,))
+    for cmd in ports:
+        assert pipe(cmd) == expected, cmd
