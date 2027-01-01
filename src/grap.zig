@@ -677,7 +677,7 @@ const Graph = struct {
         }
     }
     pub fn forHeader(graph: *Graph, key: Str, from: f64, to: f64, op: u8, by: f64, body: Str) !void {
-        if (graph.debug) |d| try d.delimited(body, "loop body");
+        if (graph.debug) |d| _ = try d.delimited(body, "loop body");
         try graph.body.print("# for {s} from {f} to {f} by {c} {f} \n", .{ key, g(from), g(to), op, g(by) });
         if (from > to * 1.001) {
             if (graph.debug) |d| try d.newline();
@@ -685,15 +685,16 @@ const Graph = struct {
     }
     pub fn branch(graph: *Graph, value: f64, yes: Str, no: ?Str, depth: usize) anyerror!void {
         if (graph.debug) |d| {
-            try d.delimited(yes, "then part");
+            const then_part = try d.delimited(yes, "then part");
+            var else_part: Str = "";
             if (no) |other| {
-                try d.delimited(other, "else part");
+                else_part = try d.delimited(other, "else part");
             } else {
                 // The parser has already looked for an optional else.
                 var ahead = Lexer{ .rest = d.rest };
                 if (ahead.accept(";")) try d.through(ahead.rest.len);
             }
-            try d.out.print("if {f} then <{s}> else <{s}>\n", .{ g(value), yes, no orelse "" });
+            try d.out.print("if {f} then <{s}> else <{s}>\n", .{ g(value), then_part, else_part });
         }
         try graph.parseBody(if (value != 0) yes else no orelse return, depth, null);
     }
@@ -702,25 +703,30 @@ const Graph = struct {
         const d = graph.debug orelse return graph.parse(&inner, depth);
         const saved = d.rest;
         const previous = d.body_end;
+        const base = d.base;
+        const events = d.events;
+        const part = d.bodies.get(@intFromPtr(body.ptr)).?;
         defer {
             d.rest = saved;
             d.body_end = previous;
+            d.base = base;
+            d.events = events;
         }
         if (iteration != null) {
             try d.push("string", "\nEndfor\n");
         } else {
             try d.push("char", "\n");
-            try d.push("free", body);
+            try d.push("free", part.source);
         }
-        try d.push("string", body);
+        try d.push("string", part.source);
         if ((iteration orelse 0) == 0) try d.newline();
         // Both the synthetic Endfor and a selected if arm supply a final
         // newline, which can be consumed as lookahead by the last token.
-        const entry = try d.bodies.getOrPut(graph.alloc, body);
-        if (!entry.found_existing) entry.value_ptr.* = try std.mem.concat(graph.alloc, u8, &.{ body, "\n" });
-        inner.rest = entry.value_ptr.*;
+        inner.rest = part.expanded;
         d.rest = inner.rest;
-        d.body_end = .{ .newline = @intFromPtr(inner.rest.ptr) + body.len, .loop = iteration != null, .empty = body.len == 0 };
+        d.base = @intFromPtr(inner.rest.ptr) - part.offset;
+        d.events = part.events;
+        d.body_end = .{ .newline = @intFromPtr(inner.rest.ptr) + body.len, .loop = iteration != null, .last = part.last };
         try graph.parse(&inner, depth);
         try d.through(0);
         if (iteration != null) {

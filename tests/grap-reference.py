@@ -94,7 +94,23 @@ with tempfile.TemporaryDirectory() as cwd:
                  "for i=1 to 3 do {for j=1 to 2 do { print i+j }}",
                  "define foo {print 3}\nfoo", "define two /2/\nprint two+two",
                  "define row {$1 $2}\nrow(1,2)\nrow(3,4)", "define twice { $1+$1 }\nprint twice(15)",
-                 "define sum {$1+$2}\nprint sum((3*2), 5)", 'define foo { print "$1" }\nfoo( hello )'):
+                 "define sum {$1+$2}\nprint sum((3*2), 5)", 'define foo { print "$1" }\nfoo( hello )',
+                 "define val {4}\ndefine item {print val}\nitem",
+                 "define f {$1+1}\ndefine g {print f($1)}\ng(4)",
+                 "define add {$1+$2}\ndefine result {print add($1,$2)+$2}\nresult(12,34)",
+                 "define foo {$1+1}\ndefine bar {foo($1)}\ndefine baz {print bar($1)}\nbaz(34)",
+                 "define two {2}\ndefine add {$1+$2}\nprint add(two,two)",
+                 "define foo {2}\ndefine bar {foo}\ndefine baz {print bar}\nbaz",
+                 "define row {$1 $2}\nif 1 then {row(1,2)}",
+                 "define row {print $1}\nfor i=1 to 2 do {row(i)}",
+                 "define val {4}\nif 0 then {print val} else {print val}",
+                 "define val {4}\nfor i=1 to 2 do { print val }",
+                 "define val {4}\nfor i=1 to 2 do {print val}",
+                 "define item {print $1}\nif 1 then {item(5); item(6)}",
+                 "define row {print $1}\nfor i=1 to 2 do { if i>1 then {row(i)} }",
+                 "define foo {print $1}\nfor i=1 to 2 do {for j=1 to 3 do {foo(i+j)}}",
+                 "define foo {if 1 then {print $1}}\nfoo(4)",
+                 "define foo {print $1}\ndefine go {if 1 then {foo($1)}}\ngo(4)"):
         comparisons.append((f".G1\n{case}\n.G2\n", ("-d", "-l")))
     comparisons.append((".G1\n1 2\n3 4\n.G2\n", ("-d",)))
     for source, flags in comparisons:

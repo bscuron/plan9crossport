@@ -16,9 +16,9 @@ buffer_body: bool = false,
 events: []const Expansion = &.{},
 base: usize = 0,
 macro_depth: usize = 0,
-bodies: std.StringHashMapUnmanaged(Str) = .empty,
+bodies: std.AutoHashMapUnmanaged(usize, Body) = .empty,
 held: ?u8 = null,
-body_end: ?struct { newline: usize, loop: bool, empty: bool, popped: bool = false } = null,
+body_end: ?struct { newline: usize, last: usize, loop: bool, popped: bool = false } = null,
 statement_end: ?usize = null,
 symbols: std.ArrayList(Symbol) = .empty,
 
@@ -67,31 +67,112 @@ pub fn newline(d: *Debug) !void {
     try d.popChar('\n');
     try d.chars("\n");
 }
-pub fn delimited(d: *Debug, body: Str, label: Str) !void {
+const Body = struct {
+    source: Str,
+    expanded: Str,
+    events: []const Expansion,
+    literal: []const Expansion,
+    offset: usize,
+    last: usize,
+};
+// The original lexer reads delimited text literally. Keep the enclosed
+// calls for the selected branch or for each repetition of the loop.
+fn capture(d: *Debug, body: Str) !Body {
+    const start = @intFromPtr(body.ptr) - d.base;
+    const end = start + body.len;
+    const key = @intFromPtr(body.ptr);
+    if (d.bodies.get(key)) |cached| {
+        d.events = d.events[cached.events.len..];
+        return cached;
+    }
+    const expanded = try std.mem.concat(d.alloc, u8, &.{ body, "\n" });
+    var last = @intFromPtr(expanded.ptr) + (body.len -| 1);
+    var text: std.ArrayList(u8) = .empty;
+    var replay: std.ArrayList(Expansion) = .empty;
+    var literal: std.ArrayList(Expansion) = .empty;
+    var cursor = start;
+    var count: usize = 0;
+    while (count < d.events.len) {
+        const e = d.events[count];
+        if (e.offset < cursor or e.offset >= end or e.count > d.events.len - count) break;
+        if (e.kind != .call and e.kind != .definition) break;
+        if (e.kind == .call and e.end > end) break;
+        try text.appendSlice(d.alloc, body[cursor - start .. e.offset - start]);
+        const index = replay.items.len;
+        try replay.appendSlice(d.alloc, d.events[count..][0..e.count]);
+        // Substitutions in a macro that supplies the delimiters occur
+        // while collecting the text, even for a branch that isn't taken.
+        for (e.inputs) |input| {
+            var item = input;
+            item.offset += text.items.len;
+            try literal.append(d.alloc, item);
+        }
+        replay.items[index].inputs = &.{};
+        try text.appendSlice(d.alloc, e.text);
+        // A final bare name reads the synthetic newline, or its preceding
+        // space, as lookahead before pushing the replacement string.
+        if (e.kind == .call and e.args.len == 0 and e.end + 1 >= end) {
+            const tail = expanded[e.end - start ..];
+            replay.items[index].following = tail;
+            const exit = &replay.items[replay.items.len - 1];
+            if (exit.kind == .resume_char) exit.text = tail;
+        }
+        cursor = if (e.kind == .call) e.end else e.offset;
+        if (cursor == end) last = @intFromPtr(e.text.ptr) + e.text.len - 1;
+        count += e.count;
+    }
+    if (count != 0) try text.appendSlice(d.alloc, body[cursor - start ..]);
+    const result = Body{ .source = if (count == 0) body else text.items, .expanded = expanded, .events = replay.items, .literal = literal.items, .offset = start, .last = last };
+    d.events = d.events[count..];
+    try d.bodies.put(d.alloc, key, result);
+    return result;
+}
+pub fn delimited(d: *Debug, body: Str, label: Str) !Str {
     const n = @intFromPtr(body.ptr) - @intFromPtr(d.rest.ptr) - 1;
     const end = n + body.len + 2;
     try d.scanPart(d.rest[0..n], d.rest[n..]);
     try d.scan("");
-    try d.chars(d.rest[n..end]);
+    try d.chars(d.rest[n..][0..1]);
+    const part = try d.capture(body);
+    if (part.literal.len != 0) {
+        const rest = d.events;
+        const base = d.base;
+        defer {
+            d.events = rest;
+            d.base = base;
+        }
+        d.base = @intFromPtr(part.source.ptr);
+        d.events = part.literal;
+        try d.chars(part.source);
+    } else try d.chars(part.source);
+    try d.chars(d.rest[end - 1 .. end]);
     const delim = d.rest[n];
-    try d.out.print("delimstr {s} {c} <{s}> {c}\n", .{ label, delim, body, delim });
+    try d.out.print("delimstr {s} {c} <{s}> {c}\n", .{ label, delim, part.source, delim });
     d.rest = d.rest[end..];
-}
-fn earlier(_: void, a: Expansion, b: Expansion) bool {
-    return a.offset < b.offset;
+    return part.source;
 }
 pub fn begin(d: *Debug, data: Str, events: []Expansion) void {
     d.rest = data;
     d.base = @intFromPtr(data.ptr);
-    // A nested call may precede a later argument of its caller.
-    std.mem.sort(Expansion, events, {}, earlier);
     d.events = events;
 }
-fn call(d: *Debug, raw: Str, body: Str, args: []const Str) !void {
+fn call(d: *Debug, event: Expansion) !void {
+    const raw = event.text;
+    const body = event.body;
+    const args = event.args;
+    const saved = d.events;
+    const base = d.base;
+    defer {
+        d.base = base;
+        d.events = saved;
+    }
+    d.events = event.inputs;
+    d.base = @intFromPtr(raw.ptr);
     var l = Lexer{ .rest = raw };
     const name = l.take();
-    const next = if (l.rest.len == 0) "\n" else l.rest[0..1];
+    const next = if (l.rest.len != 0) l.rest[0..1] else if (event.following.len != 0) event.following[0..1] else "\n";
     try d.chars(name);
+    try d.transitions(d.base + name.len);
     try d.look(next);
     try d.lookup(name, true, true);
     try d.popChar(next[0]);
@@ -99,8 +180,9 @@ fn call(d: *Debug, raw: Str, body: Str, args: []const Str) !void {
     if (next[0] != '(') return d.push("string", body);
     try d.popChar('(');
     try d.chars("(");
-    for (args, 0..) |arg, i| {
-        const separator: Str = if (i + 1 < args.len) "," else ")";
+    for (args) |arg| {
+        const at = @intFromPtr(arg.ptr) - d.base + arg.len;
+        const separator = raw[at..][0..1];
         try d.chars(arg);
         try d.look(separator);
         try d.popChar(separator[0]);
@@ -116,7 +198,7 @@ fn transitions(d: *Debug, pos: usize) anyerror!void {
         d.events = d.events[1..];
         switch (event.kind) {
             .definition => try d.scan(event.text),
-            .call => try d.call(event.text, event.body, event.args),
+            .call => try d.call(event),
             .argument => try d.push("string", event.text),
             .end_string => try d.pop("string"),
             .resume_char => try d.popChar(if (event.text.len != 0) event.text[0] else '\n'),
@@ -132,7 +214,7 @@ pub fn chars(d: *Debug, text: Str) !void {
         if (d.events.len != 0) try d.transitions(@intFromPtr(text.ptr) + i);
         if (d.body_end) |end| {
             const pos = @intFromPtr(text.ptr) + i;
-            if (pos == end.newline - @intFromBool(!end.empty) and !end.popped) {
+            if (pos == end.last and !end.popped) {
                 try d.pop("string");
                 d.body_end.?.popped = true;
             }
