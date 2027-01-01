@@ -8758,6 +8758,21 @@ test "Acme Edit skipped conditions preserve dot and groups reset dot per member"
     try t.expectEqualStrings("X", w.doc.body.items[w.dot.start..w.dot.end]);
 }
 
+test "Acme Edit nested groups discard closing addresses and keep the last printed selection" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("");
+    try w.doc.body.appendSlice(h.a, "α\nβ\nγ\n");
+    try v.editCommand(w, "1{2{p\n3p\n99 }\n.p\n2{p\n1;3}\n$}\n.p");
+    const log = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("β\nγ\nα\nβ\nβ\n", log.doc.body.items);
+    try t.expectEqualStrings("β\n", w.doc.body.items[w.dot.start..w.dot.end]);
+    try t.expectError(error.BadAddress, v.editCommand(w, "1{d\n,,}"));
+    try t.expectEqualStrings("α\nβ\nγ\n", w.doc.body.items);
+}
+
 test "Acme Edit groups accept inline members and discard queued writes on a syntax error" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
