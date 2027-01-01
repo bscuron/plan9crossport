@@ -77,6 +77,18 @@ const Axis = struct {
         return @log10(v);
     }
     fn calculate(a: *Axis, margin: f64, lograt: f64) !void {
+        // An unused axis retains the reversed range from lookup().
+        // print.c takes log10 of its negative upper sentinel, so no
+        // transform or ticks are generated for this dimension.
+        if (a.log and a.high < a.low) {
+            const missing = -std.math.nan(f64);
+            a.low = missing;
+            a.high = missing;
+            a.tmin = missing;
+            a.tmax = missing;
+            a.q = 1;
+            return;
+        }
         a.min = try a.convert(a.low);
         a.max = try a.convert(a.high);
         const dx = (a.max - a.min) * margin;
@@ -178,6 +190,7 @@ const Fault = struct {
     printed: ?f64 = null,
     expanded_line: ?Str = null,
     newline_lookahead: bool = false,
+    at_terminator: bool = false,
 
     fn mark(fault: *Fault, rest: Str) void {
         if (@intFromPtr(rest.ptr) < @intFromPtr(fault.source.ptr)) return;
@@ -214,7 +227,9 @@ const Fault = struct {
             if (text[split] == ' ' or text[split] == '\t') break;
         };
         std.debug.print("{s}: {s} near {s}:{d}\n", .{ program, fault.message, file, at });
-        if (at_eof) eof.?.context() else std.debug.print(" context is\n\t{s} >>> {s} <<< {s}{s}\n", .{ text[0..split], text[split..], if (next and fault.newline_lookahead) "\n" else "", tail });
+        if (at_eof and fault.at_terminator) {
+            std.debug.print(" context is\n\t{s} >>> {s} <<< \n{s}", .{ text[0..split], text[split..], std.mem.sliceTo(&eof.?.data, 0) });
+        } else if (at_eof) eof.?.context() else std.debug.print(" context is\n\t{s} >>> {s} <<< {s}{s}\n", .{ text[0..split], text[split..], if (next and fault.newline_lookahead) "\n" else "", tail });
         if (fault.printed) |value| std.debug.print("\t{f}\n", .{g(value)});
         return .{ .line = at, .rest = rest };
     }
@@ -245,8 +260,10 @@ const Graph = struct {
     frame: [4]?Str = @splat(null),
     name: Str = "Graph",
     placement: Str = "",
-    current: Str = "gg",
-    default: Str = "gg",
+    // Initially curr_coord points at the literal gg. After reset it
+    // follows the generated default name until an explicit coord switch.
+    current: ?Str,
+    default: *Str,
     declarations: usize = 0,
     coords: std.ArrayList(*Coordinate) = .empty,
     fn named(graph: *Graph, name: Str) !*Coordinate {
@@ -269,7 +286,7 @@ const Graph = struct {
     }
     fn optionalName(graph: *Graph, l: *Lexer) !*Coordinate {
         if (graph.debug) |d| try d.advance(l.*, true);
-        return graph.lookupCoord(if (l.peek().len > 0 and std.ascii.isUpper(l.peek()[0])) l.take() else graph.current);
+        return graph.lookupCoord(if (l.peek().len > 0 and std.ascii.isUpper(l.peek()[0])) l.take() else graph.current orelse graph.default.*);
     }
     fn tracePoint(graph: *Graph, l: Lexer, paren: bool, c: *Coordinate, x: f64, y: f64) !void {
         if (graph.debug) |d| {
@@ -332,7 +349,7 @@ const Graph = struct {
         return if (negative) -v else v;
     }
     fn row(graph: *Graph, s: Str) !void {
-        const c = try graph.lookupCoord(graph.current);
+        const c = try graph.lookupCoord(graph.current orelse graph.default.*);
         var values = Lexer{ .rest = s };
         const first = try column(&values) orelse return;
         const second = try column(&values);
@@ -376,7 +393,7 @@ const Graph = struct {
     }
     fn automatic(graph: *Graph, c: *Coordinate, out: *Writer, a: Axis, mask: u8) !void {
         const sides = graph.auto & mask;
-        if (sides == 0 or a.high < a.low) return;
+        if (sides == 0 or !(a.high >= a.low)) return;
         try out.print("Ticks_{s}:\n\tticklen = {f}\n", .{ c.name, g(0.1) });
         if (a.high == a.low or a.q <= 0) return tick(c, out, sides, graph.inside, false, "", .{ .v = a.low }, false, sides);
         if (a.decades) {
@@ -414,10 +431,19 @@ const Graph = struct {
             const c = graph.coords.items[index];
             const coord = c.name;
             if (graph.debug) |d| try d.symbol(coord, .coord);
-            if (eq(coord, graph.default)) automatic_coord = c;
+            if (eq(coord, graph.default.*)) automatic_coord = c;
             try out.print("\t# {s} {f} .. {f}, {f} .. {f}\n", .{ coord, g(c.x.low), g(c.x.high), g(c.y.low), g(c.y.high) });
             if (graph.debug) |d| {
-                if (graph.auto != 0 and eq(coord, graph.default)) try d.lookup("lograt", false, vars.contains("lograt"));
+                if (graph.auto != 0 and eq(coord, graph.default.*)) try d.lookup("lograt", false, vars.contains("lograt"));
+            }
+            // A later declaration can enable log scaling on an axis
+            // that already contains data. print.c checks it at output.
+            for ([_]Axis{ c.x, c.y }, "xy") |axis, letter| {
+                if (axis.log and axis.low <= 0) {
+                    graph.fault.message = try std.fmt.allocPrint(graph.alloc, "can't take log of {c} coord {f}", .{ letter, g(axis.low) });
+                    graph.fault.newline_lookahead = true;
+                    return error.InvalidLogarithm;
+                }
             }
             try c.x.calculate(margin, lograt);
             try c.y.calculate(margin, lograt);
@@ -808,7 +834,7 @@ const Graph = struct {
             if (l.rest.len != 0 and (err != error.InvalidLogarithm or tick_statement)) {
                 _ = l.take();
                 graph.fault.mark(l.rest);
-                graph.fault.newline_lookahead = err == error.InvalidStyle or err == error.InvalidTicks or err == error.MissingLabel;
+                graph.fault.newline_lookahead = err == error.InvalidStyle or err == error.InvalidCoordinate or err == error.InvalidTicks or err == error.MissingLabel;
             } else if (err == error.AxisAsNumber) graph.fault.newline_lookahead = true;
             const at = graph.fault.offset;
             if (at < graph.fault.source.len and graph.fault.source[at] == ';') graph.fault.offset += 1;
@@ -857,18 +883,17 @@ const Graph = struct {
                 return;
             }
             graph.declarations += 1;
-            const replace_default = graph.declarations > 1 and eq(c.name, graph.default);
-            if (replace_default) {
-                graph.default = try std.fmt.allocPrint(graph.alloc, "gg{d}", .{graph.declarations});
-                c = try graph.named(graph.default);
-            }
-            c.x.log = false;
-            c.y.log = false;
+            // coord.c applies the declaration only after its points
+            // have been read using the preceding coordinate system.
+            var x_range: ?Axis = null;
+            var y_range: ?Axis = null;
+            var log_x = false;
+            var log_y = false;
             graph.index = 0;
             while (l.peek().len != 0) {
                 const word = l.take();
                 if (eq(word, "x") or eq(word, "y")) {
-                    const axis = if (word[0] == 'x') &c.x else &c.y;
+                    const axis = if (word[0] == 'x') &x_range else &y_range;
                     _ = l.accept("from");
                     const point_coord = try graph.optionalName(l);
                     const paren = pairParen(l);
@@ -877,23 +902,33 @@ const Graph = struct {
                     const b = try graph.val(l);
                     if (paren) try l.expect(")");
                     try graph.tracePoint(l.*, paren, point_coord, a, b);
-                    axis.low = @min(a, b);
-                    axis.high = @max(a, b);
-                    axis.explicit = true;
+                    axis.* = .{ .low = @min(a, b), .high = @max(a, b), .explicit = true };
                     graph.margin = 0;
                 } else if (eq(word, "log")) {
-                    if (l.accept("x")) c.x.log = true else if (l.accept("y")) c.y.log = true else if (l.accept("log")) {
-                        c.x.log = true;
-                        c.y.log = true;
-                    } else return error.InvalidCoordinate;
+                    // Adjacent log x log y is one grammar production.
+                    // A later, separate log item replaces the earlier one.
+                    const which = l.take();
+                    log_x = eq(which, "x") or eq(which, "log");
+                    log_y = eq(which, "y") or eq(which, "log");
+                    if (!log_x and !log_y) return error.InvalidCoordinate;
+                    if (log_x != log_y and l.accept("log")) {
+                        if (!l.accept(if (log_x) "y" else "x")) return error.InvalidCoordinate;
+                        log_x = true;
+                        log_y = true;
+                    }
                 } else if (!eq(word, ",")) return error.InvalidCoordinate;
             }
-            if (graph.debug) |d| {
-                try d.endStatement();
-                if (replace_default) try d.lookup(c.name, true, false);
+            if (graph.debug) |d| try d.endStatement();
+            if (graph.declarations > 1 and eq(c.name, graph.default.*)) {
+                graph.default.* = try std.fmt.allocPrint(graph.alloc, "gg{d}", .{graph.declarations});
+                c = try graph.lookupCoord(graph.default.*);
             }
-            for ([_]Axis{ c.x, c.y }, "xy") |axis, letter| {
-                if (axis.explicit and axis.log and axis.low <= 0) {
+            if (x_range) |axis| c.x = axis;
+            if (y_range) |axis| c.y = axis;
+            c.x.log = log_x;
+            c.y.log = log_y;
+            for ([_]Axis{ c.x, c.y }, "xy", [_]bool{ x_range != null, y_range != null }) |axis, letter, assigned| {
+                if (assigned and axis.log and axis.low <= 0) {
                     graph.fault.message = try std.fmt.allocPrint(graph.alloc, "can't have log of {c} coord {f},{f}", .{ letter, g(axis.low), g(axis.high) });
                     return error.InvalidLogarithm;
                 }
@@ -963,6 +998,7 @@ const Context = struct {
     lib: ?Str,
     vars: pic.Variables = .{},
     quantum: pic.P = .{},
+    default_coord: Str = "gg",
     defs: @import("pic/expand.zig").Definitions = .{ .grap = true },
     fn picture(c: *Context, source: Str, complete: bool) !void {
         const a = c.alloc;
@@ -970,7 +1006,7 @@ const Context = struct {
         inline for (.{ .{ "frameht", 2.0 }, .{ "framewid", 3.0 }, .{ "ticklen", 0.1 }, .{ "slop", 1.001 } }) |default| {
             if (!c.vars.map.contains(default[0])) try c.vars.map.put(a, default[0], default[1]);
         }
-        const template = Graph{ .debug = c.debug, .fault = &c.fault, .previous_quantum = &c.quantum, .alloc = a, .body = if (c.debug != null and !c.debug.?.buffer_body) c.out else &body.writer, .expr = .{ .a = a, .vars = &c.vars, .io = c.io, .grap = true } };
+        const template = Graph{ .current = if (eq(c.default_coord, "gg")) "gg" else null, .default = &c.default_coord, .debug = c.debug, .fault = &c.fault, .previous_quantum = &c.quantum, .alloc = a, .body = if (c.debug != null and !c.debug.?.buffer_body) c.out else &body.writer, .expr = .{ .a = a, .vars = &c.vars, .io = c.io, .grap = true } };
         var graph = template;
         c.trace = .{};
         c.defs.trace = &c.trace;
@@ -992,11 +1028,13 @@ const Context = struct {
                 try c.trace.emit(c.out, data.len - input.rest.len);
                 if (c.debug) |d| try d.graphLine(line.rest);
                 if (graph.code) {
+                    c.fault.mark(line.rest);
                     try graph.render(c.out, body.written());
                     body.clearRetainingCapacity();
                     const height = graph.height;
                     const width = graph.width;
                     graph = template;
+                    if (!eq(c.default_coord, "gg")) graph.current = null;
                     graph.height = height;
                     graph.width = width;
                     if (c.debug) |d| {
@@ -1028,7 +1066,10 @@ const Context = struct {
         }
         if (c.debug) |d| try d.finish();
         if (complete) {
-            try graph.render(c.out, body.written());
+            graph.render(c.out, body.written()) catch |err| {
+                c.fault.at_terminator = true;
+                return err;
+            };
             // print.c closes its initial stdout body stream on the first
             // rendered picture. Later pictures use a temporary file.
             if (c.debug) |d| if (graph.code) {
@@ -1067,7 +1108,10 @@ const Context = struct {
                         var report_source = source;
                         var resume_outer: ?usize = null;
                         const expanded_offset = c.fault.offset;
-                        if (c.trace.locate(&c.fault.offset)) |change| {
+                        if (c.fault.at_terminator) {
+                            c.fault.offset = size + line.len;
+                            c.fault.source = source;
+                        } else if (c.trace.locate(&c.fault.offset)) |change| {
                             const origin = change.origin;
                             if (change.replacement_end) |finish| {
                                 c.fault.expanded_line = try c.trace.context(c.alloc, c.fault.source, expanded_offset);
@@ -1081,7 +1125,7 @@ const Context = struct {
                             }
                             c.fault.source = report_source;
                         }
-                        const resume_at = c.fault.report(history_pos, c.program, report_file, report_first, report_source, if (eof and resume_outer == null) &c.history else null);
+                        const resume_at = c.fault.report(history_pos, c.program, report_file, report_first, report_source, if ((eof or c.fault.at_terminator) and resume_outer == null) &c.history else null);
                         c.history = .{};
                         if (err == error.InvalidLogarithm or err == error.TooManyTicks or err == error.CopyFailed) return error.GraphFailed;
                         try c.out.print(".PE\n.lf {d}\n", .{resume_at.line});
