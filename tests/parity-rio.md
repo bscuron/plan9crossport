@@ -208,6 +208,13 @@ reference was plan9port at `5eb5c9fa`.
   now keep the same-size client at (310,190) and send (314,194) in
   ConfigureNotify. A size change restores the four-pixel frame, and
   pulling its northwest corner gives 1358×863 at (236,131).
+* The `corner-cursor` case compares the cursor before and after a
+  northwest pull, remap and menu cancellation. An active frame now
+  returns to the arrow on release, while an inactive frame retains
+  the resize cursor when pulled under the pointer. Remapping moves
+  the child one pixel but leaves the frame's corner at pixel 25.
+  Zig previously pulled only the top edge at that pixel. Both now
+  resize to 351×241 at (109,79).
 * The `menu-wheel` case cancels a menu opened on an inactive,
   borderless client while crossing another client's border. Both
   managers already ignored the wheel during the grab in either

@@ -978,6 +978,53 @@ def exercise(manager, kind=None):
                     assert dimensions(a) == ([220, 170, 240, 150], True), dimensions(a)
                     assert focus() == b and not (cwd / "config").exists()
                 return
+            if kind == "corner-cursor":
+                a = probe("source", 220, 170)
+                def cursor(tag, x=None, y=None):
+                    if x is not None:
+                        s.move(x, y)
+                    time.sleep(.1)
+                    return s.pointer("edge-" + tag)
+
+                arrow = cursor("arrow", 520, 320)
+                nw = cursor("nw", 218, 168)
+                north = cursor("n", 320, 168)
+                west = cursor("w", 218, 230)
+                assert len({arrow, nw, north, west}) == 4
+                assert cursor("nw-again", 218, 168) == nw
+                s.button(1, True)
+                assert cursor("drag", 164, 114) == nw
+                s.button(1, False)
+                assert cursor("release") == arrow
+                assert cursor("shift", 165, 115) == nw
+                assert dimensions(a) == ([168, 118, 292, 202], True)
+
+                x, d = s.x, s.display
+                x.XWithdrawWindow(d, int(a, 0), 0)
+                x.XSync(d, 0)
+                time.sleep(.3)
+                x.XMapWindow(d, int(a, 0))
+                x.XSync(d, 0)
+                time.sleep(.3)
+                assert dimensions(a) == ([167, 117, 292, 202], True)
+                s.move(610, 400)
+                s.button(3, True)
+                assert cursor("menu", 165, 115) == arrow
+                s.button(3, False)
+                assert cursor("canceled") == arrow
+                # Remapping shifts the child but leaves the 25-pixel
+                # corner threshold relative to the original frame.
+                for dx in (24, 25, 26):
+                    assert cursor("n"+str(dx), 164+dx, 115) == (nw if dx <= 25 else north)
+                    assert cursor("w"+str(dx), 165, 114+dx) == (nw if dx <= 25 else west)
+                s.move(189, 115)
+                s.button(1, True)
+                assert cursor("second-press") == nw
+                s.move(105, 75)
+                s.button(1, False)
+                assert cursor("second-release") == nw
+                assert dimensions(a) == ([109, 79, 351, 241], True), dimensions(a)
+                return
             if kind == "menu-wheel":
                 a = probe("source", 220, 170)
                 x, d = s.x, s.display
@@ -1537,5 +1584,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("menu-wheel", "border-menu", "blit-border-menu", "grid-preview", "dynamic-grid", "legacy-grid", "reshape-cancel", "menu-unmap", "menu-destroy", "duplicates", "scroll", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multiclip", "multirestore", "multihover", "corners", "large", "fullscreen", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("corner-cursor", "menu-wheel", "border-menu", "blit-border-menu", "grid-preview", "dynamic-grid", "legacy-grid", "reshape-cancel", "menu-unmap", "menu-destroy", "duplicates", "scroll", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multiclip", "multirestore", "multihover", "corners", "large", "fullscreen", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)
