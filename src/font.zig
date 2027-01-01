@@ -186,8 +186,9 @@ pub const Font = struct {
             for (ranges, generator.blocks()) |*r, lo| r.* = .{ .low = lo, .high = lo + 31, .offset = 0, .path = "" };
             return .{ .arena = arena, .io = io, .height = generator.height(), .ascent = generator.ascent(), .ranges = ranges, .generated = generator, .catalogue_arena = backing };
         }
-        // libdraw/defont.h embeds the Lucida Typewriter Latin-1 subfont.
-        if (std.mem.eql(u8, path, "*default*")) return embedded(io, gpa, @embedFile("font/lucm/latin1.9"));
+        // libdraw/defont.h names the embedded bitmap in a descriptor.
+        // Resolve it lazily through the same cache as a file-backed range.
+        if (std.mem.eql(u8, path, "*default*")) return buildFont(io, gpa, "15 13\n0 255\t*default*\n", path);
         const rel = if (std.mem.startsWith(u8, path, "#9/font/")) path[8..] else if (std.mem.startsWith(u8, path, "/lib/font/bit/")) path[14..] else return openLocal(io, gpa, path);
         const file = try std.fs.path.join(gpa, &.{ root, "font", rel });
         defer gpa.free(file);
@@ -615,6 +616,26 @@ test "buildfont reads base-zero fields across lines and bounds rune ranges" {
 
     for ([_]Str{ "8 0 0 1 a", "32768 1 0 1 a", "8 7", "8 7 0 1\n", "8 7 1 0 a", "8 7 +1 2 a", "8 7 0 0x110000 a", "8 7 #comment\n0 1 a" }) |bad|
         try t.expectError(error.BadFont, Font.buildFont(t.io, t.allocator, bad, "probe.font"));
+}
+
+test "default font shares its lazy cache entry with a matching descriptor" {
+    const t = std.testing;
+    var cache = Font.SubfontCache{ .a = t.allocator };
+    defer cache.clear();
+    var other = try Font.buildFont(t.io, t.allocator, "30 26\n0 255 *default*\n", "2*virtual.font");
+    defer other.deinit();
+    {
+        var f = try Font.openAt(t.io, t.allocator, "src", "02**default*");
+        defer f.deinit();
+        try t.expect(f.ranges[0].sub == null);
+        const a = (try f.cachedGlyph('A', &cache)).?;
+        try t.expect(cache.loaded);
+        try t.expectEqualStrings("2**default*", cache.last.?.path);
+        const b = (try other.cachedGlyph('B', &cache)).?;
+        try t.expect(!cache.loaded);
+        try t.expect(a.image.data.ptr == b.image.data.ptr);
+    }
+    try t.expectEqual(18, try other.runeWidth('C'));
 }
 
 test "local descriptors can mix mounted font service paths and default glyphs" {

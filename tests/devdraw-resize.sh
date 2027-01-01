@@ -987,8 +987,34 @@ void namedsubfonts(void) {
     close(fd);
     freesubfont(ref);
 }
+void defaultsubfonts(void) {
+    char *names[]={"*default*","02**default*"};
+    char *keys[]={"*default*","2**default*"};
+    for(int i=0;i<2;i++){
+        int scale=i+1;
+        Font *fallback=openfont(display,names[i]);
+        if(!fallback || lookupsubfont(display,keys[i]) ||
+           stringwidth(fallback,"A")!=9*scale)sysfatal("default load: %r");
+        Subfont *retained=lookupsubfont(display,keys[i]);
+        freefont(fallback);
+        if(!retained || retained->height!=15*scale ||
+           retained->info['A'].width!=9*scale)sysfatal("default lookup: %r");
+        freesubfont(retained);
+        if(lookupsubfont(display,keys[i]))sysfatal("default release");
+        int fd=open("src/font/fixed/4x6.0000",OREAD);
+        Subfont *override=readsubfont(display,keys[i],fd,0);
+        close(fd);
+        fallback=openfont(display,names[i]);
+        if(!override || !fallback || stringwidth(fallback,"A")!=4)
+            sysfatal("default override: %r");
+        freesubfont(override);
+        if(stringwidth(fallback,"B")!=4)sysfatal("default retention: %r");
+        freefont(fallback);
+    }
+}
 void displayformats(void) {
     namedsubfonts();
+    defaultsubfonts();
     descriptors();
     char *path=getenv("P9_TEST_VIRTUAL_FONT");
     if(path){
