@@ -629,6 +629,38 @@ fn sweepNew(pid: u32, host: HWND, foreground: HWND, target: HWND, x: i32, y: i32
     Sleep(150);
 }
 
+fn closeDuringReshape(pid: u32, host: HWND, title: Wide, target: HWND, previous: HWND, button: HWND, chord: bool) !void {
+    var box: Rect = undefined;
+    if (GetWindowRect(target, &box) == 0) return error.LostClient;
+    try expectFocus(target, "before Reshape pick");
+    try chooseAction(pid, host, 1, 5);
+    try moveTo(target, box.left + 15, box.top + 15);
+    mouse_event(8, 0, 0, 0, 0);
+    mouse_event(16, 0, 0, 0, 0);
+    Sleep(150);
+    cleanup(title);
+    if (IsWindow(target) != 0) return error.TargetStillOpen;
+    // Give the manager time for two refreshes before starting the sweep.
+    Sleep(300);
+    if (GetForegroundWindow() == previous) return error.FocusBeforeSweep;
+    try moveTo(button, 920, 420);
+    {
+        mouse_event(8, 0, 0, 0, 0);
+        defer mouse_event(16, 0, 0, 0, 0);
+        Sleep(100);
+        if (SetCursorPos(220, 350) == 0) return error.CursorMove;
+        if (chord) {
+            mouse_event(0x20, 0, 0, 0, 0);
+            mouse_event(0x40, 0, 0, 0, 0);
+        }
+        Sleep(250);
+        if (GetForegroundWindow() == previous) return error.FocusBeforeRelease;
+    }
+    try expectFrames(pid, 8);
+    try expectFocus(previous, "closed Reshape target");
+    if (GetPropW(previous, leaked_button) != null) return error.ClosedTargetLeaked;
+}
+
 // Disposable desktop only. Exercise the native mouse queue from opening
 // the menu through the final release. No WM_COMMAND or forwarded clicks.
 fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool, startup: ?usize) !void {
@@ -806,8 +838,8 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool, startup: ?
     const small = try waitForClient(title, null);
     try expectFrames(manager_pid, 12);
     try expectBox(small, .{ .left = 116, .top = 296, .right = 216, .bottom = 346 });
-    cleanup(title);
-    try expectFrames(manager_pid, 8);
+    try closeDuringReshape(manager_pid, host, title, small, top[1], buttons[1], true);
+    for (top, before) |h, box| try expectBox(h, box);
     try sweepNew(manager_pid, host, top[1], buttons[0], 920, 180);
     const terminal = try waitForClient(title, null);
     try expectFrames(manager_pid, 12);
@@ -885,8 +917,8 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool, startup: ?
         Sleep(200);
         try expectBox(terminal, if (restarted) .{ .left = 496, .top = 201, .right = 562, .bottom = 227 } else original);
     }
-    cleanup(title);
-    try expectFrames(manager_pid, 8);
+    try closeDuringReshape(manager_pid, host, title, terminal, top[1], buttons[1], false);
+    for (top, before) |h, box| try expectBox(h, box);
     std.debug.print("New cancellation and sweep over foreign controls passed\n", .{});
 
     // selectwin, sweep and sweepdrag all cancel on a different button.
