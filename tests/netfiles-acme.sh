@@ -34,7 +34,7 @@ retry(){
 for svc in local plumb acme; do retry test -S "$NAMESPACE/$svc"; done
 "$bin/9p" create local/message
 printf 'αβγ\n' | "$bin/netfileput" local message
-"$bin/Netfiles" &
+"$bin/Netfiles" -D >"$NAMESPACE/netfiles.log" &
 pids="$! $pids"
 retry "$bin/plumb" -d netfileedit -a 'addr=#1,#2' /n/local/message 2>"$NAMESPACE/startup.log" || { cat "$NAMESPACE/startup.log" >&2; exit 1; }
 locate(){
@@ -56,11 +56,21 @@ if test -n "${2:-}"; then
     # The two-line rules file gives its unused space to the new client.
     # The second tag starts at y=82 with the 15-pixel font.
     tag_y=90
+    grep -q '^netfiles starting$' "$NAMESPACE/netfiles.log"
+    grep -q '^9 netfileget local /message$' "$NAMESPACE/netfiles.log"
+    printf ' Debug ' | "$bin/9p" write "acme/$id/tag"
     tag=$("$bin/9p" read "acme/$id/tag")
+    debug=${tag%%Debug*}
+    for level in chatty off minimal; do
+        "$2" acme "$((18+9*${#debug}))" "$tag_y"
+        retry grep -q "^Netfiles debug $level$" "$NAMESPACE/netfiles.log"
+    done
+    grep -q '^acme Mx .* Debug$' "$NAMESPACE/netfiles.log"
     put=${tag%%Put*}
     "$2" acme "$((18+9*${#put}))" "$tag_y"
     saved(){ test "$("$bin/9p" read local/message)" = "$(printf 'αβγ\nedited')"; }
     retry saved
+    grep -q '^9 netfileput local /message$' "$NAMESPACE/netfiles.log"
     printf reloaded | "$bin/netfileput" local message
     tag=$("$bin/9p" read "acme/$id/tag")
     get=${tag%%Get*}
