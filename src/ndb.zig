@@ -1157,7 +1157,13 @@ fn printGroup(fields: []const Tuple, out: *Io.Writer) !void {
         if (primary == i) continue;
         if (tab) try out.writeByte('\t');
         tab = true;
-        if (eq(t.attr, "dk") and (std.mem.startsWith(u8, t.value, "nj/astro/C") or std.mem.startsWith(u8, t.value, "nj/astro/R"))) try out.writeAll("flavor=console ");
+        if (eq(t.attr, "dk")) {
+            // C compares the prefix through the last slash, including
+            // the shorter "nj/" spelling, then checks the final name.
+            const pos = std.mem.findScalarLast(u8, t.value, '/').? + 1;
+            if (pos < t.value.len and (t.value[pos] == 'C' or t.value[pos] == 'R') and
+                std.mem.startsWith(u8, "nj/astro/", t.value[0..pos])) try out.writeAll("flavor=console ");
+        }
         try out.print("{s}={s}\n", .{ t.attr, t.value });
     }
 }
@@ -1165,28 +1171,31 @@ pub fn mkdb(io: Io, gpa: Alloc, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    var buf: [8192]u8 = undefined;
-    var input = Io.File.stdin().readerStreaming(io, &buf);
-    const bytes = try input.interface.allocRemaining(a, .unlimited);
-    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    var input: @import("bio.zig").Input = undefined;
+    input.init(io, Io.File.stdin());
+    defer input.term();
     var group: std.ArrayList(Tuple) = .empty;
-    while (lines.next()) |line| {
-        if (lines.index == null) break;
-        var words = std.mem.tokenizeAny(u8, line, " \t");
+    while (try input.bio.rdline('\n')) |line| {
+        // getfields mutates our input buffer. Its final slot keeps the
+        // unsplit remainder, as in ndbmkdb's NFIELDS array.
+        var fields: [64]Str = undefined;
+        const n = @import("fields.zig").getfields(@constCast(line[0 .. line.len - 1]), &fields, true, " \t");
         var same = false;
-        while (words.next()) |word| {
+        var count: usize = 0;
+        for (fields[0..n]) |word| {
             if (word[0] == '#') break;
+            count += 1;
             if (eq(classify(word), "dom") and (Entry{ .fields = group.items, .offset = 0 }).match("dom", word) != null) same = true;
         }
         if (!same) {
             try printGroup(group.items, out);
-            group.clearRetainingCapacity();
+            group = .empty;
+            _ = arena.reset(.retain_capacity);
         }
-        words.reset();
-        while (words.next()) |word| {
-            if (word[0] == '#') break;
+        for (fields[0..count]) |word| {
             const attr = classify(word);
-            if ((Entry{ .fields = group.items, .offset = 0 }).match(attr, word) == null) try group.append(a, .{ .attr = attr, .value = word, .line = 0 });
+            if ((Entry{ .fields = group.items, .offset = 0 }).match(attr, word) == null)
+                try group.append(a, .{ .attr = attr, .value = try a.dupe(u8, word), .line = 0 });
         }
     }
     try printGroup(group.items, out);
