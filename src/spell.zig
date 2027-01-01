@@ -132,6 +132,7 @@ const Checker = struct {
     codes: bool = false,
     acme: bool = false,
     affix: [1024]u8 = undefined,
+    derivation: [20]Str = undefined,
     len: usize = 0,
     pref: usize = 0,
     suff: bool = false,
@@ -175,17 +176,31 @@ const Checker = struct {
         }
         return h;
     }
-    fn prefix(self: *Checker, word: Str, mask: u32) u32 {
+    fn prefix(self: *Checker, word: Str, mask: u32, depth: usize) u32 {
         var w = word;
-        self.len = 0;
-        self.pref = 0;
-        if (mask & MONO != 0) {
-            self.append("+");
-            self.append(w[w.len - 1 ..]);
-        }
+        var route: [250]Str = undefined; // Each prefix consumes at least two bytes.
+        var count: usize = 0;
         var prev: Str = "";
         while (w.len > 1) {
             const h = self.lookup(w);
+            // tryword records every dictionary hit before checking whether
+            // its affix flags allow this derivation. Keep prior attempts.
+            if (h != 0) {
+                self.pref = count;
+                if (mask & MONO != 0) {
+                    self.append("+");
+                    self.append(w[w.len - 1 ..]);
+                }
+                for (route[0..count]) |p| {
+                    self.append("+");
+                    self.append(p);
+                }
+                var level = depth;
+                while (level > 0) {
+                    level -= 1;
+                    self.append(self.derivation[level]);
+                }
+            }
             if (prev.len > 0 and h & NOPREF != 0) return 0;
             if (eq(prev, "un") and h & IN != 0) return 0;
             if (eq(prev, "in") or eq(prev, "ir") or eq(prev, "im")) {
@@ -199,9 +214,8 @@ const Checker = struct {
             for (prefixes) |p| {
                 if (std.mem.startsWith(u8, w, p) and voiced(w[p.len..])) {
                     prev = p;
-                    self.append("+");
-                    self.append(p);
-                    self.pref += 1;
+                    route[count] = p;
+                    count += 1;
                     w = w[p.len..];
                     break;
                 }
@@ -213,20 +227,23 @@ const Checker = struct {
         if (w.len < 2) return 0;
         const last = w[w.len - 1];
         const prior = w[w.len - 2];
-        const h = self.prefix(w, mask);
+        const h = self.prefix(w, mask, depth + 1);
         if (h != 0 and !(h & MONO != 0 and vowel(next) and vowel(prior))) return h;
         if (vowel(next) and !vowel(last) and last == prior) {
-            const single = self.prefix(w[0 .. w.len - 1], mask | MONO);
+            const single = self.prefix(w[0 .. w.len - 1], mask | MONO, depth + 1);
             if (single != 0) return single;
         }
         return self.suffix(w, mask, depth + 1);
     }
     fn transform(self: *Checker, w: Str, rule: Rule, mask: u32, depth: usize) u32 {
-        if (rule.action == .nop or rule.n < 0) return 0;
-        var n = w.len - @as(usize, @intCast(rule.n));
+        if (rule.action == .nop) return 0;
+        // The -ogram substitution grows its stem by one byte (-m +ph).
+        var n = if (rule.n < 0) w.len + 1 else w.len - @as(usize, @intCast(rule.n));
         if (n < 2 or n >= 501) return 0;
         var buf: [504]u8 = undefined;
-        @memcpy(buf[0..n], w[0..n]);
+        const copied = @min(w.len, n);
+        @memcpy(buf[0..copied], w[0..copied]);
+        if (n > copied) buf[copied] = 0;
         const last = buf[n - 1];
         const prior = buf[n - 2];
         const next = if (n < w.len) w[n] else 0;
@@ -280,7 +297,7 @@ const Checker = struct {
             .subst => {
                 var i = n;
                 if (vowel(last)) i -= 1;
-                while (i > 0 and !vowel(w[i - 1])) i -= 1;
+                while (i > 0 and !vowel(buf[i - 1])) i -= 1;
                 if (i < 2 or !voiced(w[0 .. i - 1])) return 0;
                 const repl = rule.d[1..std.mem.findScalar(u8, rule.d, '+').?];
                 if (repl.len > n) return 0;
@@ -296,11 +313,9 @@ const Checker = struct {
                 const forced = (last == 'l' and !vowel(prior) and prior != 'l' and prior != 'r' and prior != 'w') or last == 'u' or (std.mem.findScalar(u8, "cgsvz", last) != null and last != prior and !vowel(prior));
                 if (forced or (!vowel(last) and vowel(prior))) {
                     buf[n] = 'e';
+                    self.derivation[depth] = rule.d;
                     const h = self.strip(buf[0 .. n + 1], mask, depth, 0);
-                    if (h != 0) {
-                        self.append(rule.d);
-                        return h;
-                    }
+                    if (h != 0) return h;
                     if (forced and !(prior == 'n' and last == 'g')) return 0;
                 }
                 validate = true;
@@ -324,9 +339,8 @@ const Checker = struct {
             const c = buf[n - 1];
             if ((c == 'a' or c == 'e') and (next == 'a' or next == 'e' or next == 'i') or (c == 'i' and next == 'i') or (c == 'o' and next == 'a') or (c == next and c == prior)) return 0;
         }
-        const result = if (simple) self.prefix(buf[0..n], mask) else self.strip(buf[0..n], mask, depth, if (add_e) 0 else next);
-        if (result != 0) self.append(msg);
-        return result;
+        self.derivation[depth] = msg;
+        return if (simple) self.prefix(buf[0..n], mask, depth + 1) else self.strip(buf[0..n], mask, depth, if (add_e) 0 else next);
     }
     fn suffix(self: *Checker, w: Str, mask: u32, depth: usize) u32 {
         if (depth >= 20 or self.fuel == 0) return 0;
@@ -350,6 +364,7 @@ const Checker = struct {
         return 0;
     }
     fn check(self: *Checker, word: Str) u32 {
+        self.len = 0;
         self.suff = false;
         self.fuel = 1024;
         if (word.len < 2 or word.len >= 500) return 0;
@@ -360,12 +375,12 @@ const Checker = struct {
         for (w) |c| {
             if (std.ascii.isLower(c)) break;
         } else {
-            const h = self.prefix(w, mask);
+            const h = self.prefix(w, mask, 0);
             if (h != 0) return h;
             for (w[1..]) |*c| c.* = std.ascii.toLower(c.*);
         }
         while (true) {
-            var h = self.prefix(w, mask);
+            var h = self.prefix(w, mask, 0);
             if (h == 0) h = self.suffix(w, mask, 0);
             if (h != 0 or !std.ascii.isUpper(w[0])) return h;
             w[0] = std.ascii.toLower(w[0]);
@@ -465,4 +480,15 @@ test "compressed dictionary, affixes, ordinals and corrupt headers" {
     try std.testing.expectEqualStrings("+mis+ed", c.affix[0..c.len]);
     try std.testing.expect(c.check("zzxxxyyy") == 0);
     try std.testing.expect(ordinal("11TH") and !ordinal("11st"));
+}
+
+test "verbose sprog keeps rejected dictionary hits and expanding substitutions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var checker = Checker{ .verbose = true };
+    try checker.decode(arena.allocator(), @embedFile("amspell"));
+    for ([_]Str{ "Calling", "Joy", "Changing", "phonogram", "cardiograms", "submitted" }, [_]Str{ "+l+ing+ing", "+y", "+ing-e+ing", "-ph+m", "-ph+m+s", "+sub+ed+t+ed" }) |word, affix| {
+        try std.testing.expect(checker.check(word) != 0);
+        try std.testing.expectEqualStrings(affix, checker.affix[0..checker.len]);
+    }
 }
