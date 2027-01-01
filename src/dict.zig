@@ -9,7 +9,7 @@ const oed = @import("dictoed.zig");
 const robert = @import("dictrobert.zig");
 const collins = @import("dictcollins.zig");
 const world = @import("dictworld.zig");
-const Matcher = @import("regexp.zig").Matcher;
+const index_search = @import("dictindex.zig");
 
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
@@ -17,21 +17,14 @@ fn eq(a: Str, b: Str) bool {
 fn starts(a: Str, b: Str) bool {
     return std.mem.startsWith(u8, a, b);
 }
-fn folded(buf: []u8, s: Str) !Str {
-    const latin = "aaaaaaaceeeeiiiidnooooo\x00ouuuuy\x00\x00" ++ "aaaaaaaceeeeiiiidnooooo\x00ouuuuy\x00y";
-    var w = Io.Writer.fixed(buf);
-    var text = s;
-    while (utf.decode(text)) |r| {
-        var c = r.value;
-        if (c >= 0xc0 and c <= 0xff and latin[c - 0xc0] != 0) c = latin[c - 0xc0];
-        if ((c >= 'A' and c <= 'Z') or (c >= 0x410 and c <= 0x42f) or (c >= 0x391 and c <= 0x3ab)) c += 32;
-        try utf.write(&w, c);
-        text = text[r.width..];
-    }
-    return w.buffered();
+fn simpleEnd(book: Str, start: usize) ?usize {
+    const rest = book[start + 1 ..];
+    const n = std.mem.findScalar(u8, rest[0..@min(rest.len, 8192)], '\n') orelse return null;
+    return start + 2 + n;
 }
 fn nextEntry(format: data.Format, book: Str, start: usize) usize {
     if (start >= book.len) return book.len;
+    if (format == .simple) return simpleEnd(book, start) orelse book.len;
     if (format == .ahd) return ahd.next(book, start) orelse book.len;
     if (format == .oed) return oed.next(book, start);
     if (format == .robert) return @min(book.len, ((start + 1) & ~@as(usize, 15)) + 16);
@@ -52,7 +45,6 @@ fn nextEntry(format: data.Format, book: Str, start: usize) usize {
         if (pos >= book.len) break;
         const line = book[pos..][0 .. std.mem.findScalar(u8, book[pos..], '\n') orelse (book.len - pos)];
         if (switch (format) {
-            .simple => true,
             .collins => starts(line, ">H<") and pos + line.len < book.len,
             .thesaurus => starts(line, "*L") and pos + line.len < book.len,
             .slang => starts(line, "me "),
@@ -290,7 +282,7 @@ const Printer = struct {
             .simple => {
                 for (entry) |c| {
                     if (c == '\n' or (cmd == 'h' and c == '\t')) break;
-                    if (c == '\t') try p.put(" ") else try p.put(&.{c});
+                    try p.byte(if (c == '\t') ' ' else c);
                 }
                 try p.nl(0);
             },
@@ -315,6 +307,7 @@ const Session = struct {
     out: *Io.Writer,
     robert_files: ?*robert.Files = null,
     debug: bool = false,
+    trace: bool = false,
     offsets: std.ArrayList(usize) = .empty,
     current: usize = 0,
     last: u8 = 0,
@@ -323,41 +316,12 @@ const Session = struct {
         s.current = 0;
         try s.offsets.append(s.a, pos);
     }
-    fn search(s: *Session, pattern: Str, fold: bool) !void {
-        if (pattern.len > 296) return error.PatternTooLong;
-        var pbuf: [1024]u8 = undefined;
-        var rebuf: [1026]u8 = undefined;
-        const re = try std.fmt.bufPrint(&rebuf, "^{s}$", .{if (fold) try folded(&pbuf, pattern) else pattern});
-        var matcher = try Matcher.init(s.a, re, .{});
-        defer matcher.deinit();
-        var hits: std.ArrayList(usize) = .empty;
-        defer hits.deinit(s.a);
-        var lines = std.mem.splitScalar(u8, s.index, '\n');
-        while (lines.next()) |line| {
-            const split = std.mem.findScalar(u8, line, '\t') orelse continue;
-            if (split > 1000) continue;
-            var buf: [3000]u8 = undefined;
-            const key = if (fold) try folded(&buf, line[0..split]) else line[0..split];
-            if (!try matcher.matches(key)) continue;
-            const pos = std.fmt.parseInt(usize, line[split + 1 ..], 10) catch continue;
-            if (pos < s.book.len) try hits.append(s.a, pos);
-        }
-        if (hits.items.len == 0) {
-            std.debug.print("dict: pattern not found\n", .{});
-            return error.NoMatch;
-        }
-        std.mem.sort(usize, hits.items, {}, std.sort.asc(usize));
-        s.current = 0;
-        s.offsets.clearRetainingCapacity();
-        for (hits.items, 0..) |pos, i| {
-            if (i == 0 or hits.items[i - 1] != pos) try s.offsets.append(s.a, pos);
-        }
-    }
     fn entryEnd(s: *Session, pos: usize) ?usize {
         // oednextoff returns the current seek position on EOF. A read
         // past the last entry therefore yields an empty record.
         if (s.format == .oed and pos >= s.book.len) return pos +| 1;
         if (pos >= s.book.len) return null;
+        if (s.format == .simple) return simpleEnd(s.book, pos);
         if (s.format == .ahd) return ahd.next(s.book, pos);
         if (s.format == .robertv) return robert.flexEnd(s.book, pos);
         if (s.format == .german) return collins.germanEnd(s.book, pos);
@@ -369,13 +333,45 @@ const Session = struct {
         if (s.format == .world and end - pos < 6) return null;
         return end;
     }
+    fn previous(s: *Session, here: usize) !void {
+        // setdotprev searches successively larger windows, with byte
+        // offset zero also serving as its "no previous record" sentinel.
+        var distance: usize = 2000;
+        while (true) : (distance *|= 2) {
+            var pos = here -| distance;
+            var last: usize = 0;
+            while (true) {
+                const after = s.entryEnd(pos) orelse return;
+                if (after >= here) break;
+                if (after <= pos) return;
+                last = after;
+                pos = after;
+            }
+            if (last != 0) return s.reset(last);
+            if (distance >= here) {
+                std.debug.print("dict: can't find a previous entry\n", .{});
+                return;
+            }
+        }
+    }
     fn command(s: *Session, input: Str) !void {
-        var text = input;
+        const line = std.mem.sliceTo(input, '\n');
+        var text = line;
+        var addressed = true;
         if (text.len > 0) {
             const c = text[0];
             if (c == '/' or c == '!') {
                 const end = (std.mem.findScalar(u8, text[1..], c) orelse text.len - 1) + 1;
-                s.search(text[1..end], c == '/') catch |err| if (err == error.NoMatch) return else return err;
+                index_search.search(s.a, s.index, text[1..end], c == '/', s.trace, &s.offsets) catch |err| switch (err) {
+                    error.NoMatch => {
+                        if (s.offsets.items.len == 0) s.current = 0;
+                        std.debug.print("dict: pattern not found\n", .{});
+                        return;
+                    },
+                    error.PatternTooLong => return,
+                    else => return err,
+                };
+                s.current = 0;
                 text = text[@min(end + 1, text.len)..];
             } else if (c == '#' or std.ascii.isDigit(c)) {
                 if (c == '#') text = text[1..];
@@ -386,28 +382,20 @@ const Session = struct {
                     s.current = pos - 1;
                 } else std.debug.print("dict: .{d} not in range [1,{d}], ignored\n", .{ pos, s.offsets.items.len });
                 text = text[n..];
-            } else if (c == '.') text = text[1..];
+            } else if (c == '.') text = text[1..] else addressed = false;
         }
-        while (text.len > 0 and (text[0] == '+' or text[0] == '-')) : (text = text[1..]) {
+        while (addressed and text.len > 0 and (text[0] == '+' or text[0] == '-')) : (text = text[1..]) {
             if (s.current >= s.offsets.items.len) return;
             const pos = s.offsets.items[s.current];
             if (text[0] == '+') {
                 if (s.entryEnd(pos)) |end| {
                     try s.reset(end);
                 } else std.debug.print("dict: couldn't find a next entry\n", .{});
-            } else {
-                var prev: usize = 0;
-                while (prev < pos) {
-                    const after = nextEntry(s.format, s.book, prev);
-                    if (after >= pos or after <= prev) break;
-                    prev = after;
-                }
-                // setdotprev uses zero as its "not found" sentinel,
-                // even if a record actually starts at byte zero.
-                if (prev == 0) {
-                    std.debug.print("dict: can't find a previous entry\n", .{});
-                } else try s.reset(prev);
-            }
+            } else try s.previous(pos);
+        }
+        if (text.len == 0 and line.len == input.len) {
+            std.debug.print("dict: unknown command \n", .{});
+            return;
         }
         const command_char = if (text.len > 0) text[0] else switch (s.last) {
             0 => @as(u8, 'H'),
@@ -419,6 +407,7 @@ const Session = struct {
             std.debug.print("dict: unknown command {c}\n", .{cmd});
             return;
         }
+        if (text.len > 1) std.debug.print("dict: extra stuff after command {c} ignored\n", .{cmd});
         s.last = command_char;
         const all = cmd != command_char;
         if (all) s.current = 0;
@@ -448,7 +437,7 @@ fn exists(io: Io, path: Str) bool {
     return true;
 }
 pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: []const [:0]const u8, out: *Io.Writer, mkindex: bool) !u8 {
-    return runImpl(io, alloc, env, argv, out, mkindex) catch |err| if (err == error.MissingRobertFile) 1 else err;
+    return runImpl(io, alloc, env, argv, out, mkindex) catch |err| if (err == error.MissingRobertFile or err == error.InvalidPattern) 1 else err;
 }
 
 fn runImpl(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: []const [:0]const u8, out: *Io.Writer, mkindex: bool) !u8 {
@@ -459,7 +448,7 @@ fn runImpl(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
     var files = robert.Files{ .io = io, .alloc = alloc, .root = root };
     defer files.deinit();
     var key = false;
-    var debug = false;
+    var debug: u2 = 0;
     var name: ?Str = null;
     var line: ?Str = null;
     var args = argv;
@@ -469,7 +458,7 @@ fn runImpl(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
         if (eq(arg, "--")) break;
         for (arg[1..], 2..) |flag, n| switch (flag) {
             'k' => key = true,
-            'D' => debug = true,
+            'D' => debug +|= 1,
             'c', 'd' => {
                 const value: Str = if (n < arg.len) arg[n..] else if (args.len > 0) blk: {
                     const v = args[0];
@@ -530,7 +519,7 @@ fn runImpl(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
             const end = nextEntry(info.format, book, pos);
             try out.print("{d}\t", .{pos});
             var p = Printer{ .out = out, .offset = pos, .robert_files = &files, .col = 4, .limit = 2000 };
-            if (debug) p.debug_offset = pos;
+            if (debug != 0) p.debug_offset = pos;
             try p.print(info.format, book[pos..end], 'h');
             try p.nl(0);
             pos = end;
@@ -542,7 +531,7 @@ fn runImpl(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
         std.debug.print("dict: can't open index {s}\n", .{indexpath});
         return 1;
     };
-    var session = Session{ .a = alloc, .robert_files = &files, .book = book, .index = index, .debug = debug, .out = out, .format = info.format };
+    var session = Session{ .a = alloc, .robert_files = &files, .book = book, .index = index, .debug = debug != 0, .trace = debug > 1, .out = out, .format = info.format };
     defer session.offsets.deinit(alloc);
     if (line) |l| {
         try session.command(l);
@@ -553,11 +542,11 @@ fn runImpl(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: 
     while (true) {
         try out.writeByte('*');
         try out.flush();
-        var input = Io.Writer.Allocating.init(alloc);
-        defer input.deinit();
-        const n = try reader.interface.streamDelimiterEnding(&input.writer, '\n');
-        if (reader.interface.bufferedLen() > 0) reader.interface.toss(1) else if (n == 0) break;
-        try session.command(input.written());
+        const input = reader.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
+            error.EndOfStream, error.StreamTooLong => break,
+            else => return err,
+        };
+        try session.command(input);
     }
     return 0;
 }
@@ -643,4 +632,17 @@ test "AHD absolute offsets, headword tag and final NL marker" {
     var printer = Printer{ .out = &out, .offset = pos };
     for ("hpr") |cmd| try printer.print(.ahd, book[pos..end], cmd);
     try std.testing.expectEqualStrings("café\ncafé 50% off\n%@2@%café%@EH@% 50% off\n", out.buffered());
+}
+
+test "dictionary prefix lookup preserves or clears the current address like locate" {
+    const a = std.testing.allocator;
+    const index = "A\t0\nCafé\t2\ncafe\t2\nCAFES\t4\nDog\t9\n";
+    var offsets: std.ArrayList(usize) = .empty;
+    defer offsets.deinit(a);
+    try index_search.search(a, index, "Cafe.*", true, false, &offsets);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 4 }, offsets.items);
+    try std.testing.expectError(error.NoMatch, index_search.search(a, index, "A", true, false, &offsets));
+    try std.testing.expectEqualSlices(usize, &.{ 2, 4 }, offsets.items);
+    try std.testing.expectError(error.NoMatch, index_search.search(a, index, "CAFE", false, false, &offsets));
+    try std.testing.expectEqual(0, offsets.items.len);
 }

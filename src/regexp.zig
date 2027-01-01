@@ -722,7 +722,15 @@ pub const Matcher = struct {
     /// uses this to distinguish a bad token from a missing final operand.
     pub fn initAt(alloc: Allocator, pattern: Str, options: Options, offset: ?*usize) !Matcher {
         var message: Str = undefined;
-        var re = try compileAt(alloc, pattern, options, &message, offset);
+        return initCompiled(alloc, try compileAt(alloc, pattern, options, &message, offset));
+    }
+
+    pub fn initDiagnostic(alloc: Allocator, pattern: Str, options: Options, message: *Str) !Matcher {
+        return initCompiled(alloc, try compileDiagnostic(alloc, pattern, options, message));
+    }
+
+    fn initCompiled(alloc: Allocator, compiled: Regex) !Matcher {
+        var re = compiled;
         errdefer re.deinit();
         return .{ .re = re, .visited = try alloc.alloc(usize, re.code.items.len) };
     }
