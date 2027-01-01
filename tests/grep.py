@@ -115,3 +115,14 @@ with tempfile.TemporaryDirectory() as tmp:
             check(pattern)
             (Path(tmp) / "patterns").write_text(pattern)
             check("-f", "patterns")
+
+    # Grouping is bounded by yacc stack depth, not libregexp captures.
+    for n in (127, 128, 300):
+        check("(a)" * n, data=b"a" * n + b"\n")
+    for prefix, inner, limit in (("", "a", 148), ("x", "a", 147), ("x|", "a", 146),
+                                 ("x\n", "a", 146), ("", "a|b", 147), ("", "a*", 148)):
+        for n in (limit - 1, limit):
+            pattern = prefix + "(" * n + inner + ")" * n
+            check(pattern)
+            (Path(tmp) / "patterns").write_text(pattern + "\n")
+            check("-f", "patterns")

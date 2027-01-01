@@ -13,6 +13,7 @@ pub const Options = struct {
     // grep(1) accepts a literal leading dash and limits complements to
     // the Basic Multilingual Plane, unlike regexp(7) callers.
     grep: bool = false,
+    grep_continuation: bool = false,
 };
 
 // Grep compares literals directly to input bytes. Keep invalid input
@@ -112,7 +113,7 @@ const Op = union(enum) {
 };
 const Inst = struct { op: Op, next: usize = undefined };
 const Fragment = struct { start: usize, tail: usize };
-const ParseError = error{ InvalidPattern, TooManyGroups, OutOfMemory, GrepClassTooLong, GrepClassLength };
+const ParseError = error{ InvalidPattern, TooManyGroups, OutOfMemory, GrepClassTooLong, GrepClassLength, GrepStackOverflow };
 
 const Parser = struct {
     re: Regex,
@@ -292,12 +293,26 @@ const Parser = struct {
         return .{ .start = split, .tail = tail };
     }
 
-    fn atom(p: *Parser) ParseError!Fragment {
+    // grep.y uses a 150-entry yacc stack, including its initial state.
+    // A group does not claim a capture slot. Only pending grammar
+    // symbols (including an earlier operand and '|') count toward depth.
+    fn checkStack(p: *Parser, depth: usize) ParseError!void {
+        if (p.re.options.grep and depth >= 150) return error.GrepStackOverflow;
+    }
+
+    fn atom(p: *Parser, depth: usize) ParseError!Fragment {
+        try p.checkStack(depth + 1);
         if (!p.re.options.literal and p.take('(')) {
+            if (p.re.options.grep) {
+                const inner = try p.expression(depth + 1);
+                if (!p.take(')')) return p.invalid("unmatched left paren");
+                try p.checkStack(depth + 3);
+                return inner;
+            }
             try p.newGroup();
             const group = p.groups;
             const start = try p.emit(.{ .open = group });
-            const inner = try p.expression();
+            const inner = try p.expression(0);
             if (!p.take(')')) return p.invalid("unmatched left paren");
             const tail = try p.emit(.{ .close = group });
             p.link(start, inner.start);
@@ -312,15 +327,17 @@ const Parser = struct {
         return .{ .start = pc, .tail = pc };
     }
 
-    fn sequence(p: *Parser, after_bar: bool) ParseError!Fragment {
+    fn sequence(p: *Parser, depth: usize, after_bar: bool) ParseError!Fragment {
         var result: ?Fragment = null;
         while (p.rest.len != 0) {
             if (!p.re.options.literal and (p.rest[0] == ')' or p.rest[0] == '|')) break;
-            var item = try p.atom();
+            const pending = depth + @as(usize, @intFromBool(result != null));
+            var item = try p.atom(pending);
             while (!p.re.options.literal and p.rest.len != 0) {
                 const rep = p.rest[0];
                 if (rep != '+' and rep != '*' and rep != '?') break;
                 p.rest = p.rest[1..];
+                try p.checkStack(pending + 2);
                 item = try p.repeat(item, rep);
             }
             if (result) |left| {
@@ -341,10 +358,11 @@ const Parser = struct {
         return p.invalid("missing operand for (");
     }
 
-    fn expression(p: *Parser) ParseError!Fragment {
-        var left = try p.sequence(false);
+    fn expression(p: *Parser, depth: usize) ParseError!Fragment {
+        var left = try p.sequence(depth, false);
         while (p.take('|')) {
-            const right = try p.sequence(true);
+            try p.checkStack(depth + 2);
+            const right = try p.sequence(depth + 2, true);
             left = try p.either(left, right);
         }
         return left;
@@ -438,7 +456,7 @@ const LibParser = struct {
                 else => null,
             };
             const op = token orelse {
-                try s.operand(try p.atom());
+                try s.operand(try p.atom(0));
                 continue;
             };
             p.rest = p.rest[1..];
@@ -496,7 +514,7 @@ fn compileAt(alloc: Allocator, pattern: Str, options: Options, message: *Str, of
         p.re.start = try p.emit(.accept);
         return p.re;
     }
-    const frag = try p.expression();
+    const frag = try p.expression(if (options.grep_continuation) 2 else 0);
     if (p.rest.len != 0) return p.invalid("unmatched right paren");
     p.link(frag.tail, try p.emit(.accept));
     p.re.start = frag.start;
@@ -1063,4 +1081,13 @@ test "grep complements preserve empty spans and check UTF range lengths" {
     var ordinary = try Matcher.init(t.allocator, "[a-🐈]", .{});
     defer ordinary.deinit();
     try t.expect(try ordinary.matches("日"));
+}
+
+test "grep groups do not exhaust libregexp capture slots" {
+    var pattern: [450]u8 = undefined;
+    for (0..150) |i| @memcpy(pattern[3 * i ..][0..3], "(a)");
+    const input: [150]u8 = @splat('a');
+    var m = try Matcher.init(std.testing.allocator, &pattern, .{ .grep = true });
+    defer m.deinit();
+    try std.testing.expectEqual(@as(?Span, .{ .start = 0, .end = 150 }), try m.find(&input, 0));
 }

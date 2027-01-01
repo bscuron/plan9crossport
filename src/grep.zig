@@ -41,6 +41,7 @@ const Grep = struct {
     fn add(g: *Grep, data: Str) !void {
         // getrec keeps using the last pattern file after -f, even on
         // a subsequent -e. A NUL leaves the following bytes available.
+        const first = g.patterns.items.len;
         var rest = if (g.pattern_file != null) g.file_rest else data;
         g.file_rest = "";
         if (rest.len == 0) return error.InvalidPattern;
@@ -67,9 +68,9 @@ const Grep = struct {
                 else
                     try std.mem.concat(g.arena, u8, &.{ line[0 .. line.len - 1], "[]" });
                 var offset: usize = 0;
-                const matcher = Matcher.initAt(g.arena, source, .{ .grep = true }, &offset) catch |err| {
+                const matcher = Matcher.initAt(g.arena, source, .{ .grep = true, .grep_continuation = g.patterns.items.len != first }, &offset) catch |err| {
                     g.pattern_line += std.mem.countScalar(u8, source[0..offset], '\n');
-                    if (offset == source.len) g.pattern_line += next;
+                    if (offset == source.len and err != error.GrepStackOverflow) g.pattern_line += next;
                     return err;
                 };
                 break :blk .{ .expression = matcher };
@@ -208,14 +209,21 @@ fn expand(io: Io, a: Allocator, argv: []const [:0]const u8) !?[]const [:0]const 
     return args.items;
 }
 
-fn classError(err: anyerror) bool {
+fn patternError(g: *Grep, err: anyerror) !u8 {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
     const diagnostic: Str = switch (err) {
         error.GrepClassTooLong => "class too long",
         error.GrepClassLength => "length",
-        else => return false,
+        else => {
+            const reason: Str = if (err == error.GrepStackOverflow) "yacc stack overflow" else "syntax error";
+            if (g.pattern_file) |file| {
+                std.debug.print("grep: {s}:{d}: {s}\n", .{ file, g.pattern_line, reason });
+            } else std.debug.print("grep: {s}\n", .{reason});
+            return 1;
+        },
     };
     std.debug.print("grep: internal error: {s}\n", .{diagnostic});
-    return true;
+    return 1;
 }
 
 fn usage() u8 {
@@ -265,14 +273,7 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, shorthand: bool
                         return 1;
                     };
                 }
-                g.add(value) catch |err| {
-                    if (err == error.OutOfMemory) return err;
-                    if (classError(err)) return 1;
-                    if (g.pattern_file) |file| {
-                        std.debug.print("grep: {s}:{d}: syntax error\n", .{ file, g.pattern_line });
-                    } else std.debug.print("grep: syntax error\n", .{});
-                    return 1;
-                };
+                g.add(value) catch |err| return patternError(&g, err);
                 break;
             },
             else => return usage(),
@@ -280,12 +281,7 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, shorthand: bool
     }
     if (g.patterns.items.len == 0) {
         if (args.len == 0) return usage();
-        g.add(args[0]) catch |err| {
-            if (err == error.OutOfMemory) return err;
-            if (classError(err)) return 1;
-            std.debug.print("grep: syntax error\n", .{});
-            return 1;
-        };
+        g.add(args[0]) catch |err| return patternError(&g, err);
         args = args[1..];
     }
     g.tag = !g.flags['h'] and args.len > 1;
