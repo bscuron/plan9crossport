@@ -60,16 +60,9 @@ fn itemBody(out: *Writer, item: *const h.Item) Writer.Error!void {
             try out.print("End of Table {d}", .{table.tableid});
         },
         .float, .float_table => {
-            // The wrapped item has its own state, before additem applies
-            // the enclosing paragraph and anchor to the float.
-            const side = if (item.data == .float) item.data.float.alignment else item.data.float_table.alignment.halign;
-            try out.print("Float, x={d} y={d}, side={s}, it=", .{ item.float_x, item.float_y, @tagName(side) });
-            const inner = h.Item{
-                .anchorid = 0,
-                .state = if (item.data == .float and item.data.float.ismap) h.IFsmap else 0,
-                .data = if (item.data == .float) .{ .image = item.data.float } else .{ .table = item.data.float_table },
-            };
-            try printItem(out, &inner);
+            const floating = item.floating orelse return out.writeAll("Float, nil");
+            try out.print("Float, x={d} y={d}, side={s}, it=", .{ item.float_x, item.float_y, @tagName(floating.side) });
+            try printItem(out, &floating.item);
         },
         .spacer => |kind| {
             const name: Str = switch (kind) {
@@ -158,10 +151,15 @@ fn validItem(out: *Writer, item: *const h.Item) Writer.Error!bool {
         .text => |text| text.fnt < 20 and text.ul <= 2,
         .rule => |rule| rule.size < huge,
         .image => |img| validImage(img),
-        .float => |img| (img.alignment == .left or img.alignment == .right) and validImage(img),
+        .float, .float_table => blk: {
+            const floating = item.floating orelse return false;
+            if (floating.side != .left and floating.side != .right) return false;
+            const inner = &floating.item;
+            if (inner.data != .image and inner.data != .table) return false;
+            break :blk try validItem(out, inner);
+        },
         .formfield => |f| if (f.image) |img| validImage(img) else true,
         .table => |table| try validTable(out, table),
-        .float_table => |table| (table.alignment.halign == .left or table.alignment.halign == .right) and try validTable(out, table),
         .spacer => true,
     };
 }
