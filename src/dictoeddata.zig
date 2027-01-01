@@ -1,11 +1,6 @@
 // Tables from plan9port src/cmd/dict/oed.c and utils.c.
 const Str = []const u8;
-pub const Special = union(enum) {
-    single: u21,
-    multiple: Str,
-    accent: @import("dictdata.zig").Accent,
-    paragraph,
-};
+pub const Special = @import("dictdata.zig").Special;
 
 // Preserve the original order, including ifilig before ifflig and
 // udqm before udpsi. The reference binary search misses some names.

@@ -5,7 +5,7 @@ const Str = []const u8;
 const utf = @import("utf.zig");
 const data = @import("dictdata.zig");
 const ahd = @import("dictahd.zig");
-const oed = @import("dictoed.zig");
+const markup = @import("dictmarkup.zig");
 const roget = @import("dictroget.zig");
 const robert = @import("dictrobert.zig");
 const collins = @import("dictcollins.zig");
@@ -28,19 +28,12 @@ fn nextEntry(format: data.Format, book: Str, start: usize) usize {
     if (format == .roget) return roget.next(book, start);
     if (format == .simple) return simpleEnd(book, start) orelse book.len;
     if (format == .ahd) return ahd.next(book, start) orelse book.len;
-    if (format == .oed) return oed.next(book, start);
+    if (format == .oed) return markup.nextOed(book, start);
     if (format == .robert) return @min(book.len, ((start + 1) & ~@as(usize, 15)) + 16);
     if (format == .robertv) return robert.flexEnd(book, start) orelse book.len;
     if (format == .german) return collins.germanEnd(book, start) orelse book.len;
     if (format == .world) return start + world.size(book[start..]);
-    if (format == .pgw) {
-        var rest = book[start + 1 ..];
-        while (std.mem.find(u8, rest, "<p>")) |pos| {
-            rest = rest[pos + 3 ..];
-            if (starts(rest, "<hw>") or starts(rest, "{")) return book.len - rest.len - 3;
-        }
-        return book.len;
-    }
+    if (format == .pgw) return markup.nextWebster(book, start);
     var pos = start;
     while (std.mem.findScalar(u8, book[pos..], '\n')) |e| {
         pos += e + 1;
@@ -99,40 +92,6 @@ const Printer = struct {
         } else if (p.col <= 2) try p.out.writeAll("  "[p.col..]) else try p.out.writeAll("\n  ");
         p.col = 2;
     }
-    fn pgw(p: *Printer, entry: Str, cmd: u8) !void {
-        if (cmd == 'r') return p.put(entry);
-        var active = cmd != 'h';
-        var text = entry;
-        while (text.len > 0) {
-            const c = text[0];
-            text = text[1..];
-            if (c == '<') {
-                const end = std.mem.findScalar(u8, text, '>') orelse break;
-                const t = text[0..end];
-                text = text[end + 1 ..];
-                if (cmd == 'h') {
-                    if (eq(t, "hw")) active = true;
-                    if (eq(t, "/hw")) {
-                        try p.put(" ");
-                        active = false;
-                    }
-                }
-                if (!active) continue;
-                if (eq(t, "sn")) try p.nl(2) else if (eq(t, "p") or eq(t, "br") or eq(t, "col") or eq(t, "blockquote")) try p.nl(1) else if (eq(t, "/p")) try p.nl(0) else if (eq(t, "u") or eq(t, "/u")) try p.put("/");
-            } else if (c == '&') {
-                const end = std.mem.findScalar(u8, text, ';') orelse break;
-                const spec = text[0..end];
-                text = text[end + 1 ..];
-                if (!active) continue;
-                const code = for (data.entities) |item| {
-                    if (eq(item.name, spec)) break item.value;
-                } else @as(u21, 0xfffd);
-                try utf.write(p.out, code);
-                p.col += 1;
-            } else if (active and c >= 32) try p.put(&.{c}) else if (active and c == '\n' and text.len != 0) try p.put(" ");
-        }
-        if (cmd == 'h') try p.nl(0);
-    }
     fn thesaurus(p: *Printer, entry: Str, cmd: u8) !void {
         var text = entry;
         while (text.len != 0) {
@@ -189,9 +148,8 @@ const Printer = struct {
                 }
                 try p.nl(0);
             },
-            .pgw => try p.pgw(entry, cmd),
+            .pgw, .oed => try markup.print(p, entry, cmd, format == .pgw),
             .collins, .german => try collins.print(p, entry, cmd, format == .german),
-            .oed => try oed.print(p, entry, cmd),
             .robert => try (p.robert_files orelse return error.MissingRobertFile).print(p, entry, cmd),
             .robertv => try robert.flex(p, entry, cmd),
             .world => try world.print(p, entry, cmd),
@@ -221,9 +179,9 @@ const Session = struct {
         try s.offsets.append(s.a, pos);
     }
     fn entryEnd(s: *Session, pos: usize) ?usize {
-        // OED and Roget return the current seek position on EOF. A read
+        // OED, Webster and Roget return the current seek position on EOF. A read
         // past the last entry therefore yields an empty record.
-        if ((s.format == .oed or s.format == .roget) and pos >= s.book.len) return pos +| 1;
+        if ((s.format == .oed or s.format == .pgw or s.format == .roget) and pos >= s.book.len) return pos +| 1;
         if (pos >= s.book.len) return null;
         if (s.format == .simple) return simpleEnd(s.book, pos);
         if (s.format == .ahd) return ahd.next(s.book, pos);
@@ -513,6 +471,18 @@ test "Robert pointer boundaries and second-line verb headwords" {
     try printer.print(.robertv, book[0..end], 'h');
     try printer.print(.robertv, book[end..], 'p');
     try std.testing.expectEqualStrings("\naimé2\nvoir\nrest\n", out.buffered());
+}
+
+test "Webster buffered accents, expansions and record boundaries" {
+    const first = "<p><hw>cafe&acute;</hw><BR>&ffilig;ne&par;last";
+    try std.testing.expectEqual(first.len, nextEntry(.pgw, first ++ "<p>{<hw>next</hw>", 0));
+    var buf: [80]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var printer = Printer{ .out = &out };
+    try printer.print(.pgw, first, 'h');
+    try printer.print(.pgw, first, 'p');
+    // A record without a closing tag leaves its last rune buffered.
+    try std.testing.expectEqualStrings("café \n  café\n  ffine\n  las", out.buffered());
 }
 
 test "OED entry boundaries, headword spaces and nested transliteration" {
