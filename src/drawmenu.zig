@@ -118,7 +118,7 @@ const Popup = struct {
         const area = l.item(i);
         if (selected) try p.save.genDraw(p.save.r, p.dst, area.min, null, draw.ZP, .SoverD);
         const s = p.menu.label(@intCast(l.offset + i)) orelse return error.MissingMenuItem;
-        const width = try p.font.font.stringWidth(s);
+        const width = (try p.font.measure(.{ .utf8 = s }, Display.TextFont.all)).x;
         const at = Pt(@divTrunc(l.text.min.x + l.text.max.x - width, 2), l.text.min.y + i * l.row);
         try p.dst.genDraw(area, if (selected) p.colors.highlight else p.colors.background, at, null, draw.ZP, .SoverD);
         _ = try p.font.string(p.dst, at, p.dst.clipr, s, .{ .image = if (selected) p.colors.background else p.ink, .point = at }, null, .SoverD);
@@ -169,7 +169,7 @@ pub fn hit(m: *Menu, button: u2, current: *Display.Mouse, screen: *Image, font: 
     if (font.display != d or (stack != null and stack.?.display != d)) return error.DifferentDisplays;
     var width: i32 = 0;
     var count: usize = 0;
-    while (m.label(count)) |s| : (count += 1) width = @max(width, try font.font.stringWidth(s));
+    while (m.label(count)) |s| : (count += 1) width = @max(width, (try font.measure(.{ .utf8 = s }, Display.TextFont.all)).x);
     if (count == 0) return null;
     if (m.last >= count) m.last = 0;
     const mask = @as(u32, 1) << (button - 1);

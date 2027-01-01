@@ -398,9 +398,17 @@ void curves(void) {
     Point end=stringsubfont(dst,Pt(40,18),ink,sub,text);
     if(size.x!=27 || size.y!=sub->height || end.x!=67 || end.y!=18)
         sysfatal("subfont size %d,%d end %d,%d",size.x,size.y,end.x,end.y);
+    Font *font=mkfont(sub,0);
+    Rune runes[]={0xe9,'A','g','Z',0};
+    if(!font || runestringnwidth(font,runes,3)!=27 || stringnwidth(font,"éAgZ",2)!=18)
+        sysfatal("limited text width");
+    end=runestringnbg(dst,Pt(3,29),display->black,ZP,font,runes,3,ink,Pt(1,1));
+    if(end.x!=30 || end.y!=29)sysfatal("limited rune text");
+    end=stringn(dst,Pt(74,28),display->black,ZP,font,"éAgZ",2);
+    if(end.x!=92 || end.y!=28)sysfatal("limited UTF-8 text");
     if(unloadimage(dst,dst->r,pixels,sizeof pixels)!=sizeof pixels)
         sysfatal("read pixels: %r");
-    freesubfont(sub);
+    freefont(font);
     int fd=create(getenv("P9_TEST_CURVES"),OWRITE,0600);
     if(fd<0 || write(fd,pixels,sizeof pixels)!=sizeof pixels)sysfatal("save curves: %r");
     close(fd);

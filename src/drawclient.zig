@@ -850,53 +850,104 @@ pub const TextFont = struct {
         f.age += 1;
     }
 
-    pub fn string(f: *TextFont, dst: Image, origin: draw.Point, clip: draw.Rectangle, s: Str, fg: Paint, bg: ?Paint, op: mem.Op) !draw.Point {
-        var p = origin;
-        var rest = s;
-        while (rest.len != 0 and rest[0] != 0) {
-            defer f.nextAge();
-            var indexes: [100]u16 = undefined;
-            var n: usize = 0;
-            while (n < indexes.len and rest.len != 0 and rest[0] != 0) {
-                const rune = @import("utf.zig").decode(rest).?;
-                const start: u16 = @intCast((17 * @as(u32, rune.value)) & (f.capacity - 1));
-                var slot = start;
-                for (start..start + look) |i| {
-                    const e = f.entries[i];
-                    if (e.rune == rune.value and e.age != 0) {
-                        slot = @intCast(i);
-                        break;
-                    }
-                    if (e.age < f.entries[slot].age) slot = @intCast(i);
-                }
-                const entry = &f.entries[slot];
-                if (entry.age == 0 or entry.rune != rune.value) {
-                    const cell = if (f.cache) |cache| cache.cell else 0;
-                    if (entry.age != 0 and f.age - entry.age < 500 and f.capacity < 1024) {
-                        if (n != 0) break;
-                        try f.resize(f.capacity * 2, cell);
-                        continue;
-                    }
-                    if (entry.age == f.age) break;
-                    const glyph = try f.font.glyph(rune.value) orelse {
-                        rest = rest[rune.width..];
-                        continue;
-                    };
-                    const width = std.math.cast(u16, draw.Dx(glyph.rect) * glyph.scale) orelse return error.BadCharacter;
-                    if (cell == 0 or width > cell) {
-                        if (n != 0) break;
-                        try f.resize(f.capacity, @max(1, width));
-                        continue;
-                    }
-                    try f.upload(slot, glyph, width);
-                    entry.rune = rune.value;
-                }
-                entry.age = f.age;
-                indexes[n] = slot;
-                n += 1;
-                rest = rest[rune.width..];
+    pub const Text = union(enum) {
+        utf8: Str,
+        runes: []const u21,
+
+        fn peek(input: Text) ?@import("utf.zig").Rune {
+            return switch (input) {
+                .utf8 => |s| @import("utf.zig").decode(s),
+                .runes => |r| if (r.len == 0) null else .{ .value = r[0], .width = 1 },
+            };
+        }
+
+        fn advance(input: *Text, n: usize) void {
+            switch (input.*) {
+                .utf8 => |*s| s.* = s.*[n..],
+                .runes => |*r| r.* = r.*[n..],
             }
+        }
+    };
+
+    // cachechars leaves the next rune pending if it would displace
+    // a glyph already referenced by this batch.
+    fn cacheChars(f: *TextFont, input: *Text, indexes: []u16) !usize {
+        var n: usize = 0;
+        while (n < indexes.len) {
+            const rune = input.peek() orelse break;
+            if (rune.value == 0) break;
+            const start: u16 = @intCast((17 * @as(u32, rune.value)) & (f.capacity - 1));
+            var slot = start;
+            for (start..start + look) |i| {
+                const e = f.entries[i];
+                if (e.rune == rune.value and e.age != 0) {
+                    slot = @intCast(i);
+                    break;
+                }
+                if (e.age < f.entries[slot].age) slot = @intCast(i);
+            }
+            const entry = &f.entries[slot];
+            if (entry.age == 0 or entry.rune != rune.value) {
+                const cell = if (f.cache) |cache| cache.cell else 0;
+                if (entry.age != 0 and f.age - entry.age < 500 and f.capacity < 1024) {
+                    if (n != 0) break;
+                    try f.resize(f.capacity * 2, cell);
+                    continue;
+                }
+                if (entry.age == f.age) break;
+                const glyph = try f.font.glyph(rune.value) orelse {
+                    input.advance(rune.width);
+                    continue;
+                };
+                const width = std.math.cast(u16, draw.Dx(glyph.rect) * glyph.scale) orelse return error.BadCharacter;
+                if (cell == 0 or width > cell) {
+                    if (n != 0) break;
+                    try f.resize(f.capacity, @max(1, width));
+                    continue;
+                }
+                try f.upload(slot, glyph, width);
+                entry.rune = rune.value;
+            }
+            entry.age = f.age;
+            indexes[n] = slot;
+            n += 1;
+            input.advance(rune.width);
+        }
+        return n;
+    }
+
+    pub const all = 1 << 24;
+
+    /// libdraw's stringnwidth counts characters, including for UTF-8 input.
+    pub fn measure(f: *TextFont, text: Text, limit: usize) !draw.Point {
+        var input = text;
+        var remaining = limit;
+        var width: i32 = 0;
+        var indexes: [64]u16 = undefined;
+        while (remaining != 0) {
+            const n = try f.cacheChars(&input, indexes[0..@min(remaining, indexes.len)]);
             if (n == 0) break;
+            for (indexes[0..n]) |slot| width += f.cache.?.widths[slot];
+            f.nextAge();
+            remaining -= n;
+        }
+        return draw.Pt(width, f.font.height);
+    }
+
+    pub fn string(f: *TextFont, dst: Image, origin: draw.Point, clip: draw.Rectangle, s: Str, fg: Paint, bg: ?Paint, op: mem.Op) !draw.Point {
+        return f.stringN(dst, origin, clip, .{ .utf8 = s }, all, fg, bg, op);
+    }
+
+    pub fn stringN(f: *TextFont, dst: Image, origin: draw.Point, clip: draw.Rectangle, text: Text, limit: usize, fg: Paint, bg: ?Paint, op: mem.Op) !draw.Point {
+        var p = origin;
+        var input = text;
+        var remaining = limit;
+        var indexes: [100]u16 = undefined;
+        while (remaining != 0) {
+            const n = try f.cacheChars(&input, indexes[0..@min(remaining, indexes.len)]);
+            if (n == 0) break;
+            defer f.nextAge();
+            remaining -= n;
             var background = bg;
             if (background) |*b| b.point.x += p.x - origin.x;
             p = try f.cache.?.text(dst, p, clip, indexes[0..n], fg, background, op);
