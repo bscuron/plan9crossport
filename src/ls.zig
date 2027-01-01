@@ -22,19 +22,7 @@ const Entry = struct {
     }
 
     fn permissions(e: Entry) [11]u8 {
-        const kind: u32 = switch (e.info.kind) {
-            .directory => 0x80000000,
-            .block_device, .character_device => 0x00800000,
-            .named_pipe => 0x00200000,
-            .unix_domain_socket => 0x00100000,
-            .sym_link => 0x02000000,
-            else => 0,
-        };
-        const bits: u32 = if (windows)
-            meta.windowsMode(e.name, e.info.kind == .directory, e.readonly)
-        else
-            e.info.permissions.toMode();
-        return @import("ninep.zig").dirmodefmt(kind | (bits & 0o777));
+        return @import("ninep.zig").dirmodefmt(meta.dirMode(e.name, e.info, e.readonly));
     }
 };
 
@@ -56,13 +44,18 @@ pub fn account(alloc: std.mem.Allocator, db: Str, id: u32) !Str {
 
 // Keep names for this invocation only. The reentrant libc calls include
 // platform directory services and do not expose static libc buffers.
-const Names = struct {
+pub const Names = struct {
     files: Str = "",
     by_id: std.AutoHashMapUnmanaged(u32, Str) = .empty,
 
     const native = @import("builtin").link_libc and std.c.passwd != void and std.c.group != void;
 
-    fn resolve(names: *Names, alloc: std.mem.Allocator, id: u32, comptime group: bool) !Str {
+    pub fn init(io: Io, alloc: std.mem.Allocator, comptime group: bool) Names {
+        if (windows or native) return .{};
+        return .{ .files = Io.Dir.cwd().readFileAlloc(io, if (group) "/etc/group" else "/etc/passwd", alloc, .limited(1 << 24)) catch "" };
+    }
+
+    pub fn resolve(names: *Names, alloc: std.mem.Allocator, id: u32, comptime group: bool) !Str {
         if (names.by_id.get(id)) |name| return name;
         const name = if (native) try systemName(alloc, id, group) else try account(alloc, names.files, id);
         try names.by_id.put(alloc, id, name);
@@ -160,7 +153,7 @@ const Listing = struct {
     lengths: usize = 0,
 
     fn add(l: *Listing, path: Str, prefix: ?Str, name: Str, info: Io.File.Stat) !void {
-        var entry: Entry = .{ .path = path, .prefix = prefix, .name = name, .info = info, .index = l.entries.items.len, .stamp = meta.seconds(info, l.flags['u']), .version = meta.seconds(info, false) +% @as(u32, @truncate(@as(u64, @bitCast(info.ctime.toSeconds())))) };
+        var entry: Entry = .{ .path = path, .prefix = prefix, .name = name, .info = info, .index = l.entries.items.len, .stamp = meta.seconds(info, l.flags['u']), .version = meta.qidVersion(info) };
         if (windows and l.flags['l']) try l.windows_names.fill(l.alloc, &entry);
         if (l.flags['l'] or l.flags['q']) {
             const account_info = meta.owner(path) orelse if (info.kind == .sym_link) meta.ownerAt(path, false) else null;
@@ -272,10 +265,8 @@ pub fn run(io: Io, alloc: std.mem.Allocator, tz: ?Str, argv: Args, out: *Io.Writ
         l.now = Io.Timestamp.now(io, .real).toSeconds();
         const cwd = Io.Dir.cwd();
         l.zone = cwd.readFileAlloc(io, tz orelse "/etc/localtime", l.alloc, .limited(65536)) catch "";
-        if (!windows and !Names.native) {
-            l.passwd.files = cwd.readFileAlloc(io, "/etc/passwd", l.alloc, .limited(1 << 24)) catch "";
-            l.groups.files = cwd.readFileAlloc(io, "/etc/group", l.alloc, .limited(1 << 24)) catch "";
-        }
+        l.passwd = Names.init(io, l.alloc, false);
+        l.groups = Names.init(io, l.alloc, true);
     }
     var status: u8 = 0;
     const explicit = args.len != 0;

@@ -379,3 +379,216 @@ test "Windows lib9 shared locks block an independent writer until the last reade
     const writer = try p9open(t.io, d, "locked", OWRITE | OLOCK);
     writer.close(t.io);
 }
+
+const meta = @import("metadata.zig");
+const Stat = @import("ninep.zig").Stat;
+const Names = @import("ls.zig").Names;
+const native_dir = !windows and @import("builtin").link_libc;
+
+/// A dirread result owns its names and remains valid after further reads,
+/// seeks and closing the reader.
+pub const Directory = struct {
+    entries: []const Stat,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(d: *Directory) void {
+        d.arena.deinit();
+        d.* = undefined;
+    }
+};
+
+/// A directory stream with its own cursor, corresponding to the DIR kept
+/// for an open directory descriptor in lib9/open.c.
+pub const DirectoryReader = struct {
+    dir: Io.Dir,
+    stream: if (native_dir) *std.c.DIR else Io.Dir.Iterator,
+    index: i64 = 0,
+
+    /// Takes ownership of the p9open descriptor on success.
+    pub fn init(io: Io, file: Io.File) !DirectoryReader {
+        if ((try file.stat(io)).kind != .directory) return error.NotDir;
+        const dir = Io.Dir{ .handle = file.handle };
+        return .{
+            .dir = dir,
+            .stream = if (native_dir) std.c.fdopendir(file.handle) orelse return error.OpenDirectoryFailed else dir.iterate(),
+        };
+    }
+
+    pub fn close(reader: *DirectoryReader, io: Io) void {
+        if (native_dir) {
+            _ = std.c.closedir(reader.stream);
+        } else reader.dir.close(io);
+        reader.* = undefined;
+    }
+
+    /// Current position queries and absolute seeks only. Like p9seek on
+    /// directories, a successful absolute seek returns zero.
+    pub fn seek(reader: *DirectoryReader, io: Io, offset: i64, whence: @import("bio.zig").Whence) !i64 {
+        if (whence == .current and offset == 0)
+            return if (native_dir) std.c.telldir(reader.stream) else reader.index;
+        if (whence != .start) return error.BadDirectorySeek;
+        if (native_dir) {
+            std.c.seekdir(reader.stream, std.math.cast(c_long, offset) orelse return error.BadDirectorySeek);
+        } else {
+            if (offset < 0) return error.BadDirectorySeek;
+            reader.stream.reader.reset();
+            reader.index = 0;
+            while (reader.index < offset) _ = try reader.next(io) orelse break;
+        }
+        return 0;
+    }
+
+    fn next(reader: *DirectoryReader, io: Io) !?[]const u8 {
+        if (native_dir) {
+            std.c._errno().* = 0;
+            const entry = std.c.readdir(reader.stream) orelse {
+                if (std.c._errno().* != 0) return error.ReadDirectoryFailed;
+                return null;
+            };
+            return std.mem.sliceTo(&entry.name, 0);
+        }
+        // Io.Dir.Iterator hides the two entries that count against the
+        // first dirread limit in lib9.
+        const name = switch (reader.index) {
+            0 => ".",
+            1 => "..",
+            else => (try reader.stream.next(io) orelse return null).name,
+        };
+        reader.index += 1;
+        return name;
+    }
+
+    pub fn dirread(reader: *DirectoryReader, io: Io, a: std.mem.Allocator) !Directory {
+        return reader.readEntries(io, a, 10);
+    }
+
+    pub fn dirreadall(reader: *DirectoryReader, io: Io, a: std.mem.Allocator) !Directory {
+        return reader.readEntries(io, a, std.math.maxInt(usize));
+    }
+
+    fn readEntries(reader: *DirectoryReader, io: Io, alloc: std.mem.Allocator, limit: usize) !Directory {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        var entries: std.ArrayList(Stat) = .empty;
+        var users = Names.init(io, a, false);
+        var groups = Names.init(io, a, true);
+        for (0..limit) |_| {
+            const name = reader.next(io) catch |err| {
+                if (entries.items.len == 0) return err;
+                break;
+            } orelse break;
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            const info = meta.stat(io, reader.dir, name) catch continue;
+            const readonly = windows and info.permissions.toAttributes().READONLY;
+            var entry = Stat{
+                .name = try a.dupe(u8, name),
+                .kind = 'M',
+                .qid = .{
+                    .kind = if (info.kind == .directory) 0x80 else 0,
+                    .version = meta.qidVersion(info),
+                    .path = meta.qidPathIn(reader.dir, name, info),
+                },
+                .atime = meta.seconds(info, true),
+                .mtime = meta.seconds(info, false),
+                .length = info.size,
+                .mode = meta.dirMode(name, info, readonly),
+                .uid = "none",
+                .gid = "none",
+            };
+            if (meta.ownerIn(reader.dir, name, true) orelse meta.ownerIn(reader.dir, name, false)) |owner| {
+                if (owner.generation != 0) entry.qid.version = owner.generation;
+                entry.uid = try users.resolve(a, owner.uid, false);
+                entry.gid = try groups.resolve(a, owner.gid, true);
+            }
+            try entries.append(a, entry);
+        }
+        return .{ .entries = entries.items, .arena = arena };
+    }
+};
+
+pub const dirread = DirectoryReader.dirread;
+pub const dirreadall = DirectoryReader.dirreadall;
+
+test "dirread counts ten raw entries and dirreadall resumes from a saved directory offset" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = tmp.dir;
+    try d.createDirPath(t.io, "items");
+    for (0..23) |i| {
+        var buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "items/{d}", .{i});
+        try d.writeFile(t.io, .{ .sub_path = name, .data = "abc" });
+    }
+    const file = try p9open(t.io, d, "items/0", OREAD);
+    defer file.close(t.io);
+    try t.expectError(error.NotDir, DirectoryReader.init(t.io, file));
+    var reader = try DirectoryReader.init(t.io, try p9open(t.io, d, "items", OREAD));
+    defer reader.close(t.io);
+    const start = try reader.seek(t.io, 0, .current);
+    var first = try dirread(&reader, t.io, t.allocator);
+    defer first.deinit();
+    const saved = try reader.seek(t.io, 0, .current);
+    var second = try dirread(&reader, t.io, t.allocator);
+    defer second.deinit();
+    var rest = try dirreadall(&reader, t.io, t.allocator);
+    defer rest.deinit();
+    try t.expectEqual(23, first.entries.len + second.entries.len + rest.entries.len);
+    try t.expect(first.entries.len <= 10 and second.entries.len <= 10);
+    if (!native_dir or @import("builtin").os.tag == .openbsd) {
+        try t.expectEqual(8, first.entries.len);
+        try t.expectEqual(10, second.entries.len);
+    }
+    var eof = try dirread(&reader, t.io, t.allocator);
+    defer eof.deinit();
+    try t.expectEqual(0, eof.entries.len);
+    try t.expectError(error.BadDirectorySeek, reader.seek(t.io, 1, .current));
+    try t.expectError(error.BadDirectorySeek, reader.seek(t.io, 0, .end));
+    try t.expectEqual(0, try reader.seek(t.io, saved, .start));
+    var tail = try dirreadall(&reader, t.io, t.allocator);
+    defer tail.deinit();
+    try t.expectEqual(23 - first.entries.len, tail.entries.len);
+    for (second.entries, 0..) |entry, i| try t.expectEqualStrings(entry.name, tail.entries[i].name);
+    try t.expectEqual(0, try reader.seek(t.io, start, .start));
+    var all = try dirreadall(&reader, t.io, t.allocator);
+    defer all.deinit();
+    try t.expectEqual(23, all.entries.len);
+    for (first.entries, 0..) |entry, i| {
+        try t.expectEqualStrings(entry.name, all.entries[i].name);
+        try t.expectEqual(3, entry.length);
+        try t.expectEqual('M', entry.kind);
+    }
+}
+
+test "dirreadall retains link lengths, target qids and dangling links" {
+    if (windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = tmp.dir;
+    try d.createDirPath(t.io, "sub");
+    try d.symLink(t.io, "sub", "link", .{});
+    try d.symLink(t.io, "missing", "bad", .{});
+    var reader = try DirectoryReader.init(t.io, try p9open(t.io, d, ".", OREAD));
+    var result = try dirreadall(&reader, t.io, t.allocator);
+    reader.close(t.io);
+    defer result.deinit();
+    try t.expectEqual(3, result.entries.len);
+    const info = try d.statFile(t.io, "sub", .{});
+    for (result.entries) |entry| {
+        if (std.mem.eql(u8, entry.name, "sub")) {
+            try t.expectEqual(DMDIR, entry.mode & ~@as(u32, 0o777));
+            try t.expectEqual(0, entry.length);
+            try t.expectEqual(0x80, entry.qid.kind);
+        } else {
+            try t.expectEqual(0x02000000, entry.mode & ~@as(u32, 0o777));
+            try t.expectEqual(0, entry.qid.kind);
+            if (std.mem.eql(u8, entry.name, "link")) {
+                try t.expectEqual(3, entry.length);
+                try t.expectEqual(meta.qidPathIn(d, "sub", info), entry.qid.path);
+            } else try t.expectEqual(7, entry.length);
+        }
+        try t.expect(entry.uid.len > 0 and entry.gid.len > 0);
+    }
+}
