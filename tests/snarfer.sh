@@ -9,7 +9,7 @@ cleanup() {
     for pid in "$manager" "$server"; do
         if test -n "$pid"; then kill "$pid" 2>/dev/null || :; wait "$pid" || :; fi
     done
-    rm -f "$tmp/auth" "$tmp/log" "$tmp/sent" "$tmp/received"
+    rm -f "$tmp/owner" "$tmp/auth" "$tmp/log" "$tmp/sent" "$tmp/received"
     rmdir "$tmp"
 }
 trap cleanup EXIT
@@ -21,8 +21,9 @@ server=$!
 sleep 1
 kill -0 "$server"
 nine="${NINE:-zig-out/bin/9}"
+cc -I/usr/X11R6/include "$(dirname "$0")/snarf-owner.c" -L/usr/X11R6/lib -lX11 -o "$tmp/owner"
 # Two independent graphical clients own and consume text, even while idle.
-PLAN9_DISPLAY=x11 timeout 30 python3 - "$nine" <<'PY'
+PLAN9_DISPLAY=x11 timeout 30 python3 - "$nine" "$tmp/owner" <<'PY'
 import struct,sys,subprocess,time
 def string(s):
     return struct.pack(">I",len(s))+s
@@ -70,6 +71,20 @@ try:
             expected=b"UTF8_STRING\nSTRING\nTEXT\nCOMPOUND_TEXT\n" if target=="TARGETS" else b"visible"
             assert data==expected,(selection,target,data)
 
+    # PRIMARY still wins over the nonempty clipboard even if both
+    # conversion attempts are empty. STRING replies preserve legacy bytes.
+    for mode,expected in (("legacy",b"caf\xe9"),("empty-utf8",b"caf\xe9"),
+                          ("text",b"caf\xe9"),("empty",b""),
+                          ("mislabeled",b"unicode"),("silent",b"unicode")):
+        owner=subprocess.Popen([sys.argv[2],mode],stdout=subprocess.PIPE)
+        try:
+            assert owner.stdout.readline()==b"ready\n"
+            actual=call(clients[1],16)
+            assert actual==string(expected),(mode,actual)
+        finally:
+            owner.terminate()
+            owner.wait(timeout=3)
+            owner.stdout.close()
     def own(selection, text):
         proc=subprocess.Popen(["xclip","-quiet","-selection",selection,"-in"],stdin=subprocess.PIPE)
         proc.stdin.write(text)

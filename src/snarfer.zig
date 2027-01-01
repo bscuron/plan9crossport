@@ -84,6 +84,48 @@ const Clipboard = struct {
         try w.request(25, 0, &.{ requestor, 0, 31, word(msg, 4), requestor, word(msg, 16), target, property, 0, 0 }, "");
         try w.output.interface.flush();
     }
+    fn readProperty(c: *Clipboard, msg: Str, devdraw: bool) !bool {
+        const w = c.w;
+        const bytes = @as(usize, word(msg, 4)) * 4;
+        const n = word(msg, 16);
+        const kind = word(msg, 8);
+        const valid = if (devdraw) n != 0 and (kind == string or kind == c.utf8) else kind == string or kind == c.utf8 or kind == c.text;
+        if (!valid or n > c.read_limit or n > bytes or bytes - n > 3 or word(msg, 12) != 0 or msg[1] != 8) {
+            try w.input.interface.discardAll(bytes);
+            return false;
+        }
+        try c.values.resize(c.a, n);
+        try w.input.interface.readSliceAll(c.values.items);
+        try w.input.interface.discardAll(bytes - n);
+        return true;
+    }
+    // _xgetsnarffrom polls property #1 because legacy owners can omit
+    // SelectionNotify. Allow 10 ms for the first bytes and up to 100 ms
+    // for a growing property to settle. This reader owns no selections.
+    fn fetchDevdraw(c: *Clipboard, target: u32) !bool {
+        const w = c.w;
+        const property = 1;
+        try w.request(18, 0, &.{ w.id, property, target, 8, 0 }, "");
+        try w.request(24, 0, &.{ w.id, c.selection, target, property, 0 }, "");
+        try w.output.interface.flush();
+        const query = @import("xclient.zig").Query{ .w = w, .a = c.a };
+        var length: u32 = 0;
+        for (0..10) |_| {
+            try Io.sleep(w.io, .fromMilliseconds(10), .awake);
+            const reply = try query.ask(20, &.{ w.id, property, 0, 0, 0 }, "");
+            defer c.a.free(reply.data);
+            const n = word(&reply.msg, 12);
+            if (n == 0 or n > c.read_limit) return false;
+            if (n == length) break;
+            length = n;
+        }
+        try w.request(20, 0, &.{ w.id, property, 0, 0, (length + 3) / 4 }, "");
+        try w.output.interface.flush();
+        while (true) {
+            const msg = try receive(w);
+            if (msg[0] == 1) return c.readProperty(&msg, true);
+        }
+    }
     fn fetch(c: *Clipboard, target: u32) !bool {
         const w = c.w;
         try w.request(24, 0, &.{ w.id, c.selection, target, c.property, 0 }, "");
@@ -102,17 +144,7 @@ const Clipboard = struct {
                 },
                 1 => {
                     if (!pending) return error.UnexpectedReply;
-                    const bytes = @as(usize, word(&msg, 4)) * 4;
-                    const n = word(&msg, 16);
-                    const kind = word(&msg, 8);
-                    if (n > c.read_limit or n > bytes or bytes - n > 3 or word(&msg, 12) != 0 or msg[1] != 8 or (kind != string and kind != c.utf8 and kind != c.text)) {
-                        try w.input.interface.discardAll(bytes);
-                        return false;
-                    }
-                    try c.values.resize(c.a, n);
-                    try w.input.interface.readSliceAll(c.values.items);
-                    try w.input.interface.discardAll(bytes - n);
-                    return true;
+                    return c.readProperty(&msg, false);
                 },
                 else => {},
             }
@@ -239,10 +271,10 @@ pub fn read(io: Io, a: Alloc, env: *const std.process.Environ.Map, out: *std.Arr
             if (id == none) continue;
             if (owner) |local| if (id == local.w.id) return local.clip.values.items;
             clip.selection = selection;
+            if (!try clip.fetchDevdraw(clip.utf8)) _ = try clip.fetchDevdraw(string);
             break;
         }
-    }
-    if (!try clip.fetch(clip.utf8)) _ = try clip.fetch(string);
+    } else if (!try clip.fetch(clip.utf8)) _ = try clip.fetch(string);
     std.mem.swap(std.ArrayList(u8), out, &clip.values);
     return out.items;
 }
