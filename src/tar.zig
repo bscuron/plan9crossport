@@ -197,6 +197,7 @@ fn nextFile(it: *std.tar.Iterator) !?std.tar.Iterator.File {
         error.TarUnsupportedHeader => try specialFile(it),
         else => return err,
     }) orelse return null;
+    if (file.name.len == 0) return null;
     const h = &it.header_buffer;
     if (plan9Size(h)) |size| file.size = size;
     if (file.kind == .file and (isDirectory(h) or std.mem.endsWith(u8, file.name, "/"))) file.kind = .directory;
@@ -218,8 +219,8 @@ fn fill(field: []u8, value: Str) void {
 fn headerName(header: *Header, path: Str, posix: bool) !void {
     if (path.len <= 100) return fill(header[0..100], path);
     if (!posix or path.len > 256) return error.NameTooLong;
-    const index = std.mem.findScalarLast(u8, path[0..@min(156, path.len)], '/') orelse return error.NameTooLong;
-    if (path.len - index - 1 > 100) return error.NameTooLong;
+    const index = std.mem.findScalarLast(u8, path[0..@min(156, path.len)], '/') orelse return error.NameUnsplittable;
+    if (path.len - index - 1 > 100) return error.NameUnsplittable;
     fill(header[345..500], path[0..index]);
     fill(header[0..100], path[index + 1 ..]);
 }
@@ -241,8 +242,13 @@ const Archive = struct {
         const windows = @import("builtin").os.tag == .windows;
         const relative = if (windows) try @import("archive.zig").windowsName(a.alloc, path) else path;
         defer if (windows) a.alloc.free(relative);
-        const name = if (dir) try std.fmt.bufPrint(&buf, "{s}/", .{relative}) else relative;
-        try headerName(&header, name, a.opts.posix);
+        // mkhdr ignores putfullname failure. Retain the empty name and
+        // write the remaining metadata and contents after the diagnostic.
+        const name = if (dir and relative.len < buf.len) try std.fmt.bufPrint(&buf, "{s}/", .{relative}) else relative;
+        headerName(&header, name, a.opts.posix) catch |err| {
+            const reason = if (err == error.NameTooLong) "too long for" else "can't be split to fit";
+            std.debug.print("tar: name {s} tar header: {s}{s}\n", .{ reason, relative, if (dir) "/" else "" });
+        };
         const mode: u32 = if (windows) meta.windowsMode(relative, dir, meta.windowsReadOnly(path)) else info.permissions.toMode() & 0o777;
         _ = try std.fmt.bufPrint(header[100..108], "{o:>6} ", .{mode});
         _ = try std.fmt.bufPrint(header[108..116], "{o:>6} ", .{a.opts.uid});
@@ -306,13 +312,19 @@ const Archive = struct {
     }
 };
 
+fn endOfArchive(h: *const Header) bool {
+    // A long directory can use the prefix for its entire name, with the
+    // separating slash supplied by ustar and an empty leaf.
+    return h[0] == 0 and (h[345] == 0 or !std.mem.eql(u8, h[257..263], "ustar\x00"));
+}
+
 fn appendOffset(io: Io, file: Io.File) !u64 {
     var pos: u64 = 0;
     var h: Header = undefined;
     const end = (try file.stat(io)).size;
     while (true) {
         const n = try file.readPositionalAll(io, &h, pos);
-        if (n == 0 or (n == 512 and h[0] == 0)) return pos;
+        if (n == 0 or (n == 512 and endOfArchive(&h))) return pos;
         if (n != 512 or checksum(&h) != try octal(h[148..156])) return error.BadHeader;
         const size = if (hasPayload(&h)) try memberLength(&h) else 0;
         const remaining = end -| (pos + 512);
@@ -432,12 +444,99 @@ fn read(io: Io, alloc: std.mem.Allocator, opts: Options, out: *Io.Writer) !void 
     }
 }
 
+// Plan 9 reads twenty 512-byte blocks at a time. A short first read on
+// a named archive sets the blocking factor. Later short records and short
+// records on standard input are zero-padded if they end on a block boundary.
+const Records = struct {
+    input: *Io.Reader,
+    named: bool,
+    first: bool = true,
+    padded: bool = false,
+    failed: bool = false,
+    data: [10240]u8 = undefined,
+    rest: Str = "",
+    offset: u64 = 0,
+    next_header: u64 = 0,
+    member: Str = "",
+    skipping: bool = false,
+    reader: Io.Reader = .{ .vtable = &.{ .stream = stream }, .buffer = &.{}, .seek = 0, .end = 0 },
+
+    fn fail(r: *Records, comptime fmt: Str, args: anytype) error{ReadFailed} {
+        std.debug.print("tar: " ++ fmt ++ "\n", args);
+        r.failed = true;
+        return error.ReadFailed;
+    }
+
+    fn stream(reader: *Io.Reader, writer: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const r: *Records = @fieldParentPtr("reader", reader);
+        if (r.rest.len == 0) {
+            if (r.padded) {
+                if (r.offset < r.next_header) return r.fail("unexpected EOF on archive extracting {s}", .{r.member});
+                return r.fail("unexpected EOF instead of archive header", .{});
+            }
+            const n = try r.input.readSliceShort(&r.data);
+            // A seekable skip over a full record only encounters EOF on the
+            // subsequent read, even if the skipped record was truncated.
+            if (n < r.data.len and r.skipping and r.next_header -| r.offset >= r.data.len)
+                return r.fail("unexpected EOF reading archive", .{});
+            if (r.first and r.named) {
+                if (n == 0) return r.fail("error reading archive: {s}", .{switch (@import("builtin").os.tag) {
+                    .openbsd, .netbsd, .freebsd, .macos => "Undefined error: 0",
+                    else => "Success",
+                }});
+                if (n % 512 != 0) return r.fail("archive block size ({d}) error", .{n});
+                if (n != r.data.len) std.debug.print("tar: blocking = {d}\n", .{n / 512});
+                r.rest = r.data[0..n];
+            } else {
+                if (n == 0) return r.fail("unexpected EOF reading archive", .{});
+                if (n % 512 != 0) return r.fail("partial block read from archive", .{});
+                r.padded = n != r.data.len;
+                @memset(r.data[n..], 0);
+                r.rest = &r.data;
+            }
+            r.first = false;
+            r.offset += r.rest.len;
+        }
+        const bytes = limit.sliceConst(r.rest);
+        try writer.writeAll(bytes);
+        r.rest = r.rest[bytes.len..];
+        return bytes.len;
+    }
+};
+
 fn readStream(io: Io, opts: Options, out: *Io.Writer, reader: *Io.Reader) !void {
+    var records = Records{ .input = reader, .named = opts.archive != null };
+    var buffer: [512]u8 = undefined;
+    records.reader.buffer = &buffer;
+    readRecords(io, opts, out, &records) catch |err| {
+        if (records.failed) return error.Reported;
+        return err;
+    };
+    if (codec(opts) != .plain) _ = try reader.discardRemaining();
+}
+
+fn readRecords(io: Io, opts: Options, out: *Io.Writer, records: *Records) !void {
     var names: NameBuffer = undefined;
     var links: NameBuffer = undefined;
-    var it = std.tar.Iterator.init(reader, .{ .file_name_buffer = &names, .link_name_buffer = &links });
-    while (try nextFile(&it)) |file| {
-        if (!matches(file.name, opts.files)) continue;
+    var it = std.tar.Iterator.init(&records.reader, .{ .file_name_buffer = &names, .link_name_buffer = &links });
+    while (nextFile(&it) catch |err| switch (err) {
+        error.TarHeaderChksum, error.TarHeader => {
+            const h = &it.header_buffer;
+            if (endOfArchive(h)) return;
+            const actual = checksum(h);
+            const stored = octal(h[148..156]) catch 0;
+            if (actual == stored) return err;
+            std.debug.print("tar: bad archive header checksum: name {s}... {d} {d}\n", .{ std.mem.sliceTo(h[0..64], 0), actual, stored });
+            return error.Reported;
+        },
+        else => return err,
+    }) |file| {
+        const wanted = matches(file.name, opts.files);
+        records.member = file.name;
+        const pos = records.offset - records.rest.len - records.reader.bufferedLen();
+        records.next_header = pos +| it.unread_file_bytes +| it.padding;
+        records.skipping = records.named and codec(opts) == .plain and (!wanted or opts.verb == 't');
+        if (!wanted) continue;
         const mtime: u32 = @truncate(octal(it.header_buffer[136..148]) catch 0);
         if (opts.verb == 'x') {
             try extract(io, &it, file, mtime, opts);
@@ -448,7 +547,6 @@ fn readStream(io: Io, opts: Options, out: *Io.Writer, reader: *Io.Reader) !void 
         if (opts.relative and std.mem.startsWith(u8, file.name, "#")) try out.writeAll("./");
         try out.print("{s}\n", .{file.name});
     }
-    if (codec(opts) != .plain) _ = try reader.discardRemaining();
 }
 
 pub fn run(io: Io, alloc: std.mem.Allocator, zone: ?Str, args: Args, out: *Io.Writer) !u8 {
@@ -457,7 +555,10 @@ pub fn run(io: Io, alloc: std.mem.Allocator, zone: ?Str, args: Args, out: *Io.Wr
         return 1;
     };
     opts.zone = zone;
-    if (opts.verb == 'c' or opts.verb == 'r') try create(io, alloc, opts, out) else try read(io, alloc, opts, out);
+    if (opts.verb == 'c' or opts.verb == 'r') try create(io, alloc, opts, out) else read(io, alloc, opts, out) catch |err| {
+        if (err == error.Reported) return 1;
+        return err;
+    };
     return 0;
 }
 
@@ -565,4 +666,36 @@ test "tar preserves nominal sizes of special entries without skipping the next h
     try t.expect((try nextFile(&it)) == null);
     try file.writePositionalAll(t.io, &archive, 0);
     try t.expectEqual(512 * kinds.len, try appendOffset(t.io, file));
+}
+
+test "tar splits at the last slash that fits both ustar fields" {
+    const t = std.testing;
+    var h: Header = @splat(0);
+    const prefix: [155]u8 = @splat('p');
+    const leaf: [100]u8 = @splat('x');
+    try t.expectError(error.NameUnsplittable, headerName(&h, "x" ++ leaf, true));
+    try t.expectError(error.NameTooLong, headerName(&h, &prefix ++ "/x" ++ leaf, true));
+    try t.expectError(error.NameTooLong, headerName(&h, "p/" ++ leaf, false));
+    try headerName(&h, &prefix ++ "/" ++ leaf, true);
+    try t.expectEqualStrings(&prefix, h[345..500]);
+    try t.expectEqualStrings(&leaf, h[0..100]);
+    h = @splat(0);
+    try headerName(&h, &prefix ++ "/", true);
+    fill(h[257..263], "ustar");
+    try t.expectEqual(0, h[0]);
+    try t.expect(!endOfArchive(&h));
+}
+
+test "tar pads a short block-aligned record on standard input" {
+    const t = std.testing;
+    var data: Header = @splat(0);
+    fill(&data, "item");
+    fill(data[100..108], "0000644");
+    fill(data[124..136], "00000000003");
+    _ = try std.fmt.bufPrint(data[148..156], "{o:>6}", .{checksum(&data)});
+    var in = Io.Reader.fixed(&data);
+    var buf: [32]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try readStream(t.io, .{ .verb = 't' }, &out, &in);
+    try t.expectEqualStrings("item\n", out.buffered());
 }
