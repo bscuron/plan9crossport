@@ -973,6 +973,10 @@ const Manager = struct {
     fn grabbingPick(m: *Manager) bool {
         return m.pick_hook != null and (m.picking() or ui.draining());
     }
+    fn grabPick(m: *Manager, host: HWND) void {
+        if (m.pick_hook == null) m.pick_hook = SetWindowsHookExW(14, pickButton, m.instance, 0);
+        _ = SetTimer(host, 2, 16, null);
+    }
     fn releasePick(m: *Manager) void {
         const hook = m.pick_hook orelse return;
         m.pick_hook = null;
@@ -985,8 +989,7 @@ const Manager = struct {
         m.picked = null;
         captureForeground(host);
         _ = SetCapture(host);
-        m.pick_hook = SetWindowsHookExW(14, pickButton, m.instance, 0);
-        _ = SetTimer(host, 2, 16, null);
+        m.grabPick(host);
         ui.grabPointer(host, .target);
     }
     fn command(m: *Manager, host: HWND, id: usize, l: isize) void {
@@ -1342,7 +1345,8 @@ fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isize {
         m.hidden.appendSlice(m.a, m.history.items()) catch {};
     }
     if (ui.message(hwnd, msg, w, l, .{ .desktop = m.desktop, .areas = m.areas.items, .grey = m.grey, .count = m.count, .active = m.current, .hidden = m.hidden.items, .sweep_new = m.sweep_new })) |rc| {
-        if (msg == 0x205 and ui.sweeping()) _ = SetTimer(hwnd, 2, 16, null);
+        // New starts a sweep directly, without selectTarget's grab.
+        if (msg == 0x205 and ui.sweeping()) m.grabPick(hwnd);
         return rc;
     }
     switch (msg) {
