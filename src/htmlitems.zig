@@ -859,6 +859,24 @@ const Builder = struct {
         try b.textItem(input[start..]);
     }
 
+    // build.c applies SGML record-boundary rules to decoded text. The
+    // token before/after a comment is adjacent because comments are omitted.
+    fn addData(b: *Builder, tok: Token, previous: ?Token, scan: html.Scanner) !void {
+        var s = try tok.decodeText(b.a, scan.rest.len != 0);
+        if (!b.literal) {
+            if (previous) |prev| {
+                if (std.mem.startsWith(u8, s, "\n") and prev.kind != .text and !prev.is("img") and !isClosingTag(prev)) s = s[1..];
+            }
+            if (std.mem.endsWith(u8, s, "\n")) {
+                var ahead = scan;
+                if (ahead.next()) |next| {
+                    if (isClosingTag(next)) s = s[0 .. s.len - 1];
+                }
+            }
+        }
+        try b.text(s);
+    }
+
     fn text(b: *Builder, input: Str) !void {
         var s = input;
         if (b.skip_white) {
@@ -1211,6 +1229,20 @@ const Builder = struct {
     }
 };
 
+// Unknown closing names receive Notfound in lex.c, the same token as
+// unknown opening names. Only the tags in its HTML vocabulary carry RBRA.
+fn isClosingTag(tok: Token) bool {
+    if (tok.kind != .end) return false;
+    const names = "a abbr acronym address applet area b base basefont bdo big blink blockquote body bq br button " ++
+        "caption center cite code col colgroup dd del dfn dir div dl dt em fieldset font form frame frameset " ++
+        "h1 h2 h3 h4 h5 h6 head hr html i iframe img input ins isindex kbd label legend li link map menu meta " ++
+        "nobr noframes noscript object ol optgroup option p param pre q s samp script select small span strike " ++
+        "strong style sub sup table tbody td textarea tfoot th thead title tr tt u ul var";
+    var tags = std.mem.tokenizeScalar(u8, names, ' ');
+    while (tags.next()) |name| if (tok.is(name)) return true;
+    return false;
+}
+
 fn heading(tok: Token) ?u8 {
     if (tok.text.len == 2 and std.ascii.toLower(tok.text[0]) == 'h' and tok.text[1] >= '1' and tok.text[1] <= '6') return tok.text[1] - '0';
     return null;
@@ -1416,11 +1448,13 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         return doc;
     }
     var scan = html.Scanner{ .rest = try html.sourceMarkup(a, data, encoding) };
+    var previous: ?Token = null;
     while (scan.next()) |raw| {
         const tok = try raw.decodeAttributes(a);
+        defer previous = raw;
         const open = tok.kind == .start;
         if (tok.kind == .text) {
-            if (!b.skipping) try b.text(try tok.decodeText(a, scan.rest.len != 0));
+            if (!b.skipping) try b.addData(tok, previous, scan);
         } else if (open and tok.is("title")) {
             doc.doctitle = try b.pcdata(&scan);
         } else if (tok.is("script") or tok.is("style") or tok.is("noframes")) {
@@ -1588,7 +1622,7 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             b.header_bold = false;
             if (tok.is("address")) b.block(true);
             if (open) b.fonts.push(style) else b.fonts.pop();
-        } else if (tok.is("u") or tok.is("strike") or tok.is("s")) {
+        } else if (tok.is("u") or tok.is("strike")) {
             if (open) b.lines.push(if (tok.is("u")) 1 else 2) else _ = b.lines.pop();
         }
     }
@@ -2050,4 +2084,41 @@ test "libhtml current decoration, color and offset survive an overflowing push u
         item = item.?.next;
     }
     try t.expect(item == null);
+}
+
+test "libhtml record boundaries discard one decoded newline at inline tags" {
+    const t = std.testing;
+    for ([_]struct { Str, []const Str }{
+        .{ "a<b>\nx\n</b>z", &.{ "a", "x", "z" } },
+        .{ "a<b>\n</b>z", &.{ "a", "z" } },
+        .{ "a<b>\n\nx\n\n</b>z", &.{ "a", " x ", "z" } },
+        .{ "a<b><!--ignored-->\nx\n<!--ignored--></b>z", &.{ "a", "x", "z" } },
+        .{ "a<b>&#10;hello&#10;</b>\ny", &.{ "a", "hello", " y" } },
+        .{ "a<b>\nx\n<em>y</em></b>z", &.{ "a", "x ", "y", "z" } },
+        .{ "a<zz>\nx\n</zz>\ny", &.{ "a", "x ", "y" } },
+    }) |case| {
+        var doc = try parsehtml(t.allocator, case[0], "", .utf8);
+        defer doc.deinit();
+        var it = doc.items;
+        for (case[1]) |expected| {
+            try t.expectEqualStrings(expected, it.?.data.text.s);
+            it = it.?.next;
+        }
+        try t.expect(it == null);
+    }
+    var doc = try parsehtml(t.allocator, "a<img src=x>\ny\n</img>z", "", .utf8);
+    defer doc.deinit();
+    try t.expectEqualStrings(" y", doc.items.?.next.?.next.?.data.text.s);
+}
+
+test "libhtml only strike and u change line decoration" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "a<s>b</s>c<strike>d</strike><u>e<s>f</s>g</u>", "", .utf8);
+    defer doc.deinit();
+    var it = doc.items;
+    for ([_]u8{ 0, 0, 0, 2, 1, 1, 1 }) |style| {
+        try t.expectEqual(style, it.?.data.text.ul);
+        it = it.?.next;
+    }
+    try t.expect(it == null);
 }
