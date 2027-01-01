@@ -80,11 +80,35 @@ pub const Screen = struct {
     // window is moved after the clip shrinks, the rest still comes from
     // the previous save, not from the now inaccessible screen pixels.
     fn saveArea(s: *Screen, l: *Layer, area: R) void {
+        var r = area;
+        if (!draw.rectclip(&r, s.image.r) or !draw.rectclip(&r, s.image.clipr)) return;
+        savePixels(l, r);
+    }
+    fn savePixels(l: *Layer, area: R) void {
         const saved = l.saved orelse return;
         var r = area;
-        if (!draw.rectclip(&r, l.screenr) or !draw.rectclip(&r, s.image.r) or !draw.rectclip(&r, s.image.clipr)) return;
+        if (!draw.rectclip(&r, l.screenr)) return;
         const dest = draw.rectaddpt(r, draw.subpt(saved.r.min, l.screenr.min));
         copy(saved, dest, l.image, draw.subpt(r.min, l.delta()));
+    }
+    // Before capture under a different screen clip, preserve writes in
+    // the old hidden areas. Capture will replace only newly visible pixels.
+    pub fn beforeClipChange(s: *Screen, clip: R) void {
+        if (draw.eqrect(s.image.clipr, clip)) return;
+        for (s.layers.items, 0..) |l, i| {
+            if (l.clear or l.refresh != null) continue;
+            const saved = l.saved orelse continue;
+            const r = l.screenr;
+            var visible = r;
+            if (draw.rectclip(&visible, s.image.r) and draw.rectclip(&visible, s.image.clipr)) {
+                savePixels(l, draw.Rect(r.min.x, r.min.y, r.max.x, visible.min.y));
+                savePixels(l, draw.Rect(r.min.x, visible.max.y, r.max.x, r.max.y));
+                savePixels(l, draw.Rect(r.min.x, visible.min.y, visible.min.x, visible.max.y));
+                savePixels(l, draw.Rect(visible.max.x, visible.min.y, r.max.x, visible.max.y));
+                for (s.layers.items[i + 1 ..]) |above| savePixels(l, above.screenr);
+            } else savePixels(l, r);
+            copy(l.image, l.image.r, saved, saved.r.min);
+        }
     }
     fn index(s: *const Screen, layer: *Layer) ?usize {
         return std.mem.indexOfScalar(*Layer, s.layers.items, layer);
@@ -164,9 +188,15 @@ pub const Screen = struct {
         s.refreshVisible(l, area, s.layers.items[i + 1 ..]);
         s.expose(area);
     }
+    // Writes under a covering window go to the backing store in libmemlayer.
+    // Commit those pixels before visible drawing can overwrite them. The
+    // screen clip may have changed since the hidden draw.
+    fn uncoverLayer(s: *Screen, l: *Layer, area: R, above: []const *Layer) void {
+        if (l.refresh == null) savePixels(l, area) else s.refreshVisible(l, area, above);
+    }
     fn uncovered(s: *Screen, start: usize, end: usize, area: R) void {
         for (s.layers.items[start..end], start..) |layer, i| {
-            s.refreshVisible(layer, area, s.layers.items[i + 1 ..]);
+            s.uncoverLayer(layer, area, s.layers.items[i + 1 ..]);
         }
     }
     // Drawing to a layer can be batched until a flush. Make the current
@@ -211,10 +241,10 @@ pub const Screen = struct {
         } else {
             for (s.layers.items[target..i]) |below| s.saveArea(l, below.screenr);
         }
-        if (front and l.refresh != null) {
+        if (front) {
             // Only the topmost previously obscuring layer contributes each pixel.
             for (s.layers.items[i + 1 .. target + 1], i + 1..) |other, j| {
-                s.refreshVisible(l, other.screenr, s.layers.items[j + 1 ..]);
+                s.uncoverLayer(l, other.screenr, s.layers.items[j + 1 ..]);
             }
         }
         _ = s.layers.orderedRemove(i);

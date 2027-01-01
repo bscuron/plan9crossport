@@ -326,6 +326,32 @@ void loadclip(int compressed) {
         freeimage(base);
     }
 }
+void hiddenwrites(int clipped) {
+    for(int mode=0;mode<4;mode++){
+        Image *base=allocimage(display,Rect(0,0,8,8),XRGB32,0,0x555555ff);
+        Screen *s=allocscreen(base,display->black,0);
+        Image *win=allocwindow(s,Rect(1,1,5,6),Refbackup,DWhite);
+        if(originwindow(win,win->r.min,Pt(0,1))<0)sysfatal("offset: %r");
+        Image *cover=allocwindow(s,Rect(0,1,1,6),Refbackup,DWhite);
+        // Only the hidden first column should change the saved image.
+        draw(win,win->r,display->black,nil,ZP);
+        sample(base,"hidden draw");
+        if(clipped)replclipr(base,0,Rect(2,0,8,8));
+        if(mode==1)bottomwindow(cover);
+        if(mode==2)topwindow(win);
+        if(mode==3 && originwindow(cover,cover->r.min,Pt(6,1))<0)sysfatal("cover move: %r");
+        freeimage(cover);
+        sample(base,"after uncover");
+        if(clipped)replclipr(base,0,base->r);
+        draw(win,win->r,display->white,nil,ZP);
+        replclipr(base,0,Rect(2,0,8,8));
+        if(originwindow(win,win->r.min,Pt(4,1))<0)sysfatal("move: %r");
+        sample(base,"hidden saved");
+        freeimage(win);
+        freescreen(s);
+        freeimage(base);
+    }
+}
 void clippedbase(void) {
     Image *base,*a,*b;
     Screen *first,*second;
@@ -728,6 +754,8 @@ void main(int argc, char **argv) {
   unloadclip(1);
   loadclip(0);
   loadclip(1);
+  hiddenwrites(0);
+  hiddenwrites(1);
   freescreenbase();
   moveparent();
   attachscreen();
