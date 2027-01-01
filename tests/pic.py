@@ -7,6 +7,31 @@ import tempfile
 reference = Path(os.environ["PLAN9"]).resolve() / "bin"
 nine = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute()
 documents = [
+    # Place aliases retain geometry. Corners and offsets are fresh points.
+    """.PS
+A: B: box wid 2 ht 1
+C: (A)
+D: last box
+E: A.n
+F: B+(1,0)
+print C.wid
+print D.e
+print E.wid
+print F.ht
+print B.n.wid
+line from C.w to D.s
+.PE
+""",
+    '.PS\nA: circle rad 1\nB: A\nprint B.rad\n.PE\n',
+    '.PS\nA: B: line up 1 then right 2\nL: last line\nprint L.end\nprint A.start\n.PE\n',
+    '.PS\nZ: [A: B: [C: box wid 2 ht 1]] at 3,3\nT: Z.A\nprint T.C\n.PE\n',
+    '.PS\nZ: [A: box wid 2 ht 1] at 3,3\nB: Z.A\nline from B.e to B.n\n.PE\n',
+    '.PS\nZ: [A: B: box wid 2 ht 1] with .A.n at 3,3\nprint Z.B.n\n.PE\n',
+    '.PS\nA: (1,2)\nZ: [box wid 2 ht 1] with A at 3,3\nprint Z\n.PE\n',
+    '.PS\nZ: [box wid 2 ht 1] with (0,0) at 3,3\nprint Z\n.PE\n',
+    '.PS\nZ: [box wid 2 ht 1] from 3,3\nprint Z\n.PE\n',
+    '.PS\nZ: [circle rad .25] with 1,1 at 3,3\nprint Z\n.PE\n',
+    '.PS\nZ: box with (1,1) at 3,3\nprint Z\n.PE\n',
     # The generators remember sizes and displacements even across .PS
     # boundaries. The three stroke kinds share the last segment only.
     """.PS
