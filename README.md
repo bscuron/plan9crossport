@@ -1020,6 +1020,19 @@ a rendezvous. Channels in the same `Domain` can exchange different payload
 types in one `alt` call. Null alternatives are disabled. A nonblocking call
 returns null if no transfer is possible.
 
+`plan9.thread.Ioproc` serializes blocking calls on a reusable worker. Keep
+the worker at a stable address from `try worker.init(io)` through
+`worker.deinit()`. A caller can cancel while waiting for the worker.
+Once the worker accepts the call, the caller waits for it to finish so
+the worker can safely use borrowed buffers. Use `call` for a typed
+function and argument tuple, or use the file, dial, Unix descriptor
+passing and sleep methods directly.
+
+Like libthread's `ioread9pmsg`, the worker's `read9pmsg` reports the
+supplied buffer capacity even at EOF. Use `plan9.ninep.read9pmsg` on a
+reader when you need the actual byte count. Run `sh tests/ioproc.sh`
+with `PLAN9` set to a built plan9port tree to check both implementations.
+
 `plan9.Display.open(io, allocator, &.{ "9", "devdraw" }, env, "800x600", "Title")`
 starts a synchronous display connection. Pass null for the inherited
 environment. Use `loadImage`, `flush` and `unloadImage` for packed pixel
