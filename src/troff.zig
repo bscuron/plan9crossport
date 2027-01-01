@@ -101,6 +101,7 @@ const Device = struct {
     terminal_map: std.StringHashMapUnmanaged(Str) = .empty,
     page: i64 = 1,
     page_len: i64 = 7920,
+    printed_y: ?i64 = null,
     offset: i64 = 720,
     y: i64 = 0,
     active: bool = false,
@@ -149,6 +150,7 @@ const Device = struct {
     fn startPage(d: *Device, style: Style) !void {
         if (d.active) return;
         d.active = true;
+        d.printed_y = null;
         if (d.running) |layout| {
             try d.out.writeAll("\n\n\n");
             if (d.page > 1) try Running.line(layout.header, d.a, d.page, d.out) else try d.out.writeByte('\n');
@@ -240,7 +242,8 @@ const Device = struct {
             if (g.style.face != d.current.face) try w.print("f{d}\n", .{g.style.face});
             if (g.style.size != d.current.size) try w.print("s{d}\n", .{g.style.size});
             d.current = g.style;
-            if (i == 0) try w.print("V{d}\n", .{d.y});
+            // A reverse motion can leave two lines on the same baseline.
+            if (i == 0 and d.printed_y != d.y) try w.print("V{d}\n", .{d.y});
             if (motion > 0 and motion < 100 and g.code.len == 1 and !g.special) {
                 try w.print("{d:0>2}{s}", .{ @as(u8, @intCast(motion)), g.code });
             } else {
@@ -250,6 +253,7 @@ const Device = struct {
             if (g.end_word) try w.writeByte('w');
             motion = g.width;
         }
+        if (typeset) d.printed_y = d.y;
         if (typeset) try w.print("n{d} 0\n", .{spacing}) else {
             try w.writeByte('\n');
             if (d.mode == .terminal) try repeat(w, '\n', spacing - 1);
@@ -329,6 +333,7 @@ const Formatter = struct {
     end_macro: Str = "",
     traps: std.ArrayList(PageTrap) = .empty,
     trap_floor: i64 = -1,
+    mark: i64 = 0,
     trap_depth: u8 = 0,
     pending: i64 = 0,
     input_x: i64 = 0,
@@ -371,10 +376,20 @@ const Formatter = struct {
         try f.d.begin();
     }
     fn unit(f: *Formatter, c: u8, vertical: bool) f64 {
+        // tab.utf has 240 units per inch. Keep vertical expressions
+        // in device units until quantizing the final result to lines.
+        if (f.terminal() and vertical) return switch (c) {
+            'i' => 240,
+            'c' => 240.0 / 2.54,
+            'P', 'v' => 40,
+            'p' => 240.0 / 72.0,
+            'm', 'n' => 24,
+            else => 1,
+        };
         if (f.terminal()) return switch (c) {
-            'i' => if (vertical) 6 else 10,
-            'c' => if (vertical) 2.36 else 3.94,
-            'P' => if (vertical) 1 else 1.67,
+            'i' => 10,
+            'c' => 3.94,
+            'P' => 1.67,
             else => 1,
         };
         return switch (c) {
@@ -403,6 +418,8 @@ const Formatter = struct {
                 op = s[0];
                 s = s[1..];
             }
+            const absolute = default == 'v' and f.html == null and starts(s, "|");
+            if (absolute) s = s[1..];
             var n: usize = 0;
             while (n < s.len and (s[n] == '.' or std.ascii.isDigit(s[n]))) n += 1;
             if (n == 0) break;
@@ -415,10 +432,11 @@ const Formatter = struct {
                 units = s[0];
                 s = s[1..];
             }
-            // htmlroff/t1.c converts each scaled operand to int before
-            // applying the operator. troff rounds each operand instead.
+            // Vertical terminal measurements and htmlroff truncate
+            // operands before applying the operator.
             const scaled = std.math.clamp(amt * f.unit(units, default == 'v'), -1e8, 1e8);
-            const val: i64 = @intFromFloat(if (f.html != null) scaled else @round(scaled));
+            var val: i64 = @intFromFloat(if (f.html != null or (f.terminal() and default == 'v')) scaled else @round(scaled));
+            if (absolute) val = std.math.clamp(val - f.verticalUnits(f.verticalPosition()), -100000000, 100000000);
             total = std.math.clamp(switch (op) {
                 '-' => total - val,
                 '*' => total * val,
@@ -427,7 +445,15 @@ const Formatter = struct {
                 else => total + val,
             }, -100000000, 100000000);
         }
+        // quant in n4.c rounds a half-step toward zero.
+        if (f.terminal() and default == 'v') return @divTrunc(total + @as(i64, 19) * std.math.sign(total), 40);
         return total;
+    }
+    fn verticalPosition(f: *Formatter) i64 {
+        return if (f.diversion) |div| div.height else f.d.y;
+    }
+    fn verticalUnits(f: *Formatter, distance: i64) i64 {
+        return if (f.terminal()) distance * 40 else distance;
     }
     fn indentation(f: *Formatter, arg: Str) i64 {
         // nroff quantizes the final position to terminal columns. A
@@ -458,9 +484,13 @@ const Formatter = struct {
             if (html.fontRegister(f, key)) |val| return val;
         }
         if (eq(key, ".L")) return f.line_spacing;
-        if (eq(key, ".d")) if (f.diversion) |div| return div.height * (if (f.terminal()) @as(i64, 40) else 1);
-        const keys = [_]Str{ ".s", ".f", ".v", ".l", ".i", ".o", ".p", ".u", ".j", ".T", "%", "nl", ".d", ".$" };
-        const vals = [_]i64{ f.style.size, @intCast(f.style.face), f.spacing, f.length, f.indent, f.d.offset, f.d.page_len, @intFromBool(f.fill), @intFromBool(f.adjust != .left), 1, f.d.page, f.d.y, f.d.y, @intCast(f.params.len) };
+        if (eq(key, ".d")) return f.verticalUnits(f.verticalPosition());
+        if (eq(key, ".t") and f.html == null and f.diversion == null) {
+            const limit = if (f.nextTrap()) |trap| trap.absolute(f.d.page_len) else f.d.page_len;
+            return f.verticalUnits(limit - f.d.y);
+        }
+        const keys = [_]Str{ ".s", ".f", ".v", ".l", ".i", ".o", ".p", ".u", ".j", ".T", "%", "nl", ".$" };
+        const vals = [_]i64{ f.style.size, @intCast(f.style.face), f.verticalUnits(f.spacing), f.length, f.indent, f.d.offset, f.verticalUnits(f.d.page_len), @intFromBool(f.fill), @intFromBool(f.adjust != .left), 1, f.d.page, f.verticalUnits(f.d.y), @intCast(f.params.len) };
         for (keys, vals) |k, v| if (eq(k, key)) return v;
         return null;
     }
@@ -727,6 +757,18 @@ const Formatter = struct {
             f.trap_floor = -1;
         }
         if (f.trap_floor < 0) try f.pageTraps(false);
+    }
+
+    fn moveUp(f: *Formatter, target: i64) !void {
+        if (f.no_space or f.diversion != null or target < 0 or target >= f.d.y) return;
+        if (f.terminal()) {
+            for (0..@intCast(f.d.y - target)) |_| try f.d.out.writeAll("\x1b7");
+        }
+        f.d.y = target;
+        // Traps below the new location become eligible again. The
+        // page-top trap is special and fires on arrival at zero.
+        f.trap_floor = if (target == 0) -1 else target;
+        if (target == 0) try f.pageTraps(false);
     }
 
     fn output(f: *Formatter, glyphs: []const Glyph, left: i64, spacing: i64) !void {
@@ -1307,6 +1349,17 @@ const Formatter = struct {
             f.end_macro = arg;
             return;
         }
+        if (f.html == null and eq(cmd, "mk")) {
+            const y = f.verticalPosition();
+            if (arg.len != 0) {
+                (try f.number(arg)).value = f.verticalUnits(y);
+            } else if (f.diversion == null) f.mark = y;
+            return;
+        }
+        if (f.html == null and eq(cmd, "rt")) {
+            const target = if (arg.len == 0) f.mark else f.relative(arg, 'v', f.d.y);
+            return f.moveUp(target);
+        }
         if (eq(cmd, "wh") or eq(cmd, "ch")) {
             const change = eq(cmd, "ch");
             const second = takeWord(&line_text);
@@ -1483,11 +1536,7 @@ const Formatter = struct {
             const amount = if (arg.len == 0) f.spacing else f.value(arg, 'v');
             if (f.d.running != null and f.d.page > 1 and !f.d.active) return;
             if (!f.no_space and amount > 0) try f.output(&.{}, 0, amount);
-            if (!f.no_space and amount < 0 and f.terminal() and f.diversion == null) {
-                const up = @max(0, @min(-amount, f.d.y));
-                for (0..@intCast(up)) |_| try f.d.out.writeAll("\x1b7");
-                f.d.y -= up;
-            }
+            if (amount < 0) try f.moveUp(@max(0, f.d.y + amount));
             return;
         }
         if (eq(cmd, "ne")) {

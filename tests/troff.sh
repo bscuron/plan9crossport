@@ -375,3 +375,52 @@ abc \| \| \| \| \|\&
 abc \| \| \| \| \|\&
 ROFF
 compare nroff
+# Traps interrupt absolute spacing, then fire again when the same
+# location is crossed after returning to a saved page mark.
+cat >"$tmp/in" <<'ROFF'
+.pl 12v
+.de XX
+trap \\n(nl / \\n(.t
+..
+.wh 4v XX
+.nf
+start \n(nl/\n(.d/\n(.v/\n(.p/\n(.t
+.mk AA
+.sp |6v
+middle \n(AA
+.rt \n(AAu
+back
+.mk
+next
+.rt
+again
+.sp 3v
+end
+ROFF
+compare nroff
+compare troff
+cat >"$tmp/in" <<'ROFF'
+.pl 12v
+.de XX
+top
+..
+.wh 0 XX
+.nf
+one
+.sp |4v-1v
+two
+.rt -1v
+three
+.sp -10v
+back
+.sp 20u
+a
+.sp 21u
+b
+.sp 60u
+c
+.sp 61u
+d
+ROFF
+compare nroff
+compare troff
