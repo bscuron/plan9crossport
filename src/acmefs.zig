@@ -8131,6 +8131,25 @@ test "Acme Edit groups accept inline members and discard queued writes on a synt
     try t.expectEqual(0, w.doc.revision);
 }
 
+test "Acme Edit X and Y validate filters and reject nested file loops" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const one = try h.create("one");
+    const two = try h.create("two");
+    try one.doc.body.appendSlice(h.a, "first\n");
+    try two.doc.body.appendSlice(h.a, "second\n");
+    for ([_]Str{ "Y", "X1one1 ,d", "Y ZtwoZ ,d", "X/[/ ,d", "X/one/{,d\nY/two/ ,d\n}", "Y /two/ X ,d" }) |cmd|
+        try v.editCommand(one, cmd);
+    const log = h.get(h.error_window.?).?;
+    try t.expectEqualStrings("Edit: no address\nEdit: bad delimiter 1\n\nEdit: bad delimiter Z\n\nEdit: bad regexp in file match\nEdit: can't nest Y command\nEdit: can't nest X command\n", log.doc.body.items);
+    try t.expectEqualStrings("first\n", one.doc.body.items);
+    try t.expectEqualStrings("second\n", two.doc.body.items);
+    try v.editCommand(one, "Y /one/ ,s/s/S/");
+    try t.expectEqualStrings("Second\n", two.doc.body.items);
+}
+
 test "Acme Edit conditional and loop commands use implicit print and file status" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
