@@ -290,6 +290,66 @@ test "rune string offsets, bounded copies, concatenation and padding" {
     try t.expectEqualSlices(u32, &.{ 'λ', 'a', 'λ', 0, 0 }, try runestrncpy(&buf, s, 5));
 }
 
+/// A formatting destination which accepts UTF-8 through Io.Writer and
+/// stores explicit runes directly, including non-Unicode values.
+pub const RuneWriter = struct {
+    pub fn deinit(self: *RuneWriter) void {
+        if (self.allocator) |a| self.list.deinit(a);
+        self.* = undefined;
+    }
+
+    out: Io.Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+    list: std.ArrayList(u32),
+    discard: bool = false,
+    committed: usize = 0,
+    allocator: ?std.mem.Allocator = null,
+
+    pub fn fromWriter(out: *Io.Writer) ?*RuneWriter {
+        return if (out.vtable.drain == drain) @fieldParentPtr("out", out) else null;
+    }
+
+    fn append(self: *RuneWriter, value: u32) Io.Writer.Error!void {
+        if (self.allocator) |a| {
+            self.list.append(a, value) catch return error.WriteFailed;
+        } else {
+            if (self.remaining() == 0) {
+                // __fmtnullflush resets nfmt and returns zero. __fmtflush
+                // then sets stop to the rewound cursor and stops formatting.
+                if (self.discard) self.list = .empty;
+                return error.WriteFailed;
+            }
+            self.list.appendAssumeCapacity(value);
+        }
+    }
+
+    pub fn remaining(self: *const RuneWriter) usize {
+        return if (self.allocator == null) self.list.capacity - self.list.items.len else std.math.maxInt(usize);
+    }
+
+    fn drain(out: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const self: *RuneWriter = @fieldParentPtr("out", out);
+        var n: usize = 0;
+        for (data, 0..) |bytes, i| {
+            if (bytes.len == 0) continue;
+            for (0..if (i + 1 == data.len) splat else 1) |_| {
+                var input = bytes;
+                while (decode(input)) |r| {
+                    try self.append(r.value);
+                    input = input[r.width..];
+                }
+                n += bytes.len;
+            }
+        }
+        return n;
+    }
+};
+
+pub fn fmtrune(out: *Io.Writer, rune: u32) !void {
+    if (RuneWriter.fromWriter(out)) |rw| return rw.append(rune);
+    var buf: [UTFmax]u8 = undefined;
+    try out.writeAll(buf[0..runetochar(&buf, rune)]);
+}
+
 /// The field width and precision in Plan 9 %s and %S conversions count
 /// runes. Padding uses the original count even when an incomplete final
 /// sequence cannot be printed.
@@ -314,11 +374,7 @@ pub const StringFormat = struct {
         const runes = value orelse return f.fmtstrcpy(out, null);
         const s = std.mem.sliceTo(runes[0..@min(runes.len, f.precision orelse runes.len)], 0);
         if (!f.left) try out.splatByteAll(' ', f.width -| s.len);
-        for (s) |r| {
-            var buf: [UTFmax]u8 = undefined;
-            const n = runetochar(&buf, r);
-            try out.writeAll(buf[0..n]);
-        }
+        for (s) |r| try fmtrune(out, r);
         if (f.left) try out.splatByteAll(' ', f.width -| s.len);
     }
 };

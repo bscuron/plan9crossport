@@ -94,9 +94,21 @@ pub const Spec = struct {
     sign: ?u8 = null,
     long: u2 = 0,
     short: u2 = 0,
+    doquote: ?quote.Predicate = null,
+
+    fn quoteFormat(s: Spec, out: *Writer) quote.Format {
+        const runes = RuneWriter.fromWriter(out);
+        const capacity = if (runes) |rw|
+            if (rw.discard) std.math.maxInt(usize) else rw.remaining()
+        else if (out.vtable.drain == boundedDrain)
+            out.buffer.len - out.end
+        else
+            std.math.maxInt(usize);
+        return .{ .extra = s.doquote, .field = s.field, .sharp = s.sharp, .runes = runes != null, .capacity = capacity };
+    }
 
     fn parse(comptime T: type, fmt: *[]const T, args: *[]const Arg, reg: ?*const Registry) !Spec {
-        var spec: Spec = .{};
+        var spec: Spec = .{ .doquote = if (reg) |r| r.doquote else null };
         var width = false;
         while (fmt.len > 0) {
             if (fmt.*[0] >= 128) {
@@ -310,6 +322,12 @@ pub const Registry = struct {
         reg.len += 1;
     }
 
+    /// Restore the quote handlers after local overrides.
+    pub fn quotefmtinstall(reg: *Registry) !void {
+        try reg.fmtinstall('q', quotestrfmt);
+        try reg.fmtinstall('Q', quoterunestrfmt);
+    }
+
     fn find(reg: *const Registry, rune: u21) ?Entry {
         var i = reg.len;
         while (i != 0) {
@@ -381,6 +399,20 @@ fn outputCount(out: *Writer) usize {
     return out.end;
 }
 
+pub const quotefmtinstall = Registry.quotefmtinstall;
+
+pub fn quotestrfmt(out: *Writer, s: Spec, args: *[]const Arg) !void {
+    const a = try next(args);
+    if (a != .str) return error.InvalidArgument;
+    try s.quoteFormat(out).quotestrfmt(out, a.str);
+}
+
+pub fn quoterunestrfmt(out: *Writer, s: Spec, args: *[]const Arg) !void {
+    const a = try next(args);
+    if (a != .runes) return error.InvalidArgument;
+    try s.quoteFormat(out).quoterunestrfmt(out, a.runes);
+}
+
 /// Install with Registry.fmtinstall for H (hex), < (base32) or [ (base64).
 pub fn encodefmt(out: *Writer, s: Spec, args: *[]const Arg) !void {
     const a = try next(args);
@@ -437,13 +469,6 @@ fn renderTyped(comptime T: type, dest: *Writer, format: []const T, values: []con
                 continue;
             }
         }
-        const q = quote.Format{
-            .extra = if (reg) |registry| registry.doquote else null,
-            .field = s.field,
-            .sharp = s.sharp,
-            .runes = runes != null,
-            .capacity = if (runes) |rw| rw.remaining() else if (out.vtable.drain == boundedDrain) out.buffer.len - out.end else std.math.maxInt(usize),
-        };
         switch (s.verb) {
             'd', 'x', 'X', 'b', 'o', 'p' => try s.integer(out, try next(&args), locale),
             'r' => {
@@ -471,15 +496,17 @@ fn renderTyped(comptime T: type, dest: *Writer, format: []const T, values: []con
                 var buf: [160]u8 = undefined;
                 try s.field.fmtstrcpy(out, ninep.dirfmt(&buf, a.dir.*));
             },
-            's', 'q' => {
+            'q' => try quotestrfmt(out, s, &args),
+            'Q' => try quoterunestrfmt(out, s, &args),
+            's' => {
                 const a = try next(&args);
                 if (a != .str) return error.InvalidArgument;
-                if (s.verb == 'q') try q.quotestrfmt(out, a.str) else try s.field.fmtstrcpy(out, a.str);
+                try s.field.fmtstrcpy(out, a.str);
             },
-            'S', 'Q' => {
+            'S' => {
                 const a = try next(&args);
                 if (a != .runes) return error.InvalidArgument;
-                if (s.verb == 'Q') try q.quoterunestrfmt(out, a.runes) else try s.field.fmtrunestrcpy(out, a.runes);
+                try s.field.fmtrunestrcpy(out, a.runes);
             },
             'c', 'C', '%' => {
                 const value: u32 = if (s.verb == '%') '%' else @truncate(try (try next(&args)).bits());
@@ -617,59 +644,10 @@ test "bounded and allocated formats include 9P modes and tags" {
     try t.expectEqual(null, try seprint(buf[0..0], "", &.{}));
 }
 
-/// The format is UTF-8 in both families of lib9 printers. Rune destinations
-/// count output slots and quote padding in runes, including embedded NULs.
-pub const RuneWriter = struct {
-    pub fn deinit(self: *RuneWriter) void {
-        if (self.allocator) |a| self.list.deinit(a);
-        self.* = undefined;
-    }
-
-    out: Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
-    list: std.ArrayList(u32),
-    discard: bool = false,
-    committed: usize = 0,
-    allocator: ?std.mem.Allocator = null,
-
-    fn fromWriter(out: *Writer) ?*RuneWriter {
-        return if (out.vtable.drain == drain) @fieldParentPtr("out", out) else null;
-    }
-
-    fn append(self: *RuneWriter, value: u32) Writer.Error!void {
-        if (self.allocator) |a| {
-            self.list.append(a, value) catch return error.WriteFailed;
-        } else {
-            if (self.remaining() == 0) {
-                // __fmtnullflush resets nfmt and returns zero. __fmtflush
-                // then sets stop to the rewound cursor and stops formatting.
-                if (self.discard) self.list = .empty;
-                return error.WriteFailed;
-            }
-            self.list.appendAssumeCapacity(value);
-        }
-    }
-
-    fn remaining(self: *const RuneWriter) usize {
-        return if (self.allocator == null) self.list.capacity - self.list.items.len else std.math.maxInt(usize);
-    }
-
-    fn drain(out: *Writer, data: []const Str, splat: usize) Writer.Error!usize {
-        const self: *RuneWriter = @fieldParentPtr("out", out);
-        var n: usize = 0;
-        for (data, 0..) |bytes, i| {
-            if (bytes.len == 0) continue;
-            for (0..if (i + 1 == data.len) splat else 1) |_| {
-                var input = bytes;
-                while (utf.decode(input)) |r| {
-                    try self.append(r.value);
-                    input = input[r.width..];
-                }
-                n += bytes.len;
-            }
-        }
-        return n;
-    }
-};
+pub const RuneWriter = utf.RuneWriter;
+pub const fmtrune = utf.fmtrune;
+pub const fmtstrcpy = utf.StringFormat.fmtstrcpy;
+pub const fmtrunestrcpy = utf.StringFormat.fmtrunestrcpy;
 
 /// lib9 uses a static 32-rune scratch buffer. Caller storage keeps
 /// simultaneous null formatters independent.
@@ -678,12 +656,6 @@ pub fn fmtnullinit(storage: *[32]u32) RuneWriter {
 }
 
 pub const fmtvprint = fmtprint;
-
-pub fn fmtrune(out: *Writer, rune: u32) !void {
-    if (RuneWriter.fromWriter(out)) |rw| return rw.append(rune);
-    var buf: [utf.UTFmax]u8 = undefined;
-    try out.writeAll(buf[0..utf.runetochar(&buf, rune)]);
-}
 
 /// fmtstrflush rewinds the string but keeps Fmt.nfmt for later %n.
 pub const StringFormat = struct {
@@ -969,4 +941,38 @@ test "registered rune verbs and dynamic fields share byte and rune dispatch" {
     try t.expectEqual(6, try reg.dofmt(&out, "%*.2λ", &args));
     try t.expectEqual(6, try reg.dorfmt(&out, &.{ '%', '*', '.', '2', 'λ' }, &args));
     try t.expectEqualStrings("  αβ  αβ", out.buffered());
+}
+
+test "quoted conversion registration restores both verbs and passes the registry predicate" {
+    const t = std.testing;
+    var reg: Registry = .{ .doquote = quote.needsrcquote };
+    var buf: [48]u8 = undefined;
+    try reg.fmtinstall('q', null);
+    try reg.fmtinstall('Q', null);
+    try t.expectEqualStrings("%q%%Q%", buf[0..try reg.printBounded(&buf, "%q%Q", &.{})]);
+    try quotefmtinstall(&reg);
+    try reg.fmtinstall('Ω', quotestrfmt);
+    try reg.fmtinstall('Σ', quoterunestrfmt);
+    const args = [_]Arg{ .{ .str = "a*" }, .{ .runes = &.{ 'b', '[' } } };
+    // The quoted %Q path copies the first byte of each source rune.
+    const expected = if (builtin.cpu.arch.endian() == .little) "'a*':'b['" else "'a*':'\x00\x00'";
+    for ([_]Str{ "%q:%Q", "%Ω:%Σ" }) |pattern| {
+        const n = try reg.printBounded(&buf, pattern, &args);
+        try t.expectEqualStrings(expected, buf[0..n]);
+        var runes: [16]u32 = undefined;
+        const nr = try reg.printRunes(&runes, pattern, &args);
+        try t.expectEqual(expected.len, nr);
+        for (expected, runes[0..nr]) |byte, rune| try t.expectEqual(byte, rune);
+    }
+    try t.expectError(error.InvalidArgument, reg.printBounded(&buf, "%Q", args[0..1]));
+    try t.expectError(error.InvalidArgument, reg.printBounded(&buf, "%q", args[1..]));
+}
+
+test "formatter string copy helpers preserve raw runes in rune outputs" {
+    const t = std.testing;
+    var rw = try runefmtstrinit(t.allocator);
+    defer rw.deinit();
+    try fmtstrcpy(.{ .precision = 1 }, &rw.out, "λx");
+    try fmtrunestrcpy(.{ .width = 4, .precision = 2, .left = true }, &rw.out, &.{ 0xffffffff, 0x110000, 'x' });
+    try t.expectEqualSlices(u32, &.{ 'λ', 0xffffffff, 0x110000, ' ', ' ' }, try runefmtstrflush(&rw));
 }

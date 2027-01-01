@@ -1120,3 +1120,58 @@ test "lib9 bounded printers retain the prefix of incomplete formats" {
         try t.expectError(error.InvalidFormat, p9.format.smprint(t.allocator, pattern, &.{}));
     }
 }
+
+test "lib9 S and Q preserve raw values in rune destinations and encode byte destinations" {
+    quotefmtinstall();
+    const values = [_][:0]const u32{
+        &.{ 'a', 0xd800, 0x110000, 0xffffffff, 'b' },
+        &.{ 'λ', ' ', 0x1234, 0x110000 },
+        &.{ '猫', 0x127, 0x1f408 },
+        &.{ '\'', 'b', 0x124 },
+    };
+    for (values) |value| {
+        for ([_][:0]const u8{ "%S", "%Q", "%#Q", "%-8.4Q!", "%8.3S", "%8.3Q", "λ%.0Q" }) |pattern| {
+            const args = [_]p9.format.Arg{.{ .runes = value }};
+            for (1..32) |limit| {
+                errdefer std.debug.print("pattern {s} input {any} limit {d}\n", .{ pattern, value, limit });
+                var bytes: [32]u8 = @splat(0xcc);
+                var zbytes = bytes;
+                const n: usize = @intCast(snprint(&bytes, @intCast(limit), pattern, value.ptr));
+                try t.expectEqual(n, try p9.format.snprint(zbytes[0..limit], pattern, &args));
+                try t.expectEqualSlices(u8, &bytes, &zbytes);
+                var runes: [32]u32 = @splat(0xcc);
+                var zrunes = runes;
+                const nr: usize = @intCast(runesnprint(&runes, @intCast(limit), pattern, value.ptr));
+                try t.expectEqual(nr, try p9.format.runesnprint(zrunes[0..limit], pattern, &args));
+                try t.expectEqualSlices(u32, &runes, &zrunes);
+            }
+        }
+    }
+}
+
+extern fn quotestrfmt(*anyopaque) c_int;
+extern fn quoterunestrfmt(*anyopaque) c_int;
+
+test "lib9 quote converters installed under alternate rune verbs" {
+    var reg = p9.format.Registry{};
+    try t.expectEqual(0, fmtinstall('Ω', quotestrfmt));
+    try t.expectEqual(0, fmtinstall('Σ', quoterunestrfmt));
+    try reg.fmtinstall('Ω', p9.format.quotestrfmt);
+    try reg.fmtinstall('Σ', p9.format.quoterunestrfmt);
+    const text = "α'b";
+    const values: [:0]const u32 = &.{ 'λ', ' ', '界' };
+    const pattern = "%8Ω:%-7.3Σ";
+    const args = [_]p9.format.Arg{ .{ .str = text }, .{ .runes = values } };
+    for (1..24) |limit| {
+        var a: [24]u8 = @splat(0xcc);
+        var b = a;
+        const n: usize = @intCast(snprint(&a, @intCast(limit), pattern, text.ptr, values.ptr));
+        try t.expectEqual(n, try reg.printBounded(b[0..limit], pattern, &args));
+        try t.expectEqualSlices(u8, &a, &b);
+        var c: [24]u32 = @splat(0xcc);
+        var d = c;
+        const nr: usize = @intCast(runesnprint(&c, @intCast(limit), pattern, text.ptr, values.ptr));
+        try t.expectEqual(nr, try reg.printRunes(d[0..limit], pattern, &args));
+        try t.expectEqualSlices(u32, &c, &d);
+    }
+}
