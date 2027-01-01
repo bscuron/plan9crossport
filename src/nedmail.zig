@@ -44,13 +44,7 @@ fn readRemote(io: Io, a: Alloc, env: *const Env, user: Str, service: Str, name: 
     }
     return messages.items;
 }
-fn number(s: *Str, cur: usize, last: usize) !?usize {
-    if (s.len == 0) return null;
-    const ch = s.*[0];
-    if (ch == '$' or ch == '.') {
-        s.* = s.*[1..];
-        return if (ch == '$') last else cur;
-    }
+fn number(s: *Str) !?usize {
     var i: usize = 0;
     while (i < s.len and std.ascii.isDigit(s.*[i])) i += 1;
     if (i == 0) return null;
@@ -296,7 +290,11 @@ fn summary(a: Alloc, out: *Io.Writer, label: Str, m: *const Message, stored: boo
     const from = if (addresses.len == 0) fallback else addresses;
     if (from.len == 0) return out.print("{s:<3}    {s} {d:>6}  {s}", .{ label, m.mime, m.raw.len - m.unixheader.len, m.filename });
     const date = if (m.unixheader.len == 0) m.field("date") else std.mem.trim(u8, words.rest(), " \t\r\n");
-    try out.print("{s:<3} {c} {c} {d:>6}  {s} {s} {s}", .{ label, if (m.parts.items.len > 0) @as(u8, 'H') else ' ', if (stored) @as(u8, 's') else ' ', m.raw.len - m.unixheader.len, date, from, m.field("subject") });
+    // The same elided subject appears in h and in summary searches.
+    const subject = std.mem.trimStart(u8, m.field("subject"), " ");
+    var end = @min(subject.len, 50);
+    while (end != 0 and end < subject.len and subject[end] & 0xc0 == 0x80) end -= 1;
+    try out.print("{s:<3} {c} {c} {d:>6}  {s} {s} {s}", .{ label, if (m.parts.items.len > 0) @as(u8, 'H') else ' ', if (stored) @as(u8, 's') else ' ', m.raw.len - m.unixheader.len, date, from, subject[0..end] });
 }
 fn displayable(m: *const Message) bool {
     return std.mem.startsWith(u8, m.mime, "text/") or eq(m.mime, "text") or eq(m.mime, "message/delivery-status");
@@ -394,7 +392,18 @@ const Reader = struct {
         delimiter: u8,
         fn matches(search: *const Search, r: *Reader, loc: *const Location) !bool {
             const m = &loc.items[loc.id - 1];
-            if (search.delimiter == '%') return try search.re.find(m.raw[m.unixheader.len..], 0) != null;
+            if (search.delimiter == '%') {
+                // rawsearch runs regexec independently on NUL-terminated
+                // 4096-byte reads, seeking back 128 bytes after full reads.
+                var raw = m.raw[m.unixheader.len..];
+                while (raw.len != 0) {
+                    const block = raw[0..@min(raw.len, 4096)];
+                    if (try search.re.find(std.mem.sliceTo(block, 0), 0) != null) return true;
+                    if (block.len < 4096) break;
+                    raw = raw[4096 - 128 ..];
+                }
+                return false;
+            }
             var line = Io.Writer.Allocating.init(r.a);
             defer line.deinit();
             const label = try loc.label(r.a);
@@ -422,8 +431,11 @@ const Reader = struct {
     fn address(r: *Reader, s: *Str, loc: *Location, default: usize) !void {
         const last = loc.items.len;
         var id = loc.id;
-        var first = true;
         while (true) {
+            // parseaddr consumes a sign before deciding which kind of
+            // address follows. Only counts and bare signs move by siblings.
+            const sign: ?u8 = if (s.len != 0 and (s.*[0] == '+' or s.*[0] == '-')) s.*[0] else null;
+            if (sign != null) s.* = s.*[1..];
             if (s.len != 0 and std.mem.findScalar(u8, "/%?", s.*[0]) != null) {
                 var search = try r.compile(s);
                 defer search.re.deinit();
@@ -438,23 +450,23 @@ const Reader = struct {
                     loc.id = id;
                     if (try search.matches(r, loc)) break;
                 }
-            } else if (s.len != 0 and (s.*[0] == '+' or s.*[0] == '-')) {
-                const forward = s.*[0] == '+';
+            } else if (s.len != 0 and s.*[0] == ',') {
+                id = @min(1, last);
+            } else if (s.len != 0 and (s.*[0] == '$' or s.*[0] == '.')) {
+                if (s.*[0] == '$') id = last;
                 s.* = s.*[1..];
-                const n = if (s.len > 0 and std.ascii.isDigit(s.*[0])) (try number(s, id, last)).? else 1;
-                if (forward) {
+            } else if (sign) |direction| {
+                const n = try number(s) orelse 1;
+                if (direction == '+') {
                     if (n > last - id) return error.Address;
                     id += n;
                 } else {
                     if (n != 0 and n >= id) return error.Address;
                     id -= n;
                 }
-            } else if (first) {
-                const numeric = s.len != 0 and std.ascii.isDigit(s.*[0]);
-                id = try number(s, id, last) orelse default;
-                if (numeric) id = try loc.positionOf(id);
-            } else break;
-            first = false;
+            } else {
+                id = if (try number(s)) |n| try loc.positionOf(n) else default;
+            }
             if (id > last) return error.Address;
             if (s.len == 0 or std.mem.findScalar(u8, "+-/%", s.*[0]) == null) break;
         }
@@ -531,7 +543,7 @@ const Reader = struct {
         if (!global and s.len != 0 and s[0] == ',') {
             if (from == 0) from = 1;
             s = s[1..];
-            const finish = if (s.len == 0 or std.mem.findScalar(u8, "0123456789.$+-/%?", s[0]) == null) last else blk: {
+            const finish = if (s.len == 0 or std.mem.findScalar(u8, "0123456789.$+-/%?,", s[0]) == null) last else blk: {
                 const endpoint = try r.select(&s);
                 if (!std.mem.eql(usize, loc.parents[0..loc.depth], endpoint.parents[0..endpoint.depth])) return error.NullRange;
                 break :blk endpoint.id;
@@ -759,6 +771,43 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
     var stdin = Io.File.stdin().readerStreaming(io, &buf);
     try reader.interact(gpa, &stdin.interface);
     return 0;
+}
+
+test "nedmail raw search matches overlapping reads and terminates at NUL" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var raw: [4208]u8 = undefined;
+    @memset(&raw, 'a');
+    @memcpy(raw[0..26], "Subject: type text/plain\n\n");
+    @memcpy(raw[3500..3505], "begin");
+    @memcpy(raw[3968..3972], "left");
+    @memcpy(raw[4091..4105], "rightmatchend\n");
+    @memcpy(raw[4200..], "\x00hidden\n");
+    const messages = try mailbox.mbox(a, &raw);
+    var out = Io.Writer.Allocating.init(a);
+    var reader = Reader{ .io = t.io, .messages = messages, .cur = .{ .items = messages }, .out = &out.writer, .a = a };
+    for ([_]Str{ "g%begin.*end%=", "g%left.*end%=", "g%rightmatch%=", "g%^left%=", "g%right$%=", "g%hidden%=" }) |cmd|
+        try t.expect(try reader.command(cmd));
+    try t.expectEqualStrings("0\n1\n1\n1\n1\n0\n", out.written());
+}
+
+test "nedmail signed searches and range endpoints follow parseaddr" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const messages = try mailbox.mbox(a, "From f\nSubject: 12345678901234567890123456789012345678901234567890hidden\n\none\n" ++
+        "From f\nSubject: second\n\ntwo\nFrom f\nSubject: third\n\nthree\n");
+    var out = Io.Writer.Allocating.init(a);
+    var reader = Reader{ .io = t.io, .messages = messages, .cur = .{ .items = messages }, .out = &out.writer, .a = a };
+    for ([_]Str{ "+%one%=", "-/^1/=", "+$=", "+.=", "1++=", "1,+2=", "1-/^2/=", "1+%two%=", "1+$=", "3-?^2?=", "g/hidden/=", "g%hidden%=" }) |cmd|
+        try t.expect(try reader.command(cmd));
+    try t.expectEqualStrings("1\n1\n3\n0\n3\n1\n2\n2\n2\n3\n2\n0\n1\n", out.written());
+    try t.expectError(error.NullRange, reader.command("2,,="));
+    try t.expectError(error.NullRange, reader.command("2,+="));
+    try t.expectError(error.Search, reader.command("+?^1?="));
 }
 
 test "nedmail browsing starts ten headers at each range or global match" {
