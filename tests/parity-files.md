@@ -432,3 +432,17 @@ cannot restore the exclamation mark.
 Reopen `wrsel` and send `🦊λ` one byte at a time with an empty write
 after the second byte. Each rune appears only after its final byte.
 Clunk selects both runes, and one Undo restores the original file.
+
+### Undo groups while wrsel is open
+
+On each fresh copy of `Undo\nRedo\nabc`, select `b`, open `wrsel`,
+write `X`, perform the action below, then write `Y` and `Z` separately.
+Clunk `wrsel` and append `!` through `body`. The first Undo removes
+just `!` in all four cases. Further Undo commands give these last lines.
+
+| Action after X | Second Undo | Third Undo | Fourth Undo |
+| --- | --- | --- | --- |
+| Send `clean` to ctl | aXYZc | aXYZc | aXYZc |
+| Send `mark` to ctl | aXc | abc | abc |
+| Send `nomark` to ctl | abc | abc | abc |
+| Open and clunk data | aXYc | aXc | abc |
