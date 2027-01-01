@@ -1312,9 +1312,23 @@ void fontdpi(void) {
     Font *f=openfont(display,FACE);
     if(!f || f->height!=15 || stringwidth(f,"AA")!=18)sysfatal("low dpi: %r");
     Image *low=f->cacheimage;
+    agefont(f);
+    agefont(f);
+    int lowage=f->age;
+    Cachesubf *lowsubs=f->subf;
     loadhidpi(f);
     if(f->height!=30 || stringwidth(f,"AA")!=36)sysfatal("high dpi: %r");
     Image *high=f->cacheimage;
+    int highage=f->age;
+    Cachesubf *highsubs=f->subf;
+    swapfont(f,&f->hidpi,&f->lodpi);
+    if(f->lodpi!=f || f->height!=15 || f->age!=lowage || f->subf!=lowsubs ||
+       f->cacheimage!=low || display->lastfont!=f || stringwidth(f,"AA")!=18)
+        sysfatal("swap to low DPI: %r");
+    swapfont(f,&f->lodpi,&f->hidpi);
+    if(f->hidpi!=f || f->height!=30 || f->age!=highage || f->subf!=highsubs ||
+       f->cacheimage!=high || display->lastfont!=f || stringwidth(f,"AA")!=36)
+        sysfatal("swap to high DPI: %r");
     display->dpi=199;
     char descriptor[]="30 26\n65 65 65 latin1.9\n66 66 66 *default*\n";
     char builtname[]="2*src/font/lucm/memory.font";

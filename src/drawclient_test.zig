@@ -624,11 +624,32 @@ fn checkFontDpi(d: *Display) !void {
     try t.expectEqual(30, scaled.font.height);
     try t.expectEqual(scaled_id, scaled.cache.?.image.id);
 
+    try t.expectError(error.BadFont, scaled.swapFont());
+    try t.expectError(error.BadFont, f.swapFont());
     const low_id = f.cache.?.image.id;
+    f.ageFont();
+    f.ageFont();
+    const low_age = f.age;
+    const low_subs = f.font.subfonts.ptr;
+    const registration = d.fonts.first;
     f.loadHiDpi();
     try t.expectEqual(draw.Pt(36, 30), try f.measure(text, 2));
     const high_id = f.cache.?.image.id;
     try t.expect(high_id != low_id);
+    const high_age = f.age;
+    const high_subs = f.font.subfonts.ptr;
+    try f.swapFont();
+    try t.expectEqual(low_id, f.cache.?.image.id);
+    try t.expectEqual(low_age, f.age);
+    try t.expectEqual(low_subs, f.font.subfonts.ptr);
+    try t.expectEqual(registration, d.fonts.first);
+    try t.expectEqual(draw.Pt(18, 15), try f.measure(text, 2));
+    try f.swapFont();
+    try t.expectEqual(high_id, f.cache.?.image.id);
+    try t.expectEqual(high_age, f.age);
+    try t.expectEqual(high_subs, f.font.subfonts.ptr);
+    try t.expectEqual(registration, d.fonts.first);
+    try t.expectEqual(draw.Pt(36, 30), try f.measure(text, 2));
 
     d.dpi = 199;
     const tail = d.fonts.last;
@@ -640,6 +661,7 @@ fn checkFontDpi(d: *Display) !void {
     @memset(&descriptor, '!');
     @memset(&name, '!');
     try t.expect(d.fonts.last == tail);
+    try t.expectError(error.BadFont, built.swapFont());
     try t.expectEqual(26, built.font.ascent);
     try t.expectEqual(draw.Pt(36, 30), try built.measure(.{ .utf8 = "AB" }, 2));
     const built_id = built.cache.?.image.id;

@@ -1210,7 +1210,7 @@ const FontPair = struct {
             other.* = .{ .display = d, .font = &pair.high, .pair = pair };
             pair.other = other;
         }
-        std.mem.swap(TextFont, &pair.active, pair.other.?);
+        pair.active.swapFont() catch unreachable;
     }
 
     fn destroy(pair: *FontPair, closing: bool) void {
@@ -1291,6 +1291,15 @@ pub const TextFont = struct {
     /// fonts have no alternate specification.
     pub fn loadHiDpi(f: *TextFont) void {
         if (f.pair) |pair| pair.select(true);
+    }
+
+    /// Exchange two already-loaded DPI faces in place. The public handle
+    /// stays registered with the display while the cache follows its face.
+    pub fn swapFont(f: *TextFont) error{BadFont}!void {
+        const pair = f.pair orelse return error.BadFont;
+        if (f != &pair.active) return error.BadFont;
+        const other = pair.other orelse return error.BadFont;
+        std.mem.swap(TextFont, f, other);
     }
 
     fn releaseCache(f: *TextFont, closing: bool) void {
