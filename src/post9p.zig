@@ -15,8 +15,8 @@ pub const Service = struct {
         s.listener.deinit(io);
         defer s.allocator.free(s.path);
         const cwd = Io.Dir.cwd();
-        const info = cwd.statFile(io, s.path, .{ .follow_symlinks = false }) catch return;
-        if (info.inode == s.inode) cwd.deleteFile(io, s.path) catch {};
+        const inode = socketInode(io, s.path) catch return;
+        if (inode == s.inode) cwd.deleteFile(io, s.path) catch {};
     }
 
     /// Each session owns its stream for the duration of the callback. The
@@ -106,8 +106,7 @@ const WindowsSocket = struct {
     const win = std.os.windows;
     const net = win.ws2_32;
     const Address = net.sockaddr.un;
-    const TagInfo = extern struct { attributes: u32, tag: win.IO_REPARSE_TAG };
-    extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?win.HANDLE) callconv(.winapi) win.HANDLE;
+    const TagInfo = extern struct { attributes: win.FILE.ATTRIBUTE, tag: win.IO_REPARSE_TAG };
     extern "kernel32" fn GetFileInformationByHandleEx(win.HANDLE, u32, *TagInfo, u32) callconv(.winapi) i32;
     extern "ws2_32" fn WSAStartup(u16, *anyopaque) callconv(.winapi) i32;
     extern "ws2_32" fn WSACleanup() callconv(.winapi) i32;
@@ -116,17 +115,10 @@ const WindowsSocket = struct {
     extern "ws2_32" fn closesocket(usize) callconv(.winapi) i32;
     extern "ws2_32" fn connect(usize, *const Address, i32) callconv(.winapi) i32;
 
-    fn isSocket(path: Str) bool {
-        var wide: [win.PATH_MAX_WIDE + 1]u16 = undefined;
-        const n = win.wtf8ToWtf16Le(wide[0..win.PATH_MAX_WIDE], path) catch return false;
-        wide[n] = 0;
-        // OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT
-        const file = CreateFileW(wide[0..n :0].ptr, 0, 7, null, 3, 0x00200000, null);
-        if (file == win.INVALID_HANDLE_VALUE) return false;
-        defer win.CloseHandle(file);
+    fn isSocket(file: win.HANDLE) bool {
         var info: TagInfo = undefined;
         return GetFileInformationByHandleEx(file, 9, &info, @sizeOf(TagInfo)) != 0 and
-            std.meta.eql(info.tag, win.IO_REPARSE_TAG.AF_UNIX);
+            info.attributes.REPARSE_POINT and std.meta.eql(info.tag, win.IO_REPARSE_TAG.AF_UNIX);
     }
 
     // Use Winsock here because Zig's Windows UnixAddress.connect does
@@ -145,12 +137,27 @@ const WindowsSocket = struct {
     }
 };
 
+/// Inspect the socket itself. Following a Windows AF_UNIX reparse point
+/// as an ordinary file can fail with IO_REPARSE_TAG_NOT_HANDLED. Check
+/// its tag and inode on the same handle so unrelated files are rejected.
+pub fn socketInode(io: Io, path: Str) !Io.File.INode {
+    const cwd = Io.Dir.cwd();
+    if (@import("builtin").os.tag == .windows) {
+        const file = try cwd.openFile(io, path, .{ .follow_symlinks = false });
+        defer file.close(io);
+        if (!WindowsSocket.isSocket(file.handle)) return error.NotSocket;
+        return (try file.stat(io)).inode;
+    }
+    const stat = try cwd.statFile(io, path, .{ .follow_symlinks = false });
+    if (stat.kind != .unix_domain_socket) return error.NotSocket;
+    return stat.inode;
+}
+
 fn listenOwned(io: Io, a: Allocator, path: Str) !Service {
     errdefer a.free(path);
     var listener = try listenUnix(io, path, .{});
     errdefer listener.deinit(io);
-    const stat = try Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
-    return .{ .listener = listener, .path = path, .allocator = a, .inode = stat.inode };
+    return .{ .listener = listener, .path = path, .allocator = a, .inode = try socketInode(io, path) };
 }
 
 /// Bind a Unix socket, recovering stale paths without taking ownership of
@@ -163,11 +170,10 @@ pub fn listenUnix(io: Io, path: Str, options: Io.net.UnixAddress.ListenOptions) 
         // Match lib9/announce.c for stale Unix sockets. Never follow a
         // symlink, replace a regular file or assume a busy listener is dead.
         const cwd = Io.Dir.cwd();
-        const before = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch return err;
-        const windows = @import("builtin").os.tag == .windows;
-        if (windows) {
-            if (!WindowsSocket.isSocket(path) or !WindowsSocket.refused(path)) return err;
-        } else if (before.kind != .unix_domain_socket) return err else if (address.connect(io)) |stream| {
+        const before = socketInode(io, path) catch return err;
+        if (@import("builtin").os.tag == .windows) {
+            if (!WindowsSocket.refused(path)) return err;
+        } else if (address.connect(io)) |stream| {
             stream.close(io);
             return err;
         } else |why| switch (why) {
@@ -175,9 +181,8 @@ pub fn listenUnix(io: Io, path: Str, options: Io.net.UnixAddress.ListenOptions) 
             error.Canceled => return error.Canceled,
             else => return err,
         }
-        const now = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch return err;
-        if (now.inode != before.inode or now.kind != before.kind) return err;
-        if (windows and !WindowsSocket.isSocket(path)) return err;
+        const current = socketInode(io, path) catch return err;
+        if (current != before) return err;
         try cwd.deleteFile(io, path);
         break :retry try address.listen(io, options);
     };
@@ -231,7 +236,7 @@ test "namespace service accepts simultaneous clients and unposts on cancellation
         var in = active.reader(io, &buf);
         try t.expectEqual('x', try in.interface.takeByte());
     }
-    try t.expectError(error.FileNotFound, tmp.dir.statFile(io, "echo", .{}));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(io, "echo", .{ .follow_symlinks = false }));
 }
 
 test "TCP listeners accept an explicit loopback address" {
@@ -250,11 +255,17 @@ test "repost a refused Unix socket without replacing other files" {
     const path = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "acme" });
     defer t.allocator.free(path);
     const address = try Io.net.UnixAddress.init(path);
-    var old = try address.listen(t.io, .{});
-    old.deinit(t.io);
+    const inode = blk: {
+        var old = try address.listen(t.io, .{});
+        defer old.deinit(t.io);
+        break :blk try socketInode(t.io, path);
+    };
+    try t.expectEqual(inode, try socketInode(t.io, path));
     var current = try listenPath(t.io, t.allocator, path);
     current.deinit(t.io);
+    try t.expectError(error.FileNotFound, socketInode(t.io, path));
     try tmp.dir.writeFile(t.io, .{ .sub_path = "acme", .data = "keep" });
+    try t.expectError(error.NotSocket, socketInode(t.io, path));
     try t.expectError(error.AddressInUse, listenPath(t.io, t.allocator, path));
     var buf: [8]u8 = undefined;
     try t.expectEqualStrings("keep", try tmp.dir.readFile(t.io, "acme", &buf));
