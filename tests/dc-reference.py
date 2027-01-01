@@ -103,3 +103,18 @@ for key in range(25):
 for script in macros:
     assert result(reference, script + b"\n") == result(candidate, script + b"\n"), script
 print(f"dc matched {len(macros)} register and macro scripts")
+
+# Z counts the signed complement bytes rather than the printed digits.
+# Zero counts still contain a units digit that another Z can inspect.
+operands = [str(n).replace("-", "_").encode() for n in
+            [0, -1, -9, -10, -11, -99, -100, -101, -899, -900, -901, -999,
+             -1000, -1001, -9999, -10000, -99999, 10**100, -(10**120 - 1)]]
+operands += [b"[]", b"[a]", b"[\x80\x80]", b"[a\xffx]", b"[\x00\xffx]",
+             b"[" + b"x" * 76 + b"]", "[é]".encode(), "[好吗]".encode()]
+script = b"zZpc []Z1+pc []X1+pc\n"
+script += b"".join(value + op for value in operands for op in
+                   (b"Zpc\n", b"ZZpc\n", b"XZpc\n"))
+script += b"".join(f"{scale}k 0vXpc 0.0vXpc 0.000vXpc 1.2 1.2-vXpc\n".encode()
+                   for scale in (0, 1, 3, 10, 99))
+assert result(reference, script) == result(candidate, script)
+print("dc matched repeated digit counts and zero root scales")
