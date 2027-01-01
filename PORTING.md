@@ -276,7 +276,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/cmd/wc.c` | 1 | Ported (per-file output, malformed names, empty operands, read errors, short and failed writes compared on OpenBSD, [native Linux, macOS and Windows tests](https://github.com/bscuron/plan9crossport/actions/runs/53055162950) passed) |
 | `src/cmd/xd.c` | 1 | Partial (numeric, character, rune, byte-swap and repeated-row output, format limits, filename diagnostics and read failures compared on OpenBSD) |
 | `src/cmd/yacc.c` | 1 | Partial (LALR generator and C runtime. Debug format, legacy syntax and diagnostic parity pending) |
-| `src/cmd/zerotrunc.c` | 1 | Partial |
+| `src/cmd/zerotrunc.c` | 1 | Partial (4 KiB read boundaries, ignored arguments, prompt pipe output, SIGPIPE disposition and silent read and write failures compared with plan9port on OpenBSD. Native Linux, macOS and Windows verification pending) |
 | `src/lib9` | 180 | Partial (fmtcharstod, high-precision decimal formatting, UTF rune I/O, classification, case mapping, bounded UTF copies, lengths, searches and rune string operations. tests/runetype.sh compares every code point and multibyte truncation with the pinned lib9) |
 | `src/lib9p` | 15 | Partial (framed request dispatch, directory read offsets and concurrent namespace socket posting, native mounts and full server API pending) |
 | `src/lib9pclient` | 20 | Partial (9P2000 connection, walk, open, read, write, stat and Unix openfd receipt. Console reads and writes share a fid with separate tags. General multiplexing and authenticated mounts pending) |

@@ -266,11 +266,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .read => return @import("lines.zig").read(io, args, out),
         .uniq => return @import("lines.zig").uniq(io, args, out),
         .tr => return @import("tr.zig").run(io, alloc, args, out),
-        .zerotrunc => {
-            var buf: [4096]u8 = undefined;
-            var input = Io.File.stdin().readerStreaming(io, &buf);
-            _ = try input.interface.streamDelimiterEnding(out, 0);
-        },
+        .zerotrunc => return @import("streams.zig").zerotrunc(io),
         .cmp, .comm => return @import("compare.zig").run(io, cmd, args, out),
         .look => return @import("look.zig").run(io, alloc, env.get("PLAN9"), args, out),
         .fortune => return @import("fortune.zig").run(io, alloc, env.get("PLAN9"), args, out),

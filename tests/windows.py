@@ -190,6 +190,9 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     run(nine, ["tr", "a", "A"], b"abc\n", output=b"Abc\n")
     (cwd / "dictionary").write_bytes(b"apple\nberry\ncherry\n")
     run(nine, ["look", "be", "dictionary"], output=b"berry\n")
+    before_zero = bytes(range(1, 256)) * 33
+    run(nine, ["zerotrunc", "-ignored"], before_zero + raw, output=before_zero)
+    run(prefix / "bin" / ("zerotrunc" + ext), [], b"abc\r\n\x1a", output=b"abc\r\n\x1a")
     run(nine, ["cat"], raw, output=raw)
     run(nine, ["cat", filename], output=raw)
     (cwd / "a").write_bytes(b"one two\n")
