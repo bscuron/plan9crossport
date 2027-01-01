@@ -490,7 +490,13 @@ pub fn hparseheaders(req: *HttpReq, in: *Hio, out: *Io.Writer, stamp: u32, domai
     var buf: [Hio.size]u8 = undefined;
     if (req.line.len >= buf.len) return error.HeaderTooLong;
     const raw = try hgethead(in, buf[req.line.len..], true);
-    var head = try legacy_headers.parse(a, buf[req.line.len..][0..raw.len], req.isHttp11());
+    var head = legacy_headers.parse(a, buf[req.line.len..][0..raw.len], req.isHttp11()) catch |err| switch (err) {
+        error.HeaderSyntax => {
+            try failureReply(out, stamp, .HSyntax, "", "Connection: close\r\n", std.mem.eql(u8, req.meth, "HEAD"));
+            return error.InvalidRequest;
+        },
+        else => return err,
+    };
     if (req.isHttp11()) {
         if (head.host == null) {
             try failureReply(out, stamp, .HBadReq, "", if (head.closeit) "Connection: close\r\n" else "", std.mem.eql(u8, req.meth, "HEAD"));
@@ -1179,4 +1185,71 @@ test "libhttpd HTTP 0.9 leaves next bytes untouched and HTTP 1.1 requires Host" 
     try t.expectError(error.InvalidRequest, hparseheaders(&req, &io, &out, 0, "default.test"));
     try t.expect(std.mem.startsWith(u8, out.buffered(), "HTTP/1.1 400 Bad Request\r\n"));
     try t.expect(std.mem.find(u8, out.buffered(), "Content-Length: 146\r\nConnection: close\r\n\r\n") != null);
+}
+
+test "libhttpd HTTP/1.0 Connection reparse follows the final recognized field token" {
+    const t = std.testing;
+    const cases = [_]struct { Str, Str, bool }{
+        .{ "Host: local\nConnection: Host, User-Agent\nUser-Agent: name", "local", false },
+        .{ "Host: local\nConnection: User-Agent, Host\nUser-Agent: name", "default.test", false },
+        .{ "Host: local\nConnection: Host, Host\nHost: later", "local", false },
+        .{ "Host: local\nConnection: Host, close", "default.test", true },
+        .{ "Host: local\nConnection: Connection, close", "local", false },
+        .{ "Host: local\nConnection: Host, User-Agent\nContent-Length: 22\nConnection: Content-Length", "default.test", false },
+        .{ "Host: local\nConnection: Host, User-Agent\nConnection: close", "local", true },
+        .{ "Host (comment): LOCAL\nConnection: Range\nRange: {not-a-range}", "local", false },
+    };
+    for (cases) |case| {
+        const raw = try std.mem.concat(t.allocator, u8, &.{ "GET / HTTP/1.0\nRange: bytes=0-2\n", case[0], "\n\n" });
+        defer t.allocator.free(raw);
+        var reader = Io.Reader.fixed(raw);
+        var io = Hio.reader(&reader);
+        var out = Io.Writer.fixed(&.{});
+        var req = try hparsereq(t.allocator, &io, &out, 0);
+        defer req.deinit();
+        const head = try hparseheaders(&req, &io, &out, 0, "default.test");
+        try t.expectEqualStrings(case[1], head.host.?);
+        try t.expectEqual(case[2], head.closeit);
+        try t.expect(head.client == null);
+        try t.expectEqual(0, head.contlen);
+        try t.expectEqual(@as(usize, if (std.mem.find(u8, case[0], "Connection: Range") == null) 1 else 0), head.range.len);
+    }
+}
+
+test "libhttpd invalid header tokens close the connection with a syntax diagnostic" {
+    const t = std.testing;
+    for ([_]Str{
+        "GET / HTTP/1.1\nHost: local\nRange: bytes={x}\n\n",
+        "HEAD / HTTP/1.1\nHost: local\nRange: bytes={x}\n\n",
+        "GET / HTTP/1.0\nRange: {not-a-range}\nConnection: Range\n\n",
+        "GET / HTTP/1.0\nX{a}: value\n\n",
+        "GET / HTTP/1.0\nRange: bytes=0-2\x01\n\n",
+        "GET / HTTP/1.0\nContent-Length: 25 {suffix}\n\n",
+    }) |raw| {
+        var reader = Io.Reader.fixed(raw);
+        var io = Hio.reader(&reader);
+        var buf: [1024]u8 = undefined;
+        var out = Io.Writer.fixed(&buf);
+        var req = try hparsereq(t.allocator, &io, &out, 0);
+        defer req.deinit();
+        try t.expectError(error.InvalidRequest, hparseheaders(&req, &io, &out, 0, null));
+        const expected = "HTTP/1.1 400 Bad Request\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nServer: Plan9\r\nContent-Type: text/html\r\nContent-Length: 129\r\nConnection: close\r\n\r\n";
+        try t.expect(std.mem.startsWith(u8, out.buffered(), expected));
+        if (raw[0] == 'H') try t.expectEqualStrings(expected, out.buffered()) else try t.expect(std.mem.endsWith(u8, out.buffered(), "incoherent syntax.</body>\n"));
+    }
+}
+
+test "libhttpd braces in comments, quoted strings and free text are literal" {
+    const t = std.testing;
+    var reader = Io.Reader.fixed("GET / HTTP/1.0\r\nHost (comment): LOCAL\r\nRange: bytes=0-5, (a {comment}) 6-\r\n" ++
+        "If-None-Match: \"{name}\"\r\nUser-Agent: {test}\r\nCustom: {name}\r\n\r\n");
+    var io = Hio.reader(&reader);
+    var out = Io.Writer.fixed(&.{});
+    var req = try hparsereq(t.allocator, &io, &out, 0);
+    defer req.deinit();
+    const head = try hparseheaders(&req, &io, &out, 0, null);
+    try t.expectEqualStrings("local", head.host.?);
+    try t.expectEqualStrings(" {test}", head.client.?);
+    try t.expectEqualStrings("{name}", head.ifnomatch.?.etag);
+    try t.expectEqual(2, head.range.len);
 }
