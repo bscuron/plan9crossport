@@ -10,7 +10,7 @@ const Id = usize;
 const Point = extern struct { x: f64, y: f64 };
 const Size = extern struct { width: f64, height: f64 };
 const Rect = extern struct { origin: Point, size: Size };
-pub const Mouse = struct { x: i32, y: i32, buttons: u32, time: u32, primary: u32 = 1, shift: bool = false };
+pub const Mouse = struct { x: i32, y: i32, buttons: u32, time: u32, primary: u32 = 1, shift: bool = false, abort_compose: bool = false };
 pub const Event = union(enum) { key: u32, mouse: Mouse, expose, close, ignored };
 
 // Each objc_msgSend call must use its actual non-variadic prototype. On
@@ -86,7 +86,7 @@ count: usize = 0,
 closed: bool = false,
 resizable: bool = false,
 editor_keys: bool = false,
-alt_down: bool = false,
+editor_flags: usize = 0,
 pending_size: ?@import("xwindow.zig").Size = null,
 
 button_map: [3]u32 = .{ 1, 2, 4 },
@@ -407,27 +407,57 @@ fn mouse(w: *Cocoa, kind: usize, pt: Point, time: u32, delta: f64) bool {
         },
         else => {},
     }
-    w.push(.{ .mouse = .{ .x = x, .y = y, .time = time, .buttons = w.mappedButtons(), .primary = w.primary, .shift = w.shift } });
+    var m = Mouse{ .x = x, .y = y, .time = time, .buttons = w.mappedButtons(), .primary = w.primary, .shift = w.shift };
+    if (w.editor_keys) {
+        // mac-screen.m getmouse remaps only a solitary left button.
+        if (m.buttons == 1) {
+            m.buttons = w.primary;
+            m.abort_compose = w.primary == 2;
+        }
+        m.primary = 1;
+    }
+    w.push(.{ .mouse = m });
     return true;
 }
+const shift_flag = 1 << 17;
+const control_flag = 1 << 18;
+const option_flag = 1 << 19;
+const command_flag = 1 << 20;
+
+fn editorFlags(w: *Cocoa, flags: usize, pressed: usize, pt: Point, time: u32) void {
+    const added = flags & ~w.editor_flags;
+    w.editor_flags = flags;
+    // NSEvent numbers the right button before the middle button.
+    w.buttons = @intCast((pressed & 1) | ((pressed & 4) >> 1) | ((pressed & 2) << 1));
+    const physical = w.mappedButtons();
+    if (physical == 0) {
+        if (added & option_flag != 0) w.push(.{ .key = @import("keyboard.zig").Kalt });
+        return;
+    }
+    // flagsChanged adds only a newly pressed modifier to this event.
+    // Releases still send the current physical buttons, even on a chord.
+    const extra: u32 = if (added & command_flag != 0) 4 else if (added & option_flag != 0) 2 else if (added & control_flag != 0) 1 else 0;
+    w.push(.{ .mouse = .{
+        .x = @intFromFloat(@floor(pt.x)),
+        .y = @as(i32, w.height) - 1 - @as(i32, @intFromFloat(@floor(pt.y))),
+        .time = time,
+        .buttons = physical | extra,
+        .shift = flags & shift_flag != 0,
+    } });
+}
+
 fn dispatch(w: *Cocoa, e: Id) void {
     const o = w.o;
     const kind = o.msg(usize, e, "type", .{});
     if (o.msg(Id, e, "window", .{}) == w.window) switch (kind) {
         12 => if (w.editor_keys) { // NSEventTypeFlagsChanged
             const flags = o.msg(usize, e, "modifierFlags", .{});
-            const code = o.msg(u16, e, "keyCode", .{});
-            const keyboard = @import("keyboard.zig");
-            if (code == 58 or code == 61) {
-                const down = flags & (1 << 19) != 0;
-                if (!down and w.alt_down) w.push(.{ .key = keyboard.Kalt });
-                if (down and w.buttons != 0) w.push(.{ .key = keyboard.Kctl });
-                w.alt_down = down and w.buttons == 0;
-            }
-            if ((code == 54 or code == 55) and flags & (1 << 20) != 0 and w.buttons != 0) w.push(.{ .key = keyboard.Kalt });
+            const pressed = o.msg(usize, o.class("NSEvent"), "pressedMouseButtons", .{});
+            const point = o.msg(Point, w.window, "mouseLocationOutsideOfEventStream", .{});
+            const stamp = o.msg(f64, e, "timestamp", .{});
+            w.editorFlags(flags, pressed, point, @truncate(@as(u64, @intFromFloat(stamp * 1000))));
         },
         10 => {
-            w.alt_down = false;
             const chars = o.msg(Id, e, "characters", .{});
             const text = o.msg(?[*:0]const u8, chars, "UTF8String", .{}) orelse return;
             const flags = o.msg(usize, e, "modifierFlags", .{});
@@ -438,11 +468,10 @@ fn dispatch(w: *Cocoa, e: Id) void {
             // OtherMouse includes physical side buttons. Plan 9 uses
             // their bit positions for wheel events, so discard them.
             if (kind >= 25 and o.msg(isize, e, "buttonNumber", .{}) != 2) return;
-            if (kind == 1 or kind == 3 or kind == 25) w.alt_down = false;
             const flags = o.msg(usize, e, "modifierFlags", .{});
             w.shift = flags & (1 << 17) != 0;
-            if (kind == 1) {
-                w.primary = if (flags & (1 << 19) != 0) 2 else if (flags & (1 << 20) != 0) 4 else 1;
+            if (kind == 1 or w.editor_keys) {
+                w.primary = if (flags & option_flag != 0) 2 else if (flags & command_flag != 0) 4 else 1;
             }
             const point = o.msg(Point, e, "locationInWindow", .{});
             const stamp = o.msg(f64, e, "timestamp", .{});
@@ -676,3 +705,52 @@ pub const Pasteboard = struct {
         if (o.msg(u8, p.board, "setString:forType:", .{ value, ty }) == 0) return error.PasteboardWrite;
     }
 };
+
+test "Acme Cocoa flagsChanged chords use only newly pressed modifiers and reveal held buttons" {
+    const t = std.testing;
+    var w = Cocoa{ .o = undefined, .window = 0, .app = 0, .view = 0, .rep = 0, .width = 120, .height = 48, .editor_keys = true };
+    const p = Point{ .x = 12, .y = 31 };
+    w.editorFlags(option_flag, 0, p, 1);
+    try t.expectEqual(@import("keyboard.zig").Kalt, w.queue[0].key);
+    w.editorFlags(option_flag, 0, p, 2);
+    w.editorFlags(0, 0, p, 3);
+    try t.expectEqual(1, w.count);
+    const Packet = struct { raw: usize, flags: usize, expected: u32 };
+    const packets = [_]Packet{
+        .{ .raw = 3, .flags = option_flag, .expected = 7 },
+        .{ .raw = 3, .flags = 0, .expected = 5 },
+        .{ .raw = 5, .flags = command_flag, .expected = 7 },
+        .{ .raw = 5, .flags = 0, .expected = 3 },
+        .{ .raw = 2, .flags = control_flag, .expected = 5 },
+        .{ .raw = 2, .flags = control_flag | shift_flag, .expected = 128 },
+        .{ .raw = 2, .flags = 0, .expected = 4 },
+        .{ .raw = 1, .flags = control_flag | option_flag | command_flag, .expected = 5 },
+        .{ .raw = 1, .flags = control_flag | option_flag, .expected = 1 },
+        .{ .raw = 1, .flags = 0, .expected = 1 },
+    };
+    for (packets, 1..) |packet, i| {
+        w.editorFlags(packet.flags, packet.raw, p, @intCast(i + 3));
+        try t.expectEqual(i + 1, w.count);
+        const m = w.queue[i].mouse;
+        try t.expectEqual(packet.expected, if (m.shift) m.buttons << 5 else m.buttons);
+        try t.expectEqual(12, m.x);
+        try t.expectEqual(16, m.y);
+    }
+    w.mapButtons("132");
+    w.editorFlags(command_flag, 2, p, 15);
+    try t.expectEqual(6, w.queue[11].mouse.buttons);
+}
+
+test "Acme Cocoa Option-click aborts compose only on solitary button one" {
+    const t = std.testing;
+    var w = Cocoa{ .o = undefined, .window = 0, .app = 0, .view = 0, .rep = 0, .width = 120, .height = 48, .editor_keys = true };
+    const p = Point{ .x = 12, .y = 31 };
+    w.editorFlags(option_flag, 0, p, 1);
+    w.primary = 2;
+    try t.expect(w.mouse(1, p, 2, 0));
+    try t.expectEqual(2, w.queue[1].mouse.buttons);
+    try t.expect(w.queue[1].mouse.abort_compose);
+    try t.expect(w.mouse(3, p, 3, 0));
+    try t.expectEqual(5, w.queue[2].mouse.buttons);
+    try t.expect(!w.queue[2].mouse.abort_compose);
+}
