@@ -928,6 +928,27 @@ void descriptors(void) {
         if(buildfont(nil,bad[i],"probe.font"))
             sysfatal("buildfont accepted invalid descriptor %d",i);
 }
+void directsubfonts(void) {
+    char *key="002*src/font/fixed/4x6.0000";
+    Subfont *first=_getsubfont(display,key);
+    Subfont *second=_getsubfont(display,key);
+    Subfont *ref=lookupsubfont(display,key);
+    if(!first || !second || first==second || ref!=first || first->bits==second->bits ||
+       strcmp(first->name,key) || first->height!=12 || first->info['A'].width!=8 ||
+       lookupsubfont(display,"2*src/font/fixed/4x6.0000"))sysfatal("direct load: %r");
+    freesubfont(first);
+    freesubfont(ref);
+    if(lookupsubfont(display,key) || second->info['B'].width!=8)sysfatal("direct duplicate");
+    freesubfont(second);
+    first=_getsubfont(display,"*default*");
+    second=_getsubfont(display,"*default*");
+    if(!first || !second || first==second)sysfatal("direct default");
+    freesubfont(second);
+    ref=lookupsubfont(display,"*default*");
+    if(ref!=first || ref->height!=15 || ref->info['A'].width!=9)sysfatal("direct retention");
+    freesubfont(ref);
+    freesubfont(first);
+}
 void subfontpaths(void) {
     int depths[]={-1,0,1,3,4,7,16};
     char *suffix[]={"","",".0",".1",".2",".2",".3"};
@@ -1061,6 +1082,7 @@ void defaultsubfonts(void) {
     }
 }
 void displayformats(void) {
+    directsubfonts();
     subfontpaths();
     packedheaders();
     namedsubfonts();

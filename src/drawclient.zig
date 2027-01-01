@@ -549,6 +549,22 @@ fn scaledSubfontBits(d: *Display, source: mem.Image, scale: i32) !mem.Image {
 /// bitmap first, in which case create its display image on first use.
 pub fn lookupSubfont(d: *Display, name: Str) !?Subfont {
     const shared = d.findSubfont(name) orelse return null;
+    const sub = try d.remoteSubfont(shared);
+    shared.refs += 1;
+    return sub;
+}
+
+/// Like _getsubfont, read a fresh copy even if the name is cached.
+/// A duplicate never replaces the original entry.
+pub fn getSubfont(d: *Display, name: Str) !Subfont {
+    const shared = try TextFont.LocalFont.Shared.open(d.io, d.a, name);
+    errdefer shared.release();
+    const sub = try d.remoteSubfont(shared);
+    if (d.findSubfont(name) == null) d.subfont_cache.install(shared);
+    return sub;
+}
+
+fn remoteSubfont(d: *Display, shared: *TextFont.LocalFont.Shared) !Subfont {
     if (shared.remote == null) {
         const sub = shared.sub;
         const scale = shared.scale;
@@ -577,13 +593,12 @@ pub fn lookupSubfont(d: *Display, name: Str) !?Subfont {
             .height = @as(u8, @truncate(height)),
             .ascent = @as(i8, @truncate(sub.ascent *% scale)),
             .table = table,
-            .name = try d.a.dupe(u8, name),
+            .name = try d.a.dupe(u8, shared.path),
             .shared = shared,
         };
         shared.remote = .{ .ptr = stored, .release = Subfont.releaseRemote };
     }
     const stored: *Subfont = @ptrCast(@alignCast(shared.remote.?.ptr));
-    shared.refs += 1;
     return stored.*;
 }
 
@@ -610,9 +625,7 @@ pub fn installSubfont(d: *Display, name: Str, f: *Subfont) !void {
         entry.remote = .{ .ptr = stored, .release = Subfont.releaseRemote };
         break :blk entry;
     };
-    d.subfont_cache.clear();
-    shared.cache = &d.subfont_cache;
-    d.subfont_cache.last = shared;
+    d.subfont_cache.install(shared);
 }
 
 pub const subfontName = TextFont.LocalFont.subfontName;

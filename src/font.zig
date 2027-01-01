@@ -98,7 +98,9 @@ pub const Font = struct {
     outline: ?*const @import("ttf.zig") = null,
     generated: ?*@import("fontsrv.zig").Generator = null,
     catalogue_arena: ?*std.heap.ArenaAllocator = null,
-    service: union(enum) { installed, disabled, root: Str } = .installed,
+    service: Service = .installed,
+
+    const Service = union(enum) { installed, disabled, root: Str };
 
     pub fn open(io: Io, gpa: Alloc, path: Str) !Font {
         if (!alias(path) and std.mem.findAny(u8, path, "*,") == null) return openLocal(io, gpa, path);
@@ -318,7 +320,7 @@ pub const Font = struct {
         errdefer font.deinit();
         var buf: [std.fs.max_path_bytes + 2]u8 = undefined;
         const file = try font.resolve(path, &buf);
-        try font.initSubfont(try font.readFile(font.arena.allocator(), file), 0);
+        try font.initSubfont(try readFile(io, font.service, &font.arena, file), 0);
         return font;
     }
     pub fn embedded(io: Io, gpa: Alloc, comptime bytes: Str) !Font {
@@ -389,22 +391,23 @@ pub const Font = struct {
         return error.FileNotFound;
     }
 
-    fn readFile(f: *Font, a: Alloc, file: Str) !Subfont {
+    fn readFile(io: Io, service: Service, arena: *std.heap.ArenaAllocator, file: Str) !Subfont {
+        const a = arena.allocator();
         if (std.mem.eql(u8, file, "*default*")) return Subfont.load(a, @embedFile("font/lucm/latin1.9"));
-        const bytes = Io.Dir.cwd().readFileAlloc(f.io, file, a, .limited(1 << 25)) catch |err| {
+        const bytes = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(1 << 25)) catch |err| {
             if (!std.mem.startsWith(u8, file, "/mnt/font/") or
                 (err != error.FileNotFound and err != error.AccessDenied)) return err;
             // _getsubfont tries the file before invoking fontsrv. Keep only
             // the packed subfont in the caller's (possibly shared) arena.
-            var scratch = std.heap.ArenaAllocator.init(f.arena.child_allocator);
+            var scratch = std.heap.ArenaAllocator.init(arena.child_allocator);
             defer scratch.deinit();
             const temp = scratch.allocator();
-            const root = switch (f.service) {
+            const root = switch (service) {
                 .disabled => return err,
                 .root => |root| root,
-                .installed => std.fs.path.dirname(try std.process.executableDirPathAlloc(f.io, temp)) orelse ".",
+                .installed => std.fs.path.dirname(try std.process.executableDirPathAlloc(io, temp)) orelse ".",
             };
-            return @import("fontsrv.zig").Generator.readSubfont(f.io, temp, a, root, file[10..]);
+            return @import("fontsrv.zig").Generator.readSubfont(io, temp, a, root, file[10..]);
         };
         return Subfont.load(a, bytes);
     }
@@ -420,6 +423,33 @@ pub const Font = struct {
         cache: ?*SubfontCache,
         // Display clients may attach the corresponding server-side image.
         remote: ?struct { ptr: *anyopaque, release: *const fn (*anyopaque) void } = null,
+
+        pub fn open(io: Io, a: Alloc, name: Str) !*Shared {
+            const parsed = parseFontScale(name);
+            if (parsed.scale > std.math.maxInt(i16)) return error.BadFont;
+            return load(io, a, .installed, name, parsed.base, parsed.scale);
+        }
+
+        fn load(io: Io, a: Alloc, service: Service, key: Str, file: Str, scale: i32) !*Shared {
+            const next = try a.create(Shared);
+            errdefer a.destroy(next);
+            next.* = .{ .arena = .init(a), .path = undefined, .sub = undefined, .scale = scale, .cache = null };
+            errdefer next.arena.deinit();
+            next.path = try next.arena.allocator().dupe(u8, key);
+            next.sub = readFile(io, service, &next.arena, file) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => return err,
+                else => {
+                    // _fontpipe can close without returning an error string.
+                    // A failed walk never supplied a subfont to read.
+                    if (err == error.FileNotFound or err == error.NotDir or err == error.AccessDenied) {
+                        const reason = if (std.mem.startsWith(u8, file, "/mnt/font/")) "" else @errorName(err);
+                        std.debug.print("getsubfont: can't open {s}: {s}\n", .{ file, reason });
+                    } else std.debug.print("getsubfont: can't read {s}: {s}\n", .{ key, @errorName(err) });
+                    return error.UnreadableSubfont;
+                },
+            };
+            return next;
+        }
 
         pub fn release(shared: *Shared) void {
             shared.refs -= 1;
@@ -447,6 +477,12 @@ pub const Font = struct {
             cache.retained = true;
         }
 
+        pub fn install(cache: *SubfontCache, shared: *Shared) void {
+            cache.clear();
+            shared.cache = cache;
+            cache.last = shared;
+        }
+
         pub fn clear(cache: *SubfontCache) void {
             const last = cache.last orelse return;
             last.cache = null;
@@ -465,7 +501,7 @@ pub const Font = struct {
             range.resolved = if (std.mem.eql(u8, name, range.path)) range.path else try f.arena.allocator().dupe(u8, name);
             break :blk range.resolved.?;
         };
-        const c = cache orelse return f.readFile(f.arena.allocator(), file);
+        const c = cache orelse return readFile(f.io, f.service, &f.arena, file);
         // subfontname includes the canonical scale prefix in the cache
         // key, even when openfont received leading zeroes.
         var key_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
@@ -477,25 +513,8 @@ pub const Font = struct {
                 return last.sub;
             }
         }
-        const next = try c.a.create(Shared);
-        errdefer c.a.destroy(next);
-        next.* = .{ .arena = .init(c.a), .path = undefined, .sub = undefined, .scale = f.scale, .cache = c };
-        errdefer next.arena.deinit();
-        next.path = try next.arena.allocator().dupe(u8, key);
-        next.sub = f.readFile(next.arena.allocator(), file) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => return err,
-            else => {
-                // _fontpipe can close without returning an error string.
-                // A failed walk never supplied a subfont to read.
-                if (err == error.FileNotFound or err == error.NotDir or err == error.AccessDenied) {
-                    const reason = if (std.mem.startsWith(u8, file, "/mnt/font/")) "" else @errorName(err);
-                    std.debug.print("getsubfont: can't open {s}: {s}\n", .{ file, reason });
-                } else std.debug.print("getsubfont: can't read {s}: {s}\n", .{ file, @errorName(err) });
-                return error.UnreadableSubfont;
-            },
-        };
-        c.clear();
-        c.last = next;
+        const next = try Shared.load(f.io, c.a, f.service, key, file, f.scale);
+        c.install(next);
         c.loaded = true;
         range.shared = next;
         return next.sub;
