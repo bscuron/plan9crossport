@@ -136,7 +136,7 @@ const Program = struct {
         if (before - p.rest.len - delim.len > 512) return error.TooMuchText;
         if (pattern.len == 0) return p.regexes.getLastOrNull() orelse error.NoPreviousExpression;
         const re = try p.a.create(regexp.EditorMatcher);
-        re.* = try regexp.EditorMatcher.init(p.gpa, pattern, .{});
+        re.* = try regexp.EditorMatcher.init(p.gpa, pattern, .{ .libregexp = true });
         errdefer re.deinit();
         try p.regexes.append(p.a, re);
         return re;
@@ -499,7 +499,8 @@ const Editor = struct {
         const text = e.pattern.items;
         var remaining: ?usize = null;
         var written: usize = 0;
-        while (try c.re.?.find(text, start)) |m| {
+        var at_bol = true;
+        while (try c.re.?.findAfter(text, start, at_bol)) |m| {
             const span = m.groups[0].?;
             try result.writer.writeAll(text[at..span.start]);
             const begin = result.written().len;
@@ -540,6 +541,9 @@ const Editor = struct {
             if (!c.global or start == text.len) break;
             if (span.start == span.end) start += utf.decode(text[start..]).?.width;
             if (start == text.len) break;
+            // dosub searches the rewritten line. After a zero-length
+            // match the skipped rune also belongs to the new prefix.
+            at_bol = if (start != at) text[start - 1] == '\n' else written == 0 or result.written()[result.written().len - 1] == '\n';
         }
         if (remaining != null) {
             try result.writer.writeAll(text[at..]);
@@ -617,6 +621,9 @@ const Editor = struct {
                     's', 'w' => {
                         if (c.op == 's' and !try e.substitute(c)) continue;
                         if (c.print != 0) try e.line(if (c.print == 'P') std.mem.sliceTo(e.pattern.items, '\n') else e.pattern.items);
+                        // The P flag jumps to the first-line print command,
+                        // bypassing the optional write that follows p.
+                        if (c.print == 'P') continue;
                         if (c.write_stdout) try e.line(e.pattern.items);
                         if (c.file) |f| {
                             try f.interface.writeAll(e.pattern.items);
