@@ -167,6 +167,12 @@ reference was plan9port at `5eb5c9fa`.
   sweep in C and 260×160 in Zig. Both now apply the updated limits
   on the next gesture. Canceling a pick also releases the queued
   updates. A three-by-five reverse sweep snaps to the minimum 100×60.
+* The `corners` case in `tests/rio-hints.py` checks overlapping corner
+  regions. Pulling the bottom of a 240×16 client gave a height of 74
+  in C and 50 in Zig because Zig had selected the top edge. Both now
+  keep the top fixed. On a 16×150 client, C gives the left corners
+  priority even on the right edge and ignores a pull in the middle
+  of that edge. Zig had resized the width to 45. Both now leave it at 16.
 * The `edges` probe in `tests/rio-hints.py` sweeps backward from
   (1279,799) to (929,558) after a client requests a screen-sized
   rectangle. Zig kept the client borderless at 350×241. Both managers
