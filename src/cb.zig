@@ -93,8 +93,20 @@ const Style = struct {
         return .code;
     }
 
+    // In strict mode cb leaves two blank lines after top-level bodies.
+    // When it consumes a pair of braces, the final newline remains unread.
+    fn lineBreaks(lines: usize, top_level: bool, paired: bool) usize {
+        const minimum: usize = if (top_level) 3 else 1;
+        return @max(minimum, lines + @as(usize, @intFromBool(paired)));
+    }
+
     fn format(style: Style, a: Allocator, input: Str, w: *Io.Writer) !void {
         const tokens = try scan(a, input);
+        const leading = if (tokens.len == 0) input else tokens[0].gap;
+        try w.splatByteAll('\n', std.mem.countScalar(u8, leading, '\n'));
+        if (tokens.len == 0) return;
+        const trailing = input[std.mem.trimEnd(u8, input, &std.ascii.whitespace).len..];
+        const trailing_lines = std.mem.countScalar(u8, trailing, '\n');
         var blocks: std.ArrayList(Block) = .empty;
         var depth: usize = 0;
         // cb hides the second of two opening braces, then consumes
@@ -121,6 +133,7 @@ const Style = struct {
         var break_line = false;
         var more_tabs = false;
         var previous_function = false;
+        var paired_separator = false;
         for (tokens, 0..) |t, index| {
             const s = t.text;
             const next = if (index + 1 < tokens.len) tokens[index + 1].text else "";
@@ -139,9 +152,11 @@ const Style = struct {
             const paired = closing and eq(prev, "}") and hidden_close;
             const row_close = closing and block == .initializer and !paired and (eq(next, ",") or (sinit and eq(next, "}")));
             const case = any(s, &.{ "case", "default" });
-            const continued = newlines > 0 and !break_line and depth > 0 and !closing and !brace and !eq(prev, "else") and !eq(prev, "do");
+            const after_tag = eq(prev, "}") and declaration and !break_line;
+            const continued = (parens != 0 or (!declaration and !typeKeyword(prev))) and newlines > 0 and !break_line and depth > 0 and !closing and !brace and !eq(prev, "else") and !eq(prev, "do");
             var split = break_line or newlines != 0;
             if (continued and style.join) split = false;
+            if ((style.strict and struct_type) or (after_tag and newlines == 1)) split = false;
             if (style.strict and brace and depth > 0 and eq(prev, ")")) split = false;
             if (closing) {
                 while (ifs.getLastOrNull()) |item| {
@@ -158,10 +173,12 @@ const Style = struct {
             }
             if (t.kind == .comment and newlines == 0) split = false;
             if (split and column != 0) {
-                if ((break_line or !style.strict) and !(index > 0 and tokens[index - 1].kind == .comment) and !any(prev, &.{ "else", "do" })) try w.writeAll(gap);
-                try w.writeByte('\n');
+                // getnl discards horizontal space only when a newline follows.
+                const trimmed = newlines != 0 and any(prev, &.{ ";", "{", "}", ")" });
+                if (style.strict and prev_binary and newlines != 0) try w.writeByte(' ');
+                if (!trimmed and (break_line or !style.strict) and !(index > 0 and tokens[index - 1].kind == .comment) and !any(prev, &.{ "else", "do" })) try w.writeAll(gap);
+                try w.splatByteAll('\n', lineBreaks(newlines, previous_function, paired_separator));
                 if (style.strict and closing and block == .initializer and eq(prev, ",") and eq(before, "}") and newlines != 0) try w.writeByte('\n');
-                if (previous_function) try w.writeAll("\n\n") else if (newlines > 1) try w.splatByteAll('\n', newlines - 1);
                 column = 0;
             }
             if (more_tabs and !brace and !closing) extra += 1;
@@ -174,12 +191,13 @@ const Style = struct {
             }
             more_tabs = false;
             previous_function = false;
+            paired_separator = false;
             break_line = false;
             const label = eq(next, ":") and !conditional and !in_case;
             const indent = if (t.kind == .directive) 0 else (depth + extra) -| @as(usize, @intFromBool(case or label));
             var spacing: Str = "";
             if (column != 0) {
-                spacing = if (newlines != 0) " " else gap;
+                spacing = if (after_tag and newlines == 1) t.gap[gap.len + 1 ..] else if (newlines != 0) " " else gap;
                 if (eq(prev, "}") and (eq(s, "else") or (style.strict and eq(s, "while")))) spacing = " ";
                 if (style.strict and t.kind != .comment) {
                     if (!prev_binary and any(prev, &.{ "*", "&", "-" }) and gap.len > 0 and gap[0] == ' ') spacing = gap[1..];
@@ -209,10 +227,10 @@ const Style = struct {
                 try w.splatByteAll('\t', if (folded) indent - style.max_tabs else indent);
                 column = indent * 8;
                 if (style.strict and parent == .initializer and ((brace and !row_open) or row_close)) spacing = " ";
+                if (style.strict and op and newlines != 0) spacing = " ";
                 if (continued and !style.join) {
                     try w.writeAll("    ");
                     column += 4;
-                    if (style.strict and op) spacing = " ";
                 }
             }
             try w.writeAll(spacing);
@@ -236,7 +254,9 @@ const Style = struct {
             } else if (brace) {
                 try blocks.append(a, block);
                 hidden_open = row_open;
-                if (block == .code) declaration = false;
+                // In non-strict mode DATADEF survives a same-line function
+                // brace until the first statement or control keyword.
+                if (block == .code and (style.strict or newlines != 0 or depth != 0)) declaration = false;
                 // A row following a comma inherits the existing state.
                 if (block == .initializer and (!row_open or eq(prev, "{"))) sinit = row_open;
                 if (!row_open) depth += 1;
@@ -258,7 +278,7 @@ const Style = struct {
             } else if (eq(s, ";") and parens == 0) {
                 declaration = false;
                 previous_function = style.strict and after_initializer;
-                if (after_initializer and next.len == 0 and (style.strict or paired_end)) try w.writeByte('\n');
+                paired_separator = after_initializer and paired_end;
                 after_initializer = false;
                 break_line = true;
                 extra = 0;
@@ -276,8 +296,11 @@ const Style = struct {
             prev = s;
             prev_binary = op and !in_case;
         }
-        if (column != 0) try w.writeByte('\n');
-        if (previous_function) try w.writeAll("\n\n");
+        if (trailing_lines == 0 and break_line) try w.writeAll(trailing);
+        // At EOF cb emits another line if strict initializer lookahead
+        // runs out of newlines before the usual two blank lines.
+        if (previous_function and eq(prev, ";") and trailing_lines < @as(usize, if (paired_separator) 2 else 3)) try w.writeByte('\n');
+        try w.splatByteAll('\n', lineBreaks(trailing_lines, previous_function, paired_separator));
     }
 };
 
