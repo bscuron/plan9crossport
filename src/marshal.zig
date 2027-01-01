@@ -43,6 +43,50 @@ fn builtinType(path: Str) ?Str {
     return null;
 }
 
+// marshal reads #9/lib/mimetype once, after trying built-in extensions.
+// Keys refer to the tokenized file in the draft arena.
+const MimeTypes = struct {
+    loaded: bool = false,
+    types: std.StringHashMapUnmanaged(Str) = .empty,
+
+    fn load(m: *MimeTypes, io: Io, a: Alloc, env: *const Env) !void {
+        m.loaded = true;
+        const root = env.get("PLAN9") orelse blk: {
+            const dir = std.process.executableDirPathAlloc(io, a) catch return;
+            break :blk try std.fs.path.resolve(a, &.{ dir, ".." });
+        };
+        const path = try @import("path.zig").unsharp(a, root, "#9/lib/mimetype");
+        var file = Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch return;
+        while (std.mem.findScalar(u8, file, '\n')) |end| {
+            if (end >= @import("bio.zig").buffer_size) break;
+            const line = file[0..end];
+            file = file[end + 1 ..];
+            var fields: [6]Str = undefined;
+            if (@import("fields.zig").tokenize(line, &fields) < 4) continue;
+            if (fields[0].len == 0 or eq(fields[0], "-") or eq(fields[1], "-") or eq(fields[2], "-")) continue;
+            const ext = fields[0][1..];
+            if (m.types.contains(ext)) continue;
+            const kind = try std.mem.concat(a, u8, &.{ fields[1], "/", fields[2] });
+            validate(kind) catch continue;
+            try m.types.put(a, ext, kind[0..@min(255, kind.len)]);
+        }
+    }
+
+    fn lookup(m: *MimeTypes, io: Io, a: Alloc, env: *const Env, path: Str) !?Str {
+        const dot = std.mem.findScalar(u8, path, '.') orelse return null;
+        if (!m.loaded) try m.load(io, a, env);
+        return m.types.get(path[dot + 1 ..]);
+    }
+};
+
+fn canDisplay(kind: Str, external: bool) bool {
+    // External entries enable display only for text/plain, even for aliases
+    // of a built-in display type such as text/html.
+    return if (external) eq(kind, "text/plain") else for (display_types) |entry| {
+        if (std.mem.startsWith(u8, kind, entry.kind)) break true;
+    } else false;
+}
+
 fn filename(w: *Io.Writer, name: Str) !void {
     const quote = for (name) |c| {
         if (c <= ' ' or c >= 128 or c == '"' or c == '\\') break true;
@@ -82,7 +126,7 @@ const Mail = struct {
     }
 };
 
-fn attachment(io: Io, a: Alloc, item: Attachment, mail: ?Mail, w: *Io.Writer, last_lf: *bool) !void {
+fn attachment(io: Io, a: Alloc, item: Attachment, mail: ?Mail, types: *MimeTypes, w: *Io.Writer, last_lf: *bool) !void {
     var buf: [6100]u8 = undefined;
     var message = false;
     const data = Io.Dir.cwd().readFileAlloc(io, item.path, a, .unlimited) catch |err| blk: {
@@ -91,7 +135,9 @@ fn attachment(io: Io, a: Alloc, item: Attachment, mail: ?Mail, w: *Io.Writer, la
         message = eq(leaf, "raw") or eq(leaf, "rawunix");
         break :blk try mail.?.read(io, a, item.path);
     };
-    const kind = item.kind orelse if (message) @as(Str, "message/rfc822") else builtinType(item.path) orelse try @import("file.zig").mimeType(io, item.path, data, &buf);
+    const known = item.kind orelse if (message) @as(?Str, "message/rfc822") else builtinType(item.path);
+    const external = if (known == null and mail != null) try types.lookup(io, a, mail.?.env, item.path) else null;
+    const kind = known orelse external orelse try @import("file.zig").mimeType(io, item.path, data, &buf);
     if (eq(kind, "mime")) return w.writeAll(data);
     if (!eq(kind, "text/plain")) try w.print("Content-Type: {s}\n", .{kind});
     if (item.show) try w.writeAll("Content-Disposition: inline\n") else {
@@ -99,15 +145,14 @@ fn attachment(io: Io, a: Alloc, item: Attachment, mail: ?Mail, w: *Io.Writer, la
         try filename(w, std.fs.path.basename(item.path));
         try w.writeByte('\n');
     }
-    for (display_types) |entry| {
-        if (!std.mem.startsWith(u8, kind, entry.kind)) continue;
-        const bytes = if (eq(kind, "message/rfc822") and std.mem.startsWith(u8, data, "From ")) data[(std.mem.findScalar(u8, data, '\n') orelse return error.InvalidMessage) + 1 ..] else data;
+    const bytes = if (eq(kind, "message/rfc822") and std.mem.startsWith(u8, data, "From ")) data[(std.mem.findScalar(u8, data, '\n') orelse return error.InvalidMessage) + 1 ..] else data;
+    if (canDisplay(kind, external != null)) {
         last_lf.* = try text(w, bytes, eq(kind, "text/plain"));
         return;
     }
     last_lf.* = true;
     try w.writeAll("Content-Transfer-Encoding: base64\n\n");
-    var chunks = std.mem.window(u8, data, 54, 54);
+    var chunks = std.mem.window(u8, bytes, 54, 54);
     while (chunks.next()) |part| {
         var encoded: [72]u8 = undefined;
         try w.writeAll(std.base64.standard.Encoder.encode(&encoded, part));
@@ -230,6 +275,7 @@ const Draft = struct {
         io.random(&random);
         const boundary = try std.fmt.allocPrint(a, "upas-{x}", .{random});
         if (d.attachments.items.len > 0) try w.print("Content-Type: multipart/mixed;\n\tboundary=\"{s}\"\n\nThis is a multi-part message in MIME format.\n--{s}\nContent-Disposition: inline\n", .{ boundary, boundary });
+        var types: MimeTypes = .{};
         var last_lf = false;
         if (d.no_input) {
             try w.writeByte('\n');
@@ -239,7 +285,7 @@ const Draft = struct {
         for (d.attachments.items) |item| {
             if (!last_lf) try w.writeByte('\n');
             try w.print("--{s}\n", .{boundary});
-            try attachment(io, a, item, d.mail, w, &last_lf);
+            try attachment(io, a, item, d.mail, &types, w, &last_lf);
         }
         if (d.attachments.items.len > 0) {
             if (!last_lf) try w.writeByte('\n');
@@ -391,4 +437,32 @@ test "marshal uses body separators and base64 for non-display text attachments" 
     try t.expect(std.mem.endsWith(u8, parts.next().?, "\nContent-Disposition: inline\nContent-Type: text/plain; charset=\"US-ASCII\"\nContent-Transfer-Encoding: 7bit\n\nabc\n"));
     try t.expect(std.mem.endsWith(u8, parts.next().?, "\nContent-Type: text/calendar\nContent-Disposition: attachment; filename=event\nContent-Transfer-Encoding: base64\n\nCmFiYw==\n"));
     try t.expect(std.mem.endsWith(u8, parts.next().?, "--\n"));
+}
+
+test "marshal loads the first complete matching lib/mimetype record once per draft" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "lib");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "lib/mimetype", .data = ".doc - - -\n.doc test 'custom' -\n.doc text plain -\n.new text html -\n.c text plain -\n.bad test short\n.end test missing -" });
+    var env = Env.init(a);
+    try env.put("PLAN9", try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path }));
+    var types: MimeTypes = .{};
+    try t.expect(try types.lookup(t.io, a, &env, "no_suffix") == null);
+    try t.expect(!types.loaded);
+    try t.expectEqualStrings("test/custom", (try types.lookup(t.io, a, &env, "file.doc")).?);
+    try tmp.dir.deleteFile(t.io, "lib/mimetype");
+    const html = (try types.lookup(t.io, a, &env, "file.new")).?;
+    try t.expectEqualStrings("text/html", html);
+    try t.expect(!canDisplay(html, true));
+    try t.expect(canDisplay(html, false));
+    try t.expect(canDisplay((try types.lookup(t.io, a, &env, "file.c")).?, true));
+    for ([_]Str{ "file.bad", "file.end", "file.DOC", "a.b.doc" }) |name| {
+        try t.expect(try types.lookup(t.io, a, &env, name) == null);
+    }
+    var missing: MimeTypes = .{};
+    try t.expect(try missing.lookup(t.io, a, &env, "file.doc") == null);
 }
