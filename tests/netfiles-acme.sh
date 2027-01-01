@@ -90,6 +90,27 @@ if test -n "${2:-}"; then
     get=${tag%%Get*}
     "$2" acme "$((18+9*${#get}))" "$tag_y"
     retry read_equals body reloaded
+    # A body click extends past the word Acme supplied to the entire
+    # non-whitespace filename, including punctuation.
+    "$bin/9p" create local/reloaded+tail
+    printf expanded | "$bin/netfileput" local reloaded+tail
+    printf '+tail' | "$bin/9p" write "acme/$id/body"
+    original=$id
+    "$2" plumb 36 106
+    retry locate /n/local/reloaded+tail
+    retry read_equals body expanded
+    printf 'delete\n' | "$bin/9p" write "acme/$id/ctl"
+    id=$original
+    # An explicit selection inside the same token stays exact.
+    "$bin/9p" create local/reloaded
+    printf selected | "$bin/netfileput" local reloaded
+    printf '#0,#8' | "$bin/9p" write "acme/$id/addr"
+    printf 'dot=addr\n' | "$bin/9p" write "acme/$id/ctl"
+    "$2" plumb 36 106
+    retry locate /n/local/reloaded
+    retry read_equals body selected
+    printf 'delete\n' | "$bin/9p" write "acme/$id/ctl"
+    id=$original
     # Replace the second window with a new, as yet unsaved document.
     printf 'delete\n' | "$bin/9p" write "acme/$id/ctl"
     "$bin/plumb" -d netfileedit /n/local/draft
