@@ -730,3 +730,16 @@ completes the log in order of blank, one and two.
 
 The Zig tests cover that sequence and a fontsrv partial walk followed
 by clunk and ID reuse while a request retains the original cached data.
+
+### lib9p request references
+
+Create private C request and fid pools with callbacks logging IDs.
+Allocate requests 10 and 11 and attempt a duplicate 10. Request 10
+owns fid 4. Request 11 owns newfid 5, afid 6 and a lookup of request
+10 as its oldreq. Remove all fid map references and retain a lookup
+of 11. Remove and close both requests. Only the rejected duplicate
+has been destroyed. Closing the held lookup logs fids 5, 6 and 4,
+then requests 10 and 11.
+
+The Zig mntgen test also retains a request over a clunk. Its generated
+directory survives until the last request reference is released.
