@@ -102,6 +102,70 @@ pub fn ndbgetval(db: []const Entry, search: ?*Search, key: Str, val: Str, attr: 
     return entry;
 }
 
+/// Transformations allocate tuple slices in the caller's arena and borrow
+/// the original strings. The parsed entries remain available for searches.
+pub fn ndbreorder(a: Alloc, e: Entry, index: usize) !Entry {
+    if (index >= e.fields.len) return error.InvalidTuple;
+    if (index == 0) return e;
+    const line = e.fields[index].line;
+    var start = index;
+    while (start > 0 and e.fields[start - 1].line == line) start -= 1;
+    var end = index + 1;
+    while (end < e.fields.len and e.fields[end].line == line) end += 1;
+    // Rotate the lines, then rotate the chosen line to start at index.
+    const fields = try std.mem.concat(a, Tuple, &.{
+        e.fields[index..end], e.fields[start..index], e.fields[end..], e.fields[0..start],
+    });
+    return .{ .fields = fields, .offset = e.offset };
+}
+
+pub fn ndbconcatenate(a: Alloc, left: Entry, right: Entry) !Entry {
+    if (left.fields.len == 0) return right;
+    if (right.fields.len == 0) return left;
+    const fields = try std.mem.concat(a, Tuple, &.{ left.fields, right.fields });
+    // Offsets from separately parsed files can collide. Give each line
+    // a distinct identity, including the first line after the join.
+    var line: usize = 0;
+    var previous = fields[0].line;
+    for (fields, 0..) |*field, i| {
+        if (i == left.fields.len or (i > 0 and field.line != previous)) line += 1;
+        previous = field.line;
+        field.line = line;
+    }
+    return .{ .fields = fields, .offset = left.offset };
+}
+
+pub fn ndbsubstitute(a: Alloc, e: Entry, index: usize, replacement: []const Tuple) !Entry {
+    if (index >= e.fields.len) return error.InvalidTuple;
+    const fields = try std.mem.concat(a, Tuple, &.{ e.fields[0..index], replacement, e.fields[index + 1 ..] });
+    for (fields[index..][0..replacement.len]) |*field| field.line = e.fields[index].line;
+    return .{ .fields = fields, .offset = e.offset };
+}
+
+pub fn ndbdiscard(a: Alloc, e: Entry, index: usize) !Entry {
+    return ndbsubstitute(a, e, index, &.{});
+}
+
+/// Numeric addresses bypass the database. For names, retain every IP in
+/// the first entry with an address, in entry order including duplicates.
+pub fn ndbgetipaddr(a: Alloc, db: []const Entry, name: Str) !?Entry {
+    const attr = ipattr(name);
+    if (eq(attr, "ip")) {
+        const fields = try a.alloc(Tuple, 1);
+        fields[0] = .{ .attr = "ip", .value = name, .line = 0 };
+        return .{ .fields = fields, .offset = 0 };
+    }
+    var entry: ?Entry = null;
+    _ = ndbgetvalue(db, null, attr, name, "ip", &entry) orelse return null;
+    var fields: std.ArrayList(Tuple) = .empty;
+    const hit = entry orelse return null;
+    for (hit.fields) |t| {
+        // C ends the line after each address, even for adjacent IPs.
+        if (eq(t.attr, "ip")) try fields.append(a, .{ .attr = t.attr, .value = t.value, .line = fields.items.len });
+    }
+    return .{ .fields = fields.items, .offset = hit.offset };
+}
+
 /// Tuples borrow the input bytes. Use an arena for the database lifetime.
 pub fn parse(a: Alloc, bytes: Str) ![]const Entry {
     var db: std.ArrayList(Entry) = .empty;
@@ -656,4 +720,50 @@ test "ndbgetvalue skips missing attributes and resumes at the next entry" {
     try t.expectEqual(0, buf[0]);
     try t.expect(ndbgetvalue(db, null, "sys", "a", "absent", &found) == null);
     try t.expect(found == null);
+}
+
+test "tuple rotations, replacement and concatenation preserve line lookup" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const original = (try parse(a, "a=one tag=two\n tag=three b=four c=five\n d=six\n"))[0];
+    const replacement = (try parse(a, "x=seven\n y=eight\n"))[0];
+    const tail = (try parse(a, "tag=nine z=ten\n"))[0];
+    const rotated = try ndbreorder(a, original, 3);
+    try t.expectEqualStrings("five", rotated.fields[1].value);
+    const changed = try ndbsubstitute(a, rotated, 1, replacement.fields);
+    try t.expectEqual(changed.fields[0].line, changed.fields[2].line);
+    try t.expectEqualStrings("three", changed.lookup(2, "tag").?);
+    const trimmed = try ndbdiscard(a, changed, 1);
+    const joined = try ndbconcatenate(a, trimmed, tail);
+    const values = [_]Str{ "four", "eight", "three", "six", "one", "two", "nine", "ten" };
+    const lines = [_]usize{ 0, 0, 0, 1, 2, 2, 3, 3 };
+    for (joined.fields, values, lines) |field, value, line| {
+        try t.expectEqualStrings(value, field.value);
+        try t.expectEqual(line, field.line);
+    }
+    try t.expectEqualStrings("two", joined.lookup(4, "tag").?);
+    try t.expectEqualStrings("nine", joined.lookup(7, "tag").?);
+    try t.expectEqualStrings("one", original.fields[0].value);
+    try t.expectError(error.InvalidTuple, ndbdiscard(a, original, original.fields.len));
+}
+
+test "ndbgetipaddr keeps all addresses from the first qualifying entry" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const db = try parse(a, "sys=a\nip=192.0.2.3\n sys=a ip=192.0.2.4 ip=192.0.2.3\nsys=a ip=192.0.2.5\n");
+    const entry = (try ndbgetipaddr(a, db, "a")).?;
+    for (entry.fields, [_]Str{ "192.0.2.3", "192.0.2.4", "192.0.2.3" }, 0..) |field, value, line| {
+        try t.expectEqual(line, field.line);
+        try t.expectEqualStrings("ip", field.attr);
+        try t.expectEqualStrings(value, field.value);
+    }
+    try t.expect(try ndbgetipaddr(a, db, "absent") == null);
+    for ([_]Str{ "192.0.2.22", "2001:db8::42" }) |ip| {
+        const literal = (try ndbgetipaddr(a, &.{}, ip)).?;
+        try t.expectEqualStrings(ip, literal.fields[0].value);
+    }
 }
