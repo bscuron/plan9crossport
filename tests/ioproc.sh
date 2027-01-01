@@ -5,8 +5,43 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cat >"$tmp/ref.c" <<'C'
 #include <u.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 #include <libc.h>
 #include <thread.h>
+
+static void
+checkrecvfd(Ioproc *io)
+{
+    int s[2], f[2], fd;
+    char byte = 'K';
+    struct iovec iov = { &byte, 1 };
+    struct msghdr msg;
+    struct cmsghdr *h;
+    union { char data[CMSG_SPACE(sizeof(int))]; struct cmsghdr aligned; } control;
+
+    assert(pipe(s) == 0 && pipe(f) == 0);
+    assert(fcntl(f[0], F_SETFL, O_NONBLOCK) == 0);
+    assert(fcntl(f[0], F_SETFD, FD_CLOEXEC) == 0);
+    memset(&msg, 0, sizeof msg);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.data;
+    msg.msg_controllen = CMSG_LEN(sizeof(int));
+    h = CMSG_FIRSTHDR(&msg);
+    h->cmsg_level = SOL_SOCKET;
+    h->cmsg_type = SCM_RIGHTS;
+    h->cmsg_len = CMSG_LEN(sizeof(int));
+    memmove(CMSG_DATA(h), f, sizeof(int));
+    assert(sendmsg(s[0], &msg, 0) == 1);
+    fd = iorecvfd(io, s[1]);
+    assert(fd >= 0);
+    assert((fcntl(fd, F_GETFL) & O_NONBLOCK) != 0);
+    assert((fcntl(fd, F_GETFD) & FD_CLOEXEC) == 0);
+    close(fd);
+    close(s[0]); close(s[1]);
+    close(f[0]); close(f[1]);
+}
 
 void
 threadmain(int argc, char **argv)
@@ -17,6 +52,7 @@ threadmain(int argc, char **argv)
     char buf[16], packets[] = "\005\0\0\0a\006\0\0\0bc";
 
     io = ioproc();
+    checkrecvfd(io);
     assert(ioopen(io, "missing", OREAD) < 0);
     fd = create("data", OWRITE, 0600);
     assert(iowrite(io, fd, "a\0bxyz", 6) == 6);
@@ -73,5 +109,5 @@ with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
     assert udp.recv(16) == b'ok'
 PYTHON
 )
-zig test src/thread.zig -lc --test-filter ioproc --test-no-exec -femit-bin="$tmp/port"
+zig test src/thread.zig -lc --test-filter ioproc --test-filter 'lib9 recvfd' --test-no-exec -femit-bin="$tmp/port"
 timeout 20 "$tmp/port"
