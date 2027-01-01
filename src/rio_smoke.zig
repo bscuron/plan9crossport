@@ -523,7 +523,8 @@ const activate_helper = 0x8002;
 const leaked_button = wide("RioTestPickButton");
 const control_titles = [_]Wide{ wide("rio-reshape-pick"), wide("rio-reshape-start") };
 
-fn controls() !void {
+const third_control = wide("rio-startup-third");
+fn controls(three: bool) !void {
     const instance = GetModuleHandleW(null) orelse return error.NoModule;
     var survivor: HWND = undefined;
     for (control_titles, [_]i32{ 90, 690 }) |title, x| {
@@ -532,6 +533,7 @@ fn controls() !void {
         _ = CreateWindowExW(0, wide("BUTTON"), title, 0x50000000, 20, 20, 330, 320, top, null, instance, null) orelse return error.CreateControl;
         _ = CreateWindowExW(0, wide("EDIT"), title, 0x50000000, 360, 20, 36, 130, top, null, instance, null) orelse return error.CreateControl;
     }
+    if (three) _ = CreateWindowExW(0x40000, wide("STATIC"), third_control, 0x90000100, 450, 300, 400, 400, null, null, instance, null) orelse return error.CreateWindow;
     const timer = SetTimer(null, 0, 60000, null);
     if (timer == 0) return error.HelperTimer;
     var msg: Message = undefined;
@@ -629,10 +631,10 @@ fn sweepNew(pid: u32, host: HWND, foreground: HWND, target: HWND, x: i32, y: i32
 
 // Disposable desktop only. Exercise the native mouse queue from opening
 // the menu through the final release. No WM_COMMAND or forwarded clicks.
-fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool) !void {
+fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool, startup: ?usize) !void {
     const a = init.arena.allocator();
     const path = try std.process.executablePathAlloc(init.io, a);
-    var helper = try std.process.spawn(init.io, .{ .argv = &.{ path, "--controls" } });
+    var helper = try std.process.spawn(init.io, .{ .argv = &.{ path, if (startup != null) "--three" else "--controls" } });
     defer {
         _ = TerminateProcess(helper.id.?, 0);
         _ = helper.wait(init.io) catch {};
@@ -658,6 +660,23 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool) !void {
     var env = try init.environ_map.clone(a);
     defer env.deinit();
     try env.put("PLAN9_RIO_TEST_CLIENT_PID", try std.fmt.allocPrint(a, "{d}", .{pid}));
+    var third: ?HWND = null;
+    if (startup != null) {
+        for (0..100) |_| {
+            third = FindWindowExW(null, null, wide("STATIC"), third_control);
+            if (third != null) break;
+            Sleep(50);
+        } else return error.MissingControl;
+        var owner: u32 = 0;
+        _ = GetWindowThreadProcessId(third.?, &owner);
+        if (owner != pid) return error.NotTestClient;
+        try expectFocus(third.?, "initial top window");
+        // Win32 does not promise creation order for the two inactive
+        // windows. Establish the same stack as the X11 fixture.
+        for ([_]HWND{ top[0], top[1], third.? }) |h| {
+            if (SetWindowPos(h, null, 0, 0, 0, 0, 0x13) == 0) return error.StackFailed;
+        }
+    }
     // Use our bounded framebuffer fixture as a terminal. New recognizes
     // the term suffix and waits for a sweep before starting this command.
     const name = try std.fmt.allocPrint(a, "rio-new-{d}-term", .{pid});
@@ -671,6 +690,19 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool) !void {
     }
     const manager_pid = GetProcessId(rio.id.?);
     const host = try manager(manager_pid);
+    if (startup) |reverse| {
+        try expectFrames(manager_pid, 12);
+        const windows = [_]HWND{ top[0], top[1], third.? };
+        for (0..reverse) |_| altTab(true);
+        // Same startup order as tests/rio-grab-focus.py startup-0..3.
+        const cycles = [_][]const u8{ "BCBC", "ABCA", "ABCA", "ABAB" };
+        for (cycles[reverse]) |letter| {
+            altTab(false);
+            try expectFocus(windows[letter - 'A'], "startup Alt-Tab");
+        }
+        std.debug.print("startup Alt-Tab after {d} reverse steps passed\n", .{reverse});
+        return;
+    }
     try expectFrames(manager_pid, 8);
     Sleep(350);
     try moveTo(buttons[1], 920, 420);
@@ -1038,9 +1070,14 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool) !void {
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
-    if (args.len == 2 and std.mem.eql(u8, args[1], "--controls")) return controls();
-    if (args.len == 3 and std.mem.eql(u8, args[1], "--reshape")) return realPicks(init, args[2], false);
-    if (args.len == 3 and std.mem.eql(u8, args[1], "--live-chord")) return realPicks(init, args[2], true);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--controls")) return controls(false);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--three")) return controls(true);
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--startup")) {
+        for (0..4) |reverse| try realPicks(init, args[2], false, reverse);
+        return;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--reshape")) return realPicks(init, args[2], false, null);
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--live-chord")) return realPicks(init, args[2], true, null);
     if (args.len == 3 and std.mem.eql(u8, args[1], "--child")) return child(init, args[2]);
     if (args.len != 2) return error.ExpectedRioExecutable;
     const path = try std.process.executablePathAlloc(init.io, a);

@@ -595,6 +595,7 @@ const Manager = struct {
     debug: bool = false,
     last_report: ?HWND = null,
     activation: u64 = 0,
+    startup_slots: [2]i64 = .{ -1, 0 },
     last_focus: [12]?HWND = @splat(null),
     history: @import("riohidden.zig").History(HWND) = .{},
     hidden: std.ArrayList(HWND) = .empty,
@@ -666,8 +667,9 @@ const Manager = struct {
             if (current == winh) other = c.thread;
             if (h == winh) tid = c.thread;
         }
-        if (tid == 0 or tid == other) return;
-        const attached = other != 0 and AttachThreadInput(me, other, 1) != 0;
+        // One application can own multiple top-level windows on one queue.
+        if (tid == 0 or current == h) return;
+        const attached = other != 0 and other != tid and AttachThreadInput(me, other, 1) != 0;
         defer if (attached) {
             _ = AttachThreadInput(me, other, 0);
         };
@@ -881,21 +883,35 @@ const Manager = struct {
     fn shuffle(m: *Manager, lower: bool) void {
         // Win32 can activate a window without raising it. Keep rio's
         // logical stack separate from the focus history used by Hide.
+        // scanwins includes the menu and sweep windows above the
+        // initial clients. Forward shuffle skips the tail link even
+        // when it belongs to a mapped window. A reverse rotation can
+        // move either of those unmapped entries into that position.
+        var floor = @min(m.startup_slots[0], m.startup_slots[1]);
+        for (m.clients.items) |c| floor = @min(floor, c.stack_order);
         var top: ?*Client = null;
         var last: ?*Client = null;
         for (m.clients.items) |*c| {
             if (c.state != .mapped or c.frames[0] == null) continue;
-            const h = c.window() orelse continue;
-            if (IsWindowVisible(h) == 0 or IsIconic(h) != 0) continue;
+            const handle = c.window() orelse continue;
+            if (IsWindowVisible(handle) == 0 or IsIconic(handle) != 0) continue;
             if (top == null or c.stack_order >= top.?.stack_order) top = c;
+            if (!lower and c.stack_order == floor) continue;
             if (last == null or c.stack_order < last.?.stack_order) last = c;
         }
-        if (top == last) return;
-        const first = top.?;
-        const target = last.?;
+        const first = top orelse return;
+        const target = last orelse return;
         const h = target.hwnd.?;
         if (lower) {
-            first.stack_order = target.stack_order - 1;
+            const slot = if (m.startup_slots[0] > m.startup_slots[1]) &m.startup_slots[0] else &m.startup_slots[1];
+            if (slot.* > first.stack_order) {
+                slot.* = floor - 1;
+                return;
+            }
+            if (first == target) return;
+            // Startup entries rotate past the unmapped slots. Retain
+            // the Windows lower-and-raise gesture for raised clients.
+            first.stack_order = if (first.stack_order < 0) floor - 1 else target.stack_order - 1;
             _ = SetWindowPos(first.hwnd.?, h, 0, 0, 0, 0, 0x13);
         } else {
             if (m.current == h) {
@@ -1553,6 +1569,10 @@ pub fn run(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, term: ?Str
         _ = UnhookWindowsHookEx(hook);
     };
     placeDesktop(host);
+    manager.refresh();
+    // EnumWindows visits the highest window first. Reserve the two
+    // positions above these clients for rio's unmapped windows.
+    for (manager.clients.items, 0..) |*c, i| c.stack_order = -2 - @as(i64, @intCast(i));
     if (SetTimer(host, 1, 100, null) == 0) return error.Timer;
     var queued_tabs: std.ArrayList(bool) = .empty;
     defer queued_tabs.deinit(a);
