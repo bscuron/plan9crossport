@@ -136,6 +136,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .p => return @import("pager.zig").run(io, alloc, env, args, out),
         .@"9fs" => return @import("services.zig").fs9(io, alloc, user, env, args),
         .@"venti/conf" => return @import("partconf.zig").venti.run(io, args, out),
+        .@"venti/printmap", .@"venti/printindex", .@"venti/printarenas" => return @import("ventiindexcmd.zig").inspect(io, alloc, cmd, args, out),
         .@"venti/buildindex", .@"venti/checkindex", .@"venti/syncindex" => return @import("ventiindexcmd.zig").maintain(io, alloc, cmd, args),
         .@"venti/fmtindex" => return @import("ventiindexcmd.zig").fmtIndex(io, alloc, args),
         .@"venti/fmtisect" => return @import("ventiindexcmd.zig").fmtSection(io, alloc, args),

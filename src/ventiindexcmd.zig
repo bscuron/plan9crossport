@@ -428,6 +428,84 @@ fn applyBatch(idx: *Index, names: []const Str, div: u64, lo: u32, hi: u32, recor
     }
 }
 
+const Command = @import("command.zig").Command;
+
+fn inspectUsage(cmd: Command) u8 {
+    const message = switch (cmd) {
+        .@"venti/printmap" => "printmap [-B blockcachesize] config",
+        .@"venti/printarenas" => "printarenas [-B blockcachesize] config [arenaname...]",
+        .@"venti/printindex" => "printindex [-B blockcachesize] config [isectname...]",
+        else => unreachable,
+    };
+    std.debug.print("usage: {s}\n", .{message});
+    return @intFromBool(cmd == .@"venti/printmap");
+}
+
+fn printMap(idx: *const Index, out: *Io.Writer) !void {
+    const div = ((@as(u64, 1) << 32) + idx.buckets - 1) / idx.buckets;
+    try out.print("index={s} version=1 blocksize={d} tabsize={d}\n\tbuckets={d} div={d}\n", .{
+        mem.sliceTo(&idx.name, 0), idx.sections.items[0].h.block_size, ix.table_size, idx.buckets, div,
+    });
+    for (idx.sections.items) |*s| try out.print("\tsect={s} for buckets [{d},{d})\n", .{ mem.sliceTo(&s.h.section, 0), s.h.start, s.h.stop });
+    for (idx.arenas.items) |*ar| try out.print("\tarena={s} at [{d},{d})\n", .{ mem.sliceTo(&ar.name, 0), ar.start, ar.stop });
+}
+
+fn printEntry(out: *Io.Writer, addr: u64, score: vt.Score, kind: u8, length: u16) !void {
+    try out.print("{d:>22} {x} {d:>3} {d:>5}\n", .{ addr, &score, kind, length });
+}
+
+fn requested(names: Args, label: Str) bool {
+    for (names) |name| if (eq(name, label)) return true;
+    return names.len == 0;
+}
+
+// Like the separate C inspection tools, read the directory and the index
+// independently so that a missing index entry doesn't hide an arena record.
+pub fn inspect(io: Io, a: Alloc, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
+    var args = argv;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const opt = args[0];
+        args = args[1..];
+        if (eq(opt, "--")) break;
+        if (opt[1] != 'B') return inspectUsage(cmd);
+        // A single block suffices for either sequential scan.
+        _ = value(opt[2..], &args) catch return inspectUsage(cmd);
+    }
+    if (args.len == 0 or (cmd == .@"venti/printmap" and args.len != 1)) return inspectUsage(cmd);
+    var idx = Index{ .io = io, .a = a, .readonly = true, .installed = true };
+    defer idx.deinit();
+    try idx.configure(args[0]);
+    try idx.assign();
+    try idx.install(false);
+    const names = args[1..];
+    switch (cmd) {
+        .@"venti/printmap" => try printMap(&idx, out),
+        .@"venti/printarenas" => for (idx.arenas.items) |*ar| {
+            if (!requested(names, mem.sliceTo(&ar.name, 0))) continue;
+            const buf = try a.alloc(u8, ar.arena.head.blocksize);
+            defer a.free(buf);
+            var dir = va.Directory{ .arena = &ar.arena, .buffer = buf };
+            while (try dir.next()) |rec| try printEntry(out, ar.start + rec.offset, rec.score, rec.kind, rec.length);
+        },
+        .@"venti/printindex" => for (idx.sections.items) |*s| {
+            const h = &s.h;
+            if (!requested(names, mem.sliceTo(&h.section, 0))) continue;
+            const buf = try a.alloc(u8, h.block_size);
+            defer a.free(buf);
+            for (0..h.blocks) |block| {
+                try s.disk.read(h.block_base + @as(u64, block) * h.block_size, buf);
+                const bucket = try ix.Bucket.open(buf, h.bucket_magic);
+                for (0..bucket.count) |i| {
+                    const entry = try bucket.get(i);
+                    try printEntry(out, entry.address, entry.score, entry.kind, entry.length);
+                }
+            }
+        },
+        else => unreachable,
+    }
+    return 0;
+}
+
 pub fn maintain(io: Io, a: Alloc, cmd: @import("command.zig").Command, argv: Args) !u8 {
     var args = argv;
     const check = cmd == .@"venti/checkindex";

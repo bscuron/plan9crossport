@@ -235,6 +235,21 @@ cp index2 original2
 "$nine" venti/fmtindex -a index.conf
 cmp original index
 cmp original2 index2
+# Inspect the arena directory before the index has been populated.
+"$nine" venti/printmap -B 16K index.conf >out
+grep -q '^index=ix version=1 blocksize=8192 tabsize=524288$' out
+grep -Fq 'sect=sec for buckets [0,159)' out
+grep -Fq 'sect=sec2 for buckets [159,318)' out
+grep -Fq 'arena=dst0 at [1048576,2080768)' out
+"$bin/venti/printarenas" -B16K index dst0 >list
+test -s list
+"$nine" venti/printarenas index.conf nowhere >out
+test ! -s out
+"$nine" venti/printarenas index.conf >list
+"$nine" venti/printindex index >out
+test ! -s out
+cmp index original
+cmp index2 original2
 # A missing bucket must stop a paged service before it opens its listener.
 if "$nine" venti/venti -rs -c index -a invalid >out 2>&1; then exit 1; fi
 grep -q 'IndexMismatch' out
@@ -251,6 +266,15 @@ cmp index2 original2
 cmp index2 original2
 "$nine" venti/buildindex -M 152 -b -i sec2 index.conf
 "$nine" venti/checkindex index.conf
+# Index order is by bucket. Arena order is by disk address.
+"$bin/venti/printindex" index.conf sec >out
+"$nine" venti/printindex index.conf sec2 >>out
+"$nine" venti/printindex index.conf >dump
+cmp out dump
+sort out >record
+sort list >dump
+cmp record dump
+cmp dst mirror
 cp index original
 cp index2 original2
 "$nine" venti/syncindex index

@@ -309,6 +309,9 @@ are separate processes and require an installation of their own.
 | `ramfs [-Dips] [-S service] [-m mountpoint]` | Serve an in-memory 9P2000 filesystem over standard I/O or a namespace socket |
 | `venti/venti [-rsdw] [-a address] [-B blockbytes] [-C databytes] [-I indexbytes] [-c config]` | Read and append blocks in Venti arena partitions |
 | `venti/fmtarenas [-4Z] [-a arenasize] [-b blocksize] name file` | Format an existing regular file as a Venti partition |
+| `venti/printmap [-B size] config` | List the configured bucket and arena address ranges. |
+| `venti/printarenas [-B size] config [arena ...]` | List directory entries in physical storage order. |
+| `venti/printindex [-B size] config [section ...]` | List stored entries in bucket order, including address, score, type and length. |
 | `venti/printarena [-o offset] file [offset]` | Inspect and verify raw or Whack-compressed arena clumps |
 | `venti/wrarena [-v] [-h host] [-M limit] [-o offset] file [clumpoffset]` | Replay verified clumps from a raw arena or a partition |
 | `venti/buildindex [-b] [-i section] config` | Populate index buckets and Bloom data from arena directories |
