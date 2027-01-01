@@ -247,7 +247,43 @@ test "libdraw named attachment, public screen, stacking and window origins" {
     if (env.get("P9_TEST_FONT")) |spec| try checkDisplayFormats(&d, spec);
 }
 
+fn checkNamedSubfonts(d: *Display) !void {
+    const key = "src/font/lucm/latin1.9";
+    var input = std.Io.Reader.fixed(@embedFile("font/fixed/4x6.0000"));
+    var first = try d.readNamedSubfont(key, &input, null);
+    var duplicate = std.Io.Reader.fixed(@embedFile("font/fixed/8x13.0000"));
+    var second = try d.readNamedSubfont(key, &duplicate, null);
+    var ref = (try d.lookupSubfont(key)).?;
+    try t.expectEqual(first.bits.id, ref.bits.id);
+    try t.expect(first.bits.id != second.bits.id);
+    first.deinit();
+    var built = try d.buildFont("15 13\n65 66 65 latin1.9\n", "src/font/lucm/test.font");
+    try t.expectEqual(4, (try built.measure(.{ .utf8 = "A" }, 1)).x);
+    try d.installSubfont("alias", &second);
+    d.uninstallSubfont(ref);
+    ref.deinit();
+    ref = (try d.lookupSubfont("alias")).?;
+    try t.expectEqual(second.bits.id, ref.bits.id);
+    try t.expect(try d.lookupSubfont(key) == null);
+    try t.expectEqual(4, (try built.measure(.{ .utf8 = "B" }, 1)).x);
+    built.deinit();
+    d.uninstallSubfont(second);
+    try t.expect(try d.lookupSubfont("alias") == null);
+    try d.installSubfont("last", &ref);
+    second.deinit();
+    ref.deinit();
+    try t.expect(try d.lookupSubfont("last") == null);
+
+    const regular = try d.openFont("src/font/lucm/latin1.9.font");
+    try t.expectEqual(9, (try regular.measure(.{ .utf8 = "A" }, 1)).x);
+    var retained = (try d.lookupSubfont(key)).?;
+    regular.deinit();
+    defer retained.deinit();
+    try t.expectEqual(9, retained.stringSize("A").x);
+}
+
 fn checkDisplayFormats(d: *Display, spec: []const u8) !void {
+    try checkNamedSubfonts(d);
     const Font = @import("font.zig").Font;
     for ([_]u8{ 0, 1, 2, 4, 8, 32 }, [_]i32{ 4, 5, 6, 7, 8, 8 }) |limit, width| {
         var local = try Font.openLocal(t.io, t.allocator, spec);
