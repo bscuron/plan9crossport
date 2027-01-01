@@ -878,9 +878,21 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
         const self = source.data.ptr == dst.data.ptr;
         // Overlapping self-copies hide the bounding rectangle and
         // write the result through the same saved image.
-        if (self and draw.rectXrect(read, clipped.dst)) draw.combinerect(&read, clipped.dst);
+        const overlap = self and draw.rectXrect(read, clipped.dst);
+        if (overlap) draw.combinerect(&read, clipped.dst);
         layer.save(layer.context, layer.id, read);
-        try drawPixels(dst, rect, source, sp, mask, mp, requested);
+        if (mask) |m| {
+            // libmemlayer passes the wrapped mask point from drawclip
+            // to the second draw against the saved image.
+            var at = draw.drawrepl(m.r, wrappedAdd(mp, wrappedSub(clipped.dst.min, rect.min)));
+            if (overlap) {
+                // The vertical adjustment in libmemlayer/draw.c also
+                // uses the already extended horizontal minimum.
+                at.x +%= clipped.dst.min.x -% read.min.x;
+                if (clipped.src.min.y < clipped.dst.min.y) at.y +%= read.min.x -% clipped.src.min.x;
+            }
+            try drawPixels(dst, clipped.dst, source, clipped.src.min, mask, at, requested);
+        } else try drawPixels(dst, rect, source, sp, mask, mp, requested);
         if (self) layer.save(layer.context, layer.id, clipped.dst);
         return;
     }
