@@ -119,6 +119,8 @@ const Generator = struct {
     defs: std.StringHashMapUnmanaged(Str) = .empty,
     states: std.StringHashMapUnmanaged(u6) = .empty,
     rules: std.ArrayList(Rule) = .empty,
+    condition_bytes: usize = 0,
+    condition_lists: std.StringHashMapUnmanaged(void) = .empty,
     nodes: usize = 0,
     line: usize = 0,
     warnings: ?*Io.Writer = null,
@@ -317,22 +319,41 @@ const Generator = struct {
         if (quote) return error.InvalidPattern;
         try Context.close(boundary, begin, w, g.a);
     }
-    fn rule(g: *Generator, pattern: Str, action: Str) !void {
-        var s = pattern;
-        var mask: u64 = std.math.maxInt(u64);
-        if (starts(s, "<")) {
-            const end = std.mem.findScalar(u8, s, '>') orelse return error.UnknownState;
-            var keys = std.mem.tokenizeScalar(u8, s[1..end], ',');
-            mask = 0;
-            while (keys.next()) |key| {
-                const state = g.states.get(key) orelse {
-                    try g.diagnostic("{d}: (Warning) Undefined start condition {s}", .{ g.line, key });
-                    continue;
-                };
+    // A start list is read before pattern whitespace is significant.
+    // Lex stores ordered lists of state numbers terminated by a zero,
+    // sharing identical lists but charging for repeated names in a list.
+    fn conditions(g: *Generator, line: *Str) !u64 {
+        if (!starts(line.*, "<")) return std.math.maxInt(u64);
+        line.* = line.*[1..];
+        var mask: u64 = 0;
+        var ids: [256]u8 = undefined;
+        var n: usize = 0;
+        while (true) {
+            const end = std.mem.findAny(u8, line.*, ",>") orelse return error.UnknownState;
+            // An empty entry returns its delimiter as a literal character.
+            if (end == 0) return std.math.maxInt(u64);
+            const key = line.*[0..end];
+            if (g.states.get(key)) |state| {
                 mask |= @as(u64, 1) << state;
+                if (n == ids.len) return error.TooManyConditionsUsed;
+                ids[n] = @as(u8, state) + 1;
+                n += 1;
+            } else {
+                try g.diagnostic("{d}: (Warning) Undefined start condition {s}", .{ g.line, key });
             }
-            s = s[end + 1 ..];
+            const done = line.*[end] == '>';
+            line.* = line.*[end + 1 ..];
+            if (done) break;
         }
+        if (!g.condition_lists.contains(ids[0..n])) {
+            g.condition_bytes += n + 1;
+            if (g.condition_bytes > ids.len) return error.TooManyConditionsUsed;
+            try g.condition_lists.put(g.a, try g.a.dupe(u8, ids[0..n]), {});
+        }
+        return mask;
+    }
+    fn rule(g: *Generator, pattern: Str, action: Str, mask: u64) !void {
+        var s = pattern;
         const bol = starts(s, "^");
         if (bol) s = s[1..];
         var pattern_out = Io.Writer.Allocating.init(g.a);
@@ -394,7 +415,7 @@ const Generator = struct {
         var trailer = Io.Writer.Allocating.init(g.a);
         while (lines.next()) |raw| {
             g.line += 1;
-            const line = std.mem.trimEnd(u8, raw, "\r");
+            var line = std.mem.trimEnd(u8, raw, "\r");
             if (section == 2) {
                 try trailer.writer.print("{s}\n", .{line});
                 continue;
@@ -455,6 +476,7 @@ const Generator = struct {
                 }
                 continue;
             }
+            const mask = try g.conditions(&line);
             var quote = false;
             var cls = false;
             var i: usize = 0;
@@ -502,14 +524,14 @@ const Generator = struct {
             // collecting the action consumed more physical lines.
             const last = g.line;
             g.line = opening;
-            try g.rule(line[0..i], action);
+            try g.rule(line[0..i], action, mask);
             g.line = last;
         }
         if (embedded) return error.PrematureEof;
         if (section == 0) return error.NoRules;
         // The reference scanner consumes input silently for an empty
         // rules section. A negated empty class includes newlines in lex.
-        if (g.rules.items.len == 0) try g.rule("[^]", ";");
+        if (g.rules.items.len == 0) try g.rule("[^]", ";", std.math.maxInt(u64));
         try g.tables(w);
         if (std.mem.find(u8, input, "yywrap") == null) try w.writeAll("#define yywrap() 1\n");
         try w.writeAll(scanner_start);
@@ -734,6 +756,7 @@ pub fn run(io: Io, alloc: Allocator, args: []const [:0]const u8, out: *Io.Writer
             error.IncompleteComment => try g.diagnostic("(Error) EOF inside comment", .{}),
             error.IncompleteQuote => try g.diagnostic("(Error) EOF in string or character constant", .{}),
             error.UnterminatedQuote => try g.diagnostic("{d}: (Error) Non-terminated string or character constant", .{g.line}),
+            error.TooManyConditionsUsed => try g.diagnostic("{d}: (Error) Too many start conditions used", .{g.line}),
             error.StartConditionsTooLong => try g.diagnostic("{d}: (Error) Start conditions too long", .{g.line + 1}),
             error.TooManyDefinitions => try g.diagnostic("{d}: (Error) Too many definitions", .{g.line + 1}),
             error.DefinitionsTooLong => try g.diagnostic("{d}: (Error) Definitions too long", .{g.line + 1}),
@@ -803,7 +826,7 @@ test "lex repeats the current concatenation and retains the finite range minimum
         .{ .pattern = "a{2}+", .input = "aaaaa", .length = 4 },
         .{ .pattern = "\"ab\"+", .input = "abab", .length = 4 },
     }) |case| {
-        try g.rule(case.pattern, "");
+        try g.rule(case.pattern, "", std.math.maxInt(u64));
         const found = try g.rules.getLast().re.find(case.input, 0);
         try std.testing.expectEqual(case.length, if (found) |m| m.groups[0].?.end else null);
     }

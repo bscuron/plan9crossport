@@ -1,5 +1,6 @@
 """Compare lex diagnostics and compile both generators' synthetic C scanners."""
 from pathlib import Path
+from itertools import islice, permutations
 import os
 import subprocess
 import tempfile
@@ -121,3 +122,19 @@ compare('%{\nint yyinput(void);\nvoid yyunput(int);\nvoid yyoutput(int);\n%}\n'
 compare('%s BODY\n%%\na { BEGIN BODY; printf("%d", (int)YYSTATE); }\n'
         '<BODY>b { BEGIN INITIAL; printf("%d", (int)YYSTATE); }' + trailer,
         "-t", scan=b"abab\n")
+
+# Whitespace belongs to the name. An empty name hands its delimiter
+# back to the pattern parser. State masks also apply at line boundaries.
+for pattern in ("<INITIAL, A>x", "<INITIAL,A>x", "<,A>x", "<>x", "<INITIAL,>x",
+                "<A>^x", "<INITIAL>^x", "<A>x|y", "<INITIAL>^x$", "<A>x$"):
+    compare('%s A\n%%\na BEGIN A;\nb BEGIN INITIAL;\n' + pattern +
+            ' { printf("[%s]",yytext); }\n. ECHO;' + trailer, "-t",
+            scan=b"xxxya\nxxxybx,yx\nx\nax\nx\n>x,A>x\n")
+
+# The 256-byte pool reuses identical, ordered, NUL-terminated lists.
+names = "ABCDEFGH"
+groups = list(islice(permutations(names, 5), 42))
+for last in ("ABC", "ABCD", "AABC", "XXXA"):
+    cases = [groups[0]] + groups + [last]
+    compare("%s " + ",".join(names) + "\n%%\n" +
+            "".join("<" + ",".join(group) + ">a ;\n" for group in cases) + "%%\n")
