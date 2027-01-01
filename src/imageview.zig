@@ -163,10 +163,10 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
                 const changed = d.Dx(next.r) != d.Dx(im.r) or d.Dy(next.r) != d.Dy(im.r);
                 im.deinit();
                 im = next;
-                if (changed) {
-                    if (auto_resize) try resizeToImage(&win, im);
-                    view.reset(canvas, im, inset);
-                }
+                // Each incoming field pair invokes eresized(0), even when
+                // its dimensions match the previous frame.
+                if (auto_resize) try resizeToImage(&win, im);
+                if (changed) view.reset(canvas, im, inset);
                 dirty = true;
                 stepping = false;
                 continue;
@@ -190,6 +190,7 @@ fn playInput(io: Io, a: Alloc, env: *const Env, title: Str, data: Str, size: ?Wi
             const next = try mem.readmemimage(a, &src);
             im.deinit();
             im = next;
+            if (auto_resize) try resizeToImage(&win, im);
             dirty = true;
             started = Io.Timestamp.now(io, .awake).toMilliseconds();
             continue;
