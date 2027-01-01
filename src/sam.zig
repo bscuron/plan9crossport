@@ -563,18 +563,31 @@ const Editor = struct {
         }
         return e.executeAt(group, p, initial, depth, addr);
     }
+    fn acmeError(e: *Editor, comptime format: Str, args: anytype) anyerror {
+        const menu = e.owner orelse return error.Command;
+        menu.acme_error = std.fmt.allocPrint(e.a, "Edit: " ++ format ++ "\n", args) catch return error.OutOfMemory;
+        return error.AcmeDiagnostic;
+    }
     fn executeAt(e: *Editor, group: *ChangeGroup, rest: Parser, initial: Range, depth: usize, addr: ?Range) anyerror!void {
         var p = rest;
         p.skip();
         const cmd = p.take();
-        if (e.acme_edit and cmd == '=') return e.acmePosition(addr orelse initial, p.s);
+        if (e.acme_edit) switch (cmd) {
+            '=' => return e.acmePosition(addr orelse initial, p.s),
+            '!', 'k', 'n', 'q' => return e.acmeError("unknown command {c}", .{cmd}),
+            '}' => return e.acmeError("right brace with no left brace", .{}),
+            else => {},
+        };
         const blank = std.ascii.isWhitespace(p.peek());
         p.skip();
         const d = addr orelse initial;
         const s = e.text[d.start..d.end];
         if (addr != null and Parser.noAddress(cmd, p)) return error.NoAddress;
         if (std.mem.findScalar(u8, "efrw", cmd) != null and p.s.len > 0 and !blank) return error.Blank;
-        if (std.mem.findScalar(u8, "dpkqn", cmd) != null) try p.finish();
+        if (std.mem.findScalar(u8, "dpkqn", cmd) != null) {
+            if (e.acme_edit and p.s.len != 0) return e.acmeError("newline expected (saw {c})", .{p.peek()});
+            try p.finish();
+        }
         if (cmd != '=' and cmd != 'k' and cmd != 'w' and cmd != '>' and cmd != '!' and cmd != 'm' and cmd != 't') e.dot = d;
         if ((depth > 0 or group.file_loop) and std.mem.findScalar(u8, "<>|erw", cmd) != null) {
             if (e.nested) |plan| {
@@ -599,6 +612,11 @@ const Editor = struct {
             'X', 'Y' => try (e.owner orelse return error.Command).fileLoop(group, cmd, &p, !blank and p.s.len != 0),
             '!', '|', '>', '<' => try (e.shell orelse return error.Command).run(e, cmd, p.s, d),
             'w', 'e', 'r', 'n', 'f' => {
+                if (e.acme_edit and cmd == 'f' and p.s.len == 0) {
+                    const menu = e.owner.?;
+                    try e.out.print("{c}+{c} {s}\n", .{ @as(u8, if (e.modified) '\'' else ' '), @as(u8, if (menu.current == e) '.' else ' '), e.name });
+                    return;
+                }
                 if (depth > 0 and cmd != 'r') return error.Command;
                 try e.fileCommand(cmd, p.s, addr orelse if (cmd == 'w') span(0, e.text.len) else d);
             },
@@ -606,6 +624,7 @@ const Editor = struct {
                 while (p.s.len != 0) {
                     const len = try p.num(0);
                     if (p.take() != ':' or len > p.s.len) return error.Command;
+                    if (e.acme_edit) e.dot = d;
                     try e.execute(group, p.s[0..len], d, depth + 1);
                     p.s = p.s[len..];
                 }
@@ -689,7 +708,7 @@ const Editor = struct {
                     var pos = d.start;
                     while (pos < d.end) {
                         const stop = @min(d.end, endLine(e.text, pos));
-                        try e.execute(group, p.s, span(pos, stop), depth + 1);
+                        try e.execute(group, if (e.acme_edit and p.s.len == 0) "p" else p.s, span(pos, stop), depth + 1);
                         pos = stop;
                     }
                     return;
@@ -699,6 +718,7 @@ const Editor = struct {
                 if (std.ascii.isAlphanumeric(delim) or delim == '\\') return e.badDelimiter(delim);
                 var r = re.EditorMatcher{ .re = try e.regex(&p, delim) };
                 defer r.deinit();
+                if (e.acme_edit and cmd != 's' and std.mem.trim(u8, p.s, " \t").len == 0) p.s = "p";
                 if (cmd == 'g' or cmd == 'v') {
                     if ((try r.findSam(e.text, d) != null) == (cmd == 'g')) try e.execute(group, p.s, d, depth + 1);
                     return;
@@ -734,6 +754,7 @@ const Editor = struct {
             },
             '}' => return error.UnmatchedBrace,
             else => {
+                if (e.acme_edit) return e.acmeError("unknown command {s}", .{rest.s[0..next(rest.s, 0)]});
                 if (e.owner == null) return error.Command;
                 e.message("?unknown command `{c}'\n", .{cmd});
                 return error.Reported;
@@ -741,6 +762,7 @@ const Editor = struct {
         }
     }
     fn badDelimiter(e: *Editor, delim: u8) !void {
+        if (e.acme_edit) return e.acmeError("bad delimiter {c}\n", .{delim});
         if (e.owner == null) return error.Delimiter;
         e.message("?bad delimiter `{c}'\n", .{delim});
         return error.Reported;
@@ -817,16 +839,47 @@ fn continuation(a: Alloc, line: Str) !Continuation {
     if (trimmed.len > 1 and std.mem.indexOfScalar(u8, "0123456789,+-.$;' /?", trimmed[trimmed.len - 2]) == null) return .done;
     return .text;
 }
+// In Acme the first member may immediately follow the opening brace.
+// Only a brace in command position starts a group. A regexp or text
+// operand can itself contain a brace.
+fn acmeGroup(a: Alloc, line: Str) !?usize {
+    if (std.mem.findScalar(u8, line, '{') == null) return null;
+    var p = Parser{ .s = line };
+    while (p.s.len != 0) {
+        switch (p.take()) {
+            '{' => return line.len - p.s.len,
+            ' ', '\t', '0'...'9', ',', ';', '.', '$', '\'', '+', '-', '#' => {},
+            '/', '?', '"' => |delim| _ = try p.field(a, delim, .pattern),
+            'x', 'X', 'y', 'Y', 'g', 'v' => |cmd| {
+                if ((cmd == 'x' or cmd == 'X') and std.ascii.isWhitespace(p.peek())) continue;
+                p.skip();
+                const delim = p.take();
+                if (delim == 0) return null;
+                _ = try p.field(a, delim, .pattern);
+            },
+            else => return null,
+        }
+    }
+    return null;
+}
 fn readCommand(a: Alloc, r: *Io.Reader, depth: usize) anyerror!?Str {
+    return readCommandFrom(a, r, depth, false, null);
+}
+fn readCommandFrom(a: Alloc, r: *Io.Reader, depth: usize, acme: bool, first: ?Str) anyerror!?Str {
     if (depth > 64) return error.Nesting;
-    const line = try readLine(a, r) orelse return null;
+    const line = first orelse try readLine(a, r) orelse return null;
     const trimmed = std.mem.trimEnd(u8, line, " \t");
-    const kind = try continuation(a, line);
-    if (kind == .done) return line;
+    const open = if (acme) try acmeGroup(a, line) else null;
+    const kind = if (open != null) Continuation.group else try continuation(a, line);
+    if (kind == .done or (acme and kind == .group and open == null)) return line;
     if (kind == .group) {
         var script = Io.Writer.Allocating.init(a);
-        try script.writer.writeAll(trimmed);
-        while (try readCommand(a, r, depth + 1)) |part| {
+        const end = open orelse trimmed.len;
+        try script.writer.writeAll(line[0..end]);
+        const tail = std.mem.trimStart(u8, line[end..], " \t");
+        var pending: ?Str = if (tail.len != 0) tail else null;
+        while (try readCommandFrom(a, r, depth + 1, acme, pending)) |part| {
+            pending = null;
             if (std.mem.eql(u8, std.mem.trim(u8, part, " \t"), "}")) break;
             try script.writer.print("{d}:", .{part.len});
             try script.writer.writeAll(part);
@@ -848,6 +901,7 @@ fn readCommand(a: Alloc, r: *Io.Reader, depth: usize) anyerror!?Str {
     return command.written();
 }
 const Menu = struct {
+    acme_error: ?Str = null,
     serial: usize = 0,
     shell: Shell,
     a: Alloc,
@@ -929,7 +983,7 @@ const Menu = struct {
     fn matches(m: *Menu, e: *Editor, pattern: *const re.Regex) !bool {
         // File expressions match the entire menu line, including its
         // changed/current flags and the newline after the name.
-        const label = try std.fmt.allocPrint(m.scratch, "{c}-{c} {s}\n", .{ @as(u8, if (e.modified) '\'' else ' '), @as(u8, if (m.current == e) '.' else ' '), e.name });
+        const label = try std.fmt.allocPrint(m.scratch, "{c}{c}{c} {s}\n", .{ @as(u8, if (e.modified) '\'' else ' '), @as(u8, if (e.acme_edit) '+' else '-'), @as(u8, if (m.current == e) '.' else ' '), e.name });
         defer m.scratch.free(label);
         return try pattern.find(label, 0) != null;
     }
@@ -1032,6 +1086,7 @@ const Menu = struct {
         defer if (filter) |*r| r.deinit();
         p.skip();
         for (m.files.items) |e| {
+            if (e.acme_edit and filter == null and e.name.len == 0) continue;
             if (filter) |*r| if ((try m.matches(e, r)) != (op == 'X')) continue;
             m.load(e);
             try group.run(e, if (p.s.len == 0) "f" else p.s);
@@ -1303,9 +1358,14 @@ pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script:
     }
     menu.current = &editors[0];
     var reader = Io.Reader.fixed(script);
-    while (try readCommand(arena, &reader, 0)) |cmd| {
+    while (try readCommandFrom(arena, &reader, 0, true, null)) |cmd| {
         const current = menu.current.?;
-        try current.command(cmd);
+        current.command(cmd) catch |err| {
+            if (err != error.AcmeDiagnostic) return err;
+            // The host executes deferred file operations only on success.
+            for (files) |*file| file.nested = .{};
+            return .{ .output = menu.acme_error.?, .pattern = menu.last_pattern };
+        };
         for (files) |file| if (file.nested.op != 0) {
             for (files, editors) |f, *e| if (e.revision != 0 or !std.mem.eql(u8, f.text, e.text)) return error.MixedCommands;
             if (reader.bufferedLen() != 0) return error.MixedCommands;
