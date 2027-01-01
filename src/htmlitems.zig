@@ -188,7 +188,27 @@ pub const IFsmap = 0x00400000;
 
 pub const Anchor = struct { next: ?*Anchor, index: usize, name: ?Str, href: ?Str, target: usize };
 pub const DestAnchor = struct { next: ?*DestAnchor, index: usize, name: Str, item: *Item };
-pub const Itext = struct { s: Str, fnt: u8, fg: u32, ul: u8, voff: u8 = 128 };
+// html.h packs the style and size into Itext.fnt as style*NumSize + size.
+// The offset is biased so that the baseline fits in an unsigned byte.
+pub const FntR = 0;
+pub const FntI = 1;
+pub const FntB = 2;
+pub const FntT = 3;
+pub const NumStyle = 4;
+pub const Tiny = 0;
+pub const Small = 1;
+pub const Normal = 2;
+pub const Large = 3;
+pub const Verylarge = 4;
+pub const NumSize = 5;
+pub const NumFnt = NumStyle * NumSize;
+pub const DefFnt = FntR * NumSize + Normal;
+pub const Voffbias = 128;
+pub const ULnone = 0;
+pub const ULunder = 1;
+pub const ULmid = 2;
+
+pub const Itext = struct { s: Str, fnt: u8, fg: u32, ul: u8, voff: u8 = Voffbias };
 pub const Irule = struct { alignment: Align, size: u32, noshade: bool, wspec: Dimen };
 pub const Map = struct {
     next: ?*Map,
@@ -916,8 +936,8 @@ const Builder = struct {
             b.header_bold = false;
             b.state |= IFcleft | IFcright;
             if (open) {
-                b.sizes.push(5 -| h);
-                b.fonts.push(if (h == 1) 2 else b.fonts.top() orelse 0);
+                b.sizes.push(Verylarge -| (h - 1));
+                b.fonts.push(if (h == 1) FntB else b.fonts.top() orelse FntR);
             } else {
                 b.sizes.pop();
                 b.fonts.pop();
@@ -950,12 +970,14 @@ const Builder = struct {
     }
 
     fn textData(b: *Builder, s: Str) Item.Data {
+        const style: u8 = if (b.header_bold) FntB else b.fonts.top() orelse FntR;
+        const size: u8 = @intCast(std.math.clamp(b.sizes.top() orelse Normal, Tiny, Verylarge));
         return .{ .text = .{
             .s = s,
-            .fnt = (if (b.header_bold) @as(u8, 2) else b.fonts.top() orelse 0) * 5 + @as(u8, @intCast(std.math.clamp(b.sizes.top() orelse 2, 0, 4))),
+            .fnt = style * NumSize + size,
             .fg = b.foreground,
-            .voff = b.offsets.current orelse 128,
-            .ul = b.lines.current orelse 0,
+            .voff = b.offsets.current orelse Voffbias,
+            .ul = b.lines.current orelse ULnone,
         } };
     }
 
@@ -1419,9 +1441,9 @@ fn color(tok: Token, key: Str, default: u32) u32 {
 }
 
 fn font(tok: Token) ?u8 {
-    if (tok.is("b") or tok.is("strong")) return 2;
-    if (tok.is("i") or tok.is("em") or tok.is("cite") or tok.is("var") or tok.is("dfn") or tok.is("address")) return 1;
-    if (tok.is("tt") or tok.is("code") or tok.is("kbd") or tok.is("samp")) return 3;
+    if (tok.is("b") or tok.is("strong")) return FntB;
+    if (tok.is("i") or tok.is("em") or tok.is("cite") or tok.is("var") or tok.is("dfn") or tok.is("address")) return FntI;
+    if (tok.is("tt") or tok.is("code") or tok.is("kbd") or tok.is("samp")) return FntT;
     return null;
 }
 
@@ -1643,7 +1665,7 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
     if (media != .html) {
         b.state = 0;
         b.literal = true;
-        b.fonts.push(3);
+        b.fonts.push(FntT);
         // getplaindata emits one token per line, including the newline.
         var rest = normalized;
         while (rest.len != 0) {
@@ -1717,7 +1739,7 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             const name = tok.value("name");
             if (try b.url(tok, "href")) |href| {
                 try b.link(name, href, try b.target(tok));
-                b.lines.push(1);
+                b.lines.push(ULunder);
                 b.pushColor(doc.link);
             }
             if (name) |dest| {
@@ -1791,12 +1813,15 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             if (!open) continue;
             const size = try number(b.shared.warnings, tok, "size", 2);
             const width = try Dimen.parseWithWarnings(b.shared.warnings, tok.attribute("width") orelse "");
-            _ = try b.tagged(tok, .{ .rule = .{
-                .alignment = alignment(tok, .center),
-                .size = size,
-                .noshade = try flag(b.shared.warnings, tok, "noshade") != 0,
-                .wspec = if (dimenkind(width) == .none) Dimen.make(.percent, 100) else width,
-            } });
+            _ = try b.tagged(tok, .{
+                .rule = .{
+                    .alignment = alignment(tok, .center),
+                    .size = size,
+                    // Irule.noshade is an unsigned byte, even for numeric flags.
+                    .noshade = (try flag(b.shared.warnings, tok, "noshade")) & 0xff != 0,
+                    .wspec = if (dimenkind(width) == .none) Dimen.make(.percent, 100) else width,
+                },
+            });
             b.lineBreak(false);
         } else if (tok.is("p") or tok.is("div") or tok.is("center") or heading(tok) != null) {
             b.formattedBlock(tok, heading(tok));
@@ -1806,7 +1831,7 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             if (open) {
                 b.skip_white = false;
                 b.state &= ~@as(u32, IFwrap);
-                b.fonts.push(3);
+                b.fonts.push(FntT);
             } else {
                 b.state |= IFwrap;
                 if (b.literal) b.fonts.pop();
@@ -1839,11 +1864,11 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             }
             b.header_bold = false;
             if (open) {
-                var sz = b.sizes.top() orelse 2;
+                var sz = b.sizes.top() orelse Normal;
                 if (tok.value("size")) |input| {
                     sz = switch (if (input.len == 0) 0 else input[0]) {
-                        '+' => 2 +% b.size_adjust +% signedDecimal(input[1..]),
-                        '-' => 2 +% b.size_adjust -% signedDecimal(input[1..]),
+                        '+' => Normal +% b.size_adjust +% signedDecimal(input[1..]),
+                        '-' => Normal +% b.size_adjust -% signedDecimal(input[1..]),
                         else => signedDecimal(input) -% 1,
                     };
                 }
@@ -1855,20 +1880,20 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             }
         } else if (tok.is("big") or tok.is("small")) {
             b.header_bold = false;
-            if (open) b.sizes.push(b.size_adjust +% @as(i32, if (tok.is("big")) 3 else 1)) else b.sizes.pop();
+            if (open) b.sizes.push(b.size_adjust +% @as(i32, if (tok.is("big")) Large else Small)) else b.sizes.pop();
         } else if (tok.is("sup") or tok.is("sub")) {
             if (open or b.offsets.current != null) b.header_bold = false;
             if (open) {
-                const offset = b.offsets.current orelse 128;
+                const offset = b.offsets.current orelse Voffbias;
                 b.offsets.push(if (tok.is("sup")) offset -% 6 else offset +% 4);
-                b.sizes.push((b.sizes.top() orelse 2) -% 1);
+                b.sizes.push((b.sizes.top() orelse Normal) -% 1);
             } else if (b.offsets.pop() != null) b.sizes.pop();
         } else if (font(tok)) |style| {
             b.header_bold = false;
             if (tok.is("address")) b.block(true);
             if (open) b.fonts.push(style) else b.fonts.pop();
         } else if (tok.is("u") or tok.is("strike")) {
-            if (open) b.lines.push(if (tok.is("u")) 1 else 2) else _ = b.lines.pop();
+            if (open) b.lines.push(if (tok.is("u")) ULunder else ULmid) else _ = b.lines.pop();
         } else if (options.warnings != null) {
             if (tok.is("applet")) {
                 if (open) try b.warn("warning: <APPLET> ignored", .{});
@@ -2485,4 +2510,38 @@ test "libhtml only defaults floating image spacing when hspace is absent" {
         item = item.?.next;
     }
     try t.expect(item == null);
+}
+
+test "libhtml packed font, decoration and baseline fields follow html.h" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "base<u><b><sup>B</sup></b></u><strike><i><sub>I</sub></i></strike>" ++
+        "<tt><big>T</big></tt><h1>H</h1><h6>h</h6>", "", .utf8);
+    defer doc.deinit();
+    try t.expectEqual(20, NumFnt);
+    const expected = [_][3]u8{
+        .{ DefFnt, Voffbias, ULnone },
+        .{ FntB * NumSize + Small, Voffbias - 6, ULunder },
+        .{ FntI * NumSize + Small, Voffbias + 4, ULmid },
+        .{ FntT * NumSize + Large, Voffbias, ULnone },
+        .{ FntB * NumSize + Verylarge, Voffbias, ULnone },
+        .{ FntR * NumSize + Tiny, Voffbias, ULnone },
+    };
+    var item = doc.items;
+    for (expected) |fields| {
+        const text = item.?.data.text;
+        try t.expectEqual(fields, [3]u8{ text.fnt, text.voff, text.ul });
+        item = item.?.next;
+    }
+    try t.expect(item == null);
+}
+
+test "libhtml rule shading uses the low byte of the parsed flag" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<hr noshade=256><hr noshade=-256><hr noshade=257><hr noshade=-1><hr noshade>", "", .utf8);
+    defer doc.deinit();
+    var item = doc.items;
+    for ([_]bool{ false, false, true, true, true }) |expected| {
+        try t.expectEqual(expected, item.?.data.rule.noshade);
+        item = item.?.next;
+    }
 }
