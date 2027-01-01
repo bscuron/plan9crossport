@@ -1015,3 +1015,12 @@ the authentication fid, then fswalk the attached fid with a nil path.
 The resulting Twalk clones 1 to 0 with zero names. Close the clone
 and attached fid, then attach without authentication or an attach name.
 The last request reuses fid 1 and carries NOFID and an empty name.
+
+### lib9pclient root ownership
+
+Use a C fsinit session with no root and a private socket pair. Authenticate
+on fid 0, attach fid 1, close the authentication fid, then install fid 1
+with fssetroot. Walk dir to fid 0 and replace the root with that fid.
+The C client issues no clunk for the replaced root and immediately reuses
+fid 1 to walk sub. Closing sub and unmounting clunk 1 then 0. A separate
+loopback test verifies that a borrowed session root survives mux cleanup.

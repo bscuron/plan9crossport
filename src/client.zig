@@ -67,6 +67,7 @@ pub const Multiplexer = struct {
     fid_lock: Io.Mutex,
     free_fids: std.ArrayList(u32),
     next_fid: u32,
+    root_file: ?File,
 
     pub fn init(m: *Multiplexer, io: Io, allocator: std.mem.Allocator, base: *Client) !void {
         if (base.shared != null) return error.Busy;
@@ -75,9 +76,53 @@ pub const Multiplexer = struct {
         m.next_fid = 0;
         m.transport = .{ .base = base, .allocator = allocator };
         m.dispatcher = try Dispatcher.init(io, allocator, &m.transport, 0, 256);
+        errdefer m.dispatcher.deinit(allocator);
+        m.root_file = null;
+        if (base.root_fid != p.nofid) {
+            // Give the borrowed root a separate reply buffer like other
+            // multiplexed files. The session still owns its fid.
+            const c = try allocator.create(Client);
+            c.* = m.client(base.root_fid);
+            c.root_fid = base.root_fid;
+            c.root_qid = base.root_qid;
+            m.root_file = .{ .client = c, .fid = base.root_fid, .qid = base.root_qid };
+        }
     }
-    /// Close managed files and join all callers first. The original session retains the connection.
+
+    /// fsroot borrows the current file until setRoot or deinit. Do not
+    /// close it or share its reply buffer between concurrent calls.
+    pub fn root(m: *const Multiplexer) ?*const File {
+        return if (m.root_file) |*f| f else null;
+    }
+
+    /// fssetroot takes ownership of a managed fid. As in lib9pclient,
+    /// replacement returns the old number without clunking it. Only
+    /// change the root while no other callers are using the multiplexer.
+    pub fn setRoot(m: *Multiplexer, file: ?File) !void {
+        if (file) |f| {
+            if (!f.managed or f.client.shared != m) return error.WrongSession;
+            if (m.root_file) |old| if (old.client == f.client) return;
+        }
+        m.dropRoot(false);
+        m.root_file = file;
+    }
+
+    fn dropRoot(m: *Multiplexer, clunk: bool) void {
+        const f = m.root_file orelse return;
+        m.root_file = null;
+        if (!f.managed) {
+            m.transport.allocator.destroy(f.client);
+        } else if (clunk) {
+            f.close();
+        } else {
+            f.release();
+        }
+    }
+
+    /// Join callers and close non-root managed files first. The original
+    /// session retains its connection and any root it supplied to init.
     pub fn deinit(m: *Multiplexer) void {
+        m.dropRoot(true);
         m.free_fids.deinit(m.transport.allocator);
         m.dispatcher.deinit(m.transport.allocator);
         m.* = undefined;
@@ -90,8 +135,8 @@ pub const Multiplexer = struct {
             .writer = base.writer,
             .limit = base.limit,
             .unit = base.unit,
-            .root_fid = base.root_fid,
-            .root_qid = base.root_qid,
+            .root_fid = if (m.root_file) |f| f.fid else p.nofid,
+            .root_qid = if (m.root_file) |f| f.qid else .{},
             .fid = fid,
             .debug = base.debug,
             .quiet = base.quiet,
@@ -161,8 +206,8 @@ pub const Multiplexer = struct {
     /// Each managed file owns its fid until close or remove. Do not
     /// interleave manually numbered clients with managed operations.
     pub fn walk(m: *Multiplexer, path: Str) !File {
-        const base = m.transport.base;
-        return m.walkFrom(base.root_fid, base.root_qid, path);
+        const f = m.root() orelse return error.NoRoot;
+        return f.walk(path);
     }
 
     fn walkFrom(m: *Multiplexer, fid: u32, qid: p.Qid, path: Str) !File {
@@ -278,6 +323,9 @@ pub const Client = struct {
     }
     pub fn mount(c: *Client, user: Str, aname: Str) !void {
         try c.negotiate();
+        try c.attachRoot(user, aname);
+    }
+    fn attachRoot(c: *Client, user: Str, aname: Str) !void {
         c.root_qid = (try c.call(.{ .kind = .Tattach, .fid = c.root_fid, .uname = user, .aname = aname })).qid;
     }
     pub fn walk(c: *Client, path: Str) !void {
@@ -779,17 +827,27 @@ pub const Session = struct {
     output: Io.net.Stream.Writer,
     client: Client,
 
+    /// Dial and negotiate only. Use Multiplexer.auth, attach and setRoot
+    /// to establish a root after the caller's authentication exchange.
+    pub fn init(s: *Session, io: Io, address: Str, debug: bool) !void {
+        s.stream = try dial(io, address);
+        errdefer s.stream.close(io);
+        s.input = s.stream.reader(io, &s.rb);
+        s.output = s.stream.writer(io, &s.wb);
+        s.client = .{ .reader = &s.input.interface, .writer = &s.output.interface, .debug = debug, .root_fid = p.nofid };
+        try s.client.negotiate();
+    }
+
     pub fn connect(s: *Session, io: Io, address: Str, user: Str, aname: Str, debug: bool) !void {
         try s.connectAt(io, address, user, aname, debug, 1);
     }
 
     fn connectAt(s: *Session, io: Io, address: Str, user: Str, aname: Str, debug: bool, root_fid: u32) !void {
-        s.stream = try dial(io, address);
+        try s.init(io, address, debug);
         errdefer s.stream.close(io);
-        s.input = s.stream.reader(io, &s.rb);
-        s.output = s.stream.writer(io, &s.wb);
-        s.client = .{ .reader = &s.input.interface, .writer = &s.output.interface, .debug = debug, .root_fid = root_fid, .fid = root_fid + 1 };
-        try s.client.mount(user, aname);
+        s.client.root_fid = root_fid;
+        s.client.fid = root_fid + 1;
+        try s.client.attachRoot(user, aname);
     }
     pub fn close(s: *Session, io: Io) void {
         s.stream.close(io);
@@ -1652,4 +1710,83 @@ test "lib9pclient auth and attach borrow afids and recycle failed reservations" 
         if (kind == .Twalk) try t.expectEqual(0, msg.newfid);
     }
     try t.expectEqual(0, wire.bufferedLen());
+}
+
+test "lib9pclient fssetroot recycles a replaced root and clunks only the final root" {
+    const t = std.testing;
+    var replies: [512]u8 = undefined;
+    var len: usize = 0;
+    var walked = Msg{ .kind = .Rwalk, .nwalk = 1 };
+    walked.qids[0] = .{ .kind = 128, .path = 42 };
+    for ([_]Msg{
+        .{ .kind = .Rauth, .qid = .{ .kind = 8 } },
+        .{ .kind = .Rattach, .qid = .{ .kind = 128 } },
+        .{ .kind = .Rclunk },
+        walked,
+        walked,
+        .{ .kind = .Rclunk },
+        .{ .kind = .Rclunk },
+    }) |msg| len += (try msg.encode(replies[len..])).len;
+    var input = Io.Reader.fixed(replies[0..len]);
+    var requests = Io.Writer.Allocating.init(t.allocator);
+    defer requests.deinit();
+    var base = Client{ .reader = &input, .writer = &requests.writer, .root_fid = p.nofid, .quiet = true };
+    {
+        var shared: Multiplexer = undefined;
+        try shared.init(t.io, t.allocator, &base);
+        defer shared.deinit();
+        try t.expect(shared.root() == null);
+        const auth = try shared.auth("ann", "vol");
+        const attached = try shared.attach(&auth, "ann", "vol");
+        auth.close();
+        try shared.setRoot(attached);
+        try t.expectEqual(attached.fid, shared.root().?.fid);
+        try shared.setRoot(try shared.walk("dir"));
+        try t.expectEqual(42, shared.root().?.qid.path);
+        (try shared.walk("sub")).close();
+    }
+    var wire = Io.Reader.fixed(requests.written());
+    var frame: [128]u8 = undefined;
+    for ([_]p.Kind{ .Tauth, .Tattach, .Tclunk, .Twalk, .Twalk, .Tclunk, .Tclunk }, [_]u32{ 0, 1, 0, 1, 0, 1, 0 }) |kind, fid| {
+        const msg = try receive(&wire, &frame);
+        try t.expectEqual(kind, msg.kind);
+        try t.expectEqual(fid, if (kind == .Tauth) msg.afid else msg.fid);
+        if (kind == .Twalk) try t.expectEqual(1 - fid, msg.newfid);
+    }
+    try t.expectEqual(0, wire.bufferedLen());
+}
+
+test "lib9pclient sessions can install a root or borrow an existing mount" {
+    const t = std.testing;
+    const Peer = struct {
+        fn serve(listener: *Io.net.Server) !void {
+            try serveTestPeer(t.io, try listener.accept(t.io));
+        }
+    };
+    const ip = Io.net.IpAddress{ .ip4 = .loopback(0) };
+    var listener = try ip.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    var buf: [64]u8 = undefined;
+    const address = try std.fmt.bufPrint(&buf, "tcp!127.0.0.1!{d}", .{listener.socket.address.getPort()});
+    for ([_]bool{ false, true }) |mounted| {
+        var peer = try t.io.concurrent(Peer.serve, .{&listener});
+        errdefer peer.cancel(t.io) catch {};
+        {
+            var session: Session = undefined;
+            if (mounted) try session.connect(t.io, address, "tester", "", false) else try session.init(t.io, address, false);
+            defer session.close(t.io);
+            {
+                var shared: Multiplexer = undefined;
+                try shared.init(t.io, t.allocator, &session.client);
+                defer shared.deinit();
+                if (!mounted) try shared.setRoot(try shared.attach(null, "tester", null));
+                try t.expectEqualStrings(".", (try shared.root().?.stat()).name);
+                const child = try shared.walk("file");
+                defer child.close();
+                try t.expectEqualStrings("file", (try child.stat()).name);
+            }
+            if (mounted) try session.client.access("file", 0);
+        }
+        try peer.await(t.io);
+    }
 }
