@@ -232,7 +232,13 @@ pub const Frame = struct {
             const last = f.cells.items[limit - 1];
             if (last.rune == '\t') end = draw.Pt(last.point.x + last.width, last.point.y);
         }
-        f.paintSelection(dst, f.pointOfChar(first), end, color);
+        var start = f.pointOfChar(first);
+        // frdrawsel0 clips a newline to the remaining width. At the
+        // right edge that is zero, so skip frselectpaint's one-pixel
+        // marker and begin painting on the following row.
+        if (start.x == f.r.max.x and start.y < end.y)
+            start = draw.Pt(f.r.min.x, start.y + f.font.height);
+        f.paintSelection(dst, start, end, color);
     }
     pub fn redraw(f: *Frame, dst: Image, colors: Palette, tick: bool) !void {
         paint(dst, f.r, colors.back);
@@ -302,6 +308,30 @@ test "frame wraps runes, snaps tabs, clips to full rows and maps selection" {
     frame.clear();
     try frame.redraw(image, .{}, true);
     try std.testing.expectEqual(0, image.pixel(rect.min));
+}
+
+test "frdrawsel0 clips selected newlines to the available margin" {
+    const t = std.testing;
+    var font = try Font.open(t.io, t.allocator, "src/font/fixed/unicode.9x15.font");
+    defer font.deinit();
+    const rect = draw.Rect(3, 5, 30, 35);
+    var frame = try Frame.init(t.allocator, &font, rect);
+    defer frame.deinit();
+    var image = try Image.init(t.allocator, rect, draw.XRGB32);
+    defer image.deinit();
+    for ([_][]const u8{ "   \n ", "  \n " }, [_]bool{ true, false }) |text, full| {
+        frame.clear();
+        try frame.insert(0, text);
+        const newline = text.len - 2;
+        frame.select(newline, text.len);
+        for ([_]?u32{ null, 0xaa0000ff, 0x006600ff }) |color| {
+            const sweep: ?Sweep = if (color) |c| .{ .start = newline, .end = text.len, .color = c } else null;
+            try frame.redraw(image, .{ .sweep = sweep }, false);
+            const highlight = (color orelse 0xccccffff) >> 8;
+            try t.expectEqual(if (full) 0xffffff else highlight, image.pixel(draw.Pt(29, 5)));
+            try t.expectEqual(highlight, image.pixel(draw.Pt(3, 20)));
+        }
+    }
 }
 
 test "frdrawsel0 leaves the wrapped margin clear after a final selected tab" {
