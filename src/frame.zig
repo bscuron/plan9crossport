@@ -233,8 +233,13 @@ pub const Frame = struct {
             const ink = if (swept) 0xffffffff else if (f.p0 <= i and i < f.p1) colors.htext else colors.text;
             if (try f.font.glyph(c.rune)) |g| g.render(dst, c.point, f.r, ink);
         }
-        if (tick and f.p0 == f.p1) {
-            const p = f.pointOfChar(f.p0);
+        // Acme xselect replaces the normal tick with one at the
+        // temporary point, even over a nonempty primary selection.
+        const caret: ?usize = if (colors.sweep) |s|
+            (if (s.start == s.end) s.start else null)
+        else if (tick and f.p0 == f.p1) f.p0 else null;
+        if (caret) |at| {
+            const p = f.pointOfChar(at);
             if (!draw.ptinrect(p, f.r)) return;
             const scale = @max(1, colors.tick_scale);
             const size = 3 * scale;
@@ -286,6 +291,28 @@ test "frame wraps runes, snaps tabs, clips to full rows and maps selection" {
     frame.clear();
     try frame.redraw(image, .{}, true);
     try std.testing.expectEqual(0, image.pixel(rect.min));
+}
+
+test "Acme empty command and lookup sweeps temporarily draw a tick over the selection" {
+    const t = std.testing;
+    var font = try Font.open(t.io, t.allocator, "src/font/fixed/unicode.9x15.font");
+    defer font.deinit();
+    const rect = draw.Rect(0, 0, 90, 15);
+    var frame = try Frame.init(t.allocator, &font, rect);
+    defer frame.deinit();
+    try frame.insert(0, "      ");
+    frame.select(0, 6);
+    var image = try Image.init(t.allocator, rect, draw.XRGB32);
+    defer image.deinit();
+    const p = frame.pointOfChar(3);
+    for ([_]u32{ 0xaa0000ff, 0x006600ff }) |color| {
+        for ([_]usize{ 3, 5, 3 }) |end| {
+            try frame.redraw(image, .{ .sweep = .{ .start = 3, .end = end, .color = color } }, false);
+            try t.expectEqual(if (end == 3) @as(u32, 0) else color >> 8, image.pixel(p));
+        }
+        try frame.redraw(image, .{}, true);
+        try t.expectEqual(0xccccff, image.pixel(p));
+    }
 }
 
 test "drag through anchor, scroll above frame, then stop at chord" {
