@@ -499,3 +499,82 @@ end
 ROFF
 compare nroff
 compare troff
+# Traps during ejection can share a line. An unbroken line carries to
+# the following page and joins the header, but only once at EOF.
+cat >"$tmp/in" <<'ROFF'
+.pl 8v
+.de HD
+head
+..
+.wh 0 HD
+.de MM
+middle
+..
+.wh 2v MM
+.de XX
+trap
+..
+.wh 4v XX
+top
+.br
+ROFF
+compare nroff
+compare troff
+cat >>"$tmp/in" <<'ROFF'
+.bp
+after
+.br
+ROFF
+compare nroff
+compare troff
+# A break within a trap prints the partial line at the trap position.
+# Only text after that break carries to the next page.
+cat >"$tmp/in" <<'ROFF'
+.pl 8v
+.de MM
+middle
+..
+.wh 2v MM
+.de XX
+trap
+.br
+more
+..
+.wh 4v XX
+top
+.br
+ROFF
+compare nroff
+compare troff
+# With no explicit break, the final flush itself reaches the trap.
+cat >"$tmp/in" <<'ROFF'
+.pl 8v
+.de MM
+middle
+..
+.wh 1v MM
+.de XX
+trap
+..
+.wh 4v XX
+top
+ROFF
+compare nroff
+compare troff
+# Even when .bp is the last request, the new page runs its traps.
+cat >"$tmp/in" <<'ROFF'
+.pl 8v
+.de HD
+head
+..
+.wh 0 HD
+.de XX
+trap
+..
+.wh 4v XX
+top
+.br
+.bp
+ROFF
+compare nroff
+compare troff
