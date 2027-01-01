@@ -249,6 +249,19 @@ PATH="$ref:$PATH" tar rf "$tmp/created" "$tmp/input" 2>"$tmp/referr"
 "$nine" tar rf "$tmp/got" "$tmp/input" 2>"$tmp/err"
 cmp "$tmp/created" "$tmp/got"
 cmp "$tmp/referr" "$tmp/err"
+# Header checksums count the eight checksum bytes as spaces. The trailing
+# letters in these octal fields are deliberately outside the numeric prefix.
+dd if=/dev/zero of="$tmp/created" bs=10240 count=1 2>/dev/null
+printf 'member' | dd of="$tmp/created" conv=notrunc 2>/dev/null
+printf '\t644x' | dd of="$tmp/created" bs=1 seek=100 conv=notrunc 2>/dev/null
+printf '3z' | dd of="$tmp/created" bs=1 seek=124 conv=notrunc 2>/dev/null
+printf '%s' '-1' | dd of="$tmp/created" bs=1 seek=136 conv=notrunc 2>/dev/null
+printf '2642q' | dd of="$tmp/created" bs=1 seek=148 conv=notrunc 2>/dev/null
+compare tar tvf "$tmp/created"
+printf '\377\000' | dd of="$tmp/created" bs=1 seek=124 conv=notrunc 2>/dev/null
+printf '2764q' | dd of="$tmp/created" bs=1 seek=148 conv=notrunc 2>/dev/null
+compare tar tvf "$tmp/created"
+compare tar tf "$tmp/created" absent
 longname="$tmp/$(printf '%0101d' 1)"
 printf data > "$longname"
 compare tar cv "$longname" "$tmp/input"
