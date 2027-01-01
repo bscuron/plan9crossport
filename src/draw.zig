@@ -228,26 +228,37 @@ test "channel descriptors and Plan 9 palette round trips" {
     }
 }
 
-/// Plan 9 wheel increment. Pass env.get("mousescrollsize") and the current
-/// number of visible lines. As in 9term, a click always scrolls at least one.
-pub fn mousescrollsize(setting: ?[]const u8, maxlines: usize) usize {
-    const value = std.mem.trim(u8, setting orelse return 1, " \t\r\n");
-    if (!std.mem.endsWith(u8, value, "%")) return @max(1, std.fmt.parseInt(usize, value, 10) catch 1);
-    // libdraw converts the percentage to an integer before scaling the page.
-    const percent = std.fmt.parseFloat(f64, value[0 .. value.len - 1]) catch return 1;
-    if (!std.math.isFinite(percent) or percent < 1) return 1;
-    const n: usize = @intFromFloat(@min(100, percent));
-    return @max(1, maxlines / 100 * n + maxlines % 100 * n / 100);
+/// libdraw/scroll.c returns a signed count. Each caller decides how to
+/// handle a negative setting or a percentage that rounds down to zero.
+pub fn mousescrollsize(setting: ?[]const u8, maxlines: i32) i32 {
+    const value = setting orelse return 1;
+    if (std.mem.findScalar(u8, value, '%') == null) {
+        const lines = @import("strtol.zig").atoi(value);
+        return if (lines == 0) 1 else lines;
+    }
+    const percent = @import("atof.zig").atof(value);
+    // Avoid the undefined C conversion of non-finite and out-of-range values.
+    if (!std.math.isFinite(percent) or percent < std.math.minInt(i32) or percent > std.math.maxInt(i32)) return 1;
+    const n: i32 = @intFromFloat(percent);
+    if (n == 0) return 1;
+    return @divTrunc(@min(n, 100) *% maxlines, 100);
 }
 
-test "mousescrollsize accepts lines and percentages of current height" {
+test "mousescrollsize keeps signed numeric prefixes and truncates percentages" {
     const t = std.testing;
     try t.expectEqual(1, mousescrollsize(null, 24));
     try t.expectEqual(5, mousescrollsize(" 5 ", 2));
-    try t.expectEqual(12, mousescrollsize("50%", 25));
+    try t.expectEqual(-20, mousescrollsize("-20", 24));
+    try t.expectEqual(8, mousescrollsize("010tail", 24));
+    try t.expectEqual(18, mousescrollsize("0x12x", 24));
+    try t.expectEqual(3, mousescrollsize(" 3.7", 24));
+    try t.expectEqual(12, mousescrollsize("50%tail", 25));
     try t.expectEqual(24, mousescrollsize("50%", 48));
-    try t.expectEqual(50, mousescrollsize("25.9%", 200));
+    try t.expectEqual(50, mousescrollsize("25.9x%", 200));
+    try t.expectEqual(6, mousescrollsize(".25e2%", 25));
+    try t.expectEqual(32, mousescrollsize("0x1p4%", 200));
     try t.expectEqual(6, mousescrollsize("150%", 6));
-    try t.expectEqual(std.math.maxInt(usize), mousescrollsize("100%", std.math.maxInt(usize)));
-    for ([_][]const u8{ "", "-20", "nan%", "inf%", "-10%", "0", "0%", "1%", "%" }) |setting| try t.expectEqual(1, mousescrollsize(setting, 4));
+    try t.expectEqual(0, mousescrollsize("1%", 4));
+    try t.expectEqual(-2, mousescrollsize("-10%", 25));
+    for ([_][]const u8{ "", "nan%", "inf%", "0", "0%", "0.5%", "%" }) |setting| try t.expectEqual(1, mousescrollsize(setting, 4));
 }
