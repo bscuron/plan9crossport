@@ -376,7 +376,7 @@ void drawreplies(void) {
     freeimage(base);
 }
 void curves(void) {
-    Point open[] = {{-7,37},{20,58},{38,29},{56,55}};
+    Point path[] = {{-7,37},{20,58},{38,29},{56,55}};
     Point closed[] = {{72,34},{102,39},{100,60},{62,54},{72,34}};
     uchar tile[] = {0,33,66,99,132,165,198,231};
     uchar pixels[112*64];
@@ -386,10 +386,21 @@ void curves(void) {
         sysfatal("curve images: %r");
     if(!bezierop(dst,Pt(2,25),Pt(20,-22),Pt(23,42),Pt(51,3),Enddisc,Enddisc,1,ink,Pt(3,0),S)
     || !fillbezier(dst,Pt(62,24),Pt(69,-5),Pt(106,0),Pt(108,26),-1,ink,ZP)
-    || !bezspline(dst,open,4,Enddisc,Enddisc,2,ink,ZP)
-    || !fillbezsplineop(dst,closed,5,1,ink,Pt(1,1),S)
-    || unloadimage(dst,dst->r,pixels,sizeof pixels)!=sizeof pixels)
+    || !bezspline(dst,path,4,Enddisc,Enddisc,2,ink,ZP)
+    || !fillbezsplineop(dst,closed,5,1,ink,Pt(1,1),S))
         sysfatal("curves: %r");
+    int fontfd=open("src/font/lucm/latin1.9",OREAD);
+    Subfont *sub=readsubfont(display,nil,fontfd,0);
+    if(!sub)sysfatal("readsubfont: %r");
+    close(fontfd);
+    char text[]="A🚀éj";
+    Point size=strsubfontwidth(sub,text);
+    Point end=stringsubfont(dst,Pt(40,18),ink,sub,text);
+    if(size.x!=27 || size.y!=sub->height || end.x!=67 || end.y!=18)
+        sysfatal("subfont size %d,%d end %d,%d",size.x,size.y,end.x,end.y);
+    if(unloadimage(dst,dst->r,pixels,sizeof pixels)!=sizeof pixels)
+        sysfatal("read pixels: %r");
+    freesubfont(sub);
     int fd=create(getenv("P9_TEST_CURVES"),OWRITE,0600);
     if(fd<0 || write(fd,pixels,sizeof pixels)!=sizeof pixels)sysfatal("save curves: %r");
     close(fd);

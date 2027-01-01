@@ -497,6 +497,14 @@ fn checkCurves(d: *Display, reference: ?[]const u8) !void {
     try dst.bezier(.{ pt(62, 24), pt(69, -5), pt(106, 0), pt(108, 26) }, .{ .fill = -1 }, ink, draw.ZP, .SoverD);
     try dst.bezspline(&.{ pt(-7, 37), pt(20, 58), pt(38, 29), pt(56, 55) }, .{ .stroke = .{ .start = 1, .end = 1, .radius = 2 } }, ink, draw.ZP, .SoverD);
     try dst.bezspline(&.{ pt(72, 34), pt(102, 39), pt(100, 60), pt(62, 54), pt(72, 34) }, .{ .fill = 1 }, ink, pt(1, 1), .S);
+    // A tiled foreground exposes any difference in the source origin
+    // between glyphs, even when the glyph masks themselves are correct.
+    var input = std.Io.Reader.fixed(@embedFile("font/lucm/latin1.9"));
+    var sub = try d.readSubfont(&input, null);
+    defer sub.deinit();
+    const text = "A🚀éj";
+    try t.expectEqual(pt(27, sub.height), sub.stringSize(text));
+    try t.expectEqual(pt(67, 18), try sub.string(dst, pt(40, 18), ink, text));
     var pixels = try mem.Image.init(t.allocator, dst.r, dst.chan);
     defer pixels.deinit();
     try d.unloadImage(dst.id, pixels);
