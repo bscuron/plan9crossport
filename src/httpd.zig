@@ -538,6 +538,17 @@ pub const HttpHead = legacy_headers.HttpHead;
 pub const HRange = legacy_headers.HRange;
 pub const HETag = legacy_headers.HETag;
 pub const HFields = legacy_headers.HFields;
+pub const hbuflen = Hio.bufLen;
+
+/// Bind a parsed Transfer-Encoding field to a bounded stream. hbodypush
+/// accepts only one coding without parameters, or no field at all.
+pub fn hbodypush(in: *Hio, len: u64, transfer: []const HFields) !Hio {
+    if (in.state != .read) return error.InvalidState;
+    if (transfer.len > 1 or (transfer.len == 1 and transfer[0].params.len != 0))
+        return error.UnsupportedEncoding;
+    const count = if (len == std.math.maxInt(u64)) std.math.maxInt(usize) else std.math.cast(usize, len) orelse return error.BodyTooLarge;
+    return in.bodyPush(count, if (transfer.len == 0) null else transfer[0].s);
+}
 
 /// Parse non-credential fields into the request arena. HTTP/0.9 has
 /// no header block. The caller supplies the domain for hostless clients.
@@ -1361,4 +1372,36 @@ test "libhttpd numeric Accept parameters use lib9 decimal prefixes and float nar
     try t.expect(hcheckcontent("text/plain", "text/plain;mxb=1.2.3", 10));
     try t.expect(!hcheckcontent("text/plain", "text/plain;mxb=1.2.3", 13));
     try t.expect(!hcheckcontent("text/plain", "text/plain;mxb=\" 4cats\"", 10));
+}
+
+test "libhttpd parsed transfer fields create a bounded Hio body and preserve the next bytes" {
+    const t = std.testing;
+    var reader = Io.Reader.fixed("POST / HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: CHUNKED\r\n\r\n3\r\nabc\r\n0\r\nZ");
+    var in = Hio.reader(&reader);
+    var out = Io.Writer.fixed(&.{});
+    var req = try hparsereq(t.allocator, &in, &out, 0);
+    defer req.deinit();
+    const head = try hparseheaders(&req, &in, &out, 0, null);
+    var body = try hbodypush(&in, head.contlen, head.transenc);
+    for ("abc") |c| try t.expectEqual(c, body.getc().?);
+    try t.expectEqual(null, body.getc());
+    try t.expect(!body.isError());
+    try t.expectEqual(1, try hbuflen(&in, in.pos));
+    try t.expectEqual('Z', in.getc().?);
+}
+
+test "libhttpd hbodypush checks coding lists before consuming payload" {
+    const t = std.testing;
+    var reader = Io.Reader.fixed("ABX");
+    var in = Hio.reader(&reader);
+    const identity = HFields{ .s = "identity", .params = &.{} };
+    const chunked = HFields{ .s = "chunked", .params = &.{} };
+    const parameter = HFields{ .s = "chunked", .params = &.{.{ .key = "k", .value = "v" }} };
+    try t.expectError(error.UnsupportedEncoding, hbodypush(&in, 1, &.{ identity, chunked }));
+    try t.expectError(error.UnsupportedEncoding, hbodypush(&in, 1, &.{parameter}));
+    var body = try hbodypush(&in, 2, &.{identity});
+    try t.expectEqualStrings("AB", body.readBuf(null).?);
+    try t.expectEqual(2, try hbuflen(&body, body.pos));
+    try t.expectError(error.InvalidOffset, hbuflen(&body, 3));
+    try t.expectEqual('X', in.getc().?);
 }
