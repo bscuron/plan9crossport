@@ -206,6 +206,11 @@ reference was plan9port at `5eb5c9fa`.
   WM_DELETE_WINDOW. Zig allowed a pointer warp to screen 1 with a
   button still held. Both now confine the pick to screen 0 until the
   final release and allow the warp afterward.
+* The `reshape-cancel` case in `tests/rio-hints.py` cancels Reshape
+  with button 1 after picking a client. C clears the logical size at
+  the start of the sweep, so a subsequent Move leaves the window and
+  focus unchanged. Zig previously moved and raised the client. Both
+  managers accept the move after the client requests a resize.
 * The `move-chord` probe presses button 1 during Move, releases button
   3 first and scrolls before releasing button 1. A menu or border drag
   already canceled without moving the client or changing focus. When
