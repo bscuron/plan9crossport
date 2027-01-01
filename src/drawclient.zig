@@ -459,6 +459,124 @@ pub fn allocFontCache(d: *Display, count: u16, cell: u16, height: u16, ascent: u
     return .{ .image = im, .ascent = ascent, .cell = cell, .widths = widths };
 }
 
+// The display and local font must outlive this cache. Keep the five-slot
+// probe and flush a pending string before reusing one of its glyphs.
+pub const TextFont = struct {
+    const LocalFont = @import("font.zig").Font;
+    const Glyph = @import("font.zig").Glyph;
+    const Entry = struct { rune: u21 = 0, age: u16 = 0 };
+    const look = 5;
+    const Paint = FontCache.Paint;
+
+    display: *Display,
+    font: *LocalFont,
+    cache: ?FontCache = null,
+    entries: [1024 + look]Entry = @splat(.{}),
+    capacity: u16 = 64,
+    age: u16 = 1,
+
+    pub fn deinit(f: *TextFont) void {
+        if (f.cache) |*c| c.deinit();
+        f.* = undefined;
+    }
+
+    fn resize(f: *TextFont, capacity: u16, cell: u16) !void {
+        const height = std.math.cast(u16, f.font.height) orelse return error.BadFont;
+        const ascent = std.math.cast(u8, f.font.ascent) orelse return error.BadFont;
+        const new = try f.display.allocFontCache(capacity + look, cell, height, ascent, draw.GREY8);
+        if (f.cache) |*old| old.deinit();
+        f.cache = new;
+        f.capacity = capacity;
+        @memset(&f.entries, .{});
+    }
+
+    fn upload(f: *TextFont, slot: u16, g: Glyph, width: u16) !void {
+        const left = std.math.cast(i8, g.bearing) orelse return error.BadCharacter;
+        const advance = std.math.cast(u8, g.advance) orelse return error.BadCharacter;
+        // Render only the ink into the transfer image. A blank still
+        // needs a cache entry so the server advances the pen.
+        const y = g.baseline + g.rect.min.y * g.scale;
+        const h = draw.Dy(g.rect) * g.scale;
+        if (width == 0 or h == 0) {
+            const blank = try f.display.constant(false);
+            return f.cache.?.load(slot, blank, draw.ZR, 0, left, advance);
+        }
+        const r = draw.Rect(0, 0, width, h);
+        var mask = try mem.Image.init(f.display.a, r, draw.GREY8);
+        defer mask.deinit();
+        mask.fill(0x000000ff);
+        g.render(mask, draw.Pt(-g.bearing, -y), r, 0xffffffff);
+        const bits = try f.display.allocImage(r, draw.GREY8, false, 0);
+        defer bits.free() catch {};
+        try f.display.loadImage(bits.id, mask);
+        try f.cache.?.load(slot, bits, r, y, left, advance);
+    }
+
+    fn nextAge(f: *TextFont) void {
+        if (f.age == 65535) {
+            for (f.entries[0 .. f.capacity + look]) |*e| {
+                if (e.age != 0) e.age = (e.age >> 2) + 1;
+            }
+            f.age = 16384;
+        }
+        f.age += 1;
+    }
+
+    pub fn string(f: *TextFont, dst: Image, origin: draw.Point, clip: draw.Rectangle, s: Str, fg: Paint, bg: ?Paint, op: mem.Op) !draw.Point {
+        var p = origin;
+        var rest = s;
+        while (rest.len != 0 and rest[0] != 0) {
+            defer f.nextAge();
+            var indexes: [100]u16 = undefined;
+            var n: usize = 0;
+            while (n < indexes.len and rest.len != 0 and rest[0] != 0) {
+                const rune = @import("utf.zig").decode(rest).?;
+                const start: u16 = @intCast((17 * @as(u32, rune.value)) & (f.capacity - 1));
+                var slot = start;
+                for (start..start + look) |i| {
+                    const e = f.entries[i];
+                    if (e.rune == rune.value and e.age != 0) {
+                        slot = @intCast(i);
+                        break;
+                    }
+                    if (e.age < f.entries[slot].age) slot = @intCast(i);
+                }
+                const entry = &f.entries[slot];
+                if (entry.age == 0 or entry.rune != rune.value) {
+                    const cell = if (f.cache) |cache| cache.cell else 0;
+                    if (entry.age != 0 and f.age - entry.age < 500 and f.capacity < 1024) {
+                        if (n != 0) break;
+                        try f.resize(f.capacity * 2, cell);
+                        continue;
+                    }
+                    if (entry.age == f.age) break;
+                    const glyph = try f.font.glyph(rune.value) orelse {
+                        rest = rest[rune.width..];
+                        continue;
+                    };
+                    const width = std.math.cast(u16, draw.Dx(glyph.rect) * glyph.scale) orelse return error.BadCharacter;
+                    if (cell == 0 or width > cell) {
+                        if (n != 0) break;
+                        try f.resize(f.capacity, @max(1, width));
+                        continue;
+                    }
+                    try f.upload(slot, glyph, width);
+                    entry.rune = rune.value;
+                }
+                entry.age = f.age;
+                indexes[n] = slot;
+                n += 1;
+                rest = rest[rune.width..];
+            }
+            if (n == 0) break;
+            var background = bg;
+            if (background) |*b| b.point.x += p.x - origin.x;
+            p = try f.cache.?.text(dst, p, clip, indexes[0..n], fg, background, op);
+        }
+        return p;
+    }
+};
+
 pub const Screen = struct {
     display: *Display,
     id: u32,

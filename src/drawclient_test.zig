@@ -297,6 +297,28 @@ fn checkText(d: *Display) !void {
     defer actual.deinit();
     try d.unloadImage(dst.id, actual);
     try t.expectEqualSlices(u8, expected.data, actual.data);
+    var remote = Display.TextFont{ .display = d, .font = &font };
+    defer remote.deinit();
+    const word = "Ag é Ag";
+    const last = try remote.string(dst, draw.ZP, clip, word ++ "\x00ignored", fg, null, .SoverD);
+    try t.expectEqual(draw.Pt(try font.stringWidth(word), 0), last);
+    var pen = draw.ZP;
+    for ([_]u21{ 'A', 'g', ' ', 'é', ' ', 'A', 'g' }) |code| {
+        const glyph = (try font.glyph(code)).?;
+        glyph.render(expected, pen, clip, 0x000000ff);
+        pen.x += glyph.advance;
+    }
+    try d.unloadImage(dst.id, actual);
+    try t.expectEqualSlices(u8, expected.data, actual.data);
+    // Six runes in the same initial bucket force a flush and cache
+    // growth. The embedded font substitutes glyph zero for missing runes.
+    const collisions = "AÁāŁƁǁ";
+    const finish = try remote.string(dst, draw.ZP, clip, collisions, fg, null, .SoverD);
+    try t.expectEqual(try font.stringWidth(collisions), finish.x);
+    try t.expect(remote.capacity > 64);
+    remote.age = 65535;
+    _ = try remote.string(dst, draw.ZP, clip, "A", fg, null, .SoverD);
+    try t.expectEqual(@as(u16, 16385), remote.age);
     try dst.free();
     try ink.free();
     try bg.free();
