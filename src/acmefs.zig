@@ -5229,7 +5229,7 @@ const View = struct {
         }
         if (first) |i| {
             const nested = buffers[i].nested;
-            if (nested.op == 'e') return v.reloadEdit(a, windows.items, buffers);
+            if (nested.op == 'e') return v.reloadEdit(a, windows.items, buffers, result);
             if (shell) {
                 try h.output(0, result);
                 if (count > 1) return Command.launchBatch(h, windows.items, buffers);
@@ -5243,8 +5243,8 @@ const View = struct {
                 if (count == 1 and ops.len == 1) {
                     const op = ops[0];
                     const staged = if (eq(win.tag.items[0..win.name_len], f.name)) null else f.name;
-                    if (staged != null) try h.output(0, result);
-                    return v.editFileNamed(win, op.where, try std.fmt.allocPrint(a, "{c} {s}", .{ op.op, op.command }), staged);
+                    try v.editFileNamed(win, op.where, try std.fmt.allocPrint(a, "{c} {s}", .{ op.op, op.command }), staged, result[0..op.output_end]);
+                    return h.output(0, result);
                 }
                 var log = sam.AcmeLog.init(a, f.text, 0, ops);
                 var contents: ?[]u8 = null;
@@ -5269,10 +5269,9 @@ const View = struct {
                     if (op.op == 'r' and (contents == null or !eq(name, previous_path))) {
                         // Resolve each read against this file's staged tag.
                         // No tag or text changes until every input succeeds.
-                        if (name.len == 0 and (f.name.len == 0 or win.isdir)) return error.NoFile;
                         const path = if (name.len == 0) f.name else try v.editPathAt(f.name, a, name);
                         if (name.len != 0) try warnDuplicate(h, win, path);
-                        const file = try readEdit(h, path);
+                        const file = try v.readEdit(path, result[0..op.output_end]);
                         if (contents) |data| h.a.free(data);
                         contents = file.text;
                         previous_path = name;
@@ -5369,7 +5368,7 @@ const View = struct {
         if (w.doc.generation != c.generation) return error.SelectionChanged;
         try v.editFiles(w, c.op, c.bytes.items);
     }
-    fn reloadEdit(v: *View, arena: Alloc, windows: []const *Window, buffers: []const @import("sam.zig").AcmeFile) !void {
+    fn reloadEdit(v: *View, arena: Alloc, windows: []const *Window, buffers: []const @import("sam.zig").AcmeFile, reports: Str) !void {
         const h = v.host;
         const Input = struct { win: *Window, path: Str, file: Window.FileText };
         var inputs: std.ArrayList(Input) = .empty;
@@ -5383,9 +5382,10 @@ const View = struct {
         for (windows, buffers) |win, f| {
             if (f.nested.op != 'e') continue;
             const arg = f.nested.arg;
-            const path = if (arg.len == 0) try arena.dupe(u8, try win.path()) else try v.editPath(win, arena, arg);
+            const path = if (arg.len == 0) try arena.dupe(u8, f.name) else try v.editPath(win, arena, arg);
             if (arg.len != 0) try warnDuplicate(h, win, path);
-            inputs.appendAssumeCapacity(.{ .win = win, .path = path, .file = try readEdit(h, path) });
+            const op = f.nested.ranges.items[0];
+            inputs.appendAssumeCapacity(.{ .win = win, .path = path, .file = try v.readEdit(path, reports[0..op.output_end]) });
         }
         h.edit_serial += 1;
         for (inputs.items) |input| {
@@ -5394,6 +5394,7 @@ const View = struct {
             try v.applyFile(win, .{ .start = 0, .end = win.doc.body.items.len }, 'e', input.path, input.file);
             for (win.doc.changes.items[before..win.doc.revision]) |*change| change.edit_group = h.edit_serial;
         }
+        try h.output(0, reports);
     }
     fn writeEdit(h: *Host, w: *Window, where: Range, path: Str) !void {
         if (h.selfMount(path)) return error.SelfMount;
@@ -5422,9 +5423,9 @@ const View = struct {
         }
     }
     fn editFileIO(v: *View, w: *Window, where: Range, cmd: Str) !void {
-        return v.editFileNamed(w, where, cmd, null);
+        return v.editFileNamed(w, where, cmd, null, "");
     }
-    fn editFileNamed(v: *View, w: *Window, where: Range, cmd: Str, staged: ?Str) !void {
+    fn editFileNamed(v: *View, w: *Window, where: Range, cmd: Str, staged: ?Str, prior: Str) !void {
         const h = v.host;
         const edit_name = staged orelse w.tag.items[0..w.name_len];
         const op = cmd[0];
@@ -5432,6 +5433,7 @@ const View = struct {
         const arg = std.mem.trim(u8, cmd[1..], " \t");
         if (op == 'e' and !try w.canDiscard(h)) return;
         if (arg.len == 0 and edit_name.len == 0) {
+            try h.output(0, prior);
             try h.output(0, if (op == 'w') "Edit: no name specified for 'w' command\n" else "Edit: no file name given\n");
             v.edit_reported = true;
             return error.NoFile;
@@ -5449,15 +5451,7 @@ const View = struct {
         };
         // Read before changing the name or text. A failed read must leave
         // both the original buffer and its on-disk stamp intact.
-        const file = readEdit(h, path) catch |err| {
-            var buf: [256]u8 = undefined;
-            if (err == error.IsDir)
-                try h.warn("Edit: {s} is a directory\n", .{path})
-            else
-                try h.warn("Edit: can't open {s}: {s}\n", .{ path, Host.reason(@errorName(err), &buf) });
-            v.edit_reported = true;
-            return err;
-        };
+        const file = try v.readEdit(path, prior);
         defer h.a.free(file.text);
         const before = w.doc.revision;
         if (staged) |name| {
@@ -5469,7 +5463,26 @@ const View = struct {
             change.continued = i != 0;
         };
     }
-    fn readEdit(h: *Host, path: Str) !Window.FileText {
+    fn readEdit(v: *View, path: Str, prior: Str) !Window.FileText {
+        const h = v.host;
+        if (path.len == 0) {
+            try h.output(0, prior);
+            try h.output(0, "Edit: no file name given\n");
+            v.edit_reported = true;
+            return error.NoFile;
+        }
+        return readEditFile(h, path) catch |err| {
+            try h.output(0, prior);
+            var buf: [256]u8 = undefined;
+            if (err == error.IsDir)
+                try h.warn("Edit: {s} is a directory\n", .{path})
+            else
+                try h.warn("Edit: can't open {s}: {s}\n", .{ path, Host.reason(@errorName(err), &buf) });
+            v.edit_reported = true;
+            return err;
+        };
+    }
+    fn readEditFile(h: *Host, path: Str) !Window.FileText {
         if (h.selfMount(path)) return error.SelfMount;
         const info = try Io.Dir.cwd().statFile(h.io, path, .{});
         if (info.kind == .directory) return error.IsDir;
@@ -11011,6 +11024,40 @@ test "Acme Edit grouped f resolves reads at the new tag and blocks pending write
     var buf: [64]u8 = undefined;
     try t.expectEqualStrings("λ\n", try tmp.dir.readFile(t.io, "sub/input", &buf));
     try t.expectEqualStrings("old\nbody\n", try tmp.dir.readFile(t.io, "old", &buf));
+}
+
+test "Acme Edit failed grouped reads retain prior reports and roll back tag and text" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "old", .data = "first\nlast\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "input", .data = "new\n" });
+    const path = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "old" });
+    defer t.allocator.free(path);
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    defer v.entry.deinit(h.a);
+    const w = try h.create(path);
+    try w.getFile(&h);
+    const stamp = w.doc.stamp;
+    try v.submitLocal(w, .edit, "{f renamed\n1p\n1r input\n2r missing\n2p\n}");
+    const log = h.get(h.error_window.?).?;
+    try t.expect(std.mem.find(u8, log.doc.body.items, "renamed\nfirst\nEdit: can't open ") != null);
+    try t.expect(std.mem.endsWith(u8, log.doc.body.items, "missing: No such file or directory\n"));
+    try t.expectEqualStrings("", v.warning);
+    try t.expectError(error.IsDir, v.editCommand(w, "{1=#\n1r .\n2p\n}"));
+    try t.expect(std.mem.find(u8, log.doc.body.items, "old:#0,#6\nEdit: ") != null);
+    try t.expect(std.mem.endsWith(u8, log.doc.body.items, " is a directory\n"));
+    const end = log.doc.body.items.len;
+    try t.expectError(error.FileNotFound, v.editCommand(w, "{1p\ne missing\n2p\n}"));
+    try t.expect(std.mem.startsWith(u8, log.doc.body.items[end..], "first\nEdit: can't open "));
+    try t.expect(std.mem.endsWith(u8, log.doc.body.items, "missing: No such file or directory\n"));
+    try t.expectEqualStrings(path, try w.path());
+    try t.expectEqualStrings("first\nlast\n", w.doc.body.items);
+    try t.expectEqual(stamp, w.doc.stamp);
+    try t.expectEqual(0, w.doc.revision);
+    try t.expect(!w.doc.dirty);
 }
 
 test "Acme Edit filename loop stages repeated reads in each new directory before commit" {
