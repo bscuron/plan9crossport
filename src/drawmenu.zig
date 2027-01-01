@@ -20,7 +20,7 @@ fn label(m: Menu, i: usize) ?Str {
 
 const margin = 4;
 const border = 2;
-const Layout = struct {
+pub const Layout = struct {
     box: R,
     text: R,
     track: R,
@@ -29,7 +29,7 @@ const Layout = struct {
     shown: i32,
     offset: i32,
 
-    fn init(bounds: R, at: draw.Point, height: i32, max_width: i32, count: i32, last: i32) Layout {
+    pub fn init(bounds: R, at: draw.Point, height: i32, max_width: i32, count: i32, last: i32) Layout {
         const row = height + 2;
         const fit = @max(1, @divTrunc(draw.Dy(bounds) - 10, row));
         const scrolling = count > 25 or count > fit;
@@ -51,13 +51,13 @@ const Layout = struct {
         }
         return .{ .box = box, .text = text, .track = track, .row = row, .count = count, .shown = shown, .offset = offset };
     }
-    fn item(l: Layout, i: i32) R {
+    pub fn item(l: Layout, i: i32) R {
         var r = l.text;
         r.min.y += i * l.row;
         r.max.y = r.min.y + l.row;
         return draw.insetrect(r, border - margin);
     }
-    fn select(l: Layout, p: draw.Point) ?i32 {
+    pub fn select(l: Layout, p: draw.Point) ?i32 {
         // menusel insets the text rectangle again, even at the ends.
         const inner = draw.insetrect(l.text, margin);
         if (!draw.ptinrect(p, inner)) return null;
@@ -66,13 +66,13 @@ const Layout = struct {
     fn scale(l: Layout, n: i32, den: i32) i32 {
         return @intCast(@divTrunc(@as(i64, draw.Dy(l.track)) * n, den));
     }
-    fn thumb(l: Layout) R {
+    pub fn thumb(l: Layout) R {
         var r = l.track;
         r.min.y += l.scale(l.offset, l.count);
         r.max.y = @max(r.min.y + 2, l.track.min.y + l.scale(l.offset + l.shown, l.count));
         return r;
     }
-    fn scroll(l: *Layout, p: draw.Point) bool {
+    pub fn scroll(l: *Layout, p: draw.Point) bool {
         if (!draw.ptinrect(p, l.track)) return false;
         const index: i32 = @intCast(@divTrunc(@as(i64, p.y - l.track.min.y) * l.count, draw.Dy(l.track)));
         const off = std.math.clamp(index - @divTrunc(l.shown, 2), 0, l.count - l.shown);
