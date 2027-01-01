@@ -183,10 +183,15 @@ fn attachment(io: Io, a: Alloc, item: Attachment, mail: ?Mail, types: *MimeTypes
         try w.writeByte('\n');
     }
 }
-fn addresses(w: *Io.Writer, label: Str, items: []const Str) !void {
+// expand() calls unique independently for To and CC before folding.
+fn addresses(a: Alloc, w: *Io.Writer, label: Str, items: anytype) !void {
     if (items.len == 0) return;
     try w.print("{s}: ", .{label});
-    for (items, 0..) |item, i| {
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(a);
+    for (items) |item| {
+        const i = seen.count();
+        if ((try seen.getOrPut(a, item)).found_existing) continue;
         if (i != 0) try w.writeAll(if (i % 8 == 0) ",\n\t" else ", ");
         try w.writeAll(item);
     }
@@ -279,12 +284,8 @@ const Draft = struct {
             try @import("calendar.zig").mailDate(io, Io.Timestamp.now(io, .real).toSeconds(), w);
         }
         if (!h.from) try w.print("From: {s}\n", .{d.from});
-        if (!h.to) {
-            var to: std.ArrayList(Str) = .empty;
-            for (recipients) |s| try to.append(a, s);
-            try addresses(w, "To", to.items);
-        }
-        if (!h.cc) try addresses(w, "CC", d.cc.items);
+        if (!h.to) try addresses(a, w, "To", recipients);
+        if (!h.cc and !d.header_addresses) try addresses(a, w, "CC", d.cc.items);
         if (!h.subject) if (d.subject) |title| try w.print("Subject: {s}\n", .{title});
         if (d.reply) |file| {
             const id = if (d.mail != null and std.mem.startsWith(u8, file, "Mail/")) blk: {
@@ -334,32 +335,37 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, argv: Args, out: *Io.
         const option = args[0];
         args = args[1..];
         if (eq(option, "--")) break;
-        if (eq(option, "-n")) {
-            d.no_input = true;
-            continue;
-        }
-        if (eq(option, "-8")) {
-            d.header_addresses = true;
-            continue;
-        }
-        const value = if (option.len > 2) option[2..] else blk: {
-            if (args.len == 0) return error.Usage;
-            const val = args[0];
-            args = args[1..];
-            break :blk val;
-        };
-        try validate(value);
-        switch (option[1]) {
-            'o' => output = value,
-            's' => d.subject = value,
-            'C' => try d.cc.append(a, value),
-            't' => kind = value,
-            'R' => d.reply = value,
-            'a', 'A' => {
-                try d.attachments.append(a, .{ .path = value, .kind = kind, .show = option[1] == 'A' });
-                kind = null;
-            },
-            else => return error.Usage,
+        for (option[1..], 2..) |flag, next| {
+            switch (flag) {
+                'n' => d.no_input = true,
+                '8' => d.header_addresses = true,
+                'o', 's', 'C', 't', 'R', 'a', 'A' => {
+                    const value = if (next < option.len) option[next..] else blk: {
+                        if (args.len == 0) return error.Usage;
+                        const val = args[0];
+                        args = args[1..];
+                        break :blk val;
+                    };
+                    try validate(value);
+                    switch (flag) {
+                        'o' => output = value,
+                        's' => d.subject = value,
+                        'C' => {
+                            if (d.cc.items.len >= 31) return error.TooManyCc;
+                            try d.cc.append(a, value);
+                        },
+                        't' => kind = value,
+                        'R' => d.reply = value,
+                        'a', 'A' => {
+                            try d.attachments.append(a, .{ .path = value, .kind = kind, .show = flag == 'A' });
+                            kind = null;
+                        },
+                        else => unreachable,
+                    }
+                    break;
+                },
+                else => return error.Usage,
+            }
         }
     }
     if (d.header_addresses != (args.len == 0) or (d.header_addresses and d.no_input)) return error.Usage;
@@ -396,6 +402,7 @@ test "marshal offline -8 removes folded Bcc, encodes subjects and stops at prose
     const a = arena.allocator();
     var w = Io.Writer.Allocating.init(a);
     var d = Draft{ .from = "author", .subject = "ignored", .header_addresses = true };
+    try d.cc.append(a, "ignored@example.invalid");
     try d.write(t.io, a, &.{}, "To: local@example.invalid\nBcc: hidden@example.invalid,\n\tother@example.invalid\n" ++
         "Date: fixed\nsUbJeCt:  A café? _=\t\n\tand Δ\nX-Test: yes\nNote: body\n\ntext\n", &w.writer);
     try t.expectEqualStrings("To: local@example.invalid\nDate: fixed\nSubject: =?utf-8?q?A_caf=C3=A9=3F_=5F=3D=09\n" ++
@@ -521,4 +528,26 @@ test "marshal appends user headers after draft headers and before generated defa
     d.no_input = true;
     try d.write(t.io, a, &.{"reader"}, "", &w.writer);
     try t.expect(std.mem.endsWith(u8, w.written(), "\nFrom: author\nTo: reader\nSubject: generated\nMIME-Version: 1.0\n\n"));
+}
+
+test "marshal groups options and folds unique recipients in their original order" {
+    const t = std.testing;
+    var env = Env.init(t.allocator);
+    defer env.deinit();
+    try env.put("upasname", "");
+    var w = Io.Writer.Allocating.init(t.allocator);
+    defer w.deinit();
+    try t.expectEqual(0, try run(t.io, t.allocator, &env, "dummy", &.{ "-o-", "-nnCz", "-Cz", "-CZ", "-sfoo", "--", "a", "b", "a", "A", "-n" }, &w.writer));
+    try t.expect(std.mem.endsWith(u8, w.written(), "\nFrom: dummy\nTo: a, b, A, -n\nCC: z, Z\nSubject: foo\nMIME-Version: 1.0\n\n"));
+    w.clearRetainingCapacity();
+    try t.expectEqual(0, try run(t.io, t.allocator, &env, "dummy", &.{ "-no", "-", "a", "b", "b", "c", "d", "e", "f", "g", "h", "i" }, &w.writer));
+    try t.expect(std.mem.indexOf(u8, w.written(), "To: a, b, c, d, e, f, g, h,\n\ti\n") != null);
+    try t.expectError(error.Usage, run(t.io, t.allocator, &env, "dummy", &.{ "-o-", "-n8" }, &w.writer));
+    try t.expectError(error.Usage, run(t.io, t.allocator, &env, "dummy", &.{ "-o-", "-ns" }, &w.writer));
+    const cc: [31][:0]const u8 = @splat("-Cz");
+    const args = [_][:0]const u8{"-no-"} ++ cc ++ [_][:0]const u8{"a"};
+    w.clearRetainingCapacity();
+    try t.expectEqual(0, try run(t.io, t.allocator, &env, "dummy", &args, &w.writer));
+    try t.expect(std.mem.endsWith(u8, w.written(), "To: a\nCC: z\nMIME-Version: 1.0\n\n"));
+    try t.expectError(error.TooManyCc, run(t.io, t.allocator, &env, "dummy", &([_][:0]const u8{"-Cz"} ++ args), &w.writer));
 }
