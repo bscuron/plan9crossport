@@ -652,6 +652,54 @@ pub fn vtconnect(z: *VtConn, a: Alloc) !void {
     try vthello(z, a);
 }
 
+/// Return an owned packet. The empty score needs neither a connection nor
+/// a representable protocol count, even on a version 02 connection.
+pub fn vtreadpacket(z: ?*VtConn, a: Alloc, link: Score, kind: u8, limit: usize) !Packet {
+    if (mem.eql(u8, &link, &empty)) return Packet.init(a);
+    const conn = z orelse return error.NotConnected;
+    if (conn.version == .v02 and limit >= 65536) return error.PacketTooLarge;
+    const count = std.math.cast(u32, limit) orelse return error.PacketTooLarge;
+    var reply = try fcallrpc(conn, a, .{ .msgtype = .Tread, .score = link, .blocktype = kind, .count = count }, limit +| 2);
+    defer vtfcallclear(&reply);
+    const data = reply.data.?;
+    if (data.len > limit) return error.InvalidReply;
+    if (!mem.eql(u8, &link, &data.score())) return error.ScoreMismatch;
+    // Transfer the segments before the packet descriptor's arena is freed.
+    reply.owned_data = null;
+    return data.*;
+}
+
+pub fn vtread(z: ?*VtConn, a: Alloc, link: Score, kind: u8, buf: []u8) !usize {
+    var data = try vtreadpacket(z, a, link, kind, buf.len);
+    defer data.deinit();
+    try data.copy(0, buf[0..data.len]);
+    return data.len;
+}
+
+/// As in libventi, the request takes the fragments. The packet descriptor
+/// remains valid and empty even if the server rejects the write.
+pub fn vtwritepacket(z: ?*VtConn, kind: u8, data: *Packet) !Score {
+    if (data.len == 0) return empty;
+    const conn = z orelse {
+        try data.trim(0, 0);
+        return error.NotConnected;
+    };
+    const want = data.score();
+    var reply = try fcallrpc(conn, data.allocator, .{ .msgtype = .Twrite, .blocktype = kind, .data = data }, 2 + want.len);
+    defer vtfcallclear(&reply);
+    if (!mem.eql(u8, &want, &reply.score)) return error.ScoreMismatch;
+    return want;
+}
+
+pub fn vtwrite(z: ?*VtConn, a: Alloc, kind: u8, bytes: Str) !Score {
+    // The synchronous call cannot retain a reference to the caller's slice.
+    var data = try Packet.foreign(a, bytes, .{ .context = null, .release = struct {
+        fn release(_: ?*anyopaque) void {}
+    }.release });
+    defer data.deinit();
+    return vtwritepacket(z, kind, &data);
+}
+
 pub fn vtping(z: *VtConn, a: Alloc) !void {
     var reply = try fcallrpc(z, a, .{ .msgtype = .Tping }, 2);
     vtfcallclear(&reply);
@@ -1439,4 +1487,54 @@ test "Venti client rewrites only its own request tag and skips short replies" {
     try request.append("\x00");
     try t.expectError(error.SplitHeader, vtrpc(&conn, t.allocator, &request, 2));
     try t.expectEqual(0, request.len);
+}
+
+test "Venti block packet transfers release all fragments on allocation failure" {
+    const exercise = struct {
+        fn run(a: Alloc) !void {
+            const t = std.testing;
+            const link = score("abc");
+            var response: [64]u8 = undefined;
+            var wire = Io.Writer.fixed(&response);
+            try wire.writeAll("venti-02\n\x00\x16\x0f\x00");
+            try wire.writeAll(&link);
+            try wire.writeAll("\x00\x05\x0d\x00abc");
+            var in = Io.Reader.fixed(wire.buffered());
+            var buf: [128]u8 = undefined;
+            var out = Io.Writer.fixed(&buf);
+            var conn = vtconn(&in, &out);
+            try vtversion(&conn);
+            try t.expectEqual(link, try vtwrite(&conn, a, data_type, "abc"));
+            var reply = try vtreadpacket(&conn, a, link, data_type, 3);
+            defer reply.deinit();
+            vthangup(&conn);
+            var data: [3]u8 = undefined;
+            try reply.consume(&data);
+            try t.expectEqualStrings("abc", &data);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, exercise.run, .{});
+}
+
+test "Venti block transfers avoid empty requests and preserve buffers on rejected replies" {
+    const t = std.testing;
+    var data: [3]u8 = undefined;
+    try t.expectEqual(empty, try vtwrite(null, t.allocator, data_type, ""));
+    try t.expectEqual(0, try vtread(null, t.allocator, empty, data_type, &data));
+    var in = Io.Reader.fixed("venti-02\n\x00\x08\x01\x00\x00\x04oops" ++
+        "\x00\x05\x0d\x00xyz\x00\x06\x0d\x00abcd");
+    var wire: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&wire);
+    var conn = vtconn(&in, &out);
+    try vtversion(&conn);
+    var packet = Packet.init(t.allocator);
+    defer packet.deinit();
+    try packet.append("abc");
+    try t.expectError(error.Remote, vtwritepacket(&conn, data_type, &packet));
+    try t.expectEqual(0, packet.len);
+    try t.expectEqualStrings("oops", conn.reason[0..conn.reason_len]);
+    @memset(&data, '!');
+    try t.expectError(error.ScoreMismatch, vtread(&conn, t.allocator, score("abc"), data_type, &data));
+    try t.expectError(error.InvalidReply, vtread(&conn, t.allocator, score("abc"), data_type, &data));
+    try t.expectEqualStrings("!!!", &data);
 }

@@ -1,4 +1,5 @@
 """Compare Venti negotiation, server hello and packet framing over private pipes."""
+import hashlib
 import os
 from pathlib import Path
 import subprocess as sp
@@ -12,6 +13,30 @@ reference = r"""
 void threadmain(int argc, char **argv){
     VtConn *z = vtconn(0,1);
     Packet *p;
+    if(argc>1 && strcmp(argv[1],"blocks")==0){
+        uchar buf[16], link[VtScoreSize], other[VtScoreSize];
+        if(vtconnect(z)<0)
+            threadexitsall("connect");
+        if(vtwrite(z,link,VtDataType,buf,0)<0 || vtread(z,link,VtDataType,buf,sizeof buf)!=0)
+            threadexitsall("empty");
+        if(vtwrite(z,link,VtDataType,(uchar*)"abc",3)<0)
+            threadexitsall("write");
+        if(vtread(z,link,VtDataType,buf,sizeof buf)!=3 || memcmp(buf,"abc",3))
+            threadexitsall("read");
+        p = packetalloc();
+        packetappend(p,buf,1);
+        packetappend(p,buf+1,2);
+        if(vtwritepacket(z,other,VtDirType,p)<0 || packetsize(p)!=0 || memcmp(link,other,VtScoreSize))
+            threadexitsall("packet write");
+        packetfree(p);
+        if(z->version[1]=='2' && vtreadpacket(z,link,VtDirType,65536)!=nil)
+            threadexitsall("oversize");
+        p = vtreadpacket(z,link,VtDirType,z->version[1]=='2' ? 65535 : 65536);
+        if(p==nil || packetsize(p)!=3 || packetconsume(p,buf,3)<0 || memcmp(buf,"abc",3))
+            threadexitsall("packet read");
+        packetfree(p);
+        threadexitsall(nil);
+    }
     if(argc>1){
         if(argc>2)
             z->uid = vtstrdup(argv[2]);
@@ -39,6 +64,28 @@ pub fn main(init: std.process.Init) !void {
     var out = std.Io.File.stdout().writerStreaming(init.io,&wb);
     var conn = vt.vtconn(&in.interface,&out.interface);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len>1 and std.mem.eql(u8,args[1],"blocks")) {
+        const a = init.gpa;
+        try vt.vtconnect(&conn,a);
+        var buf: [16]u8 = undefined;
+        const empty = try vt.vtwrite(&conn,a,vt.data_type,"");
+        if (try vt.vtread(&conn,a,empty,vt.data_type,&buf) != 0) return error.Empty;
+        const link = try vt.vtwrite(&conn,a,vt.data_type,"abc");
+        if (try vt.vtread(&conn,a,link,vt.data_type,&buf) != 3 or !std.mem.eql(u8,buf[0..3],"abc")) return error.Read;
+        var packet = vt.Packet.init(a);
+        defer packet.deinit();
+        try packet.append(buf[0..1]);
+        try packet.append(buf[1..3]);
+        const other = try vt.vtwritepacket(&conn,vt.dir_type,&packet);
+        if (packet.len!=0 or !std.mem.eql(u8,&link,&other)) return error.Write;
+        if (conn.version==.v02)
+            try std.testing.expectError(error.PacketTooLarge,vt.vtreadpacket(&conn,a,link,vt.dir_type,65536));
+        var reply = try vt.vtreadpacket(&conn,a,link,vt.dir_type,if (conn.version==.v02) 65535 else 65536);
+        defer reply.deinit();
+        try reply.consume(buf[0..3]);
+        if (reply.len!=0 or !std.mem.eql(u8,buf[0..3],"abc")) return error.PacketRead;
+        return;
+    }
     if (args.len>1) {
         if (args.len>2) try conn.setUid(args[2]);
         try vt.vtconnect(&conn,init.gpa);
@@ -118,4 +165,22 @@ with tempfile.TemporaryDirectory() as name:
                     assert result.stderr == b"sid", (exe, result.stderr)
                 results.append(result.stdout)
             assert results[0] == results[1], (args, results)
-    print("Venti packet and client/server handshake fixtures match")
+        written = b"\x0f\0" + hashlib.sha1(b"abc").digest()
+        read = b"\x0d\0abc"
+        for i, replies in enumerate([
+            [written, read, written, read],
+            [b"\x01\0\0\x04oops"],
+            [written, b"\x0d\0xyz"],
+            [written, b"\x0d\0" + b"x" * 17],
+            [written, read, b"\x0f\0" + bytes(20)],
+            [written, read, written, b"\x01\0\0\x04oops"],
+        ]):
+            data = b"venti-" + version + b"-fixture\n" + frame(version, b"\x05\0\0\x03sid\0\0")
+            data += b"".join(frame(version, msg) for msg in replies)
+            results = []
+            for exe in ("check", "probe"):
+                result = sp.run([tmp / exe, "blocks"], cwd=tmp, input=data, capture_output=True, timeout=5)
+                assert result.returncode >= 0 and (result.returncode == 0) == (i == 0), (exe, i, result.stderr)
+                results.append(result.stdout)
+            assert results[0] == results[1], (version, i, results)
+    print("Venti packet, handshake and block transfer fixtures match")
