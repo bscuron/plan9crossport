@@ -93,7 +93,7 @@ const Store = struct {
     }
 
     fn load(s: *Store, dir: Io.Dir, path: Str) !void {
-        const file = try dir.openFile(s.io, path, .{ .mode = if (s.readonly) .read_only else .read_write, .lock = if (s.readonly) .shared else .exclusive, .lock_nonblocking = true, .follow_symlinks = false });
+        const file = try @import("fileio.zig").openLockedNoFollow(s.io, dir, path, !s.readonly);
         errdefer file.close(s.io);
         const info = try file.stat(s.io);
         if (info.kind != .file) return error.ExpectedRegularFile;

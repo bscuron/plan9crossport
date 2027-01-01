@@ -130,7 +130,7 @@ pub fn verify(io: Io, a: Alloc, ar: *const va.Arena) !void {
 }
 
 pub fn locked(io: Io, path: Str, writable: bool) !Disk {
-    const f = try Io.Dir.cwd().openFile(io, path, .{ .mode = if (writable) .read_write else .read_only, .lock = if (writable) .exclusive else .shared, .lock_nonblocking = true, .follow_symlinks = false });
+    const f = try @import("fileio.zig").openLockedNoFollow(io, .cwd(), path, writable);
     errdefer f.close(io);
     const stat = try f.stat(io);
     if (stat.kind != .file) return error.ExpectedRegularFile;
