@@ -585,7 +585,6 @@ const Window = struct {
         const changed = !eq(w.tag.items[0..w.name_len], name);
         if (w.tag.items.len == 0) try w.tag.appendSlice(a, View.file_text);
         if (!changed) return;
-        if (w.otherView() and std.mem.endsWith(u8, name, "/")) return error.IsDir;
         for (w.doc.views.items) |view| {
             if (view.deleted) continue;
             try view.tag.ensureTotalCapacity(a, view.tag.items.len - view.name_len + name.len);
@@ -600,7 +599,6 @@ const Window = struct {
             view.tag.replaceRangeAssumeCapacity(0, view.name_len, name);
             view.movePrefix(view.name_len, name.len);
             view.name_len = name.len;
-            view.isdir = std.mem.endsWith(u8, name, "/");
         }
         w.doc.stamp = null;
         w.doc.generation +%= 1;
@@ -1064,11 +1062,7 @@ const Window = struct {
                     try view.syncMenu(h);
                 }
             } else if (std.mem.startsWith(u8, line, "name ")) {
-                // A name supplied by a 9P client is a label. Mail/mbox/
-                // and similar names do not indicate a directory listing.
-                const directory = w.isdir;
                 try w.changeName(h, line[5..]);
-                w.isdir = directory;
             } else return error.BadControl;
         }
     }
@@ -1123,12 +1117,10 @@ const Window = struct {
         if (editing_name) {
             w.name_len = updated_len;
             const name = w.tag.items[0..w.name_len];
-            w.isdir = std.mem.endsWith(u8, name, "/");
             for (w.doc.views.items) |view| if (view != w and !view.deleted) {
                 view.tag.replaceRangeAssumeCapacity(0, view.name_len, name);
                 view.movePrefix(view.name_len, w.name_len);
                 view.name_len = w.name_len;
-                view.isdir = w.isdir;
             };
             @memcpy(replacement.?, name);
             if (join) {
@@ -1549,6 +1541,9 @@ const Host = struct {
         w.* = .{ .id = id, .number = number, .doc = doc };
         errdefer w.deinit(h.a);
         try w.rename(h.a, name);
+        // Only opening a directory establishes a listing. winsetname
+        // changes a label, even for names such as Mail/mbox/.
+        w.isdir = std.mem.endsWith(u8, name, "/");
         if (h.body_defaults[0] != null) w.setFont(h, "var") catch |err| {
             if (err == error.OutOfMemory) return err;
         };
@@ -1571,6 +1566,7 @@ const Host = struct {
         }
         try w.tag.replaceRange(h.a, w.name_len, w.tag.items.len - w.name_len, source.tag.items[source.name_len..]);
         w.tag_dot = source.tag_dot;
+        w.isdir = source.isdir;
         w.file_menu = source.file_menu;
         w.menu_state = source.menu_state;
         if (source.custom) |custom| try w.setFontPath(h, custom.name, source.fixed) else w.clearFont(h.a);
@@ -13219,6 +13215,34 @@ test "Acme lookup events carry absolute filenames, addresses and source rune coo
             try t.expectEqualStrings(expected, e.expanded.text.bytes());
         }
     }
+}
+
+test "Acme ctl name and tag edits preserve directory status across Zerox and Redo" {
+    const t = std.testing;
+    var h = Host{ .io = t.io, .a = t.allocator, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("one");
+    const peer = try h.zerox(w);
+    try peer.write(&h, .tag, "Ωtail");
+    try w.control(&h, "name Mail/mbox/\n");
+    try peer.history(&h, false);
+    try t.expectEqualStrings("one", try w.path());
+    try w.history(&h, true);
+    const copy = try h.zerox(peer);
+    for ([_]*Window{ w, peer, copy }) |view| {
+        try t.expectEqualStrings("Mail/mbox/", try view.path());
+        try view.syncMenu(&h);
+        try t.expect(std.mem.startsWith(u8, view.tag.items, "Mail/mbox/ Del Snarf Undo Put |"));
+    }
+    try t.expect(std.mem.endsWith(u8, peer.tag.items, "Ωtail"));
+    try w.control(&h, "name x\n");
+    try w.changeTag(&h, 1, 1, "/", 'K');
+    try t.expectEqualStrings("x/", try w.path());
+    try t.expectEqualStrings("x/", try peer.path());
+    const directory = try h.create("src/");
+    try directory.control(&h, "name listing\n");
+    try t.expect(directory.isdir);
+    try t.expectError(error.IsDir, h.zerox(directory));
 }
 
 test "Acme ctl publishes changed tag ranges using rune offsets and file-server origin" {
