@@ -96,7 +96,9 @@ def exercise(manager, kind=None):
     size = "160x96" if kind == "small" else "1280x800"
     if kind == "duplicates":
         size = "1280x2304"
-    with fixture["private_display"](Path(os.environ["PLAN9"]), second=kind in ("multinew", "multigrab", "multipull", "multirestore"), size=size) as (s, env, cwd):
+    elif kind == "scroll":
+        size = "320x160"
+    with fixture["private_display"](Path(os.environ["PLAN9"]), second=kind in ("scroll", "multinew", "multigrab", "multipull", "multirestore"), size=size) as (s, env, cwd):
         src = cwd / "hints.c"
         src.write_text(client)
         sp.run(["cc", "-I/usr/X11R6/include", str(src), "-L/usr/X11R6/lib", "-lX11",
@@ -612,7 +614,7 @@ def exercise(manager, kind=None):
             rio = run(manager, "-virtuals", "2")
             time.sleep(.6)
             assert rio.poll() is None
-            if kind == "duplicates":
+            if kind in ("duplicates", "scroll"):
                 x, d = s.x, s.display
                 root = C.c_ulong(x.XDefaultRootWindow(d))
                 hints = (C.c_ulong * 9)(2, 0, 3)  # StateHint, IconicState
@@ -633,6 +635,44 @@ def exercise(manager, kind=None):
                         break
                     time.sleep(.1)
                 assert focus() == hex(marker)
+                if kind == "scroll":
+                    s.move(150, 40)
+                    s.button(3, True)
+                    assert s.pointer_state()[:2] == (150, 0)
+                    # Wheel clicks with button 3 held do not scroll the
+                    # oversized menu or change the selected desktop.
+                    s.move(150, 80)
+                    for button in (5, 5, 4):
+                        s.button(button, True)
+                        s.button(button, False)
+                    popup = s.pointer_state()[2]
+                    geom = [C.c_int() for _ in range(6)]
+                    assert popup and x.XGetGeometry(d, popup, C.byref(root), *(C.byref(v) for v in geom))
+                    assert [v.value for v in geom[:4]] == [81, -1968, 139, 2128]
+                    s.button(3, False)
+                    time.sleep(.3)
+                    assert focus() == ids[5] and dimensions(ids[5])[1]
+                    assert dimensions(hex(marker))[1]
+                    s.move(150, 40)
+                    s.button(3, True)
+                    assert s.pointer_state()[:2] == (150, 88)
+                    # Cross to the second screen before canceling with
+                    # button 5. The next menu remembers its first row.
+                    second = x.XRootWindow(d, 1)
+                    x.XWarpPointer(d, 0, second, 0, 0, 0, 0, 150, 120)
+                    x.XSync(d, 0)
+                    time.sleep(.2)
+                    s.button(5, True)
+                    s.button(3, False)
+                    s.button(5, False)
+                    x.XWarpPointer(d, 0, root, 0, 0, 0, 0, 150, 40)
+                    x.XSync(d, 0)
+                    time.sleep(.2)
+                    s.button(3, True)
+                    assert s.pointer_state()[:2] == (150, 0)
+                    s.move(10, 15)
+                    s.button(3, False)
+                    return
                 s.move(640, 100)
                 s.button(3, True)
                 popup = s.pointer_state()[2]
@@ -1165,5 +1205,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("duplicates", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multirestore", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("duplicates", "scroll", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multirestore", "corners", "large", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)

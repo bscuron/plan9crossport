@@ -410,6 +410,14 @@ hidden-window restoration passed on both managers.
   the menu on the other X screen started on New in Zig. Both managers
   now remember the same row across screens and restore the renamed
   client, then the oldest one as the list shrinks.
+  On a 320×160 display, the `scroll` probe shows that wheel clicks
+  with button 3 held leave the 128-entry hidden list fixed. After a
+  wheel chord on the other screen, Zig reopened the menu at pointer
+  y=120. Both managers now use the menu-relative origin reported by
+  X11 and reopen with the pointer at y=0.
+  A separate overflow experiment with 129 initially iconic clients
+  found that C destroyed the extra window when removing its withdrawn
+  frame. Zig still maps the extra window. The probe stops at 128.
   The `duplicates` case fills the hidden list with 128 titles whose
   suffixes differ after the first colon. C showed all 133 rows including
   the five commands. Zig previously omitted the five oldest clients.
