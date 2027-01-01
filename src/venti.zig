@@ -1280,7 +1280,10 @@ pub fn vtfilesetsize(f: *File, a: Alloc, size: u64) !void {
     if (size == 0) return vtfiletruncate(f);
     if (size > (@as(u64, 1) << 31) * f.entry.dsize) return error.FileTooBig;
     if (size == f.entry.size) return;
-    const e = try f.resize(a, size);
+    var e = try f.resize(a, size);
+    // growdepth sets the local flag when it adds pointer blocks, even
+    // for an entirely sparse tree. Shrinking retains it until truncation.
+    if ((e.kind & 7) > (f.entry.kind & 7)) e.flags |= Entry.local;
     const need = @as(u64, e.psize) * (e.kind & 7) + e.dsize;
     if (need > f.blocks.len)
         f.blocks = try a.realloc(f.blocks, std.math.cast(usize, need) orelse return error.FileTooBig);
@@ -1515,6 +1518,7 @@ test "Venti file resize grows the read cache and truncates a live directory" {
     vtfiletruncate(&f);
     try t.expectEqual(dir_type, f.entry.kind);
     try vtfilesetdirsize(&f, t.allocator, 73);
+    try t.expectEqual(Entry.active | Entry.local, f.entry.flags);
     try t.expectEqual(3112, vtfilegetsize(&f));
     try t.expectEqual(73, vtfilegetdirsize(&f));
     try t.expectEqual(dir_type + 2, f.entry.kind);
@@ -1528,7 +1532,8 @@ test "Venti file resize grows the read cache and truncates a live directory" {
     try t.expectEqual(256, f.entry.size);
     try t.expectEqual(dir_type, f.entry.kind);
     f.entry.gen = 91;
-    f.entry.flags |= Entry.local | Entry.noarchive;
+    try t.expectEqual(Entry.active | Entry.local, f.entry.flags);
+    f.entry.flags |= Entry.noarchive;
     f.entry.link[0] = 1;
     try vtfilesetsize(&f, t.allocator, 0);
     try t.expectEqualDeep(Entry{ .psize = 256, .dsize = 256, .kind = data_type, .gen = 91, .flags = Entry.active | Entry.noarchive }, f.entry);
