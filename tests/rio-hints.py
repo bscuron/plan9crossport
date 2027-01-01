@@ -978,6 +978,44 @@ def exercise(manager, kind=None):
                     assert dimensions(a) == ([220, 170, 240, 150], True), dimensions(a)
                     assert focus() == b and not (cwd / "config").exists()
                 return
+            if kind == "menu-wheel":
+                a = probe("source", 220, 170)
+                x, d = s.x, s.display
+                x.XMoveResizeWindow(d, int(a, 0), 200, 100, 1280, 800)
+                x.XSync(d, 0)
+                time.sleep(.3)
+                b = probe("other", 630, 170)
+                s.move(90, 180)
+                arrow = s.pointer("arrow")
+                for release_menu_first in (False, True):
+                    s.move(250, 240)
+                    s.button(3, True)
+                    popup = s.pointer_state()[2]
+                    root = C.c_ulong()
+                    g = [C.c_int() for _ in range(6)]
+                    assert x.XGetGeometry(d, popup, C.byref(root), *(C.byref(v) for v in g))
+                    assert [v.value for v in g[:2]] == [213, 228]
+                    s.move(628, 245)
+                    assert s.pointer("during") == arrow
+                    s.button(5, True)
+                    if release_menu_first:
+                        s.button(3, False)
+                        s.move(100, 470)
+                        s.button(5, False)
+                    else:
+                        s.button(5, False)
+                        s.button(3, False)
+                        assert s.pointer("after") == arrow
+                        s.move(628, 247)
+                        assert s.pointer("edge") != arrow
+                    time.sleep(.3)
+                    assert dimensions(a) == ([200, 100, 1280, 800], True)
+                    assert dimensions(b) == ([630, 170, 240, 150], True)
+                    assert focus() == b
+                s.click(5, 100, 470)
+                time.sleep(.3)
+                assert not dimensions(a)[1] and not dimensions(b)[1]
+                return
             if kind in ("border-menu", "blit-border-menu"):
                 a = probe("move", 220, 170)
                 b = probe("other", 630, 170)
@@ -1499,5 +1537,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("border-menu", "blit-border-menu", "grid-preview", "dynamic-grid", "legacy-grid", "reshape-cancel", "menu-unmap", "menu-destroy", "duplicates", "scroll", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multiclip", "multirestore", "multihover", "corners", "large", "fullscreen", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
+    for kind in sys.argv[2:] or ("menu-wheel", "border-menu", "blit-border-menu", "grid-preview", "dynamic-grid", "legacy-grid", "reshape-cancel", "menu-unmap", "menu-destroy", "duplicates", "scroll", "menu-rename", "move", "move-chord", "aspect", "ChordTerm", "AbortTerm", "remap-hints", "reshape", "blit-focus", "frame-focus", "grey", "renames", "small", "multinew", "multigrab", "multipull", "multiclip", "multirestore", "multihover", "corners", "large", "fullscreen", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "PlacedTerm", "IconTerm", "HiddenTerm", "DialogTerm", "LineTerm", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)

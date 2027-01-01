@@ -208,6 +208,12 @@ reference was plan9port at `5eb5c9fa`.
   now keep the same-size client at (310,190) and send (314,194) in
   ConfigureNotify. A size change restores the four-pixel frame, and
   pulling its northwest corner gives 1358×863 at (236,131).
+* The `menu-wheel` case cancels a menu opened on an inactive,
+  borderless client while crossing another client's border. Both
+  managers already ignored the wheel during the grab in either
+  release order. Zig opened the menu four pixels down and right and
+  showed a resize cursor on release. Both now open at (213,228) and
+  keep the arrow until motion. A later wheel tick switches desktops.
 * The `border-menu` and `blit-border-menu` cases request zero- and
   seven-pixel borders. C adds a one-pixel parent border in both cases.
   Zig placed the inactive client's menu one pixel down and right,
