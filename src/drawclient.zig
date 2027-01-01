@@ -172,10 +172,14 @@ pub fn readDraw(d: *Display, n: u32) !Str {
 pub fn flush(d: *Display) !void {
     try d.writeDraw("v");
 }
+// libdraw/init.c sets the command buffer size. loadimage reserves
+// 64 bytes, while unloadimage has its own smaller readback limit.
+const draw_buffer_size = 65500;
 fn transfer(d: *Display, id: u32, im: mem.Image, upload: bool) !void {
     const stride = draw.bytesperline(im.r, im.depth);
-    if (stride == 0 or stride > 1024 * 1024) return error.InvalidStride;
-    const batch = 1024 * 1024 / stride;
+    const limit: usize = if (upload) draw_buffer_size - 64 else 8000;
+    if (stride == 0 or stride > limit) return error.InvalidStride;
+    const batch = limit / stride;
     var buf = Io.Writer.Allocating.init(d.a);
     defer buf.deinit();
     var y = im.r.min.y;
@@ -370,6 +374,7 @@ pub const Image = struct {
             rest = rest[24..];
             if (end <= y or end > r.max.y or count <= 0 or count > limit or count > rest.len) return error.InvalidBlock;
             const n: usize = @intCast(count);
+            if (n > draw_buffer_size - 21) return error.TooLarge;
             const w = &buf.writer;
             w.end = 0;
             try w.writeByte('Y');
@@ -509,6 +514,8 @@ pub const Image = struct {
             try coordinate(w, prev.y, p.y);
             prev = p;
         }
+        const prefix: usize = if (op == .SoverD) 0 else 2;
+        if (buf.written().len - prefix > draw_buffer_size) return error.TooLarge;
         try im.display.writeDraw(buf.written());
     }
 
@@ -864,7 +871,8 @@ pub fn publicScreen(d: *Display, id: u32, chan: u32) !Screen {
 
 pub fn stackWindows(d: *Display, windows: []const Image, to_front: bool) !void {
     if (windows.len == 0) return;
-    const n = std.math.cast(u16, windows.len) orelse return error.TooLarge;
+    if (windows.len > (draw_buffer_size - 100) / 4) return error.TooLarge;
+    const n: u16 = @intCast(windows.len);
     var buf = Io.Writer.Allocating.init(d.a);
     defer buf.deinit();
     try buf.writer.writeByte('t');

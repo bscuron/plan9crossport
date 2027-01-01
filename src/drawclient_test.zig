@@ -406,6 +406,23 @@ fn checkImageFiles(d: *Display) !void {
     try d.unloadImage(bits.id, actual);
     try t.expectEqualSlices(u8, original.bits.data, actual.data);
 
+    // The upload limit is larger than the readback limit. Cross
+    // both packet boundaries without splitting a row.
+    const rect = draw.Rect(0, 0, 8000, 10);
+    var image = try mem.Image.init(t.allocator, rect, draw.GREY8);
+    defer image.deinit();
+    for (image.data, 0..) |*v, i| v.* = @truncate(i + i / 8000);
+    const wide = try d.allocImage(draw.Rect(0, 0, 8001, 10), image.chan, false, 0);
+    try d.loadImage(wide.id, image);
+    var readback = try mem.Image.init(t.allocator, rect, image.chan);
+    defer readback.deinit();
+    try d.unloadImage(wide.id, readback);
+    try t.expectEqualSlices(u8, image.data, readback.data);
+    var oversized = try mem.Image.init(t.allocator, wide.r, wide.chan);
+    defer oversized.deinit();
+    try t.expectError(error.InvalidStride, d.unloadImage(wide.id, oversized));
+    try wide.free();
+
     // Old depth zero uses inverted monochrome pixels.
     var legacy = std.Io.Reader.fixed("          0           0          -1           8           1 \x00\x55next");
     const mono = try d.readImage(&legacy);
