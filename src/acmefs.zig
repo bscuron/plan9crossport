@@ -8225,6 +8225,51 @@ test "Acme Edit groups accept inline members and discard queued writes on a synt
     try t.expectEqual(0, w.doc.revision);
 }
 
+test "Acme Edit move checks the entire destination and copy uses its end" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("one");
+    const body = "αβγ\nend\n";
+    try w.doc.body.appendSlice(h.a, body);
+    w.dot = .{ .start = 7, .end = 10 };
+    try v.editCommand(w, "1m1");
+    try t.expectEqual(0, w.doc.revision);
+    try t.expectEqualStrings("end", w.doc.body.items[w.dot.start..w.dot.end]);
+    for ([_]Str{ "#1,#2m1", "1m#2", "1t", "1t1,2", "1m1$" }) |cmd| try v.editCommand(w, cmd);
+    try t.expectEqualStrings("Edit: move overlaps itself\nEdit: move overlaps itself\nEdit: bad address\nEdit: newline expected (saw ,)\nEdit: bad address syntax\n", h.get(h.error_window.?).?.doc.body.items);
+    try t.expectEqualStrings(body, w.doc.body.items);
+    try v.editCommand(w, "#1,#2t1");
+    try t.expectEqualStrings("αβγ\nβend\n", w.doc.body.items);
+    try t.expectEqualStrings("βend", w.doc.body.items[w.dot.start..w.dot.end]);
+    try w.history(&h, false);
+    try v.editCommand(w, "2m0");
+    try t.expectEqualStrings("end\nαβγ\n", w.doc.body.items);
+    try w.history(&h, false);
+    try v.editCommand(w, "1m2");
+    try t.expectEqualStrings("end\nαβγ\n", w.doc.body.items);
+}
+
+test "Acme Edit cross-file move accepts numerically overlapping rune addresses" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const one = try h.create("source");
+    const two = try h.create("target");
+    try one.doc.body.appendSlice(h.a, "λxy\nlast\n");
+    try two.doc.body.appendSlice(h.a, "Ω!\n");
+    two.dot = .{ .start = 2, .end = 2 };
+    try v.editCommand(one, "1m\"target\"#1");
+    try t.expectEqualStrings("last\n", one.doc.body.items);
+    try t.expectEqualStrings("Ωλxy\n!\n", two.doc.body.items);
+    try t.expectEqualStrings("λxy\n", two.doc.body.items[two.dot.start..two.dot.end]);
+    try one.history(&h, false);
+    try t.expectEqualStrings("λxy\nlast\n", one.doc.body.items);
+    try t.expectEqualStrings("Ω!\n", two.doc.body.items);
+}
+
 test "Acme Edit X and Y validate filters and reject nested file loops" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };

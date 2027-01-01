@@ -657,6 +657,26 @@ const Editor = struct {
         menu.acme_error = std.fmt.allocPrint(e.a, "Edit: " ++ format ++ "\n", args) catch return error.OutOfMemory;
         return error.AcmeDiagnostic;
     }
+    fn acmeTransfer(e: *Editor, target: *Editor, p: *Parser, quoted: bool, source: Range, moving: bool) !void {
+        // Acme parses a simple destination address. Copy uses its end,
+        // but move checks the whole destination for overlap in this file.
+        const dest = (try target.simple(p, target.dot)) orelse if (quoted) target.dot else return e.acmeError("bad address", .{});
+        if (p.peek() == '.' or p.peek() == '$' or p.peek() == '\'' or p.peek() == '"') return e.acmeError("bad address syntax", .{});
+        if (p.s.len != 0) return e.acmeError("newline expected (saw {s})", .{p.s[0..next(p.s, 0)]});
+        const text = e.text[source.start..source.end];
+        const insertion = span(dest.end, dest.end);
+        if (!moving) return target.change(insertion, text);
+        if (target != e or source.end <= dest.start) {
+            try e.change(source, "");
+            try target.change(insertion, text);
+        } else if (source.start >= dest.end) {
+            try target.change(insertion, text);
+            try e.change(source, "");
+        } else if (source.start != dest.start or source.end != dest.end) {
+            return e.acmeError("move overlaps itself", .{});
+        }
+        // The edit log adjusts both existing selections as it applies.
+    }
     fn executeAt(e: *Editor, group: *ChangeGroup, rest: Parser, initial: Range, depth: usize, addr: ?Range) anyerror!void {
         var p = rest;
         p.skip();
@@ -759,6 +779,7 @@ const Editor = struct {
                     break :blk try (e.owner orelse return error.Command).fileAddress(&p);
                 } else e;
                 if (target != e) try group.stage(target);
+                if (e.acme_edit) return e.acmeTransfer(target, &p, quoted, d, cmd == 'm');
                 const dest = (try target.addressFrom(&p, target.dot, if (quoted) e else null)) orelse if (quoted) target.dot else return error.MissingAddress;
                 try p.finish();
                 const to = dest.end;
