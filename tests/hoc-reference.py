@@ -38,6 +38,11 @@ cases = [
     "w=1\nw/=0\nabs(w)\nsin(w)\ncos(w)\ntan(w)",
     "w=0\nw/=0\natan(w)\ntanh(w)\nabs(w)",
     "w=-0\nw\nsin(w)\nsqrt(w)\n0*(-1)", "sqrt(-1)", "log(0)",
+    "x" * 99 + "=7\n" + "x" * 99, "x" * 100 + "=7", "print " + "y" * 100,
+    'print "' + 's' * 99 + '"', 'print "' + 's' * 100 + '"',
+    'print "' + r'\t' * 99 + '"', 'print "' + r'\t' * 100 + '"',
+    'print "' + 'α' * 50 + '"', 'print "head\0tail"',
+    'func f() {\nprint "' + 's' * 100 + '"\n}', 'print "' + 's' * 99,
     "print 42,unknown()", "print 42,1/0",
 ]
 
