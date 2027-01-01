@@ -166,7 +166,11 @@ are separate processes and require an installation of their own.
 | `img [-W winsize] [file]` | Display a Plan 9 image at native size from a file or standard input. Press q or Delete to quit. |
 | `iconv [-u] [-c chanstr] [file]` | Convert Plan 9 image channels and write compressed or raw pixels. |
 | `clock` | Display an analog clock in local time. Use the right-button menu to exit. |
-| `colors [-rx]` | Inspect the Plan 9 palette or grayscale ramp with the left mouse button. Use the right-button menu to exit. |
+| `colors [-rx]`, `tcolors [-Drx]` | Inspect palette entries or grayscale values with the left button. Use the right-button menu to exit. The tcolors -D flag traces draw messages. |
+| `cmapcube [-nbw]` | Rotate a three-dimensional view of the Plan 9 color map. |
+| `gview [-m] [-l log] [-W winsize] [infile]` | Display polygonal graphs and select or move paths. |
+| `stats [-LYO] [-F font] [-S scale] [-W winsize] [-8bcCeEfiIlmnsw] [machine...]` | Plot system measurements from auxstats and choose graphs with the right button. |
+| `tweak [-W winsize] file...` | Edit bitmap images, subfont glyphs, faces and cursors. |
 | `statusbar [-kt] [-W winsize] title` | Read progress pairs from stdin and show a window or a text bar. Like plan9port, exits with status 1 at EOF. |
 | `resample [-x size] [-y size] [-a size] [file]` | Resize Plan 9 images using dimensions or percentages |
 | `nobs [file ...]` | Remove overstruck characters |
