@@ -3357,6 +3357,7 @@ const View = struct {
     primary_map: ?u32 = null,
     shift: bool = false,
     empty_press: bool = false,
+    selection_buttons: u32 = 1,
     clip: @import("clipboard.zig") = .{},
 
     // Remember the active file in each column, even when a resize hides it.
@@ -3975,7 +3976,7 @@ const View = struct {
         }
         const visible_text = text[tagstate.origin..];
         if (hit) |point| {
-            if (v.header_sweep == null and !(active and v.buttons == 1)) {
+            if (v.header_sweep == null and !(active and v.buttons == v.selection_buttons)) {
                 // rowwhich includes the gap after the scrollbar. The
                 // frame maps a press there to its first visible rune.
                 var hit_rect = f.r;
@@ -3984,7 +3985,12 @@ const View = struct {
             }
             const at = tagstate.origin + advance(visible_text, 0, selectionPoint(f, point));
             if (v.buttons & 1 != 0) {
-                if (active) v.selectionEdge(null, f, point, true) else v.tag_anchor = at;
+                if (active) {
+                    v.selectionEdge(null, f, point, true);
+                } else {
+                    v.selection_buttons = v.buttons;
+                    v.tag_anchor = at;
+                }
                 v.cursor = at;
                 v.tagging = true;
                 v.header = index;
@@ -4132,7 +4138,7 @@ const View = struct {
             v.fill(draw.insetrect(square, v.divider), if (w.modified()) 0x000099 else 0xeaffff);
         }
         if (hit) |point| {
-            if (v.sweep == null and !(v.tagging and v.buttons == 1) and !draw.ptinrect(point, rect)) {
+            if (v.sweep == null and !(v.tagging and v.buttons == v.selection_buttons) and !draw.ptinrect(point, rect)) {
                 // The gap beside the tag square still belongs to the tag.
                 if (point.x < left + v.scroll_width or point.x >= rect.min.x or point.y < rect.min.y or point.y >= rect.max.y) return;
             }
@@ -4142,6 +4148,7 @@ const View = struct {
                 v.cursor = at;
                 if (v.tagging) v.selectionEdge(w, &f, point, true);
                 if (!v.tagging) {
+                    v.selection_buttons = v.buttons;
                     w.typing_name = null;
                     v.tag_anchor = at;
                 }
@@ -6428,7 +6435,7 @@ const View = struct {
     fn selectionEdge(v: *View, w: ?*Window, f: *const Frame, m: draw.Point, in_tag: bool) void {
         const pt = draw.Pt(m.x, std.math.clamp(m.y, v.target.r.min.y, v.target.r.max.y - 1));
         const lines = f.scrollLines(pt);
-        if (lines == 0 or v.buttons != 1 or v.chord) {
+        if (lines == 0 or v.buttons != v.selection_buttons or v.chord) {
             v.selection_scroll = null;
             return;
         }
@@ -6460,7 +6467,7 @@ const View = struct {
         if (now < held.due) return false;
         v.selection_scroll = null;
         const point = v.pointer orelse return false;
-        if (v.tagging != held.in_tag or v.header != held.header or v.buttons != 1 or v.chord) return false;
+        if (v.tagging != held.in_tag or v.header != held.header or v.buttons != v.selection_buttons or v.chord) return false;
         if (held.header) |index| {
             if (index > v.ncol) return false;
             const state = &v.host.headers[index];
@@ -7750,6 +7757,7 @@ const View = struct {
             v.anchor = null;
             v.buttons = 0;
             v.empty_press = false;
+            v.selection_buttons = 1;
             v.double_drag = null;
             v.last_click = null;
             v.primary_map = null;
@@ -7799,19 +7807,26 @@ const View = struct {
         // A button held over empty space can start a gesture on entering
         // a Text. A release while still over empty space does nothing.
         const buttons_changed = m.buttons != v.buttons;
+        const entering = v.empty_press or v.buttons == 0;
         const pressed = if (v.empty_press) m.buttons else m.buttons & ~v.buttons;
         v.empty_press = false;
-        v.click_time = if (pressed == 1) m.time else null;
+        v.click_time = if (pressed & 1 != 0) m.time else null;
         if (pressed != 0) {
             if (v.typed) |typed| if (v.host.get(typed.id)) |owner| v.commitTyping(owner, 'M');
             v.typed = null;
         }
-        if (v.buttons == 1 and m.buttons == 0) v.finishClick(m.time);
+        // frselect tracks the complete mask present when B1 enters a Text.
+        // Only a later change ends selection and starts processing chords.
+        if (buttons_changed and v.buttons == v.selection_buttons and !entering) {
+            if (m.buttons == 0 or v.selection_buttons != 1) v.finishClick(m.time);
+            if (v.selection_buttons != 1 and m.buttons != 0) v.chord = true;
+            v.selection_buttons = 1;
+        }
         v.buttons = m.buttons;
         if (v.double_drag) |start| {
             // textselect waits for 3 pixels of motion. Then frselect
             // starts at the original click within the selected word.
-            if (m.buttons == 1 and pressed == 0) {
+            if (!buttons_changed and m.buttons == v.selection_buttons) {
                 if (@abs(m.x - start.point.x) < 3 and @abs(m.y - start.point.y) < 3) return;
                 // The threshold event wakes textselect. It restores the
                 // press coordinates before frselect reads its first move.
@@ -7822,7 +7837,7 @@ const View = struct {
             }
             v.double_drag = null;
         }
-        if (m.buttons != 1) v.selection_scroll = null;
+        if (buttons_changed or m.buttons != v.selection_buttons) v.selection_scroll = null;
         v.shift = m.shift;
         if (v.scroll_hold != null) return v.moveScroll(m, Io.Timestamp.now(v.host.io, .awake).toMilliseconds());
         if (v.drag != null) return v.dragTag(m);
@@ -7831,7 +7846,7 @@ const View = struct {
         if (m.buttons == 0) {
             v.chord_op = 0;
             v.chord_change = null;
-        } else if (m.buttons & 1 != 0 and m.buttons & 6 != 0 and (v.anchor != null or v.tagging)) {
+        } else if (!entering and m.buttons != v.selection_buttons and m.buttons & 1 != 0 and m.buttons & 6 != 0 and (v.anchor != null or v.tagging)) {
             // Releasing one button can reveal another held chord. Motion
             // without a button change must not restart a reversed chord.
             if (!buttons_changed) return;
@@ -7876,7 +7891,7 @@ const View = struct {
         // Independent execute/look sweeps leave textselect's click pending.
         // A chord with button 1 cancels it in mouseChord.
         if (pressed & ~@as(u32, 7) != 0) v.last_click = null;
-        if (pressed & 6 != 0) v.sweep_press = m;
+        if (pressed & 6 != 0 and m.buttons & 1 == 0) v.sweep_press = m;
         if (m.y < v.headerHeight(0) and v.anchor == null) {
             if (pressed & 7 != 0) {
                 if (m.y >= v.headerHeight(0) - v.divider) {
@@ -7907,7 +7922,7 @@ const View = struct {
                 // Selecting a collapsed window restores its previous height.
                 // Keep this click relative to the tag that was hit.
                 const old_top = v.slot(i, pane_window).min.y;
-                if (pressed == 1 and m.x >= v.pane(i).min.x + v.scroll_width) v.client_column = v.columnAt(i);
+                if (pressed & 1 != 0 and m.x >= v.pane(i).min.x + v.scroll_width) v.client_column = v.columnAt(i);
                 v.activate(pane_window.id);
                 if (m.y >= old_top and m.y < old_top + v.fileHeight(pane_window)) {
                     m.y += v.slot(i, pane_window).min.y - old_top;
@@ -7916,7 +7931,7 @@ const View = struct {
                 if (m.y < v.bodyTop(i) and m.x >= v.pane(i).min.x + v.scroll_width) {
                     const owner = v.activeWindow();
                     v.selected = v.columnAt(i);
-                    if (pressed == 1) v.client_column = v.selected;
+                    if (pressed & 1 != 0) v.client_column = v.selected;
                     return v.tag(i, .column, owner, draw.Pt(m.x, m.y));
                 }
                 if (m.y >= v.bodyTop(i) and pressed & 7 != 0) {
@@ -7960,12 +7975,13 @@ const View = struct {
             var f = try v.bodyFrame(w, v.bodyArea(@min(v.selected, v.visible() - 1), w));
             defer f.deinit();
             const pos = advance(text, w.origin, selectionPoint(&f, draw.Pt(m.x, m.y)));
-            if (pressed & 6 != 0) {
+            if (pressed & 6 != 0 and m.buttons & 1 == 0) {
                 v.warning = "";
                 v.sweep = Sweep.start(w, false, pos, pressed, m.shift);
                 return;
             }
             if (pressed & 1 != 0) {
+                v.selection_buttons = m.buttons;
                 v.snarf_source = null;
                 v.lookup_owner = null;
                 v.selection_owner = w.id;
@@ -12501,6 +12517,46 @@ test "middle button sweeps command text and cancels on a right chord or a concur
         try t.expect(std.mem.startsWith(u8, w.events.items, event));
         try t.expect(std.mem.endsWith(u8, w.events.items, " 0 4 word\n"));
     }
+}
+
+test "Acme selects with B1 and other buttons already held on entry" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", "*default*");
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 500), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const w = try v.newWindow();
+    try w.doc.body.appendSlice(a, "Tab more");
+    try w.rename(a, "Tab");
+    w.readers = 1;
+    v.addColumn();
+    const border = v.pane(0).max.x;
+    const x = v.text_gutter + 1;
+    for ([_]i32{ 54, 38, 22, 5 }, [_]*Range{ &w.dot, &w.tag_dot, &h.headers[1].dot, &h.headers[0].dot }) |y, dot| {
+        for ([_]u32{ 3, 5, 7 }) |mask| {
+            for ([_]u32{ 1, mask & 6 }) |remaining| {
+                try v.mouse(.{ .x = border, .y = 54, .buttons = 1, .time = 1 });
+                try v.mouse(.{ .x = border, .y = 54, .buttons = mask, .time = 2 });
+                try v.mouse(.{ .x = x, .y = y, .buttons = mask, .time = 10 });
+                try t.expect(v.sweep == null and v.header_sweep == null);
+                try v.mouse(.{ .x = x + 27, .y = y, .buttons = mask, .time = 20 });
+                for ([_]u32{ remaining, remaining, 0 }, 0..) |buttons, i| {
+                    try v.mouse(.{ .x = x + 45, .y = y, .buttons = buttons, .time = @intCast(30 + i) });
+                    try t.expectEqual(Range{ .start = 0, .end = 3 }, dot.*);
+                }
+                try t.expectEqual(0, w.events.items.len);
+            }
+        }
+    }
+    // A change to B1+B2 after selecting with all three buttons cuts.
+    for ([_]u32{ 7, 7, 3, 0 }, 0..) |buttons, i|
+        try v.mouse(.{ .x = if (i == 0) x else x + 27, .y = 54, .buttons = buttons, .time = @intCast(1000 + i) });
+    try t.expectEqualStrings(" more", w.doc.body.items);
+    try t.expectEqualStrings("Tab", try v.clip.read(a));
 }
 
 test "Acme gives Execute priority when B2 and B3 enter text together from a border" {
