@@ -6928,7 +6928,6 @@ const View = struct {
     }
     fn dragColumn(v: *View, from: usize, x: i32) void {
         const n = v.visible();
-        const dest = v.hitColumn(x);
         const shuffle = (from > 0 and x < v.pane(from - 1).min.x) or (from + 1 < n and x > v.pane(from).max.x);
         if (!shuffle and from == 0) return;
         var starts: [Dump.max_columns + 1]i32 = undefined;
@@ -6943,14 +6942,25 @@ const View = struct {
             // Closing a column extends its successor leftwards, or the
             // preceding column if this was last. Split the drop target
             // just after the column containing the release point.
+            const original = starts[from];
             const removed = if (from + 1 == n) from else from + 1;
             std.mem.copyForwards(i32, starts[removed..n], starts[removed + 1 .. n + 1]);
-            target = if (dest > from) dest else dest + 1;
-            const lo = starts[target - 1] + 50 + v.divider;
-            const hi = starts[target] - v.dividerBefore(target < n - 1) - 50 + v.divider;
-            if (lo > hi) return;
+            // rowdragcol retries rowadd at the old left edge, then at
+            // the default split of the last remaining column. Resolve
+            // against the remaining rectangles, excluding their borders.
+            const split_x = for ([_]i32{ x, original, -1 }) |at| {
+                const last = starts[n - 2];
+                const pos = if (at < 0) last + @divTrunc(3 * (starts[n - 1] - last), 5) else at;
+                target = 1;
+                while (target < n - 1 and pos >= starts[target] - v.divider) target += 1;
+                const lo = starts[target - 1] + 50 + v.divider;
+                const hi = starts[target] - v.dividerBefore(target < n - 1) - 50 + v.divider;
+                if (lo > hi) continue;
+                // Acme's min(x-Border, ...) takes unsigned arguments.
+                break if (pos < v.divider) hi else std.math.clamp(pos, lo, hi);
+            } else return;
             std.mem.copyBackwards(i32, starts[target + 1 .. n + 1], starts[target..n]);
-            starts[target] = std.math.clamp(x, lo, hi);
+            starts[target] = split_x;
             const moved = order[from];
             if (from < target) std.mem.copyForwards(usize, order[from..target], order[from + 1 .. target + 1]) else std.mem.copyBackwards(usize, order[target + 1 .. from + 1], order[target..from]);
             order[target] = moved;
@@ -13625,6 +13635,35 @@ test "Acme Delcol warns all dirty files, refuses clients, and disposes only the 
     try t.expectEqual(0, keep.column);
     try t.expectEqual(keep.id, v.focus);
     try t.expectEqual(1, v.ncol);
+}
+
+test "Acme column drops retry narrow targets and respect divider hit boundaries" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .io = t.io, .a = a, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 600), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try h.create("lines");
+    const Drop = struct { from: usize, x: i32, starts: [3]i32, destination: usize };
+    for ([_]Drop{
+        .{ .from = 0, .x = 799, .starts = .{ 622, 672, 748 }, .destination = 1 },
+        .{ .from = 1, .x = 799, .starts = .{ 480, 532, 748 }, .destination = 2 },
+        .{ .from = 3, .x = 478, .starts = .{ 480, 532, 672 }, .destination = 2 },
+        .{ .from = 3, .x = 477, .starts = .{ 430, 480, 672 }, .destination = 1 },
+        .{ .from = 3, .x = 1, .starts = .{ 430, 480, 672 }, .destination = 1 },
+        .{ .from = 3, .x = 2, .starts = .{ 52, 480, 672 }, .destination = 1 },
+    }) |drop| {
+        v.ncol = 1;
+        for (0..3) |_| v.addColumn();
+        w.column = drop.from;
+        v.dragColumn(drop.from, drop.x);
+        for (drop.starts, 1..) |x, i| try t.expectEqual(x, v.pane(i).min.x);
+        try t.expectEqual(drop.destination, w.column);
+        try t.expectEqual(w, h.get(w.id).?);
+    }
 }
 
 test "Acme column splits and edge drags account for Border after clamping" {
