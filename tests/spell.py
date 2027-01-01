@@ -67,3 +67,8 @@ if os.name == "posix":
                 assert select.select([p.stdout], [], [], 5)[0], cmd
                 assert os.read(p.stdout.fileno(), 128) == expected, cmd
                 assert p.communicate(timeout=5)[0] == b"" and p.returncode == 0
+        # Brdline stops at capacity without waiting for EOF or an 8193rd byte.
+        with subprocess.Popen([*cmd, "-C"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as p:
+            p.stdin.write(b"x" * 8192)
+            p.stdin.flush()
+            assert p.wait(timeout=5) == 0 and p.stdout.read() == b"", cmd
