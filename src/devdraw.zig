@@ -392,6 +392,14 @@ pub const Device = struct {
         }
         if (d.screenForBase(resolved)) |stack| d.syncStack(stack, direction);
     }
+    // devdraw.c calls addflush directly on window creation and movement,
+    // even for a screen retaining an older image zero. Ordinary drawing
+    // still uses dstflush, which checks the window's backing image.
+    fn windowDamage(d: *Device, area: Rect) void {
+        if (!d.x11 or d.display_dirty) return;
+        const id = d.display_id orelse return;
+        d.display_dirty = draw.rectXrect(area, d.images.getPtr(id).?.r);
+    }
     fn windowChanged(d: *Device, screen: u32) void {
         if (!d.x11 or d.display_dirty) return;
         var stack = d.screens.getPtr(screen) orelse return;
@@ -448,7 +456,10 @@ pub const Device = struct {
         // memlorigin deletes a shadow at the old physical origin.
         if (!draw.eqpt(old.min, physical)) try d.fillBackground(stack, old, old.min);
         _ = try stack.state.origin(v.window, logical, physical);
-        d.windowChanged(v.screen);
+        if (!draw.eqpt(old.min, physical)) {
+            d.windowDamage(old);
+            d.windowDamage(v.window.screenr);
+        }
 
         if (child) |s| {
             s.state.image = v.window.image;
@@ -737,7 +748,7 @@ pub const Device = struct {
                         if (method > 2) return error.UnknownRefreshMethod;
                         try d.views.ensureUnusedCapacity(d.a, 1);
                         const view = try stack.state.create(area, color);
-                        d.windowChanged(screen);
+                        d.windowDamage(view.screenr);
                         // Refnone and Refmesg both leave exposed pixels in place.
                         // The devdraw wire protocol has no separate refresh reader.
                         if (method != 0) stack.state.setRefresh(view, .{});

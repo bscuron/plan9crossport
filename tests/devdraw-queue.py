@@ -19,7 +19,7 @@ def string(data):
     return struct.pack(">I", len(data)) + data
 
 
-def check_restore(screen, stream, expect, window, resized):
+def check_restore(screen, stream, expect, receive, window, resized):
     x, d = screen.x, screen.display
     x.XGetImage.restype = C.c_void_p
     x.XSetWindowBackground(d, window, 0x456789)
@@ -81,6 +81,7 @@ def check_restore(screen, stream, expect, window, resized):
         if stage == "focus":
             # A write without v still updates the backing store.
             draw(load + struct.pack("<I", 0x777777))
+
     def resize(width, height):
         x.XResizeWindow(d, window, width, height)
         x.XSync(d, 0)
@@ -108,6 +109,55 @@ def check_restore(screen, stream, expect, window, resized):
     refocus("pending frame", 0x998877)
     draw(b"v")
     wait_pixel("first flush after resize", 0x558899)
+
+    def alias(i):
+        label = bytes([ord("a") + i])
+        return b"N" + bytes(4) + b"\1\1" + label + b"n" + struct.pack("<I", i) + b"\1" + label
+
+    def alloc(i, color):
+        area = (40, 50, 55, 70)
+        return b"b" + struct.pack("<IIBIB9I", i, 1, 0, 0x68081828, 0, *area, *area, color)
+
+    def put(i, rgb):
+        return b"y" + struct.pack("<6I", i, 43, 56, 44, 57, rgb)
+
+    def readback(i, expected):
+        draw(b"r" + struct.pack("<5I", i, 43, 56, 44, 57))
+        stream.write(packet(1, 20, struct.pack(">I", 4)))
+        tag, kind, body = receive()
+        if (tag, kind, body[:4]) != (1, 21, struct.pack(">I", 4)):
+            raise AssertionError((tag, kind, body))
+        actual = struct.unpack("<I", body[4:])[0] & 0xffffff
+        if actual != expected:
+            raise AssertionError((i, hex(actual), hex(expected)))
+
+    # Keep a public screen attached to the old image zero through S/F.
+    # Its windows still affect that bitmap after f0/J replaces the binding.
+    draw(alias(8))
+    for old in (8, 9):
+        draw(b"A" + struct.pack("<IIIB", 1, 0, 0, 1) +
+             b"S" + struct.pack("<II", 1, 0x68081828) + b"F" + struct.pack("<I", 1) +
+             alloc(3, 0xff0000ff) + b"v")
+        wait_pixel("public screen", 0xff0000)
+        resize(190 + old, 180)
+        # Write through a named alias so the new frame has known content
+        # without a pending flush for image zero itself.
+        draw(b"f" + bytes(4) + b"J" + alias(old + 1) + put(old + 1, 0x44cc22))
+        draw(put(3, 0x123456) + b"v")
+        refocus("old screen window", 0x123456)
+        readback(old, 0x123456)
+        readback(0, 0x44cc22)
+        if old == 8:
+            draw(alloc(4, 0x3344ffff) + b"v")
+            readback(old, 0x3344ff)
+            draw(b"f" + struct.pack("<I", 4))
+        else:
+            draw(b"o" + struct.pack("<5I", 3, 40, 50, 41, 50) + b"v")
+            readback(old, 0xff0000)
+        wait_pixel("old window geometry flushed", 0x44cc22)
+        draw(b"f" + struct.pack("<I", 3) + b"F" + struct.pack("<I", 1) +
+             b"f" + struct.pack("<I", old))
+    draw(b"f" + struct.pack("<I", 10))
     draw(b"f" + bytes(4))
 
 
@@ -234,7 +284,7 @@ def exercise(server, plan9, fullscreen=False):
                     expect(1, 33, struct.pack(">I", ord("a")))
                     resized(bounds)
 
-                check_restore(screen, proc.stdin, expect, focus, resized)
+                check_restore(screen, proc.stdin, expect, receive, focus, resized)
                 screen.x.XMoveResizeWindow(screen.display, focus, 57, 63, 260, 190)
                 screen.x.XSync(screen.display, 0)
                 resized((57, 63, 317, 253))
