@@ -321,10 +321,16 @@ for suffix in tar.Z tbz2 tgz; do
     rm "$tmp/README.md" "$archive"
 done
 compare bzip2 -c src/main.zig
+compare bzip2 -vc "$tmp/input" src/main.zig "$tmp/input"
+compare bzip2 -c "$tmp/absent" "$tmp/input" "$tmp/input"
 dd if=/dev/zero of="$tmp/created" bs=10240 count=1 2>/dev/null
 compare bzip2 -c "$tmp/created"
 "$ref/bzip2" -c src/main.zig > "$tmp/created"
 compare bunzip2 -c "$tmp/created"
+compare bunzip2 -9fcq "$tmp/created" "$tmp/created"
+printf 'BZh0' > "$tmp/created"
+compare bunzip2 -c "$tmp/created"
+compare bunzip2 -c "$tmp/absent" "$tmp/created"
 "$nine" bzip2 -1c src/main.zig > "$tmp/created"
 "$ref/bunzip2" -c "$tmp/created" > "$tmp/got"
 cmp src/main.zig "$tmp/got"
