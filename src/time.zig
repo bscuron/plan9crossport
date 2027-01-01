@@ -42,7 +42,7 @@ pub fn signalName(signal: std.posix.SIG) ?[]const u8 {
     return null;
 }
 
-fn report(w: *Io.Writer, times: [3]u64, args: Args, term: std.process.Child.Term) !void {
+fn report(w: *Io.Writer, times: [3]u64, args: Args, term: std.process.Child.Term, core: bool) !void {
     for (times, "usr") |ms, suffix| try w.print("{d}.{d:0>3}{c} ", .{ ms / 1000, ms % 1000, suffix });
     try w.writeByte('\t');
     for (args[0..@min(args.len, 5)]) |arg| try w.print(" {s}", .{arg});
@@ -53,6 +53,7 @@ fn report(w: *Io.Writer, times: [3]u64, args: Args, term: std.process.Child.Term
             if (signalName(sig)) |name| {
                 try w.print("  # status= {s}", .{name});
             } else try w.print("  # status= sys: signal {d}", .{@backingInt(sig)});
+            if (core) try w.writeAll(" (core dumped)");
         } else try w.writeAll("  # status=1"),
         else => try w.writeAll("  # status=1"),
     }
@@ -97,7 +98,7 @@ fn launch(io: Io, alloc: std.mem.Allocator, argv: []const []const u8) !std.proce
     };
 }
 
-/// lib9 await rounds CPU times to milliseconds. The time command truncates.
+/// lib9 await rounds CPU times to milliseconds.
 pub fn waitUsage(io: Io, child: *std.process.Child, times: *[2]u64, round: bool) !std.process.Child.Term {
     // Child.wait closes the Windows process handle. Keep a private
     // reference so CPU counters include the process's final timeslice.
@@ -131,6 +132,45 @@ pub fn waitUsage(io: Io, child: *std.process.Child, times: *[2]u64, round: bool)
     return term;
 }
 
+const TimedExit = struct {
+    term: std.process.Child.Term,
+    core: bool = false,
+
+    fn decode(status: u32) TimedExit {
+        const term = Io.Threaded.statusToTerm(status);
+        return .{ .term = term, .core = term == .signal and status & 0x80 != 0 };
+    }
+};
+
+// Child.Term discards WCOREDUMP. For the synchronous time command the
+// child inherits all three streams, so we can collect its raw wait status
+// and final resource usage together without taking over any pipes.
+fn waitCommand(io: Io, child: *std.process.Child, times: *[2]u64) !TimedExit {
+    const has_wait4 = switch (@import("builtin").os.tag) {
+        .linux => @hasField(std.os.linux.SYS, "wait4"),
+        .dragonfly, .freebsd, .netbsd, .openbsd, .macos, .illumos => true,
+        else => false,
+    };
+    if (!has_wait4) return .{ .term = try waitUsage(io, child, times, true) };
+    std.debug.assert(child.stdin == null and child.stdout == null and child.stderr == null);
+    const posix = std.posix;
+    var raw: i32 = undefined;
+    var ru: posix.rusage = undefined;
+    while (true) switch (posix.errno(posix.system.wait4(child.id.?, &raw, 0, &ru))) {
+        .SUCCESS => {
+            child.id = null;
+            times.* = .{ millis(ru.utime, true), millis(ru.stime, true) };
+            return TimedExit.decode(@bitCast(raw));
+        },
+        .INTR => continue,
+        .CHILD => {
+            child.id = null;
+            return error.ChildNotFound;
+        },
+        else => |err| return posix.unexpectedErrno(err),
+    };
+}
+
 pub fn run(io: Io, alloc: std.mem.Allocator, args: Args) !u8 {
     if (args.len == 0) {
         std.debug.print("usage: time command\n", .{});
@@ -145,7 +185,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, args: Args) !u8 {
     var child = launch(io, alloc, argv) catch |err| {
         const elapsed = start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
         try stderr.interface.print("time: {s}: {s}\n", .{ args[0], @import("metadata.zig").errorText(err) });
-        try report(&stderr.interface, .{ 0, 0, @intCast(@max(0, elapsed)) }, args, .{ .exited = 1 });
+        try report(&stderr.interface, .{ 0, 0, @intCast(@max(0, elapsed)) }, args, .{ .exited = 1 }, false);
         try stderr.interface.flush();
         return 1;
     };
@@ -165,18 +205,18 @@ pub fn run(io: Io, alloc: std.mem.Allocator, args: Args) !u8 {
         _ = SetConsoleCtrlHandler(consumeInterrupt, 0);
     };
     var times: [3]u64 = @splat(0);
-    const term = try waitUsage(io, &child, times[0..2], false);
+    const result = try waitCommand(io, &child, times[0..2]);
     const elapsed = start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
     times[2] = @intCast(@max(0, elapsed));
-    try report(&stderr.interface, times, args, term);
+    try report(&stderr.interface, times, args, result.term, result.core);
     try stderr.interface.flush();
-    return @intFromBool(!term.success());
+    return @intFromBool(!result.term.success());
 }
 
 test "time status and argument truncation" {
     var buf: [128]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
-    try report(&out, .{ 10, 1000, 1003 }, &.{ "cmd", "a", "b", "c", "d", "e" }, .{ .exited = 2 });
+    try report(&out, .{ 10, 1000, 1003 }, &.{ "cmd", "a", "b", "c", "d", "e" }, .{ .exited = 2 }, false);
     try std.testing.expectEqualStrings("0.010u 1.000s 1.003r \t cmd a b c d ...  # status=2\n", out.buffered());
 }
 
@@ -191,6 +231,30 @@ test "time formats a child terminated by SIGPIPE like Plan 9 wait" {
     if (windows) return error.SkipZigTest;
     var buf: [128]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
-    try report(&out, .{ 0, 0, 1 }, &.{"writer"}, .{ .signal = .PIPE });
+    try report(&out, .{ 0, 0, 1 }, &.{"writer"}, .{ .signal = .PIPE }, false);
     try std.testing.expectEqualStrings("0.000u 0.000s 0.001r \t writer  # status= sys: write on closed pipe\n", out.buffered());
+}
+
+test "time distinguishes core dumps from ordinary signals and exit codes" {
+    if (windows) return error.SkipZigTest;
+    const sig: u32 = @backingInt(std.posix.SIG.ABRT);
+    try std.testing.expect(!TimedExit.decode(sig).core);
+    try std.testing.expect(!TimedExit.decode(128 << 8).core);
+    const result = TimedExit.decode(sig | 0x80);
+    var buf: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try report(&out, .{ 1, 0, 2 }, &.{"child"}, result.term, result.core);
+    try std.testing.expectEqualStrings("0.001u 0.000s 0.002r \t child  # status= sys: abort (core dumped)\n", out.buffered());
+}
+
+test "time waits for the launched child and releases its process id" {
+    if (windows) return error.SkipZigTest;
+    const t = std.testing;
+    var child = try launch(t.io, t.allocator, &.{ "/bin/sh", "-c", "exit 37" });
+    defer child.kill(t.io);
+    var times: [2]u64 = undefined;
+    const result = try waitCommand(t.io, &child, &times);
+    try t.expectEqual(37, result.term.exited);
+    try t.expect(!result.core);
+    try t.expect(child.id == null);
 }
