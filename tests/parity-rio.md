@@ -157,6 +157,12 @@ reference was plan9port at `5eb5c9fa`.
   before a sweep discards the terminal, but pressing it during a valid
   sweep keeps the rectangle reached at that press. C placed the
   terminal at (254,154) with a 300×105 body. Zig previously discarded it.
+* The `hide-chord` and `delete-chord` cases in `tests/rio-lifecycle.py`
+  cancel a target pick with button 1 on a two-screen Xvfb display.
+  Both managers already left the client visible without sending
+  WM_DELETE_WINDOW. Zig allowed a pointer warp to screen 1 with a
+  button still held. Both now confine the pick to screen 0 until the
+  final release and allow the warp afterward.
 * The `move-chord` probe presses button 1 during Move, releases button
   3 first and scrolls before releasing button 1. A menu or border drag
   already canceled without moving the client or changing focus. When
