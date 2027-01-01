@@ -401,14 +401,17 @@ const sweep_cursor = cursor.Cursor{
 
 // Save the four disjoint strips separately so drawing inside a sweep
 // survives restoration. Each drag owns its own scratch images.
-const Outline = struct {
+pub const Outline = struct {
     const width = 4;
     dst: Image,
     red: ?Image = null,
     saved: [4]?Image = @splat(null),
     areas: [4]draw.Rectangle = @splat(draw.ZR),
 
-    fn show(o: *Outline, r: draw.Rectangle) !void {
+    /// Draw a sweep outline without taking over mouse input. Restore it
+    /// before showing the next rectangle. The destination must stay alive.
+    pub fn show(o: *Outline, r: draw.Rectangle) !void {
+        for (o.areas) |area| if (!draw.eqrect(area, draw.ZR)) return error.OutlineVisible;
         const d = o.dst.display;
         if (o.red == null) o.red = try d.allocImage(draw.Rect(0, 0, 1, 1), o.dst.chan, true, 0xff0000ff);
         const x = @max(r.max.x, r.min.x + 2 * width);
@@ -434,7 +437,7 @@ const Outline = struct {
         try d.flush();
     }
 
-    fn restore(o: *Outline) !void {
+    pub fn restore(o: *Outline) !void {
         for (&o.areas, 0..) |*r, i| {
             if (draw.eqrect(r.*, draw.ZR)) continue;
             try o.dst.genDraw(r.*, o.saved[i], draw.ZP, null, draw.ZP, .SoverD);
@@ -443,7 +446,7 @@ const Outline = struct {
         try o.dst.display.flush();
     }
 
-    fn deinit(o: *Outline) void {
+    pub fn deinit(o: *Outline) void {
         o.restore() catch {};
         for (o.saved) |entry| if (entry) |im| im.free() catch {};
         if (o.red) |im| im.free() catch {};

@@ -173,6 +173,7 @@ test "libdraw named attachment, public screen, stacking and window origins" {
     @memcpy(want[18..22], "efgh");
     try t.expectEqualSlices(u8, &want, rows.data);
     try target.free();
+    try checkOutline(&d);
     try checkPrimitives(&d);
     try checkCurves(&d, env.get("P9_TEST_CURVES"));
     try checkText(&d);
@@ -191,6 +192,40 @@ test "libdraw named attachment, public screen, stacking and window origins" {
             try t.expectEqual(@as(u32, 0xc0c0c0ff), sample.rgba(draw.ZP));
         }
         try mix.free();
+    }
+}
+
+fn checkOutline(d: *Display) !void {
+    const r = draw.Rect(0, 0, 24, 24);
+    const dst = try d.allocImage(r, draw.RGB24, false, 0x000000ff);
+    defer dst.free() catch {};
+    var outline = Display.Outline{ .dst = dst };
+    defer outline.deinit();
+    var pixels = try mem.Image.init(t.allocator, r, dst.chan);
+    defer pixels.deinit();
+    const mark = draw.Rect(10, 10, 12, 12);
+    for ([_]draw.Rectangle{ draw.Rect(-2, -2, 22, 22), draw.Rect(3, 4, 3, 4) }) |rect| {
+        try outline.show(rect);
+        try t.expectError(error.OutlineVisible, outline.show(rect));
+        try d.unloadImage(dst.id, pixels);
+        const outer = draw.Rect(rect.min.x, rect.min.y, @max(rect.min.x + 8, rect.max.x), @max(rect.min.y + 8, rect.max.y));
+        const inner = draw.insetrect(outer, 4);
+        for (0..24) |y| for (0..24) |x| {
+            const p = draw.Pt(@intCast(x), @intCast(y));
+            const border = draw.ptinrect(p, outer) and !draw.ptinrect(p, inner);
+            try t.expectEqual(@as(u32, if (border) 0xff0000ff else 0x000000ff), pixels.rgba(p));
+        };
+        // A concurrent update under an edge is restored, but a change
+        // inside the first sweep is independent of the four saved strips.
+        try dst.genDraw(mark, try d.constant(true), draw.ZP, null, draw.ZP, .S);
+        try outline.restore();
+        try d.unloadImage(dst.id, pixels);
+        for (0..24) |y| for (0..24) |x| {
+            const p = draw.Pt(@intCast(x), @intCast(y));
+            const border = draw.ptinrect(p, outer) and !draw.ptinrect(p, inner);
+            try t.expectEqual(@as(u32, if (draw.ptinrect(p, mark) and !border) 0xffffffff else 0x000000ff), pixels.rgba(p));
+        };
+        try dst.genDraw(r, try d.constant(false), draw.ZP, null, draw.ZP, .S);
     }
 }
 
