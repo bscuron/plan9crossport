@@ -410,7 +410,9 @@ const Manager = struct {
                     const i = m.find(m.target) orelse return m.cancel();
                     m.drag.?.hints = m.clients.items[i].hints;
                 }
-                return;
+                // A minimum size can produce an outline before the
+                // first motion, even for a sweep with no displacement.
+                return m.drag.?.motion(m.w, p);
             }
             const i = m.find(if (target == m.w.root) child else target) orelse {
                 // A missed selectwin pick still drains the pressed buttons

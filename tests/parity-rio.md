@@ -240,6 +240,11 @@ reference was plan9port at `5eb5c9fa`.
   257 in Zig. Both now use the logical client origin at x=380 even
   though xwininfo reports 381. Native window moves in Zig can still
   produce a separate server ConfigureNotify.
+* The `grid-preview` case measures the live Reshape outline. C shows
+  size through the red rectangle and draws no numeric label. Zig
+  waited for motion before drawing. Both now show a 108×68 outline
+  on press, replace it with 288×188 after movement using the updated
+  30×20 increments and leave a 280×180 client on release.
 * The `dynamic-grid` case updates the maximum and increments on a
   mapped client. A horizontal pull initially clips the height to
   136 pixels. C rounds it to 120 on motion, while Zig kept 136.
