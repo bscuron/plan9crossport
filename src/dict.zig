@@ -43,8 +43,10 @@ fn lineEnd(format: data.Format, book: Str, start: usize) ?usize {
     return null;
 }
 
+// Logical address used by + and -. A binary header can describe an
+// entry extending past EOF, and Robert offsets are purely arithmetic.
 fn recordEnd(format: data.Format, book: Str, start: usize) ?usize {
-    if (start >= book.len) return switch (format) {
+    if (format != .robert and start >= book.len) return switch (format) {
         // These readers return the seek position at EOF, yielding an empty record.
         .oed, .pgw, .roget => start +| 1,
         else => null,
@@ -53,10 +55,10 @@ fn recordEnd(format: data.Format, book: Str, start: usize) ?usize {
         .roget, .simple, .collins, .thesaurus, .slang, .movie => lineEnd(format, book, start),
         .ahd => ahd.next(book, start),
         .oed => markup.nextOed(book, start),
-        .robert => if (book.len - start >= 16) @min(book.len, ((start + 1) & ~@as(usize, 15)) + 16) else null,
+        .robert => robert.pointerEnd(start),
         .robertv => robert.flexEnd(book, start),
         .german => collins.germanEnd(book, start),
-        .world => if (book.len - start >= 6) start + world.size(book[start..]) else null,
+        .world => world.next(book, start),
         .pgw => markup.nextWebster(book, start),
     };
 }
@@ -64,7 +66,7 @@ fn recordEnd(format: data.Format, book: Str, start: usize) ?usize {
 // mkindex uses the remaining bytes as a final record when nextoff fails.
 fn nextEntry(format: data.Format, book: Str, start: usize) usize {
     if (start >= book.len) return book.len;
-    return recordEnd(format, book, start) orelse book.len;
+    return @min(recordEnd(format, book, start) orelse book.len, book.len);
 }
 
 const Printer = struct {
@@ -199,6 +201,15 @@ const Session = struct {
     fn entryEnd(s: *Session, pos: usize) ?usize {
         return recordEnd(s.format, s.book, pos);
     }
+    fn entryBytes(s: *Session, pos: usize) ?Str {
+        const end = s.entryEnd(pos) orelse return null;
+        // getentry uses the count actually returned by Bread. Never
+        // pass an incomplete pointer to the auxiliary file decoder.
+        if (end < pos) return null;
+        const entry = s.book[@min(pos, s.book.len)..@min(end, s.book.len)];
+        if (s.format == .robert and entry.len < 16) return null;
+        return entry;
+    }
     fn previous(s: *Session, here: usize) !void {
         // setdotprev searches successively larger windows, with byte
         // offset zero also serving as its "no previous record" sentinel.
@@ -288,8 +299,8 @@ const Session = struct {
             if (cmd == 'a') try s.out.print("#{d}\n", .{pos}) else {
                 var p = Printer{ .out = s.out, .offset = pos, .robert_files = s.robert_files, .col = if (all) 4 + @as(usize, @intFromBool(s.current > 10)) else 0 };
                 if (s.debug) p.debug_offset = pos;
-                if (s.entryEnd(pos)) |end| {
-                    try p.print(s.format, if (pos < s.book.len) s.book[pos..end] else "", cmd);
+                if (s.entryBytes(pos)) |entry| {
+                    try p.print(s.format, entry, cmd);
                 } else {
                     std.debug.print("dict: couldn't seek to entry\n", .{});
                     try p.nl(0);
@@ -479,6 +490,24 @@ test "Paperback Collins headwords, accents, pronunciation tags and German symbol
     try printer.print(.german, german, 'h');
     try printer.print(.german, german, 'p');
     try std.testing.expectEqualStrings("café\ncafé.  coffee\ngrüß\ngrüß ♦ \\N'333' \n", out.buffered());
+}
+
+test "binary dictionary addresses use declared offsets but reads stop at EOF" {
+    const book = "\x00\x03\x00\x04\x00\x08one";
+    var buf: [32]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var s = Session{ .a = std.testing.allocator, .book = book, .index = "", .out = &out, .format = .world };
+    try std.testing.expectEqual(21, s.entryEnd(0).?);
+    try std.testing.expectEqualStrings(book, s.entryBytes(0).?);
+    try std.testing.expectEqual(book.len, nextEntry(.world, book, 0));
+    try std.testing.expect(s.entryEnd(4) == null);
+    s.format = .robert;
+    try std.testing.expectEqual(16, s.entryEnd(0).?);
+    try std.testing.expectEqual(32, s.entryEnd(15).?);
+    try std.testing.expectEqual(48, s.entryEnd(32).?);
+    try std.testing.expect(s.entryBytes(0) == null);
+    try std.testing.expect(s.entryBytes(32) == null);
+    try std.testing.expect(s.entryBytes(std.math.maxInt(usize)) == null);
 }
 
 test "Robert pointer boundaries and second-line verb headwords" {

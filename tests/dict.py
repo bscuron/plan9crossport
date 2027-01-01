@@ -338,3 +338,36 @@ with tempfile.TemporaryDirectory() as tmp:
     (root / "reindex").write_bytes("a\t1\nCafé\t9\ncafe\0ignored\t4\nЯ\t11\nя\t12\n日\t13\n".encode())
     for query in ("/CAFE/A", "!Café!A", "/café.*/A", "/Я/A", "/я/A", "/日/A"):
         compare("re", "-DD", "-c", query)
+
+    # Follow nonzero offsets into the auxiliary streams, including two
+    # consecutive citation pointers and their printable debug labels.
+    folder = root / "robert"
+    (folder / "etym.rob").write_bytes(b"xxnote\n")
+    (folder / "cits.rob").write_bytes(b"XXquote\xc8other\nquote2\xc8")
+    for text in (b"head\n\xc8\x02\0\0\0 123. \xc8\x08\0\0\0 2. and more\n",
+                 b"head\n" + b"".join(bytes([prefix, b]) for prefix in (0xd3, 0xd4)
+                                      for b in range(256) if b != 0xc8)):
+        (folder / "defs.rob").write_bytes(b"abc" + text)
+        (folder / "_pointers").write_bytes(struct.pack(">IHIHI", 2, 5, 3, len(text), 0))
+        for cmd in ("#0h", "#0p", "#0r"):
+            compare("robert", "-D", "-c", cmd)
+
+    # Robert pointer arithmetic is independent of the available bytes.
+    # Avoid asking the original to decode a short or missing pointer.
+    (root / "robert/_pointers").write_bytes(b"x" * 33)
+    for cmd in ("#0+++a", "#15+a", "#31+a", "#32+a", "#47-a", "#63-a",
+                "#1024++a", "#9223372036854775807+a", "#18446744073709551615+a"):
+        compare("robert", "-c", cmd)
+    compare("robert", stdin=b"#16+a\n.+a\n.-a\n.-a\n")
+
+    # Languages of the World advances by all declared lengths, but only
+    # the bytes available after the header are printed by getentry.
+    book = root / "world/sansdata/sandic24.dat"
+    for lengths in ((3, 4, 8), (3, 65535, 65535)):
+        book.write_bytes(struct.pack(">HHH", *lengths) + b"one")
+        for cmd in ("#0+a", "#0++a", "#0p", "#0r", "#0h", "#4+a"):
+            compare("ce", "-c", cmd)
+        check_index("ce", b"0\tone\n")
+    book.write_bytes(world(b"ok", b"", b"") + struct.pack(">HHH", 3, 0, 17) + b"two")
+    compare("ce", stdin=b"#0+a\n.p\n.a\n#0++a\n.-a\n")
+    check_index("ce", b"0\tok\n8\ttwo\n")
