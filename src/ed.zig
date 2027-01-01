@@ -13,11 +13,13 @@ fn take(s: *Str, c: u8) bool {
     return true;
 }
 
-fn digits(s: *Str) ?usize {
-    var n: usize = 0;
+// getnum accumulates in a signed 32-bit int for addresses, browse
+// page sizes and numbered substitutions.
+fn digits(s: *Str) ?i32 {
+    var n: i32 = 0;
     if (s.len == 0 or !std.ascii.isDigit(s.*[0])) return null;
     while (s.len != 0 and std.ascii.isDigit(s.*[0])) {
-        n = n *| 10 +| (s.*[0] - '0');
+        n = n *% 10 +% (s.*[0] - '0');
         s.* = s.*[1..];
     }
     return n;
@@ -306,7 +308,8 @@ const Editor = struct {
             s.* = std.mem.trimStart(u8, s.*, " \t");
             if (digits(s)) |n| {
                 if (!given) addr = 0;
-                addr = if (negative) std.math.sub(usize, addr, n) catch return error.Address else addr +| n;
+                const delta = if (negative) -%n else n;
+                addr = if (delta < 0) std.math.sub(usize, addr, @abs(delta)) catch return error.Address else addr +| @abs(delta);
             } else if (take(s, '$')) {
                 if (given) return error.Address;
                 addr = len;
@@ -351,11 +354,26 @@ const Editor = struct {
         }
     }
 
+    // compsub stores an ESCFLG rune before each quoted character.
+    // A literal U+FFFF therefore acts as an escape in dosub too.
+    const escape_flag = "\u{ffff}";
+
+    fn compileReplacement(e: *Editor, source: Str) !Str {
+        if (std.mem.findScalar(u8, source, '\\') == null) return source;
+        var rest = source;
+        var result = Io.Writer.Allocating.init(e.a);
+        while (rest.len != 0) {
+            if (take(&rest, '\\')) try result.writer.writeAll(escape_flag);
+            try result.writer.writeAll(try delimiter(&rest));
+        }
+        return result.written();
+    }
+
     fn replacementPart(rhs: *Str, line: Str, groups: []const ?regexp.Span) !Str {
         var index: usize = 0;
         if (!take(rhs, '&')) {
-            if (!take(rhs, '\\')) return delimiter(rhs);
-            if (rhs.len == 0) return error.Syntax;
+            if (!takeDelimiter(rhs, escape_flag)) return delimiter(rhs);
+            if (rhs.len == 0) return "\x00";
             // ed reserves only slots 1..8. Escaped 0 and 9 are literals.
             if (rhs.*[0] < '1' or rhs.*[0] > '8') return delimiter(rhs);
             index = rhs.*[0] - '0';
@@ -406,12 +424,12 @@ const Editor = struct {
     }
 
     fn substitute(e: *Editor, s: *Str, input: *Io.Reader, first: usize, last: usize, global_cmd: bool) !bool {
-        const nth = @max(1, digits(s) orelse 1);
+        const nth = digits(s) orelse 0;
         if (s.len == 0) return error.Syntax;
         const delim = try delimiter(s);
         if (delim[0] == ' ') return error.Syntax;
         try e.compile(s, delim);
-        const replacement = try e.replacementText(s, delim, input, global_cmd);
+        const replacement = try e.compileReplacement(try e.replacementText(s, delim, input, global_cmd));
         const print_after = !takeDelimiter(s, delim);
         if (print_after and !e.command_newline) return error.Syntax;
         const all = take(s, 'g');
@@ -426,7 +444,8 @@ const Editor = struct {
             var length = runes(text);
             var at: usize = 0;
             var start: usize = 0;
-            var n: usize = 0;
+            var remaining = nth;
+            var matched = false;
             while (true) {
                 // dosub resumes in the edited line. Deleting its prefix
                 // or inserting a newline can expose a new ^ at loc2.
@@ -440,8 +459,10 @@ const Editor = struct {
                 span.end += base;
                 // A skipped empty match leaves loc2 unchanged, so the
                 // same match satisfies all remaining skipped occurrences.
-                if (n < nth) n = if (span.start == span.end) nth else n + 1;
-                if (n >= nth) {
+                matched = true;
+                remaining -%= 1;
+                if (remaining > 0 and span.start == span.end) remaining = 0;
+                if (remaining <= 0) {
                     try w.writer.writeAll(text[at..span.start]);
                     // dosub checks each intermediate line, including the
                     // untouched suffix, before looking for the next match.
@@ -464,7 +485,9 @@ const Editor = struct {
                     start += utf.decode(text[start..]).?.width;
                 }
             }
-            if (n == 0 or n < nth) continue;
+            // substitute tests the signed counter again after the
+            // final match, even when a global replacement wrapped it.
+            if (!matched or remaining > 0) continue;
             try w.writer.writeAll(text[at..]);
             var parts = std.mem.splitScalar(u8, std.mem.sliceTo(w.written(), 0), '\n');
             const updated = e.make(parts.next().?);
@@ -595,7 +618,7 @@ const Editor = struct {
                 const back = take(&s, '-');
                 if (!back) _ = take(&s, '+');
                 if (digits(&s)) |n| if (n > 0) {
-                    e.page = n;
+                    e.page = @intCast(n);
                 };
                 if (!e.validSuffix(s)) return error.Syntax;
                 if (s.len > 0) e.browse_mode = s[0];
