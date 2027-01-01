@@ -4774,7 +4774,7 @@ const View = struct {
         }
         try v.placeLook(jump);
     }
-    fn openUrl(v: *View, source: *Window, url: Str, jump: bool) !void {
+    fn openUrl(v: *View, source: ?*Window, url: Str, jump: bool) !void {
         // Without an event reader or accepting plumber, openfile creates
         // a named, empty window. A URL has no local file to load.
         const h = v.host;
@@ -4785,9 +4785,11 @@ const View = struct {
             return v.placeLook(jump);
         }
         const opened = try h.create(name);
-        try opened.copyIncludes(h.a, source);
-        opened.indent = source.indent;
-        opened.tabstop = source.tabstop;
+        if (source) |owner| {
+            try opened.copyIncludes(h.a, owner);
+            opened.indent = owner.indent;
+            opened.tabstop = owner.tabstop;
+        }
         v.placeFile(opened, v.selected, source);
         try v.placeLook(jump);
         try h.warn("can't open <nil>: Bad address\n", .{});
@@ -6673,6 +6675,30 @@ const View = struct {
         if (m.buttons & 1 != 0) sweep.argument = Argument.capture(v, w);
         return true;
     }
+    fn headerLook(v: *View, text: Str, selection: Range, where: Range) !void {
+        const selected = where.start == where.end and selection.start < selection.end and selection.start <= where.start and where.start <= selection.end;
+        const r = if (selected) selection else where;
+        if (v.sendLook(null, text, r)) return;
+        const expanded = if (r.start == r.end) lookupRange(text, r.start, true) else r;
+        const range = trimUrl(text, expanded);
+        const needle = text[range.start..range.end];
+        if (isUrl(needle)) return v.openUrl(null, needle, true);
+
+        // Row and column tags have no owning window. A bare address or
+        // failed filename lookup cannot search or move the focused body.
+        const sep = addressSeparator(needle);
+        const file = needle[0 .. sep orelse needle.len];
+        if (file.len == 0) return;
+        if (v.existingPath(file)) |other| {
+            v.activate(other.id);
+        } else {
+            const path = try v.resolvedPath(null, file, false) orelse return;
+            defer v.host.a.free(path);
+            _ = try v.openPathFrom(path, null, v.selected, false);
+        }
+        if (sep) |at| try v.applyAddress(needle[at + 1 ..]);
+        try v.placeLook(true);
+    }
     fn headerSweepMouse(v: *View, m: XWindow.Mouse) !void {
         const pending = &v.header_sweep.?;
         const w = v.host.get(pending.id);
@@ -6686,36 +6712,14 @@ const View = struct {
         const s = pending.*;
         if (m.buttons == 0) {
             v.header_sweep = null;
+            const where = Range{ .start = @min(s.anchor, s.point), .end = @max(s.anchor, s.point) };
             if (s.lookup) {
-                var lo = @min(s.anchor, s.point);
-                var hi = @max(s.anchor, s.point);
-                const selected = lo == hi and state.dot.start < state.dot.end and state.dot.start <= lo and lo <= state.dot.end;
-                if (v.sendLook(null, text, if (selected) state.dot else .{ .start = lo, .end = hi })) return;
-                if (lo == hi) {
-                    if (lo >= state.dot.start and lo < state.dot.end) {
-                        lo = state.dot.start;
-                        hi = state.dot.end;
-                    } else {
-                        while (lo > 0 and !std.ascii.isWhitespace(text[lo - 1])) lo -= 1;
-                        while (hi < text.len and !std.ascii.isWhitespace(text[hi])) hi += 1;
-                    }
-                }
-                const needle = std.mem.trim(u8, text[lo..hi], " \t");
-                if (needle.len == 0) return;
-                const cwd = try std.process.currentPathAlloc(v.host.io, v.host.a);
-                defer v.host.a.free(cwd);
-                v.openReference(needle, cwd, false) catch |err| {
-                    if (err != error.FileNotFound) {
-                        v.warning = @errorName(err);
-                        return;
-                    }
-                    if (w) |owner| search(owner, needle, owner.dot.end) catch |search_err| {
-                        v.warning = @errorName(search_err);
-                    };
+                v.headerLook(text, state.dot, where) catch |err| {
+                    v.warning = @errorName(err);
                 };
                 return;
             }
-            const range = executionRange(text, state.dot, .{ .start = @min(s.anchor, s.point), .end = @max(s.anchor, s.point) });
+            const range = executionRange(text, state.dot, where);
             const needle = std.mem.trim(u8, text[range.start..range.end], " \t\r\n");
             if (needle.len == 0) return;
             return v.headerCommand(s.index, needle, s.argument);
@@ -11111,6 +11115,40 @@ test "Acme follows plan9port button modifiers and external command lookup" {
     for ([_]u32{ 1, 0 }) |buttons| try v.mouse(.{ .x = 600, .y = y, .buttons = buttons, .time = 3000 });
     try t.expectEqual(1, h.windows.items.len);
     try t.expect(v.builtin(View.commandWord(" \tEdit 1s/x/y/")));
+}
+
+test "Acme row and column B3 expand files but never search the focused body" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 400), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    w.indent = true;
+    try w.replace(&h, zero, "a headerword here\n");
+    w.dot = zero;
+    for ([_]Str{ "headerword", ":1" }, 0..) |text, i| {
+        try h.headers[i].init(a, text);
+        for ([_]u32{ 4, 0 }) |buttons| try v.mouse(.{ .buttons = buttons, .x = 22, .y = 2 + @as(i32, @intCast(i)) * v.top, .time = 1 });
+        try t.expectEqual(zero, w.dot);
+        try t.expectEqualStrings("", v.warning);
+    }
+    try v.headerLook("<./src/utf.zig:1>", zero, .{ .start = 4, .end = 4 });
+    const file = try v.current();
+    try t.expect(file != w and file.indent == null);
+    try t.expectEqual(0, file.dot.start);
+    try t.expectEqual(std.mem.findScalar(u8, file.doc.body.items, '\n').? + 1, file.dot.end);
+    v.activate(w.id);
+    const name = "src/utf.zig";
+    const end = Range{ .start = name.len, .end = name.len };
+    try v.headerLook(name ++ "suffix", .{ .start = 0, .end = name.len }, end);
+    try t.expectEqual(file.id, v.focus);
+    try v.headerLook("http://example.invalid/x.", zero, zero);
+    const url = try v.current();
+    try t.expect(std.mem.endsWith(u8, url.tag.items[0..url.name_len], "example.invalid/x"));
 }
 
 test "Acme ownerless row commands highlight on sweep, cancel on B3, and fire only on B2 release" {
