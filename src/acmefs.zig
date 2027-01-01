@@ -766,23 +766,39 @@ const Window = struct {
     fn getPath(w: *Window, h: *Host, name: Str) !void {
         if (w.doc.body.items.len != 0 and !try w.canDiscard(h)) return error.Dirty;
         const same = try w.sameFileName(h, name);
-        const file = try readText(h, name);
+        const file = readText(h, name) catch |err| {
+            if (err == error.IsDir and w.otherView()) return error.SharedDirectory;
+            return err;
+        };
         const contents = file.text;
         w.doc.setDirty(!same);
         w.resetHistory(h.a);
-        if (same) {
-            const old = w.doc.body.items;
-            for (w.doc.views.items) |peer| {
+        const old = w.doc.body.items;
+        for (w.doc.views.items) |peer| {
+            // Closed views stay allocated for outstanding fids. Their
+            // positions no longer follow edits to the shared document.
+            if (peer.deleted) continue;
+            if (same) {
                 const start = remap(old[0..peer.dot.start], contents, 0);
                 const end = remap(old[peer.dot.start..peer.dot.end], contents, start);
                 peer.dot = .{ .start = start, .end = end };
                 peer.origin = remap(old[0..peer.origin], contents, 0);
-                peer.setAddress(zero);
-                peer.search_limit = null;
-                peer.join_next = false;
+            } else {
+                peer.dot = zero;
+                peer.origin = 0;
             }
-            w.doc.stamp = file.state;
-        } else w.doc.resetViews();
+            // The 9P address and limit belong to the window. Unlike
+            // dot and origin, they stay at their absolute rune offsets.
+            peer.preserveAddress(0);
+            if (peer.search_limit) |limit| {
+                const start = advance(contents, 0, runes(old[0..limit.start]));
+                peer.search_limit = .{ .start = start, .end = advance(contents, start, runes(old[limit.start..limit.end])) };
+            }
+            peer.last_input = 0;
+            peer.join_next = false;
+            peer.tag_dot = .{ .start = peer.tag.items.len, .end = peer.tag.items.len };
+        }
+        if (same) w.doc.stamp = file.state;
         w.doc.body.deinit(h.a);
         w.doc.generation +%= 1;
         w.doc.body = .fromOwnedSlice(contents);
@@ -792,7 +808,9 @@ const Window = struct {
     const FileText = struct { text: []u8, state: DiskState, converted: bool = false };
     fn readText(h: *Host, name: Str) !FileText {
         if (h.selfMount(name)) return error.SelfMount;
-        const before = Stamp.get(h.io, name) orelse return error.FileNotFound;
+        const info = try Io.Dir.cwd().statFile(h.io, name, .{});
+        if (info.kind == .directory) return error.IsDir;
+        const before = Stamp{ .inode = info.inode, .mtime = info.mtime.nanoseconds, .size = info.size };
         const raw = try Io.Dir.cwd().readFileAlloc(h.io, name, h.a, .unlimited);
         errdefer h.a.free(raw);
         if (!std.meta.eql(before, Stamp.get(h.io, name) orelse return error.FileChanged)) return error.FileChanged;
@@ -1540,6 +1558,7 @@ const Host = struct {
     fn fileWarning(h: *Host, saving: bool, name: Str, err: anyerror) !void {
         if (err == error.Dirty or (saving and (err == error.FileChanged or err == error.PathAlreadyExists))) return;
         if (name.len == 0) return h.output(0, "no file name\n");
+        if (err == error.SharedDirectory) return h.warn("{s} is a directory; can't read with multiple windows on it\n", .{name});
         var buf: [256]u8 = undefined;
         const operation: Str = if (!saving) "open" else if (Stamp.get(h.io, name) == null) "create file" else "write file";
         try h.warn("can't {s} {s}: {s}\n", .{ operation, name, reason(@errorName(err), &buf) });
@@ -10250,6 +10269,78 @@ test "Acme chorded Get and Put use the argument directory and protect the relati
     try t.expect(!w.doc.dirty);
     try v.selectedCommand(w, "Get file");
     try t.expect(!w.doc.dirty);
+}
+
+test "Acme Get ignores closed Zerox views and resets shared Undo and Redo" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "file" });
+    defer a.free(path);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "initial text" });
+    const w = try h.create(path);
+    try w.getFile(&h);
+    const peer = try h.zerox(w);
+    const closed = try h.zerox(w);
+    closed.dot = .{ .start = 10, .end = 12 };
+    closed.origin = 9;
+    try closed.control(&h, "del");
+    try w.replace(&h, .{ .start = 0, .end = 12 }, "aλb");
+    try w.write(&h, .body, "!");
+    try peer.history(&h, false);
+    try t.expectEqualStrings("aλb", w.doc.body.items);
+    try t.expectError(error.Dirty, peer.getFile(&h));
+    try t.expectEqual(1, w.doc.revision);
+    try t.expectEqual(2, w.doc.changes.items.len);
+    try w.write(&h, .addr, "#1,#2");
+    try peer.write(&h, .addr, "#2,#3");
+    try peer.control(&h, "limit=addr");
+    for ([_]*Window{ w, peer }) |win| {
+        try win.syncMenu(&h);
+        win.tag_dot = zero;
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "λx🦊" });
+    try peer.getFile(&h);
+    try t.expectEqual(Range{ .start = 2, .end = 3 }, w.address());
+    try t.expectEqual(Range{ .start = 3, .end = 7 }, peer.address());
+    try t.expectEqual(peer.address(), peer.search_limit.?);
+    for ([_]*Window{ w, peer }) |win| {
+        try win.syncMenu(&h);
+        try t.expectEqual(Range{ .start = win.tag.items.len, .end = win.tag.items.len }, win.tag_dot);
+        try t.expect(!win.dirty and !win.modified());
+        try win.history(&h, false);
+        try win.history(&h, true);
+        try t.expectEqualStrings("λx🦊", win.doc.body.items);
+    }
+    try w.write(&h, .body, "!");
+    try peer.history(&h, false);
+    try t.expectEqualStrings("λx🦊", w.doc.body.items);
+    try t.expect(!w.dirty and !peer.dirty);
+}
+
+test "Acme Get refuses directories with multiple windows before resetting history" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const path = try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "file" });
+    defer a.free(path);
+    const w = try h.create(path);
+    try w.write(&h, .body, "edited");
+    const peer = try h.zerox(w);
+    try tmp.dir.createDir(t.io, "file", .default_dir);
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    try v.execute(w, "Get");
+    try v.execute(w, "Get");
+    try t.expect(std.mem.endsWith(u8, h.get(h.error_window.?).?.doc.body.items, " is a directory; can't read with multiple windows on it\n"));
+    try t.expectEqualStrings("edited", peer.doc.body.items);
+    try peer.history(&h, false);
+    try t.expectEqualStrings("", w.doc.body.items);
 }
 
 test "Acme Get repositions each view and named Get and Put preserve the original file identity" {
