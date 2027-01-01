@@ -124,14 +124,20 @@ const Input = struct {
     join_field: usize,
     truncated: bool = false,
 
+    fn init(io: Io, file: Io.File, buffer: []u8, key_index: usize, seekable: bool) Input {
+        var reader = file.readerStreaming(io, buffer);
+        if (seekable) reader.seek_err = null; // readerStreaming assumes unseekable.
+        return .{ .reader = reader, .join_field = key_index };
+    }
+
     fn advance(in: *Input, o: *const Options) !void {
         in.start = in.reader.logicalPos();
         in.count = 0;
         const reader = &in.reader.interface;
         const line = reader.takeDelimiterInclusive('\n') catch |err| switch (err) {
-            error.EndOfStream => if (reader.bufferedLen() == 0) return else reader.take(reader.bufferedLen()) catch unreachable,
+            // fgets treats a read error (including a directory) as EOF.
+            error.EndOfStream, error.ReadFailed => if (reader.bufferedLen() == 0) return else reader.take(reader.bufferedLen()) catch unreachable,
             error.StreamTooLong => reader.take(reader.bufferedLen()) catch unreachable,
-            else => return err,
         };
         const text = std.mem.sliceTo(line, 0);
         if (!std.mem.endsWith(u8, text, "\n")) in.truncated = true;
@@ -220,7 +226,11 @@ fn join(inputs: *[2]Input, inner: usize, o: *const Options, out: *Io.Writer) !vo
             // after a record exactly fills the input buffer.
             while (a.count != 0 and std.mem.lessThan(u8, a.key(), key)) try a.advance(o);
             if (a.count == 0 or !std.mem.eql(u8, key, a.key())) break;
-            try b.reader.seekTo(start);
+            // The initial stdin position can be nonzero. Seek relative
+            // to the descriptor, including all bytes read ahead.
+            b.reader.interface.tossBuffered();
+            const distance: i64 = @intCast(b.reader.logicalPos() - start);
+            try b.reader.seekBy(-distance);
             try b.advance(o);
         }
     }
@@ -252,12 +262,13 @@ pub fn run(io: Io, argv: Args, out: *Io.Writer) !u8 {
             };
         }
         const file = opened[i] orelse Io.File.stdin();
-        const regular = if (file.stat(io)) |s| s.kind == .file else |_| false;
-        if (regular) inner = i;
-        inputs[i] = .{
-            .reader = if (regular) file.reader(io, &buffers[i]) else file.readerStreaming(io, &buffers[i]),
-            .join_field = options.key[i],
-        };
+        // join.c chooses the second file if ftell succeeds, then
+        // falls back to the first. Devices can also be seekable.
+        const seekable = if (@import("builtin").os.tag == .windows)
+            if (file.stat(io)) |s| s.kind == .file or s.kind == .directory else |_| false
+        else if (io.vtable.fileSeekBy(io.userdata, file, 0)) |_| true else |_| false;
+        if (seekable) inner = i;
+        inputs[i] = Input.init(io, file, &buffers[i], options.key[i], seekable);
     }
     if (inner == null) {
         std.debug.print("join: neither file is randomly accessible\n", .{});
@@ -269,4 +280,27 @@ pub fn run(io: Io, argv: Args, out: *Io.Writer) !u8 {
         return 1;
     }
     return 0;
+}
+
+test "join replays duplicate keys relative to the inherited stream offset" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const first = try tmp.dir.createFile(io, "one", .{ .read = true });
+    defer first.close(io);
+    const second = try tmp.dir.createFile(io, "two", .{ .read = true });
+    defer second.close(io);
+    try first.writeStreamingAll(io, "B one\nB two\n");
+    try second.writeStreamingAll(io, "B skip\nB x\nB y\nC z\n");
+    try io.vtable.fileSeekTo(io.userdata, first, 0);
+    try io.vtable.fileSeekTo(io.userdata, second, "B skip\n".len);
+    var buffers: [2][line_size]u8 = undefined;
+    var inputs = [2]Input{
+        Input.init(io, first, &buffers[0], 0, true),
+        Input.init(io, second, &buffers[1], 0, true),
+    };
+    var result: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&result);
+    try join(&inputs, 1, &.{}, &out);
+    try std.testing.expectEqualStrings("B one x\nB one y\nB two x\nB two y\n", out.buffered());
 }
