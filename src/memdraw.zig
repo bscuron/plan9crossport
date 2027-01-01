@@ -894,8 +894,14 @@ fn wideMap(chan: u32, depth: u8) bool {
 // otherwise, regardless of the pixel's actual width. genconv repeats
 // the first image-width samples for boolean copies.
 const PaletteRow = struct {
+    shared: ?*const SharedRead,
     start: ?usize = null,
     count: usize = 0,
+
+    fn byte(row: *const PaletteRow, im: Image, index: usize) u8 {
+        if (row.shared) |shared| return shared.byte(im, index);
+        return im.data[index];
+    }
 
     fn next(row: *PaletteRow, im: Image, at: P, boolean: bool, fields: ?IndexedAlpha) u32 {
         if (row.start == null) row.start = im.bit(at) / 8;
@@ -907,11 +913,13 @@ const PaletteRow = struct {
         const index = first - base + row.count;
         if (fields) |f| {
             row.count += 2;
-            return f.rgba(im.data[base..][0..width], index);
+            const map = row.byte(im, base + (index + f.map) % width);
+            const alpha = row.byte(im, base + (index + f.alpha) % width);
+            return (draw.cmap2rgb(map) << 8) | alpha;
         }
         row.count += 1;
         if (boolean and row.count == draw.Dx(im.r)) row.count = 0;
-        return decode(draw.CMAP8, im.data[base + index % width]);
+        return decode(draw.CMAP8, row.byte(im, base + index % width));
     }
 };
 
@@ -966,16 +974,27 @@ fn rowWasWritten(im: Image, dst: Image, r: R, y: i32, address: usize, reverse: b
 
 // A single multibyte sample can straddle two destination rows. Only
 // bytes from rows already composed are visible to the current read.
-fn sharedPixel(saved: Image, live: Image, dst: Image, r: R, y: i32, at: P, reverse: bool) u32 {
-    const start = live.bit(at) / 8;
-    var pixel: u32 = 0;
-    for (0..live.depth / 8) |i| {
-        const index = start + i;
-        const input = if (rowWasWritten(live, dst, r, y, @intFromPtr(live.data.ptr) + index, reverse)) live else saved;
-        pixel |= @as(u32, input.data[index]) << @intCast(i * 8);
+const SharedRead = struct {
+    live: Image,
+    dst: Image,
+    r: R,
+    y: i32,
+    reverse: bool,
+
+    fn byte(read: *const SharedRead, saved: Image, index: usize) u8 {
+        const addr = @intFromPtr(read.live.data.ptr) + index;
+        return if (rowWasWritten(read.live, read.dst, read.r, read.y, addr, read.reverse)) read.live.data[index] else saved.data[index];
     }
-    return pixel;
-}
+
+    fn pixel(read: *const SharedRead, saved: Image, at: P) u32 {
+        const start = read.live.bit(at) / 8;
+        var value: u32 = 0;
+        for (0..read.live.depth / 8) |i| {
+            value |= @as(u32, read.byte(saved, start + i)) << @intCast(i * 8);
+        }
+        return value;
+    }
+};
 
 pub fn memimagedraw(destination: Image, area: R, source: Image, origin: P, mask: ?Image, mask_origin: P, requested: Op) !void {
     var dst = destination;
@@ -1150,8 +1169,12 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
             const first = dst.bit(draw.Pt(r.min.x, y)) / 8;
             @memcpy(bytes, dst.data[first..][0..bytes.len]);
         }
-        var palette: PaletteRow = .{};
-        var mask_palette: PaletteRow = .{};
+        // The palette cursor advances independently of the logical
+        // pixel. Resolve each byte at its actual address in shared data.
+        const shared_src: ?SharedRead = if (observe_rows) .{ .live = source, .dst = dst, .r = r, .y = y, .reverse = reverse } else null;
+        const shared_mask: ?SharedRead = if (mask_alias and !live_mask) .{ .live = mask.?, .dst = dst, .r = r, .y = y, .reverse = reverse } else null;
+        var palette: PaletteRow = .{ .shared = if (shared_src) |*read| read else null };
+        var mask_palette: PaletteRow = .{ .shared = if (shared_mask) |*read| read else null };
         var glyph_bits: ?u8 = null;
         var mask_x: ?i32 = null;
         var grey_byte = false;
@@ -1189,9 +1212,9 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
                     break :blk sample;
                 }
                 const v = if (palette_mask)
-                    mask_palette.next(input, at, false, null)
-                else if (mask_alias and !live_mask and m.depth > 8)
-                    decode(mask_chan, sharedPixel(m, mask.?, dst, r, y, at, reverse))
+                    mask_palette.next(if (live_mask) input else m, at, false, null)
+                else if (shared_mask != null and m.depth > 8)
+                    decode(mask_chan, shared_mask.?.pixel(m, at))
                 else
                     decode(mask_chan, input.pixel(at));
                 break :blk @truncate(if (use_alpha) v else encode(draw.GREY8, v));
@@ -1201,7 +1224,7 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
             // across replicated rows or different scanline strides.
             const row = if (observe_rows and rowWasWritten(source, dst, r, y, source.byteAddress(source_point), reverse)) source else src;
             // Advance the palette cursor even under a zero mask sample.
-            const palette_color = if (palette_source and !raw_copy) palette.next(row, source_point, boolean_copy, src_map) else null;
+            const palette_color = if (palette_source and !raw_copy) palette.next(src, source_point, boolean_copy, src_map) else null;
             if (zero_tile or ((boolean_copy or solid_masked) and coverage == 0)) continue;
             if (raw_copy) {
                 const live = live_copy and storageRow(dst, source.byteAddress(source_point)) == y;
@@ -1209,8 +1232,8 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
                 continue;
             }
             const s = palette_color orelse blk: {
-                const bits = packed_tile orelse if (observe_rows and src.depth > 8)
-                    sharedPixel(src, source, dst, r, y, source_point, reverse)
+                const bits = packed_tile orelse if (shared_src != null and src.depth > 8)
+                    shared_src.?.pixel(src, source_point)
                 else
                     row.pixel(source_point);
                 const color = decode(read_chan, bits);
@@ -3717,5 +3740,46 @@ test "overlapping RGB24 samples can span two destination rows" {
         }
         try std.testing.expectEqual(case[2], brush_crc.final());
         try std.testing.expectEqual(case[3], mask_crc.final());
+    }
+}
+
+test "shared palette views read packed bytes across destination scanlines" {
+    // CRCs from plan9port memimagedraw, with a GREY8 backing image
+    // and a palette view at byte offsets 0 and 1, finite and tiled.
+    const cases = [_]struct { []const u8, bool, [4]u32 }{
+        .{ "x8m8", false, .{ 0x99e3a74c, 0xd42b82bf, 0xf45f4d55, 0x0b2b36cd } },
+        .{ "x8m8", true, .{ 0xbc1b6f67, 0x1b1b5ccf, 0x1f64b057, 0x78998f64 } },
+        .{ "x8x8m8", false, .{ 0xb87604da, 0xe8f55b0d, 0xeb022351, 0x42b4ec2c } },
+        .{ "x8x8m8", true, .{ 0xb8091631, 0xb2546e67, 0x0602fd30, 0x6f99aebb } },
+        .{ "x8m8a8", false, .{ 0xcb07e7bd, 0x9b6921ef, 0x70e490cc, 0x3b363d2f } },
+        .{ "x8x8a8m8", false, .{ 0x0f2f746b, 0x75cfe25a, 0xf95f396b, 0xfae5be48 } },
+    };
+    const origins = [_]P{ draw.ZP, draw.Pt(2, 0), draw.Pt(4, 0), draw.Pt(0, 1), draw.Pt(0, 3), draw.Pt(2, 1) };
+    var dst = try Image.init(std.testing.allocator, draw.Rect(0, 0, 16, 16), draw.GREY8);
+    defer dst.deinit();
+    var grey = try Image.init(std.testing.allocator, dst.r, draw.GREY8);
+    defer grey.deinit();
+    grey.fill(0xbbbbbbff);
+    for (cases) |case| {
+        const name, const use_mask, const checksums = case;
+        for (checksums, 0..) |expected, mode| {
+            var view = dst;
+            view.chan = draw.strtochan(name);
+            view.depth = draw.chantodepth(view.chan);
+            view.r = draw.Rect(0, 0, 8, 7);
+            view.stride = view.depth;
+            view.repl = mode & 1 != 0;
+            view.clipr = if (view.repl) draw.Rect(-50, -50, 50, 50) else view.r;
+            view.data = dst.data[mode / 2 ..];
+            var crc = std.hash.Crc32.init();
+            for (origins, 0..) |sp, q| {
+                for (0..12) |op| {
+                    for (dst.data, 0..) |*b, i| b.* = @intCast((73 + i * 45 + i / 13) % 128);
+                    try memimagedraw(dst, draw.Rect(0, @intCast(q % 3), 16, 12), if (use_mask) grey else view, if (use_mask) draw.ZP else sp, if (use_mask) view else grey, if (use_mask) sp else draw.ZP, @fromBackingInt(@intCast(op)));
+                    crc.update(dst.data);
+                }
+            }
+            try std.testing.expectEqual(expected, crc.final());
+        }
     }
 }
