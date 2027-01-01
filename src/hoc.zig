@@ -676,16 +676,9 @@ const Source = struct {
                 continue;
             }
             if (std.mem.findScalar(u8, "+-.0123456789", c) == null) return error.NonNumber;
-            const value = try charstod.read(in);
-            // Bgetd needs a terminator to commit a number at a file boundary.
-            _ = in.peekByte() catch |err| switch (err) {
-                error.EndOfStream => {
-                    _ = try s.advance();
-                    continue;
-                },
-                else => return err,
-            };
-            return value;
+            var bio = @import("bio.zig").Biobuf{ .reader = in };
+            if (try bio.getd()) |value| return value;
+            _ = try s.advance();
         }
         return null;
     }

@@ -1,10 +1,66 @@
-// Plan 9 libbio line operations over a caller-owned buffered reader.
+// Plan 9 libbio operations over caller-owned readers and files.
 const std = @import("std");
 pub const buffer_size = 8192;
 
 pub const Biobuf = struct {
     reader: *std.Io.Reader,
     line_len: usize = 0,
+    rune_size: usize = 0,
+
+    pub fn getc(b: *Biobuf) !?u8 {
+        return b.reader.takeByte() catch |err| switch (err) {
+            error.EndOfStream => null,
+            else => return err,
+        };
+    }
+
+    /// Rewind within the bytes retained by the underlying reader.
+    pub fn ungetc(b: *Biobuf) !void {
+        if (b.reader.seek == 0) return error.NoHistory;
+        b.reader.seek -= 1;
+    }
+
+    /// Like Bgetrune, wait for fullrune even for a malformed lead byte.
+    /// An incomplete final sequence is consumed without yielding a rune.
+    pub fn getrune(b: *Biobuf) !?u21 {
+        const utf = @import("utf.zig");
+        const r = b.reader;
+        b.rune_size = 0;
+        const lead = r.peekByte() catch |err| if (err == error.EndOfStream) return null else return err;
+        const n = utf.required(lead);
+        while (r.bufferedLen() < n) {
+            if (r.bufferedLen() == r.buffer.len) {
+                if (r.vtable.rebase != std.Io.Reader.ending.vtable.rebase) return error.BufferTooSmall;
+                r.toss(r.bufferedLen());
+                return null;
+            }
+            r.fillMore() catch |err| switch (err) {
+                error.EndOfStream => {
+                    r.toss(r.bufferedLen());
+                    return null;
+                },
+                else => return err,
+            };
+        }
+        const rune = utf.decode(r.buffered()).?;
+        b.rune_size = rune.width;
+        r.toss(rune.width);
+        return rune.value;
+    }
+
+    pub fn ungetrune(b: *Biobuf) !void {
+        if (b.reader.seek < b.rune_size) return error.NoHistory;
+        b.reader.seek -= b.rune_size;
+        b.rune_size = 0;
+    }
+
+    /// Bgetd only succeeds if the number is followed by a terminator.
+    /// Leave that byte for the next read, as Bgetd does with Bungetc.
+    pub fn getd(b: *Biobuf) !?f64 {
+        const n = try @import("charstod.zig").read(b.reader);
+        if (b.reader.bufferedLen() == 0) return null;
+        return n;
+    }
 
     /// Brdline includes the delimiter. An incomplete record is left in
     /// the reader for Bread, with its available length in line_len.
@@ -86,4 +142,109 @@ test "Brdstr joins refills, strips optional delimiters and counts binary bytes" 
     }
     try t.expect(try b.rdstr(t.allocator, '|', false) == null);
     try t.expectEqual(0, b.line_len);
+}
+
+/// The caller owns the file and must flush before closing it. Like Bwrite,
+/// writing exactly one buffer does not flush until a further byte arrives.
+pub const Writer = struct {
+    io: std.Io,
+    file: std.Io.File,
+    buffer: [buffer_size]u8 = undefined,
+    used: usize = 0,
+    committed: u64 = 0,
+    active: bool = true,
+
+    pub fn buffered(w: *const Writer) usize {
+        return if (w.active) w.used else 0;
+    }
+
+    pub fn offset(w: *const Writer) ?u64 {
+        return if (w.active) w.committed + w.used else null;
+    }
+
+    pub fn flush(w: *Writer) !void {
+        if (!w.active) return error.Inactive;
+        if (w.used == 0) return;
+        errdefer w.active = false;
+        const n = try w.file.writeStreaming(w.io, &.{}, &.{w.buffer[0..w.used]}, 1);
+        if (n != w.used) return error.ShortWrite;
+        w.committed += n;
+        w.used = 0;
+    }
+
+    pub fn write(w: *Writer, data: []const u8) !void {
+        if (!w.active) return error.Inactive;
+        var remaining = data;
+        while (remaining.len > 0) {
+            if (w.used == w.buffer.len) try w.flush();
+            const n = @min(w.buffer.len - w.used, remaining.len);
+            @memmove(w.buffer[w.used..][0..n], remaining[0..n]);
+            w.used += n;
+            remaining = remaining[n..];
+        }
+    }
+
+    pub fn putc(w: *Writer, c: u8) !void {
+        try w.write(&.{c});
+    }
+
+    pub fn putrune(w: *Writer, rune: u32) !usize {
+        const utf = @import("utf.zig");
+        var buf: [utf.UTFmax]u8 = undefined;
+        const n = utf.runetochar(&buf, rune);
+        try w.write(buf[0..n]);
+        return n;
+    }
+};
+
+test "Bgetd pushes back a terminator and rejects a number ending at EOF" {
+    var r = std.Io.Reader.fixed(" -2.5e1:42");
+    var b = Biobuf{ .reader = &r };
+    try std.testing.expectEqual(-25.0, (try b.getd()).?);
+    try std.testing.expectEqual(':', try r.takeByte());
+    try std.testing.expect(try b.getd() == null);
+}
+
+test "Bwrite flush boundary and Bputrune across buffers" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "bytes", .{ .read = true });
+    defer file.close(t.io);
+    var w = Writer{ .io = t.io, .file = file };
+    const full: [buffer_size]u8 = @splat('x');
+    try w.write(&full);
+    try t.expectEqual(buffer_size, w.buffered());
+    try t.expectEqual(0, (try file.stat(t.io)).size);
+    try w.putc('!');
+    try t.expectEqual(1, w.buffered());
+    try w.write(full[2..]);
+    try t.expectEqual(4, try w.putrune('🐈'));
+    try t.expectEqual(3, w.buffered());
+    try t.expectEqual(2 * buffer_size + 3, w.offset().?);
+    try t.expectEqual(2 * buffer_size, (try file.stat(t.io)).size);
+    try w.flush();
+    try t.expectEqual(0, w.buffered());
+    var data: [2 * buffer_size + 3]u8 = undefined;
+    try t.expectEqual(data.len, try file.readPositionalAll(t.io, &data, 0));
+    try t.expectEqualStrings(&full ++ "!" ++ full[2..] ++ "🐈", &data);
+}
+
+test "Bgetrune handles lookahead, pushback and incomplete input" {
+    const t = std.testing;
+    var r = std.Io.Reader.fixed("A界\x80B\xf0\x90");
+    var b = Biobuf{ .reader = &r };
+    try t.expectEqual('A', (try b.getc()).?);
+    try b.ungetc();
+    try t.expectEqual('A', (try b.getrune()).?);
+    try t.expectEqual('界', (try b.getrune()).?);
+    try b.ungetrune();
+    try t.expectEqual('界', (try b.getrune()).?);
+    try t.expectEqual(0xfffd, (try b.getrune()).?);
+    try t.expectEqual('B', (try b.getc()).?);
+    try t.expect(try b.getrune() == null);
+    try t.expect(try b.getc() == null);
+    r = std.Io.Reader.fixed("\xf0");
+    try t.expect(try b.getrune() == null);
+    try t.expectEqual(0, r.bufferedLen());
 }
