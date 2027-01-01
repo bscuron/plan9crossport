@@ -1,0 +1,140 @@
+"""Check MapRequest and keyboard focus while X11 rio holds the pointer."""
+import ctypes as C
+import os
+from pathlib import Path
+import runpy
+import subprocess as sp
+import sys
+import time
+
+fixture = runpy.run_path(str(Path(__file__).with_name("rio-reference.py")))
+
+
+def exercise(case):
+    with fixture["private_display"](Path(os.environ["PLAN9"]), second=True) as (s, env, cwd):
+        x, d = s.x, s.display
+        x.XRootWindow.restype = x.XCreateSimpleWindow.restype = C.c_ulong
+        s.xt.XTestGrabControl(d, 1)
+        x.XSync(d, 0)
+        names = {}
+        state = x.XInternAtom(d, b"_NET_WM_STATE", 0)
+
+        def create(name, screen=0):
+            w = x.XCreateSimpleWindow(d, x.XRootWindow(d, screen), 100 + 290*len(names),
+                                      100, 230, 150, 1, 0, 0xeeeeee)
+            names[w] = name
+            x.XStoreName(d, w, name.encode())
+            if name == "T":
+                klass = b"probe\0HeldTerm\0"
+                x.XChangeProperty(d, w, 67, 31, 8, 0, klass, len(klass))
+            x.XMapWindow(d, w)
+            x.XSync(d, 0)
+            time.sleep(.25)
+            return w
+
+        def tab():
+            keys = [0xffe9, 0xff09]
+            for down, codes in [(1, keys), (0, reversed(keys))]:
+                for sym in codes:
+                    code = x.XKeysymToKeycode(d, C.c_ulong(sym))
+                    s.xt.XTestFakeKeyEvent(d, code, down, C.c_ulong(15))
+            x.XSync(d, 0)
+            time.sleep(.25)
+
+        def check(label, active="B", expected="AB"):
+            x.XSync(d, 0)
+            time.sleep(.2)
+            focus = C.c_ulong()
+            x.XGetInputFocus(d, C.byref(focus), C.byref(C.c_int()))
+            managed = ""
+            for w, name in names.items():
+                ty, n, after = C.c_ulong(), C.c_ulong(), C.c_ulong()
+                fmt = C.c_int()
+                data = C.c_void_p()
+                assert not x.XGetWindowProperty(d, w, state, 0, 2, 0, state, C.byref(ty),
+                                               C.byref(fmt), C.byref(n), C.byref(after), C.byref(data))
+                if data.value:
+                    if n.value and C.c_ulong.from_address(data.value).value == 1:
+                        managed += name
+                    x.XFree(data)
+            actual = (names.get(focus.value, "-"), managed)
+            assert actual == (active, expected), (case, label, actual, active, expected)
+
+        rio = sp.Popen([str(Path(sys.argv[1]).resolve()), "-virtuals", "2", "-term", "true"], cwd=cwd, env=env)
+        try:
+            time.sleep(.8)
+            create("A")
+            b = create("B")
+            check("start")
+            s.move(1000, 300)
+            # A queued terminal-class map can start a second grab after
+            # New. The next application must wait for that sweep too.
+            if case == "terminal":
+                s.button(3, True)
+                create("T")
+                create("C")
+                check("menu")
+                s.button(3, False)
+                check("waiting")
+                s.move(130, 400)
+                s.button(3, True)
+                s.move(530, 660)
+                check("sweeping")
+                s.button(3, False)
+            elif case == "sweep":
+                # Reshape spans the target pick and the sweep itself.
+                s.button(3, True)
+                s.move(1000, 316)
+                s.button(3, False)
+                create("C")
+                check("picking")
+                s.click(3, 150, 160)
+                create("D")
+                check("waiting")
+                s.move(110, 375)
+                s.button(3, True)
+                s.move(410, 640)
+                create("E")
+                check("sweeping")
+                s.button(3, False)
+            else:
+                s.button(2, True)
+                if case == "before":
+                    tab()
+                if case == "hide":
+                    x.XIconifyWindow(d, b, 0)
+                else:
+                    create("C", int(case == "dual"))
+                check("menu")
+                if case == "after":
+                    tab()
+                check("held")
+                if case == "desktop":
+                    s.move(1000, 316)
+                else:
+                    s.move(1140, 300)
+                s.button(2, False)
+            # Alt-Tab before a map leaves the new app current. The
+            # reverse order activates the oldest previously mapped app.
+            expected = {
+                "before": ("C", "ABC"), "after": ("A", "ABC"),
+                "dual": ("C", "ABC"), "hide": ("A", "A"),
+                "sweep": ("E", "ABCDE"), "terminal": ("C", "ABTC"),
+                "desktop": ("C", "C"),
+            }
+            check("released", *expected[case])
+            if case == "desktop":
+                s.click(4, 50, 50)
+                check("returned")
+                s.click(5, 50, 50)
+                check("second", "C", "C")
+            assert rio.poll() is None
+            print(case, "passed", flush=True)
+        finally:
+            if rio.poll() is None:
+                rio.terminate()
+                rio.wait(timeout=5)
+
+
+for case in sys.argv[2:] or ("before", "after", "dual", "sweep", "terminal", "desktop", "hide"):
+    exercise(case)

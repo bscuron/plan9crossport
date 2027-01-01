@@ -104,7 +104,6 @@ const Placement = struct {
     cascade: i32 = 0,
     awaiting_class: bool = false,
 };
-const Tab = struct { reverse: bool, timestamp: u32 };
 const Registration = struct { desktop: u8, border: ?u16 = null };
 const Manager = struct {
     placement_state: *Placement,
@@ -140,7 +139,6 @@ const Manager = struct {
     terminal_hints: Drag.Hints = .{},
     restarting: bool = false,
     tabcode: u8 = 0,
-    queued_tabs: std.ArrayList(Tab) = .empty,
     fn stringProperty(m: *Manager, id: u32, atom: u32) !Str {
         // manage.c:getprop asks for XA_STRING and up to 100 32-bit words.
         const r = try m.q.ask(20, &.{ id, atom, 31, 0, 100 }, "");
@@ -895,14 +893,8 @@ const Manager = struct {
                 try m.cancel();
                 if (deferred_client != 0) try m.manage(deferred_client, false, null);
             },
-            2 => if (m.tabcode != 0 and msg[1] == m.tabcode and X.half(msg, 28) & 8 != 0) {
-                const reverse = X.half(msg, 28) & 1 != 0;
-                // C's pointer grabs wait for mouse events, leaving key
-                // presses queued until the gesture finishes.
-                if (grabbed) {
-                    try m.queued_tabs.append(m.a, .{ .reverse = reverse, .timestamp = m.keyboard.timestamp });
-                } else try m.shuffle(reverse);
-            },
+            2 => if (m.tabcode != 0 and msg[1] == m.tabcode and X.half(msg, 28) & 8 != 0)
+                try m.shuffle(X.half(msg, 28) & 1 != 0),
             4, 5, 6, 7 => {
                 const p = Point{ .x = X.signed(msg, 20), .y = X.signed(msg, 22) };
                 // Original devdraw forwards unused terminal buttons to the
@@ -1017,13 +1009,6 @@ const Manager = struct {
             },
             else => {},
         }
-        if (m.menu.n == 0 and m.pending == null and m.queued_tabs.items.len > 0) {
-            defer m.queued_tabs.clearRetainingCapacity();
-            for (m.queued_tabs.items) |tab| {
-                m.keyboard.timestamp = tab.timestamp;
-                try m.shuffle(tab.reverse);
-            }
-        }
         return null;
     }
     fn start(m: *Manager) !void {
@@ -1084,7 +1069,6 @@ const Screen = struct {
         screen.manager.cleanup() catch {};
         screen.manager.clients.deinit(screen.manager.a);
         screen.manager.registered.deinit(screen.manager.a);
-        screen.manager.queued_tabs.deinit(screen.manager.a);
         screen.events.close();
         screen.queries.close();
     }
@@ -1094,7 +1078,22 @@ fn requestStop(_: std.posix.SIG) callconv(.c) void {
     stop_requested.store(true, .monotonic);
 }
 
+fn pointerGrabbed(screens: []const Screen) bool {
+    for (screens) |*screen| {
+        if (screen.manager.menu.n != 0 or screen.manager.pending != null) return true;
+    }
+    return false;
+}
+
 fn dispatch(screens: []Screen, arena: *std.heap.ArenaAllocator) !Result {
+    // In C, menuhit, selectwin and sweepdrag wait for pointer events
+    // on one display connection. Keep client requests and keyboard
+    // events in the same order across our separate screen connections.
+    const Deferred = struct { manager: *Manager, msg: X.Message };
+    const a = screens[0].manager.a;
+    var queue: std.ArrayList(Deferred) = .empty;
+    defer queue.deinit(a);
+    var head: usize = 0;
     var fds: [255]std.posix.pollfd = undefined;
     while (true) {
         if (stop_requested.load(.monotonic)) return .exit;
@@ -1111,16 +1110,38 @@ fn dispatch(screens: []Screen, arena: *std.heap.ArenaAllocator) !Result {
             buffered = buffered or w.input.interface.bufferedLen() != 0;
             fds[i] = .{ .fd = w.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 };
         }
+        // A deferred MapRequest can itself start a new terminal sweep.
+        if (head < queue.items.len and !pointerGrabbed(screens)) {
+            const next = queue.items[head];
+            head += 1;
+            if (head == queue.items.len) {
+                queue.clearRetainingCapacity();
+                head = 0;
+            }
+            if (next.manager.event(&next.msg) catch |err| switch (err) {
+                error.WindowGone => continue,
+                else => return err,
+            }) |result| return result;
+            continue;
+        }
         _ = try std.posix.poll(fds[0..screens.len], if (buffered) 0 else 100);
         for (screens, 0..) |*screen, i| {
             const w = &screen.events;
             if (fds[i].revents == 0 and w.input.interface.bufferedLen() == 0) continue;
             var msg: X.Message = undefined;
             try w.input.interface.readSliceAll(&msg);
+            switch (msg[0] & 127) {
+                2, 9, 16, 17, 18, 20, 21, 23, 33 => if (pointerGrabbed(screens)) {
+                    try queue.append(a, .{ .manager = &screen.manager, .msg = msg });
+                    continue;
+                },
+                else => {},
+            }
             if (screen.manager.event(&msg) catch |err| switch (err) {
                 error.WindowGone => continue,
                 else => return err,
             }) |result| return result;
+            if (head < queue.items.len and !pointerGrabbed(screens)) break;
         }
     }
 }

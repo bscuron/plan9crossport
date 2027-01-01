@@ -246,6 +246,15 @@ hidden-window restoration passed on both managers.
   for the desktop menu to close. It also queues Alt-Tab in the actions
   menu and Shift-Alt-Tab while Hide is awaiting a target. After cancellation
   the next Alt-Tab raises the newly lowered client, confirming key order.
+* RIO-05, 12 and 14. Run `python3 tests/rio-grab-focus.py /path/to/rio`
+  on each manager. While a menu or sweep held the pointer, the
+  reference left focus on the previous client and deferred new maps
+  on both X screens. Zig mapped clients immediately. Alt-Tab followed
+  by a new map activated the new window in C and the oldest window
+  in Zig. Both now process maps and key presses in order on release.
+  The probe also checks iconification and desktop switching during
+  menus. A terminal waiting for New can start a sweep while events
+  are queued. A later application then waits for the sweep to finish.
 * RIO-11 did not reproduce. Pressing button 2 during a button 1
   right-edge pull and releasing it first canceled the resize in both
   builds, leaving the original 360×230 client unchanged.
