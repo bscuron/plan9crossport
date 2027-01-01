@@ -176,7 +176,7 @@ const Diagnostic = struct {
     message: Str = "",
 };
 
-const Manual = struct { io: Io, root: Str };
+const Manual = *@import("troff.zig").TableBlocks;
 
 const Table = struct {
     diagnostic: ?*Diagnostic = null,
@@ -518,11 +518,11 @@ const Table = struct {
     // uses the larger of its line length and the ordinary column width.
     fn fillBlocks(t: *Table) !void {
         const width = @import("manmacros.zig").terminalWidth;
-        const manual = t.manual.?;
-        var scratch = std.heap.ArenaAllocator.init(t.a);
-        defer scratch.deinit();
-        var body = Io.Writer.Allocating.init(scratch.allocator());
-        var blocks = try @import("troff.zig").TableBlocks.init(manual.io, scratch.allocator(), manual.root, &body.writer, t.line_length);
+        const blocks = t.manual.?;
+        var body = Io.Writer.Allocating.init(t.a);
+        const saved = blocks.formatter.d.out;
+        blocks.formatter.d.out = &body.writer;
+        defer blocks.formatter.d.out = saved;
         for (t.cols, 0..) |col, i| {
             var minimum: usize = 0;
             for (t.rows.items) |row| {
@@ -1427,10 +1427,16 @@ pub fn process(a: Allocator, input: Str, file: Str, out: *Io.Writer) !void {
     return format(a, input, file, out, .{});
 }
 
-pub fn terminalManual(io: Io, a: Allocator, root: Str, input: Str) !Str {
+fn terminalManual(io: Io, a: Allocator, root: Str, input: Str) !Str {
+    var body = Io.Writer.Allocating.init(a);
+    var blocks = try @import("troff.zig").TableBlocks.init(io, a, root, &body.writer, 65);
+    return terminalTable(a, input, &blocks);
+}
+
+pub fn terminalTable(a: Allocator, input: Str, blocks: Manual) !Str {
     if (std.mem.find(u8, input, ".TS") == null) return input;
     var buffer = Io.Writer.Allocating.init(a);
-    try format(a, input, "-", &buffer.writer, .{ .manual = .{ .io = io, .root = root } });
+    try format(a, input, "-", &buffer.writer, .{ .manual = blocks });
     return buffer.written();
 }
 const Config = struct {
@@ -1443,20 +1449,13 @@ fn format(a: Allocator, input: Str, file: Str, out: *Io.Writer, config: Config) 
     const terminal = config.manual != null;
     var lines = std.mem.splitScalar(u8, input, '\n');
     var line: usize = 0;
-    var fill = true;
-    var line_length: usize = 65;
+    const fill = if (config.manual) |m| m.formatter.fill else true;
+    const line_length: usize = if (config.manual) |m| @intCast(m.formatter.length) else 65;
     while (lines.next()) |s| {
         if (s.len == 0 and lines.index == null) break;
         line += 1;
         if (!terminal or !starts(s, ".TS")) try out.print("{s}\n", .{s});
-        if (!starts(s, ".TS")) {
-            if (terminal) {
-                if (eq(s, ".nf") or eq(s, ".EX")) fill = false;
-                if (eq(s, ".fi") or eq(s, ".EE") or starts(s, ".SH ") or starts(s, ".SS ")) fill = true;
-                if (starts(s, ".ll ")) line_length = std.fmt.parseInt(u16, std.mem.trim(u8, s[4..], " nm"), 10) catch line_length;
-            }
-            continue;
-        }
+        if (!starts(s, ".TS")) continue;
         const start = line;
         if (!terminal) try out.writeAll(prologue);
         var t = Table{

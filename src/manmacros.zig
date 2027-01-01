@@ -142,17 +142,23 @@ pub const Page = struct {
     subtitle: Str = "",
     manual: Str = "Plan 9",
     body: Str = "",
+    tables: std.ArrayList(Table) = .empty,
+    const Table = struct { before: Str, source: Str };
     pub fn parse(a: Allocator, raw: Str, terminal: bool) !Page {
-        return parseSource(a, raw, terminal, false);
+        return parseSource(a, raw, terminal, .page);
     }
     pub fn parseTableBlock(a: Allocator, raw: Str) !Page {
-        return parseSource(a, raw, true, true);
+        return parseSource(a, raw, true, .block);
     }
-    fn parseSource(a: Allocator, raw: Str, terminal: bool, block: bool) !Page {
+    pub fn parseWithTables(a: Allocator, raw: Str) !Page {
+        return parseSource(a, raw, true, .tables);
+    }
+    fn parseSource(a: Allocator, raw: Str, terminal: bool, mode: enum { page, block, tables }) !Page {
+        const block = mode == .block;
         var page = Page{};
         var output = Io.Writer.Allocating.init(a);
         const w = &output.writer;
-        try w.writeAll(if (block) ".na\n" else if (terminal) ".na\n.in 5n\n.nr PD 1\n" else ".hy 14\n.ps 9\n.vs 11p\n.nr PD 1\n");
+        try w.writeAll(if (block) "" else if (terminal) ".na\n.in 5n\n.nr PD 1\n" else ".hy 14\n.ps 9\n.vs 11p\n.nr PD 1\n");
         var lines = std.mem.splitScalar(u8, raw, '\n');
         var heading = false;
         var indent: usize = 5;
@@ -170,6 +176,21 @@ pub const Page = struct {
             var line = source;
             if (line.len == 0 and lines.index == null) break;
             if (starts(line, ".\\\"") or starts(line, ".lf ")) continue;
+            // Keep table source intact until the formatter has processed
+            // the preceding registers, definitions and layout requests.
+            if (mode == .tables and starts(line, ".TS")) {
+                const start = (lines.index orelse return error.MissingTableEnd) - source.len - 1;
+                while (lines.next()) |part| {
+                    if (starts(part, ".TE")) break;
+                } else return error.MissingTableEnd;
+                try page.tables.append(a, .{
+                    .before = try plainText(a, output.written()),
+                    .source = raw[start .. lines.index orelse raw.len],
+                });
+                output.clearRetainingCapacity();
+                heading = false;
+                continue;
+            }
             const font_line = font_next;
             font_next = 0;
             if (starts(line, ".de ") or starts(line, ".am ")) definition_heading = heading;
@@ -410,22 +431,22 @@ pub const Page = struct {
             if (heading and eq(cmd, "sp")) continue;
             try w.print("{s}\n", .{line});
         }
-        page.body = output.written();
-        if (terminal) {
-            // The man macros disable terminal overstriking for inline fonts.
-            var plain = Io.Writer.Allocating.init(a);
-            var text = page.body;
-            while (text.len > 0) {
-                if (starts(text, "\\f") and text.len > 2) {
-                    text = text[@min(text.len, if (text[2] == '(') @as(usize, 5) else 3)..];
-                } else {
-                    try plain.writer.writeByte(text[0]);
-                    text = text[1..];
-                }
-            }
-            page.body = plain.written();
-        }
+        page.body = if (terminal) try plainText(a, output.written()) else output.written();
         return page;
+    }
+    pub fn plainText(a: Allocator, input: Str) !Str {
+        // The man macros disable terminal overstriking for inline fonts.
+        var plain = Io.Writer.Allocating.init(a);
+        var text = input;
+        while (text.len > 0) {
+            if (starts(text, "\\f") and text.len > 2) {
+                text = text[@min(text.len, if (text[2] == '(') @as(usize, 5) else 3)..];
+            } else {
+                try plain.writer.writeByte(text[0]);
+                text = text[1..];
+            }
+        }
+        return plain.written();
     }
     fn banner(w: *Io.Writer, left: Str, middle: Str, right: Str) !void {
         var buf: [70]u8 = @splat(' ');

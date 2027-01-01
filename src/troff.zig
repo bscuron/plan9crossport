@@ -1646,6 +1646,8 @@ const Formatter = struct {
 // environment. Keep strings, registers and tab stops between cells.
 pub const TableBlocks = struct {
     formatter: Formatter,
+    indent: i64 = 5,
+    adjust: Adjust = .left,
 
     pub fn init(io: Io, a: Allocator, root: Str, out: *Io.Writer, length: usize) !TableBlocks {
         var f = Formatter{ .io = io, .root = root, .d = .{ .a = a, .out = out, .mode = .terminal } };
@@ -1666,7 +1668,8 @@ pub const TableBlocks = struct {
         f.d.y = 0;
         f.prior_length = f.length;
         f.length = @intCast(width);
-        f.prior_indent = 5;
+        f.prior_indent = blocks.indent;
+        f.adjust = blocks.adjust;
         f.indent = 0;
         f.fill = fill;
         f.no_space = false;
@@ -1676,6 +1679,37 @@ pub const TableBlocks = struct {
     }
 };
 
+fn processTables(f: *Formatter, page: @import("manmacros.zig").Page) !void {
+    for (page.tables.items) |table| {
+        try f.process(table.before, 0);
+        try f.appendWord();
+        try f.flush(false);
+
+        // Block diversions run in the current roff environment. Save
+        // page geometry and the settings restored by tbl's macro 35.
+        var blocks = TableBlocks{ .formatter = f.*, .indent = f.indent, .adjust = f.adjust };
+        blocks.formatter.line = .empty;
+        blocks.formatter.word = .empty;
+        blocks.formatter.traps = .empty;
+        blocks.formatter.d.offset = 0;
+        blocks.formatter.d.active = false;
+        const layout = try @import("tbl.zig").terminalTable(f.d.a, table.source, &blocks);
+        f.regs = blocks.formatter.regs;
+        f.strings = blocks.formatter.strings;
+        f.macros = blocks.formatter.macros;
+        f.saved = blocks.formatter.saved;
+        f.translations = blocks.formatter.translations;
+        f.fuel = blocks.formatter.fuel;
+        f.hy = blocks.formatter.hy;
+        f.tabs = blocks.formatter.tabs;
+        const adjust = f.adjust;
+        f.adjust = .left;
+        try f.process(try @import("manmacros.zig").Page.plainText(f.d.a, layout), 0);
+        f.adjust = adjust;
+    }
+    try f.process(page.body, 0);
+}
+
 pub fn formatManual(io: Io, a: Allocator, root: Str, input: Str, out: *Io.Writer, mode: Mode, compact: bool) !void {
     const terminal = mode == .terminal;
     // Resolve the installation root before measuring manual labels and tabs.
@@ -1683,7 +1717,8 @@ pub fn formatManual(io: Io, a: Allocator, root: Str, input: Str, out: *Io.Writer
         try std.mem.replaceOwned(u8, a, input, "\\*9", root)
     else
         input;
-    const page = try @import("manmacros.zig").Page.parse(a, source, terminal or mode == .ascii);
+    const Page = @import("manmacros.zig").Page;
+    const page = if (terminal and compact) try Page.parseWithTables(a, source) else try Page.parse(a, source, terminal or mode == .ascii);
     var body = Io.Writer.Allocating.init(a);
     var f = Formatter{ .io = io, .root = root, .d = .{ .a = a, .out = if (terminal) &body.writer else out, .mode = mode } };
     try f.init();
@@ -1705,7 +1740,7 @@ pub fn formatManual(io: Io, a: Allocator, root: Str, input: Str, out: *Io.Writer
         f.d.offset = 5;
         f.d.page_len = 1000000;
     }
-    try f.process(page.body, 0);
+    try processTables(&f, page);
     if (terminal) {
         try f.appendWord();
         // Reaching the bottom trap during the final flush suppresses a

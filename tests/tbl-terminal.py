@@ -198,3 +198,24 @@ with tempfile.TemporaryDirectory() as tmp:
     for spec in ("l l", "box; l l"):
         check(spec, "T{\n.ds XX first\nfoo\nT}\tT{\n\\*(XX\nT}\n"
                     "T{\n.as XX next\nbar\nT}\tT{\n\\*(XX\nT}", block=False)
+
+    # Execute the surrounding manual once. The counter reads both before
+    # and after a diversion use the same number register as the block.
+    for before, text, after in (
+            (".ds XX first", "key \\*(XX", "after \\*(XX"),
+            (".nr XX 7 2", "\\n+(XX then \\n(XX", "value \\n+(XX"),
+            (".nr XX 7 2\nbefore \\n+(XX", "\\n+(XX", "value \\n+(XX"),
+            (".in 2n", "one two three", "after"),
+            (".ad r", "one two", ".na\nafter"),
+            (".ll 5n", ".ll\none two three", "after"),
+            (".ta 4n 8n", "a\tb\tc", "after"),
+            (".hy 14", "programming languages and explanations", "after"),
+            (".tr xy", "fox", "fox"),
+            (".de XX\nhello world\n..", ".XX", "after"),
+            (".ds XX first", ".as XX second\n\\*(XX", "\\*(XX"),
+            (".nr ZZ 5", "number \\n(ZZ\n.nr ZZ +3", "number \\n(ZZ")):
+        for spec in ("lw(12)", "box; lw(12)"):
+            check(spec, text, before + "\n", after=after + "\n")
+    next_table = ".TS\nl.\nT{\nsecond \\n+(XX\nT}\n.TE\n"
+    for between in ("", "between \\n+(XX\n"):
+        check("l", "first \\n+(XX", ".nr XX 1 1\n", after=between + next_table + "last \\n+(XX\n")
