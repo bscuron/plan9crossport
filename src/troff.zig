@@ -446,6 +446,7 @@ const Formatter = struct {
     fn builtin(f: *Formatter, key: Str) ?i64 {
         if (f.html) |*html| {
             if (html.register(key)) |reg| return reg.*;
+            if (html.fontRegister(f, key)) |val| return val;
         }
         if (eq(key, ".L")) return f.line_spacing;
         if (eq(key, ".d")) if (f.diversion) |div| return div.height * (if (f.terminal()) @as(i64, 40) else 1);
@@ -529,8 +530,14 @@ const Formatter = struct {
                         increment = if (s[0] == '+') 1 else -1;
                         s = s[1..];
                     }
-                    const key = name(&s);
+                    const before = s;
+                    const key = if (f.html != null) @import("htmlroff.zig").Renderer.takeName(&s) else name(&s);
                     if (key.len == 0) continue;
+                    if (html_text and f.html.?.fontRegister(f, key) != null) {
+                        try w.writeAll("\\n");
+                        try w.writeAll(before[0 .. before.len - s.len]);
+                        continue;
+                    }
                     if (f.builtin(key)) |val| {
                         const reg = f.regs.get(key) orelse Register{};
                         try reg.write(w, val);

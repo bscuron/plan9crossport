@@ -74,6 +74,9 @@ pub const Renderer = struct {
     tags: std.ArrayList(Tag) = .empty,
     blocks: std.ArrayList(Tag) = .empty,
     offset: i64 = 0,
+    fonts: [10]Str = .{ "", "R", "I", "B", "BI", "CW", "", "", "", "" },
+    font_number: i64 = 0,
+    prior_font: i64 = 0,
     face: usize = 1,
     size: i64 = 10,
     fn lookup(r: *Renderer, f: anytype, name: Str) !u21 {
@@ -216,6 +219,124 @@ pub const Renderer = struct {
             else => {},
         }
     }
+    pub fn takeName(s: *Str) Str {
+        if (s.len == 0) return "";
+        const bracket = s.*[0] == '[';
+        const count: usize = if (bracket) 99 else if (s.*[0] == '(') 2 else 1;
+        if (count > 1) s.* = s.*[1..];
+        const start = s.*;
+        for (0..count) |_| {
+            const ch = utf.decode(s.*) orelse return "";
+            s.* = s.*[ch.width..];
+            if (bracket and ch.value == ']') return start[0 .. start.len - s.len - 1];
+        }
+        return if (bracket) "" else start[0 .. start.len - s.len];
+    }
+
+    pub fn fontRegister(r: *Renderer, f: anytype, key: Str) ?i64 {
+        if (eq(key, ".f")) return r.font_number;
+        if (eq(key, ".f0")) return r.prior_font;
+        if (eq(key, ".s")) return f.style.size;
+        if (eq(key, ".s0")) return f.prev.size;
+        return null;
+    }
+
+    fn selectFont(r: *Renderer, f: anytype, label: Str, line: i64) !void {
+        var n: i64 = 0;
+        if (label.len != 0 and !eq(label, "P")) {
+            if (std.ascii.isDigit(label[0])) {
+                n = f.value(label, 'u');
+                if (n < 0 or n >= r.fonts.len) {
+                    std.debug.print("htmlroff: {s}:{d}: unknown font {d}\n", .{ r.source.path, line, n });
+                    n = 1;
+                }
+            } else {
+                for (r.fonts, 0..) |label_at, i| {
+                    if (eq(label_at, label)) {
+                        n = @intCast(i);
+                        break;
+                    }
+                } else {
+                    std.debug.print("htmlroff: {s}:{d}: unknown font {s}\n", .{ r.source.path, line, label });
+                    n = 1;
+                }
+            }
+        }
+        if (n == 0) n = r.prior_font;
+        r.prior_font = r.font_number;
+        r.font_number = n;
+        // The initial register is zero, rendered using the Roman face.
+        f.style.face = @intCast(@max(1, n));
+        try r.changeFont(f.style.face, f.style.size);
+    }
+    fn pointSize(r: *Renderer, f: anytype, n: i64) !void {
+        const old = f.style.size;
+        f.style.size = if (n == 0) f.prev.size else n;
+        f.prev.size = old;
+        try r.changeFont(f.style.face, f.style.size);
+    }
+    // t2.c accepts one signed digit or a parenthesized pair. Unsigned
+    // sizes starting with 1, 2 or 3 also consume a second rune.
+    fn inlineSize(r: *Renderer, f: anytype, s: *Str) !bool {
+        const start = s.*;
+        const relative = s.len > 0 and (s.*[0] == '+' or s.*[0] == '-');
+        if (relative) s.* = s.*[1..];
+        const pair = s.len > 0 and s.*[0] == '(';
+        if (pair) s.* = s.*[1..];
+        const first = utf.decode(s.*);
+        const digit = if (first) |c| c.value else '\n';
+        const valid = digit >= '0' and digit <= '9';
+        if (!relative and !valid) {
+            const bad = if (first) |c| s.*[0..c.width] else "\n";
+            std.debug.print("htmlroff: {s}:{d}: bad size \\s{s}\n", .{ r.source.path, r.source.line +| @as(i64, @intFromBool(first == null)), bad });
+            return false;
+        }
+        if (first) |c| s.* = s.*[c.width..];
+        var n = @as(i64, digit) - '0';
+        var joined = first == null;
+        var malformed = !valid;
+        if (pair or (!relative and digit >= '1' and digit <= '3')) {
+            const second = utf.decode(s.*);
+            const next = if (second) |c| c.value else '\n';
+            if (second) |c| s.* = s.*[c.width..] else joined = true;
+            if (relative and (next < '0' or next > '9')) malformed = true;
+            n = n * 10 + next - '0';
+        }
+        if (malformed) {
+            std.debug.print("htmlroff: {s}:{d}: bad size \\s{s}{s}\n", .{ r.source.path, r.source.line +| @as(i64, @intFromBool(joined)), start[0 .. start.len - s.len], if (joined) "\n" else "" });
+        } else {
+            if (relative) n = f.style.size +| (if (start[0] == '-') -n else n);
+            try r.pointSize(f, n);
+        }
+        return joined;
+    }
+    fn fontEscape(r: *Renderer, f: anytype, c: u8, s: *Str) !bool {
+        if (c == 's') return r.inlineSize(f, s);
+        if (s.len == 0) std.debug.print("htmlroff: {s}:{d}: newline in name\n\n", .{ r.source.path, r.source.line +| 1 });
+        try r.selectFont(f, takeName(s), r.source.line);
+        return false;
+    }
+    fn fontArgument(r: *Renderer, f: anytype, c: u8, s: *Str) !bool {
+        if (!std.mem.startsWith(u8, s.*, "\\n")) return r.fontEscape(f, c, s);
+        s.* = s.*[2..];
+        const key = takeName(s);
+        const value = r.fontRegister(f, key) orelse return false;
+        const reg = f.regs.get(key) orelse @import("troff/register.zig"){};
+        // getnext can take the second digit from the following input.
+        // Keep just one rune of lookahead alongside the register text.
+        var buffer: [48]u8 = undefined;
+        var writer = Io.Writer.fixed(&buffer);
+        try reg.write(&writer, value);
+        const extra = if (utf.decode(s.*)) |rune| rune.width else 0;
+        try writer.writeAll(s.*[0..extra]);
+        var arg: Str = writer.buffered();
+        if (try r.fontEscape(f, c, &arg)) return true;
+        if (arg.len > extra) {
+            try r.style(f);
+            try r.out.writeAll(arg[0 .. arg.len - extra]);
+        } else s.* = s.*[extra - arg.len ..];
+        return false;
+    }
     pub fn register(r: *Renderer, key: Str) ?*i64 {
         if (eq(key, ".paragraph")) return &r.paragraphs;
         if (eq(key, ".margin")) return &r.margins;
@@ -228,7 +349,22 @@ pub const Renderer = struct {
     // htmlroff/t3.c through t6.c use different default units and
     // break rules from the typesetter, including signed indents.
     pub fn layout(r: *Renderer, f: anytype, cmd: Str, arg: Str, rest: Str) !bool {
-        if (eq(cmd, "margin") or eq(cmd, "ti")) {
+        if (eq(cmd, "ft")) {
+            try r.selectFont(f, arg, r.source.line +| 1);
+        } else if (eq(cmd, "fp")) {
+            if (rest.len == 0) {
+                r.warn("missing arguments to", cmd);
+            } else {
+                const pos = f.value(arg, 'u');
+                if (pos <= 0 or pos >= r.fonts.len) {
+                    std.debug.print("htmlroff: {s}:{d}: bad font position {d}\n", .{ r.source.path, r.source.line +| 1, pos });
+                } else r.fonts[@intCast(pos)] = rest[0 .. std.mem.findAny(u8, rest, " \t") orelse rest.len];
+            }
+        } else if (eq(cmd, "ps")) {
+            try r.pointSize(f, f.relative(arg, 'u', f.style.size));
+        } else if (eq(cmd, "ss") or eq(cmd, "cs") or eq(cmd, "bd")) {
+            r.warn("ignoring", cmd);
+        } else if (eq(cmd, "margin") or eq(cmd, "ti")) {
             if (arg.len == 0) {
                 r.warn("not enough arguments for", cmd);
                 return true;
@@ -415,22 +551,18 @@ pub const Renderer = struct {
                 const c = s[1];
                 s = s[2..];
                 switch (c) {
-                    'f' => {
-                        if (s.len == 0) break;
-                        const n: usize = if (s[0] == '(') @min(s.len, 3) else 1;
-                        f.font(s[@intFromBool(s[0] == '(')..n]);
-                        try r.changeFont(f.style.face, f.style.size);
-                        s = s[n..];
-                        continue;
+                    'f', 's' => if (try r.fontArgument(f, c, &s)) return,
+                    'n' => {
+                        // Font registers are evaluated after preceding
+                        // inline font and size escapes on this same line.
+                        const key = takeName(&s);
+                        if (r.fontRegister(f, key)) |value| {
+                            try r.style(f);
+                            const reg = f.regs.get(key) orelse @import("troff/register.zig"){};
+                            try reg.write(r.out, value);
+                        }
                     },
-                    's' => {
-                        var n: usize = if (s.len > 0 and (s[0] == '+' or s[0] == '-')) 1 else 0;
-                        while (n < s.len and n < 2 and std.ascii.isDigit(s[n])) n += 1;
-                        f.size(s[0..n]);
-                        try r.changeFont(f.style.face, f.style.size);
-                        s = s[n..];
-                        continue;
-                    },
+                    'C' => std.debug.print("htmlroff: {s}:{d}: ignoring \\C\n", .{ r.source.path, r.source.line }),
                     '&', '%' => try r.open(f),
                     '|', '^' => continue,
                     ' ' => {
