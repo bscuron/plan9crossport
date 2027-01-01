@@ -23,6 +23,7 @@ lit: [286]u32 = @splat(0),
 dist: [30]u32 = @splat(0),
 extra: u32 = 0,
 bits: Bits,
+debug: usize,
 
 const Bits = struct {
     out: *Writer,
@@ -208,9 +209,23 @@ fn block(e: *Encoder, n: usize, final: bool) !void {
         width.* = if (i < 144) 8 else if (i < 256) 9 else if (i < 280) 7 else 8;
         if (i < 286) cost += width.* * e.lit[i];
     }
-    for (e.dist) |count| cost += 5 * count;
+    var matches: usize = 0;
+    for (e.dist) |count| matches += count;
+    cost += 5 * matches;
     try e.bits.put(@intFromBool(final), 1);
-    if ((n + 4) * 8 < @min(dyn, huff, cost)) {
+    const stored = (n + 4) * 8 < @min(dyn, huff, cost);
+    const literals = huff <= dyn and huff < cost;
+    @import("flatetrace.zig").report(e.debug, e.tokens[0..e.count], data, .{
+        .matches = matches,
+        .extra = e.extra,
+        .fixed = cost,
+        .dynamic = dyn,
+        .huffman = huff,
+        .stored = stored,
+        .literal_only = literals,
+        .final = final,
+    });
+    if (stored) {
         try e.bits.put(0, 2);
         try e.bits.flushBits();
         try e.bits.out.writeInt(u16, @intCast(n), .little);
@@ -220,7 +235,6 @@ fn block(e: *Encoder, n: usize, final: bool) !void {
     }
     var lc: [288]Code = undefined;
     var dc: [32]Code = undefined;
-    const literals = huff <= dyn and huff < cost;
     if (@min(dyn, huff) < cost) {
         try e.bits.put(2, 2);
         if (literals) try e.dynamic(&raw, &empty, &lc, &dc) else try e.dynamic(&e.lit, &e.dist, &lc, &dc);
@@ -246,9 +260,9 @@ fn block(e: *Encoder, n: usize, final: bool) !void {
     }
     try lc[256].write(&e.bits);
 }
-pub fn run(e: *Encoder, in: *std.Io.Reader, out: *Writer, level: usize) !@import("flate.zig").Stats {
+pub fn run(e: *Encoder, in: *std.Io.Reader, out: *Writer, level: usize, debug: usize) !@import("flate.zig").Stats {
     const limit = @as(usize, 1) << @intCast(level);
-    e.* = .{ .checks = limit - limit / 4, .bits = .{ .out = out } };
+    e.* = .{ .debug = debug, .checks = limit - limit / 4, .bits = .{ .out = out } };
     var crc: std.hash.Crc32 = .init();
     var size: u64 = 0;
     var left: usize = 0;

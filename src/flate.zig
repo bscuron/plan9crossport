@@ -46,10 +46,7 @@ pub fn flateerr(code: i32) Str {
 pub const Stats = struct { size: u64, crc: u32 };
 
 pub fn deflate(alloc: Allocator, in: *Io.Reader, out: *Io.Writer, level: usize) !Stats {
-    if (level < 1 or level > 9) return error.InvalidLevel;
-    const encoder = try alloc.create(@import("deflate.zig"));
-    defer alloc.destroy(encoder);
-    return encoder.run(in, out, level);
+    return deflateDebug(alloc, in, out, level, 0);
 }
 
 fn decode(alloc: Allocator, in: *Io.Reader, out: ?*Io.Writer, format: flate.Container) !Stats {
@@ -79,16 +76,10 @@ fn decode(alloc: Allocator, in: *Io.Reader, out: ?*Io.Writer, format: flate.Cont
 /// Trace the encoded blocks to stderr. At level three include literals and
 /// distance/length pairs. The encoder and output stream remain unchanged.
 pub fn deflateDebug(alloc: Allocator, in: *Io.Reader, out: *Io.Writer, level: usize, debug: usize) !Stats {
-    if (debug == 0) return deflate(alloc, in, out, level);
-    const trace = try alloc.create(@import("flatetrace.zig"));
-    defer alloc.destroy(trace);
-    trace.* = .{ .detail = debug >= 3, .encoded = debug >= 2 };
-    var buf: [8192]u8 = undefined;
-    var observed = out.hashed(trace, &buf);
-    const stats = try deflate(alloc, in, &observed.writer, level);
-    try observed.writer.flush();
-    trace.finish();
-    return stats;
+    if (level < 1 or level > 9) return error.InvalidLevel;
+    const encoder = try alloc.create(@import("deflate.zig"));
+    defer alloc.destroy(encoder);
+    return encoder.run(in, out, level, debug);
 }
 
 pub fn inflate(alloc: Allocator, in: *Io.Reader, out: ?*Io.Writer) !Stats {
