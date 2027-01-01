@@ -283,6 +283,10 @@ pub const Registry = struct {
         try render(out, format, args, reg);
     }
 
+    pub fn printBounded(reg: *const Registry, buf: []u8, format: Str, args: []const Arg) !usize {
+        return bounded(buf, format, args, reg);
+    }
+
     pub fn printRunes(reg: *const Registry, buf: []u32, format: Str, args: []const Arg) !usize {
         return runesBounded(buf, format, args, reg);
     }
