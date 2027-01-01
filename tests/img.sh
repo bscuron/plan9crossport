@@ -17,7 +17,7 @@ cat >"$tmp/probe.c" <<'C'
 
 int main(int argc, char **argv){
     Display *d = XOpenDisplay(0);
-    if(!d || argc != 2) return 1;
+    if(!d || (argc != 2 && argc != 3)) return 1;
     Window root = DefaultRootWindow(d), parent, *wins;
     unsigned n;
     int size = atoi(argv[1]);
@@ -29,6 +29,7 @@ int main(int argc, char **argv){
             XWindowAttributes a;
             XGetWindowAttributes(d,w,&a);
             if(a.map_state != IsViewable || a.width != size || a.height != size) continue;
+            if(argc==3) return a.x==31 && a.y==47 ? 0 : 2;
             XImage *im = XGetImage(d,w,0,0,size,size,AllPlanes,ZPixmap);
             int ok = XGetPixel(im,0,0)==0x404040 && XGetPixel(im,1,0)==0x808080
                 && XGetPixel(im,size-1,size-1)==(size>100 ? 0xffffff : 0x808080);
@@ -71,6 +72,24 @@ with tempfile.TemporaryDirectory() as tmp:
         finally:
             if p.poll() is None: p.kill()
             p.wait()
+
+    # Verify placement before sending the header, then check the pixels
+    # and resizing as for the other cases.
+    viewers=[sys.argv[1]]
+    if os.environ.get("PLAN9"):
+        viewers.append(pathlib.Path(os.environ["PLAN9"])/"bin/img")
+    for viewer in viewers:
+        for spec in ("110x110@31,47","31 47 141 157"):
+            p=subprocess.Popen([viewer,"-W",spec],stdin=subprocess.PIPE)
+            try:
+                subprocess.run([sys.argv[2],"110","position"],check=True,timeout=8)
+                p.stdin.write(data)
+                p.stdin.close()
+                subprocess.run([sys.argv[2],"110"],check=True,timeout=8)
+                assert p.wait(timeout=5)==0
+            finally:
+                if p.poll() is None: p.kill()
+                p.wait()
 
     # img and toico use libdraw's display reader. Its batch sizes and
     # diagnostics differ from the in-memory reader used by crop and iconv.

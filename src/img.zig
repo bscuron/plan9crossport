@@ -19,7 +19,7 @@ fn redraw(canvas: mem.Image, im: mem.Image) !void {
 
 pub fn run(io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, name: []const u8, argv: []const [:0]const u8) !u8 {
     var args = argv;
-    var size: ?Size = null;
+    var spec: ?[]const u8 = null;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const opt = args[0];
         args = args[1..];
@@ -30,7 +30,7 @@ pub fn run(io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, na
             defer args = args[1..];
             break :blk args[0];
         };
-        size = Size.parse(value) catch return usage();
+        spec = value;
     }
     if (args.len > 1) return usage();
     const title = if (args.len == 0) "img" else args[0];
@@ -39,6 +39,16 @@ pub fn run(io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, na
         return 1;
     };
     defer if (args.len != 0) file.close(io);
+    // An explicit -W opens the display before reading from the input
+    // stream, including when the producer has not sent the header yet.
+    var win: Window = undefined;
+    var opened = false;
+    defer if (opened) win.close();
+    var dims: Size = undefined;
+    if (spec) |value| {
+        dims = try @import("window.zig").openSized(&win, io, a, env, name, title, value) orelse return 1;
+        opened = true;
+    }
     var buf: [8192]u8 = undefined;
     var input = file.readerStreaming(io, &buf);
     var diagnostic: mem.ReadDiagnostic = .{ .display = true };
@@ -48,13 +58,14 @@ pub fn run(io: Io, a: std.mem.Allocator, env: *const std.process.Environ.Map, na
         return 1;
     };
     defer im.deinit();
-    const dims = size orelse Size{
-        .w = @intCast(@min(d.Dx(im.r), 8192)),
-        .h = @intCast(@min(d.Dy(im.r), 8192)),
-    };
-    var win: Window = undefined;
-    try win.openResizable(io, a, env, title, dims.w, dims.h);
-    defer win.close();
+    if (!opened) {
+        dims = .{
+            .w = @intCast(@min(d.Dx(im.r), 8192)),
+            .h = @intCast(@min(d.Dy(im.r), 8192)),
+        };
+        try win.openResizable(io, a, env, title, dims.w, dims.h);
+        opened = true;
+    }
     var canvas = try mem.Image.init(a, d.Rect(0, 0, dims.w, dims.h), d.XRGB32);
     defer canvas.deinit();
     try redraw(canvas, im);
