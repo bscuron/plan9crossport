@@ -152,7 +152,7 @@ pub const Page = struct {
         var page = Page{};
         var output = Io.Writer.Allocating.init(a);
         const w = &output.writer;
-        try w.writeAll(if (block) ".na\n.nr PD 1\n" else if (terminal) ".na\n.in 5n\n.nr PD 1\n" else ".hy 14\n.ps 9\n.vs 11p\n.nr PD 1\n");
+        try w.writeAll(if (block) ".na\n" else if (terminal) ".na\n.in 5n\n.nr PD 1\n" else ".hy 14\n.ps 9\n.vs 11p\n.nr PD 1\n");
         var lines = std.mem.splitScalar(u8, raw, '\n');
         var heading = false;
         var indent: usize = 5;

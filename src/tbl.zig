@@ -183,6 +183,7 @@ const Table = struct {
     manual: ?Manual = null,
     fill: bool = true,
     line_length: usize = 65,
+    line_spacing: usize = 1,
     spec_count: usize = 0,
     a: Allocator,
     out: *Io.Writer,
@@ -520,6 +521,8 @@ const Table = struct {
         const manual = t.manual.?;
         var scratch = std.heap.ArenaAllocator.init(t.a);
         defer scratch.deinit();
+        var body = Io.Writer.Allocating.init(scratch.allocator());
+        var blocks = try @import("troff.zig").TableBlocks.init(manual.io, scratch.allocator(), manual.root, &body.writer, t.line_length);
         for (t.cols, 0..) |col, i| {
             var minimum: usize = 0;
             for (t.rows.items) |row| {
@@ -538,12 +541,13 @@ const Table = struct {
                 const automatic = (t.line_length * (last - i + 1) + t.cols.len / 2) / (t.cols.len + 1);
                 const specified = std.fmt.parseInt(u16, col.minimum, 10) catch automatic;
                 const limit = @max(minimum, specified) -| @as(usize, if (cell.fmt.kind == 'a') 2 else 0);
-                defer _ = scratch.reset(.retain_capacity);
-                const rendered = try @import("troff.zig").formatTableBlock(manual.io, scratch.allocator(), manual.root, cell.text, limit, t.fill);
+                body.clearRetainingCapacity();
+                try blocks.render(cell.text, limit, t.fill);
                 // Protect literal backslashes from the surrounding manual pass.
-                cell.text = try std.mem.replaceOwned(u8, t.a, rendered, "\\", "\\e");
+                cell.text = try std.mem.replaceOwned(u8, t.a, body.written(), "\\", "\\e");
             }
         }
+        t.line_spacing = @intCast(blocks.formatter.line_spacing);
     }
 
     fn cellWidth(cell: Cell) usize {
@@ -578,7 +582,7 @@ const Table = struct {
         var previous = cursor;
         var tallest = height;
         for (row.cells, 0..) |cell, i| {
-            if (cell.block == 0 or cell.text.len == 0) continue;
+            if (cell.block == 0) continue;
             previous = try t.blockStart(cell, previous, height - 1, columns[i].span_top, bottom);
             var last = i;
             while (row.continues(last)) last += 1;
@@ -598,7 +602,7 @@ const Table = struct {
                     try t.out.splatByteAll(' ', indent);
                     try t.out.print("{s}\n", .{line});
                 }
-                previous += 1;
+                previous += if (line.len == 0) 1 else t.line_spacing;
             }
             tallest = @max(tallest, previous);
             // nroff rounds both .in +offset and .in -offset down at
@@ -771,12 +775,15 @@ const Table = struct {
         var saw_data = false;
         const out = t.out;
         try out.writeAll(".nf\n");
+        // The final .ls setting applies again when nroff replays the
+        // diversions. The T# macro uses single spacing for the bottom.
+        if (t.line_spacing != 1) try out.print(".ls {d}\n", .{t.line_spacing});
         if (t.box) try t.terminalBorder(table_width, t.doublebox);
         for (t.rows.items, heights, 0..) |row, *top, idx| {
             top.* = height;
             if (row.fullRule()) {
                 try t.terminalBorder(table_width, row.raw[0] == '=');
-                height += 1;
+                height += t.line_spacing;
                 continue;
             }
             if (row.raw.len != 0) {
@@ -788,11 +795,11 @@ const Table = struct {
             }
             if (t.all and saw_data) {
                 try t.terminalSeparator(row, columns, table_width);
-                height += 1;
+                height += t.line_spacing;
             }
             saw_data = true;
-            height += 1;
-            const baseline = height - 1;
+            height += t.line_spacing;
+            const baseline = height - t.line_spacing;
             const bottom = rowBottom(row, columns, top.*);
             var cursor = baseline;
             var has_blocks = false;
@@ -882,11 +889,13 @@ const Table = struct {
             }
             try out.writeByte('\n');
             if (restore > 0) try out.print(".sp {d}\n", .{restore});
-            if ((has_blocks or has_span) and pos == 0 and restore == 0) try out.writeAll(".rs\n.sp\n");
+            if ((has_blocks or has_span) and pos == 0 and restore == 0)
+                try out.print(".rs\n.sp {d}\n", .{t.line_spacing});
             if (has_blocks) {
-                height = try t.terminalBlocks(row, columns, bottom, height, cursor + 1, &lost_indent);
-            } else try t.moveTo(cursor + 1, height);
+                height = try t.terminalBlocks(row, columns, bottom, height, cursor + t.line_spacing, &lost_indent);
+            } else try t.moveTo(cursor + t.line_spacing, height);
         }
+        if (t.line_spacing != 1) try out.writeAll(".ls\n");
         if (t.box and (t.rows.items.len == 0 or !t.rows.items[t.rows.items.len - 1].fullRule())) {
             try t.terminalBorder(table_width, t.doublebox);
             height += 1;
@@ -1586,7 +1595,7 @@ test "terminal block refilling respects widths and wider ordinary cells" {
     const narrow = try terminalManual(std.testing.io, a, "", ".TS\nlw(8) l.\nT{\none two\nthree four\nT}\tend\n.TE\n");
     try std.testing.expectEqualStrings(".nf\n\\&           end\n.sp -1\n\\&one two\n\\&three\n\\&four\n.fi\n", narrow);
     const wide = try terminalManual(std.testing.io, a, "", ".TS\nlw(8).\nlongest cell\nT{\none two\nthree four\nT}\n.TE\n");
-    try std.testing.expectEqualStrings(".nf\n\\&longest cell\n\\&\n.rs\n.sp\n.sp -1\n\\&one two\n\\&three four\n.fi\n", wide);
+    try std.testing.expectEqualStrings(".nf\n\\&longest cell\n\\&\n.rs\n.sp 1\n.sp -1\n\\&one two\n\\&three four\n.fi\n", wide);
 }
 
 test "terminal spanning block centers from the saved row after ordinary fields" {

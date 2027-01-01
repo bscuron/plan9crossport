@@ -1565,23 +1565,39 @@ const Formatter = struct {
         try f.d.pageEnd(true);
     }
 };
-// Render a tbl diversion without the manual's page offset or decorations.
-// The resulting lines are inserted into a no-fill table and parsed again.
-pub fn formatTableBlock(io: Io, tmp: Allocator, root: Str, input: Str, width: usize, fill: bool) !Str {
-    const page = try @import("manmacros.zig").Page.parseTableBlock(tmp, input);
-    var body = Io.Writer.Allocating.init(tmp);
-    var f = Formatter{ .io = io, .root = root, .d = .{ .a = tmp, .out = &body.writer, .mode = .terminal } };
-    try f.init();
-    try f.strings.put(tmp, "9", root);
-    for (&f.tabs, 1..) |*tab, i| tab.* = @intCast(i * 5);
-    f.d.page_len = 1000000;
-    f.length = @intCast(width);
-    f.fill = fill;
-    try f.process(page.body, 0);
-    try f.appendWord();
-    try f.flush(false);
-    return body.written();
-}
+// tbl executes its diversion macros in column order in a single nroff
+// environment. Keep strings, registers and tab stops between cells.
+pub const TableBlocks = struct {
+    formatter: Formatter,
+
+    pub fn init(io: Io, a: Allocator, root: Str, out: *Io.Writer, length: usize) !TableBlocks {
+        var f = Formatter{ .io = io, .root = root, .d = .{ .a = a, .out = out, .mode = .terminal } };
+        try f.init();
+        try f.strings.put(a, "9", root);
+        (try f.number("PD")).value = 1;
+        for (&f.tabs, 1..) |*tab, i| tab.* = @intCast(i * 5);
+        f.d.page_len = 1000000;
+        f.length = @intCast(length);
+        return .{ .formatter = f };
+    }
+
+    pub fn render(blocks: *TableBlocks, input: Str, width: usize, fill: bool) !void {
+        const f = &blocks.formatter;
+        const page = try @import("manmacros.zig").Page.parseTableBlock(f.d.a, input);
+        // tg.c invokes macro 35 to restore the manual's settings, then
+        // sets the block's line length and clears the indentation.
+        f.d.y = 0;
+        f.prior_length = f.length;
+        f.length = @intCast(width);
+        f.prior_indent = 5;
+        f.indent = 0;
+        f.fill = fill;
+        f.no_space = false;
+        try f.process(page.body, 0);
+        try f.appendWord();
+        try f.flush(false);
+    }
+};
 
 pub fn formatManual(io: Io, a: Allocator, root: Str, input: Str, out: *Io.Writer, mode: Mode, compact: bool) !void {
     const terminal = mode == .terminal;
