@@ -60,7 +60,7 @@ fn number(s: *Str, cur: usize, last: usize) !?usize {
 }
 fn headerFields(a: Alloc, m: *const Message, id: Str, out: *Io.Writer) !void {
     const desc = try std.fmt.allocPrint(a, "{s}    {s}", .{ id, m.mime });
-    try out.print("{s:<32} {d:<6} ", .{ desc, m.raw.len });
+    try out.print("{s:<32} {d:<6} ", .{ desc, m.raw.len - m.unixheader.len });
     if (m.filename.len > 0) try out.print("(file,{s})", .{m.filename});
     for ([_]Str{ "from", "subject" }, [_]Str{ "from", "subj" }) |field, key| {
         const s = m.field(field);
@@ -294,9 +294,9 @@ fn summary(a: Alloc, out: *Io.Writer, label: Str, m: *const Message, stored: boo
     const addresses = try mailbox.addresses(a, m.field("from"), ", ");
     defer a.free(addresses);
     const from = if (addresses.len == 0) fallback else addresses;
-    if (from.len == 0) return out.print("{s:<3}    {s} {d:>6}  {s}", .{ label, m.mime, m.raw.len, m.filename });
+    if (from.len == 0) return out.print("{s:<3}    {s} {d:>6}  {s}", .{ label, m.mime, m.raw.len - m.unixheader.len, m.filename });
     const date = if (m.unixheader.len == 0) m.field("date") else std.mem.trim(u8, words.rest(), " \t\r\n");
-    try out.print("{s:<3} {c} {c} {d:>6}  {s} {s} {s}", .{ label, if (m.parts.items.len > 0) @as(u8, 'H') else ' ', if (stored) @as(u8, 's') else ' ', m.raw.len, date, from, m.field("subject") });
+    try out.print("{s:<3} {c} {c} {d:>6}  {s} {s} {s}", .{ label, if (m.parts.items.len > 0) @as(u8, 'H') else ' ', if (stored) @as(u8, 's') else ' ', m.raw.len - m.unixheader.len, date, from, m.field("subject") });
 }
 fn displayable(m: *const Message) bool {
     return std.mem.startsWith(u8, m.mime, "text/") or eq(m.mime, "text") or eq(m.mime, "message/delivery-status");
@@ -486,13 +486,35 @@ const Reader = struct {
         try part.display(r.a, &loc.items[loc.id - 1], r.out, finish_line);
     }
 
+    fn browse(r: *Reader, start: Location) !void {
+        // bcmd starts a fresh ten-header window at each selected message.
+        var loc = start;
+        loc.id = @max(1, loc.id);
+        const last = @min(loc.items.len, loc.id +| 9);
+        while (loc.id <= last) : (loc.id += 1) {
+            const m = &loc.items[loc.id - 1];
+            try summary(r.a, r.out, try loc.label(r.a), m, r.stored.contains(m));
+            try r.out.writeByte('\n');
+            r.cur = loc;
+        }
+    }
+
+    // The C dispatcher calls the command on &top for address zero and
+    // empty global selections. Header commands leave the current dot alone.
+    fn atTop(r: *Reader, op: u8) !void {
+        const top = Location{ .items = r.messages, .natural = r.cur.natural };
+        switch (op) {
+            '=' => try r.out.writeAll("0\n"),
+            'h', 'H' => {},
+            'b' => try r.browse(top),
+            'p', 'P', '"' => r.cur = top,
+            'w', 's' => return error.Address,
+            else => return error.IllegalCommand,
+        }
+    }
+
     fn command(r: *Reader, input: Str) !bool {
         var s = std.mem.trim(u8, input, " \t\r");
-        if (eq(s, "x") or eq(s, "q")) return false;
-        if (eq(s, "help")) {
-            try r.out.writeAll("/re/     search forward in summaries\n?re?     search backward in summaries\n%re%     search raw messages\ng/re/    run a command on each match\nb        print the next 10 headers\nh        print elided message summary (,h for all)\nH        print message's MIME structure\np        print the processed message\nP        print the raw message\ns [file] append message to mailbox (default stored)\nw [file] write decoded body (default attachment filename)\n=        print current message number\nq        exit\n");
-            return true;
-        }
         const global = s.len != 0 and s[0] == 'g';
         var search: ?Search = null;
         defer if (search) |*re| re.re.deinit();
@@ -518,18 +540,20 @@ const Reader = struct {
             if (to < from) return error.NullRange;
         }
         s = std.mem.trimStart(u8, s, " \t");
-        if (s.len > 1 and !std.ascii.isWhitespace(s[1])) return error.IllegalCommand;
-        const op = if (s.len == 0) 'p' else s[0];
-        if (op == 'b') {
-            from = @max(1, from);
-            to = @min(last, from +| 9);
-        }
-        if (op == '=' and from == 0 and to == 0) {
-            try r.out.writeAll("0\n");
+        const cmd = if (s.len == 0) "p" else s[0 .. std.mem.findAny(u8, s, " \t\r") orelse s.len];
+        if (cmd.len != 1 and !eq(cmd, "help")) return error.IllegalCommand;
+        const op = cmd[0];
+        if (s.len > cmd.len and std.mem.findScalar(u8, "bhHpP\"qx", op) != null) {
+            try r.out.print("!{s} doesn't take an argument\n", .{cmd});
             return true;
         }
-        if (global and last == 0) {
-            if (op == '=') try r.out.writeAll("0\n");
+        if (op == 'x' or op == 'q') return false;
+        if (eq(cmd, "help")) {
+            try r.out.writeAll("/re/     search forward in summaries\n?re?     search backward in summaries\n%re%     search raw messages\ng/re/    run a command on each match\nb        print the next 10 headers\nh        print elided message summary (,h for all)\nH        print message's MIME structure\np        print the processed message\nP        print the raw message\ns [file] append message to mailbox (default stored)\nw [file] write decoded body (default attachment filename)\n=        print current message number\nq        exit\n");
+            return true;
+        }
+        if ((from == 0 and to == 0) or (global and last == 0)) {
+            try r.atTop(op);
             return true;
         }
         if (from == 0 or to < from or to > last) return error.Address;
@@ -543,7 +567,8 @@ const Reader = struct {
             switch (op) {
                 '=' => try r.out.print("{d}\n", .{loc.visible(id, loc.depth)}),
                 'H' => try header(r.a, m, label, r.out),
-                'h', 'b' => {
+                'b' => try r.browse(loc),
+                'h' => {
                     try summary(r.a, r.out, label, m, r.stored.contains(m));
                     try r.out.writeByte('\n');
                 },
@@ -566,9 +591,9 @@ const Reader = struct {
                 '"' => try quoted(r.a, r.out, m),
                 else => return error.IllegalCommand,
             }
-            if (op != 'H' and op != 'h' and op != '=') r.cur = loc;
+            if (op != 'H' and op != 'h' and op != '=' and op != 'b') r.cur = loc;
         }
-        if (!any and op == '=') try r.out.writeAll("0\n");
+        if (!any) try r.atTop(op);
         return true;
     }
     fn interact(r: *Reader, gpa: Alloc, in: *Io.Reader) !void {
@@ -734,6 +759,43 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
     var stdin = Io.File.stdin().readerStreaming(io, &buf);
     try reader.interact(gpa, &stdin.interface);
     return 0;
+}
+
+test "nedmail browsing starts ten headers at each range or global match" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var raw = Io.Writer.Allocating.init(a);
+    for (0..12) |_| try raw.writer.writeAll("From \nSubject: type text/plain\n\nbody1\n");
+    const messages = try mailbox.mbox(a, raw.written());
+    var out = Io.Writer.Allocating.init(a);
+    var reader = Reader{ .io = t.io, .messages = messages, .cur = .{ .items = messages }, .out = &out.writer, .a = a };
+    try t.expect(try reader.command("1,2b"));
+    try t.expectEqual(11, reader.cur.id);
+    try t.expectEqual(20, std.mem.count(u8, out.written(), "\n"));
+    try t.expect(std.mem.startsWith(u8, out.written(), "1      text/plain     32  \n"));
+    out.clearRetainingCapacity();
+    try t.expect(try reader.command("g/^11 /b"));
+    try t.expectEqual(12, reader.cur.id);
+    try t.expectEqualStrings("11     text/plain     32  \n12     text/plain     32  \n", out.written());
+    out.clearRetainingCapacity();
+    try t.expect(try reader.command("g/missing/b"));
+    try t.expectEqual(10, reader.cur.id);
+    try t.expectEqual(10, std.mem.count(u8, out.written(), "\n"));
+}
+
+test "nedmail zero address and unexpected arguments preserve the C prompt sequence" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const messages = try mailbox.mbox(a, "Subject: letter\n\nbody\n");
+    var out = Io.Writer.Allocating.init(a);
+    var reader = Reader{ .io = t.io, .messages = messages, .cur = .{ .items = messages, .id = 1 }, .out = &out.writer, .a = a };
+    var input = Io.Reader.fixed("0h\n=\n0p\n=\nH\n1h bad\nb 2\nq extra\n= ignored\n1q\n");
+    try reader.interact(t.allocator, &input);
+    try t.expectEqualStrings("1: 1: 1\n1: : 0\n: : !h doesn't take an argument\n: !b doesn't take an argument\n: !q doesn't take an argument\n: 0\n: ", out.written());
 }
 
 test "nedmail addresses traverse MIME sibling lists without crossing parents" {
