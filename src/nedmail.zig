@@ -200,18 +200,86 @@ const Part = struct {
             }
             return out.print("\n!--- cannot display messages of type {s}\n", .{m.mime});
         }
-        try summary(a, out, part.id, m);
+        try summary(a, out, part.id, m, false);
         try out.writeByte('\n');
     }
 };
 
-fn append(io: Io, path: Str, data: Str) !void {
-    const file = try Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
-    defer file.close(io);
-    try io.vtable.fileSeekTo(io.userdata, file, try file.length(io));
-    try file.writeStreamingAll(io, data);
+fn attachmentName(m: *const Message) !Str {
+    const name = if (std.mem.findLastAny(u8, m.filename, "/\\")) |slash| m.filename[slash + 1 ..] else m.filename;
+    if (!@import("post9p.zig").validName(name) or std.mem.findAny(u8, name, ":\r\n") != null)
+        return error.MissingFilename;
+    return name;
 }
-fn summary(a: Alloc, out: *Io.Writer, label: Str, m: *const Message) !void {
+
+const Save = struct {
+    permanent: Alloc,
+    source: Str,
+    service: ?Str,
+    env: *const Env,
+
+    fn remoteMailbox(s: Save, io: Io, a: Alloc, target: Str, id: usize) !void {
+        if (!@import("post9p.zig").validName(target) or std.mem.findAny(u8, target, "' \t\r\n") != null)
+            return error.InvalidFilename;
+        var session: client.Session = undefined;
+        const ctl = try session.nsopen(io, a, s.env, s.service.?, null, "mbox/ctl", 1);
+        defer session.close(io);
+        defer ctl.close();
+        const request = try std.fmt.allocPrint(a, "save {s} {d}", .{ target, id });
+        if (request.len > session.client.unit) return error.CommandTooLong;
+        try session.client.write(0, request);
+    }
+
+    fn store(s: Save, io: Io, a: Alloc, out: *Io.Writer, m: *const Message, root: *const Message, mbox: bool, arg: Str) !void {
+        const cwd = Io.Dir.cwd();
+        const name = if (arg.len != 0) arg else if (mbox) "stored" else try attachmentName(m);
+        const explicit = std.fs.path.isAbsolute(name) or std.mem.startsWith(u8, name, "./") or std.mem.startsWith(u8, name, "../");
+        if (mbox and !explicit) {
+            if (root != m) return error.InvalidMessage;
+            if (s.service != null) return s.remoteMailbox(io, a, name, m.remote_id orelse return error.InvalidMessage);
+            return @import("mailfs.zig").saveMessage(io, a, s.source, name, m);
+        }
+        var path = if (explicit) name else try std.fs.path.join(a, &.{ std.fs.path.dirname(s.source) orelse ".", name });
+        var inferred = arg.len == 0 and !mbox;
+        var existing: ?Io.File.Stat = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (existing != null and existing.?.kind == .directory and !inferred) {
+            path = try std.fs.path.join(a, &.{ path, try attachmentName(m) });
+            inferred = true;
+            existing = null;
+        }
+        if (existing) |stat| {
+            if (inferred or stat.kind != .file or stat.nlink != 1) return error.PathAlreadyExists;
+        }
+        const perms: Io.File.Permissions = if (existing) |stat| stat.permissions else if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600);
+        if (mbox) {
+            const dest = if (existing == null)
+                try cwd.createFile(io, path, .{ .exclusive = true, .permissions = perms })
+            else
+                try cwd.openFile(io, path, .{ .mode = .write_only, .follow_symlinks = false, .lock = .exclusive, .lock_nonblocking = true });
+            defer dest.close(io);
+            try io.vtable.fileSeekTo(io.userdata, dest, try dest.length(io));
+            // appendtofile takes the envelope from the enclosing letter,
+            // even when the selected part has no unixheader of its own.
+            var raw = Io.Reader.fixed(m.raw[m.unixheader.len..]);
+            var writer = dest.writerStreaming(io, &.{});
+            try writer.interface.writeAll(root.unixheader);
+            _ = try @import("upasdeliver.zig").append(&raw, &writer.interface, try a.alloc(u8, 64 * 1024));
+        } else {
+            // w replaces an explicitly chosen file. A MIME-supplied name
+            // may only create a new file and never follows a symlink.
+            var dest = try cwd.createFileAtomic(io, path, .{ .replace = existing != null, .permissions = perms });
+            defer dest.deinit(io);
+            try dest.file.writeStreamingAll(io, m.body);
+            if (existing != null) try dest.replace(io) else try dest.link(io);
+        }
+        try out.print("!saved in {s}\n", .{path});
+    }
+};
+
+fn summary(a: Alloc, out: *Io.Writer, label: Str, m: *const Message, stored: bool) !void {
     var words = std.mem.tokenizeAny(u8, m.unixheader, " \t\n\r");
     _ = words.next();
     const fallback = words.next() orelse "";
@@ -220,7 +288,7 @@ fn summary(a: Alloc, out: *Io.Writer, label: Str, m: *const Message) !void {
     const from = if (addresses.len == 0) fallback else addresses;
     if (from.len == 0) return out.print("{s:<3}    {s} {d:>6}  {s}", .{ label, m.mime, m.raw.len, m.filename });
     const date = if (m.unixheader.len == 0) m.field("date") else std.mem.trim(u8, words.rest(), " \t\r\n");
-    try out.print("{s:<3} {c}   {d:>6}  {s} {s} {s}", .{ label, if (m.parts.items.len > 0) @as(u8, 'H') else ' ', m.raw.len, date, from, m.field("subject") });
+    try out.print("{s:<3} {c} {c} {d:>6}  {s} {s} {s}", .{ label, if (m.parts.items.len > 0) @as(u8, 'H') else ' ', if (stored) @as(u8, 's') else ' ', m.raw.len, date, from, m.field("subject") });
 }
 fn displayable(m: *const Message) bool {
     return std.mem.startsWith(u8, m.mime, "text/") or eq(m.mime, "text") or eq(m.mime, "message/delivery-status");
@@ -294,6 +362,8 @@ const Reader = struct {
     messages: []const Message,
     reverse: bool = false,
     viewer: ?*Viewer = null,
+    save: ?Save = null,
+    stored: std.AutoHashMapUnmanaged(*const Message, void) = .empty,
     cur: Location,
     last_pattern: [255]u8 = undefined,
     pattern_len: usize = 0,
@@ -308,7 +378,7 @@ const Reader = struct {
             defer line.deinit();
             const label = try loc.label(r.a);
             defer r.a.free(label);
-            try summary(r.a, &line.writer, label, m);
+            try summary(r.a, &line.writer, label, m, r.stored.contains(m));
             return try search.re.find(line.written(), 0) != null;
         }
     };
@@ -397,7 +467,7 @@ const Reader = struct {
         var s = std.mem.trim(u8, input, " \t\r");
         if (eq(s, "x") or eq(s, "q")) return false;
         if (eq(s, "help")) {
-            try r.out.writeAll("/re/     search forward in summaries\n?re?     search backward in summaries\n%re%     search raw messages\ng/re/    run a command on each match\nb        print the next 10 headers\nh        print elided message summary (,h for all)\nH        print message's MIME structure\np        print the processed message\nP        print the raw message\ns file   append raw message to file\nw file   store message contents as file\n=        print current message number\nq        exit\n");
+            try r.out.writeAll("/re/     search forward in summaries\n?re?     search backward in summaries\n%re%     search raw messages\ng/re/    run a command on each match\nb        print the next 10 headers\nh        print elided message summary (,h for all)\nH        print message's MIME structure\np        print the processed message\nP        print the raw message\ns [file] append message to mailbox (default stored)\nw [file] write decoded body (default attachment filename)\n=        print current message number\nq        exit\n");
             return true;
         }
         const global = s.len != 0 and s[0] == 'g';
@@ -451,15 +521,24 @@ const Reader = struct {
                 '=' => try r.out.print("{d}\n", .{id}),
                 'H' => try header(r.a, m, label, r.out),
                 'h', 'b' => {
-                    try summary(r.a, r.out, label, m);
+                    try summary(r.a, r.out, label, m, r.stored.contains(m));
                     try r.out.writeByte('\n');
                 },
                 'p' => try r.print(&loc, label),
                 'P' => try r.out.writeAll(m.raw),
                 's', 'w' => {
                     const path = std.mem.trimStart(u8, s[1..], " \t");
-                    if (path.len == 0) return error.MissingFilename;
-                    try append(r.io, path, if (op == 's') m.raw else m.body);
+                    const root = if (loc.depth == 0) m else &r.messages[loc.parents[0] - 1];
+                    const save = r.save orelse return error.MissingFilename;
+                    save.store(r.io, r.a, r.out, m, root, op == 's', path) catch |err| {
+                        if (err == error.Canceled or err == error.OutOfMemory or err == error.WriteFailed) return err;
+                        if (err == error.MissingFilename)
+                            std.debug.print("!usage: {c} filename\n", .{op})
+                        else
+                            std.debug.print("!can't open {s}: {s}\n", .{ if (path.len != 0) path else m.filename, @import("metadata.zig").errorText(err) });
+                        continue;
+                    };
+                    try r.stored.put(save.permanent, m, {});
                 },
                 '"' => try quoted(r.a, r.out, m),
                 else => return error.IllegalCommand,
@@ -534,6 +613,12 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, user: Str, args: []const [:0]con
     var viewer = Viewer{ .io = io, .env = env };
     defer viewer.close();
     var reader = Reader{ .io = io, .a = a, .out = out, .viewer = &viewer, .reverse = reverse, .messages = messages, .cur = .{ .items = messages } };
+    reader.save = .{
+        .permanent = a,
+        .source = path orelse try std.fs.path.join(a, &.{ env.get("HOME") orelse ".", "mail", "mbox" }),
+        .service = if (path == null) service else null,
+        .env = env,
+    };
     if (single) {
         if (messages.len == 0) {
             try out.writeAll("no message\n");
