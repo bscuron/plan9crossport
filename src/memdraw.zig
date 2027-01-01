@@ -636,8 +636,29 @@ fn alphaChannel(chan: u32) bool {
 fn hasPadding(chan: u32) bool {
     return hasChannel(chan, 6);
 }
-/// A simultaneous draw must sample the old pixels even when a mask, source
-/// and destination use the same storage.
+fn clipInput(r: *R, im: Image, offset: P) bool {
+    if (r.min.x >= r.max.x or r.min.y >= r.max.y) return false;
+    // Clip in input coordinates. The difference between two valid
+    // origins can exceed i32 even for a small transfer.
+    const p = wrappedAdd(r.min, offset);
+    var mapped = draw.Rpt(p, draw.Pt(p.x +| draw.Dx(r.*), p.y +| draw.Dy(r.*)));
+    if (!im.repl and !draw.rectclip(&mapped, im.r)) return false;
+    if (!draw.rectclip(&mapped, im.clipr) or mapped.min.x >= mapped.max.x or mapped.min.y >= mapped.max.y) return false;
+    r.* = draw.Rpt(wrappedSub(mapped.min, offset), wrappedSub(mapped.max, offset));
+    return true;
+}
+
+fn byteChannels(chan: u32) bool {
+    var desc = chan;
+    while (desc != 0) : (desc >>= 8) if (desc & 15 != 8) return false;
+    return true;
+}
+
+fn fullMask(im: Image) bool {
+    if (!im.repl or draw.Dx(im.r) != 1 or draw.Dy(im.r) != 1) return false;
+    return im.pixel(im.r.min) == @as(u32, 0xffffffff) >> @as(u5, @intCast(32 - im.depth));
+}
+
 pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, requested: Op) !void {
     // memoptdraw copies through the mask regardless of the requested
     // operator for three bit-aligned, non-replicated GREY1 images.
@@ -650,11 +671,24 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
     if ((op == .D and !hasPadding(dst.chan)) or !draw.rectclip(&r, dst.clipr) or !draw.rectclip(&r, dst.r)) return;
     var src = source;
     var stencil = mask;
-    const alias = src.data.ptr == dst.data.ptr or (stencil != null and stencil.?.data.ptr == dst.data.ptr);
+    const source_alias = source.data.ptr == dst.data.ptr;
+    const mask_alias = mask != null and mask.?.data.ptr == dst.data.ptr;
+    const alias = source_alias or mask_alias;
     const saved = if (alias) try dst.a.dupe(u8, dst.data) else null;
     defer if (saved) |bytes| dst.a.free(bytes);
+    var reverse = false;
     if (saved) |bytes| {
-        if (src.data.ptr == dst.data.ptr) src.data = bytes;
+        if (source_alias) src.data = bytes;
+        // A wrapped input or aliased mask can observe completed rows.
+        // C chooses traversal order by comparing the first byte addresses
+        // after clipping and wrapping the source origin.
+        if (source_alias and (src.repl or mask_alias)) {
+            const offset = wrappedSub(sp, rect.min);
+            if (!clipInput(&r, src, offset)) return;
+            if (mask) |m| if (!clipInput(&r, m, wrappedSub(mp, rect.min))) return;
+            const first = samplePoint(src, wrappedAdd(r.min, offset)) orelse return;
+            reverse = dst.bit(r.min) / 8 > src.bit(first) / 8;
+        }
         if (stencil) |*m| if (m.data.ptr == dst.data.ptr) {
             m.data = bytes;
         };
@@ -664,28 +698,45 @@ pub fn memimagedraw(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp:
     const same_format = src.chan == dst.chan and src.depth >= 8 and !src.repl and !alphaChannel(src.chan);
     const boolean_copy = op == .SoverD and !alphaChannel(src.chan) and dst.depth >= 8 and
         (stencil == null or stencil.?.chan == draw.GREY1);
-    const raw_copy = same_format and (boolean_copy or (op == .S and stencil == null));
+    const full_mask = stencil == null or fullMask(stencil.?);
+    const raw_copy = same_format and (boolean_copy or (full_mask and (op == .S or op == .SoverD)));
+    // Unlike an opaque memmove, boolcopy reads left to right from
+    // live storage even when its source overlaps the output.
+    const live_copy = source_alias and boolean_copy and !full_mask;
     const convert_grey = hasChannel(dst.chan, 3) and !hasChannel(src.chan, 3);
     const use_alpha = if (stencil) |m| alphaChannel(m.chan) else false;
-    var y = r.min.y;
-    while (y < r.max.y) : (y += 1) {
-        var x = r.min.x;
-        while (x < r.max.x) : (x += 1) {
+    // GREY1 aligned copies read the mask in byte traversal order.
+    // readbyte also uses a finite alpha mask directly when the source
+    // does not share the destination storage.
+    const live_mask = mask_alias and (aligned or (!source_alias and !mask.?.repl and use_alpha and byteChannels(mask.?.chan)));
+    var iy = r.min.y;
+    while (iy < r.max.y) : (iy += 1) {
+        const y = if (reverse) r.max.y - 1 - (iy - r.min.y) else iy;
+        var ix = r.min.x;
+        while (ix < r.max.x) : (ix += 1) {
+            const x = if (aligned and reverse) r.max.x - 1 - (ix - r.min.x) else ix;
             const p = draw.Pt(x, y);
             const delta = draw.subpt(p, rect.min);
             const source_point = samplePoint(src, wrappedAdd(sp, delta)) orelse continue;
             const coverage: u8 = if (stencil) |m| blk: {
-                const v = m.rgba(samplePoint(m, wrappedAdd(mp, delta)) orelse continue);
+                const at = samplePoint(m, wrappedAdd(mp, delta)) orelse continue;
+                const v = if (live_mask or (mask_alias and at.y != y)) mask.?.rgba(at) else m.rgba(at);
                 break :blk @truncate(if (use_alpha) v else encode(draw.GREY8, v));
             } else 255;
             if (boolean_copy and coverage == 0) continue;
             if (raw_copy) {
-                dst.put(p, src.pixel(source_point));
+                dst.put(p, if (live_copy and source_point.y == y) source.pixel(source_point) else src.pixel(source_point));
                 continue;
             }
+            // C buffers the current row before composing. Keep the
+            // snapshot for same-row reads and observe earlier writes
+            // when a replicated source wraps onto another row.
+            const s = if (source_alias and src.repl and source_point.y != y)
+                source.rgba(source_point)
+            else
+                src.rgba(source_point);
             // readbyte converts color to grey before multiplying by
             // coverage. Converting after the blend changes rounding.
-            const s = src.rgba(source_point);
             const input = if (convert_grey) (encode(draw.GREY8, s) * 0x01010100) | (s & 255) else s;
             const color = composite(input, dst.rgba(p), coverage, op);
             dst.put(p, encode(dst.chan, color));
@@ -697,7 +748,7 @@ test "all twelve compositing operations match libmemdraw at partial coverage" {
     const expected = [_]u32{ 0x00000000, 0x0a283a58, 0x19100825, 0x2438427c, 0x040f1620, 0x0e375078, 0x1d1e1d45, 0x2747589d, 0x170e0721, 0x21364178, 0x301d0e45, 0x3a45499d };
     for (expected, 0..) |color, i| try std.testing.expectEqual(color, composite(0x5a371b82, 0x0e375078, 136, @fromBackingInt(@intCast(i))));
 }
-test "clipped self-copy uses simultaneous input and repeated masks" {
+test "clipped self-copy uses repeated masks" {
     var im = try Image.init(std.testing.allocator, draw.Rect(0, 0, 6, 1), draw.GREY8);
     defer im.deinit();
     @memcpy(im.data, "abcdef");
@@ -1636,4 +1687,85 @@ test "legacy compressed blocks invert only literals and start with empty history
         try std.testing.expectEqual(chan, im.chan);
         try std.testing.expectEqualStrings("\xbe\xbe\xbe\xbe\xbe\xbe\xbe\xbe\x00\x00\x00\x00", im.data);
     }
+}
+
+test "opaque scrolls use the snapshot and boolean copies read live pixels" {
+    const t = std.testing;
+    var im = try Image.init(t.allocator, draw.Rect(0, 0, 6, 3), draw.GREY8);
+    defer im.deinit();
+    @memcpy(im.data, "abcdef012345uvwxyz");
+    try memimagedraw(im, draw.Rect(1, 1, 8, 4), im, draw.ZP, null, draw.ZP, .SoverD);
+    try t.expectEqualStrings("abcdef0abcdeu01234", im.data);
+    try memimagedraw(im, im.r, im, draw.Pt(1, 1), null, draw.ZP, .S);
+    try t.expectEqualStrings("abcdef01234eu01234", im.data);
+
+    // C's boolcopy8 reads and writes left to right. A repeated 1x1
+    // opaque mask instead selects the unmasked memmove path.
+    var mask = try Image.init(t.allocator, draw.Rect(0, 0, 6, 1), draw.GREY1);
+    defer mask.deinit();
+    mask.fill(0xffffffff);
+    try memimagedraw(im, draw.Rect(1, 0, 6, 1), im, draw.ZP, mask, draw.ZP, .SoverD);
+    try t.expectEqualStrings("aaaaaa", im.data[0..6]);
+    mask.r.max.x = 1;
+    mask.repl = true;
+    try memimagedraw(im, draw.Rect(1, 1, 6, 2), im, draw.Pt(0, 1), mask, draw.ZP, .SoverD);
+    try t.expectEqualStrings("001234", im.data[6..12]);
+
+    // An explicit opaque mask also preserves the ignored X byte for S.
+    var color = try Image.init(t.allocator, draw.Rect(0, 0, 3, 1), draw.XRGB32);
+    defer color.deinit();
+    color.put(draw.ZP, 0x71123456);
+    color.put(draw.Pt(1, 0), 0x92567890);
+    try memimagedraw(color, draw.Rect(1, 0, 3, 1), color, draw.ZP, mask, draw.ZP, .S);
+    try t.expectEqual(@as(u32, 0x71123456), color.pixel(draw.Pt(1, 0)));
+    try t.expectEqual(@as(u32, 0x92567890), color.pixel(draw.Pt(2, 0)));
+}
+
+test "wrapped source and aliased mask scan order matches libmemdraw" {
+    const area = draw.Rect(-8, -3, 8, 9);
+    const big = draw.Rect(-100, -100, 100, 100);
+    const a = std.testing.allocator;
+    var grey = try Image.init(a, draw.Rect(0, 0, 5, 3), draw.GREY8);
+    defer grey.deinit();
+    grey.repl = true;
+    grey.clipr = big;
+    for (grey.data, 0..) |*b, i| b.* = @truncate(i * 93 + 168);
+    // C output CRCs for a wrapped self-copy, grey coverage, and a
+    // finite self-copy with destination pixels serving as a mask.
+    const cases = [_]struct { u32, u32, u32, u32 }{
+        .{ draw.GREY1, 0x6d46842e, 0x0bbc0161, 0xd2f1638c },
+        .{ draw.GREY4, 0xa1ba7ece, 0x4b7f1b92, 0x75cf5727 },
+        .{ draw.GREY8, 0x1df07c93, 0x3340d267, 0x10752d0b },
+        .{ draw.RGB16, 0xd4b6b7a3, 0xea02f7ac, 0xb8d659c8 },
+        .{ draw.RGB24, 0x9b6fd543, 0x1353343a, 0xfb6cfec0 },
+        .{ draw.XRGB32, 0x9502fb65, 0x14959c0c, 0x342444c6 },
+    };
+    for (cases) |case| {
+        const chan, const wrapped, const masked, const shared = case;
+        var im = try Image.init(a, area, chan);
+        defer im.deinit();
+        for ([_]u32{ wrapped, masked, shared }, 0..) |crc, j| {
+            for (im.data, 0..) |*b, i| b.* = @truncate(i * 51 + 137 + i / 17);
+            im.repl = j < 2;
+            im.clipr = if (im.repl) big else area;
+            switch (j) {
+                0 => try memimagedraw(im, area, im, draw.Pt(-12, -5), null, draw.ZP, .SoverD),
+                1 => try memimagedraw(im, area, im, draw.Pt(-11, 2), grey, draw.Pt(1, -2), .SoverD),
+                else => try memimagedraw(im, area, im, draw.Pt(-6, -4), im, draw.Pt(-5, -5), .SoverD),
+            }
+            try std.testing.expectEqual(crc, std.hash.Crc32.hash(im.data));
+        }
+    }
+    var bits = try Image.init(a, draw.Rect(-8, -3, 24, 9), draw.GREY1);
+    defer bits.deinit();
+    for (bits.data, 0..) |*b, i| b.* = @truncate(i * 51 + 137 + i / 17);
+    try memimagedraw(bits, bits.r, bits, draw.Pt(-16, -3), bits, draw.Pt(0, -3), .S);
+    try std.testing.expectEqual(@as(u32, 0x9a110bc9), std.hash.Crc32.hash(bits.data));
+
+    for (grey.data, 0..) |*b, i| b.* = @truncate(i * 93 + 201);
+    var alpha = try Image.init(a, area, draw.RGBA32);
+    defer alpha.deinit();
+    for (alpha.data, 0..) |*b, i| b.* = if (i % 4 == 0) 200 else @intCast((i * 51 + 137 + i / 17) % 197);
+    try memimagedraw(alpha, area, grey, draw.Pt(-6, -3), alpha, draw.Pt(-10, -3), .SoverD);
+    try std.testing.expectEqual(@as(u32, 0xf0ac03de), std.hash.Crc32.hash(alpha.data));
 }
