@@ -564,17 +564,21 @@ fn controls() !void {
     }
 }
 
-fn moveTo(window: HWND, x: i32, y: i32) !void {
-    if (WindowFromPoint(.{ .x = x, .y = y }) != window) return error.UnexpectedInputTarget;
-    if (SetCursorPos(x, y) == 0) return error.CursorMove;
-    // A foreground change can briefly raise the desktop until rio's
-    // next refresh. Never click until the intended HWND is on top.
-    Sleep(100);
+fn waitForTarget(window: HWND, x: i32, y: i32) !void {
     for (0..20) |_| {
         if (WindowFromPoint(.{ .x = x, .y = y }) == window) return;
         Sleep(25);
     }
     return error.UnexpectedInputTarget;
+}
+
+fn moveTo(window: HWND, x: i32, y: i32) !void {
+    // Popup creation precedes its first show. Wait for the right HWND
+    // both before moving and after the resulting restack.
+    try waitForTarget(window, x, y);
+    if (SetCursorPos(x, y) == 0) return error.CursorMove;
+    Sleep(100);
+    try waitForTarget(window, x, y);
 }
 
 fn changedCursor(h: HWND, last: ?win.HANDLE) !win.HANDLE {
@@ -611,6 +615,15 @@ fn beginPick(manager_pid: u32, host: HWND, foreground: HWND, target: HWND, index
     if (PostMessageW(foreground, activate_helper, manager_pid, 0) == 0) return error.HelperActivation;
     try expectFocus(foreground, "foreign foreground during pick");
     try moveTo(target, 220, 350);
+}
+
+fn sweepNew(pid: u32, host: HWND, foreground: HWND, target: HWND, x: i32, y: i32) !void {
+    try beginPick(pid, host, foreground, target, 0);
+    mouse_event(8, 0, 0, 0, 0);
+    defer mouse_event(16, 0, 0, 0, 0);
+    Sleep(100);
+    if (SetCursorPos(x, y) == 0) return error.CursorMove;
+    Sleep(150);
 }
 
 // Disposable desktop only. Exercise the native mouse queue from opening
@@ -674,14 +687,20 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8) !void {
     Sleep(200);
     if (GetPropW(top[1], leaked_button) != null) return error.NewCancelReachedControl;
     if (FindWindowExW(null, null, client_class, title) != null) return error.NewNotCancelled;
-    try beginPick(manager_pid, host, top[1], buttons[0], 0);
-    {
-        mouse_event(8, 0, 0, 0, 0);
-        defer mouse_event(16, 0, 0, 0, 0);
-        Sleep(100);
-        if (SetCursorPos(920, 180) == 0) return error.CursorMove;
-        Sleep(150);
+    // manage.c gives a terminal without size hints a 100 by 50 client
+    // minimum. Sweep backwards from (220,350), including both borders.
+    for ([_][2]i32{ .{ 113, 292 }, .{ 112, 293 } }) |end| {
+        try sweepNew(manager_pid, host, top[1], buttons[0], end[0], end[1]);
+        Sleep(700);
+        if (FindWindowExW(null, null, client_class, title) != null) return error.UndersizedTerminal;
     }
+    try sweepNew(manager_pid, host, top[1], buttons[0], 112, 292);
+    const small = try waitForClient(title, null);
+    try expectFrames(manager_pid, 12);
+    try expectBox(small, .{ .left = 116, .top = 296, .right = 216, .bottom = 346 });
+    cleanup(title);
+    try expectFrames(manager_pid, 8);
+    try sweepNew(manager_pid, host, top[1], buttons[0], 920, 180);
     const terminal = try waitForClient(title, null);
     try expectFrames(manager_pid, 12);
     try expectBox(terminal, .{ .left = 224, .top = 184, .right = 916, .bottom = 346 });

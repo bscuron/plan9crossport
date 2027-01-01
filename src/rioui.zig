@@ -583,9 +583,13 @@ fn sweepMessage(host: HWND, msg: u32, p: Point) ?isize {
             const rect = state.rectangle();
             state.mode = .idle;
             cancel(host);
-            // sweepdrag rejects a client area smaller than four pixels.
-            const minimum: i32 = if (nostalgia) 10 else 12;
-            if (rect.left >= 0 and rect.top >= 0 and rect.right - rect.left >= minimum and rect.bottom - rect.top >= minimum) _ = SendMessageW(host, 0x111, state.command, pack(rect));
+            // sweepdrag checks the client area after removing both borders.
+            // New has no client hints yet, so use manage.c's terminal default.
+            const inset: i32 = if (nostalgia) 6 else 8;
+            const min_width: i32 = if (state.command == 1) 100 else 4;
+            const min_height: i32 = if (state.command == 1) 50 else 4;
+            if (rect.left >= 0 and rect.top >= 0 and rect.right - rect.left >= min_width + inset and
+                rect.bottom - rect.top >= min_height + inset) _ = SendMessageW(host, 0x111, state.command, pack(rect));
         } else outline(host);
         return 0;
     }
