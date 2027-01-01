@@ -8,9 +8,9 @@ ref = Path(os.environ.get("PLAN9", "../plan9port")).resolve() / "bin"
 nine = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute()
 
 
-def run(port, cmd, *args):
+def run(port, cmd, *args, env=None):
     prog = [nine, cmd] if port else [ref / cmd]
-    p = subprocess.run([*prog, *args], capture_output=True, timeout=10, check=True)
+    p = subprocess.run([*prog, *args], capture_output=True, timeout=10, check=True, env=env)
     return p.stdout, p.stderr
 
 
@@ -36,6 +36,24 @@ def mkhash(db, key):
 
 
 with tempfile.TemporaryDirectory() as d:
+    # ndbopen(nil) expands #9 literally. A trailing slash in PLAN9 must
+    # survive the exact comparison used to reorder the main database.
+    home = Path(d) / "ndb"
+    home.mkdir()
+    (home / "local").write_text(f"database file=extra file={d}//ndb/local\n"
+                                "sys=x ip=192.0.2.1 tag=main\n")
+    extra = home / "extra"
+    extra.write_text("sys=x ip=192.0.2.2 tag=child\n")
+    for root in (d, d + "/"):
+        env = dict(os.environ, PLAN9=root)
+        for params in (("ndbquery", "sys", "x"),
+                       ("ndbipquery", "sys", "x", "tag"),
+                       ("ndbquery", "-zf", extra, "sys", "x"),
+                       ("ndbipquery", f"-zf{extra}", "sys", "x", "tag")):
+            expected = run(False, *params, env=env)
+            actual = run(True, *params, env=env)
+            assert actual == expected, (root, params, expected, actual)
+
     db = Path(d) / "data"
     db.write_bytes(b"# comment\nsys=a sys=a n=first\r\n\n# header\n"
                    b"sys=b n=other\n sys=a n=near\n"
