@@ -251,6 +251,13 @@ test -s "$tmp/faces.png"
 "$nine" upas/filter -b user "$tmp/default" 'One=20message' "$tmp/headers" < "$tmp/msg/rawunix"
 test "$(grep -c '^From local' "$tmp/headers")" = 2
 test ! -f "$tmp/default"
+printf 'From first Mon remote from outer\n>From user Tue remote from inner\nFrom next Wed\nFrom unfinished' |
+    "$nine" upas/filter -- user "$tmp/default" '^inner!(.*)$' "$tmp/route-\\1"
+printf 'From inner!user Tue\n From next Wed\nFrom unfinished\n' | cmp - "$tmp/route-user"
+printf 'From: other\n\nBody\n' |
+    upasname=local!owner "$nine" upas/filter user "$tmp/default" '^owner$' "$tmp/owner"
+grep -q '^From owner ' "$tmp/owner"
+test ! -f "$tmp/default"
 printf '\000\001\002' >"$tmp/bytes"
 printf 'A café\n' | "$nine" upas/marshal -o "$tmp/draft" -s 'Offline' -C cc@example.invalid -t application/octet-stream -a "$tmp/bytes" recipient@example.invalid
 grep -q '^Subject: Offline$' "$tmp/draft"

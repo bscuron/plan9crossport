@@ -94,20 +94,54 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, cmd: Command, args: []const [:0]
     return 0;
 }
 
-fn destination(a: Alloc, m: *const mailbox.Message, args: []const [:0]const u8, header: bool, body: bool) !Str {
-    var fields = std.mem.tokenizeAny(u8, m.unixheader, " \t\r\n");
-    _ = fields.next();
-    const from = fields.next() orelse m.field("from");
-    const sender = if (std.mem.cutScalar(u8, from, '!')) |v| v[1] else from;
-    const text = m.raw[m.unixheader.len..];
+const regexp = @import("regexp.zig");
+const Envelope = struct {
+    sender: Str,
+    date: ?Str,
+    raw: Str,
+
+    fn parse(a: Alloc, bytes: Str, fallback: Str) !Envelope {
+        // common/mail.c FROMRE and REMFROMRE. A plain From line is
+        // recognized only before any remote hops (send/message.c).
+        const prefix = "^>?From[ \t]+((\".*\")?[^\" \t]+?(\".*\")?[^\" \t]+?)[ \t]+(.+)";
+        var remote = try regexp.compile(a, prefix ++ "[ \t]+remote[ \t]+from[ \t]+(.*)\n$", .{ .libregexp = true });
+        defer remote.deinit();
+        var local = try regexp.compile(a, prefix ++ "\n$", .{ .libregexp = true });
+        defer local.deinit();
+        var hops = Io.Writer.Allocating.init(a);
+        var sender: Str = "";
+        var date: ?Str = null;
+        var raw = bytes;
+        while (std.mem.findScalar(u8, raw, '\n')) |end| {
+            const line = raw[0 .. end + 1];
+            const match = try remote.find(line, 0) orelse if (date == null) try local.find(line, 0) orelse break else break;
+            const from = match.groups[1].?;
+            sender = line[from.start..from.end];
+            const stamp = match.groups[4].?;
+            date = line[stamp.start..stamp.end];
+            raw = raw[line.len..];
+            const system = match.groups[5] orelse break;
+            if (system.start < system.end) try hops.writer.print("{s}!", .{line[system.start..system.end]});
+        }
+        try hops.writer.writeAll(sender);
+        const full = if (hops.written().len != 0) hops.written() else fallback;
+        return .{ .sender = if (std.mem.cutScalar(u8, full, '!')) |v| v[1] else full, .date = date, .raw = raw };
+    }
+};
+
+fn destination(a: Alloc, m: *const Envelope, args: []const [:0]const u8, header: bool, body: bool) !Str {
+    // findbody looks for a blank line, even for non-RFC headers. The
+    // match may cross that boundary as long as it begins in the header.
+    const text = std.mem.sliceTo(m.raw, 0);
+    const boundary = if (std.mem.startsWith(u8, text, "\n")) 0 else if (std.mem.find(u8, text, "\n\n")) |i| i + 1 else text.len;
     var i: usize = 2;
     while (i < args.len) : (i += 2) {
-        var re = @import("regexp.zig").compile(a, args[i], .{}) catch continue;
+        var re = regexp.compile(a, args[i], .{ .libregexp = true }) catch continue;
         defer re.deinit();
-        for ([_]Str{ sender, text }, 0..) |target, j| {
+        for ([_]Str{ m.sender, text }, 0..) |target, j| {
             if (j != 0 and !header) break;
             const match = try re.find(target, 0) orelse continue;
-            if (j != 0 and !body and match.groups[0].?.start >= m.header.len) continue;
+            if (j != 0 and !body and match.groups[0].?.start >= boundary) continue;
             var path = Io.Writer.Allocating.init(a);
             try match.substitute(target, args[i + 1], &path.writer);
             return path.written();
@@ -115,38 +149,51 @@ fn destination(a: Alloc, m: *const mailbox.Message, args: []const [:0]const u8, 
     }
     return args[1];
 }
-pub fn filter(io: Io, gpa: Alloc, argv: []const [:0]const u8) !u8 {
+pub fn filter(io: Io, gpa: Alloc, env: *const Env, user: Str, argv: []const [:0]const u8) !u8 {
     var args = argv;
     var header = false;
     var body = false;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') : (args = args[1..]) {
+        if (std.mem.eql(u8, args[0], "--")) {
+            args = args[1..];
+            break;
+        }
         for (args[0][1..]) |flag| switch (flag) {
             'b' => {
                 body = true;
                 header = true;
             },
             'h' => header = true,
-            else => return error.Usage,
+            else => {},
         };
     }
-    if (args.len < 2 or args.len % 2 != 0) return error.Usage;
+    if (args.len < 2 or args.len % 2 != 0) {
+        std.debug.print("usage: filter rcvr mailfile [regexp mailfile ...]\n", .{});
+        return 1;
+    }
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     var buf: [8192]u8 = undefined;
     var r = Io.File.stdin().readerStreaming(io, &buf);
     const bytes = try r.interface.allocRemaining(a, .unlimited);
-    const message = try mailbox.Message.parse(a, bytes, 0);
+    const upasname = env.get("upasname") orelse "";
+    const message = try Envelope.parse(a, bytes, if (upasname.len > 0) upasname else user);
     const path = try destination(a, &message, args, header, body);
     var data = Io.Writer.Allocating.init(a);
-    if (message.unixheader.len > 0) try data.writer.writeAll(message.unixheader) else {
-        const from = std.mem.sliceTo(message.field("from"), ' ');
-        try data.writer.print("From {s} ", .{if (from.len > 0) from else "unknown"});
+    try data.writer.print("From {s} ", .{message.sender});
+    if (message.date) |date| {
+        try data.writer.print("{s}\n", .{date});
+    } else {
         try @import("calendar.zig").writeDate(io, null, Io.Timestamp.now(io, .real).toSeconds(), &data.writer);
     }
-    const raw = message.raw[message.unixheader.len..];
-    try data.writer.writeAll(try std.mem.replaceOwned(u8, a, raw, "\nFrom ", "\n From "));
-    if (!std.mem.endsWith(u8, raw, "\n")) try data.writer.writeByte('\n');
+    var raw = message.raw;
+    while (std.mem.findScalar(u8, raw, '\n')) |end| {
+        if (std.mem.startsWith(u8, raw, "From ")) try data.writer.writeByte(' ');
+        try data.writer.writeAll(raw[0 .. end + 1]);
+        raw = raw[end + 1 ..];
+    }
+    try data.writer.writeAll(raw);
     try data.writer.writeByte('\n');
     const f = try Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .lock = .exclusive, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
     defer f.close(io);
@@ -158,9 +205,36 @@ test "sender and header matches precede body rules in the delivery filter" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const m = try mailbox.Message.parse(a, "From host!user Fri\nSubject: news\n\nsales\n", 0);
+    const m = try Envelope.parse(a, "From host!user Fri\nSubject: news\n\nsales\n", "fallback");
     const rules = &.{ "rcvr", "default", "sales", "junk", "news", "newsletter", "^user$", "saved-&" };
     try std.testing.expectEqualStrings("saved-user", try destination(a, &m, rules, false, false));
     try std.testing.expectEqualStrings("newsletter", try destination(a, &m, rules, true, false));
     try std.testing.expectEqualStrings("junk", try destination(a, &m, rules, true, true));
+}
+
+test "filter strips one local hop, keeps the last remote sender and leaves a following local From in the message" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = try Envelope.parse(a, "From first Mon remote from outer\n>From user Tue remote from inner\nFrom next Wed\nBody\n", "fallback");
+    try std.testing.expectEqualStrings("inner!user", m.sender);
+    try std.testing.expectEqualStrings("Tue", m.date.?);
+    try std.testing.expectEqualStrings("From next Wed\nBody\n", m.raw);
+    const quoted = try Envelope.parse(a, ">From \"John Doe\" Fri\n", "fallback");
+    try std.testing.expectEqualStrings("\"John Doe\"", quoted.sender);
+    try std.testing.expectEqualStrings("Fri", quoted.date.?);
+}
+
+test "filter uses the login sender for bare messages and ends header matching at the first blank line" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = try Envelope.parse(a, "From: other\nplain text\n\nsales\n", "host!owner");
+    try std.testing.expectEqualStrings("owner", m.sender);
+    try std.testing.expect(m.date == null);
+    const rules = &.{ "rcvr", "default", "sales", "body", "plain text", "header" };
+    try std.testing.expectEqualStrings("header", try destination(a, &m, rules, true, false));
+    try std.testing.expectEqualStrings("body", try destination(a, &m, rules, true, true));
+    const empty = try Envelope.parse(a, "\nplain text\n", "login");
+    try std.testing.expectEqualStrings("default", try destination(a, &empty, rules, true, false));
 }
