@@ -1054,24 +1054,21 @@ const Formatter = struct {
         f.line.clearRetainingCapacity();
         if (f.diversion != null) try f.diversionTrap();
     }
-    fn hyphenate(f: *Formatter, room: i64) !usize {
+    fn explicitBreak(g: Glyph, index: usize) bool {
+        return g.optional or (index > 0 and (eq(g.code, "-") or eq(g.code, "em")));
+    }
+
+    fn hyphenate(f: *Formatter, points: *[498]bool) !void {
         const glyphs = f.word.items;
-        if (f.no_break) return 0;
-        var explicit = false;
-        var chosen: usize = 0;
-        var extent: i64 = 0;
-        for (glyphs, 1..) |g, i| {
-            extent += g.width + g.gap;
-            if (!g.optional and !(i > 1 and (eq(g.code, "-") or eq(g.code, "em")))) continue;
-            explicit = true;
-            if (i < glyphs.len and extent + try f.d.width(g.style, "hy", true) <= room) chosen = i;
-        }
-        if (explicit) return chosen;
-        if (f.hy == 0 or glyphs.len < 5 or glyphs.len > 498) return 0;
+        if (f.hy == 0 or glyphs.len < 5 or glyphs.len > 498) return;
         if (f.hy & 2 != 0) {
-            const until = if (f.nextTrap()) |t| t.absolute(f.d.page_len) else f.d.page_len;
-            if (until - f.d.y <= f.spacing) return 0;
-            if (f.manual_pages and f.manual_left == 1) return 0;
+            if (f.diversion) |div| {
+                if (div.distance()) |n| if (n <= f.spacing) return;
+            } else {
+                const until = if (f.nextTrap()) |t| t.absolute(f.d.page_len) else f.d.page_len;
+                if (until - f.d.y <= f.spacing) return;
+            }
+            if (f.manual_pages and f.manual_left == 1) return;
         }
         var letters: [498]u8 = undefined;
         var start: usize = 0;
@@ -1081,23 +1078,17 @@ const Formatter = struct {
                 if (end == 0) start = i + 1;
                 continue;
             }
-            if (end != 0 and end != i) return 0;
+            if (end != 0 and end != i) return;
             letters[i] = std.ascii.toLower(g.code[0]);
             end = i + 1;
         }
-        if (end < start + 5) return 0;
-        var points: [498]bool = @splat(false);
+        if (end < start + 5) return;
         try f.patterns.breaks(f.d.a, letters[start..end], points[start..end]);
-        var width: i64 = 0;
-        var split: usize = 0;
-        for (glyphs, 1..) |g, i| {
-            width += g.width + g.gap;
-            if (i >= end - 1 or width >= room) break;
-            if (!points[i] or i < start + 2 or (i == start + 2 and f.hy & 8 != 0) or (i == end - 2 and f.hy & 4 != 0)) continue;
-            const hy = try f.d.width(g.style, "hy", true);
-            if (width + hy <= room) split = i;
-        }
-        return split;
+        points[start] = false;
+        points[start + 1] = false;
+        points[end - 1] = false;
+        if (f.hy & 8 != 0) points[start + 2] = false;
+        if (f.hy & 4 != 0) points[end - 2] = false;
     }
 
     fn putWord(f: *Formatter, word: []Glyph) !void {
@@ -1120,31 +1111,68 @@ const Formatter = struct {
 
     fn appendWord(f: *Formatter) !void {
         if (f.word.items.len == 0) return;
+        const word = f.word.items;
+        var start: usize = 0;
         if (f.fill and f.center == 0) {
             var width: i64 = 0;
-            for (f.word.items) |g| width += g.width + g.gap;
-            const length = if (f.line.items.len == 0) f.length else f.line_length;
-            const left = length - (f.temp orelse f.indent) - f.position;
-            if (width + f.pending > left) {
-                const space = try f.d.width(f.style, " ", false);
-                const cut = if (left > 3 * space or f.position == 0) try f.hyphenate(left - f.pending) else 0;
-                if (cut != 0) {
-                    const word = f.word.items;
-                    const style = word[cut - 1].style;
-                    const hy = try f.d.width(style, "hy", true);
-                    try f.putWord(word[0..cut]);
-                    if (!eq(word[cut - 1].code, "-") and !eq(word[cut - 1].code, "em")) {
-                        try f.line.append(f.d.a, .{ .style = style, .code = "hy", .width = hy, .special = true });
+            var explicit = false;
+            for (word, 0..) |g, i| {
+                width += g.width + g.gap;
+                explicit = explicit or explicitBreak(g, i);
+            }
+            // movword keeps the original word's hyphen points as it
+            // advances. Recomputing them on a suffix loses .hw entries
+            // and changes the first and last syllable restrictions.
+            var points: [498]bool = undefined;
+            var computed = false;
+            while (true) {
+                const empty = f.line.items.len == 0;
+                const length = if (empty) f.length else f.line_length;
+                const left = length - (f.temp orelse f.indent) - f.position;
+                if (width + f.pending <= left) break;
+                var cut = start;
+                var used: i64 = 0;
+                if (!f.no_break and (explicit or computed or empty or left > 3 * try f.d.width(f.style, " ", false))) {
+                    if (!explicit and !computed) {
+                        points = @splat(false);
+                        try f.hyphenate(&points);
+                        computed = true;
+                    }
+                    var extent: i64 = 0;
+                    for (word[start .. word.len - 1], start..) |g, i| {
+                        extent += g.width + g.gap;
+                        const allowed = if (explicit) explicitBreak(g, i) else i + 1 < points.len and points[i + 1];
+                        if (!allowed) continue;
+                        // On an empty line the first available break is
+                        // used even if that syllable exceeds the measure.
+                        const fits = extent + try f.d.width(g.style, "hy", true) <= left - f.pending;
+                        if (fits or (empty and cut == start)) {
+                            cut = i + 1;
+                            used = extent;
+                        }
+                        if (!fits) break;
+                    }
+                }
+                if (cut > start) {
+                    const last = word[cut - 1];
+                    try f.putWord(word[start..cut]);
+                    if (!eq(last.code, "-") and !eq(last.code, "em")) {
+                        const hy = try f.d.width(last.style, "hy", true);
+                        try f.line.append(f.d.a, .{ .style = last.style, .code = "hy", .width = hy, .special = true });
                         f.position += hy;
                     }
-                    std.mem.copyForwards(Glyph, word[0 .. word.len - cut], word[cut..]);
-                    f.word.items.len -= cut;
-                }
-                if (f.line.items.len != 0) try f.flush(true);
+                    start = cut;
+                    width -= used;
+                } else if (empty) break;
+                try f.flush(true);
+                // A trap or page boundary can suppress .hy 2 on the
+                // first attempt. Retry when the whole word moved.
+                if (start == 0) computed = false;
+                if (f.d.y >= f.d.page_len) try f.pageStart(.output);
             }
         }
         f.no_break = false;
-        try f.putWord(f.word.items);
+        try f.putWord(word[start..]);
         f.word.clearRetainingCapacity();
     }
     fn add(f: *Formatter, raw: Str, special: bool) !void {
