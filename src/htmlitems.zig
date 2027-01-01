@@ -538,7 +538,7 @@ const Builder = struct {
             const raw = if (consumed) "" else entry.value;
             if (SEvent.lookup(entry.key)) |kind| {
                 const e = try b.a.create(SEvent);
-                e.* = .{ .type = kind, .script = if (raw.len == 0) null else try html.decode(b.a, raw, b.doc.chset) };
+                e.* = .{ .type = kind, .script = if (raw.len == 0) null else try html.decodeEntities(b.a, raw) };
                 tail.* = e;
                 tail = &e.next;
                 continue;
@@ -547,7 +547,7 @@ const Builder = struct {
             // occurrence even when its value is empty.
             inline for (fields, 0..) |key, i| {
                 if (std.ascii.eqlIgnoreCase(key, entry.key)) {
-                    if (!seen[i] and raw.len != 0) @field(gen, key) = try html.decode(b.a, raw, b.doc.chset);
+                    if (!seen[i] and raw.len != 0) @field(gen, key) = try html.decodeEntities(b.a, raw);
                     seen[i] = true;
                     continue :attributes;
                 }
@@ -755,7 +755,7 @@ const Builder = struct {
     }
 
     fn text(b: *Builder, raw: Str) !void {
-        var s = try html.decode(b.a, raw, b.doc.chset);
+        var s = try html.decodeEntities(b.a, raw);
         if (b.skip_white) {
             const trimmed = std.mem.trimStart(u8, s, white);
             if (trimmed.len == 0) return;
@@ -807,7 +807,7 @@ const Builder = struct {
     fn attr(b: *Builder, tok: Token, key: Str) !?Str {
         const value = tok.attribute(key) orelse return null;
         if (value.len == 0) return null;
-        return try html.decode(b.a, value, b.doc.chset);
+        return try html.decodeEntities(b.a, value);
     }
 
     fn url(b: *Builder, tok: Token, key: Str) !?Str {
@@ -953,7 +953,7 @@ const Builder = struct {
         var ahead = scan.*;
         while (ahead.next()) |tok| {
             if (tok.kind != .text) break;
-            try result.appendSlice(b.a, try html.decode(b.a, tok.text, b.doc.chset));
+            try result.appendSlice(b.a, try html.decodeEntities(b.a, tok.text));
             scan.* = ahead;
         }
         if (result.items.len == 0) return null;
@@ -1281,14 +1281,33 @@ pub fn parsehtml(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
 /// documents. The caller must keep a supplied map alive until all documents
 /// using it have been released. Null selects a private map.
 pub fn parsehtmlWithTargets(allocator: std.mem.Allocator, data: Str, src: Str, encoding: html.Encoding, targets: ?*TargetMap) !Docinfo {
-    var doc = Docinfo{ .arena = .init(allocator), .src = undefined, .base = undefined, .chset = encoding, .targets = .init(allocator), .shared_targets = targets };
+    return parseDocument(allocator, data, src, encoding, targets, .html);
+}
+
+/// TextPlain input uses the same literal line, tab and space handling as PRE,
+/// without interpreting tags or character references.
+pub fn parseplain(allocator: std.mem.Allocator, data: Str, src: Str, encoding: html.Encoding) !Docinfo {
+    return parseDocument(allocator, data, src, encoding, null, .plain);
+}
+
+fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: html.Encoding, targets: ?*TargetMap, media: MediaType) !Docinfo {
+    var doc = Docinfo{ .arena = .init(allocator), .src = undefined, .base = undefined, .chset = encoding, .mediatype = media, .targets = .init(allocator), .shared_targets = targets };
     errdefer doc.deinit();
     const a = doc.arena.allocator();
     doc.src = try a.dupe(u8, src);
     doc.base = doc.src;
     var shared: Shared = .{};
     var b = Builder{ .doc = &doc, .a = a, .shared = &shared };
-    var scan = html.Scanner{ .rest = data };
+    const normalized = try html.sourceText(a, data, encoding);
+    if (media == .plain) {
+        b.state = 0;
+        b.literal = true;
+        try b.fonts.append(a, 3);
+        try b.literalText(normalized);
+        doc.items = b.first;
+        return doc;
+    }
+    var scan = html.Scanner{ .rest = normalized };
     while (scan.next()) |tok| {
         const open = tok.kind == .start;
         if (tok.kind == .text) {

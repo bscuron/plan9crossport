@@ -116,31 +116,116 @@ pub const Scanner = struct {
     }
 };
 
-pub const Encoding = enum { latin1, utf8 };
+pub const Encoding = enum(u8) { ascii = 1, latin1 = 2, utf8 = 3, unicode = 4 };
 
-pub fn decode(a: std.mem.Allocator, s: Str, encoding: Encoding) !Str {
+/// libhtml/utils.c converts counted strings, including embedded zeroes.
+/// Unlike the lexer this does not remap Latin-1 punctuation bytes.
+pub fn toStr(a: std.mem.Allocator, bytes: Str, encoding: Encoding) ![:0]u32 {
+    if (encoding == .unicode) return error.UnsupportedEncoding;
+    if (encoding != .utf8) {
+        const result = try a.allocSentinel(u32, bytes.len, 0);
+        for (bytes, result) |c, *r| r.* = c;
+        return result;
+    }
+    var result: std.ArrayList(u32) = .empty;
+    errdefer result.deinit(a);
+    var input = bytes;
+    while (utf.decode(input)) |r| {
+        try result.append(a, r.value);
+        input = input[r.width..];
+    }
+    return result.toOwnedSliceSentinel(a, 0);
+}
+
+pub fn fromStr(a: std.mem.Allocator, runes: []const u32, encoding: Encoding) ![:0]u8 {
+    if (encoding == .unicode) return error.UnsupportedEncoding;
+    const len = if (encoding == .utf8) utf.runenlen(runes) else runes.len;
+    const result = try a.allocSentinel(u8, len, 0);
+    if (encoding == .utf8) {
+        var pos: usize = 0;
+        for (runes) |r| {
+            var buf: [utf.UTFmax]u8 = undefined;
+            const n = utf.runetochar(&buf, r);
+            @memcpy(result[pos..][0..n], buf[0..n]);
+            pos += n;
+        }
+    } else {
+        const limit: u32 = if (encoding == .ascii) 127 else 255;
+        for (runes, result) |r, *c| c.* = if (r > limit) 0x80 else @intCast(r);
+    }
+    return result;
+}
+
+// libhtml/lex.c uses a pre-euro Windows punctuation table for ISO-8859-1.
+const winchars = [_]u21{
+    8226, 8226, 8226, 8218, 402,  8222, 8230, 8224, 8225,
+    710,  8240, 352,  8249, 338,  8226, 8226, 8226, 8226,
+    8216, 8217, 8220, 8221, 8226, 8211, 8212, 732,  8482,
+    353,  8250, 339,  8226, 8226, 376,
+};
+
+fn nextRune(input: *Str, encoding: Encoding) ?u21 {
+    if (input.len == 0) return null;
+    switch (encoding) {
+        .utf8 => {
+            if (!utf.fullrune(input.*)) return null;
+            const rune = utf.decode(input.*).?;
+            input.* = input.*[rune.width..];
+            return rune.value;
+        },
+        .unicode => {
+            if (input.len < 2) return null;
+            const c = std.mem.readInt(u16, input.*[0..2], .big);
+            input.* = input.*[2..];
+            return c;
+        },
+        .ascii, .latin1 => {
+            const c = input.*[0];
+            input.* = input.*[1..];
+            if (encoding == .latin1 and c >= 127 and c <= 159) return winchars[c - 127];
+            return c;
+        },
+    }
+}
+
+/// Decode a document before tokenization, preserving literal ampersands.
+pub fn sourceText(a: std.mem.Allocator, s: Str, encoding: Encoding) !Str {
     var result = std.Io.Writer.Allocating.init(a);
     errdefer result.deinit();
     var input = s;
-    while (input.len > 0) {
-        const b = input[0];
-        if (b == '&') {
-            if (std.mem.findScalar(u8, input[1..@min(input.len, 40)], ';')) |n| {
-                if (@import("tcs.zig").htmlEntity(input[1 .. n + 1])) |r| {
-                    try utf.write(&result.writer, r);
-                    input = input[n + 2 ..];
-                    continue;
-                }
+    var cr = false;
+    while (nextRune(&input, encoding)) |r| {
+        const skip = cr and r == '\n';
+        cr = r == '\r';
+        if (skip or (r < ' ' and !std.ascii.isWhitespace(@intCast(r)))) continue;
+        try utf.write(&result.writer, if (cr) '\n' else r);
+    }
+    return result.toOwnedSlice();
+}
+
+pub fn decode(a: std.mem.Allocator, s: Str, encoding: Encoding) !Str {
+    const normalized = try sourceText(a, s, encoding);
+    defer a.free(normalized);
+    return decodeEntities(a, normalized);
+}
+
+pub fn decodeEntities(a: std.mem.Allocator, s: Str) !Str {
+    var result = std.Io.Writer.Allocating.init(a);
+    errdefer result.deinit();
+    var input = s;
+    while (std.mem.findScalar(u8, input, '&')) |index| {
+        try result.writer.writeAll(input[0..index]);
+        input = input[index + 1 ..];
+        if (std.mem.findScalar(u8, input[0..@min(input.len, 39)], ';')) |n| {
+            if (@import("tcs.zig").htmlEntity(input[0..n])) |r| {
+                try utf.write(&result.writer, r);
+                input = input[n + 1 ..];
+                continue;
             }
         }
-        if (encoding == .latin1 and b >= 128) {
-            const table = @import("tcsdata.zig").tabcp1252;
-            const index = @as(usize, b) * 2;
-            const r = std.mem.readInt(u16, table[index..][0..2], .little);
-            try utf.write(&result.writer, if (r == 65535) b else r);
-        } else try result.writer.writeByte(b);
-        input = input[1..];
+        try result.writer.writeByte('&');
     }
+    try result.writer.writeAll(input);
     return result.toOwnedSlice();
 }
 
@@ -160,6 +245,7 @@ test "HTML tags, quoted attributes, comments and raw script text" {
 /// Structured items are distinct from the scanner's borrowed tokens.
 pub const items = @import("htmlitems.zig");
 pub const parsehtml = items.parsehtml;
+pub const parseplain = items.parseplain;
 pub const parsehtmlWithTargets = items.parsehtmlWithTargets;
 pub const TargetMap = items.TargetMap;
 pub const Docinfo = items.Docinfo;
@@ -169,4 +255,44 @@ pub const dimenspec = items.dimenspec;
 
 test {
     _ = items;
+}
+
+test "libhtml counted string conversion preserves embedded zero and high bytes" {
+    const t = std.testing;
+    const original = [_]u32{ 'A', 0, 0x80, 0xff, 0x20ac, 0x1f600 };
+    for ([_]Encoding{ .ascii, .latin1, .utf8 }, [_]Str{ "A\x00\x80\x80\x80\x80", "A\x00\x80\xff\x80\x80", "A\x00\xc2\x80ÿ€😀" }) |encoding, expected| {
+        const bytes = try fromStr(t.allocator, &original, encoding);
+        defer t.allocator.free(bytes);
+        try t.expectEqualStrings(expected, bytes);
+        try t.expectEqual(0, bytes[bytes.len]);
+        const runes = try toStr(t.allocator, bytes, encoding);
+        defer t.allocator.free(runes);
+        try t.expectEqual(0, runes[runes.len]);
+        if (encoding == .utf8) {
+            try t.expectEqualSlices(u32, &original, runes);
+        } else {
+            for (runes, bytes) |r, c| try t.expectEqual(c, r);
+        }
+    }
+}
+
+test "libhtml plain text and HTML lexical encodings" {
+    const t = std.testing;
+    var plain = try parseplain(t.allocator, "<b>&amp;\r\nx\ty\x01\r\x80", "", .latin1);
+    defer plain.deinit();
+    try t.expectEqual(.plain, plain.mediatype);
+    const first = plain.items.?;
+    try t.expectEqual(0, first.state);
+    try t.expectEqualStrings("<b>&amp;", first.data.text.s);
+    try t.expectEqual(17, first.data.text.fnt);
+    try t.expectEqualStrings("x       ", first.next.?.data.text.s);
+    try t.expectEqualStrings("y", first.next.?.next.?.data.text.s);
+    try t.expectEqualStrings("•", first.next.?.next.?.next.?.data.text.s);
+    var unicode = try parsehtml(t.allocator, "\x00<\x00b\x00>\x03\xbb\x00<\x00/\x00b\x00>\x00", "", .unicode);
+    defer unicode.deinit();
+    try t.expectEqualStrings("λ", unicode.items.?.data.text.s);
+    try t.expectEqual(12, unicode.items.?.data.text.fnt);
+    var ascii = try parseplain(t.allocator, "\x80\xff", "", .ascii);
+    defer ascii.deinit();
+    try t.expectEqualStrings("\xc2\x80ÿ", ascii.items.?.data.text.s);
 }
