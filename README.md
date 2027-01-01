@@ -936,7 +936,9 @@ the underlying stream. Run `sh tests/hio.sh` to check the C and Zig fixtures.
 
 `plan9.fileio.p9open` and `p9create` accept Plan 9 mode bits such as
 `OLOCK` and `ORCLOSE`. The latter removes the directory entry immediately.
-The returned file belongs to the caller.
+The returned file belongs to the caller. For a directory, transfer
+ownership to `plan9.fileio.DirectoryReader.init`, release each batch from
+`dirread` or `dirreadall` with `deinit`, then call `close` on the reader.
 
 `plan9.lib9pclient.Multiplexer` shares a negotiated connection. Use its
 `walk`, `open` and `create` methods for managed fids. Finish each returned
