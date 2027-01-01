@@ -691,3 +691,16 @@ With the C read callback replaced by one that fills the requested
 buffer, a 1000-byte request at offset zero returns 104 bytes. The Zig
 fontsrv test uses a cached 120-byte descriptor and checks the same
 limit before and after opening the file.
+
+### 9660srv open fids and directory positions
+
+Generate a disposable ISO with a single regular file using C
+`dump9660 -M -s src cd`. Run the C 9660srv request loop against a
+private socket pair, keeping it in the foreground and stopping on EOF.
+Attach fid 1 and send the sequence from the Zig ISO open-fid test.
+An unopened read fails, ORCLOSE is rejected, and a failed remove
+leaves the opened fid available for stat. After reading the root
+directory, clone the fid with a zero-element walk. A read at the
+previous directory byte count on the clone returns EOF. A walk from
+the open root to the regular file allows reading without another
+open. Opening that walked fid reports `open on open file`.

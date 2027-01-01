@@ -58,7 +58,7 @@ pub const Node = struct {
     }
 };
 
-const Fid = struct { id: u32, root: usize = 0, user: Str, index: usize, path: u64, mode: ?u8 = null };
+const Fid = struct { id: u32, root: usize = 0, user: Str, index: usize, path: u64, mode: ?u8 = null, dir_offset: u64 = 0 };
 pub const ImageReader = struct {
     context: *anyopaque,
     read: *const fn (*anyopaque, u64, []u8) anyerror!void,
@@ -102,10 +102,23 @@ pub const Image = struct {
     disk: Disk,
     entries: []const ImageEntry,
     fold: bool = false,
+    iso9660: bool = false,
     enforce_permissions: bool = false,
     preserve_qids: bool = false,
     // When set, accept "volume/path" attaches and default to "volume/active".
     volume: ?Str = null,
+
+    // 9660srv rejects these before looking up a fid. In particular a
+    // failed remove leaves the fid usable, unlike a normal 9P remove.
+    pub fn isoRequestError(kind: p.Kind) ?Str {
+        return switch (kind) {
+            .Tauth => "9660srv: authentication not required",
+            .Tcreate => "no creates",
+            .Tremove => "no removes",
+            .Twstat => "no wstat",
+            else => null,
+        };
+    }
 
     pub fn serve(image: *const Image, user: Str, env: *const std.process.Environ.Map, service: ?Str, out: *Io.Writer) !void {
         const io = image.disk.io;
@@ -273,12 +286,16 @@ const Server = struct {
         return s.checkpoint();
     }
     fn walk(s: *Server, t: *const Msg, r: *Msg, f: *Fid, now: u32) !?Str {
-        if (f.mode != null) return opened;
+        const iso = s.image != null and s.image.?.iso9660;
+        if (f.mode != null and !iso) return opened;
         if (t.newfid != t.fid and s.lookup(t.newfid) != null) return badfid;
         var index = f.index;
         for (t.names[0..t.nwalk]) |name| {
             const node = &s.nodes[index].?;
-            if (!node.isDir()) return "not a directory";
+            if (!node.isDir()) {
+                if (!iso) return "not a directory";
+                return if (r.nwalk == 0) "walk in non-directory" else null;
+            }
             if (s.backend != null and !node.permits(f.user, 1)) return denied;
             if (s.image == null) node.stat.atime = now;
             if (s.image) |image| if (image.enforce_permissions and !node.permits(f.user, 1)) return denied;
@@ -291,10 +308,22 @@ const Server = struct {
             r.nwalk += 1;
         }
         if (r.nwalk != t.nwalk) return if (r.nwalk == 0) missing else null;
+        // 9660srv doclone copies the open flags as well as the directory
+        // cursor. Only a successful walk changes the original fid.
+        const mode = f.mode;
+        const dir_offset = if (f.index == index) f.dir_offset else 0;
         if (t.newfid == t.fid) {
+            if (mode != null) s.nodes[f.index].?.opens -= 1;
             f.index = index;
             f.path = s.nodes[index].?.stat.qid.path;
-        } else try s.bind(t.newfid, index, f.user, f.root);
+            f.dir_offset = dir_offset;
+        } else {
+            try s.bind(t.newfid, index, f.user, f.root);
+            const clone = &s.fids.items[s.fids.items.len - 1];
+            clone.mode = mode;
+            clone.dir_offset = dir_offset;
+        }
+        if (mode != null) s.nodes[index].?.opens += 1;
         return null;
     }
     fn create(s: *Server, t: *const Msg, r: *Msg, f: *Fid, n: *Node, now: u32) !?Str {
@@ -442,6 +471,8 @@ const Server = struct {
     fn handle(s: *Server, t: *const Msg, r: *Msg, now: u32) !?Str {
         if (@backingInt(t.kind) & 1 != 0 or t.kind == .Topenfd) return "bad fcall type";
         r.kind = @fromBackingInt(@intCast(@backingInt(t.kind) + 1));
+        const iso = s.image != null and s.image.?.iso9660;
+        if (iso) if (Image.isoRequestError(t.kind)) |reason| return reason;
         switch (t.kind) {
             .Tversion => {
                 while (s.fids.items.len > 0) _ = s.close(s.fids.items.len - 1, false, now);
@@ -485,6 +516,18 @@ const Server = struct {
         const f = &s.fids.items[index];
         if (!s.valid(f)) return missing;
         const n = &s.nodes[f.index].?;
+        if (iso) switch (t.kind) {
+            .Topen => {
+                if (f.mode != null) return "open on open file";
+                if (t.mode & 64 != 0) return "no removes";
+            },
+            .Tread => {
+                if (f.mode == null) return "file not opened for reading";
+                if (n.isDir() and t.offset != 0 and t.offset != f.dir_offset) return "seek in directory not allowed";
+            },
+            .Twrite => return "file not opened for writing",
+            else => {},
+        };
         if (s.backend != null and (t.kind == .Tread or t.kind == .Twrite)) {
             const mode = (f.mode orelse return denied) & 3;
             if (t.kind == .Twrite and mode != 1 and mode != 2) return denied;
@@ -529,7 +572,10 @@ const Server = struct {
             .Twalk => return s.walk(t, r, f, now),
             .Tcreate => return s.create(t, r, f, n, now),
             .Topen => return s.open(t, r, f, n),
-            .Tread => s.read(t, r, f, n, now),
+            .Tread => {
+                s.read(t, r, f, n, now);
+                if (iso) f.dir_offset = t.offset + r.data.len;
+            },
             .Twrite => {
                 if (n.readonly) return denied;
                 if (n.isDir()) return "file is a directory";
