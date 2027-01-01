@@ -243,6 +243,56 @@ fn inactiveActions(host: HWND, pid: u32, first: HWND, title: Wide) !void {
     std.debug.print("inactive Hide, menu Restore and Delete passed\n", .{});
 }
 
+fn desktopCommand(host: HWND, id: usize, client: HWND, shown: bool) !void {
+    var rc: usize = 0;
+    if (SendMessageTimeoutW(host, 0x111, id, 0, 2, 3000, &rc) == 0) return error.DesktopTimeout;
+    if ((IsWindowVisible(client) != 0) != shown) return error.DesktopVisibility;
+}
+
+fn clientVisibility(host: HWND, pid: u32, client: HWND) !void {
+    // A native ShowWindow cannot bring a window hidden by switching
+    // desktops onto the current desktop.
+    try desktopCommand(host, 102, client, false);
+    _ = ShowWindow(client, 4);
+    for (0..60) |_| {
+        if (IsWindowVisible(client) == 0) break;
+        Sleep(50);
+    } else return error.ClientEscapedDesktop;
+    try desktopCommand(host, 101, client, true);
+    try expectFocus(client, "return to owning desktop");
+
+    // Unlike a desktop switch, Hide allows a client to restore itself
+    // on a different desktop, leaving the hidden menu in the process.
+    try desktopCommand(host, 5, client, false);
+    try desktopCommand(host, 102, client, false);
+    _ = ShowWindow(client, 4);
+    try expectFrames(pid, 4);
+    try expectFocus(client, "client restored from Hide");
+    try desktopCommand(host, 101, client, false);
+    try desktopCommand(host, 102, client, true);
+
+    // A withdrawn client must not reappear on a desktop round trip.
+    // When it maps itself elsewhere it retains its original desktop.
+    _ = ShowWindow(client, 0);
+    // Switch before the periodic refresh can observe the withdrawal.
+    try menuMouse(host, 0x20a, 120 << 16, 220);
+    try expectFrames(pid, 0);
+    try desktopCommand(host, 102, client, false);
+    try desktopCommand(host, 101, client, false);
+    _ = ShowWindow(client, 4);
+    try expectFrames(pid, 4);
+    try desktopCommand(host, 102, client, true);
+    try desktopCommand(host, 101, client, false);
+    try desktopCommand(host, 102, client, true);
+
+    // Return the independent fixture to desktop one.
+    try desktopCommand(host, 5, client, false);
+    try desktopCommand(host, 101, client, false);
+    try desktopCommand(host, 6, client, true);
+    try expectFocus(client, "Restore after client withdrawal");
+    std.debug.print("native hide and remap across desktops passed\n", .{});
+}
+
 fn mouse(w: HWND, msg: u32, x: i32, y: i32) !void {
     const xy = @as(isize, @intCast(y)) << 16 | x;
     if (PostMessageW(w, msg, if (msg == 0x205) 0 else 2, xy) == 0) return error.PostFailed;
@@ -594,6 +644,7 @@ pub fn main(init: std.process.Init) !void {
     try expectFocus(sink, "Delete after desktop round trip");
 
     try inactiveActions(w, manager_pid, first, title);
+    try clientVisibility(w, manager_pid, first);
     // If the saved client closes on the inactive desktop, switching
     // back must leave its visible sibling inactive as well.
     const away = try newClient(w, title, null);

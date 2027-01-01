@@ -65,6 +65,15 @@ reference was plan9port at `5eb5c9fa`.
   client's desktop on remap, and focus messages when switching between
   desktops. Add `--ewmh` after the port's path to verify that winwatch
   can still bring a client to the current desktop with _NET_ACTIVE_WINDOW.
+* Windows desktop ownership. Wine initially let an off-desktop client
+  show itself on the current desktop. The controller now checks that
+  rio hides it again, while a client explicitly hidden through Hide
+  can reopen on the current desktop and regain focus. A native hide
+  followed immediately by a wheel switch also used to reveal the
+  client on return. It now stays withdrawn until it shows itself and
+  retains its original desktop across remaps. Windows reports native
+  visibility on refresh, so a show may be briefly visible and changes
+  that cancel each other between refreshes can go undetected.
 * RIO-W1. The Windows controller moves a client and restarts the manager.
   Wine originally reported a 630×790 tiled client in place of the
   202×132 moved rectangle. The controller now checks the entire moved
