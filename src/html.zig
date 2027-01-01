@@ -751,3 +751,34 @@ test "libhtml float layout preserves child dimensions, state and anchor isolatio
     image.item.width = 10000;
     try t.expect(!try validitems(&output.writer, first));
 }
+
+test "libhtml image list shares layout items for inline, floating, form and background images" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<body background=bg><a href=x><img src=abc ismap><img src=def ismap align=left></a>" ++
+        "<form><input type=image src=ghi width=15></form>", "doc", .utf8);
+    defer doc.deinit();
+    const button = doc.images.?;
+    const floating = button.nextimage.?;
+    const linked = floating.nextimage.?;
+    const bg = linked.nextimage.?;
+    try t.expect(bg == doc.backgrounditem);
+    try t.expect(linked.item == doc.items);
+    try t.expectEqual(1, linked.item.?.anchorid);
+    try t.expectEqual(0x04400000, linked.item.?.state);
+    try t.expect(floating.item == &linked.item.?.next.?.floating.?.item);
+    try t.expectEqual(items.IFsmap, floating.item.?.state);
+    for ([_]*items.Iimage{ button, bg }) |img| {
+        const item = img.item.?;
+        try t.expect(item.data.image == img);
+        try t.expect(item.next == null and img.aux == null);
+        try t.expectEqual(0, item.state);
+        try t.expectEqual(0, item.anchorid);
+        try t.expectEqual(0, item.width);
+    }
+    try t.expectEqual(15, button.imwidth);
+    var output = std.Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    try t.expect(try validitems(&output.writer, doc.items));
+    button.item.?.width = 10000;
+    try t.expect(!try validitems(&output.writer, doc.items));
+}

@@ -158,7 +158,11 @@ fn validItem(out: *Writer, item: *const h.Item) Writer.Error!bool {
             if (inner.data != .image and inner.data != .table) return false;
             break :blk try validItem(out, inner);
         },
-        .formfield => |f| if (f.image) |img| validImage(img) else true,
+        .formfield => |f| if (f.image) |img| blk: {
+            const inner = img.item orelse return false;
+            if (inner.data != .image or inner.data.image != img) return false;
+            break :blk try validItem(out, inner);
+        } else true,
         .table => |table| try validTable(out, table),
         .spacer => true,
     };

@@ -214,6 +214,10 @@ pub const Area = struct {
 };
 
 pub const Iimage = struct {
+    /// The Item embedded in C's Iimage. Floats refer to their child,
+    /// and background and form images have their own unlinked item.
+    item: ?*Item = null,
+    aux: ?*anyopaque = null,
     imsrc: Str,
     altrep: ?Str,
     alignment: Align,
@@ -938,6 +942,13 @@ const Builder = struct {
         }
     }
 
+    fn standaloneImage(b: *Builder, img: *Iimage) !void {
+        const item = try b.a.create(Item);
+        item.* = .{ .anchorid = 0, .state = 0, .data = .{ .image = img } };
+        img.item = item;
+        b.doc.images = img;
+    }
+
     fn backgroundImage(b: *Builder, tok: Token) !void {
         const src = try b.url(tok, "background") orelse return;
         const image_item = try b.a.create(Iimage);
@@ -956,7 +967,7 @@ const Builder = struct {
             .nextimage = b.doc.images,
         };
         b.doc.backgrounditem = image_item;
-        b.doc.images = image_item;
+        try b.standaloneImage(image_item);
     }
 
     fn link(b: *Builder, name: ?Str, href: ?Str, frame: usize) !void {
@@ -1064,7 +1075,7 @@ const Builder = struct {
                     .ismap = false,
                     .nextimage = b.doc.images,
                 };
-                b.doc.images = img;
+                try b.standaloneImage(img);
                 field.image = img;
             },
             .reset => if (field.value == null) {
@@ -1143,11 +1154,12 @@ const Builder = struct {
         };
         if (!b.skipping) b.doc.images = img;
         if (floating) {
-            _ = try b.tagged(tok, .{ .float = img });
+            const wrapper = try b.tagged(tok, .{ .float = img });
+            img.item = &wrapper.floating.?.item;
         } else {
             b.skip_white = false;
             if (img.ismap) b.state |= IFsmap;
-            _ = try b.tagged(tok, .{ .image = img });
+            img.item = try b.tagged(tok, .{ .image = img });
         }
     }
 };
