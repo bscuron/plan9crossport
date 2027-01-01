@@ -308,18 +308,9 @@ fn ppmUsage(format: Format) u8 {
 pub const Format = enum { ppm, png, bmp, gif, yuv, jpg };
 pub fn run(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, name: Str, argv: Args, out: *Io.Writer) !u8 {
     return show(format, io, a, env, name, argv, out) catch |err| {
-        // The PNG and BMP readers call sysfatal instead of skipping a file.
-        const fatal: ?Str = switch (format) {
-            .png => switch (err) {
-                error.BadSignature => "bad PNGmagic",
-                error.BadChecksum => "getchunk crc failed",
-                else => null,
-            },
-            .bmp => if (err == error.BadBitmapMagic) "bad magic number, not a BMP file" else null,
-            else => null,
-        };
-        if (fatal) |reason| {
-            std.debug.print("{s}: {s}\n", .{ name, reason });
+        if (err == error.PngDiagnostic) return 1;
+        if (format == .bmp and err == error.BadBitmapMagic) {
+            std.debug.print("{s}: bad magic number, not a BMP file\n", .{name});
             return 1;
         }
         if (err != error.BadWindowSize) return err;
@@ -336,6 +327,7 @@ const Input = struct {
     io: Io,
     a: Alloc,
     format: Format,
+    command: Str,
     opt: Options,
     args: Args,
     fields: bool,
@@ -415,7 +407,7 @@ const Input = struct {
                 self.failed(reason);
                 return null;
             },
-            .png => try @import("png.zig").read(self.a, data, self.opt),
+            .png => try @import("png.zig").readCommand(self.a, data, self.opt, self.command),
             .jpg => try self.jpegFrame(sequence),
             .yuv => @import("yuv.zig").read(self.a, data, self.opt) catch |err| {
                 if (err != error.BadFrameSize) return err;
@@ -512,7 +504,7 @@ fn show(format: Format, io: Io, a: Alloc, env: *const std.process.Environ.Map, n
     }
     const display = !raw and !compressed and !quiet and !decode_only;
     if (display and !selected) opt.chan = d.RGB24;
-    var input = Input{ .io = io, .a = a, .format = format, .opt = opt, .args = args, .fields = fields, .direct = direct };
+    var input = Input{ .io = io, .a = a, .format = format, .command = name, .opt = opt, .args = args, .fields = fields, .direct = direct };
     if (display and !movie and format != .gif) {
         if (try viewer.browse(io, a, env, @tagName(format), size, &input)) return 0;
         return input.status;

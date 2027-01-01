@@ -110,6 +110,7 @@ const Pixels = struct {
     depth: u8,
     palette: Str,
     indexed: bool,
+    command: ?Str = null,
     fn component(p: Pixels, x: usize, y: usize, c: usize) u16 {
         const n = p.depth;
         const row = p.rows[1 + y * p.stride ..];
@@ -131,6 +132,7 @@ const Pixels = struct {
         return false;
     }
     pub fn pixel(p: Pixels, x: usize, y: usize) ![3]i32 {
+        if (y * p.stride >= p.rows.len) return @splat(0);
         const row = p.rows[1 + y * p.stride ..];
         const n = p.depth;
         if (p.channels <= 2) {
@@ -140,7 +142,7 @@ const Pixels = struct {
             } else row[x * p.channels * (n / 8)];
             if (!p.indexed) return @splat(if (n < 8) @intCast(@as(u32, v) * 255 / ((@as(u32, 1) << @intCast(n)) - 1)) else v);
             const off = @as(usize, v) * 3;
-            if (off + 3 > p.palette.len) return error.BadPalette;
+            if (off + 3 > p.palette.len) return problem(p.command, error.BadPalette, "index {d} out of bounds {d}", .{ v, p.palette.len / 3 });
             return .{ p.palette[off], p.palette[off + 1], p.palette[off + 2] };
         }
         const sep = n / 8;
@@ -156,35 +158,48 @@ fn paeth(left: u8, up: u8, corner: u8) u8 {
     if (@abs(b) <= c) return up;
     return corner;
 }
+// readpng.c uses sysfatal. Keep library and ICO reads silent while
+// letting the png command report the original diagnostic and stop.
+fn problem(command: ?Str, err: anyerror, comptime fmt: Str, args: anytype) anyerror {
+    const name = command orelse return err;
+    std.debug.print("{s}: " ++ fmt ++ "\n", .{name} ++ args);
+    return error.PngDiagnostic;
+}
+const Chunk = struct {
+    id: Str,
+    payload: Str,
+
+    fn next(data: *Str, command: ?Str) !?Chunk {
+        const bytes = data.*;
+        if (bytes.len < 8) return null;
+        const n: usize = std.mem.readInt(u32, bytes[0..4], .big);
+        if (command != null and n > 1000000) return problem(command, error.TooLarge, "getchunk needed {d}, had 1000000", .{n});
+        if (n > bytes.len - 8) return problem(command, error.Truncated, "getchunk read {d}, expected {d}", .{ bytes.len - 8, n });
+        if (bytes.len - 8 - n < 4) return problem(command, error.Truncated, "getchunk tlr failed", .{});
+        if (std.hash.Crc32.hash(bytes[4 .. 8 + n]) != std.mem.readInt(u32, bytes[8 + n ..][0..4], .big)) return problem(command, error.BadChecksum, "getchunk crc failed", .{});
+        data.* = bytes[12 + n ..];
+        return .{ .id = bytes[4..8], .payload = bytes[8 .. 8 + n] };
+    }
+};
 pub fn read(a: Alloc, bytes: Str, opt: ppm.Options) !mem.Image {
-    return decode(a, bytes, opt, .normal);
+    return decode(a, bytes, opt, .normal, null);
+}
+pub fn readCommand(a: Alloc, bytes: Str, opt: ppm.Options, command: Str) !mem.Image {
+    return decode(a, bytes, opt, .normal, command);
 }
 const Mode = enum { normal, icon, mask };
 pub fn readIcon(a: Alloc, bytes: Str, mask: bool) !mem.Image {
-    return decode(a, bytes, .{ .chan = d.RGB24 }, if (mask) .mask else .icon);
+    return decode(a, bytes, .{ .chan = d.RGB24 }, if (mask) .mask else .icon, null);
 }
-fn decode(a: Alloc, bytes: Str, opt: ppm.Options, mode: Mode) !mem.Image {
-    if (!std.mem.startsWith(u8, bytes, magic)) return error.BadSignature;
+fn decode(a: Alloc, bytes: Str, opt: ppm.Options, mode: Mode, command: ?Str) !mem.Image {
+    if (!std.mem.startsWith(u8, bytes, magic)) return problem(command, error.BadSignature, "bad PNGmagic", .{});
     var data = bytes[magic.len..];
-    var header: Str = "";
-    var palette: Str = "";
-    var transparency: Str = "";
-    var z: std.ArrayList(u8) = .empty;
-    defer z.deinit(a);
-    while (true) {
-        if (data.len < 12) return error.Truncated;
-        const n: usize = std.mem.readInt(u32, data[0..4], .big);
-        if (n > data.len - 12) return error.Truncated;
-        if (std.hash.Crc32.hash(data[4 .. 8 + n]) != std.mem.readInt(u32, data[8 + n ..][0..4], .big)) return error.BadChecksum;
-        const id = data[4..8];
-        const payload = data[8 .. 8 + n];
-        data = data[12 + n ..];
-        if (std.mem.eql(u8, id, "IHDR")) header = payload else if (std.mem.eql(u8, id, "PLTE")) palette = payload else if (std.mem.eql(u8, id, "tRNS")) transparency = payload else if (std.mem.eql(u8, id, "IDAT")) try z.appendSlice(a, payload) else if (std.mem.eql(u8, id, "IEND")) break;
-    }
-    if (header.len != 13 or !std.mem.allEqual(u8, header[10..], 0)) return error.UnsupportedFormat;
+    const first = try Chunk.next(&data, command) orelse return problem(command, error.Truncated, "missing IHDR chunk", .{});
+    const header = first.payload;
+    if (!std.mem.eql(u8, first.id, "IHDR") or header.len < 13) return problem(command, error.UnsupportedFormat, "missing IHDR chunk", .{});
     const width = std.mem.readInt(u32, header[0..4], .big);
     const height = std.mem.readInt(u32, header[4..8], .big);
-    if (width == 0 or height == 0 or width > 0x7fffffff or height > 0x7fffffff) return error.BadDimensions;
+    if (width == 0 or height == 0 or width > 0x7fffffff or height > 0x7fffffff) return problem(command, error.BadDimensions, "impossible image size nrow={d} ncol={d}", .{ @as(i32, @bitCast(height)), @as(i32, @bitCast(width)) });
     if (opt.debug) std.debug.print("readpng nrow={d} ncol={d}\n", .{ height, width });
     if (mode != .normal and (width > 256 or height > 256)) return error.BadDimensions;
     const channels: usize = switch (header[9]) {
@@ -192,21 +207,55 @@ fn decode(a: Alloc, bytes: Str, opt: ppm.Options, mode: Mode) !mem.Image {
         2 => 3,
         4 => 2,
         6 => 4,
-        else => return error.BadColor,
+        else => return problem(command, error.BadColor, "unsupported color scheme {d}", .{header[9]}),
     };
+    if (header[10] != 0) return problem(command, error.UnsupportedFormat, "only deflate supported for now [{d}]", .{header[10]});
+    if (header[11] != 0) return problem(command, error.UnsupportedFormat, "only FilterNone supported for now [{d}]", .{header[11]});
+    // The final check in readpng.c reports h[-1], the filter byte.
+    if (header[12] != 0) return problem(command, error.UnsupportedFormat, "only non-interlaced supported for now [{d}]", .{header[11]});
     const depth = header[8];
     switch (depth) {
         1, 2, 4 => if (channels != 1) return error.BadDepth,
         8, 16 => {},
         else => return error.BadDepth,
     }
+    var palette: Str = "";
+    var transparency: Str = "";
+    var z: std.ArrayList(u8) = .empty;
+    defer z.deinit(a);
+    while (try Chunk.next(&data, command)) |c| {
+        if (std.mem.eql(u8, c.id, "PLTE")) {
+            const n = c.payload.len;
+            if (n < 3 or n > 768 or n % 3 != 0) return problem(command, error.BadPalette, "invalid PLTE chunk len {d}", .{n});
+            palette = c.payload;
+        } else if (std.mem.eql(u8, c.id, "tRNS")) {
+            transparency = c.payload;
+        } else if (std.mem.eql(u8, c.id, "IDAT")) {
+            try z.appendSlice(a, c.payload);
+        } else if (std.mem.eql(u8, c.id, "IEND")) {
+            break;
+        } else if (command != null and c.id[0] & 32 == 0) {
+            return problem(command, error.UnsupportedFormat, "unrecognized mandatory chunk {s}", .{c.id});
+        }
+    } else if (command == null) return error.Truncated;
+    if (z.items.len == 0) return problem(command, error.Truncated, "inflatezlib input error\n", .{});
     const step = (depth * channels + 7) / 8;
     const stride = 1 + (try std.math.mul(usize, width, depth * channels) + 7) / 8;
     const rows = try a.alloc(u8, try std.math.mul(usize, stride, height));
     defer a.free(rows);
-    if (try flate.inflatezlibblock(a, rows, z.items) != rows.len) return error.Truncated;
-    try unfilter(rows, stride, step);
-    const pix = Pixels{ .rows = rows, .stride = stride, .channels = channels, .depth = depth, .indexed = header[9] == 3, .palette = palette };
+    const size = flate.inflatezlibblock(a, rows, z.items) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.EndOfStream => return problem(command, err, "inflatezlib input error\n", .{}),
+        else => return problem(command, err, "inflatezlib corrupted data\n", .{}),
+    };
+    if (size != rows.len and command == null) return error.Truncated;
+    // zwrite emits only complete rows. The remaining pixels in the
+    // original pre-cleared output channels stay black.
+    const complete = rows[0 .. size - size % stride];
+    try unfilterRows(complete, stride, step, command);
+    // readpng initializes a grey ramp for both grey and indexed images
+    // and replaces it with PLTE if supplied.
+    const pix = Pixels{ .rows = complete, .stride = stride, .channels = channels, .depth = depth, .indexed = if (command != null) channels <= 2 and palette.len != 0 else header[9] == 3, .palette = palette, .command = command };
     if (mode != .normal) {
         const im = if (mode == .mask) try mem.Image.init(a, d.Rect(0, 0, @intCast(width), @intCast(height)), d.GREY1) else try ppm.convert(a, width, height, false, opt, pix);
         for (0..height) |y| for (0..width) |x| {
@@ -252,6 +301,9 @@ test "icon mask retains nonzero alpha and indexed PNG transparency" {
 }
 
 pub fn unfilter(rows: []u8, stride: usize, step: usize) !void {
+    return unfilterRows(rows, stride, step, null);
+}
+fn unfilterRows(rows: []u8, stride: usize, step: usize, command: ?Str) !void {
     for (0..rows.len / stride) |y| {
         const off = y * stride;
         for (1..stride) |i| {
@@ -264,7 +316,7 @@ pub fn unfilter(rows: []u8, stride: usize, step: usize) !void {
                 2 => up,
                 3 => @intCast((@as(u16, left) + up) / 2),
                 4 => paeth(left, up, corner),
-                else => return error.BadFilter,
+                else => return problem(command, error.BadFilter, "unknown filtering scheme {d}\n", .{rows[off]}),
             };
         }
     }
