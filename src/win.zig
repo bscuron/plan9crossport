@@ -233,16 +233,28 @@ fn input(events: *acme.Events, session: *pty.Session, console: *Console, debug: 
 fn transcript(bytes: []u8) usize {
     var n: usize = 0;
     var i: usize = 0;
-    var line: usize = 0;
+    // rcstart.c dropcrnl strips one CR preceding each LF. Then win.c
+    // dropcr interprets remaining carriage returns, so CR CR LF yields
+    // two newlines.
     while (i < bytes.len) : (i += 1) {
         const byte = bytes[i];
         if (byte == 8) {
             if (std.mem.startsWith(u8, bytes[i..], "\x08 \x08")) i += 2;
             continue;
         }
+        if (byte == '\r' and i + 1 < bytes.len and bytes[i + 1] == '\n') continue;
+        bytes[n] = byte;
+        n += 1;
+    }
+    const end = n;
+    var line: usize = 0;
+    i = 0;
+    n = 0;
+    while (i < end) : (i += 1) {
+        const byte = bytes[i];
         if (byte == '\r') {
-            if (i + 1 < bytes.len and (bytes[i + 1] == '\r' or bytes[i + 1] == '\n')) continue;
-            if (line != 0) {
+            while (i + 1 < end and bytes[i + 1] == '\r') i += 1;
+            if (line != 0 and (i + 1 == end or bytes[i + 1] != '\n')) {
                 n = line;
                 continue;
             }
@@ -421,7 +433,7 @@ test "win only recognizes a prompt ending in a colon" {
 }
 
 test "win drops CRLF and erase feedback and replaces progress lines" {
-    var buf = "old\rnew\nsecond\rreplace\r\nprev\x08!\nabc\x08 \x08D\n".*;
+    var buf = "old\rnew\nsecond\rreplace\r\nprev\x08!\nabc\x08 \x08D\r\r\n".*;
     const n = transcript(&buf);
-    try std.testing.expectEqualStrings("old\nnew\nreplace\nprev!\nabcD\n", buf[0..n]);
+    try std.testing.expectEqualStrings("old\nnew\nreplace\nprev!\nabcD\n\n", buf[0..n]);
 }
