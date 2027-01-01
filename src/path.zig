@@ -127,3 +127,63 @@ test "netmkaddr checks the local filesystem before splitting a service" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = local, .data = "" });
     try t.expectEqualStrings("unix!" ++ local, try netmkaddr(t.io, tmp.dir, &buf, local, "tcp", "9"));
 }
+
+pub const TempOptions = struct {
+    mode: std.Io.Dir.OpenFileOptions.Mode = .read_write,
+    remove_on_close: bool = false,
+};
+
+/// Replace the trailing Xs in place. As in lib9's ORCLOSE, remove
+/// the directory entry before returning the still-open file.
+pub fn opentemp(io: std.Io, dir: std.Io.Dir, template: []u8, options: TempOptions) !std.Io.File {
+    const name = std.mem.sliceTo(template, 0);
+    const suffix = name[std.mem.trimEnd(u8, name, "X").len..];
+    if (suffix.len < 6) return error.InvalidTemplate;
+    const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    for (0..128) |_| {
+        try io.randomSecure(suffix);
+        for (suffix) |*c| {
+            while (c.* >= 4 * alphabet.len) try io.randomSecure(c[0..1]);
+            c.* = alphabet[c.* % alphabet.len];
+        }
+        var file = dir.createFile(io, name, .{
+            .read = options.mode == .read_write,
+            .exclusive = true,
+            .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600),
+        }) catch |err| switch (err) {
+            error.PathAlreadyExists => continue,
+            else => return err,
+        };
+        errdefer {
+            file.close(io);
+            dir.deleteFile(io, name) catch {};
+        }
+        if (options.mode == .read_only) {
+            const reader = try dir.openFile(io, name, .{ .follow_symlinks = false });
+            file.close(io);
+            file = reader;
+        }
+        if (options.remove_on_close) try dir.deleteFile(io, name);
+        return file;
+    }
+    return error.PathAlreadyExists;
+}
+
+test "opentemp replaces trailing Xs, preserves the prefix and leaves a usable file" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var invalid = "prefixXXXXX".*;
+    try t.expectError(error.InvalidTemplate, opentemp(t.io, tmp.dir, &invalid, .{}));
+    var name = "Xname.XXXXXXXX\x00more".*;
+    const file = try opentemp(t.io, tmp.dir, &name, .{});
+    defer file.close(t.io);
+    try t.expectEqualStrings("Xname.", name[0..6]);
+    for (name[6..14]) |c| try t.expect(std.ascii.isAlphanumeric(c));
+    try t.expectEqualStrings("\x00more", name[14..]);
+    try file.writeStreamingAll(t.io, "test");
+    var buf: [4]u8 = undefined;
+    try t.expectEqual(4, try file.readPositionalAll(t.io, &buf, 0));
+    try t.expectEqualStrings("test", &buf);
+    try tmp.dir.access(t.io, name[0..14], .{});
+}

@@ -782,6 +782,40 @@ test "lib9 searchpath direct names, PATH and mid-name slashes" {
     }
 }
 
+extern fn opentemp([*:0]u8, c_int) c_int;
+
+test "lib9 opentemp access modes, private permissions and ORCLOSE" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = std.Io.Dir.cwd();
+    for ([_]std.Io.Dir.OpenFileOptions.Mode{ .read_only, .write_only, .read_write }, 0..) |mode, index| {
+        for ([_]bool{ false, true }) |remove| {
+            const name = try std.fs.path.joinZ(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "ref.XXXXXXXX" });
+            defer t.allocator.free(name);
+            const fd = opentemp(name, @as(c_int, @intCast(index)) | (if (remove) @as(c_int, 64) else 0));
+            try t.expect(fd >= 0);
+            const original = std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } };
+            defer original.close(t.io);
+            var template = "zig.XXXXXXXX".*;
+            const file = try p9.opentemp(t.io, tmp.dir, &template, .{ .mode = mode, .remove_on_close = remove });
+            defer file.close(t.io);
+            try t.expectEqual(std.c.fcntl(fd, std.posix.F.GETFL) & 3, std.c.fcntl(file.handle, std.posix.F.GETFL) & 3);
+            try t.expectEqual((try original.stat(t.io)).permissions, (try file.stat(t.io)).permissions);
+            if (remove) {
+                try t.expectError(error.FileNotFound, cwd.access(t.io, name, .{}));
+                try t.expectError(error.FileNotFound, tmp.dir.access(t.io, &template, .{}));
+            } else {
+                try cwd.access(t.io, name, .{});
+                try tmp.dir.access(t.io, &template, .{});
+            }
+            if (mode != .read_only) {
+                try file.writeStreamingAll(t.io, "temp");
+                try t.expectEqual(4, (try file.stat(t.io)).size);
+            }
+        }
+    }
+}
+
 // Install last since lib9's global table has no uninstall operation.
 test "lib9 fmtinstall can replace a length flag with a conversion" {
     const Custom = struct {
