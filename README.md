@@ -324,6 +324,7 @@ are separate processes and require an installation of their own.
 | `venti/fmtindex [-a] config` | Write index and arena range tables or extend an existing map |
 | `venti/fmtbloom [-n blocks] [-N hashes] [-s size] file` | Initialize a Bloom filter with a block count or hash count |
 | `venti/mirrorarenas [-Fv] source destination [ranges]` | Mirror selected arenas between matching regular-file partitions |
+| `venti/readifile file` | Print the original bytes of a small configuration file or the embedded configuration of a Venti volume. |
 | `venti/conf [-w] image [config]` | Read or replace the configuration stored in a partition |
 | `venti/fixarenas [-fv] [-a arenasize] [-b blocksize] file [ranges]` | Inspect or rebuild partition maps, clump directories and counters |
 | `venti/checkarenas [-afv] file [arena ...]` | Check the clump log, reverse directory, block scores and totals |
@@ -735,6 +736,14 @@ data with `extend` and `truncate`, calculates scores and parses score text.
 04 or 02. Its `Client` supports ping, sync, read and write, with score
 verification for both reads and writes. Use trusted transports only.
 `venti/venti` runs in the foreground, reading `venti.conf` by default.
+Use `venti/readifile file` to read a configuration of up to 8192 bytes.
+For volumes larger than 256 KiB, the reader expects the embedded sector
+and stops at its first NUL after the header. Configuration readers and
+read-only arena tools such as `venti/rdarena` and `venti/printarenapart`
+accept byte ranges like `disk:8k-4104k` or a Plan 9 partition name like
+`disk:arenas`. The end of a byte range is exclusive. Named partitions
+can also reside in a primary Plan 9 MBR partition.
+
 Use `venti/conf -w image [config]` to replace the 8 KiB configuration
 sector at offset 248 KiB in an offline regular file. It reads stdin
 when the config path is omitted. `venti/conf image` prints the stored
