@@ -69,13 +69,10 @@ const Host = struct {
         return h.entries.items[i].stat();
     }
     fn session(h: *Host, in: *Io.Reader, out: *Io.Writer) !void {
-        var s = Session.init(h);
-        defer {
-            h.mutex.lockUncancelable(h.io);
-            defer h.mutex.unlock(h.io);
-            s.reset();
-        }
-        try lib.serve(h.io, in, out, .{ .mutex = &h.mutex, .debug_name = if (h.debug) "mntgen" else null }, &s, Session.dispatch);
+        var s = Session.init(h, out);
+        defer s.reset();
+        if (h.debug) s.server.debug_name = "mntgen";
+        try s.server.serve(in, &s, .{ .dispatch = Session.handle });
     }
 };
 
@@ -85,11 +82,17 @@ const Fid = struct {
     state: lib.ReadOnlyFid = .{},
 
     fn destroy(ref: *Fids.Fid) void {
-        if (ref.value.host) |h| h.drop(ref.value.path);
+        // The responder can release the last reference after dispatch,
+        // once the shared table lock has been released for output.
+        if (ref.value.host) |h| {
+            h.mutex.lockUncancelable(h.io);
+            defer h.mutex.unlock(h.io);
+            h.drop(ref.value.path);
+        }
     }
 };
 const Fids = lib.FidPool(Fid);
-const Requests = lib.RequestPool(Fids.Fid);
+const Server = lib.Responder(Fids.Fid);
 
 fn failure(reason: Str) Msg {
     return .{ .kind = .Rerror, .ename = reason };
@@ -98,22 +101,21 @@ fn failure(reason: Str) Msg {
 const Session = struct {
     host: *Host,
     fids: Fids,
-    requests: Requests,
-    limit: u32 = max,
+    server: Server,
     buf: [max]u8 = undefined,
 
-    fn init(h: *Host) Session {
+    fn init(h: *Host, out: *Io.Writer) Session {
         return .{
             .host = h,
             .fids = .{ .io = h.io, .allocator = h.a, .destroy = Fid.destroy },
-            .requests = .{ .io = h.io, .allocator = h.a },
+            .server = Server.init(h.io, h.a, out),
         };
     }
     fn reset(s: *Session) void {
-        s.requests.deinit();
+        s.server.deinit();
         s.fids.deinit();
     }
-    fn walk(s: *Session, t: *const Msg, request: *Requests.Entry) !Msg {
+    fn walk(s: *Session, t: *const Msg, request: *Server.Request) !Msg {
         const source = request.value.fid.?;
         const same = t.fid == t.newfid;
         const dest = if (same) source.retain() else try s.fids.alloc(t.newfid) orelse return failure("duplicate fid");
@@ -144,27 +146,35 @@ const Session = struct {
         complete = true;
         return r;
     }
-    fn dispatch(s: *Session, t: *const Msg, _: Io) !Msg {
+    fn handle(s: *Session, server: *Server, request: *Server.Request, t: *const Msg) !?Msg {
         const h = s.host;
-        const request = try s.requests.alloc(t.tag) orelse return failure("duplicate tag");
-        defer request.close();
-        defer s.requests.remove(t.tag).?.close();
         switch (t.kind) {
             .Tversion => {
                 s.fids.deinit();
                 if (t.msize <= 24 or !std.mem.startsWith(u8, t.version, "9P2000")) return failure("unknown 9P version");
-                s.limit = @min(t.msize, max);
-                return .{ .kind = .Rversion, .msize = s.limit, .version = "9P2000" };
+                return .{ .kind = .Rversion, .msize = @min(t.msize, max), .version = "9P2000" };
             },
-            .Tauth => return failure("authentication not required"),
-            .Tflush => return .{ .kind = .Rflush },
+            .Tauth => {
+                request.value.afid = try s.fids.alloc(t.afid) orelse return failure("duplicate fid");
+                s.fids.remove(t.afid).?.close();
+                return failure("mntgen: authentication not required");
+            },
             .Tattach => {
-                if (t.aname.len > 0) return failure("invalid attach specifier");
                 request.value.fid = try s.fids.alloc(t.fid) orelse return failure("duplicate fid");
+                if (t.afid != p.nofid) request.value.afid = s.fids.lookup(t.afid);
+                const missing = t.afid != p.nofid and request.value.afid == null;
+                if (missing or t.aname.len > 0) {
+                    s.fids.remove(t.fid).?.close();
+                    return failure(if (missing) "unknown fid" else "invalid attach specifier");
+                }
                 return .{ .kind = .Rattach, .qid = qid(0) };
             },
             else => {},
         }
+        // Only operations on shared generated directories need this lock.
+        // Version reset and final fid destruction acquire it independently.
+        try h.mutex.lock(h.io);
+        defer h.mutex.unlock(h.io);
         request.value.fid = switch (t.kind) {
             .Tclunk, .Tremove => s.fids.remove(t.fid),
             else => s.fids.lookup(t.fid),
@@ -172,7 +182,7 @@ const Session = struct {
         const f = &(request.value.fid orelse return failure("unknown fid")).value;
         if (f.state.check(t, true)) |reason| return failure(reason);
         switch (t.kind) {
-            .Twalk => return s.walk(t, request),
+            .Twalk => return try s.walk(t, request),
             .Topen => {
                 return .{ .kind = .Ropen, .qid = qid(f.path) };
             },
@@ -182,7 +192,7 @@ const Session = struct {
             },
             .Tread => {
                 if (f.path != 0) return .{ .kind = .Rread };
-                const buf = s.buf[0..lib.ReadOnlyFid.readCount(t.count, s.limit)];
+                const buf = s.buf[0..lib.ReadOnlyFid.readCount(t.count, server.limit)];
                 return .{ .kind = .Rread, .data = f.state.dir.read(t.offset, buf, h, Host.generate) catch return failure("bad offset") };
             },
             .Tclunk, .Tremove => {
@@ -190,6 +200,16 @@ const Session = struct {
             },
             else => return failure("permission denied"),
         }
+    }
+
+    // Drive individual test requests through the same tag and reply path.
+    fn dispatch(s: *Session, t: *const Msg) !Msg {
+        const out = s.server.output;
+        out.undo(out.buffered().len);
+        var frame: [max]u8 = undefined;
+        var input = Io.Reader.fixed(try t.encode(&frame));
+        try s.server.serve(&input, s, .{ .dispatch = Session.handle });
+        return Msg.decode(out.buffered());
     }
 };
 
@@ -220,38 +240,42 @@ test "an outstanding clone keeps a generated directory alive after disconnect" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .root = .{ .name = "/", .time = 0, .path = 0 } };
     defer h.deinit();
-    var a = Session.init(&h);
+    var buf: [max]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var a = Session.init(&h, &out);
     defer a.reset();
-    var b = Session.init(&h);
+    var b = Session.init(&h, &out);
     defer b.reset();
     var walk = Msg{ .kind = .Twalk, .fid = 1, .newfid = 2, .nwalk = 1 };
     walk.names[0] = "example";
     for ([_]*Session{ &a, &b }) |s| {
-        _ = try s.dispatch(&.{ .kind = .Tattach, .fid = 1 }, t.io);
-        try t.expectEqual(.Rwalk, (try s.dispatch(&walk, t.io)).kind);
+        _ = try s.dispatch(&.{ .kind = .Tattach, .fid = 1 });
+        try t.expectEqual(.Rwalk, (try s.dispatch(&walk)).kind);
     }
-    a.reset();
+    a.fids.deinit();
     try t.expectEqual(1, h.entries.items.len);
-    _ = try b.dispatch(&.{ .kind = .Twalk, .fid = 2, .newfid = 3 }, t.io);
+    _ = try b.dispatch(&.{ .kind = .Twalk, .fid = 2, .newfid = 3 });
     walk.fid = 2;
     walk.names[0] = "..";
-    _ = try b.dispatch(&walk, t.io);
+    _ = try b.dispatch(&walk);
     try t.expectEqual(1, h.entries.items[0].refs);
-    _ = try b.dispatch(&.{ .kind = .Topen, .fid = 1 }, t.io);
+    _ = try b.dispatch(&.{ .kind = .Topen, .fid = 1 });
     const read = Msg{ .kind = .Tread, .fid = 1, .count = 500 };
-    const entry = try p.Stat.decode((try b.dispatch(&read, t.io)).data);
+    const entry = try p.Stat.decode((try b.dispatch(&read)).data);
     try t.expectEqualStrings("example", entry.name);
-    _ = try b.dispatch(&.{ .kind = .Tclunk, .fid = 3 }, t.io);
-    try t.expectEqual(0, (try b.dispatch(&read, t.io)).data.len);
+    _ = try b.dispatch(&.{ .kind = .Tclunk, .fid = 3 });
+    try t.expectEqual(0, (try b.dispatch(&read)).data.len);
 }
 
 test "mntgen uses lib9p read-only fid checks before dispatching callbacks" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .root = .{ .name = "/", .time = 0, .path = 0 } };
     defer h.deinit();
-    var s = Session.init(&h);
+    var buf: [max]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var s = Session.init(&h, &out);
     defer s.reset();
-    _ = try s.dispatch(&.{ .kind = .Tattach, .fid = 1 }, t.io);
+    _ = try s.dispatch(&.{ .kind = .Tattach, .fid = 1 });
     const Case = struct { Msg, []const u8 };
     for ([_]Case{
         .{ .{ .kind = .Tcreate }, "create prohibited" },
@@ -272,7 +296,7 @@ test "mntgen uses lib9p read-only fid checks before dispatching callbacks" {
     }) |case| {
         var request = case[0];
         request.fid = 1;
-        const r = try s.dispatch(&request, t.io);
+        const r = try s.dispatch(&request);
         try t.expectEqual(case[1].len != 0, r.kind == .Rerror);
         try t.expectEqualStrings(case[1], r.ename);
     }
@@ -282,26 +306,73 @@ test "mntgen duplicate tags leave the original request and generated directory l
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .root = .{ .name = "/", .time = 0, .path = 0 } };
     defer h.deinit();
-    var s = Session.init(&h);
+    var buf: [max]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var s = Session.init(&h, &out);
     defer s.reset();
-    _ = try s.dispatch(&.{ .kind = .Tattach, .fid = 1 }, t.io);
+    _ = try s.dispatch(&.{ .kind = .Tattach, .fid = 1 });
     var walk = Msg{ .kind = .Twalk, .fid = 1, .newfid = 2, .nwalk = 2 };
     walk.names[0] = "generated";
     walk.names[1] = "absent";
-    try t.expectEqual(1, (try s.dispatch(&walk, t.io)).nwalk);
+    try t.expectEqual(1, (try s.dispatch(&walk)).nwalk);
     try t.expect(s.fids.lookup(2) == null);
     walk.nwalk = 1;
-    try t.expectEqual(.Rwalk, (try s.dispatch(&walk, t.io)).kind);
-    const held = (try s.requests.alloc(7)).?;
+    try t.expectEqual(.Rwalk, (try s.dispatch(&walk)).kind);
+    const held = (try s.server.requests.alloc(7)).?;
     held.value.fid = s.fids.lookup(2).?;
     var clunk = Msg{ .kind = .Tclunk, .tag = 7, .fid = 2 };
-    try t.expectEqualStrings("duplicate tag", (try s.dispatch(&clunk, t.io)).ename);
+    try t.expectEqualStrings("duplicate tag", (try s.dispatch(&clunk)).ename);
     clunk.tag = 8;
-    try t.expectEqual(.Rclunk, (try s.dispatch(&clunk, t.io)).kind);
+    try t.expectEqual(.Rclunk, (try s.dispatch(&clunk)).kind);
     try t.expectEqual(1, h.entries.items.len);
-    s.requests.remove(7).?.close();
+    s.server.requests.remove(7).?.close();
     held.close();
     try t.expectEqual(0, h.entries.items.len);
     walk.tag = 7;
-    try t.expectEqual(.Rwalk, (try s.dispatch(&walk, t.io)).kind);
+    try t.expectEqual(.Rwalk, (try s.dispatch(&walk)).kind);
+}
+
+test "mntgen responder checks auth and attach fids before validating names" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .root = .{ .name = "/", .time = 0, .path = 0 } };
+    defer h.deinit();
+    var walk = Msg{ .kind = .Twalk, .fid = 2, .newfid = 3, .nwalk = 1 };
+    walk.names[0] = "x";
+    const Case = struct { Msg, p.Kind, Str };
+    const cases = [_]Case{
+        .{ .{ .kind = .Tversion, .version = "9P2000", .msize = 128 }, .Rversion, "" },
+        .{ .{ .kind = .Tauth, .afid = 1 }, .Rerror, "mntgen: authentication not required" },
+        .{ .{ .kind = .Tattach, .fid = 1, .afid = 77 }, .Rerror, "unknown fid" },
+        .{ .{ .kind = .Tattach, .fid = 1 }, .Rattach, "" },
+        .{ .{ .kind = .Tattach, .fid = 1, .afid = 77, .aname = "x" }, .Rerror, "duplicate fid" },
+        .{ .{ .kind = .Tauth, .afid = 1 }, .Rerror, "duplicate fid" },
+        .{ .{ .kind = .Tattach, .fid = 2, .afid = 1, .aname = "x" }, .Rerror, "invalid attach specifier" },
+        .{ .{ .kind = .Tattach, .fid = 2, .afid = 1 }, .Rattach, "" },
+        .{ walk, .Rwalk, "" },
+        .{ .{ .kind = .Tflush, .oldtag = 9 }, .Rflush, "" },
+        .{ .{ .kind = .Tclunk, .fid = 3 }, .Rclunk, "" },
+        .{ .{ .kind = .Tread, .fid = 1, .count = 100 }, .Rread, "" },
+        .{ walk, .Rwalk, "" },
+    };
+    var wire: [512]u8 = undefined;
+    var len: usize = 0;
+    for (cases) |case| {
+        var msg = case[0];
+        msg.tag = 1;
+        len += (try msg.encode(wire[len..])).len;
+    }
+    var input = Io.Reader.fixed(wire[0..len]);
+    var out = Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try h.session(&input, &out.writer);
+    try t.expectEqual(0, h.entries.items.len);
+    var replies = Io.Reader.fixed(out.written());
+    for (cases) |case| {
+        const msg = (try lib.receive(&replies, &wire)).?;
+        try t.expectEqual(1, msg.tag);
+        try t.expectEqual(case[1], msg.kind);
+        try t.expectEqualStrings(case[2], msg.ename);
+        if (msg.kind == .Rread) try t.expectEqual(0, msg.data.len);
+    }
+    try t.expectEqual(0, replies.bufferedLen());
 }
