@@ -8,7 +8,7 @@ fn report(io: Io, dir: Io.Dir, timezone: ?Str, now: i64, out: *Io.Writer) !void 
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
-        _ = @import("ip.zig").parseip(entry.name) catch continue;
+        _ = @import("ip.zig").parseipStrict(entry.name) catch continue;
         // syncbinding looks at the first 511 bytes. A shorter rewrite may
         // leave trailing bytes after the second newline.
         var buf: [511]u8 = undefined;

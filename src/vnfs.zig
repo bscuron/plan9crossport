@@ -38,14 +38,14 @@ const Rule = struct {
     mask: ip.Address,
     fn parse(permit: bool, s: Str) !Rule {
         const pair = std.mem.cutScalar(u8, s, '/');
-        const address = try ip.parseip(if (pair) |p| p[0] else s);
+        const address = try ip.parseipStrict(if (pair) |p| p[0] else s);
         var mask: ip.Address = @splat(255);
         if (pair) |p| {
             if (std.fmt.parseInt(u8, p[1], 10)) |bits| {
                 const prefix: u8 = if (ip.isv4(address)) 96 else 0;
                 if (bits > 128 - prefix) return error.InvalidMask;
                 mask = ip.mask(prefix + bits);
-            } else |_| mask = try ip.parseipmask(p[1]);
+            } else |_| mask = try ip.parseipmaskStrict(p[1]);
         }
         return .{ .permit = permit, .address = ip.maskip(address, mask), .mask = mask };
     }

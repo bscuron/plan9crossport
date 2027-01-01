@@ -5,12 +5,50 @@ const v4prefix = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255 };
 pub fn isv4(ip: Address) bool {
     return std.mem.eql(u8, ip[0..12], &v4prefix);
 }
-pub fn parseip(text: Str) !Address {
+/// Callers validating access rules and file names require a complete address.
+pub fn parseipStrict(text: Str) !Address {
     return switch (try std.Io.net.IpAddress.parse(text, 0)) {
         .ip4 => |v| v4prefix ++ v.bytes,
         .ip6 => |v| v.bytes,
     };
 }
+/// Plan 9 consumes up to eight hexadecimal words. A dotted suffix
+/// switches to base-zero IPv4 octets, as does a lone numeric word.
+pub fn parseip(text: Str) !Address {
+    var result: Address = @splat(0);
+    var rest = std.mem.sliceTo(text, 0);
+    var i: usize = 0;
+    var gap: usize = 0;
+    var v4 = true;
+    while (i < result.len and rest.len != 0) {
+        const word = @import("strtol.zig").unsignedHex(rest);
+        if ((word.rest.len == 0 and i == 0) or std.mem.startsWith(u8, word.rest, ".")) {
+            if (i > result.len - 4) return error.InvalidAddress;
+            _ = v4parseip(result[i..][0..4], rest);
+            i += 4;
+            break;
+        }
+        std.mem.writeInt(u16, result[i..][0..2], @truncate(word.value), .big);
+        i += 2;
+        rest = word.rest;
+        if (std.mem.startsWith(u8, rest, ":")) {
+            v4 = false;
+            rest = rest[1..];
+            if (std.mem.startsWith(u8, rest, ":")) {
+                gap = i;
+                rest = rest[1..];
+            }
+        }
+    }
+    if (i < result.len) {
+        const end = gap + result.len - i;
+        std.mem.copyBackwards(u8, result[end..], result[gap..i]);
+        @memset(result[gap..end], 0);
+    }
+    if (v4) @memset(result[10..12], 255);
+    return result;
+}
+
 pub fn defmask(ip: Address) u8 {
     return switch (ip[12] >> 6) {
         0, 1 => 104,
@@ -23,8 +61,17 @@ pub fn mask(bits: u8) Address {
     for (0..@min(bits, 128)) |i| m[i / 8] |= @as(u8, 0x80) >> @intCast(i % 8);
     return m;
 }
-pub fn parseipmask(s: Str) !Address {
+pub fn parseipmaskStrict(s: Str) !Address {
     if (std.mem.startsWith(u8, s, "/")) return mask(try std.fmt.parseInt(u8, s[1..], 10));
+    var m = try parseipStrict(s);
+    if (isv4(m)) @memset(m[0..12], 255);
+    return m;
+}
+pub fn parseipmask(s: Str) !Address {
+    if (std.mem.startsWith(u8, s, "/")) {
+        const bits = @import("strtol.zig").atoi(s[1..]);
+        return mask(@intCast(std.math.clamp(bits, 0, 128)));
+    }
     var m = try parseip(s);
     if (isv4(m)) @memset(m[0..12], 255);
     return m;
@@ -36,10 +83,10 @@ pub fn maskip(ip: Address, m: Address) Address {
 }
 pub fn parseether(s: Str) ![6]u8 {
     var bytes: [6]u8 = undefined;
-    var rest = s;
+    var rest = std.mem.sliceTo(s, 0);
     for (&bytes) |*b| {
         if (rest.len < 2) return error.InvalidAddress;
-        b.* = try std.fmt.parseInt(u8, rest[0..2], 16);
+        b.* = @truncate(@import("strtol.zig").unsignedHex(rest[0..2]).value);
         rest = rest[2..];
         if (rest.len != 0 and rest[0] == ':') rest = rest[1..];
     }
@@ -174,4 +221,15 @@ pub fn v4parsecidr(dst: *[4]u8, netmask: *[4]u8, text: Str) Str {
     const prefix: i32 = @bitCast(@as(u32, @truncate(bits.value)));
     netmask.* = mask(@intCast(std.math.clamp(prefix, 0, 32)))[0..4].*;
     return bits.rest;
+}
+
+test "libip shorthand is distinct from strict input validation" {
+    const t = std.testing;
+    try t.expectEqual(try parseipStrict("10.0.0.1"), try parseip("10.1"));
+    try t.expectEqual(try parseipStrict("::1:2:3"), try parseip("1:2:3"));
+    try t.expectEqual(mask(64), try parseipmask("/0x40"));
+    try t.expect(std.meta.isError(parseipStrict("10.1")));
+    try t.expect(std.meta.isError(parseipmaskStrict("not-a-mask")));
+    // An IPv4 suffix needs two words. The C parser would overrun its buffer.
+    try t.expectError(error.InvalidAddress, parseip("1:2:3:4:5:6:7:192.0.2.1"));
 }
