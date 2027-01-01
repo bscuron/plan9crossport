@@ -216,8 +216,7 @@ const Editor = struct {
     stamp: ?Stamp = null,
     quiet: bool = true,
     undo_dot: ?Range = null,
-    substitution: ?Range = null,
-    transfer_dot: ?struct { at: usize, runes: usize, local: bool = false } = null,
+    pending_dot: ?struct { at: usize, runes: usize, local: bool = false } = null,
     scratch: Alloc = std.heap.page_allocator,
     loaded: bool = false,
     close_warned: bool = false,
@@ -630,8 +629,7 @@ const Editor = struct {
         e.unordered = false;
         e.changes.clearRetainingCapacity();
         e.undo_dot = null;
-        e.substitution = null;
-        e.transfer_dot = null;
+        e.pending_dot = null;
     }
     // Acme applies its edit log backwards. Overlapping changes can move a
     // later target past EOF, so constrain the original rune addresses at
@@ -666,19 +664,12 @@ const Editor = struct {
         const selection = if (e.acme_edit) e.acmeSelection() else null;
         var result = Io.Writer.Allocating.init(e.a);
         var pos: usize = 0;
-        var substart: ?usize = null;
         for (e.changes.items) |edit| {
             try result.writer.writeAll(e.text[pos..edit.range.start]);
             const start = result.written().len;
-            if (e.substitution) |sub| {
-                if (edit.range.start >= sub.start and substart == null and start >= edit.range.start - sub.start) substart = start - (edit.range.start - sub.start);
-            }
             try result.writer.writeAll(edit.text);
             e.dot = span(start, result.written().len);
             pos = edit.range.end;
-        }
-        if (substart) |start| {
-            if (e.substitution.?.end >= pos) e.dot = span(start, result.written().len + (e.substitution.?.end - pos));
         }
         if (selection) |dot| e.dot = dot;
         try result.writer.writeAll(e.text[pos..]);
@@ -743,10 +734,11 @@ const Editor = struct {
         e.checkpointReserved(e.undo_dot orelse old);
         e.history.items[e.history.items.len - 1].range_log = log;
         e.mark = e.editedRange(e.mark, log, output, false);
-        if (e.transfer_dot) |dot| {
+        if (e.pending_dot) |dot| {
             if (dot.local) {
-                // copy() sets ndot at the destination before the merge
-                // log shifts it. Its width may extend past the old EOF.
+                // sam stores the last subcommand's ndot in original
+                // coordinates, then applies the merged edits to it.
+                // Its width may extend past the old EOF.
                 e.dot = adjustRunes(runeCount(e.text[0..dot.at]), dot.runes, log, output, false);
             } else e.selectTransferred(output, dot.at, dot.runes);
         }
@@ -871,7 +863,7 @@ const Editor = struct {
     fn executeAt(e: *Editor, group: *ChangeGroup, rest: Parser, initial: Range, depth: usize, addr: ?Range) anyerror!void {
         // filemark saves dot at the first logged edit. Loops, braces and
         // conditionals install their own dot before invoking a subcommand.
-        // Keep the outer selection for rollback if the group later fails.
+        // The same selection is restored on rollback and on undo.
         const capture = depth > 0 and !e.acme_edit and e.changes.items.len == 0;
         defer {
             if (capture and e.undo_dot == null and e.changes.items.len != 0) e.undo_dot = initial;
@@ -961,7 +953,7 @@ const Editor = struct {
                 e.mark = d;
             },
             'd' => {
-                if (e.acme_edit) e.dot = span(d.start, d.start);
+                if (e.acme_edit) e.dot = span(d.start, d.start) else e.pending_dot = .{ .at = d.start, .runes = 0, .local = true };
                 try e.change(d, "");
             },
             'a', 'i', 'c' => {
@@ -970,6 +962,7 @@ const Editor = struct {
                 const delim = p.delimiter(e.acme_edit);
                 const value = try p.field(e.a, delim, .text);
                 try p.finish();
+                if (!e.acme_edit) e.pending_dot = .{ .at = if (cmd == 'i') d.start else d.end, .runes = runeCount(value), .local = true };
                 if (cmd == 'c') {
                     try e.replace(d, value);
                 } else {
@@ -1001,13 +994,13 @@ const Editor = struct {
                     if (depth != 0) e.dot = initial;
                     try target.change(span(to, to), s);
                     if (moving) try e.change(d, "");
-                    if (target.transfer_dot) |*dot| dot.runes = n else target.transfer_dot = .{ .at = to, .runes = n };
-                    if (moving and e.transfer_dot == null) e.transfer_dot = .{ .at = if (position >= d.end) d.start else initial.start, .runes = n };
+                    if (target.pending_dot) |*dot| dot.runes = n else target.pending_dot = .{ .at = to, .runes = n };
+                    if (moving and e.pending_dot == null) e.pending_dot = .{ .at = if (position >= d.end) d.start else initial.start, .runes = n };
                 } else {
                     if (moving and to >= d.end) try e.change(d, "");
                     try e.change(span(to, to), s);
                     if (moving and to < d.end) try e.change(d, "");
-                    if (depth == 0) e.transfer_dot = .{ .at = to, .runes = n, .local = true };
+                    e.pending_dot = .{ .at = to, .runes = n, .local = true };
                 }
             },
             '=' => {
@@ -1076,6 +1069,7 @@ const Editor = struct {
                     }
                     try p.finish();
                 }
+                var sub_width = if (!e.acme_edit and cmd == 's') runeCount(s) else 0;
                 var pos = d.start;
                 var prev = d.start;
                 var n: usize = 0;
@@ -1093,6 +1087,7 @@ const Editor = struct {
                                 try e.acmeSubstitute(&m.groups, replacement, &value.writer)
                             else
                                 try m.substitute(e.text, replacement, &value.writer);
+                            if (!e.acme_edit) sub_width = sub_width - runeCount(e.text[hit.start..hit.end]) + runeCount(value.written());
                             try e.replace(hit, value.written());
                             if (!global) break;
                         }
@@ -1101,7 +1096,7 @@ const Editor = struct {
                 }
                 // Acme emits the tail only on search failure, not after stepping past the end.
                 if (cmd == 'y' and (!e.acme_edit or pos <= d.end)) try e.execute(group, p.s, span(prev, d.end), depth + 1);
-                if (!e.acme_edit and cmd == 's' and n >= nth) e.substitution = d;
+                if (!e.acme_edit and cmd == 's') e.pending_dot = .{ .at = d.start, .runes = sub_width, .local = true };
                 if (cmd == 's' and n < nth and !group.text_loop and !group.file_loop) return error.Substitution;
             },
             '}' => return error.UnmatchedBrace,
@@ -1138,7 +1133,7 @@ const ChangeGroup = struct {
         for (g.entries.items) |entry| {
             // A direct reload or undo may have replaced the buffer.
             const text = entry.editor.text;
-            if (text.ptr == entry.original.ptr and text.len == entry.original.len) entry.editor.dot = entry.old;
+            if (text.ptr == entry.original.ptr and text.len == entry.original.len) entry.editor.dot = entry.editor.undo_dot orelse entry.old;
         }
         g.entries.deinit(g.a);
     }
@@ -3121,4 +3116,41 @@ test "sam undo restores the selection at the first logged change in nested comma
         try t.expectEqualStrings(original, e.text);
         try t.expectEqualStrings(case[1], e.text[e.dot.start..e.dot.end]);
     }
+}
+
+test "sam group applies merged changes to the last requested selection" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    for ([_]usize{ 4, 50, 51 }) |gap| {
+        var text = Io.Writer.Allocating.init(a);
+        try text.writer.writeAll("abc\n");
+        for (1..gap) |_| try text.writer.writeAll("二");
+        try text.writer.writeAll("\n123\n");
+        var e = Editor{ .a = a, .out = &out.writer, .text = text.written(), .dot = span(0, 0) };
+        var input = Io.Reader.fixed("{\n1d\n3i/é/\n}\n");
+        try e.command((try readCommand(a, &input, 0)).?);
+        const selection = if (gap <= 50) @as(Str, "二") else "é";
+        try t.expectEqualStrings(selection, e.text[e.dot.start..e.dot.end]);
+        try e.command("u");
+        try t.expectEqualStrings(text.written(), e.text);
+        try e.command("u-1");
+        try t.expectEqualStrings(selection, e.text[e.dot.start..e.dot.end]);
+    }
+}
+
+test "sam rollback restores dot at the first edit of an addressed group" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    var e = Editor{ .a = a, .out = &out.writer, .text = "abc\nxyz\n123\n", .dot = span(4, 8) };
+    var input = Io.Reader.fixed(",{\n1d\n3s/missing/z/\n}\n");
+    try t.expectError(error.Substitution, e.command((try readCommand(a, &input, 0)).?));
+    try t.expectEqualStrings("abc\nxyz\n123\n", e.text);
+    try t.expectEqual(span(0, e.text.len), e.dot);
+    try t.expectEqual(0, e.history.items.len);
 }
