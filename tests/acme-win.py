@@ -61,6 +61,8 @@ def exercise(prefix, mode="cooked"):
                 script = "stty -echo; printf 'Enter passphrase: '; read discard; stty echo; echo ok; read done"
             elif mode == "interrupt":
                 script = "stty -a >modes; echo run; stty raw -echo; exec /bin/dd bs=1 of=typed 2>/dev/null"
+            elif mode == "output":
+                script = r"stty -opost; printf 'start\r\nabc\b \bD\r\r\nold\rnew\r\n'; read done"
             child = sp.Popen([tools / "win", "-n", "test", "/bin/sh", "-c", script],
                              start_new_session=True, **opts)
             for _ in range(100):
@@ -68,6 +70,9 @@ def exercise(prefix, mode="cooked"):
                                                  timeout=4, **opts):
                     break
                 time.sleep(.05)
+            if mode == "output":
+                expect(b"start\nabcD\n\nnew\n")
+                return
             initial = {"raw": b"nocook cook\n", "prompt": b"Enter passphrase: "}.get(mode, b"run\n")
             expect(initial)
             time.sleep(.3)
@@ -162,4 +167,5 @@ if __name__ == "__main__":
     exercise(Path(sys.argv[1]), "raw")
     exercise(Path(sys.argv[1]), "interrupt")
     exercise(Path(sys.argv[1]), "prompt")
-    print("Acme win interrupted typing, B2 echo, Send and raw input passed")
+    exercise(Path(sys.argv[1]), "output")
+    print("Acme win interrupted typing, B2 echo, Send, raw input and output corrections passed")
