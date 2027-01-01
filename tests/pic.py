@@ -40,7 +40,18 @@ sizes = [
     "\t4 3", "4 3", "  2.5 3.5", " -2 1", " 0 1", " 3 0",
     " 12 10", " 12 20", " 10 13", " 1 13", " 8.5 11",
 ]
+# circgen saves the dimensions before warning. A bad radius skips
+# the picture and consumes a physical line of diagnostic context.
+radius_warnings = [
+    "circle rad 0", "ellipse ht -1", "circle rad -1\nbox",
+    "box\nellipse wid -1 ht -2", "circle rad", "ellipse diam",
+    "circle rad 0; print Here", "ellipse diam 0\nprint Here\nbox",
+    "circle rad 0\n.PE\n.PS\nbox", "circle rad 0\n.PE\n.PS\ncircle same",
+    'copy "warn"\nprint 2', 'copy "warn_eof"\nprint 2',
+    "A: ellipse wid 3 ht 0", "print 42\ncircle diam -2.5",
+]
 documents = [
+    *(f"before\n.PS\n{body}\n.PE\nafter\n" for body in radius_warnings),
     "".join(f".PS{opts}\nbox wid 2 ht 1\n.PE\n" for opts in sizes),
     ".PS\nline right 13\n.PE\n.PS\nline up 14\n.PE\n",
     ".PS\nmaxpswid=3\nmaxpsht=2\nbox wid 10 ht 12\n.PE\n",
@@ -183,6 +194,8 @@ def run(command, source, *args):
 with tempfile.TemporaryDirectory() as tmp:
     Path(tmp, "outer").write_text("before outer\n.PS <inner\nafter outer\n")
     Path(tmp, "inner").write_text("before inner\n.PS\nprint 10\n.PE\nafter inner\n")
+    Path(tmp, "warn").write_text("ellipse ht 0\nbox\nprint 8\n")
+    Path(tmp, "warn_eof").write_text("circle rad 0\n")
     Path(tmp, "good").write_text("print 4\n")
     Path(tmp, "bad").write_text('print 5\ncopy "missing"\nprint 6\n')
     Path(tmp, "nested").write_text('copy "bad"\nprint 7\n')
