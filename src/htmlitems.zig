@@ -427,9 +427,9 @@ pub const Docinfo = struct {
     }
 };
 
-// build.c maintains independent, bounded stacks for list types, counters
-// and definition-list hanging indents. Each LI pushes its successor count.
-fn ListStack(comptime T: type) type {
+// build.c uses independent Nestmax stacks for lists and font state.
+// A failed push still leaves the following close tag free to pop.
+fn BuildStack(comptime T: type) type {
     return struct {
         entries: [40]T = undefined,
         len: usize = 0,
@@ -497,20 +497,20 @@ const ListType = enum {
     }
 };
 
-fn listNumber(tok: Token, key: Str, default: i64) i64 {
+fn signedNumber(tok: Token, key: Str, default: i64) i64 {
     const value = tok.attribute(key) orelse return default;
     return if (value.len == 0) default else signedDecimal(value);
 }
 
 // The formatter and structured parser both follow build.c's unusual
-// rule that closing a list pops one counter, not the entire list scope.
+// rule that each LI pushes its successor count and closing a list pops one counter.
 pub const ListState = struct {
-    types: ListStack(ListType) = .{},
-    counts: ListStack(i64) = .{},
+    types: BuildStack(ListType) = .{},
+    counts: BuildStack(i64) = .{},
 
     pub fn enter(l: *ListState, tok: Token) void {
         l.types.push(ListType.fromToken(tok, if (tok.is("ol")) .decimal else .disc));
-        l.counts.push(listNumber(tok, "start", 1));
+        l.counts.push(signedNumber(tok, "start", 1));
     }
 
     pub fn leave(l: *ListState) bool {
@@ -526,7 +526,7 @@ pub const ListState = struct {
         const previous = l.types.top() orelse return null;
         const kind = ListType.fromToken(tok, previous);
         if (kind != previous) l.types.push(kind);
-        const n = listNumber(tok, "value", l.counts.top() orelse 1);
+        const n = signedNumber(tok, "value", l.counts.top() orelse 1);
         l.counts.push(n + 1);
         return .{
             .text = try kind.marker(a, n),
@@ -561,11 +561,11 @@ const Builder = struct {
 
     state: u32 = IFwrap,
     lists: ListState = .{},
-    definitions: ListStack(bool) = .{},
+    definitions: BuildStack(bool) = .{},
     skip_white: bool = false,
     skipping: bool = false,
-    fonts: std.ArrayList(u8) = .empty,
-    sizes: std.ArrayList(i64) = .empty,
+    fonts: BuildStack(u8) = .{},
+    sizes: BuildStack(i64) = .{},
     colors: std.ArrayList(u32) = .empty,
     offsets: std.ArrayList(u8) = .empty,
     justify: std.ArrayList(Align) = .empty,
@@ -737,11 +737,11 @@ const Builder = struct {
             b.header_bold = false;
             b.state |= IFcleft | IFcright;
             if (open) {
-                try b.sizes.append(b.a, 5 -| h);
-                try b.fonts.append(b.a, if (h == 1) 2 else b.fonts.getLastOrNull() orelse 0);
+                b.sizes.push(5 -| h);
+                b.fonts.push(if (h == 1) 2 else b.fonts.top() orelse 0);
             } else {
-                _ = b.sizes.pop();
-                _ = b.fonts.pop();
+                b.sizes.pop();
+                b.fonts.pop();
             }
         }
         if (open) {
@@ -765,7 +765,7 @@ const Builder = struct {
     fn textData(b: *Builder, s: Str) Item.Data {
         return .{ .text = .{
             .s = s,
-            .fnt = (if (b.header_bold) @as(u8, 2) else b.fonts.getLastOrNull() orelse 0) * 5 + @as(u8, @intCast(std.math.clamp(b.sizes.getLastOrNull() orelse 2, 0, 4))),
+            .fnt = (if (b.header_bold) @as(u8, 2) else b.fonts.top() orelse 0) * 5 + @as(u8, @intCast(std.math.clamp(b.sizes.top() orelse 2, 0, 4))),
             .fg = b.colors.getLastOrNull() orelse b.doc.text,
             .voff = b.offsets.getLastOrNull() orelse 128,
             .ul = b.lines.getLastOrNull() orelse 0,
@@ -1313,8 +1313,8 @@ const TableContext = struct {
             .background = cell.background,
             .skip_white = true,
             .state = if (nowrap) 0 else IFwrap,
-            .fonts = try outer.fonts.clone(outer.a),
-            .sizes = try outer.sizes.clone(outer.a),
+            .fonts = outer.fonts,
+            .sizes = outer.sizes,
             .colors = try outer.colors.clone(outer.a),
             .size_adjust = outer.size_adjust,
             .header_bold = header or outer.header_bold,
@@ -1379,7 +1379,7 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         const normalized = try html.sourceText(a, data, encoding);
         b.state = 0;
         b.literal = true;
-        try b.fonts.append(a, 3);
+        b.fonts.push(3);
         try b.literalText(normalized);
         doc.items = b.first;
         return doc;
@@ -1505,10 +1505,10 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             if (open) {
                 b.skip_white = false;
                 b.state &= ~@as(u32, IFwrap);
-                try b.fonts.append(a, 3);
+                b.fonts.push(3);
             } else {
                 b.state |= IFwrap;
-                if (b.literal) _ = b.fonts.pop();
+                if (b.literal) b.fonts.pop();
             }
             b.literal = open;
         } else if (open and tok.is("br")) {
@@ -1528,34 +1528,35 @@ fn parseDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
             doc.alink = color(tok, "alink", doc.alink);
             if (doc.text != current_fg) b.colors.clearRetainingCapacity();
         } else if (open and tok.is("basefont")) {
-            b.size_adjust = @as(i64, number(tok, "size", 3)) - 3;
+            b.size_adjust = signedNumber(tok, "size", 3) - 3;
         } else if (tok.is("font")) {
             b.header_bold = false;
             if (open) {
-                var sz = b.sizes.getLastOrNull() orelse 2;
-                if (tok.attribute("size")) |input| {
-                    if (input.len != 0) {
-                        const n = std.fmt.parseInt(i32, input, 10) catch 0;
-                        sz = if (input[0] == '+' or input[0] == '-') 2 + b.size_adjust + n else @as(i64, n) - 1;
-                    }
+                var sz = b.sizes.top() orelse 2;
+                if (tok.value("size")) |input| {
+                    sz = switch (input[0]) {
+                        '+' => 2 + b.size_adjust + signedDecimal(input[1..]),
+                        '-' => 2 + b.size_adjust - signedDecimal(input[1..]),
+                        else => signedDecimal(input) - 1,
+                    };
                 }
-                try b.sizes.append(a, sz);
+                b.sizes.push(sz);
                 try b.colors.append(a, color(tok, "color", b.colors.getLastOrNull() orelse doc.text));
-            } else if (b.colors.pop() != null) _ = b.sizes.pop();
+            } else if (b.colors.pop() != null) b.sizes.pop();
         } else if (tok.is("big") or tok.is("small")) {
             b.header_bold = false;
-            if (open) try b.sizes.append(a, b.size_adjust + @as(i64, if (tok.is("big")) 3 else 1)) else _ = b.sizes.pop();
+            if (open) b.sizes.push(b.size_adjust + @as(i64, if (tok.is("big")) 3 else 1)) else b.sizes.pop();
         } else if (tok.is("sup") or tok.is("sub")) {
             b.header_bold = false;
             if (open) {
                 const offset = b.offsets.getLastOrNull() orelse 128;
                 try b.offsets.append(a, if (tok.is("sup")) offset -% 6 else offset +% 4);
-                try b.sizes.append(a, (b.sizes.getLastOrNull() orelse 2) - 1);
-            } else if (b.offsets.pop() != null) _ = b.sizes.pop();
+                b.sizes.push((b.sizes.top() orelse 2) - 1);
+            } else if (b.offsets.pop() != null) b.sizes.pop();
         } else if (font(tok)) |style| {
             b.header_bold = false;
             if (tok.is("address")) b.block(true);
-            if (open) try b.fonts.append(a, style) else _ = b.fonts.pop();
+            if (open) b.fonts.push(style) else b.fonts.pop();
         } else if (tok.is("u") or tok.is("strike") or tok.is("s")) {
             if (open) try b.lines.append(a, if (tok.is("u")) 1 else 2) else _ = b.lines.pop();
         }
@@ -1941,6 +1942,34 @@ test "libhtml repeated body preserves the active font stack when its foreground 
         try t.expectEqualStrings(&.{letter}, text.s);
         try t.expectEqual(fg, text.fg);
         try t.expectEqual(@as(u8, if (i == 4) 2 else 3), text.fnt);
+        item = item.?.next;
+    }
+    try t.expect(item == null);
+}
+
+test "libhtml signed base sizes and decimal font size prefixes" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<basefont size=-1><font size=+3>x</font><font size=' 5px'>a</font>" ++
+        "<font size='4_2'>b</font><basefont size=4><font size='+ 1'>c</font><font size='-2pt'>d</font>", "", .utf8);
+    defer doc.deinit();
+    var item = doc.items;
+    for ([_]u8{ 1, 4, 3, 4, 1 }) |fnt| {
+        try t.expectEqual(fnt, item.?.data.text.fnt);
+        item = item.?.next;
+    }
+    try t.expect(item == null);
+}
+
+test "libhtml font style and size stacks stop independently at Nestmax" {
+    const t = std.testing;
+    const italic: [39][3]u8 = @splat("<i>".*);
+    const big: [39][5]u8 = @splat("<big>".*);
+    const input = std.mem.asBytes(&italic) ++ "<b><tt>x</tt>y</b>z" ++ std.mem.asBytes(&big) ++ "<small><big>a</big>b</small>c";
+    var doc = try parsehtml(t.allocator, input, "", .utf8);
+    defer doc.deinit();
+    var item = doc.items;
+    for ([_]u8{ 12, 7, 7, 6, 8, 8 }) |fnt| {
+        try t.expectEqual(fnt, item.?.data.text.fnt);
         item = item.?.next;
     }
     try t.expect(item == null);
