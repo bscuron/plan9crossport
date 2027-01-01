@@ -210,6 +210,35 @@ void moveparent(void) {
     freescreen(parent);
     freeimage(base);
 }
+void attachscreen(void) {
+    Image *base,*bottom,*top;
+    Screen *s,*other;
+    int pub,id;
+    for(pub=0;pub<=1;pub++){
+        base=allocimage(display,Rect(0,0,8,8),XRGB32,0,DBlack);
+        s=allocscreen(base,display->black,pub);
+        if(!s)sysfatal("screen: %r");
+        id=s->id;
+        print("bad channel %d\n",publicscreen(display,id,GREY1)==nil);
+        other=publicscreen(display,id,base->chan);
+        if(!other)sysfatal("second attachment: %r");
+        if(freescreen(s)<0)sysfatal("release first: %r");
+        bottom=allocwindow(other,Rect(1,1,7,7),Refbackup,DWhite);
+        if(!bottom)sysfatal("bottom: %r");
+        if(freescreen(other)<0)sysfatal("release second: %r");
+        sample(base,"detached");
+        s=publicscreen(display,id,base->chan);
+        if(!s)sysfatal("reattach: %r");
+        top=allocwindow(s,Rect(3,2,5,6),Refbackup,DBlack);
+        if(!top)sysfatal("top: %r");
+        sample(base,"attached again");
+        freeimage(top);
+        freeimage(bottom);
+        freescreen(s);
+        print("closed %d\n",publicscreen(display,id,base->chan)==nil);
+        freeimage(base);
+    }
+}
 void main(int argc, char **argv) {
   Mouse m;
   Rectangle r;
@@ -235,6 +264,7 @@ void main(int argc, char **argv) {
   drawbase();
   freescreenbase();
   moveparent();
+  attachscreen();
   closedisplay(display);
   exits(nil);
 }

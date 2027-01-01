@@ -20,7 +20,9 @@ const Stack = struct {
     parent: ?View = null,
     state: layer.Screen,
     fill: union(enum) { id: u32, saved: *SavedFill },
-    released: bool = false,
+    // A and S each add a client attachment. Live windows independently
+    // keep the screen available for reattachment after the last F.
+    attachments: usize = 1,
     fn deinit(s: *Stack) void {
         if (s.fill == .saved) {
             const saved = s.fill.saved;
@@ -339,21 +341,17 @@ pub const Device = struct {
         try d.fillBackground(stack, v.window.screenr, v.window.image.r.min);
         stack.state.delete(v.window);
     }
-    fn releaseScreen(d: *Device, id: u32) !void {
+    fn collectScreen(d: *Device, id: u32) !void {
         var current = id;
         while (true) {
             const stack = d.screens.getPtr(current) orelse return error.UnknownScreen;
-            if (stack.state.layers.items.len != 0) {
-                stack.released = true;
-                return;
-            }
+            if (stack.attachments != 0 or stack.state.layers.items.len != 0) return;
             const parent = if (stack.base == null) stack.parent else null;
             stack.deinit();
             _ = d.screens.remove(current);
             // This screen held the last reference to its parent's window.
             const v = parent orelse return;
             try d.deleteWindow(v);
-            if (!d.screens.getPtr(v.screen).?.released) return;
             current = v.screen;
         }
     }
@@ -445,12 +443,26 @@ pub const Device = struct {
                     errdefer stack.deinit();
                     try d.screens.put(d.a, screen, .{ .base = base, .parent = d.views.get(base), .state = stack, .fill = .{ .id = fill } });
                 },
-                'F' => try d.releaseScreen(try number(&r)),
+                'S' => {
+                    // The screen map is per client. Its owner may attach even
+                    // if the screen was not published to other clients.
+                    const id = try number(&r);
+                    const chan = try number(&r);
+                    const stack = d.screens.getPtr(id) orelse return error.UnknownScreen;
+                    if (stack.state.image.chan != chan) return error.BadChannel;
+                    stack.attachments = try std.math.add(usize, stack.attachments, 1);
+                },
+                'F' => {
+                    const id = try number(&r);
+                    const stack = d.screens.getPtr(id) orelse return error.UnknownScreen;
+                    if (stack.attachments == 0) return error.UnknownScreen;
+                    stack.attachments -= 1;
+                    try d.collectScreen(id);
+                },
                 'b' => {
                     const id = try number(&r);
                     if (d.images.contains(id) or d.views.contains(id)) return error.ImageExists;
                     const screen = try number(&r);
-                    if (screen != 0 and !d.screens.contains(screen)) return error.UnknownScreen;
                     const method = try r.takeByte();
                     const chan = try number(&r);
                     const repl = try r.takeByte() != 0;
@@ -459,8 +471,9 @@ pub const Device = struct {
                     const clip = try clipRect(&r);
                     const color = try number(&r);
                     if (screen != 0) {
-                        const stack = d.screens.getPtr(screen).?;
-                        if (stack.released or chan != stack.state.image.chan or repl) return error.BadWindow;
+                        const stack = d.screens.getPtr(screen) orelse return error.UnknownScreen;
+                        if (stack.attachments == 0) return error.UnknownScreen;
+                        if (chan != stack.state.image.chan or repl) return error.BadWindow;
                         if (method > 2) return error.UnknownRefreshMethod;
                         try d.views.ensureUnusedCapacity(d.a, 1);
                         const view = try stack.state.create(area, color);
@@ -496,7 +509,7 @@ pub const Device = struct {
                         if (d.views.get(id)) |v| {
                             try d.deleteWindow(v);
                             _ = d.views.remove(id);
-                            if (d.screens.getPtr(v.screen).?.released) try d.releaseScreen(v.screen);
+                            try d.collectScreen(v.screen);
                             d.removeFont(id);
                             continue;
                         }
@@ -943,4 +956,40 @@ test "logical parent moves rebind a child screen across packed row alignments" {
     try std.testing.expectEqual(1, base.pixel(draw.Pt(4, 1)));
     try std.testing.expectEqual(0, base.pixel(draw.Pt(5, 1)));
     try std.testing.expectEqual(1, base.pixel(draw.Pt(6, 1)));
+}
+
+test "screen attachments and live windows retain a screen independently" {
+    var d = Device{ .a = std.testing.allocator };
+    defer d.deinit();
+    try d.initScreen("3x3");
+    var create: [14]u8 = @splat(0);
+    create[0] = 'A';
+    create[1] = 1;
+    try d.write(&create);
+    var attach: [9]u8 = @splat(0);
+    attach[0] = 'S';
+    attach[1] = 1;
+    std.mem.writeInt(u32, attach[5..], draw.GREY1, .little);
+    try std.testing.expectError(error.BadChannel, d.write(&attach));
+    std.mem.writeInt(u32, attach[5..], draw.XRGB32, .little);
+    try d.write(&attach);
+    const release = "F\x01\x00\x00\x00";
+    try d.write(release);
+    var window: [51]u8 = @splat(0);
+    window[0] = 'b';
+    window[1] = 2;
+    window[5] = 1;
+    std.mem.writeInt(u32, window[10..14], draw.XRGB32, .little);
+    for ([_]usize{ 23, 27, 39, 43 }) |i| window[i] = 2;
+    try d.write(&window);
+    try d.write(release);
+    try std.testing.expectError(error.UnknownScreen, d.write(release));
+    window[1] = 3;
+    try std.testing.expectError(error.UnknownScreen, d.write(&window));
+    try d.write(&attach);
+    try d.write(&window);
+    try d.write("f\x02\x00\x00\x00f\x03\x00\x00\x00");
+    try std.testing.expectEqual(1, d.screens.count());
+    try d.write(release);
+    try std.testing.expectError(error.UnknownScreen, d.write(&attach));
 }
