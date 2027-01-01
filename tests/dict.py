@@ -317,3 +317,24 @@ with tempfile.TemporaryDirectory() as tmp:
     for tail in (b"tail\rfooter", b"tail\x05h\x06other\r"):
         (root / "ge").write_bytes(b"\x05h\x06first\x05\x05h\x06" + tail)
         compare("ge", "-c", "#0+a")
+
+    # Bgetrune canonicalizes malformed bytes before even the case-sensitive
+    # comparisons. A truncated final rune consumes the remaining bytes.
+    (root / "reindex").write_bytes(b"a\t0\nb\t1\nz\t2\n\x80\t3\n\xff\t4\n")
+    compare("re", stdin=b"!\xff!A\n!\x80!A\n/\xff/A\n!.!A\n")
+    for query in ("!�!A", "/�/A", "!�.*!A", "/.*/A"):
+        compare("re", "-DD", "-c", query)
+    for tail in (b"\xff\n", b"\xe3\t", b"\xff\t4\n", b"\x80\t42\xff\n"):
+        (root / "reindex").write_bytes(b"a\t0\nb\t1\nz\t2\n" + tail)
+        compare("re", "-DD", "-c", "!�!A")
+        compare("re", "-c", "/.*/A")
+
+    # Fieldlen counts runes including the separator, while Plen counts
+    # pattern bytes. Embedded NUL ends the key, not the physical field.
+    for size in (199, 200):
+        (root / "reindex").write_bytes(b"a\t1\n" + "日".encode() * size + b"\t7\n")
+        compare("re", "-DD", "-c", "/日.*/A")
+        compare("re", "-c", "/.*/A")
+    (root / "reindex").write_bytes("a\t1\nCafé\t9\ncafe\0ignored\t4\nЯ\t11\nя\t12\n日\t13\n".encode())
+    for query in ("/CAFE/A", "!Café!A", "/café.*/A", "/Я/A", "/я/A", "/日/A"):
+        compare("re", "-DD", "-c", query)
