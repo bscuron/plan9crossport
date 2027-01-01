@@ -223,10 +223,21 @@ pub const Frame = struct {
         f.select(f.p0, f.p1);
         f.end = p;
     }
+    fn paintRange(f: *const Frame, dst: Image, first: usize, limit: usize, color: u32) void {
+        if (first >= limit) return;
+        var end = f.pointOfChar(limit);
+        // frdrawsel0 fills the unused end of a wrapped line only when
+        // the final selected box is plain text. A tab keeps its own width.
+        if (limit <= f.count()) {
+            const last = f.cells.items[limit - 1];
+            if (last.rune == '\t') end = draw.Pt(last.point.x + last.width, last.point.y);
+        }
+        f.paintSelection(dst, f.pointOfChar(first), end, color);
+    }
     pub fn redraw(f: *Frame, dst: Image, colors: Palette, tick: bool) !void {
         paint(dst, f.r, colors.back);
-        f.paintSelection(dst, f.pointOfChar(f.p0), f.pointOfChar(f.p1), colors.high);
-        if (colors.sweep) |s| f.paintSelection(dst, f.pointOfChar(s.start), f.pointOfChar(s.end), s.color);
+        f.paintRange(dst, f.p0, f.p1, colors.high);
+        if (colors.sweep) |s| f.paintRange(dst, s.start, s.end, s.color);
         for (f.cells.items, 0..) |c, i| {
             if (c.rune == '\n' or c.rune == '\t' or (f.join_crlf and c.rune == '\r' and c.width == 0)) continue;
             const swept = if (colors.sweep) |s| s.start <= i and i < s.end else false;
@@ -291,6 +302,29 @@ test "frame wraps runes, snaps tabs, clips to full rows and maps selection" {
     frame.clear();
     try frame.redraw(image, .{}, true);
     try std.testing.expectEqual(0, image.pixel(rect.min));
+}
+
+test "frdrawsel0 leaves the wrapped margin clear after a final selected tab" {
+    const t = std.testing;
+    var font = try Font.open(t.io, t.allocator, "src/font/fixed/unicode.9x15.font");
+    defer font.deinit();
+    const rect = draw.Rect(0, 0, 33, 30);
+    var frame = try Frame.init(t.allocator, &font, rect);
+    defer frame.deinit();
+    var image = try Image.init(t.allocator, rect, draw.XRGB32);
+    defer image.deinit();
+    for ([_][]const u8{ "  \t ", "    " }, [_]u32{ 0xffffff, 0xccccff }) |text, margin| {
+        frame.clear();
+        try frame.insert(0, text);
+        try t.expectEqual(draw.Pt(0, 15), frame.pointOfChar(3));
+        frame.select(2, 3);
+        try frame.redraw(image, .{}, true);
+        try t.expectEqual(0xccccff, image.pixel(draw.Pt(26, 1)));
+        try t.expectEqual(margin, image.pixel(draw.Pt(27, 1)));
+        frame.select(2, 4);
+        try frame.redraw(image, .{}, true);
+        try t.expectEqual(0xccccff, image.pixel(draw.Pt(27, 1)));
+    }
 }
 
 test "Acme empty command and lookup sweeps temporarily draw a tick over the selection" {
