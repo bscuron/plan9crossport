@@ -25,12 +25,34 @@ const Frame = struct {
         return .{ clip(luma + 104635 * cr), clip(luma - 25690 * cb - 53294 * cr), clip(luma + 132278 * cb) };
     }
 };
-pub fn read(a: std.mem.Allocator, bytes: []const u8, opt: ppm.Options) !mem.Image {
-    const height: u32 = switch (bytes.len) {
+fn lines(size: u64) ?u32 {
+    return switch (size) {
         width * 576 * 2, width * 576 * 5 / 2 => 576,
         width * 486 * 2, width * 486 * 5 / 2 => 486,
-        else => return error.BadFrameSize,
+        else => null,
     };
+}
+
+// Breadyuv selects the frame format from dirfstat before consuming
+// input. A pipe with no reported length is not a sized frame.
+pub fn frameBytes(io: std.Io, a: std.mem.Allocator, file: std.Io.File, reader: *std.Io.Reader) ![]const u8 {
+    const size = file.length(io) catch |err| blk: {
+        if (err == error.Canceled) return err;
+        std.debug.print("cannot stat input, assuming 720x576x10bit\n", .{});
+        break :blk width * 576 * 5 / 2;
+    };
+    if (lines(size) == null) return "";
+    const buf = try a.alloc(u8, @intCast(size));
+    errdefer a.free(buf);
+    if (try reader.readSliceShort(buf) != size) {
+        a.free(buf);
+        return "";
+    }
+    return buf;
+}
+
+pub fn read(a: std.mem.Allocator, bytes: []const u8, opt: ppm.Options) !mem.Image {
+    const height = lines(bytes.len) orelse return error.BadFrameSize;
     const base = width * height * 2;
     return ppm.convert(a, width, height, false, opt, Frame{ .high = bytes[0..base], .low = bytes[base..] });
 }
