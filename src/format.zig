@@ -73,7 +73,7 @@ pub const Spec = struct {
     long: u2 = 0,
     short: u2 = 0,
 
-    fn parse(fmt: *Str, args: *[]const Arg) !Spec {
+    fn parse(fmt: *Str, args: *[]const Arg, reg: ?*const Registry) !Spec {
         var spec: Spec = .{};
         var width = false;
         while (fmt.len > 0) {
@@ -85,6 +85,15 @@ pub const Spec = struct {
                 return spec;
             }
             fmt.* = fmt.*[1..];
+            // __fmtdispatch handles numbers, dots and stars directly.
+            // fmtinstall can replace any other flag with a conversion.
+            if (reg) |registry| {
+                if (ch != '.' and ch != '*' and !std.ascii.isDigit(ch) and registry.find(ch) != null) {
+                    spec.verb = ch;
+                    spec.rune = ch;
+                    return spec;
+                }
+            }
             switch (ch) {
                 '-' => spec.field.left = true,
                 '+' => spec.sign = '+',
@@ -99,7 +108,7 @@ pub const Spec = struct {
                 'l' => spec.long +|= 1,
                 '.' => {
                     width = true;
-                    spec.field.precision = 0;
+                    if (spec.field.precision == null) spec.field.precision = 0;
                 },
                 '0'...'9', '*' => {
                     if (ch == '0' and !width) {
@@ -109,7 +118,9 @@ pub const Spec = struct {
                     var value: usize = 0;
                     if (ch == '*') {
                         const n: i32 = @bitCast(@as(u32, @truncate(try (try next(args)).bits())));
-                        if (n < 0 and width) {
+                        // A second field can follow the width without
+                        // a dot. Only FmtPrec cancels a negative star.
+                        if (n < 0 and spec.field.precision != null) {
                             spec.field.precision = null;
                             continue;
                         }
@@ -274,10 +285,14 @@ pub const Registry = struct {
     }
 };
 
-fn badVerb(out: *Writer, rune: u21) !void {
+fn badVerb(out: *Writer, s: Spec) !void {
+    // __badfmt forces precision to the byte length of the marker.
+    const pad = s.field.width -| (2 + @as(usize, utf.runelen(s.rune)));
+    if (!s.field.left) try out.splatByteAll(' ', pad);
     try out.writeByte('%');
-    try utf.write(out, rune);
+    try utf.write(out, s.rune);
     try out.writeByte('%');
+    if (s.field.left) try out.splatByteAll(' ', pad);
 }
 
 pub fn fmtprint(out: *Writer, format: Str, values: []const Arg) !void {
@@ -292,10 +307,10 @@ fn render(out: *Writer, format: Str, values: []const Arg, reg: ?*const Registry)
     while (std.mem.cutScalar(u8, fmt, '%')) |parts| {
         try out.writeAll(parts[0]);
         fmt = parts[1];
-        const s = try Spec.parse(&fmt, &args);
+        const s = try Spec.parse(&fmt, &args, reg);
         if (reg) |registry| {
             if (registry.find(s.rune)) |entry| {
-                if (entry.convert) |convert| try convert(out, s, &args) else try badVerb(out, s.rune);
+                if (entry.convert) |convert| try convert(out, s, &args) else try badVerb(out, s);
                 continue;
             }
             if (s.verb == 'r') {
@@ -342,7 +357,7 @@ fn render(out: *Writer, format: Str, values: []const Arg, reg: ?*const Registry)
             },
             'c', 'C', '%' => {
                 const value: u32 = if (s.verb == '%') '%' else @truncate(try (try next(&args)).bits());
-                const emit = s.verb == 'c' or s.field.precision != 0;
+                const emit = s.verb != 'C' or s.field.precision != 0;
                 const pad = s.field.width -| @as(usize, @intFromBool(emit));
                 if (!s.field.left) try out.splatByteAll(' ', pad);
                 if (emit) {
@@ -376,7 +391,7 @@ fn render(out: *Writer, format: Str, values: []const Arg, reg: ?*const Registry)
                 } else try out.writeAll(body);
                 if (f.left) try out.splatByteAll(' ', pad);
             },
-            else => try badVerb(out, s.rune),
+            else => try badVerb(out, s),
         }
     }
     try out.writeAll(fmt);
