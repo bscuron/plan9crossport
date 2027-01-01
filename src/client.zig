@@ -100,6 +100,7 @@ pub const Client = struct {
     pub fn walk(c: *Client, path: Str) !void {
         var it = std.mem.tokenizeScalar(u8, path, '/');
         var t = Msg{ .kind = .Twalk, .fid = c.root_fid, .newfid = c.fid };
+        errdefer if (t.fid != c.root_fid) c.file().close();
         while (it.next()) |part| {
             if (eq(part, ".")) continue;
             if (t.nwalk == p.max_walk) {
@@ -111,6 +112,30 @@ pub const Client = struct {
             t.nwalk += 1;
         }
         if ((try c.call(t)).nwalk != t.nwalk) return error.PartialWalk;
+    }
+    /// Path operations walk from root_fid and require c.fid to be unused.
+    /// The returned strings borrow storage and survive further RPCs.
+    pub fn statPath(c: *Client, path: Str, storage: []u8) !p.Stat {
+        try c.walk(path);
+        defer c.file().close();
+        return c.file().statInto(storage);
+    }
+    pub fn wstatPath(c: *Client, path: Str, changes: p.Stat) !void {
+        try c.walk(path);
+        defer c.file().close();
+        try c.file().wstat(changes);
+    }
+    pub fn access(c: *Client, path: Str, mode: u32) !void {
+        if (mode == 0) {
+            var storage: [capacity]u8 = undefined;
+            _ = try c.statPath(path, &storage);
+            return;
+        }
+        // fsaccess approximates combinations involving execute permission.
+        const modes = [_]u8{ 0, 3, 1, 2, 0, 3, 2, 2 };
+        try c.walk(path);
+        defer c.file().close();
+        _ = try c.call(.{ .kind = .Topen, .fid = c.fid, .mode = modes[mode & 7] });
     }
     pub fn open(c: *Client, mode: u8) !void {
         const r = try c.call(.{ .kind = .Topen, .fid = c.fid, .mode = mode });
@@ -156,6 +181,26 @@ pub const File = struct {
     fid: u32,
     offset: i64 = 0,
 
+    /// fsclose ignores clunk errors. Use a separate frame to preserve the
+    /// caller's Rerror text when cleaning up a failed path operation.
+    pub fn close(f: File) void {
+        const c = f.client;
+        var cleanup = Client{ .reader = c.reader, .writer = c.writer, .limit = c.limit, .debug = c.debug, .quiet = true };
+        _ = cleanup.call(.{ .kind = .Tclunk, .fid = f.fid }) catch {};
+    }
+    pub fn statInto(f: File, storage: []u8) !p.Stat {
+        const r = try f.client.call(.{ .kind = .Tstat, .fid = f.fid });
+        const result = try p.Stat.convM2D(r.stat, storage);
+        if (result.consumed != r.stat.len) return error.InvalidLength;
+        return result.entry;
+    }
+    pub fn wstat(f: File, changes: p.Stat) !void {
+        var buf: [capacity]u8 = undefined;
+        const size = changes.sizeD2M();
+        if (size + 13 > f.client.limit) return error.InvalidLength;
+        if (try changes.convD2M(&buf) != size) return error.InvalidLength;
+        _ = try f.client.call(.{ .kind = .Twstat, .fid = f.fid, .stat = buf[0..size] });
+    }
     pub fn stat(f: File) !p.Stat {
         const r = try f.client.call(.{ .kind = .Tstat, .fid = f.fid });
         return p.Stat.decode(r.stat);
@@ -686,7 +731,15 @@ test "9P client and ramfs interoperate over a loopback stream" {
     var tail: [3]u8 = undefined;
     try std.testing.expectEqual(2, try cursor.readn(&tail));
     try std.testing.expectEqualStrings("xx", tail[0..2]);
-    _ = try c.call(.{ .kind = .Tclunk, .fid = 2 });
+    cursor.close();
+    var changes = p.Stat.nulldir();
+    changes.length = 5;
+    try c.wstatPath("file", changes);
+    var storage: [128]u8 = undefined;
+    const info = try c.statPath("file", &storage);
+    try c.access("file", 4);
+    try std.testing.expectEqualStrings("file", info.name);
+    try std.testing.expectEqual(5, info.length);
 }
 
 // Keep the parent fid for Tcreate. Only an explicit missing leaf permits
@@ -956,4 +1009,101 @@ test "9p ls sorts entries split across read replies" {
     defer result.deinit();
     try list(t.io, &c, t.allocator, .{ .operation = .ls, .address = "" }, &result.writer);
     try t.expectEqualStrings("a\nz\n", result.written());
+}
+
+test "lib9pclient access translates mode bits and preserves open errors through clunk" {
+    const t = std.testing;
+    var replies: [1024]u8 = undefined;
+    var len: usize = 0;
+    var buf: [128]u8 = undefined;
+    const stat = try (p.Stat{ .name = "file" }).encode(&buf);
+    for (0..10) |mode| {
+        for ([_]Msg{
+            .{ .kind = .Rwalk, .nwalk = 1 },
+            switch (mode) {
+                0 => .{ .kind = .Rstat, .stat = stat },
+                9 => .{ .kind = .Rerror, .ename = "permission denied" },
+                else => .{ .kind = .Ropen, .iounit = 1 },
+            },
+            if (mode == 9) .{ .kind = .Rerror, .ename = "clunk error" } else .{ .kind = .Rclunk },
+        }) |msg| len += (try msg.encode(replies[len..])).len;
+    }
+    var input = Io.Reader.fixed(replies[0..len]);
+    var requests = Io.Writer.Allocating.init(t.allocator);
+    defer requests.deinit();
+    var c = Client{ .reader = &input, .writer = &requests.writer, .quiet = true };
+    for (0..9) |mode| try c.access("file", @intCast(mode));
+    try t.expectError(error.Remote, c.access("file", 9));
+    try t.expectEqualStrings("permission denied", c.remote_error);
+    try t.expectEqual(4096, c.unit);
+    var wire = Io.Reader.fixed(requests.written());
+    for ([_]?u8{ null, 3, 1, 2, 0, 3, 2, 2, 0, 3 }) |mode| {
+        try t.expectEqual(.Twalk, (try receive(&wire, &buf)).kind);
+        const request = try receive(&wire, &buf);
+        if (mode) |m| {
+            try t.expectEqual(.Topen, request.kind);
+            try t.expectEqual(m, request.mode);
+        } else try t.expectEqual(.Tstat, request.kind);
+        try t.expectEqual(.Tclunk, (try receive(&wire, &buf)).kind);
+    }
+    try t.expectEqual(0, wire.bufferedLen());
+}
+
+test "lib9pclient path wstat encodes nulldir and releases the walked fid on failure" {
+    const t = std.testing;
+    var replies: [128]u8 = undefined;
+    var len: usize = 0;
+    for ([_]Msg{
+        .{ .kind = .Rwalk, .nwalk = 1 },
+        .{ .kind = .Rerror, .ename = "denied" },
+        .{ .kind = .Rclunk },
+    }) |msg| len += (try msg.encode(replies[len..])).len;
+    var input = Io.Reader.fixed(replies[0..len]);
+    var requests = Io.Writer.Allocating.init(t.allocator);
+    defer requests.deinit();
+    var c = Client{ .reader = &input, .writer = &requests.writer, .quiet = true, .fid = 42 };
+    var changes = p.Stat.nulldir();
+    changes.name = "next\x00ignored";
+    changes.length = 5;
+    try t.expectError(error.Remote, c.wstatPath("file", changes));
+    try t.expectEqualStrings("denied", c.remote_error);
+    var wire = Io.Reader.fixed(requests.written());
+    var frame: [128]u8 = undefined;
+    try t.expectEqual(42, (try receive(&wire, &frame)).newfid);
+    const request = try receive(&wire, &frame);
+    try t.expectEqual(.Twstat, request.kind);
+    try t.expectEqual(42, request.fid);
+    try t.expectEqual(53, request.stat.len);
+    const stat = try p.Stat.decode(request.stat);
+    try t.expectEqualStrings("next", stat.name);
+    try t.expectEqual(5, stat.length);
+    try t.expectEqual(0xffffffff, stat.mode);
+    try t.expectEqual(.Tclunk, (try receive(&wire, &frame)).kind);
+}
+
+test "lib9pclient walk clunks only after a successful first batch" {
+    const t = std.testing;
+    var replies: [512]u8 = undefined;
+    var len: usize = 0;
+    for ([_]Msg{
+        .{ .kind = .Rwalk, .nwalk = 1 },
+        .{ .kind = .Rwalk, .nwalk = p.max_walk },
+        .{ .kind = .Rerror, .ename = "not found" },
+        .{ .kind = .Rclunk },
+    }) |msg| len += (try msg.encode(replies[len..])).len;
+    var input = Io.Reader.fixed(replies[0..len]);
+    var requests = Io.Writer.Allocating.init(t.allocator);
+    defer requests.deinit();
+    var c = Client{ .reader = &input, .writer = &requests.writer, .quiet = true };
+    try t.expectError(error.PartialWalk, c.access("a/b", 0));
+    try t.expectError(error.Remote, c.access("a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/b", 0));
+    try t.expectEqualStrings("not found", c.remote_error);
+    var wire = Io.Reader.fixed(requests.written());
+    var frame: [128]u8 = undefined;
+    for ([_]p.Kind{ .Twalk, .Twalk, .Twalk, .Tclunk }, [_]u32{ 1, 1, 2, 2 }) |kind, id| {
+        const request = try receive(&wire, &frame);
+        try t.expectEqual(kind, request.kind);
+        try t.expectEqual(id, request.fid);
+    }
+    try t.expectEqual(0, wire.bufferedLen());
 }

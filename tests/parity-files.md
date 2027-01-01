@@ -636,3 +636,17 @@ from offset zero for each case.
 
 The Zig tests also check malformed trailing data, ownership across
 subsequent RPCs and sorted `9p ls` output after a split size field.
+
+### lib9pclient access and metadata operations
+
+Run C `access.c` with private `fsopen`, `fsdirstat` and `fsclose`
+stubs. Mode 0 calls stat. Modes 1 through 8 open with modes
+3, 1, 2, 0, 3, 2, 2 and 0 respectively, then close the fid.
+
+Pass `fsdirwstat` a `nulldir` with length 5 and a name containing
+`next`, a NUL and `ignored`. Make `fswalk` return fid 42 and the
+RPC stub fail. The Twstat carries 53 bytes with name `next` and mode
+4294967295. The function closes fid 42 and returns −1. The Zig tests
+also check that a second error during close preserves the open error,
+that a failed second walk clunks the first batch's fid and that a
+loopback ramfs truncation is visible in a later stat.
