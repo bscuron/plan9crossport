@@ -402,8 +402,11 @@ const Editor = struct {
         var r = re.EditorMatcher{ .re = try e.regex(p, &.{delim}) };
         defer r.deinit();
         const mode: re.EditorMatcher.AddressMode = if (e.acme_edit) .acme_edit else if (e.acme_address) .acme else .sam;
-        const bounds = e.limit orelse span(0, e.text.len);
-        const region = if (reverse) span(bounds.start, @min(dot.start, bounds.end)) else span(@max(bounds.start, dot.end), bounds.end);
+        // Acme addr.c passes only lim.q1 to rxexecute. The backwards
+        // machine ignores the limit entirely, including when wrapping.
+        const limit = if (reverse) null else e.limit;
+        const bounds = span(0, if (limit) |lim| lim.end else e.text.len);
+        const region = if (reverse) span(0, dot.start) else span(dot.end, bounds.end);
         if (try r.findAddress(e.text, region, reverse, mode)) |match| {
             const at = if (reverse) dot.start else dot.end;
             // sam steps past an empty match at the current address.
@@ -415,7 +418,7 @@ const Editor = struct {
                 if (try r.findAddress(e.text, span(next(e.text, at), e.text.len), false, mode)) |after| return after;
             }
         }
-        if (e.limit == null) {
+        if (limit == null) {
             if (try r.findAddress(e.text, bounds, reverse, mode)) |m| return m;
         }
         return error.Search;

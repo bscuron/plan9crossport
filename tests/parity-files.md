@@ -377,3 +377,17 @@ In a fresh pair, write `#7,#13` to the first address and replace
 `#9,$` with `X` in the second. Sending `dot=addr` to the first clamps
 the end of its selection. Its `rdsel` and subsequent `addr=dot` plus
 `xdata` return `bcX`. The second selection remains empty.
+
+### Address search limit and open handles
+
+With a body of `λaλaλ`, hold `1/addr` open for reading and writing.
+Write `#1,#4`, send `limit=addr` to `1/ctl`, then open a second
+address handle. The address remains `#1,#4`. Starting from `0`, three
+successive writes of `/λ/` return `#0,#1`, `#2,#3` and an address
+error. The first endpoint of the limit does not restrict the search.
+From either `$` or `0`, the backward search `?λ?` finds `#4,#5`.
+
+Close just the second handle. Insert `ab` via `data` at `0`. From
+`#3`, `/λ/` still fails since the limit stays at rune four. Close
+the remaining handle and reopen `addr`. Dot in the address file is
+now `#0`, and `/λ/` from `#4` now finds `#4,#5`.
