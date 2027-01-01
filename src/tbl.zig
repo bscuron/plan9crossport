@@ -473,7 +473,7 @@ const Table = struct {
                 const value = t.rows.items[start].cells[j];
                 const alignment = t.rows.items[end].cells[j].fmt.alignment;
                 var target = end;
-                if (terminal_output) target = switch (alignment) {
+                if (terminal_output and value.block == 0) target = switch (alignment) {
                     't' => start,
                     'd' => end,
                     else => start + (end - start) / 2,
@@ -585,14 +585,27 @@ const Table = struct {
         return widest;
     }
 
+    fn moveTo(t: *Table, from: usize, to: usize) !void {
+        if (from > to) try t.out.print(".sp -{d}\n", .{from - to});
+        if (from < to) try t.out.print(".sp {d}\n", .{to - from});
+    }
+
     // tbl prints ordinary fields first. Return to the row mark before
     // drawing each diversion and resume below the tallest one.
-    fn terminalBlocks(t: *Table, row: Row, columns: anytype, lost_indent: *usize) !usize {
-        var previous: usize = 1;
-        var tallest: usize = 1;
+    fn terminalBlocks(t: *Table, row: Row, columns: anytype, row_top: usize, height: usize, lost_indent: *usize) !usize {
+        // tbl's #- mark starts before an allbox separator. Include any
+        // taller diversion sharing this row when centering a spanned one.
+        var bottom = row_top + 1;
+        for (row.cells, columns) |cell, column| {
+            if (cell.block == 0) continue;
+            const top = if (cell.continued) column.span_top else row_top;
+            bottom = @max(bottom, top + std.mem.countScalar(u8, cell.text, '\n'));
+        }
+        var previous = height;
+        var tallest = height;
         for (row.cells, 0..) |cell, i| {
             if (cell.block == 0 or cell.text.len == 0) continue;
-            try t.out.print(".sp -{d}\n", .{previous});
+            previous = try t.blockStart(cell, previous, height - 1, columns[i].span_top, bottom);
             var last = i;
             while (row.continues(last)) last += 1;
             const available = columns[last].start + columns[last].size - columns[i].start;
@@ -603,7 +616,6 @@ const Table = struct {
                 'a' => 2,
                 else => 0,
             };
-            previous = 0;
             var lines = std.mem.splitScalar(u8, cell.text, '\n');
             while (lines.next()) |line| {
                 if (line.len == 0 and lines.index == null) break;
@@ -625,8 +637,19 @@ const Table = struct {
                 try t.out.print(".in -{d}n\n", .{lost_indent.*});
             }
         }
-        if (previous < tallest) try t.out.print(".sp {d}\n", .{tallest - previous});
-        return tallest - 1;
+        try t.moveTo(previous, tallest);
+        return tallest;
+    }
+
+    fn blockStart(t: *Table, cell: Cell, previous: usize, baseline: usize, top: usize, bottom: usize) !usize {
+        try t.moveTo(previous, baseline);
+        if (!cell.continued) return baseline;
+        try t.moveTo(baseline, top);
+        if (cell.fmt.alignment != 0) return top;
+        const lines = std.mem.countScalar(u8, cell.text, '\n');
+        const centered = top + (bottom - top - lines) / 2;
+        try t.moveTo(top, centered);
+        return centered;
     }
 
     // nroff draws the second stroke of a double rule over the first.
@@ -642,6 +665,22 @@ const Table = struct {
         try t.out.writeAll("\\&");
         try terminalRule(t.out, width, double);
         try t.out.writeByte('\n');
+    }
+
+    // allbox leaves gaps where a field continues from the preceding row.
+    fn terminalSeparator(t: *Table, row: Row, columns: anytype, table_width: usize) !void {
+        var pos: usize = 0;
+        for (row.cells, 0..) |cell, i| {
+            if (cell.continued) continue;
+            const left = t.terminalBarX(columns, table_width, i);
+            const right = t.terminalBarX(columns, table_width, i + 1);
+            if (right == left) continue;
+            if (pos == 0) try t.out.writeAll("\\&");
+            try t.out.splatByteAll(' ', left - pos);
+            try terminalRule(t.out, right - left, false);
+            pos = right;
+        }
+        try t.out.writeAll(if (pos == 0) ".sp\n" else "\n");
     }
 
     fn terminalBarX(t: *Table, columns: anytype, table_width: usize, col: usize) usize {
@@ -695,7 +734,7 @@ const Table = struct {
         try t.spans(true);
         if (t.blocks > 0) try t.fillBlocks();
         const width = @import("manmacros.zig").terminalWidth;
-        const Measure = struct { size: usize = 0, left: usize = 0, right: usize = 0, start: usize = 0 };
+        const Measure = struct { size: usize = 0, left: usize = 0, right: usize = 0, start: usize = 0, span_top: usize = 0 };
         const columns = try t.a.alloc(Measure, t.cols.len);
         @memset(columns, .{});
         for (t.rows.items) |row| {
@@ -755,8 +794,11 @@ const Table = struct {
                 try out.print("{s}\n", .{row.raw});
                 continue;
             }
+            for (row.cells, columns) |cell, *column| {
+                if (cell.top) column.span_top = height;
+            }
             if (t.all and saw_data) {
-                try t.terminalBorder(table_width, false);
+                try t.terminalSeparator(row, columns, table_width);
                 height += 1;
             }
             saw_data = true;
@@ -784,7 +826,7 @@ const Table = struct {
                         pos = if (restore == 0) x + pass + 1 else 0;
                     }
                 }
-                if (cell.block != 0) {
+                if (cell.block != 0 or cell.reserve != 0) {
                     has_blocks = true;
                     continue;
                 }
@@ -828,7 +870,7 @@ const Table = struct {
             if (restore > 0) try out.print(".sp {d}\n", .{restore});
             if (has_blocks) {
                 if (pos == 0 and restore == 0) try out.writeAll(".rs\n.sp\n");
-                height += try t.terminalBlocks(row, columns, &lost_indent);
+                height = try t.terminalBlocks(row, columns, top.*, height, &lost_indent);
             }
         }
         if (t.box and (t.rows.items.len == 0 or !t.rows.items[t.rows.items.len - 1].fullRule())) {
@@ -1519,4 +1561,11 @@ test "terminal block refilling respects widths and wider ordinary cells" {
     try std.testing.expectEqualStrings(".nf\n\\&           end\n.sp -1\n\\&one two\n\\&three\n\\&four\n.fi\n", narrow);
     const wide = try terminalManual(a, ".TS\nlw(8).\nlongest cell\nT{\none two\nthree four\nT}\n.TE\n");
     try std.testing.expectEqualStrings(".nf\n\\&longest cell\n\\&\n.rs\n.sp\n.sp -1\n\\&one two\n\\&three four\n.fi\n", wide);
+}
+
+test "terminal spanning block centers from the saved row after ordinary fields" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try terminalManual(arena.allocator(), ".TS\nl l.\nT{\nX\nT}\ta\n\\^\tb\n\\^\tc\n.TE\n");
+    try std.testing.expectEqualStrings(".nf\n\\&    a\n\\&    b\n\\&    c\n.sp -1\n.sp -2\n.sp 1\n\\&X\n.sp 1\n.fi\n", result);
 }

@@ -94,3 +94,17 @@ with tempfile.TemporaryDirectory() as tmp:
             pair = "T{\na\nT}\tT{\nb\nT}\nx\ty"
             word = "a" * width
             check(spec, f"{word}\t{word}\n{pair}\n{pair}\n{pair}", block=False, after="After\n")
+
+    # Vertical spans use the original row mark, including the heights of
+    # other blocks in the span. allbox rules stop at continued fields.
+    for spec in ("l l", "l|l", "box; l l", "allbox; l l"):
+        for block in ("T{\nX\nT}", "T{\nX\n.br\nY\nT}", "T{\nX\n.br\nY\n.br\nZ\n.br\nQ\nT}"):
+            check(spec, f"{block}\ta\n\\^\tb\ne\tf", block=False)
+            check(spec, f"a\t{block}\nb\t\\^\nc\t\\^\ne\tf", block=False)
+            check(spec, f"a\tb\n{block}\tc\n\\^\td\ne\tf", block=False)
+        check(spec, "T{\nX\nT}\tT{\nY\n.br\nZ\nT}\n\\^\tb\ne\tf", block=False)
+        check(spec, "T{\nX\nT}\tT{\nY\nT}\n\\^\t\\^\na\tb", block=False)
+        check(spec, "T{\nX\nT}\ta\n\\^\tT{\nY\n.br\nZ\n.br\nQ\nT}\ne\tf", block=False)
+    check("allbox; l l l", "a\tT{\nX\nT}\tb\nc\t\\^\td", block=False)
+    for modifier in ("", "t", "d"):
+        check(f"l l, ^{modifier} l", "T{\nX\nT}\ta\n\tb\n\tc", block=False)
