@@ -951,6 +951,17 @@ void displayformats(void) {
 }
 void fontdpi(void) {
     #define FACE "src/font/lucm/latin1.9.font"
+    char *literal[]={"+2*face","1_2*face","0*face"," 3*face","42","*default*"};
+    char *base;
+    for(int i=0;i<nelem(literal);i++)
+        if(parsefontscale(literal[i],&base)!=1 || strcmp(base,literal[i]))
+            sysfatal("literal scale: %s",literal[i]);
+    if(parsefontscale("001*2*face",&base)!=1 || strcmp(base,"2*face"))
+        sysfatal("nested scale");
+    Font *large=openfont(nil,"0256*" FACE);
+    if(!large || large->scale!=256 || large->height!=15*256 || large->ascent!=13*256)
+        sysfatal("large scale: %r");
+    freefont(large);
     display->dpi=198;
     Font *f=openfont(display,FACE);
     if(!f || f->height!=15 || stringwidth(f,"AA")!=18)sysfatal("low dpi: %r");
