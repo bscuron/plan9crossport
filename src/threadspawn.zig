@@ -114,6 +114,18 @@ pub fn threadspawn(p: *Processes, files: [3]?Io.File, argv: []const Str) !u32 {
     return p.threadspawnd(files, argv, null);
 }
 
+/// Use as the last operation in a task (return p.threadexec(...)).
+/// A successful spawn transfers file ownership before notifying the caller.
+pub fn threadexec(p: *Processes, notify: ?*thread.Channel(u32), files: [3]?Io.File, argv: []const Str) !void {
+    const result = p.threadspawn(files, argv);
+    if (notify) |c| {
+        const previous = p.io.swapCancelProtection(.blocked);
+        defer _ = p.io.swapCancelProtection(previous);
+        try c.send(result catch std.math.maxInt(u32));
+    }
+    _ = try result;
+}
+
 pub fn threadspawnd(p: *Processes, files: [3]?Io.File, argv: []const Str, dir: ?Str) !u32 {
     if (argv.len == 0) return error.MissingCommand;
     const pending = if (p.mode == .by_pid) try p.allocator.create(Pending) else null;
@@ -237,4 +249,32 @@ test "threadspawn exit channel queues four messages and delivers remaining repli
     }
     var extra: Waitmsg = undefined;
     try t.expect(!try c.nbrecv(&extra));
+}
+
+test "threadspawn threadexec reports the child id or all ones before returning" {
+    var d = thread.Domain{ .io = t.io };
+    var p: Processes = undefined;
+    p.init(&d, t.allocator, .by_pid);
+    defer p.deinit();
+    var c = thread.Channel(u32).init(&d, &.{});
+    var task = try t.io.concurrent(threadexec, .{ &p, &c, inherit, bad });
+    const pid = try c.recv();
+    try task.await(t.io);
+    const w = try p.procwait(pid);
+    try t.expectEqualStrings("7", w.msg());
+    var failed = try t.io.concurrent(threadexec, .{ &p, &c, inherit, &.{"no-such-plan9-executable-abcdefgh"} });
+    const invalid = try c.recv();
+    if (failed.await(t.io)) |_| return error.UnexpectedSuccess else |_| {}
+    try t.expectEqual(std.math.maxInt(u32), invalid);
+}
+
+test "threadspawn reports Plan 9 signal text" {
+    if (windows) return error.SkipZigTest;
+    var d = thread.Domain{ .io = t.io };
+    var p: Processes = undefined;
+    p.init(&d, t.allocator, .by_pid);
+    defer p.deinit();
+    const pid = try p.threadspawn(inherit, &.{ "/bin/sh", "-c", "kill -TERM $$" });
+    const w = try p.procwait(pid);
+    try t.expectEqualStrings("signal: kill", w.msg());
 }
