@@ -356,3 +356,22 @@ two three four five six
 ROFF
 compare nroff
 compare troff
+# A zero-width character after spaces keeps those columns in the measure.
+cat >"$tmp/in" <<'ROFF'
+.ll 24n
+.ad r
+abc
+.br
+abc   \&
+.br
+abc \| \| \| \| \|\&
+.br
+.ad c
+abc   \&
+.br
+abc \| \| \| \| \|\&
+.br
+.na
+abc \| \| \| \| \|\&
+ROFF
+compare nroff
