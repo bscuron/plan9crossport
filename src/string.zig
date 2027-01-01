@@ -145,10 +145,8 @@ pub const String = struct {
     }
     pub fn readLine(s: *String, r: *Io.Reader) !?Str {
         try s.terminate();
-        const line = r.takeDelimiterInclusive('\n') catch |err| switch (err) {
-            error.EndOfStream => return null,
-            else => return err,
-        };
+        var bio = @import("bio.zig").Biobuf{ .reader = r };
+        const line = try bio.rdline('\n') orelse return null;
         const start = s.pos;
         try s.appendBytes(line);
         return s.bytes()[start..];

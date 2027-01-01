@@ -286,7 +286,7 @@ The new Zig build and launcher do not implement all functions of upstream bin/9.
 | `src/libauthsrv` | 17 | Pending |
 | `src/libavl` | 2 | Partial |
 | `src/libbin` | 3 | Partial (aligned allocation, growth and release, shrinking rejected) |
-| `src/libbio` | 22 | Partial |
+| `src/libbio` | 22 | Partial (Brdline, Blinelen and Brdstr on buffered readers, with full buffers and unterminated records compared on OpenBSD. Full file and writer API pending) |
 | `src/libcomplete` | 3 | Partial (sorted candidates, rune prefixes, file and directory suffixes. Malformed UTF-8 and symlinks compared on OpenBSD) |
 | `src/libdisk` | 6 | Partial (rdproto and opendisk geometry, native device validation pending. Upstream disables SCSI) |
 | `src/libdiskfs` | 18 | Partial (disk views, partitions, file reads, block cache, read-only ext2, little- and big-endian UFS1 and UFS2, HFS+ and HFSX with in-memory catalogs. Venti-backed disk views and read-only NFSv3 integration) |
