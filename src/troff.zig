@@ -268,10 +268,25 @@ const SavedLine = struct {
 };
 const Diversion = struct {
     parent: ?*Diversion,
+    parent_no_space: bool,
+    mark: i64 = 0,
+    trap: ?PageTrap = null,
+    fired: bool = false,
     key: Str,
     lines: std.ArrayList(SavedLine) = .empty,
     height: i64 = 0,
     width: i64 = 0,
+
+    fn distance(div: *const Diversion) ?i64 {
+        const trap = div.trap orelse return null;
+        return if (trap.location > div.height) trap.location - div.height else null;
+    }
+
+    fn due(div: *const Diversion, f: *const Formatter) bool {
+        const trap = div.trap orelse return false;
+        return !div.fired and trap.location != 0 and div.height >= trap.location and
+            (f.macros.contains(trap.key) or f.saved.contains(trap.key));
+    }
 };
 
 const PageTrap = struct {
@@ -486,7 +501,8 @@ const Formatter = struct {
         }
         if (eq(key, ".L")) return f.line_spacing;
         if (eq(key, ".d")) return f.verticalUnits(f.verticalPosition());
-        if (eq(key, ".t") and f.html == null and f.diversion == null) {
+        if (eq(key, ".t") and f.html == null) {
+            if (f.diversion) |div| return if (div.distance()) |n| f.verticalUnits(n) else std.math.maxInt(i32);
             const limit = if (f.nextTrap()) |trap| trap.absolute(f.d.page_len) else f.d.page_len;
             return f.verticalUnits(limit - f.d.y);
         }
@@ -692,6 +708,7 @@ const Formatter = struct {
         if (key.len == 0) {
             const div = f.diversion orelse return;
             f.diversion = div.parent;
+            f.no_space = div.parent_no_space;
             try f.saved.put(f.d.a, div.key, div.lines.items);
             _ = f.macros.remove(div.key);
             // tab.utf uses 240 basic units per inch (6 lines or 10 columns).
@@ -700,7 +717,8 @@ const Formatter = struct {
             return;
         }
         const div = try f.d.a.create(Diversion);
-        div.* = .{ .parent = f.diversion, .key = key };
+        div.* = .{ .parent = f.diversion, .parent_no_space = f.no_space, .key = key };
+        f.no_space = false;
         if (append) if (f.saved.get(key)) |old| try div.lines.appendSlice(f.d.a, old);
         f.diversion = div;
     }
@@ -736,10 +754,11 @@ const Formatter = struct {
             }
             return;
         }
-        const body = f.macros.get(key) orelse return;
         if (f.trap_depth >= 32) return error.MacroRecursion;
         f.trap_depth += 1;
         defer f.trap_depth -= 1;
+        if (f.saved.get(key)) |lines| return f.replay(lines);
+        const body = f.macros.get(key) orelse return;
         try f.invoke(body, "", 0);
     }
 
@@ -799,7 +818,15 @@ const Formatter = struct {
     }
 
     fn needSpace(f: *Formatter, need: i64) !void {
-        if (f.diversion != null or f.html != null) return;
+        if (f.html != null) return;
+        if (f.diversion) |div| {
+            const distance = div.distance() orelse return;
+            if (need > distance) {
+                f.no_space = false;
+                try f.output(&.{}, 0, distance);
+            }
+            return;
+        }
         // As in casene, the initial newline only starts the first page.
         if (f.before_first_page) return f.pageStart(.input);
         try f.pageStart(.input);
@@ -819,7 +846,9 @@ const Formatter = struct {
     }
 
     fn moveUp(f: *Formatter, target: i64) !void {
-        if (f.no_space or f.diversion != null or target < 0 or target >= f.d.y) return;
+        const y = f.verticalPosition();
+        if (f.no_space or target < 0 or target >= y) return;
+        if (f.diversion != null) return f.output(&.{}, 0, target - y);
         if (f.terminal()) {
             for (0..@intCast(f.d.y - target)) |_| try f.d.out.writeAll("\x1b7");
         }
@@ -830,12 +859,27 @@ const Formatter = struct {
         if (target == 0) try f.pageTraps(.output);
     }
 
+    fn diversionTrap(f: *Formatter) anyerror!void {
+        const div = f.diversion orelse return;
+        if (!div.due(f)) return;
+        const key = div.trap.?.key;
+        div.fired = true;
+        // A wrapped line may already have a word for the following line.
+        const word = f.word;
+        f.word = .empty;
+        defer f.word = word;
+        try f.fire(key);
+        try f.appendWord();
+    }
+
     fn output(f: *Formatter, glyphs: []const Glyph, left: i64, spacing: i64) !void {
         try f.emit(glyphs, left, spacing);
+        if (f.diversion != null) return f.diversionTrap();
         try f.pageTraps(.output);
     }
 
     fn emit(f: *Formatter, glyphs: []const Glyph, left: i64, spacing: i64) !void {
+        if (glyphs.len != 0) f.no_space = false;
         if (f.diversion) |div| {
             var width = left;
             for (glyphs) |g| width += g.gap + g.width;
@@ -844,7 +888,6 @@ const Formatter = struct {
             try div.lines.append(f.d.a, .{ .glyphs = try f.d.a.dupe(Glyph, glyphs), .indent = left, .spacing = spacing });
             return;
         }
-        if (glyphs.len != 0) f.no_space = false;
         if (f.manual_pages) {
             if (f.manual_start and glyphs.len == 0) return;
             f.manual_left -= spacing;
@@ -865,6 +908,10 @@ const Formatter = struct {
             if (!f.fill or line.glyphs.len == 0) {
                 try f.appendWord();
                 try f.flush(false);
+                if (line.spacing < 0) {
+                    try f.moveUp(@max(0, f.verticalPosition() + line.spacing));
+                    continue;
+                }
                 try f.output(line.glyphs, if (line.glyphs.len == 0) 0 else line.indent + f.indent, line.spacing);
                 continue;
             }
@@ -948,7 +995,9 @@ const Formatter = struct {
         // eject loop runs that trap after this line has been cleared.
         var lines = f.line_spacing;
         while (true) : (lines -= 1) {
-            if (ejecting) {
+            if (f.diversion) |div| {
+                if (div.due(f)) break;
+            } else if (ejecting) {
                 if (f.nextTrap()) |t| {
                     if (t.absolute(f.d.page_len) <= f.d.y) break;
                 }
@@ -962,6 +1011,7 @@ const Formatter = struct {
         f.position = 0;
         f.pending = 0;
         f.line.clearRetainingCapacity();
+        if (f.diversion != null) try f.diversionTrap();
     }
     fn hyphenate(f: *Formatter, room: i64) !usize {
         const glyphs = f.word.items;
@@ -1423,15 +1473,23 @@ const Formatter = struct {
             f.end_macro = arg;
             return;
         }
+        if (f.html == null and eq(cmd, "dt")) {
+            const div = f.diversion orelse return;
+            const key = takeWord(&line_text);
+            div.fired = false;
+            div.trap = if (arg.len == 0 or key.len == 0) null else .{ .key = key, .location = f.value(arg, 'v') };
+            return;
+        }
         if (f.html == null and eq(cmd, "mk")) {
             const y = f.verticalPosition();
             if (arg.len != 0) {
                 (try f.number(arg)).value = f.verticalUnits(y);
-            } else if (f.diversion == null) f.mark = y;
+            } else if (f.diversion) |div| div.mark = y else f.mark = y;
             return;
         }
         if (f.html == null and eq(cmd, "rt")) {
-            const target = if (arg.len == 0) f.mark else f.relative(arg, 'v', f.d.y);
+            const mark = if (f.diversion) |div| div.mark else f.mark;
+            const target = if (arg.len == 0) mark else f.relative(arg, 'v', f.verticalPosition());
             return f.moveUp(target);
         }
         if (eq(cmd, "wh") or eq(cmd, "ch")) {
@@ -1610,8 +1668,11 @@ const Formatter = struct {
         if (eq(cmd, "sp")) {
             const amount = if (arg.len == 0) f.spacing else f.value(arg, 'v');
             if (f.d.running != null and f.d.page > 1 and !f.d.active) return;
-            if (!f.no_space and amount > 0) try f.output(&.{}, 0, amount);
-            if (amount < 0) try f.moveUp(@max(0, f.d.y + amount));
+            if (!f.no_space and amount > 0) {
+                const distance = if (f.diversion) |div| div.distance() orelse amount else amount;
+                try f.output(&.{}, 0, @min(distance, amount));
+            }
+            if (amount < 0) try f.moveUp(@max(0, f.verticalPosition() + amount));
             return;
         }
         if (eq(cmd, "bp")) {

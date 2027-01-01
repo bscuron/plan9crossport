@@ -578,3 +578,118 @@ top
 ROFF
 compare nroff
 compare troff
+# Nested diversions have independent marks. Reverse motion is recorded
+# in the diversion, and affects its height before it is replayed.
+cat >"$tmp/in" <<'ROFF'
+.pl 15v
+.nf
+.di XX
+a
+.mk
+b
+.di ZZ
+p
+.mk
+q
+.rt
+r
+.di
+.rt
+.ZZ
+.mk ZZ
+s
+.rt \n(ZZu
+t
+.rt -1v
+u=\n(.d
+.di
+dn=\n(dn
+.XX
+done
+ROFF
+compare nroff
+compare troff
+# Returning above a fired diversion trap changes the distance register
+# but only another .dt can enable the macro again.
+cat >"$tmp/in" <<'ROFF'
+.pl 15v
+.nf
+.de YY
+hit
+..
+.di XX
+a
+.dt 2v YY
+b
+.rt 0
+x=\n(.t
+y
+z
+.dt 4v YY
+.sp 5v
+.dt 6v YY
+.dt
+c=\n(.d remaining=\n(.t
+.di
+dn=\n(dn
+.XX
+done
+ROFF
+compare nroff
+compare troff
+# .ne can reach a diversion trap in the middle of a filled line.
+cat >"$tmp/in" <<'ROFF'
+.pl 10v
+.de YY
+hit
+..
+.di XX
+.dt 2v YY
+one
+.ne 3v
+two
+.br
+three
+.br
+.di
+.nf
+dn=\n(dn
+.XX
+end
+ROFF
+compare nroff
+compare troff
+# A saved diversion is also a valid trap macro.
+cat >"$tmp/in" <<'ROFF'
+.pl 10v
+.nf
+.di YY
+hook
+.di
+.di XX
+.dt 2v YY
+a
+b
+c
+.di
+.XX
+ROFF
+compare nroff
+compare troff
+# A missing diversion trap macro does not interrupt line spacing.
+cat >"$tmp/in" <<'ROFF'
+.pl 15v
+.nf
+.di XX
+.dt 2v YY
+.ls 3
+a
+b
+.ls 1
+.di
+dn=\n(dn
+.XX
+end
+ROFF
+compare nroff
+compare troff
