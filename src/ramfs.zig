@@ -741,16 +741,35 @@ pub fn serve(io: Io, a: Alloc, user: Str, in: *Io.Reader, out: *Io.Writer, debug
 
 fn serveLoop(io: Io, s: *Server, in: *Io.Reader, out: *Io.Writer, debug: bool) !void {
     const name = if (s.image) |image| image.name else "ramfs";
-    try lib9p.serve(io, in, out, .{
+    const trace = debug and s.image == null and s.backend == null;
+    const options = lib9p.Options{
         .decode = if (s.image == null and s.backend == null) decodeRequest else null,
-        .debug_name = if (debug) name else null,
+        .debug_name = if (debug and !trace) name else null,
         .mutex = if (s.shared) |host| &host.mutex else null,
-    }, s, dispatch);
+    };
+    if (trace) return lib9p.serve(io, in, out, options, s, traceDispatch);
+    return lib9p.serve(io, in, out, options, s, dispatch);
 }
 
 // ramfs io() continues after convM2S rejects a complete message.
 fn decodeRequest(frame: []u8) ?Msg {
     return (Msg.convM2S(frame) catch return null).message;
+}
+
+// ramfs -D emits each %F before dispatch and again before encoding
+// the response, while the message's borrowed fields are still live.
+fn traceDispatch(s: *Server, t: *const Msg, io: Io) !Msg {
+    const pid = switch (@import("builtin").os.tag) {
+        .windows => std.os.windows.GetCurrentProcessId(),
+        .linux => std.os.linux.getpid(),
+        else => std.c.getpid(),
+    };
+    const fcallfmt = @import("fcallfmt.zig").fcallfmt;
+    var buf: [512]u8 = undefined;
+    std.debug.print("ramfs {d}:<-{s}\n", .{ pid, fcallfmt(&buf, t) });
+    const reply = try dispatch(s, t, io);
+    std.debug.print("ramfs {d}:->{s}\n", .{ pid, fcallfmt(&buf, &reply) });
+    return reply;
 }
 
 fn dispatch(s: *Server, t: *const Msg, io: Io) !Msg {

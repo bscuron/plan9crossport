@@ -660,6 +660,16 @@ compare mtime "$tmp/input" "$tmp/created"
 cmp "$tmp/ref" "$tmp/got"
 test "$(wc -c < "$tmp/got")" -eq 119
 
+# ramfs -D logs both sides of every transaction through %F. Ignore the
+# process id and the C child's separate EOF diagnostic.
+"$ref/ramfs" -iD < "$tmp/input" 2>"$tmp/referr" | cat > "$tmp/ref"
+"$nine" ramfs -iD < "$tmp/input" > "$tmp/got" 2>"$tmp/err"
+cmp "$tmp/ref" "$tmp/got"
+sed -n 's/^ramfs [0-9][0-9]*://p' "$tmp/referr" > "$tmp/ref"
+sed 's/^ramfs [0-9][0-9]*://' "$tmp/err" > "$tmp/got"
+test "$(wc -l < "$tmp/got")" -eq 14
+cmp "$tmp/ref" "$tmp/got"
+
 # ramfs -p warns once when the process control file is unavailable.
 # The C child also logs EOF on shutdown, independently of -p.
 "$ref/ramfs" -ipp -m "$tmp/unused" < "$tmp/input" 2>"$tmp/referr" | cat > "$tmp/ref"
