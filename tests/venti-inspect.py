@@ -24,10 +24,42 @@ with tempfile.TemporaryDirectory() as tmp:
     # skips 4 GiB instead of rewinding by the size of the header.
     source = root / "cmparenas.c"
     source.write_text(source.read_text().replace("-HeadSize, 1", "-(vlong)HeadSize, 1"))
-    for cmd in ("printmap", "printindex", "printarenas", "cmparenas", "reseal"):
+    for cmd in ("printmap", "printindex", "printarenas", "cmparenas", "reseal", "readifile"):
         sp.run(["9c", cmd + ".c"], cwd=root, env=env, check=True)
         sp.run(["9l", "-o", cmd, cmd + ".o", "libvs.a", "-lventi", "-lthread", "-l9", "-lpthread"],
                cwd=root, env=env, check=True)
+    def compare_config(*args):
+        expected = sp.run(["./readifile", *args], cwd=root, capture_output=True)
+        result = sp.run([nine, "venti/readifile", *args], cwd=root, capture_output=True)
+        assert result.returncode == expected.returncode, (args, result, expected)
+        assert result.stdout == expected.stdout, args
+        assert result.stderr == expected.stderr.replace(b"./readifile:", b"venti/readifile:"), (args, result, expected)
+
+    compare_config()
+    compare_config("-x")
+    compare_config("missing")
+    for n in (0, 1, 8192, 8193, 262144, 262145):
+        (root / "cfg").write_bytes((b"A\0B\n" * (n // 4 + 1))[:n])
+        compare_config("cfg")
+    data = bytearray(512 * 1024)
+    data[248*1024:256*1024] = (b"venti config\naddr test\n\0ignored").ljust(8192, b"x")
+    (root / "cfg").write_bytes(data)
+    compare_config("--", "cfg")
+    for spec in ("-8k", "0x1000-12K", "010000-020000", "504k-", "0-1M", "4k-?"):
+        compare_config("cfg:" + spec)
+    for offset in (0, 4096):
+        data = bytearray(512 * 1024)
+        if offset:
+            data[510:512] = b"\x55\xaa"
+            data[450] = ord("9")
+            data[454:458] = (offset // 512).to_bytes(4, "little")
+            data[458:462] = (800).to_bytes(4, "little")
+        data[offset+512:offset+1024] = b"part test 8 16\npart venti 16 700\n".ljust(512, b"\0")
+        start = offset + 8192 + 248 * 1024
+        data[start:start+8192] = (b"venti config\n" + b"x" * 8192)[:8192]
+        (root / "cfg").write_bytes(data)
+        for label in ("test", "venti", "absent"):
+            compare_config("cfg:" + label)
     with (root / "left").open("wb") as f:
         f.truncate(4 * 1024 * 1024)
     sp.run([nine, "venti/fmtarenas", "-a", "1M", "sample", "left"], cwd=root, check=True)

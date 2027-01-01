@@ -95,6 +95,13 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     with left.open("wb") as f:
         f.truncate(3 * 1024 * 1024)
     run(nine, ["venti/fmtarenas", "-a1M", "check", left.name])
+    config = b"arenas left.arenas\n"
+    (cwd / "config").write_bytes(config + b"\0end")
+    run(nine, ["venti/readifile", "config"], output=config + b"\0end")
+    run(nine, ["venti/conf", "-w", left.name], config)
+    run(nine, ["venti/readifile", left.name], output=config)
+    run(nine, ["venti/readifile", left.name + ":248k-256k"],
+        output=(b"venti config\n" + config).ljust(8192, b"\0"))
     shutil.copyfile(left, right)
     with right.open("r+b") as f:
         # First arena starts after the partition header and table.

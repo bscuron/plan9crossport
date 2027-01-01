@@ -1,0 +1,101 @@
+// Read-only Venti partition selectors from venti/srv/part.c.
+const std = @import("std");
+const Disk = @import("diskfs.zig").Disk;
+const number = @import("strtol.zig").number;
+const Str = []const u8;
+
+fn quantity(text: *Str) !u64 {
+    if (text.len == 0 or !std.ascii.isDigit(text.*[0])) return error.BadPartition;
+    const n = number(text.*, false);
+    text.* = n.rest;
+    if (n.rest.len == 0) return n.value;
+    const shift: u6 = switch (std.ascii.toLower(n.rest[0])) {
+        'k' => 10,
+        'm' => 20,
+        'g' => 30,
+        't' => 40,
+        else => return n.value,
+    };
+    text.* = n.rest[1..];
+    return std.math.shlExact(u64, n.value, shift) catch error.BadPartition;
+}
+
+pub const Selector = struct {
+    file: Str,
+    name: ?Str = null,
+    lo: u64 = 0,
+    hi: u64 = 0,
+
+    pub fn parse(path: Str) !Selector {
+        const colon = std.mem.lastIndexOfScalar(u8, path, ':') orelse return .{ .file = path };
+        // A Windows drive prefix is part of the file name.
+        if (@import("builtin").os.tag == .windows and (colon == 1 or (colon == 5 and std.mem.startsWith(u8, path, "\\\\?\\")))) return .{ .file = path };
+        var sel = Selector{ .file = path[0..colon] };
+        var tail = path[colon + 1 ..];
+        if (tail.len == 0) return error.BadPartition;
+        if (std.ascii.isAlphabetic(tail[0])) {
+            sel.name = tail;
+            return sel;
+        }
+        if (tail[0] != '-') sel.lo = try quantity(&tail);
+        if (std.mem.startsWith(u8, tail, "-")) tail = tail[1..];
+        if (tail.len != 0) sel.hi = try quantity(&tail);
+        if (tail.len != 0) return error.BadPartition;
+        return sel;
+    }
+
+    pub fn view(s: Selector, disk: Disk) !Disk {
+        if (disk.size == 0) return error.EmptyPartition;
+        if (s.name) |name| return named(disk, name) orelse error.NoSubpartition;
+        const end = if (s.hi == 0) disk.size else s.hi;
+        if (s.lo >= end) return error.PastEnd;
+        return disk.part(s.lo, end - s.lo);
+    }
+};
+
+fn plan9(disk: Disk, name: Str) ?Disk {
+    var sector: [512]u8 = undefined;
+    disk.read(512, &sector) catch return null;
+    if (!std.mem.startsWith(u8, &sector, "part ")) return null;
+    var lines = std.mem.tokenizeScalar(u8, std.mem.sliceTo(sector[0..511], 0), '\n');
+    for (0..40) |_| {
+        var fields = std.mem.tokenizeScalar(u8, lines.next() orelse break, ' ');
+        if (!std.mem.eql(u8, fields.next() orelse break, "part")) break;
+        const label = fields.next() orelse break;
+        const start = fields.next() orelse break;
+        const end = fields.next() orelse break;
+        if (!std.mem.eql(u8, label, name)) continue;
+        const lo = number(start, true).value;
+        const hi = number(end, true).value;
+        if (lo >= hi or hi > disk.size / 512) return null;
+        return disk.part(lo * 512, (hi - lo) * 512) catch null;
+    }
+    return null;
+}
+
+fn named(disk: Disk, name: Str) ?Disk {
+    if (plan9(disk, name)) |p| return p;
+    var mbr: [512]u8 = undefined;
+    disk.read(0, &mbr) catch return null;
+    if (mbr[510] != 0x55 or mbr[511] != 0xaa) return null;
+    for (0..4) |i| {
+        const entry = mbr[446 + 16 * i ..][0..16];
+        if (entry[4] != '9') continue;
+        const start: u64 = std.mem.readInt(u32, entry[8..12], .little);
+        const size: u64 = std.mem.readInt(u32, entry[12..16], .little);
+        const partition = disk.part(start * 512, size * 512) catch continue;
+        if (plan9(partition, name)) |p| return p;
+    }
+    return null;
+}
+
+test "Venti bounds partition reads and checks unit overflow" {
+    const t = std.testing;
+    var bytes: [8192]u8 = undefined;
+    const disk = Disk.memory(t.io, &bytes);
+    const slice = try (try Selector.parse("file:01000-0x2k")).view(disk);
+    try t.expectEqual(512, slice.offset);
+    try t.expectEqual(1536, slice.size);
+    try t.expectError(error.PastEnd, (try Selector.parse("file:8k-1k")).view(disk));
+    try t.expectError(error.BadPartition, Selector.parse("file:18446744073709551615t"));
+}
