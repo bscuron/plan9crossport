@@ -971,6 +971,30 @@ void displayformats(void) {
     if(stringwidth(aged,"DI")!=6 || aged->subf[0].f || aged->subf[1].f ||
        aged->cacheimage!=cached)sysfatal("agefont second rollover: %r");
     freefont(aged);
+    name=smprint("%s.many",getenv("P9_TEST_FONT"));
+    Font *stale=openfont(display,name);
+    if(!stale || stringwidth(stale,"AB")!=6 || stale->nsubf!=2)
+        sysfatal("loadchar setup: %r");
+    stale->age=10002;
+    if(stringwidth(stale,"C")!=3 || stale->nsubf!=2 || stale->subf[0].cf->min!='C')
+        sysfatal("loadchar eviction: %r");
+    freefont(stale);
+    Font *recent=openfont(display,name);
+    if(!recent || stringwidth(recent,"AB")!=6)sysfatal("loadchar recent: %r");
+    recent->age=10001;
+    if(stringwidth(recent,"C")!=3 || recent->nsubf!=6 || recent->subf[0].cf->min!='A')
+        sysfatal("loadchar growth: %r");
+    freefont(recent);
+    Font *many=openfont(display,name);
+    free(name);
+    char s[2]={0};
+    for(int i=0;i<55;i++){
+        s[0]='A'+i;
+        if(!many || stringwidth(many,s)!=3)sysfatal("loadchar %d: %r",i);
+    }
+    if(many->nsubf!=54 || many->subf[0].cf->min!='A'+54)
+        sysfatal("loadchar limit: %r");
+    freefont(many);
     Image *base=allocimage(display,Rect(0,0,8,8),GREY8,0,DBlack);
     Screen *stack=allocscreen(base,display->black,0);
     if(!stack || allocwindow(stack,base->r,Refbackup,DWhite)!=nil)
@@ -1364,6 +1388,7 @@ for depth in 1 2 4 8; do
     } >"$tmp/mask$depth"
 done
 printf '04\n0x3\t0101 0x41 mask1 66\n0x42 broken 0103 67 mask8\n68 68 broken\n' >"$P9_TEST_FONT.bad"
+awk 'BEGIN {print "4 3"; for(i=65;i<120;i++) print i, i, "mask1"}' >"$P9_TEST_FONT.many"
 printf 'bad' >"$tmp/broken.3"
 cp "$tmp/mask1" "$tmp/broken.0"
 cp "$tmp/mask8" "$tmp/mask8b"

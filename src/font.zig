@@ -71,6 +71,7 @@ pub const Font = struct {
     ascent: i32,
     ranges: []Range,
     subfont_depth: u8 = 8,
+    subfonts: []?*Range = &.{},
     scale: i32 = 1,
     pcf: ?@import("pcf.zig") = null,
     outline: ?*const @import("ttf.zig") = null,
@@ -439,16 +440,50 @@ pub const Font = struct {
         return f.lookup(rune, true, cache, age);
     }
 
+    const subfont_age = 10000;
+
+    fn evict(slot: *?*Range) void {
+        const r = slot.*.?;
+        r.shared.?.release();
+        r.shared = null;
+        r.sub = null;
+        r.age = 0;
+        slot.* = null;
+    }
+
+    // loadchar chooses a slot before trying the new name. Even a failed
+    // lookup can evict an old bitmap or grow the cache.
+    fn subfontSlot(f: *Font, age: u16) !*?*Range {
+        const a = f.arena.allocator();
+        if (f.subfonts.len == 0) {
+            f.subfonts = try a.alloc(?*Range, 2);
+            @memset(f.subfonts, null);
+        }
+        var oldest = &f.subfonts[0];
+        for (f.subfonts) |*slot| {
+            const r = slot.* orelse return slot;
+            if (r.age < oldest.*.?.age) oldest = slot;
+        }
+        // MAXSUBF is checked before growing by DSUBF, so 50 grows to 54.
+        const n = f.subfonts.len;
+        if (n <= 50 and age -| oldest.*.?.age <= subfont_age) {
+            if (a.realloc(f.subfonts, n + 4)) |grown| {
+                f.subfonts = grown;
+                @memset(grown[n..], null);
+                return &grown[n];
+            } else |_| {} // libdraw reuses the oldest slot if growth fails.
+        }
+        evict(oldest);
+        return oldest;
+    }
+
     // agefont releases old named subfonts independently of uploaded glyphs.
     // Keep the resolved name so a later glyph miss reloads the same file.
     pub fn renormalizeSubfonts(f: *Font) void {
-        for (f.ranges) |*r| {
-            const shared = r.shared orelse continue;
-            if (r.age < 10000) {
-                shared.release();
-                r.shared = null;
-                r.sub = null;
-                r.age = 0;
+        for (f.subfonts) |*slot| {
+            const r = slot.* orelse continue;
+            if (r.age < subfont_age) {
+                evict(slot);
             } else {
                 r.age = (r.age >> 2) + 1;
             }
@@ -474,11 +509,15 @@ pub const Font = struct {
                     try generated.block(a, r.low)
                 else if (f.pcf) |pcf|
                     try pcf.block(a, r.low)
-                else
-                    f.read(r, cache) catch |err| switch (err) {
+                else blk: {
+                    const slot = if (cache != null) try f.subfontSlot(age) else null;
+                    const sub = f.read(r, cache) catch |err| switch (err) {
                         error.FileNotFound => break,
                         else => return err,
                     };
+                    if (slot) |s| s.* = r;
+                    break :blk sub;
+                };
                 if (cache) |c| {
                     if (r.shared == null) {
                         c.clear();
@@ -579,6 +618,22 @@ test "subfont lookup remembers only successfully resolved paths" {
     try t.expectEqual(0, try f.runeWidth('A'));
     try tmp.dir.writeFile(t.io, .{ .sub_path = "retry.3", .data = @embedFile("font/fixed/8x13.0000") });
     try t.expectEqual(8, try f.runeWidth('A'));
+}
+
+test "loadchar evicts the oldest slot before trying a missing subfont" {
+    const t = std.testing;
+    var cache = Font.SubfontCache{ .a = t.allocator };
+    defer cache.clear();
+    var f = try Font.buildFont(t.io, t.allocator, "15 13 65 65 65 latin1.9 66 66 66 latin1.9 67 67 absent 0 0 70 latin1.9", "src/font/lucm/test.font");
+    defer f.deinit();
+    _ = try f.cachedGlyphAt('B', &cache, 1);
+    _ = try f.cachedGlyphAt('A', &cache, 2);
+    const replacement = (try f.cachedGlyphAt('C', &cache, 10002)).?;
+    try t.expectEqual(9, replacement.advance);
+    try t.expectEqual(2, f.subfonts.len);
+    try t.expectEqual(0, f.subfonts[0].?.low);
+    try t.expect(f.ranges[1].sub == null);
+    try t.expectEqual(2, cache.last.?.refs);
 }
 
 test "agefont drops stale subfont references without evicting a newer peer" {
