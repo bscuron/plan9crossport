@@ -216,6 +216,7 @@ const Editor = struct {
     stamp: ?Stamp = null,
     quiet: bool = true,
     undo_dot: ?Range = null,
+    undo_mark: ?Range = null,
     pending_dot: ?struct { at: usize, runes: usize, local: bool = false } = null,
     scratch: Alloc = std.heap.page_allocator,
     loaded: bool = false,
@@ -564,6 +565,9 @@ const Editor = struct {
     }
     fn recordChange(e: *Editor, d: Range, s: Str, replacing: bool) !void {
         if (d.start == d.end and s.len == 0) return;
+        // filemark saves the mark before the first logged edit, even
+        // when a later k in the same group changes the active mark.
+        if (!e.acme_edit and e.changes.items.len == 0) e.undo_mark = e.mark;
         if (e.changes.items.len != 0) {
             const prev = &e.changes.items[e.changes.items.len - 1];
             if (prev.range.end > d.start) {
@@ -629,6 +633,7 @@ const Editor = struct {
         e.unordered = false;
         e.changes.clearRetainingCapacity();
         e.undo_dot = null;
+        e.undo_mark = null;
         e.pending_dot = null;
     }
     // Acme applies its edit log backwards. Overlapping changes can move a
@@ -732,7 +737,9 @@ const Editor = struct {
 
     fn apply(e: *Editor, old: Range, output: Str, log: []const RangeEdit) void {
         e.checkpointReserved(e.undo_dot orelse old);
-        e.history.items[e.history.items.len - 1].range_log = log;
+        const saved = &e.history.items[e.history.items.len - 1];
+        saved.range_log = log;
+        if (e.undo_mark) |mark| saved.mark = mark;
         e.mark = e.editedRange(e.mark, log, output, false);
         if (e.pending_dot) |dot| {
             if (dot.local) {
@@ -759,7 +766,7 @@ const Editor = struct {
         if (depth > 64) return error.Nesting;
         var p = Parser{ .s = script };
         p.skip();
-        if (e.acme_edit and depth > 0) e.dot = initial;
+        if (depth > 0) e.dot = initial;
         if (e.acme_edit and p.s.len == 0) {
             // nl_cmd selects -0 through +0, or the next line if dot
             // already covers complete lines. An addressed newline is exact.
@@ -864,9 +871,11 @@ const Editor = struct {
         // filemark saves dot at the first logged edit. Loops, braces and
         // conditionals install their own dot before invoking a subcommand.
         // The same selection is restored on rollback and on undo.
-        const capture = depth > 0 and !e.acme_edit and e.changes.items.len == 0;
+        // A semicolon address can move dot again before the edit.
+        const dot_before = e.dot;
+        const capture = !e.acme_edit and e.changes.items.len == 0;
         defer {
-            if (capture and e.undo_dot == null and e.changes.items.len != 0) e.undo_dot = initial;
+            if (capture and e.undo_dot == null and e.changes.items.len != 0) e.undo_dot = dot_before;
         }
         var p = rest;
         p.skip();
@@ -1133,7 +1142,10 @@ const ChangeGroup = struct {
         for (g.entries.items) |entry| {
             // A direct reload or undo may have replaced the buffer.
             const text = entry.editor.text;
-            if (text.ptr == entry.original.ptr and text.len == entry.original.len) entry.editor.dot = entry.editor.undo_dot orelse entry.old;
+            if (text.ptr == entry.original.ptr and text.len == entry.original.len) {
+                entry.editor.dot = entry.editor.undo_dot orelse entry.old;
+                if (entry.editor.undo_mark) |mark| entry.editor.mark = mark;
+            }
         }
         g.entries.deinit(g.a);
     }
@@ -3153,4 +3165,43 @@ test "sam rollback restores dot at the first edit of an addressed group" {
     try t.expectEqualStrings("abc\nxyz\n123\n", e.text);
     try t.expectEqual(span(0, e.text.len), e.dot);
     try t.expectEqual(0, e.history.items.len);
+}
+
+test "sam undo saves the Unicode mark from the first edit before a later k" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    const original = "a二é\nλβδ\n🎵Z涼\n";
+    var e = Editor{ .a = a, .out = &out.writer, .text = original, .dot = span(0, 0) };
+    try e.command("2k");
+    var input = Io.Reader.fixed(",{\n1k\n1c/字/\n3k\n}\n");
+    try e.command((try readCommand(a, &input, 0)).?);
+    try t.expectEqualStrings("🎵Z涼\n", e.text[e.mark.start..e.mark.end]);
+    try e.command("u");
+    try t.expectEqualStrings("a二é\n", e.text[e.mark.start..e.mark.end]);
+    try e.command("u-1");
+    try t.expectEqualStrings("🎵Z涼\n", e.text[e.mark.start..e.mark.end]);
+}
+
+test "sam grouped semicolon addresses capture dot after evaluating the left operand" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    const original = "a二é\nλβδ\n🎵Z涼\n";
+    var e = Editor{ .a = a, .out = &out.writer, .text = original, .dot = span(0, 0) };
+    try e.command("#1,#5k");
+    const mark = e.mark;
+    var input = Io.Reader.fixed(",{\n2;3d\n}\n");
+    try e.command((try readCommand(a, &input, 0)).?);
+    try e.command("u");
+    try t.expectEqualStrings("λβδ\n", e.text[e.dot.start..e.dot.end]);
+    try t.expectEqual(mark, e.mark);
+    var failed = Io.Reader.fixed(",{\n1d\n3k\n3s/missing/z/\n}\n");
+    try t.expectError(error.Substitution, e.command((try readCommand(a, &failed, 0)).?));
+    try t.expectEqualStrings(original, e.text);
+    try t.expectEqual(mark, e.mark);
 }
