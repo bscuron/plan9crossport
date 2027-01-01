@@ -245,13 +245,25 @@ fn less(_: void, a: Str, b: Str) bool {
 const Diff = struct {
     io: Io,
     alloc: Allocator,
-    out: *Io.Writer,
+    direct: *Io.Writer,
+    out: Io.Writer,
     mode: u8 = 0,
     blank: u8 = 0,
     multiple: bool = false,
     recurse: bool = false,
     changed: bool = false,
     seen: std.AutoHashMapUnmanaged([2]Io.File.INode, void) = .empty,
+
+    // Text uses Bprint while binary notices go directly to stdout.
+    // Preserve the Bio buffer independently of the caller's writer.
+    fn drain(out: *Io.Writer, data: []const Str, splat: usize) Io.Writer.Error!usize {
+        const d: *Diff = @fieldParentPtr("out", out);
+        const n = @import("format.zig").fillRunes(out, data, splat);
+        try d.direct.writeAll(out.buffered());
+        try d.direct.flush();
+        out.end = 0;
+        return n;
+    }
 
     fn problem(d: *Diff, operation: Str, path: Str, err: anyerror) !void {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -293,10 +305,11 @@ const Diff = struct {
         if (std.mem.eql(u8, left, right)) return;
         if (is_binary) {
             // Upstream's binary comparison reports differences without changing status.
-            try d.out.print("binary files {s} {s} differ\n", .{ x, y });
+            try d.direct.print("binary files {s} {s} differ\n", .{ x, y });
+            try d.direct.flush();
             return;
         }
-        const p = Pair{ .old = try lines(a, left, d.blank), .new = try lines(a, right, d.blank), .x = x, .y = y, .out = d.out };
+        const p = Pair{ .old = try lines(a, left, d.blank), .new = try lines(a, right, d.blank), .x = x, .y = y, .out = &d.out };
         const edits = try changes(a, p.old, p.new);
         if (edits.len == 0) return;
         d.changed = true;
@@ -392,7 +405,13 @@ fn missing(path: Str) u8 {
 }
 
 pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
-    var d = Diff{ .io = io, .alloc = alloc, .out = out };
+    var buffer: [@import("bio.zig").buffer_size]u8 = undefined;
+    var d = Diff{
+        .io = io,
+        .alloc = alloc,
+        .direct = out,
+        .out = .{ .buffer = &buffer, .vtable = &.{ .drain = Diff.drain } },
+    };
     defer d.seen.deinit(alloc);
     var args = argv;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
@@ -426,6 +445,7 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
         std.debug.print("diff: {s} {s}: {s}\n", .{ path, target, @errorName(err) });
         if (!d.multiple) return 1;
     };
+    try d.out.flush();
     return @intFromBool(d.changed);
 }
 
