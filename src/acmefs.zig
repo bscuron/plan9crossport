@@ -5054,6 +5054,29 @@ const View = struct {
         const expr = lookupAddress(raw[sep + 1 ..]);
         if (expr.len != 0) try v.applyAddress(expr);
     }
+    // expandfile keeps reverse only on an address without a file.
+    // addr.c starts the first number or regexp going backwards.
+    fn reverseAddress(a: Alloc, w: *Window, expr: Str) !?Str {
+        if (expr.len == 0) return null;
+        const chars = expr[0] == '#';
+        const number = if (chars) expr[1..] else expr;
+        if (number.len != 0 and std.ascii.isDigit(number[0])) {
+            const rest = std.mem.trimStart(u8, number, "0");
+            const positive = rest.len != 0 and std.ascii.isDigit(rest[0]);
+            if (chars and positive and w.dot.start == 0)
+                return try std.mem.concat(a, u8, &.{ ":$-", expr });
+            if (!chars and !positive) {
+                // Backward line zero is an empty range at the line start.
+                const text = w.doc.body.items;
+                var pos = w.dot.start;
+                if (pos < text.len) while (pos > 0 and text[pos - 1] != '\n') {
+                    pos -= 1;
+                };
+                return try std.fmt.allocPrint(a, ":#{d}{s}", .{ runes(text[0..pos]), rest });
+            }
+        } else if (expr[0] != '/') return null;
+        return try std.mem.concat(a, u8, &.{ ":-", expr });
+    }
     fn applyAddress(v: *View, expression: Str) !void {
         const h = v.host;
         const target = try v.current();
@@ -5458,11 +5481,12 @@ const View = struct {
         const dir = try std.fs.path.resolve(h.a, &.{ cwd, directory });
         defer h.a.free(dir);
         if (!literal_word) {
-            if (reverse and std.mem.startsWith(u8, needle, ":/")) {
-                const address = try std.mem.concat(h.a, u8, &.{ ":-", needle[1..] });
-                defer h.a.free(address);
-                try v.openReference(address, dir, .lookup);
-                return v.placeLook(jump);
+            if (reverse and needle[0] == ':') {
+                if (try reverseAddress(h.a, w, needle[1..])) |address| {
+                    defer h.a.free(address);
+                    try v.openReference(address, dir, .lookup);
+                    return v.placeLook(jump);
+                }
             }
             if (v.openReference(needle, if (bracketed) cwd else dir, if (directory_entry) .literal else .lookup)) |_| return v.placeLook(jump) else |err| {
                 // A selection too long for a file name may still be searchable.
@@ -12890,6 +12914,43 @@ test "Acme Look falls back from long names and counts the search limit in runes"
     try v.lookCommand(w, w.doc.body.items[0..n]);
     try t.expectEqual(zero, w.dot);
     try t.expectEqualStrings("string too long\nstring too long\nstring too long\n", h.get(h.error_window.?).?.doc.body.items);
+}
+
+test "Acme reverse Look starts bare numeric addresses at dot" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", "*default*");
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 500), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    try w.rename(a, "lines");
+    const body = "a\nb\nc\nd\nλ\nf\n:2 :#2,#9 :+1 :-1 :2,5 lines:2 :#2,$ :$ :0";
+    try w.doc.body.appendSlice(a, body);
+    for ([_]struct { u8, Str, Str }{
+        .{ 'L', ":2", "b\n" },
+        .{ 'R', ":2", "c\n" },
+        .{ 'R', ":2,5", "c\nd\nλ\n" },
+        .{ 'R', ":#2,#9", "d\nλ" },
+        .{ 'R', ":+1", "f\n" },
+        .{ 'R', ":-1", "d\n" },
+        .{ 'R', "lines:2", "b\n" },
+        .{ 'R', ":#2,$", ":0" },
+    }) |case| {
+        const op, const expr, const expected = case;
+        w.dot = if (eq(expr, ":#2,$")) zero else .{ .start = 8, .end = 10 };
+        const at = std.mem.find(u8, body, expr).?;
+        const q0 = runes(body[0..at]);
+        var buf: [64]u8 = undefined;
+        try w.reply(&h, try std.fmt.bufPrint(&buf, "M{c}{d} {d}\n", .{ op, q0, q0 + runes(expr) }));
+        try v.replay();
+        try t.expectEqualStrings(expected, body[w.dot.start..w.dot.end]);
+    }
+    w.dot = .{ .start = 10, .end = 10 };
+    try v.action(w, 'R', .{ .start = body.len - 2, .end = body.len }, true);
+    try t.expectEqual(Range{ .start = 8, .end = 8 }, w.dot);
 }
 
 test "Shift plus right button finds previous Unicode text and replays MR and Mr events" {
