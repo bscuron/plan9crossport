@@ -176,6 +176,21 @@ const Console = struct {
         try in.insert(in.chars.items.len, text.written(), raw, out);
     }
 };
+// win.c sends Acme its original click, even after consuming expansion
+// and argument records. Only commands handled by the PTY use target().
+fn acmeReply(event: *const acme.Event, buf: *[32]u8) ?Str {
+    const e = event.original;
+    switch (e.op) {
+        'x', 'X' => {
+            const empty_tag = e.op == 'x' and e.nr == 0 and event.expanded.nr == 0;
+            if (e.flag & 1 == 0 and !empty_tag) return null;
+        },
+        'L', 'l', 'R', 'r' => {},
+        else => return null,
+    }
+    return std.fmt.bufPrint(buf, "{c}{c}{d} {d}\n", .{ e.origin, e.op, e.q0, e.q1 }) catch unreachable;
+}
+
 fn input(events: *acme.Events, session: *pty.Session, console: *Console, debug: bool) anyerror!void {
     while (try events.next()) |event| {
         const e = event.original;
@@ -184,8 +199,10 @@ fn input(events: *acme.Events, session: *pty.Session, console: *Console, debug: 
         switch (e.op) {
             'I', 'D' => {},
             'x', 'X', 'L', 'l', 'R', 'r' => {
-                if (e.flag & 1 != 0 or (e.op != 'x' and e.op != 'X')) {
-                    try events.reply(&event);
+                if (e.origin == 'E') continue;
+                var buf: [32]u8 = undefined;
+                if (acmeReply(&event, &buf)) |reply| {
+                    try events.write(reply);
                     continue;
                 }
             },
@@ -342,6 +359,21 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, self: Str, use
     }
     return 0;
 }
+test "Acme win returns original click ranges for built-ins, empty tags and looks" {
+    const t = std.testing;
+    var records = Io.Reader.fixed("Mx28 28 3 0 \nMx28 32 0 4 Send\n" ++
+        "Mx33 33 0 0 \nML1 1 2 0 \nML0 3 0 3 run\n" ++
+        "MX0 0 2 0 \nMX0 3 0 3 run\n");
+    var buf: [32]u8 = undefined;
+    for ([_]Str{ "Mx28 28\n", "Mx33 33\n", "ML1 1\n" }) |expected| {
+        const event = (try acme.Event.read(&records)).?;
+        try t.expectEqualStrings(expected, acmeReply(&event, &buf).?);
+    }
+    const command = (try acme.Event.read(&records)).?;
+    try t.expect(acmeReply(&command, &buf) == null);
+    try t.expectEqualStrings("run", command.target().text.bytes());
+}
+
 test "Acme win forwards an edited UTF-8 line once and ignores generated output" {
     var events = Io.Reader.fixed("FI0 3 0 3 out\nKI3 4 0 1 a\nKI4 5 0 1 c\nKI4 5 0 1 β\nKD5 6 0 0 \nKI5 6 0 1 \n\n");
     var out = Io.Writer.Allocating.init(std.testing.allocator);
