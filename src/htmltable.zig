@@ -1,6 +1,10 @@
 // Structured table records and pre-layout grid assignment from libhtml.
 const std = @import("std");
 const h = @import("htmlitems.zig");
+const draw = @import("draw.zig");
+
+// The layout engine owns these opaque handles, as in html.h.
+pub const Lay = opaque {};
 
 pub const TFparsing = 1 << 7;
 pub const TFnowrap = 1 << 6;
@@ -18,6 +22,7 @@ pub const Background = struct {
 
 pub const Tablecol = struct {
     width: usize = 0,
+    pos: draw.Point = draw.ZP,
     alignment: Alignment = .{},
 };
 
@@ -27,6 +32,7 @@ pub const Tablerow = struct {
     background: Background,
     flags: u8 = TFparsing,
     height: usize = 0,
+    pos: draw.Point = draw.ZP,
     ascent: i32 = 0,
 };
 
@@ -35,6 +41,7 @@ pub const Tablecell = struct {
     nextinrow: ?*Tablecell,
     cellid: usize,
     content: ?*h.Item = null,
+    lay: ?*Lay = null,
     rowspan: usize,
     colspan: usize,
     alignment: Alignment,
@@ -42,6 +49,10 @@ pub const Tablecell = struct {
     wspec: h.Dimen,
     hspec: u32,
     background: Background,
+    minw: usize = 0,
+    maxw: usize = 0,
+    ascent: i32 = 0,
+    pos: draw.Point = draw.ZP,
     row: usize = 0,
     col: usize = 0,
 };
@@ -65,6 +76,9 @@ pub const Table = struct {
     background: Background,
     caption: ?*h.Item = null,
     caption_place: h.Align = .bottom,
+    caption_lay: ?*Lay = null,
+    caph: usize = 0,
+    availw: usize = 0,
     totw: usize = 0,
     toth: usize = 0,
     flags: u8 = 0,

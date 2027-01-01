@@ -1,5 +1,6 @@
 // Structured HTML text, links and embedded images from libhtml/build.c.
 const std = @import("std");
+const draw = @import("draw.zig");
 const html = @import("html.zig");
 const Token = html.Item;
 const Str = []const u8;
@@ -270,11 +271,22 @@ pub const Genattr = struct {
     events: ?*SEvent = null,
 };
 
+// The content of a float has independent layout dimensions and state.
+// Only the wrapper participates in the enclosing paragraph and anchor.
+pub const Ifloat = struct {
+    item: Item,
+    side: Align,
+    infloats: bool = false,
+    nextfloat: ?*Ifloat = null,
+};
+
 pub const Item = struct {
     next: ?*Item = null,
     width: usize = 0,
     height: usize = 0,
     ascent: i32 = 0,
+    r: draw.Rectangle = draw.ZR,
+    floating: ?*Ifloat = null,
     float_x: i32 = 0,
     float_y: i32 = 0,
     anchorid: usize,
@@ -561,6 +573,19 @@ const Builder = struct {
     fn add(b: *Builder, data: Item.Data) !*Item {
         const item = try b.a.create(Item);
         item.* = .{ .anchorid = b.anchor, .state = b.state, .data = data };
+        if (data == .float or data == .float_table) {
+            const floating = try b.a.create(Ifloat);
+            floating.* = .{
+                .side = if (data == .float) data.float.alignment else data.float_table.alignment.halign,
+                .item = .{
+                    .anchorid = 0,
+                    .state = if (data == .float and data.float.ismap) IFsmap else 0,
+                    .data = if (data == .float) .{ .image = data.float } else .{ .table = data.float_table },
+                },
+            };
+            item.floating = floating;
+            item.state |= IFwrap;
+        }
         if (b.skipping) return item;
         if (b.last) |prev| prev.next = item else b.first = item;
         b.last = item;
@@ -1278,8 +1303,7 @@ const TableContext = struct {
         if (eof) {
             _ = try b.add(.{ .table = table });
         } else if (side == .left or side == .right) {
-            const item = try b.add(.{ .float_table = table });
-            item.state |= IFwrap;
+            _ = try b.add(.{ .float_table = table });
         } else {
             b.block(false);
             if (side == .center) {

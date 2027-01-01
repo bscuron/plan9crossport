@@ -716,3 +716,38 @@ test "libhtml validitems reports nested failures and rejects missing grid slots 
     doc.tables.?.grid[0][0] = null;
     try t.expect(!try validitems(&output.writer, doc.items));
 }
+
+test "libhtml float layout preserves child dimensions, state and anchor isolation" {
+    const t = std.testing;
+    var doc = try parsehtml(t.allocator, "<pre><a href=x><img src=x align=left ismap id=i></a></pre>" ++
+        "<table align=right id=t><tr><td>x</table>", "", .utf8);
+    defer doc.deinit();
+    const first = doc.items.?;
+    const image = first.floating.?;
+    try t.expectEqual(0x84000000, first.state);
+    try t.expectEqual(1, first.anchorid);
+    try t.expectEqualStrings("i", first.genattr.?.id.?);
+    try t.expectEqual(.left, image.side);
+    try t.expect(!image.infloats and image.nextfloat == null);
+    try t.expectEqual(items.IFsmap, image.item.state);
+    try t.expect(image.item.data.image == first.data.float);
+    try t.expect(image.item.genattr == null);
+    try t.expectEqual(0, image.item.anchorid);
+    const second = first.next.?;
+    const table = second.floating.?;
+    try t.expectEqual(0xc4000000, second.state);
+    try t.expectEqual(.right, table.side);
+    try t.expectEqual(0, table.item.state);
+    try t.expect(table.item.data.table == second.data.float_table);
+    try t.expectEqual(@import("draw.zig").ZR, table.item.r);
+    try t.expectEqual(@import("draw.zig").ZP, table.item.data.table.cells.?.pos);
+
+    var output = std.Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    image.item.width = 37;
+    try printitems(&output.writer, first, "layout");
+    try t.expect(std.mem.find(u8, output.writer.buffered(), "map= w=37, h=0, a=0, anchor=0\n\n\t w=0, h=0, a=0, anchor=1") != null);
+    try t.expect(try validitems(&output.writer, first));
+    image.item.width = 10000;
+    try t.expect(!try validitems(&output.writer, first));
+}
