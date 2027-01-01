@@ -93,6 +93,35 @@ fn decompress(io: Io, alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer,
     }
 }
 
+fn reportFailure(cmd: Str, src: Str, err: anyerror, diag: Diagnostic) !void {
+    var msg: [96]u8 = undefined;
+    const text = switch (err) {
+        error.InflateInput => "inflate failed: input error",
+        error.InflateOutput => "inflate failed: output error",
+        error.InflateMemory => "inflate failed: out of memory",
+        error.FlateInternal => "inflate failed: internal error",
+        error.InflateCorrupted => "inflate failed: corrupted data",
+        error.BadMagic => "bad gzip file magic",
+        error.BadMethod => "unknown compression type",
+        error.BadCrc => "crc mismatch",
+        error.BadLength => try std.fmt.bufPrint(&msg, "bad output length: expected {d} got {d}", .{ diag.expected, diag.observed }),
+        error.EndOfStream => "unexpected eof reading file information",
+        else => @errorName(err),
+    };
+    std.debug.print("{s}: {s}: {s}\n", .{ cmd, src, text });
+}
+
+// tar invokes gunzip on standard input, including for concatenated members.
+pub fn decompressFilter(io: Io, alloc: std.mem.Allocator, reader: *Io.File.Reader, out: *Io.Writer) !void {
+    var diag = Diagnostic{ .reader = reader };
+    decompress(io, alloc, &reader.interface, out, .{ .decode = true }, "<stdout>", null, &diag) catch |err| {
+        if (diag.completed != 0) {
+            std.debug.print("gunzip: <stdin>: corrupted data after byte {d} ignored\n", .{diag.completed});
+        } else try reportFailure("gunzip", "<stdin>", err, diag);
+        return error.Reported;
+    };
+}
+
 fn process(io: Io, alloc: std.mem.Allocator, opts: Options, path: ?Str, out: *Io.Writer, stdout_closed: *bool) !bool {
     const cwd = Io.Dir.cwd();
     const cmd = if (opts.decode) "gunzip" else "gzip";
@@ -173,21 +202,7 @@ fn process(io: Io, alloc: std.mem.Allocator, opts: Options, path: ?Str, out: *Io
             try target.flush();
             return false;
         }
-        var msg: [96]u8 = undefined;
-        const text = switch (err) {
-            error.InflateInput => "inflate failed: input error",
-            error.InflateOutput => "inflate failed: output error",
-            error.InflateMemory => "inflate failed: out of memory",
-            error.FlateInternal => "inflate failed: internal error",
-            error.InflateCorrupted => "inflate failed: corrupted data",
-            error.BadMagic => "bad gzip file magic",
-            error.BadMethod => "unknown compression type",
-            error.BadCrc => "crc mismatch",
-            error.BadLength => try std.fmt.bufPrint(&msg, "bad output length: expected {d} got {d}", .{ diag.expected, diag.observed }),
-            error.EndOfStream => "unexpected eof reading file information",
-            else => @errorName(err),
-        };
-        std.debug.print("{s}: {s}: {s}\n", .{ cmd, src, text });
+        try reportFailure(cmd, src, err, diag);
         if (file) |f| {
             f.close(io);
             file = null;

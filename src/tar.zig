@@ -1,6 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
-const flate = std.compress.flate;
+const gzip = @import("gzip.zig");
 const meta = @import("metadata.zig");
 const Str = []const u8;
 const Args = []const [:0]const u8;
@@ -65,21 +65,22 @@ fn options(args: Args) !Options {
 
 const Codec = enum { plain, gzip, compress, bzip2 };
 fn codec(opts: Options) Codec {
+    // tar.c only pushes a filter when an archive file was specified.
+    const path = opts.archive orelse return .plain;
     if (opts.verb == 'r' or (opts.verb == 'c' and !opts.zip)) return .plain;
-    if (opts.archive) |path| {
-        for ([_]Str{ ".tar.gz", ".tgz", ".tar.Z", ".tz", ".tar.bz", ".tbz", ".tar.bz2", ".tbz2" }, 0..) |suffix, i| {
-            if (path.len > suffix.len and std.mem.endsWith(u8, path, suffix)) return if (i < 2) .gzip else if (i < 4) .compress else .bzip2;
-        }
+    for ([_]Str{ ".tar.gz", ".tgz", ".tar.Z", ".tz", ".tar.bz", ".tbz", ".tar.bz2", ".tbz2" }, 0..) |suffix, i| {
+        if (path.len > suffix.len and std.mem.endsWith(u8, path, suffix)) return if (i < 2) .gzip else if (i < 4) .compress else .bzip2;
     }
     return if (opts.zip) .gzip else .plain;
 }
 
-// The LZW and bzip2 implementations both consume a Reader and produce a
-// Writer. A bounded queue connects them to the tar stream without spooling
+// A bounded queue connects the compression filters to tar without spooling
 // an entire archive to disk or requiring an external process.
 const Pipe = struct {
     io: Io,
     queue: Io.Queue(u8),
+    first_write: Io.Event = .unset,
+    first_size: usize = 0,
     reader: Io.Reader,
     writer: Io.Writer,
     storage: [65536]u8 = undefined,
@@ -110,6 +111,12 @@ const Pipe = struct {
         w.end = 0;
         for (data, 0..) |slice, i| {
             if (slice.len == 0 or (i == data.len - 1 and splat == 0)) continue;
+            if (w.buffer.len == 0 and p.first_size == 0) {
+                // gunzip writes each inflate window directly to its pipe.
+                // The first write determines tar's initial blocking factor.
+                p.first_size = @min(slice.len, default_record_size);
+                p.first_write.set(p.io);
+            }
             p.queue.putAll(p.io, slice) catch return error.WriteFailed;
             return slice.len;
         }
@@ -118,17 +125,27 @@ const Pipe = struct {
     fn encode(p: *Pipe, kind: Codec, out: *Io.Writer) anyerror!void {
         defer p.close();
         const a = std.heap.page_allocator;
+        var status: u8 = 0;
         switch (kind) {
+            .gzip => try gzip.compress(a, &p.reader, out, null, @truncate(@as(u64, @bitCast(Io.Timestamp.now(p.io, .real).toSeconds()))), 6),
             .bzip2 => try @import("bzip_encode.zig").encode(a, &p.reader, out, 6),
-            .compress => _ = try @import("compress.zig").encode(a, &p.reader, out, .{}),
+            .compress => status = try @import("compress.zig").encode(a, &p.reader, out, .{}),
             else => unreachable,
         }
         try out.flush();
+        // pushclose propagates compress's nonzero status when the output grew.
+        if (status != 0) return error.FilterFailed;
     }
-    fn decode(p: *Pipe, kind: Codec, in: *Io.Reader) anyerror!void {
+    fn decode(p: *Pipe, kind: Codec, source: *Io.File.Reader) anyerror!void {
         defer p.close();
+        const in = &source.interface;
         const a = std.heap.page_allocator;
         switch (kind) {
+            .gzip => {
+                defer if (p.first_size == 0) p.first_write.set(p.io);
+                p.writer.buffer = &.{};
+                try gzip.decompressFilter(p.io, a, source, &p.writer);
+            },
             .bzip2 => try @import("bzip2.zig").decode(a, in, &p.writer),
             .compress => try @import("compress.zig").decode(a, in, &p.writer, .{}),
             else => unreachable,
@@ -436,7 +453,7 @@ fn create(io: Io, alloc: std.mem.Allocator, options_in: Options, out: *Io.Writer
     }
     const target = if (file != null) &fw.interface else out;
     const kind = codec(opts);
-    if (kind == .bzip2 or kind == .compress) {
+    if (kind != .plain) {
         var pipe: Pipe = undefined;
         pipe.init(io);
         var worker = try io.concurrent(Pipe.encode, .{ &pipe, kind, target });
@@ -452,14 +469,8 @@ fn create(io: Io, alloc: std.mem.Allocator, options_in: Options, out: *Io.Writer
 
 fn writeStream(io: Io, alloc: std.mem.Allocator, opts: Options, target: *Io.Writer, pos: u64) !void {
     const cwd = Io.Dir.cwd();
-    const zip = codec(opts) == .gzip;
-    const window = try alloc.alloc(u8, if (zip) flate.max_window_len else 0);
-    defer alloc.free(window);
-    const encoder = if (zip) try alloc.create(flate.Compress) else null;
-    defer if (encoder) |enc| alloc.destroy(enc);
-    if (encoder) |enc| enc.* = try .init(target, window, .gzip, .default);
     var ancestors: [128]meta.Identity = undefined;
-    var a: Archive = .{ .io = io, .alloc = alloc, .opts = opts, .out = if (encoder) |enc| &enc.writer else target, .bytes = pos, .identities = &ancestors };
+    var a: Archive = .{ .io = io, .alloc = alloc, .opts = opts, .out = target, .bytes = pos, .identities = &ancestors };
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     if (opts.posix and @import("builtin").os.tag != .windows) {
@@ -467,7 +478,6 @@ fn writeStream(io: Io, alloc: std.mem.Allocator, opts: Options, target: *Io.Writ
         a.groups = cwd.readFileAlloc(io, "/etc/group", arena.allocator(), .limited(1 << 24)) catch "";
     }
     try a.finish();
-    if (encoder) |enc| try enc.finish();
     try target.flush();
 }
 
@@ -498,37 +508,33 @@ fn detail(io: Io, out: *Io.Writer, opts: Options, file: std.tar.Iterator.File, m
     try out.print("{s} {s:>8} {s} {s} ", .{ mode, amount, date[4..16], date[24..28] });
 }
 
-fn read(io: Io, alloc: std.mem.Allocator, opts: Options, out: *Io.Writer) !void {
+fn read(io: Io, opts: Options, out: *Io.Writer) !void {
     const input = if (opts.archive) |path| try openArchive(io, path, opts.verb) else Io.File.stdin();
     defer if (opts.archive != null) input.close(io);
     var buf: [8192]u8 = undefined;
     const kind = codec(opts);
     var fr = input.readerStreaming(io, if (kind == .plain) &.{} else &buf);
-    if (kind == .bzip2 or kind == .compress) {
+    if (kind != .plain) {
         var pipe: Pipe = undefined;
         pipe.init(io);
-        var worker = try io.concurrent(Pipe.decode, .{ &pipe, kind, &fr.interface });
-        const result = readStream(io, opts, out, &pipe.reader, false);
+        var worker = try io.concurrent(Pipe.decode, .{ &pipe, kind, &fr });
+        var filtered = opts;
+        if (kind == .gzip) {
+            pipe.first_write.waitUncancelable(io);
+            if (pipe.first_size != 0) filtered.record_size = pipe.first_size;
+        } else if (kind == .bzip2) {
+            // bunzip2 writes its decompressed output in 8192-byte chunks.
+            filtered.record_size = 8192;
+        }
+        const result = readStream(io, filtered, out, &pipe.reader, false);
         pipe.close();
         const decoded = worker.await(io);
         try result;
         try decoded;
         return;
     }
-    const zip = kind == .gzip;
-    const window = try alloc.alloc(u8, if (zip) flate.max_window_len else 0);
-    defer alloc.free(window);
-    var decoder: flate.Decompress = undefined;
-    if (zip) decoder = .init(&fr.interface, .gzip, window);
-    var hashbuf: [8192]u8 = undefined;
-    var checked = decoder.reader.hashed(flate.Container.Hasher.init(.gzip), &hashbuf);
-    const reader = if (zip) &checked.reader else &fr.interface;
-    const seekable = !zip and (if (input.stat(io)) |info| info.kind == .file else |_| false);
-    try readStream(io, opts, out, reader, seekable);
-    if (zip) {
-        const trailer = decoder.container_metadata.gzip;
-        if (trailer.crc != checked.hasher.gzip.crc.final() or trailer.count != checked.hasher.gzip.count) return error.BadChecksum;
-    }
+    const seekable = if (input.stat(io)) |info| info.kind == .file else |_| false;
+    try readStream(io, opts, out, &fr.interface, seekable);
 }
 
 // Plan 9 reads twenty 512-byte blocks at a time. A short first read on
@@ -576,6 +582,7 @@ const Records = struct {
             if (n < r.record_size and r.skipping and r.next_header -| r.offset >= r.record_size)
                 return r.fail("unexpected EOF reading archive", .{});
             if (r.first and r.named) {
+                if (n == 0 and !r.single_read) return r.fail("error reading archive: Illegal seek", .{});
                 firstRecord(n) catch {
                     r.failed = true;
                     return error.ReadFailed;
@@ -600,7 +607,7 @@ const Records = struct {
 };
 
 fn readStream(io: Io, opts: Options, out: *Io.Writer, reader: *Io.Reader, seekable: bool) !void {
-    var records = Records{ .input = reader, .named = opts.archive != null, .single_read = opts.archive != null and codec(opts) == .plain, .seekable = seekable };
+    var records = Records{ .input = reader, .record_size = opts.record_size, .named = opts.archive != null, .single_read = opts.archive != null and codec(opts) == .plain, .seekable = seekable };
     var buffer: [512]u8 = undefined;
     records.reader.buffer = &buffer;
     readRecords(io, opts, out, &records) catch |err| {
@@ -643,9 +650,9 @@ pub fn run(io: Io, alloc: std.mem.Allocator, zone: ?Str, args: Args, out: *Io.Wr
         return 1;
     };
     opts.zone = zone;
-    const result = if (opts.verb == 'c' or opts.verb == 'r') create(io, alloc, opts, out) else read(io, alloc, opts, out);
+    const result = if (opts.verb == 'c' or opts.verb == 'r') create(io, alloc, opts, out) else read(io, opts, out);
     result catch |err| {
-        if (err == error.Reported) return 1;
+        if (err == error.Reported or err == error.FilterFailed) return 1;
         return err;
     };
     return 0;
@@ -848,4 +855,15 @@ test "tar reads octal prefixes and never treats a negative size as a large paylo
     try t.expectEqual(7, entry.mode);
     try t.expectEqual(0, it.unread_file_bytes);
     try t.expectEqual(0, it.padding);
+}
+
+test "compression filters require a named archive" {
+    const t = std.testing;
+    try t.expectEqual(Codec.plain, codec(try options(&.{ "cz", "data" })));
+    try t.expectEqual(Codec.plain, codec(try options(&.{"tz"})));
+    try t.expectEqual(Codec.gzip, codec(try options(&.{ "czf", "output" })));
+    try t.expectEqual(Codec.plain, codec(try options(&.{ "cf", "output.tgz" })));
+    try t.expectEqual(Codec.gzip, codec(try options(&.{ "tf", "output.tgz" })));
+    try t.expectEqual(Codec.bzip2, codec(try options(&.{ "tzf", "output.tbz" })));
+    try t.expectEqual(Codec.compress, codec(try options(&.{ "xzf", "output.tar.Z" })));
 }
