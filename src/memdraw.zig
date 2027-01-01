@@ -885,7 +885,10 @@ const PaletteRow = struct {
         if (row.start == null) row.start = im.bit(at) / 8;
         const first = row.start.?;
         const base = first - first % im.stride;
-        const index = base + (first - base + row.count) % im.stride;
+        // readcmap wraps at byteaddr(r.max.x), even if the backing
+        // image has wider scanlines than this view.
+        const width = @as(usize, @intCast(draw.Dx(im.r))) * (im.depth / 8);
+        const index = base + (first - base + row.count) % width;
         row.count += 1;
         if (boolean and row.count == draw.Dx(im.r)) row.count = 0;
         return decode(draw.CMAP8, im.data[index]);
@@ -1128,19 +1131,19 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
                 const v = if (palette_mask) mask_palette.next(input, at, false) else decode(mask_chan, input.pixel(at));
                 break :blk @truncate(if (use_alpha) v else encode(draw.GREY8, v));
             } else 255;
+            // C buffers the current row before composing. Keep the
+            // snapshot for same-row reads and observe earlier writes
+            // when a replicated source wraps onto another row.
+            const row = if (source_alias and src.repl and rowWasWritten(source, dst, r, y, source_point, reverse)) source else src;
             // Advance the palette cursor even under a zero mask sample.
-            const palette_color = if (palette_source and !raw_copy) palette.next(src, source_point, boolean_copy) else null;
+            const palette_color = if (palette_source and !raw_copy) palette.next(row, source_point, boolean_copy) else null;
             if (zero_tile or ((boolean_copy or solid_masked) and coverage == 0)) continue;
             if (raw_copy) {
                 const live = live_copy and storageRow(dst, source, source_point) == y;
                 dst.put(p, if (live) source.pixel(source_point) else src.pixel(source_point));
                 continue;
             }
-            // C buffers the current row before composing. Keep the
-            // snapshot for same-row reads and observe earlier writes
-            // when a replicated source wraps onto another row.
             const s = palette_color orelse blk: {
-                const row = if (source_alias and src.repl and rowWasWritten(source, dst, r, y, source_point, reverse)) source else src;
                 const bits = packed_tile orelse row.pixel(source_point);
                 if (src_map) |fields| break :blk fields.rgba(bits);
                 const color = decode(read_chan, bits);
@@ -3117,5 +3120,49 @@ test "aliased source and mask starting on different destination rows" {
             }
         }
         try std.testing.expectEqual(expected, crc.final());
+    }
+}
+
+test "repeated palette views wrap within their rectangle for both inputs" {
+    const a = std.testing.allocator;
+    const r = draw.Rect(0, 0, 32, 10);
+    var grey = try Image.init(a, r, draw.GREY8);
+    defer grey.deinit();
+    grey.fill(0xbbbbbbff);
+    var rgb = try Image.init(a, r, draw.RGB16);
+    defer rgb.deinit();
+    // C unloadmemimage checksums for source and mask views over a
+    // wider owner. The final pair draws into the owner itself.
+    const cases = [_]struct { u32, [4]u32 }{
+        .{ draw.strtochan("r8m8"), .{ 0x5aa4b682, 0x67428bfe, 0x7da8bf56, 0x600db3b9 } },
+        .{ draw.strtochan("x8x8m8"), .{ 0x918ed245, 0xcd9607cb, 0xdef1512c, 0x56c25d74 } },
+        .{ draw.strtochan("x8x8x8m8"), .{ 0xf7ec95d4, 0x62ea2b3e, 0xc82a540c, 0x555a9fed } },
+    };
+    for (cases) |case| {
+        var pal = try Image.init(a, r, case[0]);
+        defer pal.deinit();
+        var tile = pal;
+        tile.r.max = draw.Pt(5, 4);
+        tile.repl = true;
+        tile.clipr = draw.Rect(-40, -40, 40, 40);
+        for (case[1], 0..) |expected, mode| {
+            var dst = if (mode >= 2) pal else rgb;
+            // C uses an RGB view of the same Memdata as the palette.
+            dst.chan = switch (dst.depth) {
+                16 => draw.RGB16,
+                24 => draw.RGB24,
+                32 => draw.XRGB32,
+                else => unreachable,
+            };
+            const mask = mode % 2 != 0;
+            for (pal.data, 0..) |*b, i| b.* = @truncate(i * 57 + 81);
+            var crc = std.hash.Crc32.init();
+            for (0..12) |op| {
+                for (dst.data, 0..) |*b, i| b.* = @truncate(13 + i * 45);
+                try memimagedraw(dst, r, if (mask) grey else tile, draw.Pt(3, 1), if (mask) tile else grey, draw.Pt(2, -1), @fromBackingInt(@intCast(op)));
+                crc.update(dst.data);
+            }
+            try std.testing.expectEqual(expected, crc.final());
+        }
     }
 }
