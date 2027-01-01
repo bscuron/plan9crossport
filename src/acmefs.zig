@@ -7328,7 +7328,9 @@ const View = struct {
         if (m.buttons & 1 == 0) v.anchor = null;
         if (m.buttons == 0) v.chord = false;
         if (v.chord) return;
-        if (pressed & ~@as(u32, 1) != 0) v.last_click = null;
+        // Independent execute/look sweeps leave textselect's click pending.
+        // A chord with button 1 cancels it in mouseChord.
+        if (pressed & ~@as(u32, 7) != 0) v.last_click = null;
         if (pressed & 6 != 0) v.sweep_press = m;
         if (m.y < v.headerHeight(0) and v.anchor == null) {
             if (pressed & 7 != 0) try v.tag(0, .row, v.activeWindow(), draw.Pt(m.x, m.y));
@@ -8353,6 +8355,29 @@ test "Acme chord changes follow the held buttons, including releases and modifie
     try v.mouse(.{ .buttons = 0, .x = 190, .y = y, .time = 8 });
     try t.expect(v.sweep == null);
     try t.expectEqual(0, h.active_commands);
+}
+
+test "Acme double-click selects body delimiters across independent execute and look events" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const w = try v.newWindow();
+    try w.replace(&h, zero, "(alpha [beta])\n{square}\n");
+    w.readers = 1;
+    const rect = v.bodyArea(0, w);
+    for ([_]u32{ 4, 2 }, [_]Str{ "(", "{" }, [_]Str{ "alpha [beta]", "square" }, 0..) |button, opener, expected, i| {
+        const x = rect.min.x + try font.stringWidth(opener) + 1;
+        const y = rect.min.y + @as(i32, @intCast(i)) * font.height + 2;
+        for ([_]u32{ 1, 0, button, 0, 1, 0 }, 0..) |buttons, j|
+            try v.mouse(.{ .buttons = buttons, .x = x, .y = y, .time = @intCast(i * 1000 + j * 25) });
+        try t.expectEqualStrings(expected, w.doc.body.items[w.dot.start..w.dot.end]);
+    }
 }
 
 test "Acme double-click starts at release and a drag is not a first click in any text" {
