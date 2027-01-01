@@ -1,5 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
+const metadata = @import("metadata.zig");
+const block_size = 10000;
 const utf = @import("utf.zig");
 const data = @import("tcsdata.zig");
 const Charset = data.Charset;
@@ -38,6 +40,23 @@ fn tamil(table: []const u21, r: u21, reverse: bool) ?u21 {
     return null;
 }
 
+// tcs utf.c predates the Unicode limit. Its "utf" codec accepts
+// shortest-form sequences up to six bytes, whereas "utf1" uses lib9.
+fn extendedUtf(s: Str, n: usize) ?u32 {
+    if (s.len < n) return null;
+    var value: u32 = s[0] & @as(u8, if (n == 4) 7 else 3);
+    for (s[1..n]) |b| {
+        if (b & 0xc0 != 0x80) return null;
+        value = (value << 6) | (b & 63);
+    }
+    const min: u32 = switch (n) {
+        4 => 0x10000,
+        5 => 0x200000,
+        else => 0x4000000,
+    };
+    return if (value >= min) value else null;
+}
+
 const Converter = struct {
     out: *Io.Writer,
     from: Charset,
@@ -45,7 +64,6 @@ const Converter = struct {
     reverse: std.AutoHashMapUnmanaged(u21, usize) = .empty,
     silent: bool = false,
     clean: bool = false,
-    verbose: bool = false,
     bytes_in: usize = 0,
     bytes_out: usize = 0,
     runes: usize = 0,
@@ -59,7 +77,7 @@ const Converter = struct {
     }
     fn bytes(c: *Converter, s: Str) !void {
         try c.out.writeAll(s);
-        c.bytes_out += s.len;
+        if (c.to.kind != .html) c.bytes_out += s.len;
     }
     fn encoded(c: *Converter, r: u21) !void {
         var buf: [4]u8 = undefined;
@@ -93,8 +111,22 @@ const Converter = struct {
             try c.emit(if (r < 0xe3d3) 0xbbe else 0xbc8);
         } else try c.emit(tamil(&data.t1, r, true) orelse r);
     }
-    fn emit(c: *Converter, r: u21) !void {
-        c.runes += 1;
+    fn emit(c: *Converter, value: u32) !void {
+        if (c.to.kind != .html) c.runes += 1;
+        if (c.to.kind == .utf and value > utf.max) {
+            const n: usize = if (value < 0x200000) 4 else if (value < 0x4000000) 5 else 6;
+            var buf: [6]u8 = undefined;
+            var v = value;
+            var i = n;
+            while (i > 1) {
+                i -= 1;
+                buf[i] = 0x80 | @as(u8, @intCast(v & 63));
+                v >>= 6;
+            }
+            buf[0] = @as(u8, if (n == 4) 0xf0 else if (n == 5) 0xf8 else 0xfc) | @as(u8, @intCast(v));
+            return c.bytes(buf[0..n]);
+        }
+        const r: u21 = if (value > utf.max) 0xfffd else @intCast(value);
         switch (c.to.kind) {
             .utf, .utf1 => return c.encoded(r),
             .tune => return c.tuneOut(r),
@@ -104,12 +136,12 @@ const Converter = struct {
                 for (data.entities) |entry| {
                     if (r == entry[1] and entry[0][0] != '_') return c.bytes(try std.fmt.bufPrint(&buf, "&{s};", .{entry[0]}));
                 }
-                return c.bytes(try std.fmt.bufPrint(&buf, "&#{d};", .{r}));
+                return c.bytes(try std.fmt.bufPrint(&buf, "&#{d};", .{value}));
             },
             .unicode, .be, .le => {
                 var buf: [2]u8 = undefined;
                 const order = if (c.to.kind == .unicode) native else if (c.to.kind == .be) std.builtin.Endian.big else .little;
-                std.mem.writeInt(u16, &buf, @truncate(r), order);
+                std.mem.writeInt(u16, &buf, @truncate(value), order);
                 return c.bytes(&buf);
             },
             else => {},
@@ -148,10 +180,84 @@ const Converter = struct {
         }
     }
 
+    fn usesBlocks(c: *const Converter) bool {
+        return c.from.kind == .table or c.from.kind == .utf or c.from.kind == .utf1;
+    }
+    fn writeBom(c: *Converter) !void {
+        if (c.to.kind == .unicode and !c.bom) {
+            try c.bytes(if (native == .little) "\xff\xfe" else "\xfe\xff");
+            c.bom = true;
+        }
+    }
+
+    // Each input block is decoded before the output converter is called.
+    // This also orders input diagnostics before output diagnostics.
+    fn block(c: *Converter, input: Str, path: Str, eof: bool) !usize {
+        var runes: [block_size]u32 = undefined;
+        var count: usize = 0;
+        var pos: usize = 0;
+        while (pos < input.len) {
+            const s = input[pos..];
+            const b = s[0];
+            var width: usize = 1;
+            const value: ?u32 = blk: {
+                if (c.from.kind == .table) {
+                    const mapped = lookup(c.from.map, b) orelse break :blk null;
+                    break :blk mapped;
+                }
+                if (s.len < utf.required(b) and (!eof or c.from.kind == .utf1)) break;
+                if (b >= 0xf4 and c.from.kind == .utf) {
+                    const n: usize = if (b < 0xf8) 4 else if (b < 0xfc) 5 else 6;
+                    const v = extendedUtf(s, n) orelse break :blk null;
+                    width = n;
+                    break :blk v;
+                }
+                const rune = utf.decode(s).?;
+                width = rune.width;
+                if (width == 1 and b >= 128) break :blk null;
+                break :blk rune.value;
+            };
+            if (value == null) {
+                if (!c.silent) {
+                    if (c.from.kind == .table)
+                        std.debug.print("tcs: bad char 0x{x} near byte {d} in {f}\n", .{ b, c.bytes_in + pos, utf.fmtString(path) })
+                    else
+                        std.debug.print("tcs: bad UTF sequence near byte {d} in input\n", .{c.bytes_in + pos});
+                }
+                if (!c.clean or c.from.kind == .table) c.errors += 1;
+            }
+            pos += width;
+            if (value == null and c.clean) continue;
+            runes[count] = value orelse 0xfffd;
+            count += 1;
+        }
+        c.bytes_in += pos;
+        try c.writeBom();
+        for (runes[0..count]) |r| try c.emit(r);
+        return pos;
+    }
+
+    fn finish(c: *Converter) !void {
+        if (c.pending) |r| {
+            try c.encoded(r);
+            c.pending = null;
+        }
+    }
+
     fn convert(c: *Converter, bytes_in: Str, path: Str) !void {
         var s = bytes_in;
+        if (c.usesBlocks()) {
+            while (true) {
+                const n = @min(s.len, block_size);
+                const consumed = try c.block(s[0..n], path, n == s.len);
+                if (n == s.len) break;
+                s = s[consumed..];
+            }
+            return c.finish();
+        }
         var endian = if (c.from.kind == .unicode) native else if (c.from.kind == .be) std.builtin.Endian.big else .little;
-        if (c.from.kind == .unicode and s.len >= 2) {
+        if (c.from.kind == .unicode) {
+            if (s.len < 2) return;
             if (std.mem.startsWith(u8, s, "\xfe\xff")) {
                 endian = .big;
                 s = s[2..];
@@ -160,22 +266,19 @@ const Converter = struct {
                 s = s[2..];
             }
         }
-        if (c.to.kind == .unicode and !c.bom) {
-            try c.bytes(if (native == .little) "\xff\xfe" else "\xfe\xff");
-            c.bom = true;
-        }
+        if (c.from.kind != .unicode or s.len != 0) try c.writeBom();
         var iso = false;
         while (s.len != 0) {
             const b = s[0];
             var n: usize = 1;
             const r: ?u21 = switch (c.from.kind) {
-                .table => lookup(c.from.map, b),
+                .table, .utf, .utf1 => unreachable,
                 .unicode, .be, .le => blk: {
                     if (s.len < 2) break :blk null;
                     n = 2;
                     break :blk std.mem.readInt(u16, s[0..2], endian);
                 },
-                .utf, .utf1, .html, .tune => blk: {
+                .html, .tune => blk: {
                     if (c.from.kind == .html and b == '&') {
                         if (std.mem.findScalar(u8, s[1..@min(s.len, 40)], ';')) |end| {
                             if (htmlEntity(s[1 .. 1 + end])) |v| {
@@ -184,18 +287,9 @@ const Converter = struct {
                             }
                         }
                     }
-                    if (c.from.kind == .html or c.from.kind == .utf1 or c.from.kind == .tune) {
-                        const required: usize = switch (b) {
-                            0...127 => 1,
-                            128...223 => 2,
-                            224...239 => 3,
-                            else => 4,
-                        };
-                        if (s.len < required) break;
-                    }
+                    if (s.len < utf.required(b)) break;
                     const v = utf.decode(s).?;
                     n = v.width;
-                    if (v.width == 1 and b >= 128) break :blk null;
                     break :blk v.value;
                 },
                 else => blk: {
@@ -236,75 +330,122 @@ const Converter = struct {
             } else {
                 const offset = c.bytes_in + bytes_in.len - s.len;
                 if (!c.silent) switch (c.from.kind) {
-                    .utf, .utf1 => std.debug.print("tcs: bad UTF sequence near byte {d} in input\n", .{offset}),
                     .unicode, .be, .le => std.debug.print("tcs: odd byte count in {s}\n", .{path}),
                     else => std.debug.print("tcs: bad char 0x{x} near byte {d} in {s}\n", .{ b, offset, path }),
                 };
-                if (!c.clean or (c.from.kind != .utf and c.from.kind != .utf1)) c.errors += 1;
+                c.errors += 1;
                 if (!c.clean) try c.emit(0xfffd);
             }
             s = s[n..];
         }
-        c.bytes_in += bytes_in.len;
-        if (c.pending) |r| {
-            try c.encoded(r);
-            c.pending = null;
-        }
+        if (c.from.kind != .html) c.bytes_in += bytes_in.len - s.len;
+        try c.finish();
     }
 };
 
+fn listCharsets(verbose: bool) void {
+    std.debug.print("{s}", .{if (verbose) "character sets:\n" else "cs:"});
+    for (data.sets) |cs| {
+        std.debug.print("{c}{s}{s}", .{ if (verbose) @as(u8, '\t') else @as(u8, ' '), cs.name, if (cs.kind == .jis) "(from)" else "" });
+        if (verbose) std.debug.print("\t{s}\n", .{cs.description});
+    }
+    if (!verbose) std.debug.print("\n", .{});
+}
+
+fn usage() u8 {
+    std.debug.print("Usage: tcs [-slv] [-f cs] [-t cs] [file ...]\n", .{});
+    listCharsets(true);
+    return 1;
+}
+
+fn unknown(name: Str) u8 {
+    std.debug.print("tcs: charset `{f}' unknown\n", .{utf.fmtString(name)});
+    return 1;
+}
+
 pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
-    var c = Converter{ .out = out, .from = charset("utf").?, .to = charset("utf").? };
-    defer c.reverse.deinit(alloc);
+    var silent = false;
+    var clean = false;
+    var verbose = false;
     var args = argv;
     var list = false;
+    var from: Str = "utf";
+    var to: Str = "utf";
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const arg = args[0];
         args = args[1..];
         if (std.mem.eql(u8, arg, "--")) break;
         for (arg[1..], 2..) |flag, i| switch (flag) {
-            's' => c.silent = true,
-            'c' => c.clean = true,
-            'v' => c.verbose = true,
+            's' => silent = true,
+            'c' => clean = true,
+            'v' => verbose = true,
             'l' => list = true,
             'f', 't' => {
                 const name = if (i < arg.len) arg[i..] else blk: {
-                    if (args.len == 0) return error.Usage;
+                    if (args.len == 0) return usage();
                     const n = args[0];
                     args = args[1..];
                     break :blk n;
                 };
-                const cs = charset(name) orelse {
-                    std.debug.print("tcs: charset `{s}' unknown\n", .{name});
-                    return 1;
-                };
-                if (flag == 'f') c.from = cs else if (cs.kind == .jis) return error.Usage else c.to = cs;
+                if (flag == 'f') from = name else to = name;
                 break;
             },
-            else => return error.Usage,
+            else => return usage(),
         };
     }
     if (list) {
-        std.debug.print("{s}", .{if (c.verbose) "character sets:\n" else "cs:"});
-        for (data.sets) |cs| {
-            std.debug.print("{c}{s}{s}", .{ if (c.verbose) @as(u8, '\t') else @as(u8, ' '), cs.name, if (cs.kind == .jis) "(from)" else "" });
-            if (c.verbose) std.debug.print("\t{s}\n", .{cs.description});
-        }
-        if (!c.verbose) std.debug.print("\n", .{});
+        listCharsets(verbose);
         return 0;
     }
-    if (c.verbose) c.silent = false;
+    var c = Converter{
+        .out = out,
+        .from = charset(from) orelse return unknown(from),
+        .to = charset(to) orelse return unknown(to),
+        .clean = clean,
+        .silent = silent and !verbose,
+    };
+    if (c.to.kind == .jis) return unknown(to);
+    defer c.reverse.deinit(alloc);
     try c.prepare(alloc);
-    var buf: [8192]u8 = undefined;
+    var buf: [block_size]u8 = undefined;
     for (0..@max(1, args.len)) |i| {
-        const file = if (args.len == 0) Io.File.stdin() else try Io.Dir.cwd().openFile(io, args[i], .{});
+        const path: Str = if (args.len == 0) "stdin" else args[i];
+        const file = if (args.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
+            std.debug.print("tcs: {f}: {s}\n", .{ utf.fmtString(path), metadata.errorText(metadata.pathError(io, path, err)) });
+            return 1;
+        };
         defer if (args.len != 0) file.close(io);
-        var reader = file.readerStreaming(io, &buf);
-        const bytes = try reader.interface.allocRemaining(alloc, .unlimited);
-        defer alloc.free(bytes);
-        try c.convert(bytes, if (args.len == 0) "stdin" else args[i]);
+        if (c.usesBlocks()) {
+            var held: usize = 0;
+            while (true) {
+                const n = file.readStreaming(io, &.{buf[held..]}) catch |err| blk: {
+                    if (err == error.EndOfStream) break :blk 0;
+                    if (c.from.kind == .table) {
+                        std.debug.print("tcs: input read: {s}\n", .{metadata.errorText(err)});
+                        return 1;
+                    }
+                    break;
+                };
+                const total = held + n;
+                const consumed = try c.block(buf[0..total], path, n == 0);
+                try out.flush();
+                if (n == 0) break;
+                held = total - consumed;
+                @memmove(buf[0..held], buf[consumed..total]);
+            }
+            try c.writeBom();
+            try c.finish();
+        } else {
+            var reader = file.readerStreaming(io, &buf);
+            const bytes = reader.interface.allocRemaining(alloc, .unlimited) catch |err| {
+                if (err == error.ReadFailed) continue;
+                return err;
+            };
+            defer alloc.free(bytes);
+            try c.convert(bytes, path);
+        }
     }
-    if (c.verbose) std.debug.print("tcs: {d} input bytes, {d} runes, {d} output bytes ({d} errors)\n", .{ c.bytes_in, c.runes, c.bytes_out, c.errors });
+    if (verbose) std.debug.print("tcs: {d} input bytes, {d} runes, {d} output bytes ({d} errors)\n", .{ c.bytes_in, c.runes, c.bytes_out, c.errors });
     return @intFromBool(c.errors != 0 and !c.silent);
 }
 
@@ -315,6 +456,10 @@ test "tcs converts legacy code pages, Japanese and HTML entities" {
         .{ "html", "utf", "&amp; &#x41; &eacute;", "& A é" },
         .{ "utf", "unicode-be", "日", "\x65\xe5" },
         .{ "utf", "big5", "中", "\xa4\xa4" },
+        .{ "utf", "utf", "\xf8\x88\x80\x80\x80", "\xf8\x88\x80\x80\x80" },
+        .{ "utf", "utf1", "\xfc\x84\x80\x80\x80\x80", "�" },
+        .{ "unicode", "unicode", "\xfe\xff", "" },
+        .{ "utf1", "utf", "A\xe2\x82", "A" },
     };
     for (cases) |case| {
         var buf: [128]u8 = undefined;
@@ -331,9 +476,24 @@ test "tcs converts legacy code pages, Japanese and HTML entities" {
 pub fn toUtf(a: Allocator, name: Str, data_in: Str) !Str {
     const cs = charset(name) orelse return data_in;
     var out = Io.Writer.Allocating.init(a);
-    var c = Converter{ .out = &out.writer, .from = cs, .to = charset("utf").?, .silent = true };
+    // MIME consumers expect lib9 UTF, even for extended FSS-UTF input.
+    var c = Converter{ .out = &out.writer, .from = cs, .to = charset("utf1").?, .silent = true };
     defer c.reverse.deinit(a);
     try c.prepare(a);
     try c.convert(data_in, "");
     return out.written();
+}
+
+test "tcs retains split UTF and handles unmappable supplementary runes" {
+    var buf: [16]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    var c = Converter{ .out = &w, .from = charset("utf").?, .to = charset("ascii").?, .silent = true };
+    defer c.reverse.deinit(std.testing.allocator);
+    try c.prepare(std.testing.allocator);
+    try std.testing.expectEqual(1, try c.block("A\xf0\x9f", "stdin", false));
+    try std.testing.expectEqual(6, try c.block("🐈B\xe2", "stdin", true));
+    try std.testing.expectEqualStrings("A\xfdB\xfd", w.buffered());
+    try std.testing.expectEqual(7, c.bytes_in);
+    try std.testing.expectEqual(4, c.runes);
+    try std.testing.expectEqual(3, c.errors);
 }
