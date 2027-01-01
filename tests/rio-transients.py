@@ -86,6 +86,39 @@ with fixture["private_display"](Path(os.environ["PLAN9"]), second=True) as (s, e
             x.XSetTransientForHint(d, dialog, owner)
             x.XMapWindow(d, dialog)
             check(active)
+        # A property change after a MapRequest affects only the next
+        # remap, even when both requests reach the server together.
+        x.XSetTransientForHint(d, dialog, a)
+        check("D")
+        s.xt.XTestGrabControl(d, 1)
+        for owner, active, menu in [(b, "B", False), (None, "D", False), (b, "B", True)]:
+            x.XWithdrawWindow(d, dialog, 0)
+            check("B", "D")
+            if menu:
+                s.move(1100, 370)
+                s.button(3, True)
+            else:
+                x.XGrabServer(d)
+            try:
+                x.XMapWindow(d, dialog)
+                # C's timestamp() can consume the first PropertyNotify
+                # during activation. Keep the owner change separate.
+                x.XStoreName(d, dialog, b"remap")
+                if owner is None:
+                    x.XDeleteProperty(d, dialog, transient)
+                else:
+                    x.XSetTransientForHint(d, dialog, owner)
+            finally:
+                if menu:
+                    s.move(850, 370)
+                    s.button(3, False)
+                else:
+                    x.XUngrabServer(d)
+            check(active)
+        x.XWithdrawWindow(d, dialog, 0)
+        check("B", "D")
+        x.XMapWindow(d, dialog)
+        check("D")
         # Current is global across both roots.
         other = create("E", dialog, screen=1, twice=True)
         create("F", other)
