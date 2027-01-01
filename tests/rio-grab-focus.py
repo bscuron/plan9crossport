@@ -20,7 +20,7 @@ def exercise(case):
         names = {}
         state = x.XInternAtom(d, b"_NET_WM_STATE", 0)
 
-        def create(name, screen=0, owner=None):
+        def create(name, screen=0, owner=None, mapped=True):
             w = x.XCreateSimpleWindow(d, x.XRootWindow(d, screen), 100 + 290*len(names),
                                       100, 230, 150, 1, 0, 0xeeeeee)
             names[w] = name
@@ -30,7 +30,8 @@ def exercise(case):
             if name == "T":
                 klass = b"probe\0HeldTerm\0"
                 x.XChangeProperty(d, w, 67, 31, 8, 0, klass, len(klass))
-            x.XMapWindow(d, w)
+            if mapped:
+                x.XMapWindow(d, w)
             x.XSync(d, 0)
             time.sleep(.25)
             return w
@@ -69,13 +70,45 @@ def exercise(case):
                                            C.byref(px), C.byref(py), C.byref(child))
             return px.value, py.value
 
-        if startup:
+        def delayed():
+            first = create("A", mapped=False)
+            create("B")
+            create("C")
+            return first, create("D", mapped=False)
+
+        if case in ("startup-late", "startup-forget"):
+            first, last = delayed()
+        elif startup:
             create("A")
             create("B")
             create("C", screen=int(case == "startup-dual"))
         rio = sp.Popen([str(Path(sys.argv[1]).resolve()), "-virtuals", "2", "-term", "true"], cwd=cwd, env=env)
         try:
             time.sleep(.8)
+            if case in ("startup-late", "startup-forget", "late-map"):
+                if not startup:
+                    first, last = delayed()
+                def cycle(sequence, visible):
+                    check("initial", sequence[0], visible)
+                    for expected in sequence[1:]:
+                        tab()
+                        check("forward", expected, visible)
+                if case == "startup-forget":
+                    # Destroying the unmapped first client makes B
+                    # the excluded tail of the reference client list.
+                    x.XDestroyWindow(d, first)
+                    del names[first]
+                    cycle("-CCCC", "BC")
+                else:
+                    # A and D reserve their places before either maps.
+                    cycle("-BCBC" if startup else "CBCBC", "BC")
+                    x.XMapWindow(d, last)
+                    cycle("DDBCD", "BCD")
+                    x.XMapWindow(d, first)
+                    cycle("ABCDB" if startup else "AABCD", "ABCD")
+                assert rio.poll() is None
+                print(case, "passed", flush=True)
+                return
             if startup:
                 check("startup", "-", "ABC")
                 reverse = 0 if case == "startup-dual" else int(case[-1])
@@ -243,6 +276,7 @@ def exercise(case):
 
 
 for case in sys.argv[2:] or ("before", "after", "owner-destroy", "dual", "sweep", "terminal", "desktop", "hide",
+                              "startup-late", "startup-forget", "late-map",
                               "startup-0", "startup-1", "startup-2", "startup-3", "startup-dual",
                               "owner-remap-0", "owner-remap-1", "owner-remap-2", "owner-remap-3",
                               "menu-unmap", "menu-withdraw", "sweep-unmap", "sweep-withdraw"):

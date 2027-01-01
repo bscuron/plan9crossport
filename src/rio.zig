@@ -499,7 +499,7 @@ const Manager = struct {
     }
     // client.c active() changes focus history. Only an explicit top()
     // changes the order used by shuffle, even if the frame already rose.
-    fn focus(m: *Manager, id: u32, mode: enum { raise, raised, restore }) !void {
+    fn focus(m: *Manager, id: u32, mode: enum { raise, raised, initial, restore }) !void {
         if (m.keyboard.owner) |old| {
             if (old != m) {
                 try old.focusProtocol(old.focused, false);
@@ -525,10 +525,10 @@ const Manager = struct {
             }
             try m.property(m.atoms.active, 33, id);
         }
-        if (mode != .restore) {
+        if (mode == .raise or mode == .raised) {
             if (m.find(id)) |i| m.top(i);
         }
-        if (mode == .raise and id != 0) try m.w.request(12, 0, &.{ id, 64, 0 }, "");
+        if ((mode == .raise or mode == .initial) and id != 0) try m.w.request(12, 0, &.{ id, 64, 0 }, "");
         try m.w.request(42, 1, &.{ if (id == 0) m.w.id + 32 else id, 0 }, "");
         if (changed and id != 0) try m.focusProtocol(id, true);
     }
@@ -692,7 +692,10 @@ const Manager = struct {
     fn register(m: *Manager, id: u32) !void {
         if (m.findAny(id) != null) return;
         const entry = try m.registered.getOrPut(m.a, id);
-        if (!entry.found_existing) entry.value_ptr.* = .{ .desktop = m.desktop };
+        if (entry.found_existing) return;
+        entry.value_ptr.* = .{ .desktop = m.desktop };
+        // getclient reserves a shuffle position before the first map.
+        try m.keyboard.order.append(m.a, id);
     }
     fn transientOwner(m: *Manager, id: u32) !u32 {
         const value = try m.hint(id, 68, 33, 1); // WM_TRANSIENT_FOR, WINDOW
@@ -812,6 +815,7 @@ const Manager = struct {
         // Enter and pointer motion reveal a crossing onto the native border.
         try m.w.request(2, 0, &.{ id, 1 << 11, (1 << 22) | (1 << 21) | 0x50 }, "");
         for (1..6) |button| try m.w.request(28, 0, &.{ id, 0x0100200c, 0, 0, 0x80000000 | @as(u32, @intCast(button)) }, "");
+        if (prior == null) try m.register(id);
         const initial = if (m.registered.fetchRemove(id)) |saved| saved.value else Registration{ .desktop = m.desktop };
         try m.clients.append(m.a, .{
             .id = id,
@@ -829,7 +833,7 @@ const Manager = struct {
             .frame_border = if (prior) |c| c.frame_border else false,
             .class_label = if (prior) |c| c.class_label else Client.classLabel(class),
         });
-        if (prior == null) try m.keyboard.order.append(m.a, id) else m.keyboard.top(id);
+        if (prior != null) m.keyboard.top(id);
         if (iconic and m.history.push(id)) {
             const hidden = &m.clients.items[m.clients.items.len - 1];
             hidden.state = .hidden;
@@ -837,7 +841,9 @@ const Manager = struct {
         } else {
             try m.show(&m.clients.items[m.clients.items.len - 1], true);
             if ((prior == null and (m.frame.thickness == 3 or place)) or m.ownerCurrent(parent)) {
-                try m.focus(id, .raise);
+                // manage creates a frame above its siblings, but only
+                // a later MapRequest calls top() on the client list.
+                try m.focus(id, .initial);
             } else if (prior == null) {
                 try m.focusProtocol(id, false);
             } else {
@@ -851,7 +857,10 @@ const Manager = struct {
         }
     }
     fn forget(m: *Manager, id: u32, unmap: bool) !void {
-        if (!unmap) _ = m.registered.remove(id);
+        if (!unmap) {
+            _ = m.registered.remove(id);
+            _ = m.keyboard.remove(id);
+        }
         if (m.target == id and m.pending == .new) return m.cancel();
         const i = m.findAny(id) orelse return;
         if (unmap and m.clients.items[i].state == .withdrawn) return;
@@ -885,10 +894,7 @@ const Manager = struct {
             }
             try m.w.request(12, 0, &.{ id, 19 | 64, @bitCast(c.origin.x), @bitCast(c.origin.y), 0, 0 }, "");
             try m.setState(id, 0);
-        } else {
-            _ = m.keyboard.remove(id);
-            _ = m.clients.orderedRemove(i);
-        }
+        } else _ = m.clients.orderedRemove(i);
         if (m.focused == id) try m.fallback(null);
     }
     fn configure(m: *Manager, msg: Str) !void {
@@ -1149,7 +1155,7 @@ const Manager = struct {
         }
         return null;
     }
-    fn start(m: *Manager, default_root: u32) !void {
+    fn start(m: *Manager, conn: *const Window) !void {
         const w = m.w;
         errdefer m.clients.deinit(m.a);
         errdefer m.registered.deinit(m.a);
@@ -1169,11 +1175,11 @@ const Manager = struct {
             try w.request(2, 0, &.{ w.root, 1, tile }, "");
             try w.request(60, 0, &.{gc}, "");
             try w.request(54, 0, &.{tile}, "");
-        } else if (w.root == default_root) {
+        } else if (w.root == conn.root) {
             // main.c invokes xsetroot on DISPLAY, leaving other roots alone.
             try w.request(2, 0, &.{ w.root, 2, 0x4d4d4d }, "");
         }
-        if (m.grey or w.root == default_root) try w.request(61, 0, &.{ w.root, 0, 0 }, "");
+        if (m.grey or w.root == conn.root) try w.request(61, 0, &.{ w.root, 0, 0 }, "");
         // A mapped InputOnly focus sink keeps typing out of other clients
         // while no window is active (PointerRoot would send it under the mouse).
         try w.request(1, 0, &.{ w.id + 32, w.root, 0xffffffff, 0x10001, 2 << 16, 0, 1 << 9, 1 }, "");
@@ -1196,7 +1202,13 @@ const Manager = struct {
         try m.property(m.atoms.number, 6, m.count);
         try m.property(m.atoms.current, 6, 0);
         var ids = try m.q.children(w.root);
-        while (ids.len >= 4) : (ids = ids[4..]) m.manage(X.word(ids, 0), true, null) catch |err| if (err != error.WindowGone) return err;
+        while (ids.len >= 4) : (ids = ids[4..]) {
+            const id = X.word(ids, 0);
+            // Our private X connections each have an unmapped drawable.
+            // These aren't application clients in scanwins.
+            if (id == conn.id or id == w.id or id == m.q.w.id) continue;
+            m.manage(id, true, null) catch |err| if (err != error.WindowGone) return err;
+        }
         // scanwins includes this root's unmapped sweep window.
         try m.keyboard.order.append(m.a, 0);
     }
@@ -1409,7 +1421,7 @@ fn runManager(io: std.Io, a: Alloc, env: *const std.process.Environ.Map, self: S
             screen.manager = .{ .placement_state = &placement_state, .history = &history, .keyboard = &keyboard, .screens = screens, .a = a, .w = &screen.events, .q = .{ .w = &screen.queries, .a = arena.allocator() }, .atoms = atoms, .count = count, .grey = grey, .scrolling = scrolling, .term = term, .env = env, .screen = n, .menu = try Menu.init(&screen.events, arena.allocator(), &font, &last_rows) };
             screen.manager.debug = debug;
             if (nostalgia) screen.manager.frame.thickness = 3;
-            try screen.manager.start(conn.root);
+            try screen.manager.start(&conn);
             started += 1;
         }
         // CreateNotify registers the menu windows after all scans.
