@@ -143,9 +143,25 @@ fn checksum(header: *const Header) u32 {
     return sum;
 }
 
-fn octal(bytes: Str) !u64 {
-    return std.fmt.parseInt(u64, std.mem.trim(u8, bytes, " \x00"), 8);
+// tar.c uses strtol/strtoul with base eight. Stop at the first
+// non-octal byte, including embedded NULs, within the header field.
+fn octal(bytes: Str) i64 {
+    std.debug.assert(bytes.len <= 12);
+    var digits = std.mem.trimStart(u8, bytes, " \t\r\n\x0b\x0c");
+    const negative = std.mem.startsWith(u8, digits, "-");
+    if (negative or std.mem.startsWith(u8, digits, "+")) digits = digits[1..];
+    var n: i64 = 0;
+    for (digits) |c| {
+        if (c < '0' or c > '7') break;
+        n = n * 8 + (c - '0');
+    }
+    return if (negative) -n else n;
 }
+
+fn modeBits(h: *const Header) u32 {
+    return @truncate(@as(u64, @bitCast(octal(h[100..108]))));
+}
+
 // Plan 9 reserves a trailing space in the binary size field and therefore
 // stores the low byte one place earlier than GNU tar. Check its mode
 // formatting too, since a normal binary size can end in byte 0x20.
@@ -159,49 +175,76 @@ fn plan9Size(h: *const Header) ?u64 {
 
 fn memberLength(h: *const Header) !u64 {
     if (plan9Size(h)) |size| return size;
-    if (h[124] != 0x80) return octal(h[124..136]);
+    if (h[124] != 0x80) return @intCast(@max(0, octal(h[124..136])));
     if (!std.mem.allEqual(u8, h[125..128], 0)) return error.BadHeader;
     return std.mem.readInt(u64, h[128..136], .big);
 }
 
 fn isDirectory(h: *const Header) bool {
     return h[156] == '5' or std.mem.endsWith(u8, std.mem.sliceTo(h[0..100], 0), "/") or
-        (octal(h[100..108]) catch 0) & 0o170000 == 0o40000;
+        modeBits(h) & 0o170000 == 0o40000;
 }
 
-fn hasPayload(h: *const Header) bool {
+fn usesSize(h: *const Header) bool {
     return switch (h[156]) {
-        '1', '2', 's', '6' => false,
+        '1', '2', 's' => false,
         else => !isDirectory(h),
     };
 }
 
-// The iterator has already checked the header checksum when it reports an
-// unsupported type. tar.c treats device and contiguous entries as plain files.
-fn specialFile(it: *std.tar.Iterator) !std.tar.Iterator.File {
+// Parse classic entries that Zig rejects for their type or number spelling.
+// Keep checksum validation ahead of all payload reads.
+fn classicFile(it: *std.tar.Iterator) !std.tar.Iterator.File {
     const h = &it.header_buffer;
     const kind: std.tar.FileKind = switch (h[156]) {
-        '1', 's' => .sym_link,
-        '3', '4', '6', '7' => .file,
+        '1', '2', 's' => .sym_link,
+        '5' => .directory,
+        0, '0', '3', '4', '6', '7' => .file,
         else => return error.TarUnsupportedHeader,
     };
+    const name = try headerPath(h, it.file_name_buffer);
+    return .{ .name = name, .link_name = std.mem.sliceTo(h[157..257], 0), .kind = kind, .size = try memberLength(h), .mode = modeBits(h) };
+}
+
+fn headerPath(h: *const Header, buf: []u8) !Str {
     const leaf = std.mem.sliceTo(h[0..100], 0);
     const prefix = std.mem.sliceTo(h[345..500], 0);
-    const name = if (prefix.len != 0 and std.mem.eql(u8, h[257..263], "ustar\x00"))
-        try std.fmt.bufPrint(it.file_name_buffer, "{s}/{s}", .{ prefix, leaf })
+    return if (prefix.len != 0 and std.mem.eql(u8, h[257..263], "ustar\x00"))
+        try std.fmt.bufPrint(buf, "{s}/{s}", .{ prefix, leaf })
     else
         leaf;
-    return .{ .name = name, .link_name = std.mem.sliceTo(h[157..257], 0), .kind = kind, .size = try memberLength(h), .mode = @intCast(try octal(h[100..108])) };
+}
+
+// readhdr and skip each call arsize. A selected entry also calls hdrsize
+// for its nominal length, even when no data blocks are stored.
+fn negativeLength(h: *const Header, wanted: bool) !void {
+    if (h[124] != 0xff) return;
+    var buf: [256]u8 = undefined;
+    const name = try headerPath(h, &buf);
+    const checks: usize = if (usesSize(h)) 2 else 0;
+    for (0..checks + @as(usize, @intFromBool(wanted))) |_| std.debug.print("tar: {s}: negative length, which is insane\n", .{name});
 }
 
 fn nextFile(it: *std.tar.Iterator) !?std.tar.Iterator.File {
     var file = (it.next() catch |err| switch (err) {
-        error.TarUnsupportedHeader => try specialFile(it),
+        error.TarUnsupportedHeader, error.TarHeader, error.TarHeaderChksum, error.TarNumericValueNegative => blk: {
+            const h = &it.header_buffer;
+            if (endOfArchive(h)) return null;
+            if (checksum(h) != octal(h[148..156])) return badChecksum(h);
+            break :blk try classicFile(it);
+        },
         else => return err,
     }) orelse return null;
     if (file.name.len == 0) return null;
     const h = &it.header_buffer;
-    if (plan9Size(h)) |size| file.size = size;
+    if (checksum(h) != octal(h[148..156])) return badChecksum(h);
+    file.mode = modeBits(h);
+    if (plan9Size(h)) |size| {
+        file.size = size;
+    } else if (h[124] != 0x80 and std.mem.findScalar(u8, h[124..136], '_') != null) {
+        // Zig permits digit separators, strtoull stops at them.
+        file.size = try memberLength(h);
+    }
     if (file.kind == .file and (isDirectory(h) or std.mem.endsWith(u8, file.name, "/"))) file.kind = .directory;
     // The nominal size is still printed for entries that occupy no data blocks.
     it.unread_file_bytes = if (file.kind == .file and h[156] != '6') file.size else 0;
@@ -336,7 +379,7 @@ fn firstRecord(n: usize) !void {
 }
 
 fn badChecksum(h: *const Header) error{Reported} {
-    return report("bad archive header checksum: name {s}... {d} {d}", .{ std.mem.sliceTo(h[0..64], 0), checksum(h), octal(h[148..156]) catch 0 });
+    return report("bad archive header checksum: name {s}... {d} {d}", .{ std.mem.sliceTo(h[0..64], 0), checksum(h), octal(h[148..156]) });
 }
 
 fn appendOffset(io: Io, file: Io.File, end: u64) !u64 {
@@ -352,8 +395,9 @@ fn appendOffset(io: Io, file: Io.File, end: u64) !u64 {
         const n = try file.readPositionalAll(io, &h, pos);
         if (n != 512) return error.BadHeader;
         if (endOfArchive(&h)) return pos;
-        if (checksum(&h) != (octal(h[148..156]) catch 0)) return badChecksum(&h);
-        const size = if (hasPayload(&h)) try memberLength(&h) else 0;
+        if (checksum(&h) != octal(h[148..156])) return badChecksum(&h);
+        try negativeLength(&h, false);
+        const size = if (usesSize(&h)) try memberLength(&h) else 0;
         if (size >= limit - pos - 512) return error.BadHeader;
         pos += 512 + size + padding(size);
     }
@@ -437,7 +481,7 @@ fn matches(path: Str, filters: Args) bool {
     return false;
 }
 
-fn detail(io: Io, out: *Io.Writer, opts: Options, file: std.tar.Iterator.File, mtime: u32) !void {
+fn detail(io: Io, out: *Io.Writer, opts: Options, file: std.tar.Iterator.File, mtime: i64, size: i64) !void {
     var mode = "-----------".*;
     var bits = file.mode;
     if (file.kind == .directory) {
@@ -447,12 +491,11 @@ fn detail(io: Io, out: *Io.Writer, opts: Options, file: std.tar.Iterator.File, m
     for ("rwxrwxrwx", 0..) |c, i| if (bits & (@as(u32, 256) >> @intCast(i)) != 0) {
         mode[2 + i] = c;
     };
-    var buf: [64]u8 = undefined;
-    var date = Io.Writer.fixed(&buf);
-    var sec: [16]u8 = undefined;
-    const timestamp = try std.fmt.bufPrintSentinel(&sec, "{d}", .{mtime}, 0);
-    _ = try @import("calendar.zig").date(io, opts.zone, &.{timestamp}, &date);
-    try out.print("{s} {d:>8} {s} {s} ", .{ mode, file.size, buf[4..16], buf[24..28] });
+    var buf: [30]u8 = undefined;
+    const date = @import("calendar.zig").ctime(io, opts.zone, &buf, mtime);
+    var size_buf: [20]u8 = undefined;
+    const amount = try std.fmt.bufPrint(&size_buf, "{d}", .{size});
+    try out.print("{s} {s:>8} {s} {s} ", .{ mode, amount, date[4..16], date[24..28] });
 }
 
 fn read(io: Io, alloc: std.mem.Allocator, opts: Options, out: *Io.Writer) !void {
@@ -571,29 +614,23 @@ fn readRecords(io: Io, opts: Options, out: *Io.Writer, records: *Records) !void 
     var names: NameBuffer = undefined;
     var links: NameBuffer = undefined;
     var it = std.tar.Iterator.init(&records.reader, .{ .file_name_buffer = &names, .link_name_buffer = &links });
-    while (nextFile(&it) catch |err| switch (err) {
-        error.TarHeaderChksum, error.TarHeader => {
-            const h = &it.header_buffer;
-            if (endOfArchive(h)) return;
-            const actual = checksum(h);
-            const stored = octal(h[148..156]) catch 0;
-            if (actual == stored) return err;
-            return badChecksum(h);
-        },
-        else => return err,
-    }) |file| {
+    while (try nextFile(&it)) |file| {
         const wanted = matches(file.name, opts.files);
+        try negativeLength(&it.header_buffer, wanted);
         records.member = file.name;
         const pos = records.offset - records.rest.len - records.reader.bufferedLen();
         records.next_header = pos +| it.unread_file_bytes +| it.padding;
         records.skipping = records.seekable and (!wanted or opts.verb == 't');
         if (!wanted) continue;
-        const mtime: u32 = @truncate(octal(it.header_buffer[136..148]) catch 0);
+        const mtime = octal(it.header_buffer[136..148]);
         if (opts.verb == 'x') {
             try extract(io, &it, file, mtime, opts);
             continue;
         }
-        if (opts.verbose) try detail(io, out, opts, file, mtime);
+        if (opts.verbose) {
+            const signed = octal(it.header_buffer[124..136]);
+            try detail(io, out, opts, file, mtime, if (signed < 0) signed else @bitCast(file.size));
+        }
         if (opts.relative and std.mem.startsWith(u8, file.name, "/")) try out.writeByte('.');
         if (opts.relative and std.mem.startsWith(u8, file.name, "#")) try out.writeAll("./");
         try out.print("{s}\n", .{file.name});
@@ -614,7 +651,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, zone: ?Str, args: Args, out: *Io.Wr
     return 0;
 }
 
-fn extract(io: Io, it: *std.tar.Iterator, file: std.tar.Iterator.File, mtime: u32, opts: Options) !void {
+fn extract(io: Io, it: *std.tar.Iterator, file: std.tar.Iterator.File, mtime: i64, opts: Options) !void {
     // Resolve each parent from an open directory without following symlinks.
     // Keep absolute archive names under the chosen extraction directory.
     const raw = std.mem.trim(u8, file.name, "/");
@@ -635,7 +672,8 @@ fn extract(io: Io, it: *std.tar.Iterator, file: std.tar.Iterator.File, mtime: u3
         var writer = f.file.writerStreaming(io, &buf);
         try it.streamRemaining(file, &writer.interface);
         try writer.flush();
-        try dest.finish(io, if (opts.times) mtime else null, opts.keep);
+        // lib9 dirfwstat treats an all-ones mtime as "leave unchanged".
+        try dest.finish(io, if (opts.times and mtime != -1) mtime else null, opts.keep);
     } else if (!dest.created) return;
     if (opts.verbose) std.debug.print("{s}\n", .{path});
 }
@@ -788,4 +826,26 @@ test "tar append pads only a short final record after a full one" {
     try t.expectError(error.BadHeader, appendOffset(t.io, file, default_record_size));
     try file.setLength(t.io, default_record_size + 512);
     try t.expectEqual(default_record_size + 512, try appendOffset(t.io, file, default_record_size + 512));
+}
+
+test "tar reads octal prefixes and never treats a negative size as a large payload" {
+    const t = std.testing;
+    try t.expectEqual(0o755, octal("\t+755q"));
+    try t.expectEqual(0, octal("0o755"));
+    try t.expectEqual(0o17, octal("1789"));
+    try t.expectEqual(-1, octal("-1\x00abc"));
+    try t.expectEqual(0o77777777777, octal("77777777777"));
+    var h: Header = @splat(0);
+    fill(&h, "member");
+    fill(h[100..108], "7_22");
+    fill(h[124..136], "-1");
+    _ = try std.fmt.bufPrint(h[148..156], "{o}q", .{checksum(&h)});
+    var names: NameBuffer = undefined;
+    var links: NameBuffer = undefined;
+    var input = Io.Reader.fixed(&h);
+    var it = std.tar.Iterator.init(&input, .{ .file_name_buffer = &names, .link_name_buffer = &links });
+    const entry = (try nextFile(&it)).?;
+    try t.expectEqual(7, entry.mode);
+    try t.expectEqual(0, it.unread_file_bytes);
+    try t.expectEqual(0, it.padding);
 }
