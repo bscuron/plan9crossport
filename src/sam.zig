@@ -1096,6 +1096,24 @@ fn acmeContinuation(a: Alloc, line: Str, end: *usize) !Continuation {
     }
     return .done;
 }
+// Acme parsecmd discards an address before a closing brace without
+// evaluating it. Recognize plain addresses here, leaving regexp operands
+// (which affect lastpat) and malformed syntax to the command parser.
+fn acmeGroupEnd(member: Str) bool {
+    if (!std.mem.endsWith(u8, member, "}")) return false;
+    var prev: u8 = 0;
+    for (member[0 .. member.len - 1]) |ch| {
+        switch (ch) {
+            ' ', '\t' => continue,
+            ',', ';' => if (prev == ',' or prev == ';') return false,
+            '.', '$', '\'' => if (prev != 0 and prev != ',' and prev != ';') return false,
+            '0'...'9', '#', '+', '-' => {},
+            else => return false,
+        }
+        prev = ch;
+    }
+    return true;
+}
 fn readCommand(a: Alloc, r: *Io.Reader, depth: usize) anyerror!?Str {
     return readCommandFrom(a, r, depth, false, null);
 }
@@ -1115,7 +1133,7 @@ fn readCommandFrom(a: Alloc, r: *Io.Reader, depth: usize, acme: bool, first: ?St
         while (try readCommandFrom(a, r, depth + 1, acme, pending)) |part| {
             pending = null;
             const member = std.mem.trim(u8, part, " \t");
-            if (std.mem.eql(u8, member, "}")) break;
+            if (if (acme) acmeGroupEnd(member) else std.mem.eql(u8, member, "}")) break;
             // Acme parsecmd consumes one optional newline between members.
             if (acme and after_member and member.len == 0) {
                 after_member = false;
