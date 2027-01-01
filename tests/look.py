@@ -11,7 +11,7 @@ nine = Path(os.environ.get("NINE", "zig-out/bin/9")).absolute()
 def check(data, *args):
     def run(*command):
         result = subprocess.run([*command, *args], input=data, capture_output=True, timeout=20)
-        return result.returncode, result.stdout, result.stderr
+        return result.returncode, result.stdout, result.stderr.replace(os.fsencode(reference), b"look")
 
     expected = run(reference)
     for command in ((nine, "look"), (nine.with_name("look"),)):
@@ -70,6 +70,8 @@ with tempfile.TemporaryDirectory() as directory:
             p = subprocess.run([*command, *args, dictionary], capture_output=True, timeout=10)
             assert (p.returncode, p.stdout, p.stderr) == (int(not expected), line if expected else b"", b"")
 
+    for option in ("-z", "-f界", "-é", "-Ā"):
+        check(b"", option)
     check(b"", "a", directory)
     check(b"a\nb\nc\n", "-i", directory)
 
@@ -82,6 +84,12 @@ if Path("/dev/stdin").exists():
     check(b"aaa\naaa\nbbb\n", "-x", "aa", "/dev/stdin")
     check(b"abc\nzzz\n", "b", "/dev/stdin")
 
+    # Overlong probes do not set the Bio EOF flag. A rewind to the
+    # first buffer may print the first line and diagnose the second twice.
+    for second in (b"x" * 4000, b"x" * 4050, "é".encode() * 30 + b"x" * 3970):
+        for key in ("", "a"):
+            check(b"aa\n" + second + b"\n", key, "/dev/stdin")
+
     # The reference can repeat a failed seek indefinitely for later keys.
     # The port performs a single scan and must terminate.
     for command in ((nine, "look"), (nine.with_name("look"),)):
@@ -90,3 +98,30 @@ if Path("/dev/stdin").exists():
         assert (p.returncode, p.stdout, p.stderr) == (0, b"c\n", b"")
 if Path("/dev/null").exists():
     check(b"", "x", "/dev/null")
+
+if os.name == "posix" and Path("/dev/fd").exists():
+    import select
+
+    # Each interactive lookup probes fresh data. Supply the second
+    # batch only after the first response has been flushed.
+    for command in ((reference,), (nine, "look"), (nine.with_name("look"),)):
+        r, w = os.pipe()
+        try:
+            proc = subprocess.Popen([*command, "-i", f"/dev/fd/{r}"], pass_fds=(r,),
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE)
+            try:
+                for block, query in ((b"aaa\nbbb\nccc\n", b"aa\n"), (b"xxx\nyyy\nzzz\n", b"xx\n")):
+                    os.write(w, block)
+                    proc.stdin.write(query)
+                    proc.stdin.flush()
+                    assert select.select([proc.stdout], [], [], 5)[0], command
+                    assert proc.stdout.readline() == query, command
+                assert proc.communicate(timeout=5) == (b"", b""), command
+                assert proc.returncode == 0
+            finally:
+                proc.kill()
+                proc.wait()
+        finally:
+            os.close(r)
+            os.close(w)
