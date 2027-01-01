@@ -126,11 +126,10 @@ fn chars(out: *Io.Writer, data: []const u8, n: usize, runes: bool, carry: *usize
     if (runes) carry.* = i - n;
 }
 
-fn dump(in: *Io.Reader, opts: *const Options, out: *Io.Writer) !void {
+fn dump(in: *Io.Reader, opts: *const Options, carry: *usize, out: *Io.Writer) !void {
     var addr: u64 = 0;
     var data: [32]u8 = undefined;
     var prev: [16]u8 = undefined;
-    var carry: usize = 0;
     var left: usize = 0;
     var star = false;
     var ended = false;
@@ -171,7 +170,7 @@ fn dump(in: *Io.Reader, opts: *const Options, out: *Io.Writer) !void {
         for (opts.formats[0..opts.len], 0..) |fmt, idx| {
             try number(out, addr, fmt.address, 7, if (idx == 0) '0' else ' ');
             try out.writeByte(' ');
-            if (fmt.kind == .number) try words(out, &data, n, fmt) else try chars(out, data[0..read], n, fmt.kind == .rune, &carry);
+            if (fmt.kind == .number) try words(out, &data, n, fmt) else try chars(out, data[0..read], n, fmt.kind == .rune, carry);
             try out.writeByte('\n');
             if (opts.flush) try out.flush();
         }
@@ -208,6 +207,9 @@ fn execute(io: Io, argv: Args, out: *Io.Writer) !u8 {
     if (opts.len == 0) try opts.add("");
     var status: u8 = 0;
     var inactive = false;
+    // fmtr's static nstart is shared by all -R formats and files.
+    // A repeated row may suppress the bytes that would clear it.
+    var carry: usize = 0;
     for (0..@max(args.len, 1)) |i| {
         const file = if (args.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, args[i], .{}) catch {
             var error_buf: [512]u8 = undefined;
@@ -227,7 +229,7 @@ fn execute(io: Io, argv: Args, out: *Io.Writer) !u8 {
         }
         var buf: [8192]u8 = undefined;
         var reader = file.readerStreaming(io, &buf);
-        try dump(&reader.interface, &opts, out);
+        try dump(&reader.interface, &opts, &carry, out);
         // xd ignores Bflush after the final address. A failed flush
         // deactivates Bio, so the next file title triggers xprint's error.
         if (opts.flush) out.flush() catch {
@@ -246,7 +248,8 @@ test "xd pads only the last word and prints the final byte offset" {
     var in = Io.Reader.fixed("abc");
     var buf: [64]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
-    try dump(&in, &.{ .len = 1 }, &out);
+    var carry: usize = 0;
+    try dump(&in, &.{ .len = 1 }, &carry, &out);
     try std.testing.expectEqualStrings("0000000  61626300\n0000003 \n", out.buffered());
 }
 
@@ -266,6 +269,7 @@ test "xd preserves the bytes buffered before a read failure" {
     input.end = bytes.len;
     var buf: [64]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
-    try dump(&input, &.{ .len = 1 }, &out);
+    var carry: usize = 0;
+    try dump(&input, &.{ .len = 1 }, &carry, &out);
     try std.testing.expectEqualStrings("0000000  61626300\n0000003 \n", out.buffered());
 }

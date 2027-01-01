@@ -77,8 +77,15 @@ pub fn unutf(io: Io, out: *Io.Writer) !u8 {
     var input = Io.File.stdin().readerStreaming(io, &buf);
     // unutf uses Bgetrune for input and unbuffered print for output.
     while (utf.read(&input.interface) catch null) |rune| {
-        try out.print("0x{x}\n", .{rune.value});
-        try out.flush();
+        // The return value of print is ignored. Drop any unwritten
+        // suffix and keep reading and attempting each subsequent rune.
+        out.print("0x{x}\n", .{rune.value}) catch {
+            out.end = 0;
+            continue;
+        };
+        out.flush() catch {
+            out.end = 0;
+        };
     }
     return 0;
 }
