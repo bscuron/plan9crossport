@@ -22,6 +22,7 @@ constants: [2]?Image = .{ null, null },
 quarter_mask: ?Image = null,
 dpi: i32 = 100,
 fonts: std.DoublyLinkedList = .{},
+default_font: ?*TextFont = null,
 window: ?struct { base: Image, stack: Screen, image: Image } = null,
 
 pub fn open(io: Io, a: Alloc, argv: []const Str, env: ?*const std.process.Environ.Map, size: Str, title: Str) !Display {
@@ -34,6 +35,31 @@ pub fn open(io: Io, a: Alloc, argv: []const Str, env: ?*const std.process.Enviro
     _ = try d.request(14, buf.written());
     return d;
 }
+
+pub const Setup = struct {
+    title: Str,
+    size: Str = "",
+    font: ?Str = null,
+};
+
+/// Initialize in place so the window and font retain a stable display
+/// address. The caller supplies uninitialized storage and closes it once.
+pub fn initDraw(d: *Display, io: Io, a: Alloc, argv: []const Str, env: *const std.process.Environ.Map, setup: Setup) !*Image {
+    d.* = try open(io, a, argv, env, setup.size, setup.title);
+    errdefer d.close();
+    const base = try d.screenImage();
+    _ = try d.constant(true);
+    _ = try d.constant(false);
+    // geninitdraw selects the font after querying the display DPI. An
+    // explicitly provided name (even an empty one) overrides $font.
+    const spec = setup.font orelse env.get("font") orelse "*default*";
+    d.default_font = if (env.get("PLAN9")) |root|
+        try d.openFontAt(root, spec)
+    else
+        try d.openFont(spec);
+    return d.attachWindow(.none, base);
+}
+
 pub fn close(d: *Display) void {
     while (d.fonts.first) |node| {
         const pair: *FontPair = @fieldParentPtr("node", node);
@@ -878,6 +904,7 @@ const FontPair = struct {
 
     fn destroy(pair: *FontPair, closing: bool) void {
         const d = pair.active.display;
+        if (d.default_font == &pair.active) d.default_font = null;
         d.fonts.remove(&pair.node);
         pair.active.releaseCache(closing);
         if (pair.other) |other| {
@@ -1191,6 +1218,10 @@ pub fn namedImage(d: *Display, name: Str) !Image {
 // across resizes. Callers managing their own image zero use screenImage
 // directly instead.
 pub fn getWindow(d: *Display, refresh: Refresh) !*Image {
+    return d.attachWindow(refresh, null);
+}
+
+fn attachWindow(d: *Display, refresh: Refresh, initial: ?Image) !*Image {
     const old = d.window;
     d.window = null;
     // As in libdraw, release image zero before J, but keep the old
@@ -1202,7 +1233,7 @@ pub fn getWindow(d: *Display, refresh: Refresh) !*Image {
         if (release_stack) old.?.stack.free() catch {};
         if (release_window) old.?.image.free() catch {};
     }
-    const base = try d.screenImage();
+    const base = initial orelse try d.screenImage();
     errdefer base.free() catch {};
     if (old) |w| {
         try w.stack.free();
@@ -1222,6 +1253,7 @@ pub fn getWindow(d: *Display, refresh: Refresh) !*Image {
         try d.flush();
     }
     d.window = .{ .base = base, .stack = stack, .image = im };
+    if (initial != null) return &d.window.?.image;
     var node = d.fonts.first;
     while (node) |n| : (node = n.next) {
         const pair: *FontPair = @fieldParentPtr("node", n);

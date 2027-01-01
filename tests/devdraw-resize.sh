@@ -1019,6 +1019,21 @@ void main(int argc, char **argv) {
   int i, resized;
   ARGBEGIN{}ARGEND
   winsize = "180x150";
+  if(argc>0){
+    int height=atoi(argv[0]);
+    if(initdraw(nil,argc>1 ? argv[1] : nil,"initdraw-check")<0){
+      if(height==0)exits(nil);
+      sysfatal("initdraw: %r");
+    }
+    if(!height || font!=display->defaultfont || font->height!=height ||
+       stringwidth(font,"AA")!=18 || screen->id!=3)
+      sysfatal("initdraw font height=%d image=%d",font->height,screen->id);
+    Font *before=font;
+    if(getwindow(display,Refbackup)<0 || before!=display->defaultfont)
+      sysfatal("initdraw reattach: %r");
+    closedisplay(display);
+    exits(nil);
+  }
   if(initdraw(nil,nil,"resize-check") < 0)sysfatal("init %r");
   print("starting %dx%d\n",Dx(screen->r),Dy(screen->r));
   if(getwindow(display,Refbackup)<0)sysfatal("refresh %r");
@@ -1133,13 +1148,22 @@ Xvfb "$DISPLAY" -screen 0 800x600x24 -nolisten tcp -auth "$XAUTHORITY" &
 server=$!
 sleep 1
 kill -0 "$server"
+unset font visibleclicks
 P9_TEST_CURVES="$tmp/ref.pixels" PLAN9_DISPLAY=x11 DEVDRAW="$PLAN9/bin/devdraw" timeout 10s "$tmp/client" >"$tmp/ref"
 P9_TEST_CURVES="$tmp/port.pixels" PLAN9_DISPLAY=x11 DEVDRAW="$bin/devdraw" timeout 10s "$tmp/client" >"$tmp/port"
 diff -u "$tmp/ref" "$tmp/port"
 cmp "$tmp/ref.pixels" "$tmp/port.pixels"
-# Reverse the roles and check the Zig client's layer operations with
+# Compare startup and layer operations from both clients against
 # both the original and ported servers on this same private display.
-zig test src/drawclient_test.zig -lc --test-filter 'libdraw named attachment' --test-no-exec -femit-bin="$tmp/layers"
+zig test src/drawclient_test.zig -lc --test-filter 'libdraw named attachment' --test-filter 'libdraw initdraw' --test-no-exec -femit-bin="$tmp/layers"
 for drawserver in "$PLAN9/bin/devdraw" "$bin/devdraw"; do
+    export PLAN9_DISPLAY=x11 DEVDRAW="$drawserver"
+    timeout 5s "$tmp/client" 15
+    font=src/font/lucm/unicode.9.font timeout 5s "$tmp/client" 17
+    font=src/font/no-such-font timeout 5s "$tmp/client" 15 '*default*'
+    font=src/font/no-such-font timeout 5s "$tmp/client" 0 2>"$tmp/font.err"
+    grep -q "can't open font" "$tmp/font.err"
+    font=src/font/lucm/unicode.9.font timeout 5s "$tmp/client" 0 '' 2>"$tmp/font.err"
+    grep -q "can't open font" "$tmp/font.err"
     P9_TEST_CURVES="$tmp/ref.pixels" PLAN9_DISPLAY=x11 P9_TEST_DEVDRAW="$drawserver" timeout 15s "$tmp/layers"
 done
