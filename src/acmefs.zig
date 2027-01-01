@@ -2983,7 +2983,7 @@ const View = struct {
     pointer_window: ?u32 = null,
     click_time: ?u32 = null,
     double_drag: ?struct { point: draw.Point, at: usize } = null,
-    last_click: ?struct { id: u32, pos: usize, time: u32, tag: bool, header: ?usize } = null,
+    last_click: ?struct { id: u32, time: u32, tag: bool, header: ?usize } = null,
     chord: bool = false,
     chord_op: u32 = 0,
     chord_change: ?struct { id: u32, generation: u64 } = null,
@@ -3583,8 +3583,7 @@ const View = struct {
                 v.tagging = true;
                 v.header = index;
                 v.selection_header = index;
-                tagstate.dot = .{ .start = @min(v.cursor, v.tag_anchor), .end = @max(v.cursor, v.tag_anchor) };
-                v.tagDoubleClick(0, index, text, at, &tagstate.dot);
+                v.selectTag(0, index, text, at, &tagstate.dot);
                 return;
             }
             if (v.buttons & 6 != 0) {
@@ -3725,8 +3724,7 @@ const View = struct {
                 v.selection_owner = w.id;
                 v.selection_tag = true;
                 v.selection_header = null;
-                w.tag_dot = .{ .start = @min(v.tag_anchor, v.cursor), .end = @max(v.tag_anchor, v.cursor) };
-                v.tagDoubleClick(w.id, null, commands, at, &w.tag_dot);
+                v.selectTag(w.id, null, commands, at, &w.tag_dot);
                 return;
             }
             if (v.sweep) |*sweep| {
@@ -6240,21 +6238,33 @@ const View = struct {
     fn word(c: u8) bool {
         return c >= 128 or std.ascii.isAlphanumeric(c) or c == '_';
     }
-    fn secondClick(v: *View, id: u32, is_tag: bool, header: ?usize, pos: usize) bool {
-        const time = v.click_time orelse return false;
-        if (v.last_click) |c| if (c.id == id and c.tag == is_tag and c.header == header and c.pos == pos and time -% c.time < 500) {
-            v.last_click = null;
-            if (v.pointer) |pt| v.double_drag = .{ .point = pt, .at = pos };
-            return true;
+    // textselect records the end of an empty selection, not button-down.
+    // Dragging a range or using a chord cannot start a double-click.
+    fn finishClick(v: *View, time: u32) void {
+        v.last_click = null;
+        if (v.chord or v.double_drag != null or (v.anchor == null and !v.tagging)) return;
+        const id = if (v.header != null) 0 else v.selection_owner orelse return;
+        const dot = if (v.header) |index| v.host.headers[index].dot else blk: {
+            const w = v.host.get(id) orelse return;
+            break :blk if (v.tagging) w.tag_dot else w.dot;
         };
-        v.last_click = .{ .id = id, .tag = is_tag, .header = header, .pos = pos, .time = time };
-        return false;
+        if (dot.start == dot.end) v.last_click = .{ .id = id, .time = time, .tag = v.tagging, .header = v.header };
     }
-    fn tagDoubleClick(v: *View, id: u32, header: ?usize, text: Str, at: usize, dot: *Range) void {
-        if (!v.secondClick(id, true, header, at)) return;
-        dot.* = doubleClick(text, at);
-        v.tag_anchor = dot.start;
-        v.cursor = dot.end;
+    fn secondClick(v: *View, id: u32, is_tag: bool, header: ?usize, pos: usize, dot: Range) bool {
+        const time = v.click_time orelse return false;
+        const c = v.last_click orelse return false;
+        v.last_click = null;
+        if (c.id != id or c.tag != is_tag or c.header != header or time -% c.time >= 500) return false;
+        if (dot.start != pos or dot.end != pos) return false;
+        if (v.pointer) |pt| v.double_drag = .{ .point = pt, .at = pos };
+        return true;
+    }
+    fn selectTag(v: *View, id: u32, header: ?usize, text: Str, at: usize, dot: *Range) void {
+        if (v.secondClick(id, true, header, at, dot.*)) {
+            dot.* = doubleClick(text, at);
+            v.tag_anchor = dot.start;
+            v.cursor = dot.end;
+        } else dot.* = .{ .start = @min(v.tag_anchor, v.cursor), .end = @max(v.tag_anchor, v.cursor) };
     }
     // Acme counts opening and closing tags by depth, without comparing names.
     fn htmlKind(markup: Str) i32 {
@@ -6565,6 +6575,7 @@ const View = struct {
             v.buttons = 0;
             v.empty_press = false;
             v.double_drag = null;
+            v.last_click = null;
             v.primary_map = null;
             v.chord = false;
             v.chord_op = 0;
@@ -6620,12 +6631,17 @@ const View = struct {
             if (v.typed) |typed| if (v.host.get(typed.id)) |owner| v.commitTyping(owner, 'M');
             v.typed = null;
         }
+        if (v.buttons == 1 and m.buttons == 0) v.finishClick(m.time);
         v.buttons = m.buttons;
         if (v.double_drag) |start| {
             // textselect waits for 3 pixels of motion. Then frselect
             // starts at the original click within the selected word.
             if (m.buttons == 1 and pressed == 0) {
                 if (@abs(m.x - start.point.x) < 3 and @abs(m.y - start.point.y) < 3) return;
+                // The threshold event wakes textselect. It restores the
+                // press coordinates before frselect reads its first move.
+                m.x = start.point.x;
+                m.y = start.point.y;
                 if (v.tagging) v.tag_anchor = start.at else v.anchor = start.at;
             }
             v.double_drag = null;
@@ -6750,7 +6766,7 @@ const View = struct {
                 v.selection_owner = w.id;
                 v.selection_tag = false;
                 v.selection_header = null;
-                if (v.secondClick(w.id, false, null, pos)) {
+                if (v.secondClick(w.id, false, null, pos, w.dot)) {
                     w.dot = doubleClick(text, pos);
                     v.anchor = w.dot.start;
                     return;
@@ -7476,6 +7492,65 @@ test "Acme chord changes follow the held buttons, including releases and modifie
     try t.expectEqual(0, h.active_commands);
 }
 
+test "Acme double-click starts at release and a drag is not a first click in any text" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const w = try v.newWindow();
+    const content = "left λabc right";
+    try w.replace(&h, zero, content);
+    try w.write(&h, .tag, content);
+    try w.syncMenu(&h);
+    for (0..2) |i| try h.headers[i].init(a, content);
+    for ([_]?View.Band{ .row, .column, .file, null }, 0..) |band, i| {
+        const rect = if (band) |b| v.area(0, b, w) else v.bodyArea(0, w);
+        const dot = if (i == 3) &w.dot else if (i == 2) &w.tag_dot else &h.headers[i].dot;
+        const text = if (i == 3) w.doc.body.items else if (i == 2) w.tag.items else h.headers[i].contents(i);
+        const start = std.mem.find(u8, text, "λabc").?;
+        const pos = start + "λa".len;
+        const left = if (i == 3) rect.min.x else rect.min.x + v.text_gutter;
+        const x = left + try font.stringWidth(text[0..pos]) + 1;
+        const y = rect.min.y + 2;
+        const time: u32 = @intCast(4000 * i);
+        try v.mouse(.{ .buttons = 1, .x = x, .y = y, .time = time });
+        try t.expectEqual(Range{ .start = pos, .end = pos }, dot.*);
+        try v.mouse(.{ .buttons = 1, .x = x + 80, .y = y, .time = time + 1 });
+        try v.mouse(.{ .buttons = 0, .x = x + 80, .y = y, .time = time + 2 });
+        try t.expect(dot.end > pos);
+        try v.mouse(.{ .buttons = 1, .x = x, .y = y, .time = time + 3 });
+        try t.expectEqual(Range{ .start = pos, .end = pos }, dot.*);
+        try v.mouse(.{ .buttons = 0, .x = x, .y = y, .time = time + 1000 });
+        try v.mouse(.{ .buttons = 1, .x = x, .y = y, .time = time + 1499 });
+        try v.mouse(.{ .buttons = 1, .x = x + 2, .y = y, .time = time + 1500 });
+        try t.expectEqualStrings("λabc", text[dot.start..dot.end]);
+        try v.mouse(.{ .buttons = 3, .x = x + 30, .y = y, .time = time + 1510 });
+        try t.expectEqualStrings("λabc", try v.clip.read(a));
+        try t.expectEqual(Range{ .start = start, .end = start }, dot.*);
+        try v.mouse(.{ .buttons = 5, .x = x, .y = y, .time = time + 1520 });
+        const after = if (i == 3) w.doc.body.items else if (i == 2) w.tag.items else h.headers[i].contents(i);
+        try t.expectEqualStrings("λabc", after[dot.start..dot.end]);
+        try v.mouse(.{ .buttons = 0, .x = x, .y = y, .time = time + 1530 });
+        try v.mouse(.{ .buttons = 1, .x = x, .y = y, .time = time + 1600 });
+        try v.mouse(.{ .buttons = 0, .x = x, .y = y, .time = time + 1601 });
+        try v.mouse(.{ .buttons = 1, .x = x, .y = y, .time = time + 2101 });
+        try t.expectEqual(Range{ .start = pos, .end = pos }, dot.*);
+        try v.mouse(.{ .buttons = 0, .x = x, .y = y, .time = time + 2102 });
+        try v.mouse(.{ .buttons = 1, .x = x, .y = y, .time = time + 2103 });
+        try t.expectEqualStrings("λabc", after[dot.start..dot.end]);
+        try v.mouse(.{ .buttons = 1, .x = x + 30, .y = y, .time = time + 2104 });
+        try t.expectEqual(Range{ .start = pos, .end = pos }, dot.*);
+        try v.mouse(.{ .buttons = 1, .x = x + 60, .y = y, .time = time + 2105 });
+        try t.expect(dot.start == pos and dot.end > pos);
+        try v.mouse(.{ .buttons = 0, .x = x + 60, .y = y, .time = time + 2106 });
+    }
+}
+
 test "Acme row, column and file tag chords cut and paste locally without body undo" {
     const t = std.testing;
     const a = t.allocator;
@@ -7533,8 +7608,10 @@ test "Acme double-click selection and button chords use the active buffer and de
     for ([_]u32{ 1, 0, 1 }, 0..) |button, i| try v.mouse(.{ .buttons = button, .x = x, .y = y, .time = @intCast(i) });
     try v.mouse(.{ .buttons = 1, .x = x + 2, .y = y, .time = 3 });
     try t.expectEqualStrings("λabc", text[w.dot.start..w.dot.end]);
-    try v.mouse(.{ .buttons = 1, .x = View.gutter + 1, .y = y, .time = 4 });
-    try v.mouse(.{ .buttons = 0, .x = View.gutter + 1, .y = y, .time = 5 });
+    try v.mouse(.{ .buttons = 1, .x = x - 3, .y = y, .time = 4 });
+    try t.expectEqual(Range{ .start = "x λa".len, .end = "x λa".len }, w.dot);
+    try v.mouse(.{ .buttons = 1, .x = View.gutter + 1, .y = y, .time = 5 });
+    try v.mouse(.{ .buttons = 0, .x = View.gutter + 1, .y = y, .time = 6 });
     try t.expectEqualStrings("x λa", text[w.dot.start..w.dot.end]);
     for ([_]u32{ 1, 0, 1, 1, 3, 1, 0 }, 0..) |buttons, i| try v.mouse(.{ .buttons = buttons, .x = x, .y = y, .time = @intCast(10 * i) });
     try t.expectEqualStrings("x  (x(y)z)\r\nsecond\n", w.doc.body.items);
