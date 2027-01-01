@@ -43,6 +43,12 @@ pub const Streams = struct {
         for (ss.files.items) |s| s.close(ss.io, ss.a);
         ss.files.deinit(ss.a);
     }
+    // Redirected writes go directly to the file. A named fflush only
+    // needs to look up the stream, without creating or reopening it.
+    pub fn isOpen(ss: *const Streams, name: Str) bool {
+        for (ss.files.items) |s| if (eq(name, s.name)) return true;
+        return false;
+    }
     pub fn close(ss: *Streams, name: Str) void {
         var i: usize = 0;
         while (i < ss.files.items.len) {

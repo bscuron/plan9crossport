@@ -10,6 +10,10 @@ pub fn oneOf(x: Str, choices: []const Str) bool {
     return false;
 }
 
+pub fn recordBuiltin(name: Str) bool {
+    return oneOf(name, &.{ "length", "int", "sqrt", "cos", "sin", "log", "exp", "atan2", "tolower", "toupper", "rand", "srand", "fflush", "utf" });
+}
+
 pub const Node = struct {
     line: usize = 1,
     kind: enum { number, string, regex, name, field, array, getline, call, unary, postfix, binary, conditional, block, stmt, branch, loop, each, iterate },
@@ -241,7 +245,7 @@ const Parser = struct {
                 if (try p.take("[")) return p.node(.{ .kind = .array, .text = t.text, .args = try p.list("]") });
                 if (eq(t.text, "system") and p.is("(")) try p.restricted("system");
                 if (try p.take("(")) return p.node(.{ .kind = .call, .text = t.text, .args = try p.list(")") });
-                if (eq(t.text, "length")) return p.node(.{ .kind = .call, .text = t.text });
+                if (recordBuiltin(t.text)) return p.node(.{ .kind = .call, .text = t.text });
                 return p.node(.{ .kind = .name, .text = t.text });
             },
             .symbol => {

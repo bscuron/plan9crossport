@@ -79,3 +79,14 @@ compare 'BEGIN{FS=""}{print NF,($1?1:0),($2<10),$3,split($0,a,""),(a[1]?1:0),(a[
 printf 'a b\000c d\n\000hidden\nvisible\n' >"$tmp/inputs"
 compare '{print NR,NF,length($0),$0,$2}'
 compare -F "$(printf '%099d' 0)" '{print NF,$1}'
+
+# Bare and parenthesized builtins default to $0. Array arguments to
+# length() use the element count, including aliases in function calls.
+printf '65 abc\n81 xyz\n' >"$tmp/inputs"
+compare '{print int,int(),sqrt,sqrt(),toupper,tolower(),utf,fflush($0)}'
+compare 'BEGIN{print utf(65),length(utf(0)),utf("97"),index("",""),index("a","")}'
+compare 'BEGIN{print srand(0),srand(7),srand(13.4),srand(-5)}'
+compare 'BEGIN{print length(ARGV);a[1]=3;a[7]=9;print length(a);delete a[1];print length(a);delete a;print length(a)}'
+compare 'function count(a){return length(a)} BEGIN{x["a"]=2;x["b"]=3;print count(x)}'
+compare 'BEGIN{print split("abc",a,""),length(a);split("foo",a);print length(a)}'
+compare 'BEGIN{print toupper("a",++i),i,utf(65,++j),j}'
