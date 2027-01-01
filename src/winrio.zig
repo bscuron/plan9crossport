@@ -816,7 +816,9 @@ const Manager = struct {
         if (restored) |h| {
             m.focus(h);
         } else if (had_focus and m.current == null) {
-            m.fallback();
+            // A grab in the C manager consumes only button events. Retire
+            // stale handles now but defer fallback until the last release.
+            if (m.pick_focus == null or (!m.picking() and !ui.draining())) m.fallback();
         } else if (activated) |h| {
             m.update(h);
         } else if (m.current == null) {
@@ -1037,7 +1039,9 @@ const Manager = struct {
         // C's pointer grab never changes keyboard focus on cancellation.
         // Give it back only if our capture window still has it. A successful
         // Move or Reshape focuses its target, and Hide may change focus.
-        if (m.current != h or GetForegroundWindow() != input_window) return;
+        if (GetForegroundWindow() != input_window) return;
+        if (m.current == null) return m.fallback();
+        if (m.current != h) return;
         const c = m.client(h) orelse return;
         if (c.state == .mapped and c.window() == h and IsWindowVisible(h) != 0) m.focus(h);
     }
