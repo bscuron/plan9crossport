@@ -136,6 +136,19 @@ fn has(s: Str, c: u8) bool {
 fn pad(n: u8) Str {
     return ([_]Str{ "", "\\^", "\\|", "\\|\\^", "\\|\\|", "\\|\\|\\^" })[n];
 }
+// Debug uses printf %g without the tiny-motion suppression used by REL.
+const DebugNumber = struct {
+    value: f64,
+    pub fn format(n: DebugNumber, out: *Io.Writer) !void {
+        var buf: [600]u8 = undefined;
+        if (std.math.signbit(n.value)) try out.writeByte('-');
+        const fmt = @import("floatfmt.zig").Format{ .printf = true };
+        try out.writeAll(fmt.render(&buf, @abs(n.value)) catch return error.WriteFailed);
+    }
+};
+fn debugNumber(value: f64) DebugNumber {
+    return .{ .value = value };
+}
 fn rounded(n: f64) f64 {
     if (!std.math.isFinite(n)) return n;
     // eqn emits six significant digits for troff dimensions.
@@ -159,11 +172,13 @@ const Box = struct {
     left: u8 = 0,
     right: u8 = 0,
     right_italic: bool = false,
-    fn combine(b: *Box, r: Box, w: *Io.Writer) !void {
+    fn combine(b: *Box, r: Box, ctx: *Context, lineup: bool) !void {
         const base = @max(b.base, r.base);
         b.height = base + @max(b.height - b.base, r.height - r.base);
         b.base = base;
-        try w.print(".as {d} \"{s}\\*({d}\n", .{ b.id, pad(spacing[b.right][r.left]), r.id });
+        try ctx.trace("S{d} <- {d} {d}; b={f}, h={f}", .{ b.id, b.id, r.id, debugNumber(b.base), debugNumber(b.height) });
+        if (lineup) try ctx.out.print(".nr {d} \\w'\\*({d}{s}'\n.ds {d} \\h'|\\n(09u-\\n({d}u'\\*({d}\n", .{ b.id, b.id, pad(spacing[b.right][r.left]), b.id, b.id, b.id });
+        try ctx.out.print(".as {d} \"{s}\\*({d}\n", .{ b.id, pad(spacing[b.right][r.left]), r.id });
         b.right = r.right;
         b.right_italic = r.right_italic;
     }
@@ -201,10 +216,26 @@ const Box = struct {
         try measured(p, mark, scale);
         if (b.left != 2 and b.left != 8 and b.left != 9) try w.print(".nr {d} 0\n", .{offset});
         try w.print(".as {d} \\h'-\\n({d}u-\\n({d}u/2u+\\n({d}u'\\v'0-\\n(10u'\\*({d}\\v'\\n(10u'\\h'-\\n({d}u+\\n({d}u/2u-\\n({d}u'\n", .{ b.id, b.id, mark, offset, mark, mark, b.id, offset });
+        // Values assigned by the original yacc grammar.
+        const code: u8 = switch (kind) {
+            .dot => '0',
+            .dotdot => '1',
+            .hat => '2',
+            .tilde => '3',
+            .bar => '4',
+            .lowbar => '5',
+            .highbar => '6',
+            .under => '7',
+            .vec => '8',
+            .dyad => '9',
+            .utilde => ':',
+        };
+        try ctx.trace("diacrit: {c} over S{d}, lf={c}, rf={c}, h={f}, b={f}", .{ code, b.id, fontDigit(b.left), fontDigit(b.right), debugNumber(b.height), debugNumber(b.base) });
     }
 
     fn over(b: *Box, r: Box, p: *Parser, tmp: usize, scale: f64) !void {
         const w = p.ctx.out;
+        try p.ctx.trace("S{d} <- {d} over {d}; b={f}, h={f}", .{ b.id, b.id, r.id, debugNumber(r.height - 0.3 * scale), debugNumber(b.height + r.height + 0.3 * scale) });
         try measured(p, b.id, scale);
         try measured(p, r.id, scale);
         try w.print(".nr {d} \\n({d}\n.if \\n({d}>\\n({d} .nr {d} \\n({d}\n.nr {d} \\n({d}+0.5m\n", .{ tmp, b.id, r.id, tmp, tmp, r.id, tmp, tmp });
@@ -229,6 +260,7 @@ const Box = struct {
         const supshift = if (upper.height < available) -top + upper.height - upper.base - p.ctx.subbase * small else -p.ctx.supshift * top - upper.base;
         b.base = subshift + lower.base - b.base;
         b.height += b.base + @max(0, upper.height - available);
+        try p.ctx.trace("S{d} <- {d} sub {d} sup {d}, ps={d}, subps={d}, h={f}, b={f}", .{ b.id, b.id, lower.id, upper.id, p.ps, p.points(small), debugNumber(b.height), debugNumber(b.base) });
         try w.print(".ds {d} \\^\\*({d}\n", .{ lower.id, lower.id });
         try measured(p, lower.id, small);
         try w.print(".ds {d} {s}\\*({d}\n", .{ upper.id, pad(if (b.right == 8) 4 else 1), upper.id });
@@ -249,7 +281,6 @@ const Box = struct {
         const shrink = try p.dps(scale, small);
         const grow = try p.dps(small, scale);
         const gap = if (sup and b.right == 8) @as(u8, 4) else if (sup and !b.right_italic) @max(1, spacing[b.right][r.left]) else @max(2, spacing[b.right][r.left]);
-        try w.print(".as {d} \\v'{d}m'{s}{s}\\*({d}{s}\\^\\v'{d}m'\n", .{ b.id, relative(dy, scale), shrink, pad(gap), r.id, grow, relative(-dy, scale) });
         b.right_italic = false;
         if (sup) {
             b.height += @max(0, r.height - (1 - p.ctx.supshift) * top);
@@ -259,6 +290,8 @@ const Box = struct {
             b.height = @max(top + b.base, r.height);
             b.right = 0;
         }
+        try p.ctx.trace("S{d} <- {d} shift {f} {d}; b={f}, h={f}, ps={d}, subps={d}", .{ b.id, b.id, debugNumber(dy), r.id, debugNumber(b.base), debugNumber(b.height), p.ps, p.points(small) });
+        try w.print(".as {d} \\v'{d}m'{s}{s}\\*({d}{s}\\^\\v'{d}m'\n", .{ b.id, relative(dy, scale), shrink, pad(gap), r.id, grow, relative(-dy, scale) });
     }
 };
 fn class(c: u8, font: Str) u8 {
@@ -290,7 +323,9 @@ fn text(p: *Parser, b: *Box, token: Str, font: Str) !void {
         if (eq(token, op)) {
             b.height = p.scaled(p.points(scale) + 5) - 0.2 * scale;
             b.base = 0.3 * scale;
-            return w.print(".ds {d} {s}\n", .{ b.id, p.ctx.glyph_defs.get(op ++ "_def").? });
+            const glyph = p.ctx.glyph_defs.get(op ++ "_def").?;
+            try w.print(".ds {d} {s}\n", .{ b.id, glyph });
+            return p.ctx.trace("S{d} <- {s}; h={f} b={f}", .{ b.id, glyph, debugNumber(b.height), debugNumber(b.base) });
         }
     }
     if (eq(token, "int")) {
@@ -298,7 +333,26 @@ fn text(p: *Parser, b: *Box, token: Str, font: Str) !void {
         b.base = 0.3 * scale;
         return w.print(".ds {d} {s}\n", .{ b.id, p.ctx.glyph_defs.get("int_def").? });
     }
+    if (p.ctx.debug) {
+        var buf = Io.Writer.Allocating.init(p.ctx.a);
+        try renderText(p, b, token, font, &buf.writer);
+        const value = buf.written();
+        const number: usize = switch (token[0]) {
+            '"' => 57347,
+            '~' => 57348,
+            '^' => 57349,
+            else => 57346,
+        };
+        try p.ctx.trace("{d}text: S{d} <- {s}; b=0,h={f},lf={c},rf={c},ps={d}", .{ number, b.id, value[0 .. value.len - 1], debugNumber(b.height), fontDigit(b.left), fontDigit(b.right), p.ps });
+        return w.print(".ds {d} \"{s}", .{ b.id, value });
+    }
     try w.print(".ds {d} \"", .{b.id});
+    try renderText(p, b, token, font, w);
+}
+fn fontDigit(kind: u8) u8 {
+    return if (kind == 2 or kind == 8 or kind == 9) '2' else '1';
+}
+fn renderText(p: *Parser, b: *Box, token: Str, font: Str, w: *Io.Writer) !void {
     if (starts(token, "\"")) {
         if (std.mem.find(u8, token, "\\f") != null) return w.print("{s}\n", .{token[1..]});
         return w.print("\\f{s}{s}\\fP\n", .{ p.ctx.quoted_font orelse font, token[1..] });
@@ -418,10 +472,12 @@ const Source = struct {
     tail: Str = "",
     nested: u8 = 0,
     macro: bool = false,
+    arg_depth: usize = 0,
     // A file EOF resumes getstr in the parent. A macro expansion,
     // in contrast, has its own terminating space.
     fragment: ?*Str = null,
     closing: ?*?usize = null,
+    resumed_directive: bool = false,
 
     fn advance(src: *Source, consumed: Str) void {
         if (!src.macro) src.line += std.mem.countScalar(u8, consumed, '\n');
@@ -483,8 +539,10 @@ const Parser = struct {
             p.absolute = true;
         }
         p.ps = value;
+        try p.ctx.trace("setsize {s}; ps = {d}", .{ arg, p.ps });
         const next = p.scaled(value);
         const b = try p.unit(id, level + 1, font, 4);
+        try p.ctx.trace("S{d} <- \\s{d} {d} \\s{d}; b={f}, h={f}", .{ b.id, value, b.id, old, debugNumber(b.base), debugNumber(b.height) });
         if (p.absolute) {
             try w.print(".ds {d} \\s{s}{d}\\*({d}\\s\\n({d}\n", .{ b.id, if (value >= 40) @as(Str, "(") else "", value, b.id, reg });
         } else {
@@ -510,12 +568,20 @@ const Parser = struct {
         alignment: enum { left, center, right },
         gap: f64,
         cells: []Box,
+        symbol: usize,
 
         fn parse(p: *Parser, word: Str, level: u8, font: Str, scale: f64) anyerror!Column {
             if (!isColumn(word)) return error.ExpectedColumn;
+            const symbol: usize = switch (word[0]) {
+                'l' => 57352,
+                'r' => 57354,
+                else => if (eq(word, "cpile") or eq(word, "ccol")) 57353 else 57355,
+            };
+            var sep_value: i32 = -999;
             var gap: f64 = if (eq(word, "pile") or eq(word, "col")) 0 else 0.4;
             if (!eq(try p.peek(), "{")) {
                 const n = try std.fmt.parseInt(i32, try p.take(), 10);
+                sep_value = n;
                 gap = @as(f64, @floatFromInt(n)) / 100;
             }
             if (!eq(try p.take(), "{")) return error.MissingBrace;
@@ -527,7 +593,12 @@ const Parser = struct {
                 if (eq(sep, "}")) break;
                 if (!eq(sep, "above")) return error.MissingBrace;
             }
-            return .{ .alignment = switch (word[0]) {
+            if (p.ctx.debug) {
+                try p.ctx.out.print(".\t{d} column of", .{symbol});
+                for (cells.items) |cell| try p.ctx.out.print(" S{d}", .{cell.id});
+                try p.ctx.out.print(", rows={d}, sep={d}\n", .{ cells.items.len, sep_value });
+            }
+            return .{ .symbol = symbol, .alignment = switch (word[0]) {
                 'l' => .left,
                 'r' => .right,
                 else => .center,
@@ -544,10 +615,17 @@ const Parser = struct {
                 height += cell.height;
                 if (i != 0) height += col.gap;
                 if (i > mid) below += cell.height + col.gap;
+            }
+            const base = if (col.cells.len % 2 == 1) below + col.cells[mid].base else below - 0.5 * scale - col.gap;
+            if (p.ctx.debug) {
+                try w.print(".\tS{d} <- {d} pile of:", .{ id, col.symbol });
+                for (col.cells) |cell| try w.print(" S{d}", .{cell.id});
+                try w.print("; h={d} b={d}\n", .{ rounded(height), rounded(base) });
+            }
+            for (col.cells, 0..) |cell, i| {
                 try Box.measured(p, cell.id, scale);
                 if (i == 0) try w.print(".nr {d} \\n({d}\n", .{ id, cell.id }) else try w.print(".if \\n({d}>\\n({d} .nr {d} \\n({d}\n", .{ cell.id, id, id, cell.id });
             }
-            const base = if (col.cells.len % 2 == 1) below + col.cells[mid].base else below - 0.5 * scale - col.gap;
             try w.print(".ds {d} \\v'{d}m'\\h'{d}u*\\n({d}u'\\\n", .{ id, rounded(base / scale), @intFromBool(col.alignment == .right), id });
             var total: f64 = 0;
             var i = col.cells.len;
@@ -588,6 +666,7 @@ const Parser = struct {
         }
         _ = try p.take();
         if (cols.items.len == 0) return error.ExpectedColumn;
+        for (cols.items) |col| try p.ctx.trace("colct={d}", .{col.cells.len});
         // Use a common baseline and height across each matrix row.
         for (0..cols.items[0].cells.len) |i| {
             var up: f64 = 0;
@@ -597,6 +676,7 @@ const Parser = struct {
                 up = @max(up, cell.height - cell.base);
                 down = @max(down, cell.base);
             }
+            try p.ctx.trace("row {d}: b={f}, hb={f}", .{ i + 1, debugNumber(down), debugNumber(up) });
             for (cols.items) |col| {
                 col.cells[i].base = down;
                 col.cells[i].height = up + down;
@@ -605,6 +685,7 @@ const Parser = struct {
         const boxes = try p.ctx.a.alloc(Box, cols.items.len);
         for (cols.items, boxes) |col, *box| box.* = try col.render(p, scale);
         const id = try p.reserve();
+        try p.ctx.trace("matrix S{d}: r={d}, c={d}, h={f}, b={f}", .{ id, cols.items[0].cells.len, cols.items.len, debugNumber(boxes[0].height), debugNumber(boxes[0].base) });
         const w = p.ctx.out;
         try w.print(".ds {d} \"", .{id});
         for (boxes, 0..) |box, i| {
@@ -646,6 +727,7 @@ const Parser = struct {
             p.release(b);
         }
         try w.writeByte('\n');
+        try p.ctx.trace("S{d} <- {d} from {d} to {d}; h={f} b={f}", .{ id, main.id, if (lower) |b| b.id else 0, if (upper) |b| b.id else 0, debugNumber(result.height), debugNumber(result.base) });
         return result;
     }
     fn peek(p: *Parser) !Str {
@@ -734,6 +816,7 @@ const Parser = struct {
         if (shift != 0) try w.print("\\v'{d}m'", .{shift});
         if (right != 0) try p.bracket(right, false, count, middle);
         try w.writeByte('\n');
+        try p.ctx.trace("curly: h={f} b={f} n={d} v={d} l={c}, r={c}", .{ debugNumber(b.height), debugNumber(b.base), count, shift, left, right });
         return b;
     }
     fn unit(p: *Parser, id: usize, level: u8, font: Str, prec: u8) anyerror!Box {
@@ -755,11 +838,13 @@ const Parser = struct {
             b = try p.unit(id, level + 1, font, 4);
             p.ctx.markline = 1;
             try w.print(".ds {d} \\k(09\\*({d}\n", .{ b.id, b.id });
+            try p.ctx.trace("mark {d}", .{b.id});
         } else if (eq(word, "lineup")) {
             p.ctx.markline = 2;
             b = p.ctx.registers[id];
             b.id = id;
             try w.print(".ds {d} \\h'|\\n(09u'\n", .{id});
+            try p.ctx.trace("lineup 0", .{});
         } else if (eq(word, "left")) {
             b = try p.enclosed(id, level, font, scale);
         } else if (eq(word, "size")) {
@@ -777,6 +862,8 @@ const Parser = struct {
                 const dy = if (eq(word, "up")) -distance else distance;
                 try w.print(".ds {d} \\v'{d}m'\\*({d}\\v'{d}m'\n", .{ b.id, dy, b.id, -dy });
             }
+            const dir: usize = if (eq(word, "up")) 57386 else if (eq(word, "down")) 57387 else if (eq(word, "back")) 57388 else 57389;
+            try p.ctx.trace("move {d} dir {d} amt {d}; h={f} b={f}", .{ b.id, dir, distance, debugNumber(b.height), debugNumber(b.base) });
         } else if (eq(word, "sqrt")) {
             b = try p.unit(id, level + 1, font, 2);
             const ratio: f64 = if (p.ctx.min_points == 4) 1.05 else 0.95;
@@ -784,6 +871,7 @@ const Parser = struct {
             const nps = @max(pts, @floor(pts * ratio * b.height / scale + 0.99));
             const height: f64 = if (p.ctx.lower_radical) 1.2 else 1.15;
             b.height = height * nps / @as(f64, @floatFromInt(p.ctx.base_points));
+            try p.ctx.trace("S{d} <- sqrt S{d};b={f}, h={f}, nps={d}", .{ b.id, b.id, debugNumber(b.base), debugNumber(b.height), nps });
             try w.print(".as {d} \\|\n", .{b.id});
             try Box.measured(p, b.id, scale);
             if (!p.ctx.radical) try w.writeAll(".af 10 01\n");
@@ -793,6 +881,7 @@ const Parser = struct {
         } else if (eq(word, "font") or eq(word, "bold") or eq(word, "roman") or eq(word, "italic")) {
             const face = if (eq(word, "font")) try p.take() else word;
             const code = try fontCode(p.ctx.a, face);
+            try p.ctx.trace("setfont {s} {c}", .{ std.mem.trimStart(u8, code, "("), if (code.len == 1 and has("123", code[0])) code[0] else @as(u8, '1') });
             const saved = p.ctx.quoted_font;
             p.ctx.quoted_font = null;
             defer p.ctx.quoted_font = saved;
@@ -840,6 +929,7 @@ const Parser = struct {
                 p.release(right);
             } else break;
         }
+        if (eq(word, "int")) try p.ctx.trace("integral: S{d}; h={f} b={f}", .{ b.id, debugNumber(b.height), debugNumber(b.base) });
         return b;
     }
     fn sequence(p: *Parser, id: usize, level: u8, font: Str) anyerror!Box {
@@ -849,10 +939,10 @@ const Parser = struct {
             if (lineup) _ = try p.take();
             const right = try p.unit(try p.reserve(), level, font, 0);
             if (lineup) {
+                try p.ctx.trace("lineup 1", .{});
                 p.ctx.markline = 2;
-                try p.ctx.out.print(".nr {d} \\w'\\*({d}{s}'\n.ds {d} \\h'|\\n(09u-\\n({d}u'\\*({d}\n", .{ b.id, b.id, pad(spacing[b.right][right.left]), b.id, b.id, b.id });
             }
-            try b.combine(right, p.ctx.out);
+            try b.combine(right, p.ctx, lineup);
             p.release(right);
         }
         return b;
@@ -879,6 +969,7 @@ const Context = struct {
     radical: bool = false,
     delim: Str = "",
     suppress: bool = false,
+    debug: bool = false,
     defs: std.StringHashMapUnmanaged(Str) = .empty,
     // Macro expansion proceeds during lexing. Drawing uses the glyph
     // value current when the parser reaches each definition.
@@ -888,6 +979,12 @@ const Context = struct {
     subbase: f64 = 0.2,
     supshift: f64 = 0.4,
 
+    fn trace(ctx: *Context, comptime fmt: Str, args: anytype) !void {
+        if (ctx.debug) try ctx.out.print(".\t" ++ fmt ++ "\n", args);
+    }
+    fn lexTrace(ctx: *Context, tokens: *std.ArrayList(Token), comptime fmt: Str, args: anytype) !void {
+        if (ctx.debug) try tokens.append(ctx.a, .{ .request = try std.fmt.allocPrint(ctx.a, fmt ++ "\n", args) });
+    }
     fn tune(ctx: *Context, key: Str, body: Str) !void {
         // Numeric tuning names do not enter the macro table.
         const target = if (eq(key, "Subbase")) &ctx.subbase else if (eq(key, "Supshift")) &ctx.supshift else return ctx.glyph_defs.put(ctx.a, key, body);
@@ -899,7 +996,7 @@ const Context = struct {
         target.* = next;
     }
 
-    fn expand(ctx: *Context, body: Str, rest: *Str) !Str {
+    fn expand(ctx: *Context, body: Str, rest: *Str, tokens: *std.ArrayList(Token), frame: usize) !Str {
         var args: [20]Str = @splat("");
         var index: usize = 0;
         var start: usize = 1;
@@ -923,6 +1020,7 @@ const Context = struct {
                 break;
             }
         } else return error.UnclosedArguments;
+        if (ctx.debug) for (args[0..index], 1..) |arg, i| try ctx.lexTrace(tokens, "arg {d}.{d} = <{s}>", .{ frame, i, arg });
         var expanded: std.ArrayList(u8) = .empty;
         var i: usize = 0;
         while (i < body.len) {
@@ -1026,6 +1124,7 @@ const Context = struct {
                     var resume_at = source;
                     resume_at.fragment = &carry;
                     resume_at.closing = null;
+                    resume_at.resumed_directive = true;
                     try ctx.lex(joined[0 .. split + n], depth + 1, tokens, resume_at);
                     s = s[consumed..];
                     pending = s;
@@ -1072,14 +1171,17 @@ const Context = struct {
             if (std.mem.findScalar(u8, token, '(')) |open| {
                 if (ctx.defs.get(token[0..open])) |body| {
                     var args = if (open < prefix.len) try std.mem.concat(ctx.a, u8, &.{ prefix[open..], s }) else s[open - prefix.len ..];
-                    const expanded = ctx.expand(body, &args) catch |err| {
+                    if (open >= prefix.len) try ctx.lexTrace(tokens, ".\tlex token = |{s}|", .{token[0..open]});
+                    const expanded = ctx.expand(body, &args, tokens, source.arg_depth + 1) catch |err| {
                         if (err != error.UnclosedArguments or source.fragment == null) return err;
                         source.fragment.?.* = if (prefix.len == 0) s else try std.mem.concat(ctx.a, u8, &.{ prefix, s });
                         break;
                     };
                     s = s[s.len - args.len ..];
                     ctx.history.consume(&pending, s);
-                    try ctx.lex(expanded, depth + 1, tokens, source.expansion(start[0 .. start.len - s.len]));
+                    var macro = source.expansion(start[0 .. start.len - s.len]);
+                    macro.arg_depth += 1;
+                    try ctx.lex(expanded, depth + 1, tokens, macro);
                     continue;
                 }
             }
@@ -1093,6 +1195,10 @@ const Context = struct {
                     break;
                 }
             }
+            // The keyword has already been traced when cstr continues
+            // a directive after an include returns to the parent.
+            if (!source.resumed_directive) try ctx.lexTrace(tokens, ".\tlex token = |{s}|", .{token});
+            source.resumed_directive = false;
             if (source.fragment) |tail| {
                 if (directiveEnd(token, s) == null) {
                     tail.* = if (prefix.len == 0) start else try std.mem.concat(ctx.a, u8, &.{ prefix, start });
@@ -1116,6 +1222,7 @@ const Context = struct {
                 const arg = s[0..n];
                 s = s[n..];
                 if (eq(token, "space")) {
+                    try ctx.lexTrace(tokens, ".\tsetting spaceval to {s}", .{arg});
                     ctx.space = arg;
                 } else if (eq(token, "gfont")) {
                     try tokens.append(ctx.a, .{ .font = arg });
@@ -1146,6 +1253,7 @@ const Context = struct {
                     }
                 } else if (!eq(token, "ndefine")) {
                     const numeric = eq(key, "Subbase") or eq(key, "Supshift");
+                    if (numeric) try ctx.lexTrace(tokens, ".\ttune {s} {s}", .{ key, body }) else try ctx.lexTrace(tokens, ".\tname {s} defined as {s}", .{ key, body });
                     if (!numeric) try ctx.defs.put(ctx.a, key, body);
                     if (numeric or ctx.glyph_defs.contains(key)) {
                         try tokens.append(ctx.a, .{ .tune = .{ .name = key, .value = body } });
@@ -1153,6 +1261,7 @@ const Context = struct {
                 }
                 s = s[stop + 2 ..];
             } else if (ctx.defs.get(token)) |definition| {
+                try ctx.lexTrace(tokens, ".\tfound {s}|={s}|", .{ token, definition });
                 // getstr has already read the delimiter before pushing
                 // a macro expansion back onto the input stack.
                 ctx.history.consume(&pending, s);
@@ -1161,6 +1270,7 @@ const Context = struct {
                 try ctx.lex(definition, depth + 1, tokens, source.expansion(if (starts(s, "\n")) "\n" else ""));
                 ctx.history.add(" ");
             } else if (eq(token, ctx.device)) {
+                try ctx.lexTrace(tokens, ".\tfound {s}|=\"{s}\"|", .{ token, token });
                 try tokens.append(ctx.a, .{ .word = try std.mem.concat(ctx.a, u8, &.{ "\"", ctx.device }) });
             } else try tokens.append(ctx.a, .{ .word = token });
         }
@@ -1190,6 +1300,7 @@ const Context = struct {
         @memset(parser.used[0 .. id + 1], true);
         const b = try parser.sequence(id, 0, "");
         if (parser.tokens.len > 0) return error.UnbalancedBraces;
+        try ctx.trace("answer <- S{d}, h={f},b={f}", .{ b.id, debugNumber(b.height), debugNumber(b.base) });
         const up = b.height - b.base - 1.2;
         const down = b.base - 0.2;
         const w = ctx.out;
@@ -1344,6 +1455,11 @@ pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, progra
         switch (arg[1]) {
             'e' => ctx.suppress = true,
             'd' => {
+                if (arg.len == 2) {
+                    ctx.debug = true;
+                    try out.writeAll("...\teqn version Oct 24, 1991\n");
+                    continue;
+                }
                 if (arg.len != 4) return error.Usage;
                 ctx.delim = arg[2..4];
             },
