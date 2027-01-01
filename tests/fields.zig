@@ -1078,3 +1078,45 @@ test "lib9 runesprint caps the destination at 256 even on larger buffers" {
     try t.expectEqual(n, try p9.format.runesprint(&got, "%s", &.{.{ .str = &text }}));
     try t.expectEqualSlices(u32, expected[0 .. n + 1], got[0 .. n + 1]);
 }
+
+test "lib9 host errors, interrupted reads and explicit per-formatter overrides" {
+    const saved = std.c._errno().*;
+    defer std.c._errno().* = saved;
+    var reg = p9.format.Registry{};
+    var c: [256]u8 = undefined;
+    var z: [256]u8 = undefined;
+    const pattern = "error <%r> [%12.8r]";
+    for ([_]std.c.E{ .SUCCESS, .INTR, .NOENT, .PERM, .INVAL, .RANGE }) |code| {
+        std.c._errno().* = @backingInt(code);
+        const n: usize = @intCast(snprint(&c, c.len, pattern));
+        std.c._errno().* = @backingInt(code);
+        const m = try p9.format.snprint(&z, pattern, &.{});
+        try t.expectEqualStrings(c[0..n], z[0..m]);
+        std.c._errno().* = @backingInt(code);
+        rerrstr(&c, c.len);
+        std.c._errno().* = @backingInt(code);
+        try t.expectEqualStrings(std.mem.sliceTo(&c, 0), z[0..reg.rerrstr(&z)]);
+    }
+    try reg.werrstr("saved", &.{});
+    std.c._errno().* = @backingInt(std.c.E.NOENT);
+    try t.expectEqualStrings("saved", z[0..try reg.printBounded(&z, "%r", &.{})]);
+    reg.systemError(null);
+    std.c._errno().* = 0;
+    try t.expectEqualStrings(p9.format.zeroError(), z[0..try reg.printBounded(&z, "%r", &.{})]);
+}
+
+test "lib9 bounded printers retain the prefix of incomplete formats" {
+    for ([_][:0]const u8{ "λ%", "%", "abc%l", "123%04.", "🐈%%xyz%+" }) |pattern| {
+        var c: [64]u8 = undefined;
+        var z: [64]u8 = undefined;
+        const n: usize = @intCast(snprint(&c, c.len, pattern));
+        try t.expectEqual(n, try p9.format.snprint(&z, pattern, &.{}));
+        try t.expectEqualSlices(u8, c[0 .. n + 1], z[0 .. n + 1]);
+        var cr: [64]u32 = undefined;
+        var zr: [64]u32 = undefined;
+        const nr: usize = @intCast(runesnprint(&cr, cr.len, pattern));
+        try t.expectEqual(nr, try p9.format.runesnprint(&zr, pattern, &.{}));
+        try t.expectEqualSlices(u32, cr[0 .. nr + 1], zr[0 .. nr + 1]);
+        try t.expectError(error.InvalidFormat, p9.format.smprint(t.allocator, pattern, &.{}));
+    }
+}

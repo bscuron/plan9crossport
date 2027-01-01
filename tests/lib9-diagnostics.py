@@ -8,6 +8,7 @@ import tempfile
 reference = r"""
 #include <u.h>
 #include <libc.h>
+#include <errno.h>
 static void flushed(void){ write(1, "exit", 4); }
 void main(int argc, char **argv){
     atexit(flushed);
@@ -19,7 +20,8 @@ void main(int argc, char **argv){
     werrstr("bad input");
     syslog(0, "one", "read: %r");
     syslog(0, "two", "%s", argv[2]);
-    syslog(0, "one", "last %d", 7);
+    errno = EINTR;
+    syslog(0, "one", "last %d %r", 7);
     exits(nil);
 }
 """
@@ -40,7 +42,9 @@ pub fn main(init: std.process.Init) !void {
     try reg.werrstr("bad input", &.{});
     logs.syslog(init.io, &reg, false, "one", "read: %r", &.{});
     logs.syslog(init.io, &reg, false, "two", "%s", &.{.{.str=args[2]}});
-    logs.syslog(init.io, &reg, false, "one", "last %d", &.{.{.int=7}});
+    reg.systemError(null);
+    std.c._errno().* = @backingInt(std.c.E.INTR);
+    logs.syslog(init.io, &reg, false, "one", "last %d %r", &.{.{.int=7}});
     logs.deinit(init.io);
     plan9.termination.exits(null);
 }
@@ -70,7 +74,7 @@ with tempfile.TemporaryDirectory() as name:
             contents = [re.sub(rb"fixture [A-Z][a-z]{2} [ 0-9][0-9] \d\d:\d\d:\d\d ",
                                b"fixture ", path.read_bytes()) for path in logs]
             if mode == "log":
-                assert contents[0] == b"old\nfixture read: bad input\nfixture last 7\n", contents[0]
+                assert contents[0] == b"old\nfixture read: bad input\nfixture last 7 interrupted\n", contents[0]
             results.append((p.stderr, contents))
         assert results[0] == results[1], mode
     print("lib9 fatal status, handlers, prefixes, logging and UTF-8 bounds passed")
