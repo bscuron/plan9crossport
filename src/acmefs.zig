@@ -6156,9 +6156,7 @@ const View = struct {
                 return;
             }
             if (w != null and (k == 0xf100 + 'z' or k == 0xf100 + 'Z')) {
-                try w.?.history(v.host, k == 0xf100 + 'Z');
-                v.cursor = w.?.tag_dot.end;
-                return;
+                return v.undoKey(w.?, k == 0xf100 + 'Z');
             }
             if (v.literal_key) {
                 if (!v.snarfTyping(' ', text, selection)) return;
@@ -6780,6 +6778,18 @@ const View = struct {
     fn typingText(v: *View, w: ?*Window) Str {
         return if (v.header) |i| v.host.headers[i].contents(i) else if (v.tagging) w.?.tag.items else w.?.doc.body.items;
     }
+    fn undoKey(v: *View, w: *Window, redo: bool) !void {
+        // exec.c undo stops before winundo when there is no sequence.
+        // Otherwise winundo shows the body selection and refreshes the
+        // menu even when the command key was typed in the file tag.
+        if (redo) {
+            if (w.doc.revision == w.doc.changes.items.len) return;
+        } else if (w.doc.revision == 0 and w.doc.pending_mark == .none) return;
+        try w.history(v.host, redo);
+        try v.reveal(w);
+        try w.syncMenu(v.host);
+        if (v.tagging) v.cursor = w.tag_dot.end;
+    }
     fn bodyKey(v: *View, w: *Window, k: u32, extend: bool) !void {
         const text = w.doc.body.items;
         var where = w.dot;
@@ -6802,7 +6812,7 @@ const View = struct {
             3, 0xf100 + 'c' => return v.bodyClipboard(w, .snarf, false),
             24, 0xf100 + 'x' => return v.bodyClipboard(w, .cut, false),
             22, 0xf100 + 'v' => return v.bodyClipboard(w, .paste, false),
-            25, 26, 0xf100 + 'z', 0xf100 + 'Z' => try w.history(v.host, k == 25 or k == 0xf100 + 'Z'),
+            25, 26, 0xf100 + 'z', 0xf100 + 'Z' => return v.undoKey(w, k == 25 or k == 0xf100 + 'Z'),
             18 => return v.requestEntry(.run, ""),
             7 => return v.requestEntry(.edit, ""),
             6, 0xf014 => {
@@ -12592,6 +12602,48 @@ test "Acme row and column tags start at the end and scroll within one line" {
         try t.expectEqual(0, header.origin);
     }
     try t.expect(!w.doc.dirty);
+}
+
+test "Acme tag Undo and Redo show the body edit and refresh the menu without losing tag focus" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 480, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const w = try v.newWindow();
+    h.editor = &v;
+    try w.rename(a, "one");
+    for (0..100) |_| try w.doc.body.appendSlice(a, "line\n");
+    const end = w.doc.body.items.len;
+    try w.replace(&h, .{ .start = end, .end = end }, "λ");
+    try v.paint();
+    try t.expectEqualStrings("one Del Snarf Undo Put | Look ", w.tag.items);
+    w.origin = 0;
+    v.tagging = true;
+    v.cursor = w.tag.items.len;
+    w.tag_dot = .{ .start = v.cursor, .end = v.cursor };
+    try v.typeKey(0xf100 + 'z');
+    try v.paint();
+    try t.expect(v.tagging and w.origin > 0 and w.frame_end >= end);
+    try t.expectEqualStrings("one Del Snarf Redo | Look ", w.tag.items);
+    try t.expectEqual(w.tag.items.len, v.cursor);
+    w.origin = 0;
+    try v.typeKey(0xf100 + 'Z');
+    try v.paint();
+    try t.expect(v.tagging and w.origin > 0 and w.frame_end >= w.dot.end);
+    try t.expectEqualStrings("λ", w.doc.body.items[w.dot.start..w.dot.end]);
+    try t.expectEqualStrings("one Del Snarf Undo Put | Look ", w.tag.items);
+    try t.expectEqual(w.tag.items.len, v.cursor);
+
+    // A second Redo has no sequence and must not scroll to dot.
+    w.origin = 0;
+    v.tagging = false;
+    try v.typeKey(0xf100 + 'Z');
+    try t.expectEqual(0, w.origin);
 }
 
 test "Acme tag End follows keyboard paste, cut and Escape without moving dot" {
