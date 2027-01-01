@@ -2908,6 +2908,7 @@ const View = struct {
     selection_scroll: ?struct { id: u32, generation: u64, lines: i32, due: i64 } = null,
     anchor: ?usize = null,
     sweep: ?Sweep = null,
+    sweep_press: ?XWindow.Mouse = null,
     header_sweep: ?struct { index: usize, id: u32, anchor: usize, point: usize, lookup: bool, stamp: u64, argument: ?Argument = null } = null,
     selection_owner: ?u32 = null,
     selection_tag: bool = false,
@@ -3512,7 +3513,7 @@ const View = struct {
         }
         var overlay: ?@import("frame.zig").Sweep = null;
         if (v.header_sweep) |sweep| {
-            if (sweep.index == index and sweep.stamp == std.hash.Wyhash.hash(0, text)) {
+            if (v.sweep_press != null and sweep.index == index and sweep.stamp == std.hash.Wyhash.hash(0, text)) {
                 const lo = @min(sweep.anchor, sweep.point) -| tagstate.origin;
                 const hi = @max(sweep.anchor, sweep.point) -| tagstate.origin;
                 overlay = .{ .start = runes(visible_text[0..lo]), .end = runes(visible_text[0..hi]), .color = if (sweep.lookup) 0x006600ff else 0xaa0000ff };
@@ -3660,7 +3661,7 @@ const View = struct {
         const start = runes(commands[0..@min(commands.len, q0)]);
         const end = runes(commands[0..@min(commands.len, q1)]);
         f.select(start, end);
-        const sweeping = if (v.sweep) |s| s.highlight(w, true) else null;
+        const sweeping = if (v.sweep_press != null and v.sweep != null) v.sweep.?.highlight(w, true) else null;
         try f.redraw(v.target, .{ .back = 0xeaffffff, .high = 0x9eeeeeFF, .tick_margin = true, .tick_scale = v.tick_scale, .sweep = sweeping }, sweeping == null and start <= f.count());
     }
     fn sortColumn(v: *View) !void {
@@ -4080,7 +4081,7 @@ const View = struct {
                 defer f.deinit();
                 const end = advance(w.doc.body.items, w.origin, f.count());
                 w.frame_end = end;
-                const sweeping = if (v.sweep) |sweep| sweep.highlight(w, false) else null;
+                const sweeping = if (v.sweep_press != null and v.sweep != null) v.sweep.?.highlight(w, false) else null;
                 try f.redraw(v.target, .{ .back = 0xffffeaff, .high = 0xeeee9eff, .tick_margin = true, .tick_scale = v.tick_scale, .sweep = sweeping }, sweeping == null and w.dot.start >= w.origin and w.dot.start <= end);
                 const top: usize = @intCast(r.min.y);
                 const scale: usize = @intCast(draw.Dy(r));
@@ -5231,6 +5232,13 @@ const View = struct {
         const y = std.math.clamp(m.y, rect.min.y + 1, rect.max.y - 1);
         if (m.x != center or m.y != y) v.warp = draw.Pt(center, y);
     }
+    fn selectionPoint(f: *const Frame, point: draw.Point) usize {
+        // _frgrid truncates toward zero. Within one row above the top
+        // the x coordinate still picks a character on the first line.
+        var pt = point;
+        if (pt.y < f.r.min.y and pt.y > f.r.min.y - f.font.height) pt.y = f.r.min.y;
+        return f.charOfPoint(pt);
+    }
     // libframe scrolls immediately when a selection crosses the edge
     // and calls framescroll(0) to pace each subsequent step at 100 ms.
     fn selectionEdge(v: *View, w: *Window, f: *const Frame, m: XWindow.Mouse) void {
@@ -5257,15 +5265,16 @@ const View = struct {
         if (v.focus != held.id or w.doc.generation != held.generation or v.buttons != 1 or v.chord) return false;
         const down = held.lines > 0;
         const text = w.doc.body.items;
-        if (down and w.dot.end == text.len) return false;
+        // A selection anchored at EOF still ends there after scrolling
+        // upward. Check the moving endpoint before stopping on reversal.
+        const endpoint = if (anchor == w.dot.end) w.dot.start else w.dot.end;
+        if (down and endpoint == text.len) return false;
         const before = w.origin;
-        try v.scroll(w, down, @abs(held.lines));
+        if (down) try v.scroll(w, true, @abs(held.lines)) else w.origin = backLines(text, w.origin, @abs(held.lines));
         if (w.origin == before) return false;
-        const pos = if (down) blk: {
-            var f = try v.bodyFrame(w, v.bodyArea(@min(w.column, v.visible() - 1), w));
-            defer f.deinit();
-            break :blk advance(text, w.origin, f.count());
-        } else w.origin;
+        var f = try v.bodyFrame(w, v.bodyArea(@min(w.column, v.visible() - 1), w));
+        defer f.deinit();
+        const pos = advance(text, w.origin, selectionPoint(&f, v.pointer orelse return false));
         w.dot = .{ .start = @min(anchor, pos), .end = @max(anchor, pos) };
         held.due = now + 100;
         v.selection_scroll = held;
@@ -6151,17 +6160,33 @@ const View = struct {
         }
         return v.selectedCommand(owner, needle);
     }
+    // Acme xselect fixes the endpoint on the first button change.
+    // textselect23 then drains the remaining buttons before dispatch.
+    fn finishSweep(v: *View, sweep: anytype, w: ?*Window, m: XWindow.Mouse) bool {
+        const press = v.sweep_press orelse return true;
+        if (m.buttons == press.buttons) return true;
+        v.sweep_press = null;
+        if (sweep.lookup) {
+            if (m.buttons != 0) return false;
+        } else if (m.buttons & 4 != 0) return false;
+        // Even a character boundary crossing is a click under these
+        // thresholds. Use the release point only for this test.
+        if (m.time -% press.time < 2 and @abs(m.x -| press.x) < 4 and @abs(m.y -| press.y) < 4)
+            sweep.point = sweep.anchor;
+        if (m.buttons & 1 != 0) sweep.argument = Argument.capture(v, w);
+        return true;
+    }
     fn headerSweepMouse(v: *View, m: XWindow.Mouse) !void {
-        const s = v.header_sweep.?;
-        const w = v.host.get(s.id);
-        const state = &v.host.headers[s.index];
-        const text = state.contents(s.index);
-        const allowed: u32 = if (s.lookup) 4 else 3;
-        if ((s.id != 0 and w == null) or s.index > v.ncol or m.buttons & ~allowed != 0 or s.stamp != std.hash.Wyhash.hash(0, text)) {
+        const pending = &v.header_sweep.?;
+        const w = v.host.get(pending.id);
+        const state = &v.host.headers[pending.index];
+        const text = state.contents(pending.index);
+        if ((pending.id != 0 and w == null) or pending.index > v.ncol or pending.stamp != std.hash.Wyhash.hash(0, text) or !v.finishSweep(pending, w, m)) {
             v.header_sweep = null;
             v.chord = m.buttons != 0;
             return;
         }
+        const s = pending.*;
         if (m.buttons == 0) {
             v.header_sweep = null;
             if (s.lookup) {
@@ -6198,29 +6223,25 @@ const View = struct {
             if (needle.len == 0) return;
             return v.headerCommand(s.index, needle, s.argument);
         }
-        if (s.argument != null) return;
-        if (m.buttons & 1 != 0) {
-            v.header_sweep.?.argument = Argument.capture(v, w);
-            return;
-        }
+        if (v.sweep_press == null) return;
         const band: Band = if (s.index == 0) .row else .column;
         const i = if (s.index == 0) 0 else @min(s.index - 1, v.visible() - 1);
         const rect = v.area(i, band, w);
         return v.tag(i, band, w, draw.Pt(std.math.clamp(m.x, rect.min.x + v.text_gutter, rect.max.x - 1), std.math.clamp(m.y, rect.min.y, rect.max.y - 1)));
     }
     fn sweepMouse(v: *View, m: XWindow.Mouse) !void {
-        const s = v.sweep.?;
-        const w = v.host.get(s.id) orelse {
+        const pending = &v.sweep.?;
+        const w = v.host.get(pending.id) orelse {
             v.sweep = null;
             v.chord = m.buttons != 0;
             return;
         };
-        const cancel: u32 = if (s.lookup) 3 else 4;
-        if (m.buttons & cancel != 0 or v.focus != s.id or Sweep.version(w, s.in_tag) != s.stamp) {
+        if (v.focus != pending.id or Sweep.version(w, pending.in_tag) != pending.stamp or !v.finishSweep(pending, w, m)) {
             v.sweep = null;
             v.chord = m.buttons != 0;
             return;
         }
+        const s = pending.*;
         if (m.buttons == 0) {
             v.sweep = null;
             v.actionWithArg(w, s.op(), s.range(), false, s.argument) catch |err| {
@@ -6228,11 +6249,7 @@ const View = struct {
             };
             return;
         }
-        if (s.argument != null) return;
-        if (m.buttons & 1 != 0) {
-            v.sweep.?.argument = Argument.capture(v, w);
-            return;
-        }
+        if (v.sweep_press == null) return;
         const i = @min(v.selected, v.visible() - 1);
         if (s.in_tag) {
             const rect = v.area(i, .file, w);
@@ -6241,7 +6258,7 @@ const View = struct {
         }
         var f = try v.bodyFrame(w, v.bodyArea(i, w));
         defer f.deinit();
-        v.sweep.?.point = advance(w.doc.body.items, w.origin, f.charOfPoint(draw.Pt(m.x, m.y)));
+        v.sweep.?.point = advance(w.doc.body.items, w.origin, selectionPoint(&f, draw.Pt(m.x, m.y)));
     }
     fn mouseChord(v: *View, buttons: u32) !void {
         // textselect gives button 2 priority when both are down.
@@ -6428,6 +6445,7 @@ const View = struct {
         if (m.buttons == 0) v.chord = false;
         if (v.chord) return;
         if (pressed & ~@as(u32, 1) != 0) v.last_click = null;
+        if (pressed & 6 != 0) v.sweep_press = m;
         if (m.y < v.headerHeight(0) and v.anchor == null) {
             if (pressed & 7 != 0) try v.tag(0, .row, v.activeWindow(), draw.Pt(m.x, m.y));
             return;
@@ -6479,7 +6497,7 @@ const View = struct {
         if (m.buttons & 1 != 0 or pressed & 6 != 0) {
             var f = try v.bodyFrame(w, v.bodyArea(@min(v.selected, v.visible() - 1), w));
             defer f.deinit();
-            const pos = advance(text, w.origin, f.charOfPoint(draw.Pt(m.x, m.y)));
+            const pos = advance(text, w.origin, selectionPoint(&f, draw.Pt(m.x, m.y)));
             if (pressed & 6 != 0) {
                 v.warning = "";
                 v.sweep = Sweep.start(w, false, pos, pressed, m.shift);
@@ -8500,6 +8518,78 @@ test "Acme event text is included up to 256 runes" {
     try t.expect(try Event.read(&input) == null);
 }
 
+test "Acme short sweeps crossing a character boundary collapse only below the click threshold" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    try w.write(&h, .body, "word");
+    w.readers = 1;
+    const y = v.bodyArea(0, w).min.y + 2;
+    const x = View.gutter + try font.stringWidth("w");
+    for ([_]u32{ 2, 4 }) |button| {
+        for ([_]u32{ 1, 2, 1 }, [_]i32{ 1, 1, 4 }) |dt, dx| {
+            w.events.clearRetainingCapacity();
+            try v.mouse(.{ .buttons = button, .x = x - 1, .y = y, .time = 100 });
+            try v.mouse(.{ .buttons = button, .x = x, .y = y, .time = 101 });
+            try v.mouse(.{ .buttons = 0, .x = x - 1 + dx, .y = y, .time = 100 + dt });
+            var input = Io.Reader.fixed(w.events.items);
+            const event = (try @import("acme.zig").Event.read(&input)).?;
+            try t.expectEqualStrings(if (dt < 2 and dx < 4) "word" else "w", event.target().text.bytes());
+        }
+    }
+}
+
+test "Acme upward drag follows the pointer column within one row above the frame" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.entry.deinit(a);
+    const w = try v.newWindow();
+    const line = "abλd\n";
+    for (0..100) |_| try w.doc.body.appendSlice(a, line);
+    w.origin = 5 * line.len;
+    const rect = v.bodyArea(0, w);
+    const x = rect.min.x + try font.stringWidth("ab") + 1;
+    try v.mouse(.{ .buttons = 1, .x = x, .y = rect.min.y + 2, .time = 1 });
+    const anchor = w.dot.start;
+    try v.mouse(.{ .buttons = 1, .x = x, .y = rect.min.y - 1, .time = 2 });
+    try t.expect(try v.repeatScroll(100));
+    try t.expectEqual(4 * line.len, w.origin);
+    try t.expectEqual(Range{ .start = w.origin + 2, .end = anchor }, w.dot);
+    try v.mouse(.{ .buttons = 1, .x = x, .y = rect.min.y - font.height, .time = 3 });
+    try t.expect(try v.repeatScroll(200));
+    try t.expectEqual(2 * line.len, w.origin);
+    try t.expectEqual(Range{ .start = w.origin, .end = anchor }, w.dot);
+    try v.mouse(.{ .buttons = 0, .x = x, .y = rect.min.y, .time = 4 });
+    try t.expect(v.selection_scroll == null);
+
+    // The anchor remains at EOF even after the final line scrolls off
+    // the bottom. Reversing direction must follow the moving endpoint.
+    w.origin = w.doc.body.items.len - line.len;
+    try v.mouse(.{ .buttons = 1, .x = x, .y = rect.min.y + font.height + 2, .time = 1000 });
+    try t.expectEqual(w.doc.body.items.len, w.dot.end);
+    try v.mouse(.{ .buttons = 1, .x = x, .y = 0, .time = 1001 });
+    for (0..10) |i| try t.expect(try v.repeatScroll(1000 + @as(i64, @intCast(i)) * 100));
+    const before = w.origin;
+    try v.mouse(.{ .buttons = 1, .x = x, .y = 305, .time = 2000 });
+    try t.expect(try v.repeatScroll(2000));
+    try t.expect(w.origin > before);
+    try t.expectEqual(w.doc.body.items.len, w.dot.end);
+    try v.mouse(.{ .buttons = 0, .x = x, .y = 305, .time = 2001 });
+}
+
 test "middle button sweeps command text and cancels on a right chord or a concurrent edit" {
     const t = std.testing;
     const a = t.allocator;
@@ -8571,6 +8661,9 @@ test "middle-left Acme chord supplies a selection from another file and its rune
         dst.readers = if (index == 0) 0 else 1;
         try v.mouse(.{ .buttons = 2, .x = x, .y = y, .time = 1 });
         try v.mouse(.{ .buttons = 3, .x = x, .y = y, .time = 2 });
+        // textselect23 records the first button change, then drains
+        // the remaining buttons without turning 2-1 into cancellation.
+        if (index == 1) try v.mouse(.{ .buttons = 7, .x = x, .y = y, .time = 3 });
         if (index == 2) try src.write(&h, .body, "!");
         try v.mouse(.{ .buttons = 1, .x = x, .y = y, .time = 3 });
         try t.expectEqual(0, dst.events.items.len);
@@ -9599,8 +9692,18 @@ test "Acme ownerless row commands highlight on sweep, cancel on B3, and fire onl
         try v.paint();
         try t.expectEqual(0xaa0000, v.target.pixel(draw.Pt(18, 0)));
         try t.expectEqualStrings("", v.warning);
-        if (cancel) try v.mouse(.{ .buttons = 6, .x = 180, .y = 2, .time = 3 });
-        try v.mouse(.{ .buttons = 0, .x = 180, .y = 2, .time = 4 });
+        if (cancel) {
+            try v.mouse(.{ .buttons = 6, .x = 180, .y = 2, .time = 3 });
+        } else {
+            // A 2-1 chord ends the sweep even when there is no argument.
+            try v.mouse(.{ .buttons = 3, .x = 180, .y = 2, .time = 3 });
+            try v.paint();
+            try t.expect(v.target.pixel(draw.Pt(18, 0)) != 0xaa0000);
+            try v.mouse(.{ .buttons = 2, .x = 17, .y = 2, .time = 4 });
+            try t.expectEqual("echo row".len, v.header_sweep.?.point);
+            try v.mouse(.{ .buttons = 6, .x = 17, .y = 2, .time = 5 });
+        }
+        try v.mouse(.{ .buttons = 0, .x = 180, .y = 2, .time = 6 });
         try t.expectEqualStrings(if (cancel) "" else "NoCommandEnvironment", v.warning);
         try t.expectEqual(0, h.windows.items.len);
     }
