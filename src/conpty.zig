@@ -305,3 +305,50 @@ test "login flags apply to the configured shell only" {
     defer a.free(explicit);
     try std.testing.expect(!std.mem.endsWith(u16, explicit, std.unicode.utf8ToUtf16LeStringLiteral(" -i -l")));
 }
+
+// libthread transfers descriptors with dup2. Reopening a Windows handle
+// would reset its file position and separate stdout from redirected stderr.
+pub fn spawnRedirected(a: Alloc, argv: []const Str, files: [3]?Io.File, cwd: ?Str) !std.process.Child {
+    const native = struct {
+        extern "kernel32" fn GetCurrentProcess() callconv(.winapi) Handle;
+        extern "kernel32" fn DuplicateHandle(Handle, Handle, Handle, *Handle, u32, i32, u32) callconv(.winapi) i32;
+    };
+    var bytes = Io.Writer.Allocating.init(a);
+    defer bytes.deinit();
+    for (argv, 0..) |arg, i| {
+        if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidArgument;
+        if (i != 0) try bytes.writer.writeByte(' ');
+        try argument(&bytes.writer, arg);
+    }
+    const line = try std.unicode.wtf8ToWtf16LeAllocZ(a, bytes.written());
+    defer a.free(line);
+    const path = if (cwd) |dir| try std.unicode.wtf8ToWtf16LeAllocZ(a, dir) else null;
+    defer if (path) |dir| a.free(dir);
+    var n: usize = 0;
+    _ = api.InitializeProcThreadAttributeList(null, 1, 0, &n);
+    if (n == 0) return error.AttributeList;
+    const attributes = try a.alignedAlloc(u8, .of(usize), n);
+    defer a.free(attributes);
+    if (api.InitializeProcThreadAttributeList(attributes.ptr, 1, 0, &n) == 0) return error.AttributeList;
+    defer api.DeleteProcThreadAttributeList(attributes.ptr);
+    var startup = Startup{ .base = std.mem.zeroes(win.STARTUPINFOW), .attributes = attributes.ptr };
+    startup.base.cb = @sizeOf(Startup);
+    startup.base.dwFlags = win.STARTF_USESTDHANDLES;
+    const current = native.GetCurrentProcess();
+    var handles: [3]Handle = undefined;
+    var count: usize = 0;
+    defer for (handles[0..count]) |h| win.CloseHandle(h);
+    const slots = .{ &startup.base.hStdInput, &startup.base.hStdOutput, &startup.base.hStdError };
+    const inherited = [_]Io.File{ .stdin(), .stdout(), .stderr() };
+    inline for (slots, 0..) |slot, i| {
+        const source = (files[i] orelse inherited[i]).handle;
+        if (native.DuplicateHandle(current, source, current, &handles[count], 0, 1, 2) != 0) {
+            slot.* = handles[count];
+            count += 1;
+        } else if (files[i] != null) return error.InvalidHandle;
+    }
+    if (api.UpdateProcThreadAttribute(attributes.ptr, 0, 0x00020002, &handles, count * @sizeOf(Handle), null, null) == 0) return error.AttachPipes;
+    var process: win.PROCESS.INFORMATION = undefined;
+    if (!win.kernel32.CreateProcessW(null, line.ptr, null, null, .TRUE, .{ .extended_startupinfo_present = true }, null, if (path) |dir| dir.ptr else null, &startup.base, &process).toBool()) return error.CreateProcess;
+    return .{ .id = process.hProcess, .thread_handle = process.hThread, .stdin = null, .stdout = null, .stderr = null, .request_resource_usage_statistics = false };
+}

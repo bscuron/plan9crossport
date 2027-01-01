@@ -3,7 +3,7 @@ const Io = std.Io;
 const Args = []const [:0]const u8;
 
 // Plan 9 wait messages carry text for signals and decimal exit codes.
-fn signalName(signal: std.posix.SIG) ?[]const u8 {
+pub fn signalName(signal: std.posix.SIG) ?[]const u8 {
     const known = .{
         .{ "HUP", "hangup" },
         .{ "INT", "interrupt" },
@@ -59,8 +59,8 @@ fn report(w: *Io.Writer, times: [3]u64, args: Args, term: std.process.Child.Term
     try w.writeByte('\n');
 }
 
-fn millis(t: anytype) u64 {
-    return @intCast(@as(i64, t.sec) * 1000 + @divTrunc(t.usec, 1000));
+fn millis(t: anytype, round: bool) u64 {
+    return @intCast(@as(i64, t.sec) * 1000 + @divTrunc(@as(i64, t.usec) + @as(i64, if (round) 500 else 0), 1000));
 }
 
 const windows = @import("builtin").os.tag == .windows;
@@ -96,6 +96,40 @@ fn launch(io: Io, alloc: std.mem.Allocator, argv: []const []const u8) !std.proce
     };
 }
 
+/// lib9 await rounds CPU times to milliseconds. The time command truncates.
+pub fn waitUsage(io: Io, child: *std.process.Child, times: *[2]u64, round: bool) !std.process.Child.Term {
+    // Child.wait closes the Windows process handle. Keep a private
+    // reference so CPU counters include the process's final timeslice.
+    var process: win.HANDLE = undefined;
+    const retained = if (windows) blk: {
+        const current = GetCurrentProcess();
+        break :blk DuplicateHandle(current, child.id.?, current, &process, 0, 0, 2) != 0;
+    } else false;
+    defer if (retained) {
+        _ = CloseHandle(process);
+    };
+    const term = try child.wait(io);
+    times.* = .{ 0, 0 };
+    switch (@import("builtin").os.tag) {
+        .linux, .openbsd, .freebsd, .netbsd, .dragonfly, .macos, .illumos => if (child.resource_usage_statistics.rusage) |ru| {
+            times[0] = millis(ru.utime, round);
+            times[1] = millis(ru.stime, round);
+        },
+        .windows => if (retained) {
+            var created: win.FILETIME = undefined;
+            var exited: win.FILETIME = undefined;
+            var kernel: win.FILETIME = undefined;
+            var user: win.FILETIME = undefined;
+            if (GetProcessTimes(process, &created, &exited, &kernel, &user) != 0) {
+                times[0] = cpuMillis(user);
+                times[1] = cpuMillis(kernel);
+            }
+        },
+        else => {},
+    }
+    return term;
+}
+
 pub fn run(io: Io, alloc: std.mem.Allocator, args: Args) !u8 {
     if (args.len == 0) {
         std.debug.print("usage: time command\n", .{});
@@ -115,16 +149,6 @@ pub fn run(io: Io, alloc: std.mem.Allocator, args: Args) !u8 {
         return 1;
     };
     defer child.kill(io);
-    // Child.wait closes the Windows process handle. Keep a private
-    // reference so CPU counters include the process's final timeslice.
-    var process: win.HANDLE = undefined;
-    const retained = if (windows) blk: {
-        const current = GetCurrentProcess();
-        break :blk DuplicateHandle(current, child.id.?, current, &process, 0, 0, 2) != 0;
-    } else false;
-    defer if (retained) {
-        _ = CloseHandle(process);
-    };
     // Install this only after spawn. Ctrl-C should still interrupt the
     // timed command, while the parent waits and reports its status.
     const posix_signals = !windows and std.posix.Sigaction != void;
@@ -139,26 +163,10 @@ pub fn run(io: Io, alloc: std.mem.Allocator, args: Args) !u8 {
     defer if (handling) {
         _ = SetConsoleCtrlHandler(consumeInterrupt, 0);
     };
-    const term = try child.wait(io);
+    var times: [3]u64 = @splat(0);
+    const term = try waitUsage(io, &child, times[0..2], false);
     const elapsed = start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds();
-    var times = [_]u64{ 0, 0, @intCast(@max(0, elapsed)) };
-    switch (@import("builtin").os.tag) {
-        .linux, .openbsd, .freebsd, .netbsd, .dragonfly, .macos, .illumos => if (child.resource_usage_statistics.rusage) |ru| {
-            times[0] = millis(ru.utime);
-            times[1] = millis(ru.stime);
-        },
-        .windows => if (retained) {
-            var created: win.FILETIME = undefined;
-            var exited: win.FILETIME = undefined;
-            var kernel: win.FILETIME = undefined;
-            var user: win.FILETIME = undefined;
-            if (GetProcessTimes(process, &created, &exited, &kernel, &user) != 0) {
-                times[0] = cpuMillis(user);
-                times[1] = cpuMillis(kernel);
-            }
-        },
-        else => {},
-    }
+    times[2] = @intCast(@max(0, elapsed));
     try report(&stderr.interface, times, args, term);
     try stderr.interface.flush();
     return @intFromBool(!term.success());
