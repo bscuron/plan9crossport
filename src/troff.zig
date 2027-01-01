@@ -559,8 +559,18 @@ const Formatter = struct {
                     } else if (eq(key, "%") or eq(key, "nl")) try w.writeByte('0');
                 },
                 '*' => {
-                    const key = name(&s);
-                    if (f.strings.get(key)) |v| try w.writeAll(try f.expandLine(v, depth + 1, copy, html_text));
+                    const key = if (f.html != null) @import("htmlroff.zig").Renderer.takeName(&s) else name(&s);
+                    const definitions = if (f.html != null) &f.macros else &f.strings;
+                    if (definitions.get(key)) |v| {
+                        // Preserve request boundaries inside a macro inserted
+                        // with the string escape. process reads the new lines.
+                        if (f.html != null and std.mem.findScalar(u8, v, '\n') != null) {
+                            try w.writeAll(v);
+                            try w.writeAll(s);
+                            break;
+                        }
+                        try w.writeAll(try f.expandLine(v, depth + 1, copy, html_text));
+                    }
                 },
                 '$' => {
                     if (s.len == 0) break;
@@ -1090,8 +1100,10 @@ const Formatter = struct {
     }
     fn setString(f: *Formatter, key: Str, v: Str, append: bool) !void {
         const str = if (starts(v, "\"")) v[1..] else v;
-        const strval = if (append) try std.mem.concat(f.d.a, u8, &.{ f.strings.get(key) orelse "", str }) else str;
-        try f.strings.put(f.d.a, key, strval);
+        // htmlroff/t7.c defines strings and macros in the same table.
+        const definitions = if (f.html != null) &f.macros else &f.strings;
+        const strval = if (append) try std.mem.concat(f.d.a, u8, &.{ definitions.get(key) orelse "", str }) else str;
+        try definitions.put(f.d.a, key, strval);
     }
     fn condition(f: *Formatter, rest: *Str) bool {
         var key = takeWord(rest);
@@ -1190,7 +1202,10 @@ const Formatter = struct {
                 break :blk f.condition(&test_expr);
             };
             if (eq(cmd, "ie")) f.last_condition = yes;
-            if (yes and line_text.len > 0) try f.process(line_text, depth + 1);
+            if (yes and line_text.len > 0) {
+                const selected = if (f.html != null) try std.mem.concat(f.d.a, u8, &.{ line_text, "\n" }) else line_text;
+                try f.process(selected, depth + 1);
+            }
             return;
         }
         if (eq(cmd, "tm")) {
@@ -1323,9 +1338,13 @@ const Formatter = struct {
             return;
         }
         if (eq(cmd, "rm")) {
-            _ = f.macros.remove(arg);
-            _ = f.strings.remove(arg);
-            _ = f.saved.remove(arg);
+            var key = arg;
+            while (key.len != 0) : (key = takeWord(&line_text)) {
+                _ = f.macros.remove(key);
+                _ = f.strings.remove(key);
+                _ = f.saved.remove(key);
+                if (f.html == null) break;
+            }
             return;
         }
         if (eq(cmd, "rn")) {
@@ -1341,6 +1360,8 @@ const Formatter = struct {
             if (f.macros.get(arg)) |v| {
                 try f.macros.put(f.d.a, key, v);
                 _ = f.macros.remove(arg);
+            } else if (f.html != null) {
+                _ = f.macros.remove(key);
             }
             return;
         }
@@ -1499,17 +1520,29 @@ const Formatter = struct {
             if (f.stopped or (raw.len == 0 and lines.index == null)) break;
             if (f.fuel == 0) return error.ExpansionTooLarge;
             f.fuel -= 1;
+            if (f.html) |*html| {
+                // Text from an unterminated string has already started
+                // this line. Expand its suffix in the caller's frame.
+                if (html.continued) {
+                    try html.text(f, try f.expandLine(raw, 0, false, true), &lines, physical);
+                    continue;
+                }
+            }
             if (starts(raw, ".\\\"") or starts(raw, "\\\"")) continue;
             if (starts(raw, ".de ") or starts(raw, ".am ") or starts(raw, ".ig")) {
                 var rest = trim(raw[3..]);
                 const ignore = starts(raw, ".ig");
                 const key = if (ignore) "" else takeWord(&rest);
-                const stop = if (rest.len == 0 or starts(rest, "\\\"")) ".." else try std.mem.concat(f.d.a, u8, &.{ ".", takeWord(&rest) });
+                const stop = if (rest.len == 0 or starts(rest, "\\\"")) ".." else if (f.html != null) takeWord(&rest) else try std.mem.concat(f.d.a, u8, &.{ ".", takeWord(&rest) });
                 var body = Io.Writer.Allocating.init(f.d.a);
                 if (starts(raw, ".am")) try body.writer.writeAll(f.macros.get(key) orelse "");
                 while (lines.next()) |part| {
                     if (physical) source.?.line +|= 1;
                     if (eq(part, stop)) break;
+                    if (f.html != null and starts(part, stop)) {
+                        const tail = part[stop.len..];
+                        if (tail[0] == ' ' or tail[0] == '\t' or starts(tail, "\\}")) break;
+                    }
                     if (!ignore) try body.writer.print("{s}\n", .{try f.expand(part, 0, true)});
                 }
                 if (!ignore) {
@@ -1529,7 +1562,36 @@ const Formatter = struct {
             }
             const html_text = f.html != null and raw.len > 0 and raw[0] != '.' and raw[0] != 39;
             const expanded = try f.expandLine(raw, 0, starts(raw, ".ds ") or starts(raw, ".as "), html_text);
-            if (expanded.len > 0 and (expanded[0] == '.' or expanded[0] == '\'')) try f.request(expanded, depth) else if (f.html) |*html| try html.text(f, expanded, &lines, physical) else {
+            if (f.html != null and std.mem.findScalar(u8, expanded, '\n') != null) {
+                const inserted = if (lines.index == null) expanded else try std.mem.concat(f.d.a, u8, &.{ expanded, "\n" });
+                // A string expansion is still on its caller's source line.
+                if (physical) source.?.line -|= 1;
+                defer if (physical) {
+                    source.?.line +|= 1;
+                };
+                try f.process(inserted, depth + 1);
+            } else if (expanded.len > 0 and (expanded[0] == '.' or expanded[0] == '\'')) {
+                if (f.html != null) {
+                    var args = expanded[1..];
+                    const cmd = takeWord(&args);
+                    if (f.macros.get(cmd)) |body| {
+                        // .ds adds no newline. A trailing request reads its
+                        // arguments through the next input record.
+                        const tail = if (std.mem.findScalarLast(u8, body, '\n')) |i| body[i + 1 ..] else body;
+                        if (tail.len > 0 and (tail[0] == '.' or tail[0] == 39)) {
+                            const next = lines.next() orelse "";
+                            const end: Str = if (lines.index != null) "\n" else "";
+                            const joined = try std.mem.concat(f.d.a, u8, &.{ body, next, end });
+                            try f.invoke(joined, args, depth);
+                            if (physical) source.?.line +|= 1;
+                            continue;
+                        }
+                    }
+                }
+                try f.request(expanded, depth);
+            } else if (f.html) |*html| {
+                try html.text(f, expanded, &lines, physical);
+            } else {
                 try f.text(expanded);
                 if (f.input_left > 0) {
                     f.input_left -= 1;
@@ -1561,7 +1623,7 @@ const Formatter = struct {
         } else if (depth == 0 and f.manual) {
             if (f.html != null) {
                 const page = try @import("manmacros.zig").Page.parse(f.d.a, input, false);
-                try f.strings.put(f.d.a, "9", f.root);
+                try f.macros.put(f.d.a, "9", f.root);
                 try f.process(page.body, depth);
             } else try formatManual(f.io, f.d.a, f.root, input, f.d.out, f.d.mode, false);
         } else try f.process(input, depth);

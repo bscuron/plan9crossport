@@ -85,6 +85,7 @@ pub const Renderer = struct {
     prior_offset: i64 = 720,
     prior_length: i64 = 0,
     line_started: bool = false,
+    continued: bool = false,
     input_depth: u8 = 0,
     tags: std.ArrayList(Tag) = .empty,
     blocks: std.ArrayList(Tag) = .empty,
@@ -548,7 +549,8 @@ pub const Renderer = struct {
     }
 
     pub fn text(r: *Renderer, f: anytype, line: Str, lines: anytype, physical: bool) !void {
-        r.line_started = false;
+        r.line_started = r.continued;
+        r.continued = false;
         var s = line;
         while (s.len > 0) {
             if (s[0] == '\\' and s.len == 1 and lines.index != null) {
@@ -594,7 +596,10 @@ pub const Renderer = struct {
                         try r.style(f);
                         try r.out.writeByte(if (c == '@') '&' else c);
                     },
-                    'c' => return,
+                    'c' => {
+                        r.line_started = false;
+                        if (utf.decode(s)) |discard| s = s[discard.width..] else return;
+                    },
                     'u', 'd', 'r' => {
                         const delta = f.value(switch (c) {
                             'u' => "-0.5m",
@@ -663,6 +668,10 @@ pub const Renderer = struct {
             const c = utf.decode(s).?;
             s = s[c.width..];
             try r.literal(c.value, f.fill);
+        }
+        if (lines.index == null) {
+            r.continued = r.line_started;
+            return;
         }
         if (!r.line_started) {
             try r.space(f.spacing);
