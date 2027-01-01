@@ -87,3 +87,20 @@ with tempfile.TemporaryDirectory() as tmp:
         "0w dest", "0,2g/a/p", "1,3b-+1",
     ):
         check((command + "\n.=\n,p\nw dest\nQ\n").encode(), "src")
+
+    # Only global scripts and replacement text quote physical newlines.
+    # A global command supplies the final newline for append/change input.
+    more = b"\\\n"
+    for command in (
+        b"g/a/a" + more + b"HELLO", b"g/a/c" + more + b"foo" + more + b"bar",
+        b"v/b/i" + more + b"hi" + more + b"." + more + b"p",
+        b"g/a/s/a/X" + more + b"Y/", b"g/a/s/a/X" + more + b"Y",
+        b"g/a/s/a/X/" + more + b"p", b"g/a/s/a/X\\\\\np",
+        b"g/a/p" + more, b"g/a/p" + more + b"=", b"p" + more + b"=",
+        b"s/a/FOO\\\\\n=", b"s/a/FOO" + more + b"=", b"/a" + more + b"=",
+        b"g/a/a" + more + b"x" * 251, b"g/a/a" + more + b"x" * 252,
+    ):
+        check(b"a\na\nb\na\n.\n" + command + b"\n,n\nw dest\nQ\n")
+
+    for n in (1020, 1021, 1022, 1023):
+        check(b"a\na\n.\ns/a/" + b"x" * n + more + b"=/\n=\nQ\n")
