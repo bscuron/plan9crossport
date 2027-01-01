@@ -133,6 +133,8 @@ const Engine = struct {
     program: syntax.Program,
     streams: awkio.Streams,
     safe: bool = false,
+    embedded: ?Embedded = null,
+    last_line: usize = 1,
     arg_index: usize = 1,
     used_input: bool = false,
     input: ?Io.File.Reader = null,
@@ -211,13 +213,16 @@ const Engine = struct {
         return w.written();
     }
     fn runtimeError(e: *Engine, node: *Node, comptime fmt: Str, args: anytype) error{RuntimeError} {
+        return e.runtimeErrorAt(node.line, fmt, args);
+    }
+    fn runtimeErrorAt(e: *Engine, line: usize, comptime fmt: Str, args: anytype) error{RuntimeError} {
         std.debug.print("awk: " ++ fmt ++ "\n", args);
         const record_number = natural(e.get("FNR").number);
         if (record_number != 0) {
             const file = e.get("FILENAME").text orelse "";
             std.debug.print(" input record {s}:{d}\n", .{ if (eq(file, "-")) "" else file, record_number });
         }
-        std.debug.print(" source line {d}\n", .{node.line});
+        std.debug.print(" source line {d}\n", .{line});
         return error.RuntimeError;
     }
 
@@ -659,6 +664,7 @@ const Engine = struct {
     }
 
     fn exec(e: *Engine, n: *Node) anyerror!Flow {
+        e.last_line = n.line;
         switch (n.kind) {
             .block => {
                 for (n.args) |stmt| {
@@ -714,7 +720,10 @@ const Engine = struct {
                     if (eq(s, "print")) try e.print(dest, n.args) else try dest.writeAll(try e.format(n.args));
                     if (n.y) |path| {
                         try e.out.flush();
-                        try e.streams.write(n.x.?.text, try e.string(path), redirected.written());
+                        const name = try e.string(path);
+                        if (e.embedded != null and eq(name, "/dev/stderr")) {
+                            try Io.File.stderr().writeStreamingAll(e.io, redirected.written());
+                        } else try e.streams.write(n.x.?.text, name, redirected.written());
                     }
                 }
                 if (eq(s, "delete")) {
@@ -790,12 +799,16 @@ const Engine = struct {
                 } else if (e.used_input) return null;
                 e.used_input = true;
                 try e.set("FILENAME", Value.string(path));
-                try e.set("FNR", Value.num(0));
                 e.stdin = eq(path, "-");
-                const file = if (e.stdin) Io.File.stdin() else try Io.Dir.cwd().openFile(e.io, path, .{});
+                const file = if (e.stdin) Io.File.stdin() else Io.Dir.cwd().openFile(e.io, path, .{}) catch |err| {
+                    if (err == error.Canceled) return err;
+                    return e.runtimeErrorAt(e.last_line, "can't open file {s}", .{path});
+                };
+                try e.set("FNR", Value.num(0));
                 e.input = file.readerStreaming(e.io, &e.input_buf);
             }
-            if (try e.readRecord(&e.input.?.interface)) |bytes| {
+            const pipe = if (e.stdin and e.embedded != null) e.embedded.?.input else null;
+            if (try e.readRecord(pipe orelse &e.input.?.interface)) |bytes| {
                 errdefer e.gpa.free(bytes);
                 try e.set("NR", Value.num(e.get("NR").number + 1));
                 try e.set("FNR", Value.num(e.get("FNR").number + 1));
@@ -838,12 +851,20 @@ fn takeArg(args: *Args) ?Str {
 }
 
 pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: Args, out: *Io.Writer) !u8 {
+    return runProgram(io, gpa, env, argv, out, null);
+}
+
+// Bundled awk programs can supply a pipeline reader and direct diagnostics
+// to the existing stderr without invoking an external shell.
+pub const Embedded = struct { input: ?*Io.Reader = null };
+
+pub fn runProgram(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: Args, out: *Io.Writer, embedded: ?Embedded) !u8 {
     var permanent = std.heap.ArenaAllocator.init(gpa);
     defer permanent.deinit();
     const a = permanent.allocator();
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    var e = Engine{ .io = io, .gpa = gpa, .scratch = arena.allocator(), .out = out, .program = .{}, .streams = .{ .io = io, .a = gpa } };
+    var e = Engine{ .embedded = embedded, .io = io, .gpa = gpa, .scratch = arena.allocator(), .out = out, .program = .{}, .streams = .{ .io = io, .a = gpa } };
     defer e.streams.deinit();
     defer for (&e.patterns) |*slot| {
         if (slot.*) |*p| p.deinit(gpa);
@@ -939,6 +960,8 @@ pub fn run(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: Ar
     }
     var violation: syntax.Violation = .{};
     const source = code.written();
+    // Before the first action, the reference reports the program's end.
+    e.last_line = 1 + std.mem.countScalar(u8, source, '\n');
     e.program = syntax.parseChecked(a, source, if (e.safe) &violation else null) catch |err| {
         if (err != error.UnsafeCommand) return err;
         const offset = source.len - violation.remaining;

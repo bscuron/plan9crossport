@@ -107,6 +107,8 @@ with TemporaryDirectory() as path:
     (tmp / "second").write_bytes(b"IN{print 73}")
     for options in [
         (), ("--",), ("-safe",), ("-d",), ("-s",), ("-F",), ("-v",), ("-f",),
+        ("{print}", "missing"), ("1\n2\n", "missing"),
+        ("{print}", "first", "missing"), ("BEGIN {FS=\":\"}\n1", "missing"),
         ("-fmissing",), ("-f", "missing"), ("-f", "missing", "-V"),
         ("-f", "missing", "-Z"), ("-f", "."), ("-f", "-"), ("-f", "-", "-f", "missing"),
         ("-f", "first", "-f", "second"), ("-fignored", "-"),
