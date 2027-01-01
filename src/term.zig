@@ -651,6 +651,31 @@ const Scroll = struct {
     y: ?i32 = null,
     due: i64 = 0,
 
+    fn bar(height: i32) d.Rectangle {
+        return d.Rect(1, 1, 13, height - 1);
+    }
+
+    fn thumb(track: d.Rectangle, start: usize, end: usize, total: usize) d.Rectangle {
+        var r = track;
+        r.max.x -= 1; // wscrdraw paints the rightmost column grey.
+        if (total == 0) return r;
+
+        // scrpos scales all three rune positions in 1024-rune units
+        // for long transcripts, before rounding to pixel coordinates.
+        const shift: u5 = if (total > 1024 * 1024) 10 else 0;
+        const n = total >> shift;
+        const h: u64 = @intCast(d.Dy(track));
+        r.min.y += @intCast(h * (start >> shift) / n);
+        r.max.y -= @intCast(h * (n - (end >> shift)) / n);
+        if (d.Dy(r) < 2) {
+            if (r.min.y + 2 <= track.max.y)
+                r.max.y = r.min.y + 2
+            else
+                r.min.y = @max(track.min.y, r.max.y - 2);
+        }
+        return r;
+    }
+
     fn move(s: *Scroll, p: d.Point, height: i32, now: i64) bool {
         if (p.x < 2 or p.x >= 12) {
             s.y = null;
@@ -825,22 +850,11 @@ const Grid = struct {
     // Plan 9 positions the white thumb by rune offsets, so a screen of
     // short lines occupies less of the track than a screen of long ones.
     fn scrollbar(g: *Grid, t: *Text, im: mem.Image) void {
-        const h: usize = @intCast(im.r.max.y);
-        const lines = g.lines.items;
-        if (h <= 2) return;
-        box(im, d.Rect(1, 1, 13, im.r.max.y - 1), 0x999999);
+        const track = Scroll.bar(im.r.max.y);
+        if (d.Dy(track) <= 0) return;
+        box(im, track, 0x999999);
         if (t.keep_thumb) if (g.last_thumb) |thumb| return box(im, thumb, 0xffffff);
-        const track = h - 2;
-        const total = t.len();
-        const start = lines[g.first];
-        const end = g.frameEnd(t);
-        var y0 = if (total == 0) 0 else track * start / total;
-        var y1 = if (total == 0) track else track - track * (total - end) / total;
-        if (y1 < y0 + 2) {
-            y1 = @min(y0 + 2, track);
-            y0 = y1 -| 2;
-        }
-        g.last_thumb = d.Rect(1, @intCast(1 + y0), 12, @intCast(1 + y1));
+        g.last_thumb = Scroll.thumb(track, g.lines.items[g.first], g.frameEnd(t), t.len());
         box(im, g.last_thumb.?, 0xffffff);
     }
     fn scrollAt(g: *const Grid, t: *Text, y: i32, height: i32, buttons: u32) void {
@@ -1402,7 +1416,7 @@ pub fn run(io: Io, a: Alloc, environment: *const Env, self: Str, args: Args) !u8
                     continue;
                 }
                 const pos = d.Pt(m.x, m.y);
-                if (chord == .none and m.x >= 1 and m.x < 13 and (pressed == 1 or pressed == 2 or pressed == 4) and pressed == buttons) {
+                if (chord == .none and d.ptinrect(pos, Scroll.bar(size.h)) and (pressed == 1 or pressed == 2 or pressed == 4) and pressed == buttons) {
                     scrolling = .{ .button = pressed };
                 }
                 if (scrolling) |*hold| {
@@ -1956,6 +1970,23 @@ test "9term selection drag advances one frame at most and stops on the last newl
     try t.expectEqual(6, text.top);
     try t.expectEqual(0, text.anchor);
     try t.expectEqual(9, text.end);
+}
+
+test "9term scrollbar excludes the window border and scales long transcripts like scrpos" {
+    const t = std.testing;
+    const track = Scroll.bar(440);
+    try t.expect(!d.ptinrect(d.Pt(7, 0), track));
+    try t.expect(d.ptinrect(d.Pt(1, 1), track));
+    try t.expect(d.ptinrect(d.Pt(12, 438), track));
+    try t.expect(!d.ptinrect(d.Pt(7, 439), track));
+    try t.expect(!d.ptinrect(d.Pt(13, 300), track));
+
+    const limit = 1024 * 1024;
+    try t.expectEqual(d.Rect(1, 1, 12, 439), Scroll.thumb(track, 0, 0, 0));
+    try t.expectEqual(d.Rect(1, 2, 12, 9), Scroll.thumb(track, 3000, 18000, limit));
+    try t.expectEqual(d.Rect(1, 1, 12, 9), Scroll.thumb(track, 3000, 18000, limit + 1));
+    try t.expectEqual(d.Rect(1, 437, 12, 439), Scroll.thumb(track, limit - 1, limit + 1, limit + 1));
+    try t.expectEqual(d.Rect(1, 183, 12, 188), Scroll.thumb(track, 500000, 510000, 1200000));
 }
 
 test "9term right scrollbar clicks use frame rows and left clicks use the inset track" {
