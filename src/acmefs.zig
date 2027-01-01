@@ -6183,7 +6183,6 @@ const View = struct {
         v.tag_anchor = dot.start;
     }
     fn key(v: *View, k: u32) !void {
-        v.last_click = null;
         v.sweep = null;
         v.header_sweep = null;
         // texttype ignores Return in the row and column headers, even
@@ -6888,6 +6887,8 @@ const View = struct {
         const c = v.last_click orelse return false;
         v.last_click = null;
         if (c.id != id or c.tag != is_tag or c.header != header or time -% c.time >= 500) return false;
+        // textselect compares the next press with the current dot,
+        // which may have moved since the first click due to typing.
         if (dot.start != pos or dot.end != pos) return false;
         if (v.pointer) |pt| v.double_drag = .{ .point = pt, .at = pos };
         return true;
@@ -8351,6 +8352,30 @@ test "Acme chord changes follow the held buttons, including releases and modifie
     try v.mouse(.{ .buttons = 0, .x = 190, .y = y, .time = 8 });
     try t.expect(v.sweep == null);
     try t.expectEqual(0, h.active_commands);
+}
+
+test "Acme double-click checks the insertion point after intervening typing" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 800, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    defer v.clip.deinit(a);
+    const w = try v.newWindow();
+    try w.replace(&h, zero, "(alpha [beta])");
+    const rect = v.bodyArea(0, w);
+    const x = rect.min.x + try font.stringWidth("(") + 1;
+    const y = rect.min.y + 2;
+    for ([_]u32{ 1, 0 }, 0..) |buttons, j|
+        try v.mouse(.{ .buttons = buttons, .x = x, .y = y, .time = @intCast(j * 25) });
+    try v.keyboardInput('k');
+    const after = rect.min.x + try font.stringWidth("(k") + 1;
+    for ([_]u32{ 1, 0 }, 0..) |buttons, j|
+        try v.mouse(.{ .buttons = buttons, .x = after, .y = y, .time = @intCast(150 + j * 25) });
+    try t.expectEqualStrings("kalpha", w.doc.body.items[w.dot.start..w.dot.end]);
 }
 
 test "Acme double-click selects body delimiters across independent execute and look events" {
