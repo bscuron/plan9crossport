@@ -904,10 +904,36 @@ fn realPicks(init: std.process.Init, rio_exe: []const u8, live: bool, startup: ?
             try expectBox(terminal, .{ .left = 496, .top = 201, .right = 596, .bottom = 251 });
         }
     }
+    // Cross the opposite edge, keeping the original left edge fixed.
+    // The 99-pixel client must be rejected, 100 is accepted and a
+    // second crossing returns the terminal to its original position.
+    const original = Rect{ .left = 496, .top = 201, .right = 596, .bottom = 251 };
+    const crossed = Rect{ .left = 388, .top = 201, .right = 488, .bottom = 251 };
+    const Pull = struct { down: u32, from: i32, to: i32, expected: Rect };
+    for ([_]Pull{
+        .{ .down = 2, .from = 598, .to = 385, .expected = original },
+        .{ .down = 0x20, .from = 598, .to = 384, .expected = crossed },
+        .{ .down = 2, .from = 386, .to = 600, .expected = original },
+    }) |pull| {
+        const strip = WindowFromPoint(.{ .x = pull.from, .y = 226 }) orelse return error.MissingEdge;
+        var owner: u32 = 0;
+        _ = GetWindowThreadProcessId(strip, &owner);
+        if (owner != manager_pid or strip == host) return error.MissingEdge;
+        try moveTo(strip, pull.from, 226);
+        {
+            mouse_event(pull.down, 0, 0, 0, 0);
+            defer mouse_event(pull.down << 1, 0, 0, 0, 0);
+            Sleep(100);
+            if (SetCursorPos(pull.to, 226) == 0) return error.CursorMove;
+            Sleep(100);
+        }
+        Sleep(150);
+        try expectBox(terminal, pull.expected);
+        try expectFocus(terminal, "terminal border pull");
+    }
     // The same corner pull is rejected before restart and accepted
     // afterwards. The C manager rescans an existing terminal as a normal
     // client. Restart itself must leave the client and its frame in place.
-    const original = Rect{ .left = 496, .top = 201, .right = 596, .bottom = 251 };
     for ([_]bool{ false, true }) |restarted| {
         if (restarted) {
             var restart = try std.process.spawn(init.io, .{ .environ_map = &env, .argv = &.{ rio_exe, "restart" } });

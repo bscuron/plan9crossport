@@ -1128,6 +1128,9 @@ const Manager = struct {
         // A native border press predates the hook. Include that button
         // in the chord until its matching release.
         if (m.pick_hook == null) {
+            // A rejected border pull leaves the original client focused,
+            // just like a cancelled menu Reshape.
+            m.pick_focus = m.current;
             m.grabPick(host);
             if (m.pick_hook != null) {
                 m.native_button = switch (down) {
