@@ -330,7 +330,8 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, self: Str, use
             }
         } else return error.Usage;
     }
-    const label: Str = name orelse if (i < args.len) args[i] else env.get("sysname") orelse "gnot";
+    var system: @import("environment.zig").Cache = .{};
+    const label: Str = name orelse if (i < args.len) args[i] else system.sysname(env);
     if (std.mem.findAny(u8, label, "\n\r") != null) return error.BadName;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();

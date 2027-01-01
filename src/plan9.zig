@@ -47,6 +47,7 @@ pub const serveVenti = @import("ventisrv.zig").serve;
 pub const venti = @import("venti.zig");
 pub const flate = @import("flate.zig");
 pub const utf = @import("utf.zig");
+pub const environment = @import("environment.zig");
 pub const lrand = @import("lrand.zig");
 pub const calendar = @import("calendar.zig");
 pub const lib9p = @import("lib9p.zig");
@@ -68,6 +69,7 @@ pub const Session = lib9pclient.Session;
 pub const serveRamfs = @import("ramfs.zig").serve;
 
 test {
+    _ = environment;
     _ = lrand;
     _ = auth;
     _ = authsrv;
