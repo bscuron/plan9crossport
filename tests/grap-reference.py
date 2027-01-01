@@ -105,7 +105,22 @@ with tempfile.TemporaryDirectory() as cwd:
         "coord log x\nframe", "coord log x\nticks off\nframe",
         "coord log y\nticks bottom at 1,2", "coord log x\nticks left at 1,2",
     )
-    for body in (*coordinates, *graphs, "graph\nframe", "graph \nframe", "graph lower at 1,2\n1 2",
+    rows = (
+        'draw "o"\n1 2\ncoord A\n2 3', 'draw dashed "X"\n1 2\ncoord A\n3 4',
+        'draw dashed "X"\nnext at 1,2\ncoord A\n3 4',
+        'draw "x"\n1\n2\nnew "y"\n3', 'draw solid "x"\n1 2 3\n4 5\nnew dotted\n1 2',
+        'draw A dashed\nnext A at 1,2\nnext A at 3,4 dotted',
+        "1,2 3,4", "-1,+2,+3", ".1 .2.3 -4e-1 +.5i", "1i 2i",
+        "1 2 # annotation", "1,2,", "1,,2", "1 2 x", "1 2 a 3", "1 2*3", "1 2 -",
+        "draw", "draw A", "new", "draw dashed dotted", 'draw "x" "y"', 'draw "x" dashed "y"',
+        "next 1,2", "next A 1,2", "next at 1 2", "next at 1,2,3",
+    )
+    # Continue the last columns on a fresh line so the original's
+    # diagnostic buffer wrap does not depend on the PID's digit count.
+    for n in (199, 200, 201):
+        body = " ".join(["1"] * 199) + " \\\n" + " ".join(["1"] * (n - 199))
+        documents.append(f"before\n.G1\n{body}\n.G2\nafter\n")
+    for body in (*rows, *coordinates, *graphs, "graph\nframe", "graph \nframe", "graph lower at 1,2\n1 2",
                  "graph A\n1 2\ngraph b\n3 4"):
         documents.append(f"before\n.G1\n{body}\n.G2\nafter\n")
     comparisons = [(source, ("-l",)) for source in documents]
