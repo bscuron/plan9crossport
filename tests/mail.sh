@@ -170,6 +170,85 @@ ln -s "$tmp/file/original" "$tmp/file/f/abc_def"
 printf '1,2f\nq\n' | "$nine" upas/nedmail -rf "$tmp/file/inbox" >"$tmp/file/log" 2>"$tmp/file/errors"
 test "$(cat "$tmp/file/f/forward")" = keep
 cat "$tmp/file/abc_def" "$tmp/file/abc_def" | cmp - "$tmp/file/original"
+# Compare nedmail's reply and forwarding argv with rcmd, acmd and
+# mcmd. The private stub only logs arguments and never sends mail.
+(
+    export PLAN9="$tmp/replies"
+    mkdir "$PLAN9"
+    export PLAN9_MAIL_MARSHAL="$PLAN9/capture"
+    unset FAIL_MAILER
+    cat >"$PLAN9_MAIL_MARSHAL" <<'STUB'
+#!/bin/sh
+test -z "$FAIL_MAILER" || exit 1
+printf '[%s]' "$@" >>"$PLAN9/log"
+printf '\n' >>"$PLAN9/log"
+STUB
+    chmod +x "$PLAN9_MAIL_MARSHAL"
+    cat >"$PLAN9/box" <<'MESSAGE'
+From alice Fri Dec 25 00:00:00 2026
+From: Alice <alice>
+Reply-To: "a b"@example.invalid
+To: Bob <bob>, carol
+Cc: dave
+Subject: draft test
+Content-Type: multipart/mixed; boundary=a
+
+--a
+Content-Type: text/plain
+
+first
+--a
+Content-Type: text/plain
+
+second
+--a--
+MESSAGE
+    "$nine" upas/nedmail -f "$PLAN9/box" >"$PLAN9/out" 2>"$PLAN9/err" <<'COMMANDS'
+0m extra
+1M
+1.2r extra
+1R extra
+1A extra
+1a extra
+1m extra
+1.2M extra
+q
+COMMANDS
+    grep -q '^: !address$' "$PLAN9/out"
+    grep -q '^!usage: M list-of addresses$' "$PLAN9/err"
+    grep -q "^: : !$PLAN9_MAIL_MARSHAL -s 'Re: draft test' -R mbox/1/2 extra '\"a b\"@example.invalid'$" "$PLAN9/out"
+    cat <<'ARGS' | cmp - "$PLAN9/log"
+[-s][Re: draft test][-R][mbox/1/2][extra]["a b"@example.invalid]
+[-s][Re: draft test][-R][mbox/1][-t][message/rfc822][-A][mbox/1/raw][extra]["a b"@example.invalid]
+[-s][Re: draft test][-t][message/rfc822][-A][mbox/1/raw][extra][alice][bob][carol][dave]
+[-s][Re: draft test][extra][alice][bob][carol][dave]
+[-t][message/rfc822][-A][mbox/1/raw][-n][extra]
+[-t][mime][-A][mbox/1/2/raw][extra]
+ARGS
+    cp "$PLAN9/box" "$PLAN9/original"
+    printf '1dm extra\nq\n' | FAIL_MAILER=1 "$nine" upas/nedmail -f "$PLAN9/box" >"$PLAN9/out" 2>"$PLAN9/err"
+    grep -q '^mailer failed' "$PLAN9/err"
+    cmp "$PLAN9/box" "$PLAN9/original"
+    printf '1dr\nq\n' | PLAN9_MAIL_MARSHAL=relative "$nine" upas/nedmail -f "$PLAN9/box" >"$PLAN9/out"
+    grep -q '^: !mailer unavailable$' "$PLAN9/out"
+    cmp "$PLAN9/box" "$PLAN9/original"
+    sed 's/Subject: draft test/Subject: RE: test/' "$PLAN9/original" >"$PLAN9/box"
+    printf '1rf\n1Rf\nq\n' | "$nine" upas/nedmail -f "$PLAN9/box" >"$PLAN9/out"
+    tail -2 "$PLAN9/log" >"$PLAN9/filed"
+    cmp "$PLAN9/filed" - <<'ARGS'
+[-s][RE: test][-R][mbox/1][-F]["a b"@example.invalid]
+[-s][RE: test][-R][mbox/1][-F][-t][message/rfc822][-A][mbox/1/raw]["a b"@example.invalid]
+ARGS
+    test -s "$PLAN9/alice"
+    sed 's/^Reply-To:.*/Reply-To: -option/' "$PLAN9/original" >>"$PLAN9/box"
+    : >"$PLAN9/log"
+    printf '1r\n1.2M extra\nq\n' | "$nine" upas/nedmail -f "$PLAN9/box" >"$PLAN9/out"
+    grep -q '^: !invalid address$' "$PLAN9/out"
+    printf '[-t][mime][-A][mbox/2/2/raw][extra]\n' | cmp - "$PLAN9/log"
+    printf 'Subject: orphan\n\nbody\n' >"$PLAN9/orphan"
+    printf '1r\nq\n' | "$nine" upas/nedmail -f "$PLAN9/orphan" >"$PLAN9/out"
+    grep -q '^: !no reply address$' "$PLAN9/out"
+)
 # Capture rc arguments and pipeline bytes privately. Nothing in the
 # message or command text is interpreted by the capture program.
 (
