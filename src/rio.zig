@@ -153,6 +153,7 @@ const Manager = struct {
     frame: Frame = .{},
     terminal_hints: Drag.Hints = .{},
     terminal_iconic: bool = false,
+    terminal_protocols: Protocols = .{},
     restarting: bool = false,
     tabcode: u8 = 0,
     fn stringProperty(m: *Manager, id: u32, atom: u32) !Str {
@@ -792,7 +793,14 @@ const Manager = struct {
             const hints = try m.hint(id, 35, 35, 9); // WM_HINTS
             break :blk hints.len >= 8 * 4 and X.word(hints, 8) == 3;
         };
-        const protocols = if (prior) |c| c.protocols else try m.getProtocols(id);
+        // manage.c reads WM_PROTOCOLS before New starts the sweep.
+        // Neither placement nor a later remap refreshes the snapshot.
+        const protocols = if (prior) |c|
+            c.protocols
+        else if (placement != null)
+            m.terminal_protocols
+        else
+            try m.getProtocols(id);
         // event.c uses the last processed WM_TRANSIENT_FOR on remap.
         // Querying now could read a change queued after MapRequest.
         const parent = if (prior) |c| c.transient_for else try m.transientOwner(id);
@@ -825,6 +833,7 @@ const Manager = struct {
                 if (resize.terminal and place and m.pending == null) {
                     m.terminal_hints = resize;
                     m.terminal_iconic = iconic;
+                    m.terminal_protocols = protocols;
                     m.pending = .new;
                     m.target = id;
                     try m.grabPointer(m.w.id + 13);

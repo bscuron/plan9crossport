@@ -78,6 +78,12 @@ reference was plan9port at `5eb5c9fa`.
   first, A receives two loss messages during the switch. Zig lost
   B from the revert chain in this order. Both managers now send B
   exactly one WM_TAKE_FOCUS when a new current client D is destroyed.
+* RIO-17. The focus probe changes WM_HINTS input to false and
+  replaces WM_PROTOCOLS on an existing client and on a terminal
+  waiting for the New sweep. C rio keeps the original protocols
+  in both cases. Zig reread them when the sweep ended and skipped
+  WM_TAKE_FOCUS. Both managers now deliver the original message
+  and set X input focus despite the changed input flag.
 * Windows desktop ownership. Wine initially let an off-desktop client
   show itself on the current desktop. The controller now checks that
   rio hides it again, while a client explicitly hidden through Hide
