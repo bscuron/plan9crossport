@@ -945,8 +945,7 @@ fn tilePixel(im: Image) ?u32 {
 
 // A borrowed view can start partway through a scanline or several
 // rows into its owner's data. Map by byte address before comparing rows.
-fn storageRow(dst: Image, input: Image, p: P) ?i64 {
-    const address = input.byteAddress(p);
+fn storageRow(dst: Image, address: usize) ?i64 {
     const start = @intFromPtr(dst.data.ptr);
     if (address < start or address - start >= dst.data.len) return null;
     return @as(i64, dst.r.min.y) + @as(i64, @intCast((address - start) / dst.stride));
@@ -955,14 +954,27 @@ fn storageRow(dst: Image, input: Image, p: P) ?i64 {
 // For an overlapping view, replread retains the first value read
 // from each row of tiles up to MAXBCACHE rows tall. Select the live
 // pixels only if that row had already been written at its first read.
-fn rowWasWritten(im: Image, dst: Image, r: R, y: i32, at: P, reverse: bool) bool {
-    const sample_y = storageRow(dst, im, at) orelse return false;
+fn rowWasWritten(im: Image, dst: Image, r: R, y: i32, address: usize, reverse: bool) bool {
+    const sample_y = storageRow(dst, address) orelse return false;
     const height = draw.Dy(im.r);
     if (!im.repl or height > 16 or height >= draw.Dy(r)) return sample_y != y;
     if (sample_y < r.min.y or sample_y >= r.max.y) return false;
     const step = if (reverse) r.max.y - 1 - y else y - r.min.y;
     const written = if (reverse) r.max.y - 1 - sample_y else sample_y - r.min.y;
     return written < @mod(step, height);
+}
+
+// A single multibyte sample can straddle two destination rows. Only
+// bytes from rows already composed are visible to the current read.
+fn sharedPixel(saved: Image, live: Image, dst: Image, r: R, y: i32, at: P, reverse: bool) u32 {
+    const start = live.bit(at) / 8;
+    var pixel: u32 = 0;
+    for (0..live.depth / 8) |i| {
+        const index = start + i;
+        const input = if (rowWasWritten(live, dst, r, y, @intFromPtr(live.data.ptr) + index, reverse)) live else saved;
+        pixel |= @as(u32, input.data[index]) << @intCast(i * 8);
+    }
+    return pixel;
 }
 
 pub fn memimagedraw(destination: Image, area: R, source: Image, origin: P, mask: ?Image, mask_origin: P, requested: Op) !void {
@@ -1159,7 +1171,7 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
                     const flag = @as(u8, 0x80) >> @intCast(bit % 8);
                     break :blk if (glyph_bits.? & flag != 0) 255 else 0;
                 }
-                const input = if (live_mask or (mask_alias and rowWasWritten(mask.?, dst, r, y, at, reverse))) mask.? else m;
+                const input = if (live_mask or (mask_alias and rowWasWritten(mask.?, dst, r, y, mask.?.byteAddress(at), reverse))) mask.? else m;
                 // readalphafn uses readbyte even for sub-byte masks.
                 // Its input step is depth/8, so the first clipped byte
                 // repeats unless it also holds the row's exclusive end.
@@ -1176,23 +1188,31 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
                     grey_byte = grey_alpha and !grey_byte;
                     break :blk sample;
                 }
-                const v = if (palette_mask) mask_palette.next(input, at, false, null) else decode(mask_chan, input.pixel(at));
+                const v = if (palette_mask)
+                    mask_palette.next(input, at, false, null)
+                else if (mask_alias and !live_mask and m.depth > 8)
+                    decode(mask_chan, sharedPixel(m, mask.?, dst, r, y, at, reverse))
+                else
+                    decode(mask_chan, input.pixel(at));
                 break :blk @truncate(if (use_alpha) v else encode(draw.GREY8, v));
             } else 255;
             // C buffers the current row before composing. Keep the
             // snapshot for same-row reads and observe earlier writes
             // across replicated rows or different scanline strides.
-            const row = if (observe_rows and rowWasWritten(source, dst, r, y, source_point, reverse)) source else src;
+            const row = if (observe_rows and rowWasWritten(source, dst, r, y, source.byteAddress(source_point), reverse)) source else src;
             // Advance the palette cursor even under a zero mask sample.
             const palette_color = if (palette_source and !raw_copy) palette.next(row, source_point, boolean_copy, src_map) else null;
             if (zero_tile or ((boolean_copy or solid_masked) and coverage == 0)) continue;
             if (raw_copy) {
-                const live = live_copy and storageRow(dst, source, source_point) == y;
+                const live = live_copy and storageRow(dst, source.byteAddress(source_point)) == y;
                 dst.put(p, if (live) source.pixel(source_point) else row.pixel(source_point));
                 continue;
             }
             const s = palette_color orelse blk: {
-                const bits = packed_tile orelse row.pixel(source_point);
+                const bits = packed_tile orelse if (observe_rows and src.depth > 8)
+                    sharedPixel(src, source, dst, r, y, source_point, reverse)
+                else
+                    row.pixel(source_point);
                 const color = decode(read_chan, bits);
                 if (missing == 0) break :blk color;
                 const fill = if (solid) 0xaaaaaaaa else (bits & 255) * 0x01010101;
@@ -3650,5 +3670,52 @@ test "brushed ellipses compose overlapping rows at different strides" {
             }
             try std.testing.expectEqual(expected, crc.final());
         }
+    }
+}
+
+test "overlapping RGB24 samples can span two destination rows" {
+    const a = std.testing.allocator;
+    const area = draw.Rect(0, 0, 16, 16);
+    const center = draw.Pt(7, 6);
+    const origins = [_]P{ draw.Pt(4, 4), draw.Pt(8, 7), draw.Pt(3, 6), draw.Pt(8, 6), draw.Pt(5, 8), draw.Pt(7, 7), draw.Pt(7, 6), draw.Pt(4, 7) };
+    var grey = try Image.init(a, area, draw.GREY8);
+    defer grey.deinit();
+    grey.fill(0xbbbbbbff);
+    // C unloadmemimage CRCs over a 24-byte source stride. Each view
+    // supplies both a brush pattern and a mask in separate draws.
+    const cases = [_]struct { u32, bool, u32, u32 }{
+        .{ draw.GREY8, true, 0x0d6267d9, 0xb311ccda },
+        .{ draw.CMAP8, true, 0xfae11ae0, 0x4deacdd5 },
+        .{ draw.RGB16, false, 0x4a818435, 0x77bd807d },
+        .{ draw.RGB16, true, 0x0a99e8d9, 0x96d66673 },
+        .{ draw.RGB24, false, 0x5ec2e585, 0x59b6252c },
+    };
+    for (cases) |case| {
+        var dst = try Image.init(a, area, case[0]);
+        defer dst.deinit();
+        var view = dst;
+        view.chan = draw.RGB24;
+        view.depth = 24;
+        view.r = draw.Rect(0, 0, 8, 10);
+        view.stride = 24;
+        view.repl = case[1];
+        view.clipr = if (view.repl) draw.Rect(-50, -50, 50, 50) else view.r;
+        var brush_crc = std.hash.Crc32.init();
+        var mask_crc = std.hash.Crc32.init();
+        var initial: [768]u8 = undefined;
+        for (&initial, 0..) |*b, i| b.* = @intCast((73 + i * 45 + i / 13) % 128);
+        for (origins, 0..) |sp, q| {
+            for (0..12) |i| {
+                const op: Op = @fromBackingInt(@intCast(i));
+                @memcpy(dst.data, initial[0..dst.data.len]);
+                try memellipse(dst, center, if (q % 2 != 0) 2 else 7, if (q % 2 != 0) 6 else 2, 3, view, sp, op);
+                brush_crc.update(dst.data);
+                @memcpy(dst.data, initial[0..dst.data.len]);
+                try memimagedraw(dst, draw.Rect(0, 0, 16, 12), grey, draw.ZP, view, draw.subpt(sp, center), op);
+                mask_crc.update(dst.data);
+            }
+        }
+        try std.testing.expectEqual(case[2], brush_crc.final());
+        try std.testing.expectEqual(case[3], mask_crc.final());
     }
 }
