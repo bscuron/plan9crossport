@@ -909,3 +909,18 @@ Read 20 completes flush 14, replies reused on tag 7, then returns EOF.
 The Zig wire test checks all five callback calls and the twelve reply
 tags. Neither tag 11 nor tag 15 gets a reply. Connection teardown
 releases both without retaining a self-reference.
+
+### lib9p walkandclone callbacks
+
+Serve the C mntgen Srv over private pipes. After attaching fid 1,
+walk a then .. with newfid 1 and check the lib9p diagnostic for an
+unimplemented feature. The source remains at root. Walk a then b on
+newfid 2. Only one qid comes back, fid 2 is absent and the root read
+is empty. Repeat with a then .. and read a from the root directory.
+Walking to a again on fid 3 and clunking that fid removes the entry.
+A single component containing a/b yields a stat with that name.
+
+With the C fontsrv xattach and xwalk1 callbacks and no available fonts,
+walk .. twice on the same fid to get the same lib9p error. Walking .
+on a different fid reports file not found. Walking .. then missing
+returns one qid and allows reuse of the new fid number for a clone.

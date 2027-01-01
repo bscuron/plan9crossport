@@ -1,4 +1,4 @@
-// Dynamic, read-only mount point directories live for the lifetime of fids.
+// Dynamic, read-only mount point directories managed by walk and clunk.
 const std = @import("std");
 const Io = std.Io;
 const Alloc = std.mem.Allocator;
@@ -64,6 +64,26 @@ const Host = struct {
             try h.entries.append(h.a, .{ .path = path, .time = now(h.io), .name = copy, .refs = 1 });
         }
     }
+    fn clone(h: *Host, path: u64, _: *u64) !?Str {
+        try h.acquire(path, "");
+        return null;
+    }
+    fn walk1(h: *Host, path: *u64, component: Str) !?Str {
+        if (std.mem.eql(u8, component, "..")) {
+            // fswalk1 decrements the reference but only fsclunk removes
+            // the directory when the last reference goes away.
+            if (path.* != 0) h.entries.items[h.lookup(path.*).?].refs -= 1;
+            path.* = 0;
+            return null;
+        }
+        if (path.* != 0) return "path not found";
+        const next = pathOf(component);
+        if (next == 0) return "hash collision";
+        if (h.lookup(next)) |i| if (!std.mem.eql(u8, component, h.entries.items[i].name)) return "hash collision";
+        try h.acquire(next, component);
+        path.* = next;
+        return null;
+    }
     fn generate(h: *Host, i: usize) ?p.Stat {
         if (i >= h.entries.items.len) return null;
         return h.entries.items[i].stat();
@@ -122,28 +142,13 @@ const Session = struct {
         request.value.newfid = dest;
         var complete = false;
         defer if (!same and !complete) s.fids.remove(t.newfid).?.close();
-        const fid = source.value;
-        const h = s.host;
-        var r = Msg{ .kind = .Rwalk };
-        var path = fid.path;
-        var name: Str = "";
-        for (t.names[0..t.nwalk]) |component| {
-            if (std.mem.eql(u8, component, "..")) {
-                path = 0;
-            } else if (path == 0 and component.len != 0 and std.mem.indexOfScalar(u8, component, '/') == null) {
-                name = component;
-                path = pathOf(name);
-                if (path == 0) return failure("hash collision");
-                if (h.lookup(path)) |i| if (!std.mem.eql(u8, name, h.entries.items[i].name)) return failure("hash collision");
-            } else return if (r.nwalk > 0) r else failure("path not found");
-            r.qids[r.nwalk] = qid(path);
-            r.nwalk += 1;
-        }
-        // Commit only complete walks. A partial walk does not create a fid.
-        try h.acquire(path, name);
-        if (same) h.drop(fid.path);
-        dest.value = .{ .host = h, .path = path };
-        complete = true;
+        dest.value.host = s.host;
+        const r = try lib.walkAndClone(t, source.value.path, &dest.value.path, s.host, .{
+            .clone = Host.clone,
+            .walk1 = Host.walk1,
+            .qid = qid,
+        });
+        complete = r.kind == .Rwalk and r.nwalk == t.nwalk;
         return r;
     }
     fn handle(s: *Session, server: *Server, request: *Server.Request, t: *const Msg) !?Msg {
@@ -382,4 +387,38 @@ test "mntgen lib9p renegotiation retains attached and open fids at IOHDRSZ" {
     try t.expectEqual(128, (try s.dispatch(&version)).msize);
     try t.expectEqualStrings("duplicate fid", (try s.dispatch(&attach)).ename);
     try t.expectEqual(.Rread, (try s.dispatch(&.{ .kind = .Tread, .fid = 1, .count = 104 })).kind);
+}
+
+test "mntgen walkandclone retains a generated name after walking back up" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .root = .{ .name = "/", .time = 0, .path = 0 } };
+    defer h.deinit();
+    var buf: [max]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var s = Session.init(&h, &out);
+    defer s.reset();
+    _ = try s.dispatch(&.{ .kind = .Tattach, .fid = 1 });
+    var walk = Msg{ .kind = .Twalk, .fid = 1, .newfid = 1, .nwalk = 2 };
+    walk.names[0] = "a";
+    walk.names[1] = "..";
+    try t.expectEqualStrings("lib9p: unused documented feature not implemented", (try s.dispatch(&walk)).ename);
+    try t.expectEqual(0, h.entries.items.len);
+    const read = Msg{ .kind = .Tread, .fid = 1, .count = 512 };
+    walk.newfid = 2;
+    walk.names[1] = "b";
+    try t.expectEqual(1, (try s.dispatch(&walk)).nwalk);
+    try t.expectEqualStrings("unknown fid", (try s.dispatch(&.{ .kind = .Tstat, .fid = 2 })).ename);
+    try t.expectEqual(0, (try s.dispatch(&read)).data.len);
+    walk.names[1] = "..";
+    try t.expectEqual(2, (try s.dispatch(&walk)).nwalk);
+    try t.expectEqualStrings("a", (try p.Stat.decode((try s.dispatch(&read)).data)).name);
+    walk.newfid = 3;
+    walk.nwalk = 1;
+    try t.expectEqual(.Rwalk, (try s.dispatch(&walk)).kind);
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 3 });
+    try t.expectEqual(0, (try s.dispatch(&read)).data.len);
+    walk.names[0] = "a/b";
+    try t.expectEqual(.Rwalk, (try s.dispatch(&walk)).kind);
+    const stat = try s.dispatch(&.{ .kind = .Tstat, .fid = 3 });
+    try t.expectEqualStrings("a/b", (try p.Stat.decode(stat.stat)).name);
 }

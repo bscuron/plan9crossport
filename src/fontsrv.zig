@@ -146,6 +146,13 @@ const Path = struct {
         };
         return .{ .qid = path.qid(), .name = name, .uid = "font", .gid = "font", .mode = if (path.isDir()) 0x80000000 | 0o555 else 0o444, .length = if (path.kind == .descriptor) 24 + 30 * faces[path.face].blocks.len else 0 };
     }
+    fn walk1(faces: []Face, path: *Path, name: Str) !?Str {
+        // xwalk1 only treats ".." specially. The local -p interface
+        // also accepts "." to print the listing of a directory.
+        if (eq(name, ".")) return "file not found";
+        path.* = path.walk(faces, name) catch return "file not found";
+        return null;
+    }
     fn walk(path: Path, faces: []Face, name: Str) !Path {
         if (!path.isDir()) return error.NotDir;
         if (eq(name, ".")) return path;
@@ -298,13 +305,9 @@ const Session = struct {
                     if (!complete) s.fids.remove(t.newfid).?.close();
                     new.close();
                 };
-                var r = Msg{ .kind = .Rwalk };
-                var path = f.path;
-                for (t.names[0..t.nwalk]) |name| {
-                    path = path.walk(faces, name) catch return if (r.nwalk == 0) failure("file not found") else r;
-                    r.qids[r.nwalk] = path.qid();
-                    r.nwalk += 1;
-                }
+                var path: Path = undefined;
+                const r = try lib.walkAndClone(t, f.path, &path, faces, .{ .walk1 = Path.walk1, .qid = Path.qid });
+                if (r.kind == .Rerror or r.nwalk != t.nwalk) return r;
                 (clone orelse ref).value = .{ .path = path };
                 complete = true;
                 return r;
@@ -526,7 +529,16 @@ test "fontsrv rolls back partial walks and defers cache cleanup until the final 
     try t.expectEqual(.Rattach, (try s.dispatch(&attach, null)).kind);
     try t.expectEqualStrings("duplicate fid", (try s.dispatch(&attach, null)).ename);
     var walk = Msg{ .kind = .Twalk, .fid = 1, .newfid = 2, .nwalk = 2 };
+    walk.names[0] = "..";
+    walk.names[1] = "..";
+    walk.newfid = 1;
+    try t.expectEqualStrings("lib9p: unused documented feature not implemented", (try s.dispatch(&walk, null)).ename);
+    walk.newfid = 2;
+    walk.nwalk = 1;
     walk.names[0] = ".";
+    try t.expectEqualStrings("file not found", (try s.dispatch(&walk, null)).ename);
+    walk.nwalk = 2;
+    walk.names[0] = "..";
     walk.names[1] = "missing";
     const partial = try s.dispatch(&walk, null);
     try t.expectEqual(.Rwalk, partial.kind);
