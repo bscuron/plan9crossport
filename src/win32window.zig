@@ -98,6 +98,7 @@ editor_keys: bool = false,
 capture_origin: ?Point = null,
 editor_buttons: @import("editorbuttons.zig").Buttons(Mouse) = .{},
 alt_down: bool = false,
+focus_lost: bool = false,
 rio_pointers: bool = false,
 resizable: bool = false,
 window_style: u32 = 0,
@@ -299,6 +300,8 @@ fn procedure(hwnd: HWND, id: u32, w: usize, l: isize) callconv(.winapi) isize {
         8 => { // WM_KILLFOCUS may leave us without the key release.
             self.alt_down = false;
             self.editor_buttons = .{};
+            self.focus_lost = true;
+            self.push(.ignored);
         },
         0x201, 0x204, 0x207 => self.alt_down = false,
         else => {},
@@ -421,6 +424,11 @@ pub fn ready(self: *W, stdin_ready: bool) !bool {
         if (api.PeekNamedPipe(h, null, 0, null, &n, null) == 0 or n != 0) return false;
         if (try self.waitEvent(10)) return true;
     }
+}
+pub fn lostFocus(self: *W) bool {
+    const lost = self.focus_lost;
+    self.focus_lost = false;
+    return lost;
 }
 pub fn event(self: *W) !Event {
     while (!try self.waitEvent(-1)) {}

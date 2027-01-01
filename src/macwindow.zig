@@ -88,6 +88,9 @@ pub const Window = union(enum) {
             inline else => |*window| try window.ready(buffered),
         };
     }
+    pub fn lostFocus(w: *Window) bool {
+        return w.* == .x11 and w.x11.lostFocus();
+    }
     pub fn event(w: *Window) !Event {
         return switch (w.*) {
             .cocoa => |*window| try window.event(),
