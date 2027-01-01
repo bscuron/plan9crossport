@@ -1077,7 +1077,9 @@ Choose `.channel` at initialization to receive `Waitmsg` values from
 messages. Wait before teardown if the children must finish. Use
 `return children.threadexec(...)` to end a task after notifying a PID
 channel. A failed spawn sends the maximum `u32` value. The executable is
-always the first argument. Run `sh tests/threadspawn.sh` with `PLAN9` set
+always the first argument. Use `reply.awaitRecord(&buf)` for the text form
+of a wait message. A short buffer gets a NUL-terminated prefix when space
+allows. Run `sh tests/threadspawn.sh` with `PLAN9` set
 to a built plan9port tree to compare process behavior.
 
 `plan9.Display.open(io, allocator, &.{ "9", "devdraw" }, env, "800x600", "Title")`
@@ -1086,6 +1088,14 @@ environment. Use `loadImage`, `flush` and `unloadImage` for packed pixel
 transfers. Raw command and snarf replies are borrowed until the next
 request. Call `close` when done. Run `zig test src/drawclient_test.zig`
 after installation to exercise the offscreen server.
+
+For a default window and font, keep the display at a stable address and
+call `display.initDraw(io, allocator, argv, env, .{ .title = "Title" })`.
+It returns the window image. The optional `.font` setting takes precedence
+over the environment's `font` value and the built-in fallback. The display
+owns `default_font` and handles returned by `openFont` or `openFontAt`.
+When `getWindow` detects a DPI change, these handles stay valid and reuse
+their cached glyphs. Call `display.close()` when done.
 
 Use `plan9.Display.TextFont` with an open display and a local
 `plan9.font.Font`. Both `measure` and `stringN` accept UTF-8 bytes
