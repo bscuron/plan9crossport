@@ -4649,6 +4649,7 @@ const View = struct {
             return false;
         }
         if (h.selfMount(path)) return error.FileNotFound;
+        if (oversizedComponent(path)) return error.NameTooLong;
         const info: ?Io.File.Stat = Io.Dir.cwd().statFile(h.io, path, .{}) catch |err| if (allow_missing and err == error.FileNotFound) null else return err;
         if (info) |s| if (s.kind != .directory and s.kind != .file) return error.NotRegularFile;
         const name = if (info != null and info.?.kind == .directory) try std.mem.concat(h.a, u8, &.{ std.mem.trimEnd(u8, path, "/"), "/" }) else null;
@@ -4797,16 +4798,31 @@ const View = struct {
         v.host.a.free(path);
         return true;
     }
+    // A selection can fit in a path but exceed NAME_MAX in one component.
+    // Linux stat treats that errno as a bug. Windows counts UTF-16 code
+    // units and can report a filesystem-specific error for long names.
+    fn oversizedComponent(path: Str) bool {
+        switch (@import("builtin").os.tag) {
+            .linux => {
+                var parts = std.mem.tokenizeScalar(u8, path, '/');
+                while (parts.next()) |part| if (part.len > Io.Dir.max_name_bytes) return true;
+            },
+            .windows => {
+                var parts = std.mem.tokenizeAny(u8, path, "/\\");
+                while (parts.next()) |part| {
+                    if (part.len <= std.os.windows.NAME_MAX) continue;
+                    const units = std.unicode.calcWtf16LeLen(part) catch return true;
+                    if (units > std.os.windows.NAME_MAX) return true;
+                }
+            },
+            else => {},
+        }
+        return false;
+    }
     fn lookupExists(v: *View, path: Str) !bool {
         if (v.existingPath(path) != null) return true;
         if (v.host.selfMount(path)) return false;
-        // A selection can fit in a path but exceed NAME_MAX in just one
-        // component. Zig's Linux stat backend treats that errno as a bug.
-        // Keep such text available to Look and chord arguments.
-        if (@import("builtin").os.tag == .linux) {
-            var parts = std.mem.tokenizeScalar(u8, path, '/');
-            while (parts.next()) |part| if (part.len > Io.Dir.max_name_bytes) return false;
-        }
+        if (oversizedComponent(path)) return false;
         _ = Io.Dir.cwd().statFile(v.host.io, path, .{}) catch |err| switch (err) {
             error.FileNotFound, error.NotDir, error.NameTooLong => return false,
             else => return err,
@@ -5264,6 +5280,8 @@ const View = struct {
         // a named, empty window. A URL has no local file to load.
         const h = v.host;
         const name = try v.editPath(null, h.a, url);
+        // Keep Acme's slash-separated URL label even on Windows.
+        if (@import("builtin").os.tag == .windows) std.mem.replaceScalar(u8, name, '\\', '/');
         defer h.a.free(name);
         if (v.existingPath(url) orelse v.existingPath(name)) |other| {
             v.activate(other.id);
@@ -5337,10 +5355,10 @@ const View = struct {
         defer h.a.free(msg);
         try h.output(0, msg);
     }
-    fn editPath(v: *View, owner: ?*Window, a: Alloc, file: Str) !Str {
+    fn editPath(v: *View, owner: ?*Window, a: Alloc, file: Str) ![]u8 {
         return v.editPathAt(if (owner) |w| w.tag.items[0..w.name_len] else "", a, file);
     }
-    fn editPathAt(v: *View, name: Str, a: Alloc, file: Str) !Str {
+    fn editPathAt(v: *View, name: Str, a: Alloc, file: Str) ![]u8 {
         const cwd = try std.process.currentPathAlloc(v.host.io, a);
         defer a.free(cwd);
         const dir = if (std.mem.endsWith(u8, name, "/")) name else std.fs.path.dirname(name) orelse cwd;
@@ -11859,6 +11877,14 @@ test "Acme right button sweeps a phrase, cancels on a chord and sends direct ML 
         try t.expectEqualStrings(phrase, w.doc.body.items[w.dot.start..w.dot.end]);
         try t.expectEqualStrings(if (i == 2) "ML0 7 0 7 " ++ phrase ++ "\n" else "", w.events.items);
     }
+}
+
+test "Acme Look checks each Windows filename component in UTF-16 units" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const pairs: [127][4]u8 = @splat("𐐷".*);
+    const full = std.mem.asBytes(&pairs) ++ "λ";
+    try std.testing.expect(!View.oversizedComponent("C:\\dir\\" ++ full ++ "/" ++ full));
+    try std.testing.expect(View.oversizedComponent("C:/dir/" ++ full ++ "λ\\child"));
 }
 
 test "Acme Look falls back from long names and counts the search limit in runes" {
