@@ -4649,6 +4649,7 @@ const View = struct {
             return false;
         }
         if (h.selfMount(path)) return error.FileNotFound;
+        if (oversizedComponent(path)) return error.NameTooLong;
         const info: ?Io.File.Stat = Io.Dir.cwd().statFile(h.io, path, .{}) catch |err| if (allow_missing and err == error.FileNotFound) null else return err;
         if (info) |s| if (s.kind != .directory and s.kind != .file) return error.NotRegularFile;
         const name = if (info != null and info.?.kind == .directory) try std.mem.concat(h.a, u8, &.{ std.mem.trimEnd(u8, path, "/"), "/" }) else null;
@@ -4775,6 +4776,20 @@ const View = struct {
         const end = if (point) r.start + lookupSource(text[r.start..r.end]).len else r.end;
         return end < text.len and text[end] == '>';
     }
+    // expandfile validates selected names too. Spaces are permitted
+    // and a final colon before more text introduces an empty address.
+    fn selectedFilename(raw: Str, more: bool) ?Str {
+        const sep = addressSeparator(raw);
+        const empty_addr = sep == null and more and raw.len > 1 and raw[raw.len - 1] == ':';
+        const candidate = if (empty_addr) raw[0 .. raw.len - 1] else raw;
+        const name = candidate[0 .. sep orelse candidate.len];
+        var i: usize = 0;
+        while (i < name.len) : (i = advance(name, i, 1)) {
+            if (name[i] == ' ') continue;
+            if (!lookupRune(name[i..], true)) return null;
+        }
+        return candidate;
+    }
     fn canLookFile(v: *View, w: *Window, candidate: Str, include: bool) !bool {
         if (candidate.len == 0) return false;
         const file = candidate[0 .. addressSeparator(candidate) orelse candidate.len];
@@ -4783,16 +4798,31 @@ const View = struct {
         v.host.a.free(path);
         return true;
     }
+    // A selection can fit in a path but exceed NAME_MAX in one component.
+    // Linux stat treats that errno as a bug. Windows counts UTF-16 code
+    // units and can report a filesystem-specific error for long names.
+    fn oversizedComponent(path: Str) bool {
+        switch (@import("builtin").os.tag) {
+            .linux => {
+                var parts = std.mem.tokenizeScalar(u8, path, '/');
+                while (parts.next()) |part| if (part.len > Io.Dir.max_name_bytes) return true;
+            },
+            .windows => {
+                var parts = std.mem.tokenizeAny(u8, path, "/\\");
+                while (parts.next()) |part| {
+                    if (part.len <= std.os.windows.NAME_MAX) continue;
+                    const units = std.unicode.calcWtf16LeLen(part) catch return true;
+                    if (units > std.os.windows.NAME_MAX) return true;
+                }
+            },
+            else => {},
+        }
+        return false;
+    }
     fn lookupExists(v: *View, path: Str) !bool {
         if (v.existingPath(path) != null) return true;
         if (v.host.selfMount(path)) return false;
-        // A selection can fit in a path but exceed NAME_MAX in just one
-        // component. Zig's Linux stat backend treats that errno as a bug.
-        // Keep such text available to Look and chord arguments.
-        if (@import("builtin").os.tag == .linux) {
-            var parts = std.mem.tokenizeScalar(u8, path, '/');
-            while (parts.next()) |part| if (part.len > Io.Dir.max_name_bytes) return false;
-        }
+        if (oversizedComponent(path)) return false;
         _ = Io.Dir.cwd().statFile(v.host.io, path, .{}) catch |err| switch (err) {
             error.FileNotFound, error.NotDir, error.NameTooLong => return false,
             else => return err,
@@ -5097,10 +5127,16 @@ const View = struct {
         }
         if (hi == lo) return;
         if (lookup and !directory_entry) hi = trimUrl(text, .{ .start = lo, .end = hi }).end;
-        const needle = text[lo..hi];
+        const raw = text[lo..hi];
+        var needle: Str = raw;
         const bracketed = lookup and !directory_entry and isInclude(text, .{ .start = lo, .end = hi }, where.start == where.end and !selected_click);
-        if (lookup and !directory_entry and (selected_click or where.start != where.end) and addressSeparator(needle) != null)
-            literal_word = !try v.canLookFile(w, needle, bracketed);
+        if (lookup and !directory_entry and (selected_click or where.start != where.end) and !isUrl(raw)) {
+            if (selectedFilename(raw, hi < text.len)) |candidate| {
+                if (candidate.len != raw.len or addressSeparator(candidate) != null)
+                    literal_word = !try v.canLookFile(w, candidate, bracketed);
+                if (!literal_word) needle = candidate;
+            } else literal_word = true;
+        }
         const source = if (argument) |arg| try arg.resolve(v) else null;
         defer if (source) |src| src.deinit(v.host.a);
         const argtext = if (source) |src| src.path orelse src.text else "";
@@ -5126,7 +5162,7 @@ const View = struct {
             try w.record(v.host, 'M', op, start, start + runes(input), flags | if (expanded) @as(u8, 2) else 0, input);
             if (expanded) {
                 const q0 = runes(text[0..lo]);
-                const source_text = if (lookup and where.start == where.end and !selected_click and !directory_entry) lookupSource(needle) else needle;
+                const source_text = if (lookup and where.start == where.end and !selected_click and !directory_entry) lookupSource(needle) else raw;
                 try w.record(v.host, 'M', op, q0, q0 + runes(source_text), if (lookup) flags else 0, filename orelse source_text);
             }
             if (source) |src| {
@@ -5244,6 +5280,8 @@ const View = struct {
         // a named, empty window. A URL has no local file to load.
         const h = v.host;
         const name = try v.editPath(null, h.a, url);
+        // Keep Acme's slash-separated URL label even on Windows.
+        if (@import("builtin").os.tag == .windows) std.mem.replaceScalar(u8, name, '\\', '/');
         defer h.a.free(name);
         if (v.existingPath(url) orelse v.existingPath(name)) |other| {
             v.activate(other.id);
@@ -5317,10 +5355,10 @@ const View = struct {
         defer h.a.free(msg);
         try h.output(0, msg);
     }
-    fn editPath(v: *View, owner: ?*Window, a: Alloc, file: Str) !Str {
+    fn editPath(v: *View, owner: ?*Window, a: Alloc, file: Str) ![]u8 {
         return v.editPathAt(if (owner) |w| w.tag.items[0..w.name_len] else "", a, file);
     }
-    fn editPathAt(v: *View, name: Str, a: Alloc, file: Str) !Str {
+    fn editPathAt(v: *View, name: Str, a: Alloc, file: Str) ![]u8 {
         const cwd = try std.process.currentPathAlloc(v.host.io, a);
         defer a.free(cwd);
         const dir = if (std.mem.endsWith(u8, name, "/")) name else std.fs.path.dirname(name) orelse cwd;
@@ -7249,8 +7287,9 @@ const View = struct {
         if (v.sendLook(null, text, r)) return;
         const expanded = if (r.start == r.end) lookupRange(text, r.start, true) else r;
         const range = trimUrl(text, expanded);
-        const needle = text[range.start..range.end];
-        if (isUrl(needle)) return v.openUrl(null, needle, true);
+        const raw = text[range.start..range.end];
+        if (isUrl(raw)) return v.openUrl(null, raw, true);
+        const needle = if (r.start == r.end) raw else selectedFilename(raw, range.end < text.len) orelse return;
 
         // Row and column tags have no owning window. A bare address or
         // failed filename lookup cannot search or move the focused body.
@@ -11840,6 +11879,14 @@ test "Acme right button sweeps a phrase, cancels on a chord and sends direct ML 
     }
 }
 
+test "Acme Look checks each Windows filename component in UTF-16 units" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const pairs: [127][4]u8 = @splat("𐐷".*);
+    const full = std.mem.asBytes(&pairs) ++ "λ";
+    try std.testing.expect(!View.oversizedComponent("C:\\dir\\" ++ full ++ "/" ++ full));
+    try std.testing.expect(View.oversizedComponent("C:/dir/" ++ full ++ "λ\\child"));
+}
+
 test "Acme Look falls back from long names and counts the search limit in runes" {
     const t = std.testing;
     const a = t.allocator;
@@ -15582,6 +15629,38 @@ test "Acme missing addressed relative labels search locally despite absolute uns
     try t.expectEqual(source.id, v.focus);
     try t.expectEqual(text.len - item.len - 1, source.dot.start);
     try t.expectEqualStrings(item, text[source.dot.start..source.dot.end]);
+}
+
+test "Acme lookup validates selected filenames and keeps event coordinates" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.process.currentPathAlloc(t.io, a);
+    defer a.free(path);
+    const name = try std.fs.path.join(a, &.{ path, t.TmpDir.parent_dir_path, &tmp.sub_path, "source" });
+    defer a.free(name);
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try h.create(name);
+    for ([_]Str{ "hello!", "foo", "foo x" }) |file|
+        try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "one\ntwo\n" });
+    try w.replace(&h, zero, "hello! hello!\nfoo:2 foo:2\nfoo x foo x\n");
+    v.activate(w.id);
+    w.readers = 1;
+    try v.action(w, 'L', .{ .start = 0, .end = 6 }, false);
+    try v.action(w, 'L', .{ .start = 14, .end = 19 }, false);
+    try v.action(w, 'L', .{ .start = 14, .end = 18 }, false);
+    try v.action(w, 'L', .{ .start = 26, .end = 31 }, false);
+    try t.expectEqualStrings("ML0 6 0 6 hello!\nML14 19 5 5 foo:2\nML14 18 5 4 foo:\nML26 31 5 5 foo x\n", w.events.items);
+    try w.write(&h, .event, "ML0 6\n");
+    try v.replay();
+    try t.expectEqual(Range{ .start = 7, .end = 13 }, w.dot);
+    try t.expectEqual(1, h.windows.items.len);
 }
 
 test "Acme lookup events carry absolute filenames, addresses and source rune coordinates" {
