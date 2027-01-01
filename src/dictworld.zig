@@ -4,11 +4,13 @@ const tables = @import("tcsdata.zig");
 const chartab = @import("dictdata.zig").world;
 const Str = []const u8;
 
-pub fn size(record: Str) usize {
-    if (record.len < 6) return record.len;
+// worldnextoff uses all three declared lengths even after a short read.
+pub fn next(book: Str, start: usize) ?usize {
+    if (start >= book.len or book.len - start < 6) return null;
+    const record = book[start..];
     var total: usize = 6;
     for (0..3) |i| total += std.mem.readInt(u16, record[2 * i ..][0..2], .big);
-    return @min(total, record.len);
+    return start + total;
 }
 
 const Shift = enum { plain, jis, gb };

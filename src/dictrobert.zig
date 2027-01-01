@@ -5,6 +5,13 @@ const utf = @import("utf.zig");
 const metadata = @import("metadata.zig");
 const Str = []const u8;
 
+// robertnextoff aligns fromoff (the current address plus one), even
+// for an address outside the pointer file. Negative long results fail.
+pub fn pointerEnd(pos: usize) ?usize {
+    const next = ((pos +% 1) & ~@as(usize, 15)) +% 16;
+    return if (next > std.math.maxInt(isize)) null else next;
+}
+
 pub fn flexEnd(book: Str, pos: usize) ?usize {
     if (pos >= book.len) return null;
     const end = std.mem.findScalar(u8, book[pos + 1 ..], '$') orelse return null;
