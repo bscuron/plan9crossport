@@ -3813,6 +3813,10 @@ const View = struct {
         v.submitEntry(w) catch |err| {
             if (v.edit_reported) return;
             v.warning = if (v.prompt == .edit) switch (err) {
+                error.PatternExpected => "Edit: no address",
+                error.NoPattern => "Edit: no regular expression defined",
+                error.Search => "Edit: no match for regexp",
+                error.Substitution => "Edit: no substitution",
                 error.NoAddress => "Edit: command takes no address",
                 error.Address => "Edit: address out of range",
                 error.Order => "Edit: addresses out of order",
@@ -4794,6 +4798,13 @@ const View = struct {
         if (try v.editFileCommand(w, script)) return;
         try v.evaluateEdit(w, script, true);
     }
+    fn rememberEditPattern(h: *Host, pattern: Str) !void {
+        if (!eq(h.edit_pattern.items, pattern)) {
+            try h.edit_pattern.ensureTotalCapacity(h.a, pattern.len);
+            h.edit_pattern.clearRetainingCapacity();
+            h.edit_pattern.appendSliceAssumeCapacity(pattern);
+        }
+    }
     fn evaluateEdit(v: *View, w: *Window, script: Str, local: bool) !void {
         const h = v.host;
         var arena = std.heap.ArenaAllocator.init(h.a);
@@ -4811,17 +4822,15 @@ const View = struct {
         }
         const buffers = try a.alloc(sam.AcmeFile, windows.items.len);
         for (windows.items, buffers) |win, *f| f.* = .{ .name = win.tag.items[0..win.name_len], .text = win.doc.body.items, .dot = win.dot, .dirty = win.doc.dirty };
-        const result = sam.editAcme(h.io, a, h.a, buffers, script, h.edit_pattern.items, local) catch |err| switch (err) {
+        var pattern: Str = h.edit_pattern.items;
+        const evaluated = sam.editAcme(h.io, a, h.a, buffers, script, &pattern, local);
+        try rememberEditPattern(h, pattern);
+        const result = evaluated catch |err| switch (err) {
             error.AcmeMarkAddress => return h.output(0, "Edit: can't handle '\n"),
             error.AcmeMarkCommand => return h.output(0, "Edit: unknown command k\n"),
             error.AcmePosition => return h.output(0, "Edit: newline expected\n"),
             else => return err,
         };
-        if (!eq(h.edit_pattern.items, result.pattern)) {
-            try h.edit_pattern.ensureTotalCapacity(h.a, result.pattern.len);
-            h.edit_pattern.clearRetainingCapacity();
-            h.edit_pattern.appendSliceAssumeCapacity(result.pattern);
-        }
         // Collect the operands per file. Addresses in each file refer to
         // its original contents, even when an earlier read changes length.
         var first: ?usize = null;
@@ -4839,7 +4848,7 @@ const View = struct {
             const nested = buffers[i].nested;
             if (nested.op == 'e') return v.reloadEdit(a, windows.items, buffers);
             if (shell) {
-                try h.output(0, result.output);
+                try h.output(0, result);
                 if (count > 1) return Command.launchBatch(h, windows.items, buffers);
                 const cmd = try std.fmt.allocPrint(a, "{c} {s}", .{ nested.op, nested.arg });
                 const ranges = nested.ranges.items;
@@ -4891,7 +4900,7 @@ const View = struct {
             if (changed or !std.meta.eql(win.dot, f.dot)) try applyEdit(h, win, f);
             if (changed and windows.items.len > 1) win.doc.changes.items[win.doc.revision - 1].edit_group = h.edit_serial;
         }
-        try h.output(0, result.output);
+        try h.output(0, result);
     }
     // Limit undo and event records to the changed span. Never split a
     // UTF-8 rune at either end, even if two runes share a byte prefix.
@@ -5119,7 +5128,10 @@ const View = struct {
             // filters. Event replies and the in-memory evaluator cannot.
             var arena = std.heap.ArenaAllocator.init(h.a);
             defer arena.deinit();
-            if (try @import("sam.zig").editorIO(arena.allocator(), h.a, target.doc.body.items, target.dot, script)) |filter| {
+            var pattern: Str = h.edit_pattern.items;
+            const parsed = @import("sam.zig").editorIO(arena.allocator(), h.a, target.doc.body.items, target.dot, script, &pattern);
+            try rememberEditPattern(h, pattern);
+            if (try parsed) |filter| {
                 switch (filter.command[0]) {
                     'e', 'r', 'w' => return v.editFileIO(target, filter.where, filter.command),
                     else => return Command.start(h, target, filter.command, filter.where, null),
@@ -7834,6 +7846,47 @@ test "Acme pages preserve selection and Home and End scroll long UTF-8 lines in 
     try t.expectEqual(Range{ .start = 3, .end = 4 }, w.dot);
 }
 
+test "Acme Edit regexp survives failed matches and addressed filters" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("");
+    try w.doc.body.appendSlice(h.a, "αλβλ");
+    try t.expectError(error.NoPattern, v.editCommand(w, "//p"));
+    try t.expectError(error.Search, v.editCommand(w, "/missing/p"));
+    try t.expectEqualStrings("missing", h.edit_pattern.items);
+    try t.expectError(error.Substitution, v.editCommand(w, "#0,#1s/λ/x/"));
+    var arena = std.heap.ArenaAllocator.init(h.a);
+    defer arena.deinit();
+    var pattern: Str = h.edit_pattern.items;
+    const parse = @import("sam.zig").editorIO;
+    const filter = (try parse(arena.allocator(), h.a, w.doc.body.items, zero, "??|cat", &pattern)).?;
+    try t.expectEqual(6, filter.where.start);
+    const forward = (try parse(arena.allocator(), h.a, w.doc.body.items, filter.where, "//w file", &pattern)).?;
+    try t.expectEqual(2, forward.where.start);
+    try v.editCommand(w, ",s2 //X/");
+    try t.expectEqualStrings("αλβX", w.doc.body.items);
+}
+
+test "Acme Edit regexp expansion limits each capture in runes" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var v = View{ .host = &h, .font = undefined, .alternate = undefined, .target = undefined, .top = 16 };
+    const w = try h.create("");
+    var body: [8198 * 2 + 1]u8 = undefined;
+    for (0..8198) |i| @memcpy(body[i * 2 ..][0..2], "λ");
+    body[body.len - 1] = 'a';
+    try w.doc.body.appendSlice(h.a, &body);
+    try v.editCommand(w, ",s/(.+)/\\1X/");
+    try v.editCommand(w, ",s/.+/&X/");
+    try t.expectEqualStrings(&body, w.doc.body.items);
+    try t.expectEqualStrings("Edit: replacement string too long\nEdit: right hand side too long in substitution\n", h.get(h.error_window.?).?.doc.body.items);
+    try v.editCommand(w, ",s/(λ+)a/\\1\\&\\0\\");
+    try t.expectEqualStrings(body[0 .. body.len - 1].* ++ "&0\\", w.doc.body.items);
+}
+
 test "Acme Edit groups accept inline members and discard queued writes on a syntax error" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -9478,11 +9531,12 @@ test "addressed Acme filters scope editout to one window and one command" {
     var arena = std.heap.ArenaAllocator.init(h.a);
     defer arena.deinit();
     const parse = @import("sam.zig").editorIO;
-    const filter = (try parse(arena.allocator(), h.a, w.doc.body.items, zero, "2 |cat")).?;
+    var pattern: Str = "";
+    const filter = (try parse(arena.allocator(), h.a, w.doc.body.items, zero, "2 |cat", &pattern)).?;
     try t.expectEqualStrings("λ\n", w.doc.body.items[filter.where.start..filter.where.end]);
     try t.expectEqualStrings("|cat", filter.command);
-    try t.expectEqual(null, try parse(arena.allocator(), h.a, w.doc.body.items, zero, ",s/o/|/"));
-    try t.expectEqual(null, try parse(arena.allocator(), h.a, w.doc.body.items, zero, ",x/o/|cat"));
+    try t.expectEqual(null, try parse(arena.allocator(), h.a, w.doc.body.items, zero, ",s/o/|/", &pattern));
+    try t.expectEqual(null, try parse(arena.allocator(), h.a, w.doc.body.items, zero, ",x/o/|cat", &pattern));
     try w.beginFilter();
     try t.expectError(error.FilterInProgress, w.beginFilter());
     const other = try h.create("");

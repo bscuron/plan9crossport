@@ -304,6 +304,33 @@ const Editor = struct {
             }
         }
     }
+    // Acme's s_cmd copies each referenced match through a Rune buffer.
+    // A final backslash without a following character is literal.
+    fn acmeSubstitute(e: *Editor, groups: []const ?re.Span, replacement: Str, out: *Io.Writer) !void {
+        const rbufsize = (32 * 1024 + 24) / 4; // (Maxblock + IOHDRSZ) / sizeof(Rune)
+        var i: usize = 0;
+        while (i < replacement.len) : (i += 1) {
+            var group: usize = 0;
+            if (replacement[i] == '\\' and i + 1 < replacement.len) {
+                i += 1;
+                if (replacement[i] < '1' or replacement[i] > '9') {
+                    try out.writeByte(replacement[i]);
+                    continue;
+                }
+                group = replacement[i] - '0';
+            } else if (replacement[i] != '&') {
+                try out.writeByte(replacement[i]);
+                continue;
+            }
+            const capture = groups[group] orelse continue;
+            const text = e.text[capture.start..capture.end];
+            if (text.len > rbufsize and runeCount(text) > rbufsize) {
+                if (group == 0) return e.acmeError("right hand side too long in substitution", .{});
+                return e.acmeError("replacement string too long", .{});
+            }
+            try out.writeAll(text);
+        }
+    }
     fn regex(e: *Editor, p: *Parser, delim: u8) !re.Regex {
         if (delim == 0) return error.PatternExpected;
         if (e.owner) |m| return m.regex(p, delim);
@@ -713,7 +740,8 @@ const Editor = struct {
                     }
                     return;
                 }
-                const nth = if (cmd == 's') @max(1, try p.num(1)) else 1;
+                const nth = if (cmd == 's' and (!e.acme_edit or !blank)) @max(1, try p.num(1)) else 1;
+                if (cmd == 's' and e.acme_edit) p.skip();
                 const delim = p.take();
                 if (std.ascii.isAlphanumeric(delim) or delim == '\\') return e.badDelimiter(delim);
                 var r = re.EditorMatcher{ .re = try e.regex(&p, delim) };
@@ -741,7 +769,10 @@ const Editor = struct {
                     if (cmd == 's') {
                         if (n >= nth) {
                             var value = Io.Writer.Allocating.init(e.a);
-                            try m.substitute(e.text, replacement, &value.writer);
+                            if (e.acme_edit)
+                                try e.acmeSubstitute(&m.groups, replacement, &value.writer)
+                            else
+                                try m.substitute(e.text, replacement, &value.writer);
                             try e.change(hit, value.written());
                             if (!global) break;
                         }
@@ -1250,11 +1281,13 @@ test "sam nested changes use the original coordinates" {
 
 /// Extract top-level I/O only for an explicit editor prompt. The caller
 /// retains control of file identity, overwrite checks and child processes.
-pub fn editorIO(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: Str) !?struct { where: Range, command: Str } {
+pub fn editorIO(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: Str, pattern: *Str) !?struct { where: Range, command: Str } {
     if (std.mem.indexOfAny(u8, script, "<>|erw") == null) return null;
     if (dot.start > dot.end or dot.end > text.len) return error.Address;
     var unused = Io.Writer.fixed(&.{});
     var e = Editor{ .acme_edit = true, .a = arena, .scratch = scratch, .text = text, .dot = dot, .out = &unused };
+    e.last = pattern.*;
+    errdefer pattern.* = e.last;
     var p = Parser{ .s = script };
     p.skip();
     const address = try e.address(&p, dot);
@@ -1265,6 +1298,7 @@ pub fn editorIO(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: Str
         'e' => if (address != null) return error.NoAddress else span(0, text.len),
         else => return null,
     };
+    pattern.* = e.last;
     return .{ .where = where, .command = p.s };
 }
 
@@ -1342,10 +1376,12 @@ pub const AcmeFile = struct {
 
 /// Stage changes against existing Acme documents only. The editor owns
 /// file operations and processes. No Editor here has an IO or shell handle.
-pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script: Str, previous: Str, local: bool) !struct { output: Str, pattern: Str } {
+pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script: Str, pattern: *Str, local: bool) !Str {
     var output = Io.Writer.Allocating.init(arena);
     const env = std.process.Environ.Map.init(arena);
-    var menu = Menu{ .a = arena, .scratch = scratch, .io = io, .out = &output.writer, .shell = .{ .env = &env, .graphical = true }, .last_pattern = previous };
+    var menu = Menu{ .a = arena, .scratch = scratch, .io = io, .out = &output.writer, .shell = .{ .env = &env, .graphical = true }, .last_pattern = pattern.* };
+    // Acme getregexp records lastpat before trying the match.
+    defer pattern.* = menu.last_pattern;
     if (files.len == 0) return error.NoFile;
     const editors = try arena.alloc(Editor, files.len);
     for (files, editors) |f, *e| {
@@ -1364,7 +1400,7 @@ pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script:
             if (err != error.AcmeDiagnostic) return err;
             // The host executes deferred file operations only on success.
             for (files) |*file| file.nested = .{};
-            return .{ .output = menu.acme_error.?, .pattern = menu.last_pattern };
+            return menu.acme_error.?;
         };
         for (files) |file| if (file.nested.op != 0) {
             for (files, editors) |f, *e| if (e.revision != 0 or !std.mem.eql(u8, f.text, e.text)) return error.MixedCommands;
@@ -1378,7 +1414,7 @@ pub fn editAcme(io: Io, arena: Alloc, scratch: Alloc, files: []AcmeFile, script:
         f.text = e.text;
         f.dot = e.dot;
     }
-    return .{ .output = output.written(), .pattern = menu.last_pattern };
+    return output.written();
 }
 
 /// Execute a single sam command on the caller's text. The result borrows
