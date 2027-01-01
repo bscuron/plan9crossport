@@ -76,11 +76,11 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     env.pop("DEVDRAW", None)
     checks = 0
 
-    def run(executable, args, data=b"", status=0, output=b""):
+    def run(executable, args, data=b"", status=0, output=b"", *, variables=None):
         nonlocal checks
         print(executable.name, *(a if len(a) <= 120 else a[:117] + "..." for a in args), flush=True)
         working = prefix / "bin" if args[:1] == ["time"] or executable.name in ("rio-test.exe", "rio-term.exe", "window-test.exe") else cwd
-        result = subprocess.run([*runner, str(executable), *args], cwd=working, env=env,
+        result = subprocess.run([*runner, str(executable), *args], cwd=working, env=env if variables is None else variables,
                                 input=data, capture_output=True, timeout=90)
         if result.returncode != status or (output is not None and result.stdout != output):
             raise RuntimeError(
@@ -88,6 +88,22 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
                 f"stdout {result.stdout[:200]!r}, stderr {result.stderr[:2400]!r}")
         checks += 1
         return result
+
+    # Match the rc code printed by getflags and the usage line assembled
+    # from the same environment. Keep these variables local to the probes.
+    flags = dict(env, flagfmt="a,λ,o name,r from to", args="file...")
+    flags["0"] = "dir/π"
+    for cmd in ([nine, "usage"], [prefix / "bin" / ("usage" + ext)]):
+        usage = run(cmd[0], [*cmd[1:], "ignored"], status=1, variables=flags)
+        if usage.stderr != "usage: π [-aλ] [-o name] [-r from to] file...\n".encode():
+            raise RuntimeError(f"unexpected usage message: {usage.stderr!r}")
+    for cmd in ([nine, "getflags"], [prefix / "bin" / ("getflags" + ext)]):
+        run(cmd[0], [*cmd[1:], "-aλoout", "-r", "a'b", "x y", "--", "-a"], variables=flags,
+            output=("flaga=()\nflagλ=()\nflago=()\nflagr=()\nflaga=1\nflagλ=1\n"
+                    "flago=(out)\nflagr=('a''b' 'x y')\n*=(-a)\nstatus=''\n").encode())
+        missing = run(cmd[0], [*cmd[1:], "-r", "one"], variables=flags)
+        if missing.stderr != b"status=usage\n":
+            raise RuntimeError(f"unexpected getflags error: {missing.stderr!r}")
 
     section = b"-----BEGIN TEST DATA-----\nYQBiY2Q=\n-----END TEST DATA-----\n"
     run(nine, ["pemencode", "TEST DATA"], b"a\0bcd", output=section)
