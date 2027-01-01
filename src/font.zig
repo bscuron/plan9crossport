@@ -60,7 +60,6 @@ const Range = struct {
     offset: u16,
     path: Str,
     sub: ?Subfont = null,
-    missing: bool = false,
 };
 pub const Font = struct {
     arena: std.heap.ArenaAllocator,
@@ -248,30 +247,37 @@ pub const Font = struct {
         return error.FileNotFound;
     }
     pub fn glyph(f: *Font, rune: u21) !?Glyph {
-        return try f.glyphExact(rune) orelse if (rune == 0) null else f.glyphExact(0);
+        return f.lookup(rune, true);
     }
     pub fn glyphExact(f: *Font, rune: u21) !?Glyph {
+        return f.lookup(rune, false);
+    }
+    fn lookup(f: *Font, rune: u21, comptime fallback: bool) !?Glyph {
+        // loadchar stops at the first matching descriptor, even when
+        // its subfont is unavailable or the glyph has no advance.
         for (f.ranges) |*r| {
-            if (rune < r.low or rune > r.high or r.missing) continue;
+            if (rune < r.low or rune > r.high) continue;
             if (r.sub == null and f.outline != null) r.sub = try f.outline.?.block(f.arena.allocator(), r.low, @divTrunc(f.height, f.scale), true);
             if (r.sub == null and f.generated != null) r.sub = try f.generated.?.block(f.arena.allocator(), r.low);
             if (r.sub == null and f.pcf != null) r.sub = try f.pcf.?.block(f.arena.allocator(), r.low);
             if (r.sub == null) r.sub = f.read(r.path) catch |err| switch (err) {
-                error.FileNotFound => {
-                    r.missing = true;
-                    continue;
-                },
+                error.FileNotFound => break,
                 else => return err,
             };
             const sf = &r.sub.?;
             const index = @as(usize, rune - r.low) + r.offset;
-            if (index + 1 >= sf.table.len / 6) continue;
+            if (index + 1 >= sf.table.len / 6 or sf.table[6 * index + 5] == 0) {
+                // TryPJW tests the translated index here. Index zero
+                // already denotes the missing-character slot.
+                if (index == 0) return null;
+                break;
+            }
             const ch = sf.table[6 * index ..];
-            if (ch[5] == 0) continue;
             const rect = draw.Rect(std.mem.readInt(u16, ch[0..2], .little), ch[2], std.mem.readInt(u16, ch[6..8], .little), ch[3]);
             if (!draw.rectinrect(rect, sf.bits.r)) return error.BadSubfont;
             return .{ .image = sf.bits, .rect = rect, .bearing = @as(i32, @as(i8, @bitCast(ch[4]))) * f.scale, .advance = @as(i32, ch[5]) * f.scale, .baseline = f.ascent - sf.ascent * f.scale, .scale = f.scale };
         }
+        if (fallback and rune != 0) return f.lookup(0, false);
         return null;
     }
     pub fn runeWidth(f: *Font, rune: u21) !i32 {
@@ -287,6 +293,26 @@ pub const Font = struct {
         return width;
     }
 };
+
+test "first matching range controls fallback even when rune zero is missing" {
+    const t = std.testing;
+    var f = try Font.embedded(t.io, t.allocator, @embedFile("font/lucm/latin1.9"));
+    defer f.deinit();
+    const valid = f.ranges[0];
+    var missing = valid;
+    missing.offset = 500;
+    var ranges = [_]Range{ missing, valid };
+    f.ranges = &ranges;
+    try t.expect(try f.glyphExact('A') == null);
+    try t.expect(try f.glyph('A') == null);
+    try t.expect(try f.glyph(0) == null);
+    // Restrict the first range to 'A' so the second supplies rune zero.
+    ranges[0].low = 'A';
+    ranges[0].high = 'A';
+    ranges[1].offset = 'F';
+    const replacement = (try f.glyph(0)).?;
+    try t.expectEqual(replacement.rect, (try f.glyph('A')).?.rect);
+}
 
 test "fixed Unicode subfonts, measurement and clipped rendering" {
     var f = try Font.open(std.testing.io, std.testing.allocator, "src/font/fixed/unicode.9x15.font");

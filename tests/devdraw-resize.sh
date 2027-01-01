@@ -921,6 +921,8 @@ void displayformats(void) {
         Font *f=openfont(display,getenv("P9_TEST_FONT"));
         if(!f || stringwidth(f,"A")!=widths[i] || stringwidth(f,"B")!=9)
             sysfatal("subfont depth %d: %r",limits[i]);
+        if(stringwidth(f,"CCDEFGH")!=36+2*widths[i])
+            sysfatal("overlapping range depth %d: %r",limits[i]);
         freefont(f);
     }
     screen->depth=depth;
@@ -1019,6 +1021,10 @@ void curves(void) {
     if(getwindow(display,Refbackup)<0)sysfatal("restore normal DPI: %r");
     string(dst,Pt(2,45),ink,ZP,bitmap,"Wg");
     freefont(bitmap);
+    Font *overlap=openfont(display,getenv("P9_TEST_FONT"));
+    if(!overlap || string(dst,Pt(25,1),display->black,ZP,overlap,"CCDEFGH").x!=77)
+        sysfatal("overlap text: %r");
+    freefont(overlap);
     if(unloadimage(dst,dst->r,pixels,sizeof pixels)!=sizeof pixels)
         sysfatal("read pixels: %r");
     freefont(font);
@@ -1170,7 +1176,21 @@ kill -0 "$server"
 unset font visibleclicks
 # Different advances identify the selected subfont independently of its name.
 export P9_TEST_FONT="$tmp/choices.font"
-printf '20 16\n65 65 65 choices\n66 66 66 *default*\n' >"$P9_TEST_FONT"
+# C has a missing file, D an invalid offset, and E and G zero-width glyphs.
+# Each also has a later usable range. Rune 0 maps to the default 'F'.
+cat >"$P9_TEST_FONT" <<'FONT'
+20 16
+0 0 70 *default*
+65 65 65 choices
+66 66 66 *default*
+67 67 67 absent
+68 68 500 choices
+69 69 0 blank
+71 71 1 blank
+67 72 67 choices
+FONT
+printf '%11s %11d %11d %11d %11d \000%11d %11d %11d ' k1 0 0 1 1 2 1 1 >"$tmp/blank"
+printf '\000\000\000\000\000\000\000\000\000\000\000\000\001\000\000\000\000\000' >>"$tmp/blank"
 cp src/font/fixed/4x6.0000 "$tmp/choices"
 cp src/font/fixed/5x7.0000 "$tmp/choices.0"
 cp src/font/fixed/6x10.0000 "$tmp/choices.1"
