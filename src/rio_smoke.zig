@@ -433,6 +433,28 @@ fn screenSized(init: std.process.Init, host: HWND, pid: u32, client: HWND) !void
     try mouse(host, 0x205, px + 310, py + 190);
     try expectBox(client, .{ .left = primary.left + 310, .top = primary.top + 190, .right = primary.right + 310, .bottom = primary.bottom + 190 });
     try expectFrames(pid, 0);
+    // Plain Hide preserves the borderless client's visible origin.
+    // A size-only request uses rio's logical origin one border inside.
+    try desktopCommand(host, 5, client, false);
+    try desktopCommand(host, 6, client, true);
+    try expectBox(client, .{ .left = primary.left + 310, .top = primary.top + 190, .right = primary.right + 310, .bottom = primary.bottom + 190 });
+    try expectFrames(pid, 0);
+    try desktopCommand(host, 5, client, false);
+    if (SetWindowPos(client, null, 0, 0, width + 20, height + 10, 0x16) == 0) return error.ScreenPlacement;
+    try desktopCommand(host, 6, client, true);
+    try expectBox(client, .{ .left = primary.left + 314, .top = primary.top + 194, .right = primary.right + 334, .bottom = primary.bottom + 204 });
+    try expectFrames(pid, 0);
+    try desktopCommand(host, 5, client, false);
+    if (SetWindowPos(client, null, 0, 0, 320, 180, 0x16) == 0) return error.ScreenPlacement;
+    _ = ShowWindow(client, 4);
+    try expectFrames(pid, 4);
+    try expectFocus(client, "hidden client restored at smaller size");
+    try expectBox(client, .{ .left = primary.left + 314, .top = primary.top + 194, .right = primary.left + 634, .bottom = primary.top + 374 });
+    try desktopCommand(host, 5, client, false);
+    if (SetWindowPos(client, null, primary.left + 200, primary.top + 100, width, height, 0x14) == 0) return error.ScreenPlacement;
+    try desktopCommand(host, 6, client, true);
+    try expectFrames(pid, 0);
+    try expectBox(client, .{ .left = primary.left + 200, .top = primary.top + 100, .right = primary.right + 200, .bottom = primary.bottom + 100 });
     const x = @min(primary.right, area.right) - 1;
     const y = @min(primary.bottom, area.bottom) - 1;
     const right = x - area.left;

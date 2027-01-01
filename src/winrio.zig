@@ -1022,6 +1022,17 @@ const Manager = struct {
         m.focus(h);
     }
     fn unhide(m: *Manager, c: *Client, h: HWND) void {
+        // After a borderless Move, the visible origin and rio's logical
+        // origin differ by one border. configurereq uses the latter when
+        // the hidden client requests a resize without moving.
+        if (c.borderless) if (c.placement) |last| {
+            var r: Rect = undefined;
+            if (GetWindowRect(h, &r) != 0 and !std.meta.eql(last.native, r) and
+                r.left == last.native.left and r.top == last.native.top)
+            {
+                _ = SetWindowPos(h, null, r.left + border, r.top + border, 0, 0, 0x15);
+            }
+        };
         m.history.remove(h);
         c.desktop = m.desktop;
         c.state = .mapped;
