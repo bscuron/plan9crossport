@@ -67,30 +67,39 @@ fn runes(text: Str) usize {
     return n;
 }
 
-fn listing(w: *Io.Writer, line: Str) !void {
-    var s = line;
-    var col: usize = 0;
-    while (utf.decode(s)) |c| {
-        if (col > 64) {
-            try w.writeAll("\\\n\t");
-            col = 8;
+// putchr wraps by display column but flushes by buffered byte count.
+// putshst resets the column after any number prefix, not before it.
+const Listing = struct {
+    const limit = 70 - 6; // LINELEN - BELL
+    column: usize = 0,
+    pending: usize = 0,
+
+    fn write(l: *Listing, w: *Io.Writer, line: Str) !void {
+        var s = line;
+        while (utf.decode(s)) |c| {
+            if (l.column > limit) {
+                try w.writeAll("\\\n\t");
+                l.column = 8;
+                l.pending += 3;
+            }
+            var buf: [16]u8 = undefined;
+            const text: Str = switch (c.value) {
+                8 => "\\b",
+                '\t' => "\\t",
+                '\\' => "\\\\",
+                32...91, 93...126 => s[0..1],
+                128...65535 => try std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{c.value}),
+                65536...0x10ffff => try std.fmt.bufPrint(&buf, "\\U{x:0>8}", .{c.value}),
+                else => try std.fmt.bufPrint(&buf, "\\x{x:0>2}", .{c.value}),
+            };
+            try w.writeAll(text);
+            l.column += text.len;
+            l.pending += text.len;
+            if (l.pending >= limit) l.pending = 0;
+            s = s[c.width..];
         }
-        var buf: [16]u8 = undefined;
-        const text: Str = switch (c.value) {
-            8 => "\\b",
-            '\t' => "\\t",
-            '\\' => "\\\\",
-            32...91, 93...126 => s[0..1],
-            128...65535 => try std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{c.value}),
-            65536...0x10ffff => try std.fmt.bufPrint(&buf, "\\U{x:0>8}", .{c.value}),
-            else => try std.fmt.bufPrint(&buf, "\\x{x:0>2}", .{c.value}),
-        };
-        try w.writeAll(text);
-        col += text.len;
-        s = s[c.width..];
     }
-    if (std.mem.endsWith(u8, line, " ")) try w.writeAll("\\n");
-}
+};
 
 const Line = struct {
     id: usize,
@@ -125,6 +134,7 @@ const Editor = struct {
     previous: ?Undo = null,
     page: usize = 20,
     browse_mode: u8 = 'p',
+    list_column: usize = 0,
     quitting: bool = false,
     seekable: bool = false,
     failed_path: Str = "",
@@ -137,9 +147,22 @@ const Editor = struct {
     fn print(e: *Editor, first: usize, last: usize, mode: u8) !void {
         if (first == 0 or first > last or last > e.lines.items.len) return error.Address;
         for (e.lines.items[first - 1 .. last], first..) |line, i| {
-            if (mode == 'n') try e.out.print("{d}\t", .{i});
-            if (mode == 'N') try e.out.print("{d}\\t", .{i});
-            if (mode == 'l' or mode == 'N') try listing(e.out, line.read()) else try e.out.writeAll(line.read());
+            const text = line.read();
+            if (mode == 'l' or mode == 'N') {
+                var list: Listing = .{ .column = e.list_column };
+                if (mode == 'N') {
+                    var buf: [32]u8 = undefined;
+                    try list.write(e.out, try std.fmt.bufPrint(&buf, "{d}\t", .{i}));
+                }
+                list.column = 0;
+                try list.write(e.out, text);
+                if (list.pending != 0 and std.mem.endsWith(u8, text, " ")) try e.out.writeAll("\\n");
+                e.list_column = list.column;
+            } else {
+                e.list_column = 0;
+                if (mode == 'n') try e.out.print("{d}\t", .{i});
+                try e.out.writeAll(text);
+            }
             try e.out.writeByte('\n');
         }
         e.dot = last;
@@ -182,6 +205,7 @@ const Editor = struct {
                 } else try utf.write(&line.writer, r.value);
             } else {
                 if (!file or n == 0) break;
+                e.list_column = 0;
                 try e.out.writeAll("'\\n' appended\n");
             }
             if (overflow) break;
@@ -485,8 +509,8 @@ const Editor = struct {
             first = @min(1, len);
             last = len;
         }
-        if (first == 0 and std.mem.findScalar(u8, "cdjklnpmPstux", op) != null) return error.Address;
-        if (first == 0 and len != 0 and std.mem.findScalar(u8, "bgvwW", op) != null) return error.Address;
+        if (first == 0 and std.mem.findScalar(u8, "bcdjklnpmPstux", op) != null) return error.Address;
+        if (first == 0 and len != 0 and std.mem.findScalar(u8, "gvwW", op) != null) return error.Address;
         if (given and std.mem.findScalar(u8, "eEfqQ!", op) != null) return error.Address;
         if (std.mem.findScalar(u8, "aciudjplnPqQ=", op) != null and !validSuffix(s)) return error.Syntax;
         var suffix: u8 = 0;
@@ -496,7 +520,14 @@ const Editor = struct {
                 const numbered_list = (op == 'n' and mode == 'l') or (op == 'l' and mode == 'n');
                 return e.print(first, last, if (numbered_list) 'N' else mode);
             },
-            '=' => try e.out.print("{d}\n", .{last}),
+            '=' => {
+                if (std.mem.eql(u8, s, "l")) {
+                    var list: Listing = .{ .column = e.list_column };
+                    var buf: [32]u8 = undefined;
+                    try list.write(e.out, try std.fmt.bufPrint(&buf, "{d}", .{last}));
+                    try e.out.writeByte('\n');
+                } else try e.out.print("{d}\n", .{last});
+            },
             'a', 'i', 'c' => {
                 if (op == 'i' and given and first == 0) return error.Address;
                 const start = if (op == 'a') last else if (op == 'i') last -| 1 else first -| 1;
@@ -612,7 +643,10 @@ const Editor = struct {
                 }
                 if (path.len == 0 and op != 'f') return error.NoFile;
                 if (e.saved.len == 0 or op == 'e' or op == 'E' or op == 'f') e.saved = path;
-                if (op == 'f') return e.out.print("{s}\n", .{path});
+                if (op == 'f') {
+                    e.list_column = 0;
+                    return e.out.print("{s}\n", .{path});
+                }
                 if (op == 'e' or op == 'E') {
                     e.lines.clearRetainingCapacity();
                     e.marks = @splat(0);
@@ -631,7 +665,10 @@ const Editor = struct {
             '!' => {
                 try e.out.flush();
                 _ = try @import("rc.zig").run(e.io, e.gpa, e.env, &.{ "-c", try e.a.dupeSentinel(u8, s, 0) }, e.stdout);
-                if (e.verbose) try e.out.writeAll("!\n");
+                if (e.verbose) {
+                    e.list_column = 0;
+                    try e.out.writeAll("!\n");
+                }
                 return;
             },
             else => return error.Syntax,
@@ -658,6 +695,7 @@ const Editor = struct {
             };
             e.command(s, input, false) catch |err| {
                 if (err == error.WriteFailed or err == error.OutOfMemory) return err;
+                e.list_column = 0;
                 try e.out.print("?{s}\n", .{e.failed_path});
                 e.failed_path = "";
                 // The original error handler seeks stdin to its end. This

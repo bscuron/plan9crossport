@@ -130,3 +130,18 @@ with tempfile.TemporaryDirectory() as tmp:
                 ",s/[a-b-d]+/X/g", r"1s/(a*)(a*)/[\1][\2]/",
                 "g/[" + "x" * 32 + "]/p", "/" + "(" * 20 + "x" + ")" * 20 + "/p"):
         check((cmd + "\n.=\n,p\nw dest\nQ\n").encode(), "src")
+
+    # Browse keeps both the page size and the format. An empty buffer
+    # rejects b before parsing either setting.
+    check(b"b1n\na\none\ntwo\nthree\n.\n1b\nQ\n")
+    src.write_bytes(b"a\tb\none\ntwo\nthree\nfour\nfive\n")
+    for cmd in ("1b1n\nb\nb-\n1b0", "1b2l\n3b-\n1bp\nb", "1b1n\n1b2z\n1b",
+                "1,5b-3n\n2b+\n1b-0l\n1b", "1b1l\n0b3n\n1b"):
+        check((cmd + "\n.=\nQ\n").encode(), "src")
+
+    # putchr flushes at 64 bytes and wraps after column 64. A numbered
+    # listing inherits the previous column for its escaped prefix.
+    for n in (61, 63, 64, 65, 66, 125, 126):
+        src.write_bytes((b"x" * (n - 1) + b" \n") * 2 +
+                        ("界" * 10 + "\t \n").encode())
+        check(b",l\n,nl\n1l\n2ln\n1l\n=l\n1b2l\nQ\n", "src")
