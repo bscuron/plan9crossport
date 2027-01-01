@@ -255,6 +255,12 @@ with tempfile.TemporaryDirectory() as home:
     compare("eqn", "absent.eq", normalize_program=True)
     for expression in ('include absent.eq', 'include "missing name"', 'x include absent.eq y'):
         compare("eqn", data=f".EQ\n{expression}\n.EN\n".encode(), normalize_program=True)
+    (root / "middle.eq").write_text("define term !x!\ninclude bad.eq\n")
+    for body in ("include absent.eq\n", 'include "absent.eq"\n', "x + include absent.eq y\n",
+                 "include absent.eq\nnext"):
+        (root / "bad.eq").write_text(body)
+        for parent in ("include middle.eq", 'include "bad.eq"'):
+            compare("eqn", data=f"preface\n.EQ\n{parent}\n.EN\n".encode(), normalize_program=True)
     tables = [
         ("c s l, l l l", "header\tend\na\tb\tc"),
         ("c s s, l n l", "wide heading\nb\t2.3\tc"),
