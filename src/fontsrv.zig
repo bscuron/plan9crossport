@@ -197,11 +197,7 @@ const Path = struct {
         switch (path.kind) {
             .descriptor => try faces[path.face].descriptor(w, path.size),
             .subfont => try faces[path.face].subfont(a, w, path.size, path.aa, path.lo),
-            else => {
-                var listing = Directory{ .path = path, .faces = faces };
-                var i: usize = 0;
-                while (listing.next(i)) |s| : (i += 1) try w.print("{s}{s}\n", .{ s.name, if (s.qid.kind != 0) @as(Str, "/") else "" });
-            },
+            else => unreachable, // directory reads use Directory.next
         }
     }
 };
@@ -240,6 +236,47 @@ const Host = struct {
     faces: []Face,
     mutex: Io.Mutex = .init,
     debug: bool = false,
+    // Like fontsrv's fake Srv, drive xread locally without a transport.
+    fn dump(h: *Host, name: Str, marker: bool, out: *Io.Writer, err: *Io.Writer) !u8 {
+        var path = Path{};
+        var parts = std.mem.tokenizeScalar(u8, name, '/');
+        while (parts.next()) |part| {
+            if (eq(part, ".")) continue;
+            if (try Path.walk1(h.faces, &path, part)) |reason| {
+                const end = @intFromPtr(part.ptr) - @intFromPtr(name.ptr) + part.len;
+                try err.print("{s}: {s}\n", .{ name[0..end], reason });
+                return 1;
+            }
+        }
+        var session_state = Session.init(h);
+        defer session_state.reset();
+        const ref = (try session_state.fids.alloc(1)).?;
+        ref.value.path = path;
+        ref.close();
+        var read = Msg{ .kind = .Tread, .fid = 1, .count = 4096 };
+        while (true) {
+            const reply = try session_state.dispatch(&read, null);
+            if (reply.kind == .Rerror) {
+                try err.print("reading {s}: {s}\n", .{ name, reply.ename });
+                return 1;
+            }
+            if (reply.data.len == 0) return 0;
+            if (marker and read.offset == 0) try out.writeByte(1);
+            read.offset += reply.data.len;
+            if (!path.isDir()) {
+                try out.writeAll(reply.data);
+                continue;
+            }
+            var entries = reply.data;
+            while (entries.len > 0) {
+                const len = 2 + @as(usize, std.mem.readInt(u16, entries[0..2], .little));
+                const entry = try p.Stat.decode(entries[0..len]);
+                try out.print("{s}{s}\n", .{ entry.name, if (entry.mode & 0x80000000 != 0) @as(Str, "/") else "" });
+                entries = entries[len..];
+            }
+        }
+    }
+
     fn session(h: *Host, in: *Io.Reader, out: *Io.Writer) !void {
         var s = Session.init(h);
         var server = Server.init(h.io, h.a, out);
@@ -394,40 +431,46 @@ fn catalogue(io: Io, a: Alloc, root: Str, system: bool) ![]Face {
     }
     return faces.items;
 }
+fn usage() u8 {
+    std.debug.print("usage: fontsrv [-m mtpt]\nor fontsrv -p path\n", .{});
+    return 1;
+}
+
 pub fn run(io: Io, gpa: Alloc, user: Str, env: *const Env, argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var name: Str = "font";
     var print: u32 = 0;
     var debug = false;
+    var fuse_debug = false;
+    var mount = false;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
         const arg = args[0];
         args = args[1..];
+        if (eq(arg, "--")) break;
         for (arg[1..], 2..) |flag, end| switch (flag) {
             'D' => debug = true,
-            's' => {
-                name = try @import("services.zig").value(arg[end..], &args);
+            'F' => fuse_debug = true,
+            's', 'm' => {
+                const value = @import("services.zig").value(arg[end..], &args) catch return usage();
+                if (flag == 's') name = value else mount = true;
                 break;
             },
-            'm' => return error.MountUnsupported,
             'p' => print += 1,
-            else => return error.Usage,
+            else => return usage(),
         };
     }
-    if (args.len != @as(usize, @intFromBool(print > 0))) return error.Usage;
+    if (args.len != @as(usize, @intFromBool(print > 0)) or (print > 0 and (debug or fuse_debug))) return usage();
+    if (mount and print == 0) return error.MountUnsupported;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const root = env.get("PLAN9") orelse try std.fs.path.resolve(a, &.{ try std.process.executableDirPathAlloc(io, a), ".." });
     const faces = try catalogue(io, a, root, true);
-    if (print > 0) {
-        var path = Path{};
-        var parts = std.mem.tokenizeScalar(u8, args[0], '/');
-        while (parts.next()) |part| path = try path.walk(faces, part);
-        if (print > 1) try out.writeByte(1);
-        try path.write(faces, a, out);
-        return 0;
-    }
     var h = Host{ .io = io, .a = gpa, .faces = faces, .debug = debug };
+    if (print > 0) {
+        var stderr = Io.File.stderr().writerStreaming(io, &.{});
+        return h.dump(args[0], print > 1, out, &stderr.interface);
+    }
     try @import("post9p.zig").serve(io, gpa, user, env, name, &h, Host.session);
     return 0;
 }
@@ -632,4 +675,49 @@ test "fontsrv xread stops at subfont image header, bitmap and metrics boundaries
         try t.expectEqual(n, got.len);
         if (n > 0) try t.expectEqualSlices(u8, data[off..][0..n], got);
     }
+}
+
+test "fontsrv fake reads mark only nonempty dumps and report the failing path prefix" {
+    const t = std.testing;
+    var host = Host{ .io = t.io, .a = t.allocator, .faces = &.{} };
+    var output = Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    var errors = Io.Writer.Allocating.init(t.allocator);
+    defer errors.deinit();
+    try t.expectEqual(0, try host.dump(".", true, &output.writer, &errors.writer));
+    try t.expectEqual(0, output.written().len);
+    var names: [100][16]u8 = undefined;
+    var faces: [100]Face = undefined;
+    var expected = Io.Writer.Allocating.init(t.allocator);
+    defer expected.deinit();
+    try expected.writer.writeByte(1);
+    for (&faces, &names, 0..) |*face, *name, i| {
+        face.* = .{ .name = try std.fmt.bufPrint(name, "Face{d}", .{i}) };
+        try expected.writer.print("Face{d}/\n", .{i});
+    }
+    host.faces = &faces;
+    try t.expectEqual(1, try host.dump("Face0/not-a-size/font", true, &output.writer, &errors.writer));
+    try t.expectEqualStrings("Face0/not-a-size: file not found\n", errors.written());
+    try t.expectEqual(0, try host.dump(".", true, &output.writer, &errors.writer));
+    try t.expectEqual(791, output.written().len);
+    try t.expectEqualStrings(expected.written(), output.written());
+}
+
+test "fontsrv fake reads concatenate header, bitmap and metrics" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const faces = try catalogue(t.io, arena.allocator(), "src", false);
+    var h = Host{ .io = t.io, .a = t.allocator, .faces = faces };
+    var expected = Io.Writer.Allocating.init(t.allocator);
+    defer expected.deinit();
+    try faces[0].subfont(t.allocator, &expected.writer, 31, true, 64);
+    try t.expect(expected.written().len > 4096);
+    var output = Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    var errors = Io.Writer.Allocating.init(t.allocator);
+    defer errors.deinit();
+    try t.expectEqual(0, try h.dump("//Fixed/./31a/x000040.bit/.", false, &output.writer, &errors.writer));
+    try t.expectEqual(0, errors.written().len);
+    try t.expectEqualSlices(u8, expected.written(), output.written());
 }
