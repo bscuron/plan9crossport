@@ -123,10 +123,43 @@ pub fn key(d: *Display) !u32 {
     if (reply.len != 4) return error.BadReply;
     return std.mem.readInt(u32, reply[0..4], .big);
 }
+pub fn resize(d: *Display, rect: draw.Rectangle) !void {
+    var body: [16]u8 = undefined;
+    var out = Io.Writer.fixed(&body);
+    for ([_]i32{ rect.min.x, rect.min.y, rect.max.x, rect.max.y }) |n| try out.writeInt(i32, n, .big);
+    if ((try d.request(26, &body)).len != 0) return error.BadReply;
+}
 pub const Mouse = struct { xy: draw.Point, buttons: u32, time: u32, resized: bool };
 pub fn mouse(d: *Display) !Mouse {
-    var r = Io.Reader.fixed(try d.request(2, ""));
-    return .{ .xy = draw.Pt(try r.takeInt(i32, .big), try r.takeInt(i32, .big)), .buttons = try r.takeInt(u32, .big), .time = try r.takeInt(u32, .big), .resized = try r.takeByte() != 0 };
+    return decodeMouse(try d.request(2, ""));
+}
+fn decodeMouse(reply: Str) !Mouse {
+    if (reply.len != 17) return error.BadReply;
+    // libdraw/drawfcall.c stores resized at wire byte 19. After removing
+    // the six-byte header it overlaps the second byte of the timestamp.
+    return .{
+        .xy = draw.Pt(std.mem.readInt(i32, reply[0..4], .big), std.mem.readInt(i32, reply[4..8], .big)),
+        .buttons = std.mem.readInt(u32, reply[8..12], .big),
+        .time = std.mem.readInt(u32, reply[12..16], .big),
+        .resized = reply[13] != 0,
+    };
+}
+
+test "libdraw Rrdmouse reads resized inside msec and ignores the last byte" {
+    // Pinned convW2M for Pt(-120,340), buttons 4 and msec 0x89abcd12.
+    // The encoder leaves the final byte of the prefilled buffer untouched.
+    const prefix = "\x00\x00\x00\x17\x03\x03\xff\xff\xff\x88\x00\x00\x01\x54\x00\x00\x00\x04";
+    const ordinary = prefix ++ "\x89\x00\xcd\x12\xff";
+    const resized = prefix ++ "\x89\x01\xcd\x12\x00";
+    const m = try decodeMouse(ordinary[6..]);
+    try std.testing.expect(!m.resized);
+    try std.testing.expectEqual(draw.Pt(-120, 340), m.xy);
+    try std.testing.expectEqual(4, m.buttons);
+    try std.testing.expectEqual(0x8900cd12, m.time);
+    const event = try decodeMouse(resized[6..]);
+    try std.testing.expect(event.resized);
+    try std.testing.expectEqual(0x8901cd12, event.time);
+    try std.testing.expectError(error.BadReply, decodeMouse(resized[6..22]));
 }
 
 const cursor = @import("cursor.zig");
