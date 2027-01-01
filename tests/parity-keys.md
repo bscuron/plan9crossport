@@ -410,3 +410,26 @@ A private Xvfb comparison with plan9port found narrower differences. Use
   Undo removes just `k`.
 - Insert `uvw` at byte zero and press Escape, then Left. Reading
   `rdsel` still returns `uvw`.
+
+### Overtyping a selection after a mouse chord
+
+In a private Xvfb display, open a temporary file containing `Undo`,
+`Redo`, `Putall` and `word abc` on separate lines. Cut `wor` with
+buttons 1 and 2, then paste it at the same position with buttons 1 and
+3. Read `rdsel` to confirm that `wor` is selected. Type `ab`, then
+execute `Putall`. In both plan9port and the patched port, the last line
+moves through these states, verified by reading `body` and `rdsel`.
+
+| Action | Last line | Selection |
+| --- | --- | --- |
+| Putall | `abd abc` | empty |
+| Undo | `d abc` | empty |
+| Undo | `word abc` | `wor` |
+| Redo | `d abc` | empty |
+| Redo | `abd abc` | `ab` |
+
+For a separate check, type `xyz` at the start of the last line and press
+Escape to select it. Type just `a` and execute Undo. This restores and
+selects `xyz` in one step. If Escape follows `a` before Undo, restoring
+`xyz` takes two steps. In plan9port's `texttype`, Escape marks the file
+before committing the pending insertion.
