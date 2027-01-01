@@ -130,3 +130,25 @@ test "lib9 encodefmt byte precision, case and padding" {
         }
     }
 }
+
+extern fn cleanname([*:0]u8) Cstr;
+extern fn unsharp(Cstr) Cstr;
+extern fn get9root() Cstr;
+
+test "lib9 paths, parent barriers and sharp prefixes" {
+    const a = t.allocator;
+    const parts = [_][]const u8{ "", ".", "..", "...", "a", "α", "a/..", "../b", "x//y", "/." };
+    for (parts) |x| for (parts) |y| for (parts) |z| {
+        var orig: [64]u8 = undefined;
+        const input = try std.fmt.bufPrintSentinel(&orig, "{s}/{s}/{s}", .{ x, y, z }, 0);
+        var copy = orig;
+        try t.expectEqualStrings(std.mem.span(cleanname(input.ptr)), p9.cleanname(copy[0..input.len]));
+    };
+    for ([_][:0]const u8{ "#9", "#d", "#9/", "#9/font", "#d/3", "#9x", "#da", "#9//foo", "#9\\foo", "/x", "#" }) |s| {
+        const expected = unsharp(s);
+        defer if (expected != s.ptr) std.c.free(@ptrCast(@constCast(expected)));
+        const actual = try p9.unsharp(a, std.mem.span(get9root()), s);
+        defer a.free(actual);
+        try t.expectEqualStrings(std.mem.span(expected), actual);
+    }
+}

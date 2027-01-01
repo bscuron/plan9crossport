@@ -46,6 +46,8 @@ pub const utf = @import("utf.zig");
 pub const lib9p = @import("lib9p.zig");
 pub const post9p = @import("post9p.zig");
 pub const ninep = @import("ninep.zig");
+pub const cleanname = @import("path.zig").cleanname;
+pub const unsharp = @import("path.zig").unsharp;
 pub const getns = @import("namespace.zig").getns;
 pub const Client = @import("client.zig").Client;
 pub const Session = @import("client.zig").Session;
@@ -96,6 +98,7 @@ test {
     _ = memlayer;
     _ = quote;
     _ = fields;
+    _ = @import("path.zig");
     _ = encoding;
     _ = bio;
     _ = string;

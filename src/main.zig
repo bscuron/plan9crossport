@@ -256,7 +256,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
                     try path.writer.writeByte('/');
                     try @import("utf.zig").writeFmtString(&path.writer, arg);
                 } else try path.writer.writeAll(arg);
-                try @import("utf.zig").writeFmtString(out, clean(path.written()));
+                try @import("utf.zig").writeFmtString(out, @import("path.zig").cleanname(path.written()));
                 try out.writeByte('\n');
             }
         },
@@ -405,31 +405,6 @@ fn usage(comptime synopsis: Str) u8 {
 
 fn option(arg: Str) bool {
     return arg.len > 1 and arg[0] == '-';
-}
-
-fn clean(path: []u8) Str {
-    const root: usize = @intFromBool(std.mem.startsWith(u8, path, "/"));
-    var end = root;
-    var floor = root;
-    var it = std.mem.tokenizeScalar(u8, path, '/');
-    while (it.next()) |part| {
-        if (eq(part, ".")) continue;
-        const parent = eq(part, "..");
-        if (parent and end > floor) {
-            end = std.mem.findScalarLast(u8, path[floor..end], '/') orelse 0;
-            end += floor;
-            continue;
-        }
-        if (parent and root != 0) continue;
-        if (end > root) {
-            path[end] = '/';
-            end += 1;
-        }
-        @memmove(path[end..][0..part.len], part);
-        end += part.len;
-        if (parent) floor = end;
-    }
-    return if (end == 0) "." else path[0..end];
 }
 
 const Counter = struct {
