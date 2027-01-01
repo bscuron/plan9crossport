@@ -115,19 +115,45 @@ pub fn encode(alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer, opts: O
     return if (codes.written > total) 2 else 0;
 }
 
+fn readHeader(in: *Io.Reader, opts: *Options) !void {
+    if (!opts.header) return;
+    const magic = in.take(2) catch return error.BadMagic;
+    if (magic[0] != 0x1f or magic[1] != 0x9d) return error.BadMagic;
+    // compress.c masks getchar() with BIT_MASK, including EOF (-1).
+    const flags = in.takeByte() catch |err| if (err == error.EndOfStream) @as(u8, 0xff) else return err;
+    opts.block = flags & 0x80 != 0;
+    opts.bits = @truncate(flags);
+    if (opts.bits > 16) return error.InvalidWidth;
+    opts.header = false;
+}
+
+fn checkHeader(in: *Io.Reader, opts: *Options, src: Str) !bool {
+    readHeader(in, opts) catch |err| {
+        switch (err) {
+            error.BadMagic => std.debug.print("{s}: not in compressed format\n", .{src}),
+            error.InvalidWidth => std.debug.print("{s}: compressed with {d} bits, can only handle 16 bits\n", .{ src, opts.bits }),
+            else => return err,
+        }
+        return false;
+    };
+    return true;
+}
+
+pub fn decodeFilter(alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer) !void {
+    var opts: Options = .{};
+    if (!try checkHeader(in, &opts, "stdin")) return error.Reported;
+    try decode(alloc, in, out, opts);
+}
+
 pub fn decode(alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer, initial: Options) !void {
     var opts = initial;
-    if (opts.header) {
-        const header = in.take(3) catch return error.BadMagic;
-        if (header[0] != 0x1f or header[1] != 0x9d) return error.BadMagic;
-        opts.block = header[2] & 0x80 != 0;
-        opts.bits = @truncate(header[2]);
-        if (opts.bits < 9 or opts.bits > 16) return error.InvalidWidth;
-    }
+    try readHeader(in, &opts);
+    // Even a smaller declared dictionary starts with nine-bit literals.
+    const capacity = @max(256, opts.limit());
     const Word = struct { prev: u16, byte: u8 };
-    const words = try alloc.alloc(Word, opts.limit());
+    const words = try alloc.alloc(Word, capacity);
     defer alloc.free(words);
-    const stack = try alloc.alloc(u8, opts.limit() + 1);
+    const stack = try alloc.alloc(u8, capacity + 1);
     defer alloc.free(stack);
     var codes: Codes = .{};
     var next = opts.first();
@@ -140,7 +166,7 @@ pub fn decode(alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer, initial
             previous = null;
             continue;
         }
-        if (code > next or (previous == null and code > 255)) return error.InvalidCode;
+        if (code > next or (code > 255 and (previous == null or code >= opts.limit()))) return error.InvalidCode;
         var idx = stack.len;
         var current = code;
         if (current == next) {
@@ -258,6 +284,8 @@ fn process(io: Io, alloc: std.mem.Allocator, opts: Options, path: ?Str, out: *Io
     defer if (path != null) file.close(io);
     var inbuf: [8192]u8 = undefined;
     var reader = file.readerStreaming(io, &inbuf);
+    var decoding = opts;
+    if (opts.decode and !try checkHeader(&reader.interface, &decoding, src)) return @intFromBool(path == null);
     var atomic: ?Io.File.Atomic = null;
     defer if (atomic) |*a| a.deinit(io);
     var outbuf: [8192]u8 = undefined;
@@ -283,11 +311,7 @@ fn process(io: Io, alloc: std.mem.Allocator, opts: Options, path: ?Str, out: *Io
     const target = if (atomic != null) &writer.interface else out;
     var status: u8 = 0;
     if (opts.decode) {
-        decode(alloc, &reader.interface, target, opts) catch |err| {
-            if (err != error.BadMagic) return err;
-            std.debug.print("{s}: not in compressed format\n", .{src});
-            return @intFromBool(path == null);
-        };
+        try decode(alloc, &reader.interface, target, decoding);
     } else status = try encode(alloc, &reader.interface, target, opts);
     try target.flush();
     if (atomic) |*a| {
@@ -362,4 +386,20 @@ test "compress emits little-endian nine-bit codes and handles KwKwK" {
     out = Io.Writer.fixed(&decoded);
     try decode(std.testing.allocator, &input, &out, .{});
     try std.testing.expectEqualStrings("ABABABA", out.buffered());
+}
+
+test "compress header uses the low five bits of the width byte including EOF" {
+    const t = std.testing;
+    var opts: Options = .{};
+    var in = Io.Reader.fixed("\x1f\x9d");
+    try t.expectError(error.InvalidWidth, readHeader(&in, &opts));
+    try t.expectEqual(31, opts.bits);
+    in = Io.Reader.fixed("\x1f\x9d\x91");
+    try t.expectError(error.InvalidWidth, readHeader(&in, &opts));
+    try t.expectEqual(17, opts.bits);
+    in = Io.Reader.fixed("\x1f\x9d\x00\x61\xc4\x8c\x01");
+    var buf: [8]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    try decode(t.allocator, &in, &out, .{});
+    try t.expectEqualStrings("abc", out.buffered());
 }

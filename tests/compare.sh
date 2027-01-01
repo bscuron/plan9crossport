@@ -316,6 +316,19 @@ tarbin=$(cd "$(dirname "$nine")" && pwd)/tar
 (cd "$tmp" && "$tarbin" xzf created)
 cmp README.md "$tmp/README.md"
 rm "$tmp/README.md" "$tmp/created"
+# A failing filter reports its own diagnostics before tar reaches EOF.
+printf bad > "$tmp/created.tar.Z"
+compare tar tf "$tmp/created.tar.Z"
+printf '\037\235\221' > "$tmp/created.tar.Z"
+compare tar tf "$tmp/created.tar.Z"
+rm "$tmp/created.tar.Z"
+printf bad > "$tmp/created.tbz2"
+compare tar tf "$tmp/created.tbz2"
+# A checksum failure still delivers the partial record to tar.
+dd if=/dev/zero bs=512 count=1 2>/dev/null | "$ref/bzip2" > "$tmp/created.tbz2"
+printf '\000\000\000\000' | dd of="$tmp/created.tbz2" bs=1 seek=10 conv=notrunc 2>/dev/null
+compare tar tf "$tmp/created.tbz2"
+rm "$tmp/created.tbz2"
 for suffix in tar.Z tbz2 tgz; do
     archive="$tmp/created.$suffix"
     "$nine" tar czf "$archive" README.md
@@ -487,6 +500,10 @@ compare compress
 compare compress -cC -b12 src/main.zig
 "$ref/compress" -c src/main.zig > "$tmp/created.Z"
 compare zcat "$tmp/created.Z"
+compare uncompress -c "$tmp/created.Z"
+printf '\037\235' > "$tmp/created.Z"
+compare zcat "$tmp/created.Z"
+printf '\037\235\221' > "$tmp/created.Z"
 compare uncompress -c "$tmp/created.Z"
 rm "$tmp/created.Z"
 compare file
