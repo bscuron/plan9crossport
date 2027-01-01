@@ -161,3 +161,40 @@ for data in (b"a\fb\ncd\f\nef\nzz", b"1\n2\n3\n4\n5\n6\n7\n8\n9\n"):
             check(data, [column_mode, "-l3", option])
 
 check(b"1\n2\n3\n", ["-t2", "-l3", "-s\n"])
+
+# An incomplete final rune cannot keep the merge alive and introduce
+# another separator at an exact page boundary.
+with tempfile.TemporaryDirectory() as directory:
+    paths = [Path(directory) / str(i) for i in range(2)]
+    paths[1].write_bytes(b"")
+    for suffix in (b"\xe2", b"\xe2\x82", b"\xf0\x9f\x8d", "日".encode()):
+        paths[0].write_bytes(b"a\n" + suffix)
+        check(b"", "-tm -l1 -s:", paths)
+
+# pr flushes a completed page after get(0) reads ahead on the next
+# page. Buffered down columns need the next full physical page first.
+if os.name == "posix":
+    import select
+    for options, initial, more, early, tail in (
+        ("-t -l2", b"1\n2\n3", b"x", b"1\n2\n", b"3x"),
+        ("-ta2 -l1 -s:", b"a\nb\nx\xe6\x97", b"\xa5", b"a:b\n", "x日".encode()),
+        ("-t -f", b"a\fx", b"y", b"a\f", b"xy"),
+        ("-t2 -l2 -s:", b"a\nb\nc\nd\nx\ny\nz\nw", b"\n", b"a:c\nb:d\n", b"x:z\ny:w\n"),
+    ):
+        for cmd in ((reference,), (nine, "pr"), (nine.with_name("pr"),)):
+            child = subprocess.Popen([*cmd, *options.split()], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                child.stdin.write(initial)
+                child.stdin.flush()
+                assert not select.select([child.stdout], [], [], 0.05)[0], (cmd, options)
+                child.stdin.write(more)
+                child.stdin.flush()
+                assert select.select([child.stdout], [], [], 5)[0], (cmd, options)
+                assert os.read(child.stdout.fileno(), 8192) == early, (cmd, options)
+                assert child.communicate(timeout=5) == (tail, b""), (cmd, options)
+                assert child.returncode == 0
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
