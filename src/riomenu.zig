@@ -6,7 +6,8 @@ const Str = []const u8;
 const desktops = [_]Str{ "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten", "Eleven", "Twelve" };
 const operations = [_]Str{ "New", "Reshape", "Move", "Delete", "Hide" };
 pub const Action = enum { new, reshape, move, delete, hide, restore, desktop, version };
-const Item = struct { label: [255]u8 = undefined, len: u8, action: Action, id: u32 };
+const label_limit = 400;
+const Item = struct { label: [label_limit]u8 = undefined, len: u16, action: Action, id: u32 };
 const defaults = [_]Str{ "lucm.latin1.9", "blit", "*-lucidatypewriter-bold-*-14-*-75-*", "*-lucidatypewriter-medium-*-12-*-75-*", "9x15bold", "fixed", "*" };
 
 fn choose(q: X.Query, preferred: *?Str) !Str {
@@ -74,7 +75,7 @@ pub const Menu = struct {
     pub fn add(menu: *Menu, label: Str, action: Action, id: u32) void {
         if (menu.n == menu.items.len or (menu.n + 1) * menu.row > 65535) return;
         const item = &menu.items[menu.n];
-        // ImageText8 carries a single-byte character count.
+        // XGetWindowProperty in manage.c reads up to 400 bytes.
         const len = @min(label.len, item.label.len);
         item.* = .{ .action = action, .id = id, .len = @intCast(len) };
         @memcpy(item.label[0..len], label[0..len]);
@@ -125,7 +126,24 @@ pub const Menu = struct {
         try w.request(56, 0, &.{ w.id + 1, 4, fg }, "");
         try w.request(70, 0, &.{ w.id, w.id + 1, y << 16, menu.width | (menu.row << 16) }, "");
         try w.request(56, 0, &.{ w.id + 1, 12, bg, fg }, "");
-        try w.request(76, item.len, &.{ w.id, w.id + 1, (menu.width - menu.measure(item)) / 2 | ((y + menu.ascent + 1) << 16) }, item.label[0..item.len]);
+        var text: [label_limit + 4]u8 = undefined;
+        const data = polyText(&text, item.label[0..item.len]);
+        if (data.len > 0) try w.request(74, 0, &.{ w.id, w.id + 1, (menu.width - menu.measure(item)) / 2 | ((y + menu.ascent + 1) << 16) }, data);
+    }
+    fn polyText(text: []u8, bytes: Str) Str {
+        // XDrawString uses PolyText8. Each run starts with a character
+        // count (255 is reserved for font changes) and a signed delta.
+        var used: usize = 0;
+        var label = bytes;
+        while (label.len != 0) {
+            const n: usize = @min(label.len, 254);
+            text[used] = @intCast(n);
+            text[used + 1] = 0;
+            @memcpy(text[used + 2 ..][0..n], label[0..n]);
+            used += n + 2;
+            label = label[n..];
+        }
+        return text[0..used];
     }
     pub fn hit(menu: *Menu, x: i32, y: i32) ?usize {
         const dx = x - menu.x - 2;
@@ -194,4 +212,14 @@ test "desktop menu retains every row on a short screen" {
     try std.testing.expectEqual(8, menu.n);
     menu.y = -32;
     try std.testing.expectEqual(7, menu.hit(20, 92).?);
+}
+
+test "PolyText8 splits a full label before the reserved font marker" {
+    var text: [label_limit + 4]u8 = undefined;
+    const label: [label_limit]u8 = @splat('x');
+    const data = Menu.polyText(&text, &label);
+    try std.testing.expectEqual(404, data.len);
+    try std.testing.expectEqualSlices(u8, &.{ 254, 0 }, data[0..2]);
+    try std.testing.expectEqualSlices(u8, &.{ 146, 0 }, data[256..258]);
+    try std.testing.expectEqualSlices(u8, label[254..], data[258..]);
 }

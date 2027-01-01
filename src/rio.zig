@@ -33,6 +33,15 @@ const Client = struct {
     // Query.property reads at most 100 32-bit words. Keep the label for
     // unhidec diagnostics even if DestroyNotify has invalidated the ID.
     desktop_label: [401]u8 = @splat(0),
+    class_label: [401]u8,
+    fn classLabel(class: Str) [401]u8 {
+        var result: [401]u8 = @splat(0);
+        // XGetClassHint supplies the instance at manage time. Later
+        // WM_CLASS changes do not rename the hidden entry.
+        const instance = if (class.len == 0) "no label" else std.mem.sliceTo(class, 0);
+        @memcpy(result[0..instance.len], instance);
+        return result;
+    }
     fn notHidden(c: *const Client) void {
         std.debug.print("rio: unhidec: not hidden: {s}(0x{x})\n", .{ std.mem.sliceTo(&c.desktop_label, 0), c.id });
     }
@@ -114,18 +123,21 @@ const Manager = struct {
     restarting: bool = false,
     tabcode: u8 = 0,
     queued_tabs: std.ArrayList(Tab) = .empty,
-    fn labelFor(m: *Manager, id: u32) !Str {
-        var label = try m.q.property(id, 37);
-        if (label.len == 0) label = try m.q.property(id, 39);
-        if (label.len == 0) {
-            const class = try m.q.property(id, 67);
-            label = if (class.len > 1 and class[0] == 0) class[1..] else class;
-        }
-        const name = std.mem.sliceTo(std.mem.sliceTo(label, 0), ':');
-        return if (name.len > 0) name else "no label";
+    fn stringProperty(m: *Manager, id: u32, atom: u32) !Str {
+        // manage.c:getprop asks for XA_STRING and up to 100 32-bit words.
+        const r = try m.q.ask(20, &.{ id, atom, 31, 0, 100 }, "");
+        const len = X.word(&r.msg, 16);
+        if (r.msg[1] != 8 or len > r.data.len) return "";
+        return r.data[0..len];
+    }
+    fn labelFor(m: *Manager, c: *const Client) !Str {
+        var label = try m.stringProperty(c.id, 37);
+        if (label.len == 0) label = try m.stringProperty(c.id, 39);
+        if (label.len == 0) label = &c.class_label;
+        return std.mem.sliceTo(std.mem.sliceTo(label, 0), ':');
     }
     fn rememberLabel(m: *Manager, c: *Client) !void {
-        const label = m.labelFor(c.id) catch |err| switch (err) {
+        const label = m.labelFor(c) catch |err| switch (err) {
             error.WindowGone => return,
             else => return err,
         };
@@ -136,7 +148,13 @@ const Manager = struct {
         m.menu.start(button, m.count);
         if (button == 3) {
             for (m.history.items()) |id| {
-                m.menu.add(m.labelFor(id) catch continue, .restore, id);
+                for (m.screens) |*screen| {
+                    const owner = &screen.manager;
+                    if (owner.find(id)) |i| {
+                        m.menu.add(m.labelFor(&owner.clients.items[i]) catch break, .restore, id);
+                        break;
+                    }
+                }
             }
         }
         try m.menu.open(p.x, p.y);
@@ -531,7 +549,7 @@ const Manager = struct {
         if (attr[27] != 0 or X.half(&attr, 12) != 1) return;
         const prior = if (m.findAny(id)) |i| blk: {
             const c = m.clients.orderedRemove(i);
-            break :blk .{ .desktop = c.desktop, .protocols = c.protocols };
+            break :blk .{ .desktop = c.desktop, .protocols = c.protocols, .class_label = c.class_label };
         } else null;
         const net = m.atoms.net_state;
         const legacy = try m.q.ask(20, &.{ id, net, net, 0, 2 }, "");
@@ -550,10 +568,10 @@ const Manager = struct {
         // manage.c only places unpositioned clients. A fixed-size
         // transient receives focus if its owner was already current.
         const place = prior == null and !already and !(fixed and (flags & 1 != 0 or (iconic and flags & 4 != 0) or parent != 0));
+        const class = if (prior == null) try m.stringProperty(id, 67) else "";
         // New starts the command first. Only the next terminal-class
         // window waits for a sweep. Other programs map normally.
         if (prior == null and !already and placement == null and m.placement_state.awaiting_class) {
-            const class = try m.q.property(id, 67);
             if (std.mem.cutScalar(u8, class, 0)) |pair| {
                 m.placement_state.awaiting_class = false;
                 const name = std.mem.sliceTo(pair[1], 0);
@@ -607,6 +625,7 @@ const Manager = struct {
             .hold = try m.holdMode(id),
             .protocols = protocols,
             .remapped = prior != null,
+            .class_label = if (prior) |c| c.class_label else Client.classLabel(class),
         });
         if (iconic and m.history.push(id)) {
             const hidden = &m.clients.items[m.clients.items.len - 1];

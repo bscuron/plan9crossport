@@ -197,7 +197,14 @@ hidden-window restoration passed on both managers.
   menu 458 pixels wide. Zig truncated at 30 bytes and 278 pixels.
   Shift-Control and button 2 displayed a 647×20 version popup in the
   reference and a 35×36 desktop menu in the port. The probes now agree.
-  X11 ImageText8 labels are still limited to 255 bytes.
+  The `renames` probe changes WM_NAME and WM_ICON_NAME while the
+  client is hidden. Both managers already followed icon precedence
+  and title updates. C chose the fallback before splitting at a colon,
+  ignored a UTF8_STRING icon and kept the original WM_CLASS instance.
+  Zig now matches all three. A 450-byte title produced a menu body
+  3604 pixels wide in C and 2299 in Zig. Both now read 400 bytes,
+  and the probe checks visible glyphs after 255 leading spaces.
+  The Zig renderer uses PolyText8 runs like XDrawString.
 
 * RIO-30 and 33. `tests/rio.sh` checks separate New commands on both
   Xvfb screens, shared desktop changes, and restart requested through

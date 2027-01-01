@@ -236,6 +236,46 @@ def exercise(manager, kind=None):
             rio = run(manager, "-virtuals", "2")
             time.sleep(.6)
             assert rio.poll() is None
+            if kind == "renames":
+                w = int(probe("hidden-window", 250, 300), 0)
+                s.drag(3, 640, 380, 0, 64)
+                s.click(3, 350, 350)
+                assert not dimensions(hex(w))[1]
+                def label(prop, data, width, atom=31):
+                    if data is None:
+                        s.x.XDeleteProperty(s.display, w, prop)
+                    else:
+                        s.x.XChangeProperty(s.display, w, prop, atom, 8, 0, data, len(data))
+                    s.x.XSync(s.display, 0)
+                    time.sleep(.12)
+                    s.move(640, 380)
+                    s.button(3, True)
+                    child = s.pointer_state()[2]
+                    root = C.c_ulong()
+                    geom = [C.c_int() for _ in range(6)]
+                    assert child and s.x.XGetGeometry(s.display, C.c_ulong(child), C.byref(root),
+                                                      *(C.byref(v) for v in geom))
+                    assert geom[2].value == width, (prop, atom, geom[2].value, width)
+                    if data and data.startswith(b" "):
+                        shot = s.snapshot("tail")
+                        # The first 255 bytes are spaces. Only the tail has ink.
+                        assert any(shot.color(x, y) == "000000" for y in range(390, 406)
+                                   for x in range(1100, 1279))
+                    s.move(1000, 500)
+                    s.button(3, False)
+
+                label(39, b"t"*12 + b": ignored", 112)
+                label(37, b"i"*19, 175)
+                label(39, b"r"*16, 175)
+                label(37, b":blank", 67)
+                label(37, b"", 148)
+                label(37, b"ignored-type", 148, s.x.XInternAtom(s.display, b"UTF8_STRING", 0))
+                label(37, None, 148)
+                label(39, b" "*255 + b"W"*20, 2479)
+                label(39, b"n"*450, 3604)
+                label(39, None, 67)
+                label(67, b"changed-instance\0changed-class\0", 67)
+                return
             if kind == "labels":
                 probe("a"*50, 250, 300)
                 s.move(640, 380)
@@ -426,5 +466,5 @@ def exercise(manager, kind=None):
                     proc.wait(timeout=5)
 
 if __name__ == "__main__":
-    for kind in sys.argv[2:] or ("small", "multinew", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
+    for kind in sys.argv[2:] or ("renames", "small", "multinew", "edges", "offgrid", "gravity", "GridTerm", "nostalgia", "labels", "gestures", None, "App", "Term", "TinyTerm"):
         exercise(str(Path(sys.argv[1]).absolute()), kind)
