@@ -250,6 +250,26 @@ with tempfile.TemporaryDirectory() as home:
     for expression in ('include "eqdefs" frac(a,b)', 'include term.eq', 'a + include term.eq',
                        'include term.eq + y', 'include size.eq', 'define F !include "term.eq"! F'):
         compare("eqn", data=f".EQ\n{expression}\n.EN\n".encode())
+    # getstr can cross file boundaries without encountering whitespace.
+    (root / "middle.eq").write_text("include fragment.eq\nph")
+    for fragment, expression in (
+        ("x sub i", 'include "fragment.eq" sup 2'),
+        ("x", 'a + include "fragment.eq"^z'),
+        ("abc", "include fragment.eq\nxyz"),
+        ("sq", "include fragment.eq\nrt x"),
+        ("al", "include middle.eq\na"),
+        ("alpha", 'include "fragment.eq"\ninclude "fragment.eq"'),
+        ('"a b', 'include fragment.eq\nc d"'),
+        ('"a\\', 'include fragment.eq\n"word"'),
+        ("frac", "include eqdefs\ninclude fragment.eq\n(a,b)"),
+        ("fra", "include eqdefs\ninclude fragment.eq\nc(a,b)"),
+        ("frac(a, ", "include eqdefs\ninclude fragment.eq\nb)"),
+        ("define xy /z/\nxy", 'include "fragment.eq"'),
+    ):
+        (root / "fragment.eq").write_text(fragment)
+        compare("eqn", data=f".EQ\n{expression}\n.EN\n".encode())
+    (root / "fragment.eq").write_text("x sub i")
+    compare("eqn", "-d$$", data=b'here $include "fragment.eq"$.\n')
     compare("eqn", "-d$$", data=b'here $include "eqdefs" frac(A,B)$.\n')
     compare("eqn", data=b".lf 42 example\n.EQ\ninclude term.eq\n.EN\n")
     compare("eqn", "-d$$", data=b"left $x +\ny$ and $z$\nnext\n")

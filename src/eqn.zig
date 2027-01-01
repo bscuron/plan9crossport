@@ -418,6 +418,9 @@ const Source = struct {
     tail: Str = "",
     nested: u8 = 0,
     macro: bool = false,
+    // A file EOF resumes getstr in the parent. A macro expansion,
+    // in contrast, has its own terminating space.
+    fragment: ?*Str = null,
 
     fn advance(src: *Source, consumed: Str) void {
         if (!src.macro) src.line += std.mem.countScalar(u8, consumed, '\n');
@@ -427,6 +430,7 @@ const Source = struct {
         var copy = src;
         copy.advance(consumed);
         copy.macro = true;
+        copy.fragment = null;
         return copy;
     }
 };
@@ -933,7 +937,7 @@ const Context = struct {
         }
         return expanded.items;
     }
-    fn include(ctx: *Context, source: Source, pending: *Str, rest: *Str, depth: u8, tokens: *std.ArrayList(Token)) !void {
+    fn include(ctx: *Context, source: Source, pending: *Str, rest: *Str, depth: u8, tokens: *std.ArrayList(Token)) !Str {
         var parent = source;
         const argument = rest.*;
         const name_start = std.mem.trimStart(u8, argument, " \t");
@@ -959,8 +963,10 @@ const Context = struct {
             return error.IncludeFailed;
         };
         try tokens.append(ctx.a, .{ .request = try std.fmt.allocPrint(ctx.a, ".lf 1 {s}\n", .{name}) });
-        try ctx.lex(contents, depth + 1, tokens, .{ .file = name, .nested = parent.nested + 1 });
+        var fragment: Str = "";
+        try ctx.lex(contents, depth + 1, tokens, .{ .file = name, .nested = parent.nested + 1, .fragment = &fragment });
         try tokens.append(ctx.a, .{ .request = try std.fmt.allocPrint(ctx.a, ".lf {d} {s}\n", .{ parent.line, parent.file }) });
+        return fragment;
     }
 
     fn lex(ctx: *Context, input: Str, depth: u8, tokens: *std.ArrayList(Token), origin: Source) anyerror!void {
@@ -972,52 +978,75 @@ const Context = struct {
         var source = origin;
         var pending = input;
         var s = input;
-        while (s.len > 0) {
+        var carry: Str = "";
+        while (s.len > 0 or carry.len > 0) {
             const start = s;
             defer source.advance(start[0 .. start.len - s.len]);
-            if (has(" \t\n\r", s[0])) {
+            const prefix = carry;
+            carry = "";
+            const first = if (prefix.len > 0) prefix[0] else s[0];
+            if (has(" \t\n\r", first)) {
                 s = s[1..];
                 continue;
             }
-            if (has("{}~^", s[0])) {
+            if (has("{}~^", first)) {
                 try tokens.append(ctx.a, .{ .word = s[0..1] });
                 s = s[1..];
                 continue;
             }
-            if (s[0] == '"') {
+            if (first == '"') {
                 // Inside quoted text eqn removes only a backslash
                 // protecting a literal quote, preserving troff escapes.
+                const raw = if (prefix.len == 0) s else try std.mem.concat(ctx.a, u8, &.{ prefix, s });
                 var value = Io.Writer.Allocating.init(ctx.a);
                 var chunk: usize = 0;
                 var i: usize = 1;
-                while (i < s.len and s[i] != '"') : (i += 1) {
-                    if (s[i] == '\\' and i + 1 < s.len) {
-                        if (s[i + 1] == '"') {
-                            try value.writer.writeAll(s[chunk..i]);
+                while (i < raw.len and raw[i] != '"') : (i += 1) {
+                    if (raw[i] == '\\' and i + 1 < raw.len) {
+                        if (raw[i + 1] == '"') {
+                            try value.writer.writeAll(raw[chunk..i]);
                             chunk = i + 1;
                         }
                         i += 1;
                     }
                 }
-                if (chunk != 0) try value.writer.writeAll(s[chunk..i]);
-                try tokens.append(ctx.a, .{ .word = if (chunk == 0) s[0..i] else value.written() });
-                s = s[@min(i + 1, s.len)..];
+                if (i == raw.len and source.fragment != null) {
+                    source.fragment.?.* = raw;
+                    break;
+                }
+                if (chunk != 0) try value.writer.writeAll(raw[chunk..i]);
+                try tokens.append(ctx.a, .{ .word = if (chunk == 0) raw[0..i] else value.written() });
+                s = s[@min(i + 1, raw.len) - prefix.len ..];
                 continue;
             }
             const end = std.mem.findAny(u8, s, "{}~^\t \n\r\"") orelse s.len;
-            if (std.mem.findScalar(u8, s[0..end], '(')) |open| {
-                if (ctx.defs.get(s[0..open])) |body| {
-                    s = s[open..];
-                    const expanded = try ctx.expand(body, &s);
+            const token = if (prefix.len == 0) s[0..end] else try std.mem.concat(ctx.a, u8, &.{ prefix, s[0..end] });
+            if (std.mem.findScalar(u8, token, '(')) |open| {
+                if (ctx.defs.get(token[0..open])) |body| {
+                    var args = if (open < prefix.len) try std.mem.concat(ctx.a, u8, &.{ prefix[open..], s }) else s[open - prefix.len ..];
+                    const expanded = ctx.expand(body, &args) catch |err| {
+                        if (err != error.UnclosedArguments or source.fragment == null) return err;
+                        source.fragment.?.* = if (prefix.len == 0) s else try std.mem.concat(ctx.a, u8, &.{ prefix, s });
+                        break;
+                    };
+                    s = s[s.len - args.len ..];
                     ctx.history.consume(&pending, s);
                     try ctx.lex(expanded, depth + 1, tokens, source.expansion(start[0 .. start.len - s.len]));
                     continue;
                 }
             }
-            const token = s[0..end];
             s = s[end..];
+            // getstr reads one delimiter past each ordinary word. Defer
+            // lookup and parser actions until that byte is available,
+            // after the include's restoring .lf request.
+            if (s.len == 0) {
+                if (source.fragment) |tail| {
+                    tail.* = token;
+                    break;
+                }
+            }
             if (eq(token, "include") and !ctx.defs.contains(token)) {
-                try ctx.include(source, &pending, &s, depth, tokens);
+                carry = try ctx.include(source, &pending, &s, depth, tokens);
             } else if (eq(token, ".EQ") or (source.nested != 0 and eq(token, ".EN"))) {
                 continue;
             } else if (eq(token, "gsize") or eq(token, "gfont") or eq(token, "space")) {
