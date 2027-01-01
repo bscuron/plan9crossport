@@ -93,3 +93,15 @@ for base in ("https://host/dir//file", "http://host?x=y", "custom://host/dir/fil
 for length in ("010", "0x8", "09", "2147483648", "4294967304", "-5", "+8x"):
     check("1234 5678 abc", "-w" + length)
     check("1234 5678 abc", "-l", length)
+
+for listing in (
+    '<ol start=3><li>A<li>B<ol type=a><li>nested<li>next</ol>here<li>C</ol>done',
+    '<ol start="x"><li>foo<li value="8foo">bar</ol>',
+    '<ol><li type=a>A<li>B</ol><li>C',
+    '<ol type=A start=-2><li>negative<li value=27>hi<li>there</ol>',
+    '<ol><li>one<ul><li>sub<li>sub2</ul><li>two</ol>',
+    '<a href=x><ol><li>foo<li>bar</ol></a>',
+    '<ol>' + '<li>item' * 43 + '</ol>',
+):
+    check(listing)
+    check(listing, "-a")
