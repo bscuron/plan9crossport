@@ -15,6 +15,7 @@ pub const version = "rio version 1.0, Copyright (c) 1994-1996 David Hogan, (c) 2
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
+const Protocols = struct { delete: bool = false, take: bool = false, lose: bool = false };
 const Client = struct {
     id: u32,
     desktop: u8,
@@ -24,10 +25,12 @@ const Client = struct {
     activation: u64 = 0,
     hidden: bool = false,
     hold: bool = false,
-    accepts_delete: bool = false,
+    protocols: Protocols = .{},
+    withdrawn: bool = false,
+    remapped: bool = false,
     unmaps: usize = 0,
     fn visible(c: Client, desktop: u8) bool {
-        return !c.hidden and c.desktop == desktop;
+        return !c.withdrawn and !c.hidden and c.desktop == desktop;
     }
 };
 const Atoms = struct {
@@ -35,11 +38,14 @@ const Atoms = struct {
     restart: u32,
     active: u32,
     state: u32,
+    net_state: u32,
     change: u32,
     number: u32,
     current: u32,
     protocols: u32,
     delete: u32,
+    take: u32,
+    lose: u32,
     running: u32,
     hold: u32,
     fn init(q: X.Query) !Atoms {
@@ -48,11 +54,14 @@ const Atoms = struct {
             .restart = try q.intern("9WM_RESTART"),
             .active = try q.intern("_NET_ACTIVE_WINDOW"),
             .state = try q.intern("WM_STATE"),
+            .net_state = try q.intern("_NET_WM_STATE"),
             .change = try q.intern("WM_CHANGE_STATE"),
             .number = try q.intern("_NET_NUMBER_OF_DESKTOPS"),
             .current = try q.intern("_NET_CURRENT_DESKTOP"),
             .protocols = try q.intern("WM_PROTOCOLS"),
             .delete = try q.intern("WM_DELETE_WINDOW"),
+            .take = try q.intern("WM_TAKE_FOCUS"),
+            .lose = try q.intern("_9WM_LOSE_FOCUS"),
             .running = try q.intern("_9WM_RUNNING"),
             .hold = try q.intern("_9WM_HOLD_MODE"),
         };
@@ -64,6 +73,7 @@ const History = @import("riohidden.zig").History(u32);
 const Focus = struct {
     owner: ?*Manager = null,
     sequence: u64 = 0,
+    timestamp: u32 = 0,
 };
 const Manager = struct {
     history: *History,
@@ -127,21 +137,52 @@ const Manager = struct {
         }
         m.awaiting_class = true;
     }
-    fn acceptsDelete(m: *Manager, id: u32) !bool {
+    fn getProtocols(m: *Manager, id: u32) !Protocols {
         // manage.c:getproto snapshots up to 20 XA_ATOM entries. A
         // property of another type is not a list of client protocols.
         const reply = try m.q.ask(20, &.{ id, m.atoms.protocols, 4, 0, 20 }, "");
-        if (reply.msg[1] != 32 or X.word(&reply.msg, 8) != 4) return false;
+        if (reply.msg[1] != 32 or X.word(&reply.msg, 8) != 4) return .{};
+        var supported: Protocols = .{};
         var protocols = reply.data;
         while (protocols.len >= 4) : (protocols = protocols[4..]) {
-            if (X.word(protocols, 0) == m.atoms.delete) return true;
+            const atom = X.word(protocols, 0);
+            if (atom == m.atoms.delete) supported.delete = true;
+            if (atom == m.atoms.take) supported.take = true;
+            if (atom == m.atoms.lose) supported.lose = true;
         }
-        return false;
+        return supported;
+    }
+    fn sendProtocol(m: *Manager, id: u32, atom: u32, timestamp: u32, mask: u32) !void {
+        try m.w.request(25, 0, &.{ id, mask, 33 | (32 << 8), id, m.atoms.protocols, atom, timestamp, 0, 0, 0 }, "");
+    }
+    fn focusProtocol(m: *Manager, id: u32, active: bool) !void {
+        const i = m.findAny(id) orelse return;
+        const protocols = m.clients.items[i].protocols;
+        if (!(if (active) protocols.take else protocols.lose)) return;
+        if (m.keyboard.timestamp == 0) {
+            // Like timestamp() in main.c, ask the server for the time when
+            // there is no input event. Keep the main event queue untouched.
+            const w = m.q.w;
+            try w.request(2, 0, &.{ w.id, 1 << 11, 1 << 22 }, "");
+            try w.request(18, 0, &.{ w.id, m.atoms.running, m.atoms.running, 8, 0 }, "");
+            try w.output.interface.flush();
+            var event_msg: X.Message = undefined;
+            // MappingNotify can arrive even on a query connection.
+            while (true) {
+                try w.input.interface.readSliceAll(&event_msg);
+                if (event_msg[0] == 0) return error.BadReply;
+                if (event_msg[0] == 28 and X.word(&event_msg, 4) == w.id and
+                    X.word(&event_msg, 8) == m.atoms.running) break;
+            }
+            m.keyboard.timestamp = X.word(&event_msg, 12);
+        }
+        // sendcmessage uses KeyPressMask | ExposureMask for focus only.
+        try m.sendProtocol(id, if (active) m.atoms.take else m.atoms.lose, m.keyboard.timestamp, 0x8001);
     }
     fn closeClient(m: *Manager, c: Client, force: bool, timestamp: u32) !void {
-        if (force or !c.accepts_delete) return m.killClient(c.id);
+        if (force or !c.protocols.delete) return m.killClient(c.id);
         // grab.c:ungrab sets curtime from the selecting ButtonRelease.
-        try m.w.request(25, 0, &.{ c.id, 0, 33 | (32 << 8), c.id, m.atoms.protocols, m.atoms.delete, timestamp, 0, 0, 0 }, "");
+        try m.sendProtocol(c.id, m.atoms.delete, timestamp, 0);
     }
     fn killClient(m: *Manager, id: u32) !void {
         // XKillClient closes the connection that owns this managed
@@ -294,6 +335,10 @@ const Manager = struct {
         }
     }
     fn find(m: *Manager, id: u32) ?usize {
+        const i = m.findAny(id) orelse return null;
+        return if (m.clients.items[i].withdrawn) null else i;
+    }
+    fn findAny(m: *Manager, id: u32) ?usize {
         for (m.clients.items, 0..) |c, i| if (c.id == id) return i;
         return null;
     }
@@ -315,14 +360,19 @@ const Manager = struct {
     fn focus(m: *Manager, id: u32, raise: bool) !void {
         if (m.keyboard.owner) |old| {
             if (old != m) {
+                try old.focusProtocol(old.focused, false);
                 try old.select(old.focused, false);
                 old.focused = 0;
                 try old.property(old.atoms.active, 33, 0);
             }
         }
         m.keyboard.owner = if (id != 0) m else null;
-        if (m.focused != id) {
-            if (m.focused != 0) try m.select(m.focused, false);
+        const changed = m.focused != id;
+        if (changed) {
+            if (m.focused != 0) {
+                try m.focusProtocol(m.focused, false);
+                try m.select(m.focused, false);
+            }
             m.focused = id;
             if (id != 0) {
                 try m.select(id, true);
@@ -337,6 +387,7 @@ const Manager = struct {
         }
         if (raise and id != 0) try m.w.request(12, 0, &.{ id, 64, 0 }, "");
         try m.w.request(42, 1, &.{ if (id == 0) m.w.id + 32 else id, 0 }, "");
+        if (changed and id != 0) try m.focusProtocol(id, true);
     }
     fn shuffle(m: *Manager, reverse: bool) !void {
         // Shift-Alt-Tab changes stacking order independently of focus.
@@ -369,11 +420,26 @@ const Manager = struct {
                 latest = c.activation;
             }
         }
+        // nofocus deactivates current before calling active, which
+        // deactivates it again when there is a client to revert to.
+        if (previous != 0 and m.focused != 0) try m.focusProtocol(m.focused, false);
         try owner.focus(previous, false);
     }
-    fn show(m: *Manager, c: *Client, visible: bool) !void {
+    fn setState(m: *Manager, id: u32, value: u32) !void {
         const state = m.atoms.state;
-        try m.w.request(18, 0, &.{ c.id, state, state, 32, 2, if (visible) @as(u32, 1) else 3, 0 }, "");
+        try m.w.request(18, 0, &.{ id, state, state, 32, 2, value, 0 }, "");
+        // main.c interns WM_STATE and then overwrites its atom with
+        // _NET_WM_STATE. Preserve any actual EWMH ATOM list on the window.
+        const net = m.atoms.net_state;
+        const prop = m.q.ask(20, &.{ id, net, net, 0, 0 }, "") catch |err| switch (err) {
+            error.WindowGone => return,
+            else => return err,
+        };
+        const ty = X.word(&prop.msg, 8);
+        if (ty == 0 or ty == net) try m.w.request(18, 0, &.{ id, net, net, 32, 2, value, 0 }, "");
+    }
+    fn show(m: *Manager, c: *Client, visible: bool) !void {
+        try m.setState(c.id, if (visible) 1 else 3);
         if (!visible and m.frame.client == c.id) try m.frame.hide(m.w);
         if (!visible) c.unmaps += 1;
         try m.w.request(if (visible) 8 else 10, 0, &.{c.id}, "");
@@ -417,13 +483,16 @@ const Manager = struct {
         if (m.find(id)) |i| return m.activate(i);
         const attr = try m.q.attributes(id);
         if (attr[27] != 0 or X.half(&attr, 12) != 1) return;
-        const state = try m.q.property(id, m.atoms.state);
-        const iconic = if (state.len >= 4) X.word(state, 0) == 3 else blk: {
+        const prior = if (m.findAny(id)) |i| m.clients.orderedRemove(i).protocols else null;
+        const net = m.atoms.net_state;
+        const legacy = try m.q.ask(20, &.{ id, net, net, 0, 2 }, "");
+        const state = if (legacy.msg[1] == 32 and legacy.data.len >= 4) legacy.data else try m.q.property(id, m.atoms.state);
+        const iconic = if (prior != null) false else if (state.len >= 4) X.word(state, 0) == 3 else blk: {
             const hints = try m.q.property(id, 35); // WM_HINTS
             break :blk hints.len >= 12 and X.word(hints, 8) == 3;
         };
         if (already and attr[26] != 2 and !iconic) return;
-        const accepts_delete = try m.acceptsDelete(id);
+        const protocols = prior orelse try m.getProtocols(id);
         const transient_hint = try m.q.property(id, 68); // WM_TRANSIENT_FOR
         const parent = if (transient_hint.len >= 4) X.word(transient_hint, 0) else 0;
         const normal = try m.q.property(id, 40); // WM_NORMAL_HINTS
@@ -431,10 +500,10 @@ const Manager = struct {
         const fixed = flags & (2 | 8) != 0 or (flags & (16 | 32) == (16 | 32) and X.word(normal, 20) == X.word(normal, 28) and X.word(normal, 24) == X.word(normal, 32));
         // manage.c only places unpositioned clients. A fixed-size
         // transient receives focus if its owner was already current.
-        const place = !already and !(fixed and (flags & 1 != 0 or (iconic and flags & 4 != 0) or parent != 0));
+        const place = prior == null and !already and !(fixed and (flags & 1 != 0 or (iconic and flags & 4 != 0) or parent != 0));
         // New starts the command first. Only the next terminal-class
         // window waits for a sweep. Other programs map normally.
-        if (!already and placement == null and m.awaiting_class) {
+        if (prior == null and !already and placement == null and m.awaiting_class) {
             const class = try m.q.property(id, 67);
             if (std.mem.cutScalar(u8, class, 0)) |pair| {
                 m.awaiting_class = false;
@@ -455,6 +524,11 @@ const Manager = struct {
         const frame: i32 = @intCast(thickness);
         var x = X.signed(&g, 12);
         var y = X.signed(&g, 14);
+        // event.c remaps withdrawn clients at BORDER-1 inside the frame.
+        if (prior != null and frame != 0) {
+            x += @as(i32, border) - 1;
+            y += @as(i32, border) - 1;
+        }
         if (place and x == 0 and y == 0 and frame != 0 and placement == null) {
             x = 20 * m.cascade + frame;
             y = x;
@@ -480,35 +554,45 @@ const Manager = struct {
             .hints = Drag.Hints.parse(normal),
             .outer = if (thickness != 0) outer else null,
             .hold = try m.holdMode(id),
-            .accepts_delete = accepts_delete,
+            .protocols = protocols,
+            .remapped = prior != null,
         });
         if (iconic and m.history.push(id)) {
             const hidden = &m.clients.items[m.clients.items.len - 1];
             hidden.hidden = true;
-            if (attr[26] == 2) try m.show(hidden, false) else try m.w.request(18, 0, &.{ id, m.atoms.state, m.atoms.state, 32, 2, 3, 0 }, "");
+            if (attr[26] == 2) try m.show(hidden, false) else try m.setState(id, 3);
             return;
         }
         try m.show(&m.clients.items[m.clients.items.len - 1], true);
-        if (m.frame.thickness == 3 or place or (parent != 0 and parent == m.focused)) try m.focus(id, true);
+        if ((prior == null and (m.frame.thickness == 3 or place)) or (parent != 0 and parent == m.focused)) {
+            try m.focus(id, true);
+        } else if (prior == null) try m.focusProtocol(id, false);
     }
     fn forget(m: *Manager, id: u32, unmap: bool) !void {
         if (m.target == id and m.pending == .new) return m.cancel();
-        const i = m.find(id) orelse return;
+        const i = m.findAny(id) orelse return;
+        if (unmap and m.clients.items[i].withdrawn) return;
         if (unmap and m.clients.items[i].unmaps > 0) {
             m.clients.items[i].unmaps -= 1;
             return;
         }
         if (m.frame.client == id) try m.frame.hide(m.w);
         if (m.target == id) try m.cancel();
-        const c = m.clients.orderedRemove(i);
-        m.history.remove(c.id);
+        m.history.remove(id);
         if (unmap) {
+            // WithdrawnState keeps the original protocol list until
+            // DestroyNotify. A later MapRequest reuses the client.
+            const c = &m.clients.items[i];
+            c.withdrawn = true;
             try m.w.request(6, 1, &.{id}, "");
             try m.w.request(2, 0, &.{ id, 1 << 11, 0 }, "");
             try m.w.request(29, 0, &.{ id, 0x8000 }, "");
-            try m.w.request(12, 0, &.{ id, 16, c.border }, "");
-            try m.w.request(19, 0, &.{ id, m.atoms.state }, "");
-        }
+            if (c.outer) |outer| {
+                const offset: i32 = m.frame.thickness + @as(i32, @intFromBool(c.remapped)) - c.border;
+                try m.w.request(12, 0, &.{ id, 19, @bitCast(outer.x + offset), @bitCast(outer.y + offset), c.border }, "");
+            } else try m.w.request(12, 0, &.{ id, 16, c.border }, "");
+            try m.setState(id, 0);
+        } else _ = m.clients.orderedRemove(i);
         if (m.focused == id) try m.fallback();
     }
     fn configure(m: *Manager, msg: Str) !void {
@@ -551,6 +635,7 @@ const Manager = struct {
     fn cleanup(m: *Manager) !void {
         try m.cancel();
         for (m.clients.items) |c| {
+            if (c.withdrawn) continue;
             const keep_hidden = m.restarting and c.hidden;
             if (!keep_hidden and !c.visible(m.desktop)) try m.w.request(8, 0, &.{c.id}, "");
             if (m.q.dimensions(c.id) catch null) |g| {
@@ -573,6 +658,10 @@ const Manager = struct {
         }
     }
     fn event(m: *Manager, msg: Str) !?Result {
+        m.keyboard.timestamp = switch (msg[0] & 127) {
+            2, 4, 5, 7 => X.word(msg, 4),
+            else => 0,
+        };
         const id = X.word(msg, 8);
         if (m.debug) std.debug.print("rio: screen {d} event {d} window 0x{x}\n", .{ m.screen, msg[0] & 127, id });
         switch (msg[0] & 127) {
@@ -642,6 +731,10 @@ const Manager = struct {
                 if (id == m.atoms.exit) return .exit;
                 if (id == m.atoms.restart) return .restart;
                 if (id == m.atoms.current and value < m.count) try m.changeDesktop(@intCast(value));
+                if (id == m.atoms.change and (msg[1] != 32 or value != 3 or m.findAny(window) == null)) {
+                    std.debug.print("rio: WM_CHANGE_STATE: format {d} data {d} w 0x{x}\n", .{ msg[1], @as(i32, @bitCast(value)), window });
+                    return null;
+                }
                 if (m.find(window)) |i| {
                     if (id == m.atoms.active) try m.activate(i);
                     if (id == m.atoms.change and value == 3) try m.hide(i);

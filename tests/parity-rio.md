@@ -47,9 +47,16 @@ reference was plan9port at `5eb5c9fa`.
   placing it in slot 21 or using the wrong property type leads to
   XKillClient. The Shift probes change modifiers while button 3 is
   down and verify that release determines whether to force a close.
-* RIO-17 remains unconfirmed. A client advertising WM_TAKE_FOCUS
-  received no such message from the reference in the focus probe.
-  This test did not justify changing delivery.
+* RIO-17. The original probe selected neither key presses nor exposures.
+  With either event mask, `rio-focus-protocol.py` observes WM_TAKE_FOCUS
+  and _9WM_LOSE_FOCUS through WM_PROTOCOLS. The reference sends two
+  loss messages when reverting to a previous client. The probe checks
+  their shared server timestamp and the absence of messages on a
+  button-only client. Remapping an iconified client restores focus.
+  Remapping a withdrawn client leaves focus with the previous client
+  and uses the reference's one-pixel inset adjustment. The probe also
+  checks invalid WM_CHANGE_STATE requests and numeric _NET_WM_STATE
+  values. Zig retains WM_STATE and preserves existing EWMH atom lists.
 * RIO-W1. The Windows controller moves a client and restarts the manager.
   Wine originally reported a 630×790 tiled client in place of the
   202×132 moved rectangle. The controller now checks the entire moved
