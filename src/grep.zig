@@ -86,15 +86,18 @@ const Grep = struct {
         }
     }
 
-    fn selected(g: *Grep, line: Str) !bool {
+    fn selected(g: *Grep, line: Str, first: bool) !bool {
+        // Each expression must consume the line even after a hit, since
+        // other patterns may be partway through a cross-line match.
+        var hit = false;
         for (g.patterns.items) |*p| {
             const ok = switch (p.*) {
                 .literal => |text| std.mem.find(u8, line, text) != null,
-                .expression => |*m| try m.matches(line),
+                .expression => |*m| try m.grepLine(line, first),
             };
-            if (ok) return !g.flags['v'];
+            hit = hit or ok;
         }
-        return g.flags['v'];
+        return hit != g.flags['v'];
     }
 
     fn scan(g: *Grep, alloc: Allocator, source: anytype, name: Str, stdin: bool, out: *Io.Writer) !bool {
@@ -136,7 +139,7 @@ const Grep = struct {
                 try lower.resize(alloc, text.len);
                 break :blk std.ascii.lowerString(lower.items, text);
             } else text;
-            if (!try g.selected(subject)) {
+            if (!try g.selected(subject, num == 1)) {
                 if (num % 512 == 0) try out.flush();
                 continue;
             }
@@ -321,4 +324,16 @@ test "grep marks selected lines and preserves final unterminated input" {
     defer w.deinit();
     try std.testing.expect(try g.scan(std.testing.allocator, &r, "stdin", false, &w.writer));
     try std.testing.expectEqualStrings("2: Foo2\n3: a.b", w.written());
+}
+
+test "grep carries partial matches across lines and resets at each file" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var g = Grep{ .arena = arena.allocator() };
+    try g.add("*a\na$^b");
+    try std.testing.expect(try g.selected("a", true));
+    try std.testing.expect(try g.selected("b", false));
+    try std.testing.expect(!try g.selected("b", false));
+    try std.testing.expect(try g.selected("a", false));
+    try std.testing.expect(!try g.selected("b", true));
 }

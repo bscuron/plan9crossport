@@ -126,3 +126,16 @@ with tempfile.TemporaryDirectory() as tmp:
             check(pattern)
             (Path(tmp) / "patterns").write_text(pattern + "\n")
             check("-f", "patterns")
+
+    # ^ consumes the initial file marker or a newline. A match ending
+    # after a consumed newline selects the following line if one exists.
+    lines = b"a\nb\na\na\n\nb\n\n\na\nb"
+    for pattern in ("^^", "^^^", "$^", "^$", "$$", "a^", "a^b", "a$^b", "a$b",
+                    "a[\n]b", "a|a^b", "^a^b", "a^b^a", "a^b|b^a", "(a^)+b"):
+        check("-n", pattern, data=lines)
+        check("-vc", pattern, data=lines)
+    check("-ni", "-e", "*A", "-e", "A^B", data=lines)
+    check("-n", "a^b", data=b"x" * 16383 + b"a\nb")
+    (Path(tmp) / "head").write_bytes(b"a\n")
+    (Path(tmp) / "tail").write_bytes(b"b\na\nb")
+    check("-n", "a^b", "head", "tail")
