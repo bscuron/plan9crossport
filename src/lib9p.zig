@@ -894,3 +894,83 @@ test "lib9p tree frees linked descendants and partially allocated file metadata"
     };
     try t.checkAllAllocationFailures(t.allocator, Case.run, .{});
 }
+
+test "lib9p tree default responder walks files and streams directory records" {
+    const t = std.testing;
+    const tree = try Tree.init(t.io, t.allocator, "ann", "staff", 0o755, null);
+    defer tree.deinit();
+    const dir = try tree.root.createfile("a", null, 0x80000000 | 0o755, null);
+    defer dir.closefile();
+    (try dir.createfile("b", "staff", 0o421, null)).closefile();
+
+    var walk = Msg{ .kind = .Twalk, .fid = 1, .newfid = 2, .nwalk = 2 };
+    walk.names[0] = "a";
+    walk.names[1] = "b";
+    var partial = walk;
+    partial.names[1] = "missing";
+    var a = walk;
+    a.newfid = 3;
+    a.nwalk = 1;
+    var owner = a;
+    owner.fid = 5;
+    owner.newfid = 5;
+    var remove = walk;
+    remove.fid = 8;
+    remove.newfid = 8;
+    const read = Msg{ .kind = .Tread, .fid = 3, .count = 512 };
+    const cases = [_]struct { request: Msg, kind: p.Kind, text: []const u8 = "", nwalk: u16 = 0 }{
+        .{ .request = .{ .kind = .Tversion, .version = "9P2000", .msize = 512 }, .kind = .Rversion },
+        .{ .request = .{ .kind = .Tattach, .fid = 1, .uname = "staff" }, .kind = .Rattach },
+        .{ .request = partial, .kind = .Rwalk, .nwalk = 1 },
+        .{ .request = .{ .kind = .Tstat, .fid = 2 }, .kind = .Rerror, .text = "unknown fid" },
+        .{ .request = walk, .kind = .Rwalk, .nwalk = 2 },
+        .{ .request = .{ .kind = .Topen, .fid = 2, .mode = 2 }, .kind = .Ropen },
+        .{ .request = .{ .kind = .Tread, .fid = 2 }, .kind = .Rerror, .text = "no srv->read" },
+        .{ .request = .{ .kind = .Tremove, .fid = 2 }, .kind = .Rerror, .text = "permission denied" },
+        .{ .request = .{ .kind = .Tstat, .fid = 2 }, .kind = .Rerror, .text = "unknown fid" },
+        .{ .request = a, .kind = .Rwalk, .nwalk = 1 },
+        .{ .request = .{ .kind = .Topen, .fid = 3, .mode = 1 }, .kind = .Rerror, .text = "is a directory" },
+        .{ .request = .{ .kind = .Topen, .fid = 3 }, .kind = .Ropen },
+        .{ .request = .{ .kind = .Tread, .fid = 3, .count = 2 }, .kind = .Rread },
+        .{ .request = read, .kind = .Rread, .text = "b" },
+        .{ .request = .{ .kind = .Tread, .fid = 3, .offset = 1 }, .kind = .Rerror, .text = "bad offset" },
+        .{ .request = read, .kind = .Rread },
+        .{ .request = .{ .kind = .Tattach, .fid = 5, .uname = "ann" }, .kind = .Rattach },
+        .{ .request = owner, .kind = .Rwalk, .nwalk = 1 },
+        .{ .request = .{ .kind = .Tremove, .fid = 5 }, .kind = .Rerror, .text = "remove a: has children" },
+        .{ .request = .{ .kind = .Tattach, .fid = 6, .uname = "ann" }, .kind = .Rattach },
+        .{ .request = .{ .kind = .Tremove, .fid = 6 }, .kind = .Rerror, .text = "remove /: cannot remove root" },
+        .{ .request = walk, .kind = .Rwalk, .nwalk = 2 },
+        .{ .request = .{ .kind = .Tstat, .fid = 2 }, .kind = .Rstat, .text = "b" },
+        .{ .request = .{ .kind = .Tclunk, .fid = 2 }, .kind = .Rclunk },
+        .{ .request = .{ .kind = .Tattach, .fid = 8, .uname = "ann" }, .kind = .Rattach },
+        .{ .request = remove, .kind = .Rwalk, .nwalk = 2 },
+        .{ .request = .{ .kind = .Tremove, .fid = 8 }, .kind = .Rremove },
+        .{ .request = walk, .kind = .Rwalk, .nwalk = 1 },
+    };
+    var wire: [2048]u8 = undefined;
+    var len: usize = 0;
+    for (cases) |case| len += (try case.request.encode(wire[len..])).len;
+    var input = Io.Reader.fixed(wire[0..len]);
+    var output = Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    try tree.serve("tree", &input, &output.writer);
+    var replies = Io.Reader.fixed(output.written());
+    for (cases) |case| {
+        const reply = (try receive(&replies, &wire)).?;
+        try t.expectEqual(case.kind, reply.kind);
+        switch (reply.kind) {
+            .Rerror => try t.expectEqualStrings(case.text, reply.ename),
+            .Rstat => try t.expectEqualStrings(case.text, (try p.Stat.decode(reply.stat)).name),
+            .Rwalk => try t.expectEqual(case.nwalk, reply.nwalk),
+            .Rread => if (case.text.len == 0) {
+                try t.expectEqual(0, reply.data.len);
+            } else {
+                try t.expectEqual(65, reply.data.len);
+                try t.expectEqualStrings(case.text, (try p.Stat.decode(reply.data)).name);
+            },
+            else => {},
+        }
+    }
+    try t.expectEqual(0, replies.bufferedLen());
+}

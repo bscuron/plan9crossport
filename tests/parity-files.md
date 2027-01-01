@@ -841,3 +841,16 @@ A two-byte read returns zero and the next full read lists d then a.
 Remove b, a and d. The C destroy callback logs c, b, a and d. The Zig
 test additionally holds b across removal, closes the tree and injects
 allocation failures at each allocation during nested creation.
+
+### lib9p default tree responder
+
+Run a C Srv on private pipes with no callbacks. Set argv0 to tree,
+create the ann/staff tree above with a and b, then replay the 28
+requests in the lib9p tree responder test with msize 512. A partial
+walk releases the destination fid. Opening b for read and write as
+staff succeeds but reading returns no srv->read. Removing b as staff
+fails and clunks the fid. Reading a with count two, then count 512,
+returns zero bytes then a 65-byte stat. Offset one fails and offset
+zero at the end still returns zero bytes. Check the remove diagnostics
+for nonempty a and root. Removing a/b as ann succeeds and walking the
+same path again returns one qid.
