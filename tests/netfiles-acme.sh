@@ -43,7 +43,12 @@ test "$3" = fixture || exit 1
 while read -r action src dst; do
     case "$action" in
     -cd) echo 'is not a directory' >&2 ;;
-    -get) test "$src" = /message && /bin/cat "$NAMESPACE/message" >"$dst" || exit 1 ;;
+    -get)
+        case "$src" in
+        /message) /bin/cat "$NAMESPACE/message" >"$dst" || exit 1 ;;
+        /reloaded+tail) echo expanded >"$dst" ;;
+        *) exit 1 ;;
+        esac ;;
     -put)
         test "$dst" = /message || exit 1
         if test -f "$NAMESPACE/deny"; then
@@ -100,15 +105,16 @@ if test -n "${2:-}"; then
     retry read_equals body reloaded
     # A body click extends past the word Acme supplied to the entire
     # non-whitespace filename, including punctuation.
-    "$bin/9p" create local/reloaded+tail
-    printf expanded | "$bin/netfileput" local reloaded+tail
+    # Resolve relative paths using the edited tag before the next Put.
+    printf 'name /n/fixture/message\n' | "$bin/9p" write "acme/$id/ctl"
     printf '+tail' | "$bin/9p" write "acme/$id/body"
     original=$id
     "$2" plumb 36 106
-    retry locate /n/local/reloaded+tail
+    retry locate /n/fixture/reloaded+tail
     retry read_equals body expanded
     printf 'delete\n' | "$bin/9p" write "acme/$id/ctl"
     id=$original
+    printf 'name /n/local/message\n' | "$bin/9p" write "acme/$id/ctl"
     # An explicit selection inside the same token stays exact.
     "$bin/9p" create local/reloaded
     printf selected | "$bin/netfileput" local reloaded
@@ -182,3 +188,20 @@ if test -z "${2:-}"; then
     retry locate /n/fixture/message
     retry read_equals body 'remote body'
 fi
+
+retry locate /n/fixture/message
+# The live tag controls window reuse before Get or Put has run.
+printf 'name /n/fixture/draft\n' | "$bin/9p" write "acme/$id/ctl"
+"$bin/plumb" -d netfileedit -a 'addr=#1,#3' /n/fixture/draft
+retry read_equals rdsel em
+test "$("$bin/9p" read acme/index | grep -c '/n/fixture/draft ')" -eq 1
+# An invalid address should not discard a successfully opened file.
+printf "remote body" >"$NAMESPACE/message"
+"$bin/plumb" -d netfileedit -a 'addr=#999' /n/fixture/message
+retry locate /n/fixture/message
+retry read_equals body 'remote body'
+opened=$id
+"$bin/plumb" -d netfileedit -a 'addr=#0,#6' /n/fixture/message
+retry read_equals rdsel remote
+retry locate /n/fixture/message
+test "$id" = "$opened"
