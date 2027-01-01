@@ -15,8 +15,18 @@ with fixture["private_display"](Path(os.environ["PLAN9"]), second=True) as (s, e
     transient = x.XInternAtom(d, b"WM_TRANSIENT_FOR", 0)
     names = {}
 
+    def map_twice(w):
+        # The private server must see both requests before rio can
+        # process the first one and make the client viewable.
+        x.XGrabServer(d)
+        try:
+            x.XMapWindow(d, w)
+            x.XMapWindow(d, w)
+        finally:
+            x.XUngrabServer(d)
+
     def create(name, owner=None, *, screen=0, ty=33, fmt=32, normal=None,
-               group=None, iconic=None, active=None, hidden=""):
+               group=None, iconic=None, active=None, hidden="", twice=False):
         w = x.XCreateSimpleWindow(d, x.XRootWindow(d, screen), 50 + 250*(len(names)%4),
                                   100 + 200*(len(names)//4), 200, 120, 1, 0, 0xeeeeee)
         names[w] = name
@@ -33,7 +43,10 @@ with fixture["private_display"](Path(os.environ["PLAN9"]), second=True) as (s, e
             hints = (C.c_ulong * 9)(1 << 1, 0, 3)
             ty, count = iconic
             x.XChangeProperty(d, w, 35, ty, 32, 0, C.byref(hints), count)
-        x.XMapWindow(d, w)
+        if twice:
+            map_twice(w)
+        else:
+            x.XMapWindow(d, w)
         check(active or name, hidden)
         return w
 
@@ -56,8 +69,8 @@ with fixture["private_display"](Path(os.environ["PLAN9"]), second=True) as (s, e
         # visibility of its dialog. Hide and restore each independently.
         a = create("A")
         b = create("B")
-        create("C", a, active="B")
-        dialog = create("D", b)
+        create("C", a, active="B", twice=True)
+        dialog = create("D", b, twice=True)
         x.XIconifyWindow(d, b, 0)
         check("D", "B")
         x.XIconifyWindow(d, dialog, 0)
@@ -74,7 +87,7 @@ with fixture["private_display"](Path(os.environ["PLAN9"]), second=True) as (s, e
             x.XMapWindow(d, dialog)
             check(active)
         # Current is global across both roots.
-        other = create("E", dialog, screen=1)
+        other = create("E", dialog, screen=1, twice=True)
         create("F", other)
         # Wrong type or format on WM_TRANSIENT_FOR leaves no owner.
         create("G", a, ty=6)
@@ -82,7 +95,7 @@ with fixture["private_display"](Path(os.environ["PLAN9"]), second=True) as (s, e
         create("I", a, fmt=16)
         # An invalid WM_NORMAL_HINTS falls back to a fixed-size client.
         # Valid PMinSize without PSize allows placement and activation.
-        create("J", a, normal=6, active="I")
+        create("J", a, normal=6, active="I", twice=True)
         placed = create("K", a, normal=41)
         # A window group alone neither inhibits focus nor groups hides.
         member = create("L", group=a)
@@ -95,6 +108,15 @@ with fixture["private_display"](Path(os.environ["PLAN9"]), second=True) as (s, e
         two = create("N", one, iconic=(35, 3), hidden="AL")
         create("O", two, iconic=(35, 8), active="N", hidden="ALO")
         create("P", two, iconic=(35, 9), active="N", hidden="ALOP")
+        # Removing the owner leaves the dialog current. A duplicate
+        # remap with that stale owner must not take focus from K.
+        x.XDestroyWindow(d, one)
+        del names[one]
+        check("N", "ALOP")
+        x.XWithdrawWindow(d, two, 0)
+        check("K", "ALNOP")
+        map_twice(two)
+        check("K", "ALOP")
         assert rio.poll() is None
         print("transient focus, groups, hints and independent hides passed")
     finally:

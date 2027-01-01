@@ -112,6 +112,11 @@ reference was plan9port at `5eb5c9fa`.
   the eight- and nine-word layouts. Both already let a dialog change
   owners while withdrawn, and let owners, dialogs and window group
   members hide independently. Those paths needed no change.
+  When the probe queued two XMapWindow requests for a dialog of an
+  inactive owner, Zig gave the dialog focus on the second request.
+  The reference raised the dialog and kept the current client focused.
+  Both managers now do this even after the owner disappears and the
+  client withdraws and remaps the dialog.
 * RIO-14, 15 and 17. Run `python3 tests/rio-registration.py /path/to/rio`
   on both managers. The reference registered clients on their creation
   desktop and deferred initial hints on unmapped windows until their
