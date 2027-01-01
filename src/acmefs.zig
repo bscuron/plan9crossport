@@ -4430,16 +4430,16 @@ const View = struct {
         const name = w.tag.items[0..w.name_len];
         return if (std.mem.endsWith(u8, name, "/")) name else std.fs.path.dirname(name);
     }
-    // lookfile tries a cleaned relative name before openfile prefixes
-    // the working directory. A 9P client can use such labels without
-    // having any corresponding files on disk.
-    fn relativeWindow(v: *View, w: *Window, file: Str) !?*Window {
-        const dir = lookupDirectory(w) orelse "";
+    // dirname cleans paths relative to the tag first. Only openfile
+    // prefixes the working directory, after lookfile and access.
+    fn relativeLookup(v: *View, w: ?*Window, file: Str) !?Str {
+        const dir = if (w) |owner| lookupDirectory(owner) orelse "" else "";
         if (file.len == 0 or std.fs.path.isAbsolute(dir) or std.fs.path.isAbsolute(file)) return null;
         const a = v.host.a;
         const buf = if (dir.len == 0) try a.dupe(u8, file) else try std.mem.concat(a, u8, &.{ dir, "/", file });
         defer a.free(buf);
-        return v.existingPath(@import("path.zig").cleanname(buf));
+        if (@import("builtin").os.tag == .windows) std.mem.replaceScalar(u8, buf, '\\', '/');
+        return try a.dupe(u8, @import("path.zig").cleanname(buf));
     }
     // True only for a newly created buffer whose file does not exist.
     fn openPathFrom(v: *View, path: Str, source: ?*Window, column: usize, allow_missing: bool) !bool {
@@ -4721,20 +4721,11 @@ const View = struct {
             if (try v.lookupExists(name)) return try a.dupe(u8, name);
             return null;
         }
-        // dirname on a row or column tag only cleans the spelling.
-        // Chorded arguments retain relative paths until openfile.
-        if (w == null and !std.fs.path.isAbsolute(name)) {
-            const buf = try a.dupe(u8, name);
-            defer a.free(buf);
-            const clean = @import("path.zig").cleanname(buf);
-            if (try v.lookupExists(clean)) return try a.dupe(u8, clean);
-            return null;
-        }
-        if (w) |owner| {
-            if (try v.relativeWindow(owner, name)) |other| {
-                const label = other.tag.items[0..other.name_len];
-                return try a.dupe(u8, std.mem.trimEnd(u8, label, "/"));
-            }
+        if (try v.relativeLookup(w, name)) |relative| {
+            errdefer a.free(relative);
+            if (try v.lookupExists(relative)) return relative;
+            a.free(relative);
+            if (w == null) return null;
         }
         const path = try v.editPath(w, a, name);
         errdefer a.free(path);
@@ -4950,9 +4941,12 @@ const View = struct {
         }
         if (!bracketed and !literal_word) {
             const sep = if (directory_entry) null else addressSeparator(needle);
-            if (try v.relativeWindow(w, needle[0 .. sep orelse needle.len])) |other| {
-                v.activate(other.id);
-                return v.placeReference(needle, sep, jump);
+            if (try v.relativeLookup(w, needle[0 .. sep orelse needle.len])) |relative| {
+                defer v.host.a.free(relative);
+                if (v.existingPath(relative)) |other| {
+                    v.activate(other.id);
+                    return v.placeReference(needle, sep, jump);
+                }
             }
         }
         const h = v.host;
@@ -13278,6 +13272,37 @@ test "Acme B3 reuses nested 9P labels before resolving relative names against cw
     try t.expectEqual(target.id, v.focus);
     try t.expectEqualStrings("msg\n", target.doc.body.items[target.dot.start..target.dot.end]);
     try t.expectEqual(2, h.windows.items.len);
+}
+
+test "Acme B3 cleans parent components before making relative file references absolute" {
+    const t = std.testing;
+    const a = t.allocator;
+    var h = Host{ .a = a, .io = t.io, .user = "test" };
+    defer h.deinit();
+    var font = try Font.openAt(t.io, a, "src", h.fonts[0]);
+    defer font.deinit();
+    var v = View{ .host = &h, .font = &font, .alternate = &font, .target = try Image.init(a, draw.Rect(0, 0, 600, 300), draw.XRGB32), .top = font.height + 1 };
+    defer v.target.deinit();
+    const w = try v.newWindow();
+    try w.control(&h, "name src/nested/one\n");
+    const lines = "../utf.zig:2\n.././extra/../utf.zig\n../../src//utf.zig\n..\n../..\n../../..\n";
+    try w.replace(&h, zero, lines);
+    w.readers = 1;
+    for ([_]usize{ 2, 15, 37, 56, 59, 65 }, [_]Str{ "src/utf.zig:2", "src/utf.zig", "src/utf.zig", "src", ".", ".." }) |at, expected| {
+        w.events.clearRetainingCapacity();
+        try v.look(w, at);
+        var events = Io.Reader.fixed(w.events.items);
+        const e = (try @import("acme.zig").Event.read(&events)).?;
+        try t.expectEqual(5, e.expanded.flag);
+        try t.expectEqualStrings(expected, e.expanded.text.bytes());
+    }
+    w.readers = 0;
+    try v.look(w, 2);
+    const target = try v.current();
+    const absolute = try v.editPath(null, a, "src/utf.zig");
+    defer a.free(absolute);
+    try t.expectEqualStrings(absolute, try target.path());
+    try t.expectEqual(std.mem.findScalar(u8, target.doc.body.items, '\n').? + 1, target.dot.start);
 }
 
 test "Acme lookup events carry absolute filenames, addresses and source rune coordinates" {
