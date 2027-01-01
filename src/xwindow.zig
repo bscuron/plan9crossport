@@ -616,7 +616,10 @@ pub fn event(w: *Window) !Event {
             if (w.devdraw) |*d| return d.track(w, m, op, msg[1]);
             return .{ .mouse = if (w.editor_keys) w.editor_buttons.track(m) else m };
         },
-        12 => if (u16le(msg[16..]) == 0) return .expose,
+        // x11-screen.c copies the whole backing store on FocusIn,
+        // MapNotify and every Expose. Direct viewers batch exposures.
+        9, 19 => if (w.devdraw != null) return .expose,
+        12 => if (w.devdraw != null or u16le(msg[16..]) == 0) return .expose,
         17 => return .close,
         22 => {
             const width = u16le(msg[20..]);

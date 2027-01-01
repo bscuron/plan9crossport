@@ -19,6 +19,71 @@ def string(data):
     return struct.pack(">I", len(data)) + data
 
 
+def check_restore(screen, stream, expect, window):
+    x, d = screen.x, screen.display
+    x.XGetImage.restype = C.c_void_p
+    x.XSetWindowBackground(d, window, 0x456789)
+
+    def wait_pixel(stage, expected):
+        deadline = time.monotonic() + 2
+        while True:
+            image = C.c_void_p(x.XGetImage(d, window, 43, 56, 1, 1, C.c_ulong(-1), 2))
+            if not image:
+                raise RuntimeError("XGetImage failed")
+            pixel = x.XGetPixel(image, 0, 0) & 0xffffff
+            x.XDestroyImage(image)
+            if pixel == expected:
+                return
+            if time.monotonic() >= deadline:
+                raise AssertionError((stage, hex(pixel), hex(expected)))
+            time.sleep(.01)
+
+    def draw(commands):
+        stream.write(packet(1, 22, string(commands)))
+        expect(1, 23, struct.pack(">I", len(commands)))
+
+    class MapEvent(C.Structure):
+        _fields_ = [("type", C.c_int), ("serial", C.c_ulong), ("sent", C.c_int),
+                    ("display", C.c_void_p), ("event", C.c_ulong), ("window", C.c_ulong),
+                    ("override", C.c_int)]
+
+    class ExposeEvent(C.Structure):
+        _fields_ = MapEvent._fields_[:5] + [(name, C.c_int) for name in
+                                            ("x", "y", "width", "height", "count")]
+
+    load = b"y" + struct.pack("<5I", 0, 43, 56, 44, 57)
+    draw(b"J" + load + struct.pack("<I", 0x123456) + b"v")
+    wait_pixel("flush", 0x123456)
+    # Clear without generating an Expose. Send MapNotify separately to
+    # avoid the implicit Expose that an actual remap would produce.
+    for stage in ("focus", "map", "expose"):
+        x.XClearArea(d, window, 43, 56, 1, 1, False)
+        wait_pixel("damage", 0x456789)
+        if stage == "focus":
+            x.XSetInputFocus(d, 1, 0, 0)
+            x.XSetInputFocus(d, window, 0, 0)
+        else:
+            buf = (C.c_long * 24)()
+            if stage == "map":
+                event = MapEvent.from_buffer(buf)
+                event.type, event.event, event.window = 19, window.value, window.value
+                mask = 1 << 17
+            else:
+                # The first rectangle in a series is enough to restore
+                # the whole image, even outside this rectangle.
+                event = ExposeEvent.from_buffer(buf)
+                event.type, event.event = 12, window.value
+                event.width = event.height = event.count = 1
+                mask = 1 << 15
+            x.XSendEvent(d, window, False, mask, C.byref(buf))
+        x.XSync(d, 0)
+        wait_pixel(stage, 0x123456 if stage == "focus" else 0x777777)
+        if stage == "focus":
+            # A write without v still updates the backing store.
+            draw(load + struct.pack("<I", 0x777777))
+    draw(b"f" + bytes(4))
+
+
 def check_bounce(screen, stream, expect):
     class ButtonEvent(C.Structure):
         _fields_ = [
@@ -124,6 +189,8 @@ def exercise(server, plan9, fullscreen=False):
             if fullscreen:
                 focus = C.c_ulong()
                 screen.x.XGetInputFocus(screen.display, C.byref(focus), C.byref(C.c_int()))
+
+                check_restore(screen, proc.stdin, expect, focus)
 
                 def resized(bounds):
                     proc.stdin.write(packet(1, 2))
