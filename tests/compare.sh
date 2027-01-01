@@ -280,6 +280,26 @@ cmp "$tmp/ref" "$tmp/err"
 "$nine" tar rf "$tmp/got" tests/compare.sh
 "$ref/tar" tf "$tmp/got" > "$tmp/ref"
 test "$(tail -1 "$tmp/ref")" = tests/compare.sh
+# The z flag only pushes a filter for named archives.
+compare tar cz "$tmp/input"
+compare tar tz
+"$ref/tar" c "$tmp/input" | "$ref/gzip" > "$tmp/ref"
+"$nine" tar czf "$tmp/created" "$tmp/input"
+# gzip reads the wall clock when used as a filter.
+for file in "$tmp/ref" "$tmp/created"; do
+    dd if=/dev/zero of="$file" bs=1 seek=4 count=4 conv=notrunc 2>/dev/null
+done
+cmp "$tmp/ref" "$tmp/created"
+compare tar tzf "$tmp/created"
+printf bad >> "$tmp/created"
+compare tar tzf "$tmp/created"
+# One tar stream may span independent gzip members.
+"$ref/tar" c "$tmp/input" > "$tmp/ref"
+dd if="$tmp/ref" bs=512 count=1 2>/dev/null | "$ref/gzip" > "$tmp/created"
+dd if="$tmp/ref" bs=512 skip=1 2>/dev/null | "$ref/gzip" >> "$tmp/created"
+"$ref/tar" tf "$tmp/ref" > "$tmp/err"
+"$nine" tar tzf "$tmp/created" > "$tmp/got" 2>"$tmp/referr"
+cmp "$tmp/err" "$tmp/got"
 "$nine" tar czf "$tmp/created" README.md
 tarbin=$(cd "$(dirname "$nine")" && pwd)/tar
 (cd "$tmp" && "$tarbin" xzf created)
