@@ -75,7 +75,15 @@ fn rotations(alloc: Allocator, block: []const u8) ![]u32 {
         }
         std.mem.swap([]u32, &classes, &next);
     }
-    if (groups < n) orderTies(block, sorted, classes, next, counts);
+    if (groups < n) {
+        if (n >= 10000) {
+            const starts = try alloc.alloc(u32, 65537);
+            defer alloc.free(starts);
+            var main = MainSort{ .block = block, .quadrant = classes, .budget = n * 9 };
+            if (main.run(sorted, starts)) return sorted;
+        }
+        orderTies(block, sorted, classes, next, counts);
+    }
     return sorted;
 }
 
@@ -113,6 +121,47 @@ fn orderTies(block: []const u8, sorted: []u32, ranks: []u32, keys: []u32, work: 
     }
 }
 
+const RankKey = struct {
+    ranks: []const u32,
+    fn at(k: RankKey, pos: usize) u32 {
+        return k.ranks[pos];
+    }
+};
+
+fn partition(rows: []u32, keys: anytype, pivot: u32) struct { usize, usize } {
+    var lo: usize = 0;
+    var hi = rows.len;
+    var front: usize = 0;
+    var back = rows.len;
+    // Collect rows equal to the pivot at either end.
+    while (lo < hi) {
+        while (lo < hi and keys.at(rows[lo]) <= pivot) : (lo += 1) {
+            if (keys.at(rows[lo]) == pivot) {
+                std.mem.swap(u32, &rows[lo], &rows[front]);
+                front += 1;
+            }
+        }
+        while (lo < hi and keys.at(rows[hi - 1]) >= pivot) : (hi -= 1) {
+            if (keys.at(rows[hi - 1]) == pivot) {
+                back -= 1;
+                std.mem.swap(u32, &rows[hi - 1], &rows[back]);
+            }
+        }
+        if (lo < hi) {
+            hi -= 1;
+            std.mem.swap(u32, &rows[lo], &rows[hi]);
+            lo += 1;
+        }
+    }
+    const left = lo - front;
+    const right = back - hi;
+    const a = @min(front, left);
+    const b = @min(rows.len - back, right);
+    for (0..a) |i| std.mem.swap(u32, &rows[i], &rows[lo - a + i]);
+    for (0..b) |i| std.mem.swap(u32, &rows[lo + i], &rows[rows.len - b + i]);
+    return .{ left, right };
+}
+
 fn sortBucket(bucket: []u32, keys: []const u32, seed: *u32) void {
     var rows = bucket;
     while (rows.len > 10) {
@@ -127,36 +176,7 @@ fn sortBucket(bucket: []u32, keys: []const u32, seed: *u32) void {
                 }
             ]
         ];
-        var lo: usize = 0;
-        var hi = rows.len;
-        var front: usize = 0;
-        var back = rows.len;
-        // Collect rows equal to the pivot at either end.
-        while (lo < hi) {
-            while (lo < hi and keys[rows[lo]] <= pivot) : (lo += 1) {
-                if (keys[rows[lo]] == pivot) {
-                    std.mem.swap(u32, &rows[lo], &rows[front]);
-                    front += 1;
-                }
-            }
-            while (lo < hi and keys[rows[hi - 1]] >= pivot) : (hi -= 1) {
-                if (keys[rows[hi - 1]] == pivot) {
-                    back -= 1;
-                    std.mem.swap(u32, &rows[hi - 1], &rows[back]);
-                }
-            }
-            if (lo < hi) {
-                hi -= 1;
-                std.mem.swap(u32, &rows[lo], &rows[hi]);
-                lo += 1;
-            }
-        }
-        const left = lo - front;
-        const right = back - hi;
-        const a = @min(front, left);
-        const b = @min(rows.len - back, right);
-        for (0..a) |i| std.mem.swap(u32, &rows[i], &rows[lo - a + i]);
-        for (0..b) |i| std.mem.swap(u32, &rows[lo + i], &rows[rows.len - b + i]);
+        const left, const right = partition(rows, RankKey{ .ranks = keys }, pivot);
         if (left <= right) {
             sortBucket(rows[0..left], keys, seed);
             rows = rows[rows.len - right ..];
@@ -178,6 +198,154 @@ fn sortBucket(bucket: []u32, keys: []const u32, seed: *u32) void {
         }
     }
 }
+
+// libbzip2 1.0 mainSort, adapted for Zig. Large periodic blocks may be
+// resolved by the main sort before its comparison budget runs out. This
+// decides which of several identical rows is recorded as the original.
+const MainSort = struct {
+    block: []const u8,
+    quadrant: []u32,
+    budget: usize,
+
+    fn pair(s: MainSort, i: usize) usize {
+        return (@as(usize, s.block[i]) << 8) | s.block[(i + 1) % s.block.len];
+    }
+
+    fn greater(s: *MainSort, a: usize, b: usize) error{Budget}!bool {
+        const n = s.block.len;
+        var i = a % n;
+        var j = b % n;
+        // mainGtU first tests twelve bytes, then spends a unit of work
+        // after each group of eight equal byte and quadrant pairs.
+        for (0..12) |_| {
+            if (s.block[i] != s.block[j]) return s.block[i] > s.block[j];
+            i = (i + 1) % n;
+            j = (j + 1) % n;
+        }
+        for (0..n / 8 + 2) |_| {
+            for (0..8) |_| {
+                if (s.block[i] != s.block[j]) return s.block[i] > s.block[j];
+                if (s.quadrant[i] != s.quadrant[j]) return s.quadrant[i] > s.quadrant[j];
+                i = (i + 1) % n;
+                j = (j + 1) % n;
+            }
+            if (s.budget == 0) return error.Budget;
+            s.budget -= 1;
+        }
+        return false;
+    }
+
+    const Key = struct {
+        block: []const u8,
+        depth: usize,
+        fn at(k: Key, pos: usize) u32 {
+            return k.block[(pos + k.depth) % k.block.len];
+        }
+    };
+
+    fn sort(s: *MainSort, bucket: []u32, depth: usize) error{Budget}!void {
+        var rows = bucket;
+        const key = Key{ .block = s.block, .depth = depth };
+        while (rows.len > 20 and depth <= 14) {
+            const a = key.at(rows[0]);
+            const b = key.at(rows[rows.len - 1]);
+            const c = key.at(rows[(rows.len - 1) / 2]);
+            const pivot = std.math.clamp(c, @min(a, b), @max(a, b));
+            const left, const right = partition(rows, key, pivot);
+            try s.sort(rows[left .. rows.len - right], depth + 1);
+            if (left <= right) {
+                try s.sort(rows[0..left], depth);
+                rows = rows[rows.len - right ..];
+            } else {
+                try s.sort(rows[rows.len - right ..], depth);
+                rows = rows[0..left];
+            }
+        }
+        if (rows.len < 2) return;
+        var step: usize = 1;
+        while (step < rows.len) step = step * 3 + 1;
+        step /= 3;
+        while (step != 0) : (step /= 3) {
+            for (step..rows.len) |i| {
+                const row = rows[i];
+                var j = i;
+                while (j >= step and try s.greater(rows[j - step] + depth, row + depth)) : (j -= step) rows[j] = rows[j - step];
+                rows[j] = row;
+            }
+        }
+    }
+
+    fn run(s: *MainSort, rows: []u32, starts: []u32) bool {
+        @memset(s.quadrant, 0);
+        @memset(starts, 0);
+        // Initial two-byte buckets contain positions in ascending order.
+        for (0..rows.len) |i| starts[s.pair(i)] += 1;
+        for (1..starts.len) |i| starts[i] += starts[i - 1];
+        var i = rows.len;
+        while (i != 0) {
+            i -= 1;
+            const index = s.pair(i);
+            starts[index] -= 1;
+            rows[starts[index]] = @intCast(i);
+        }
+        var order: [256]usize = undefined;
+        var sizes: [256]u32 = undefined;
+        for (0..256) |byte| {
+            order[byte] = byte;
+            sizes[byte] = starts[(byte + 1) * 256] - starts[byte * 256];
+        }
+        // The Shell-sort gaps also determine the order of tied buckets.
+        for ([_]usize{ 121, 40, 13, 4, 1 }) |gap| {
+            for (gap..256) |pos| {
+                const byte = order[pos];
+                var j = pos;
+                while (j >= gap and sizes[order[j - gap]] > sizes[byte]) : (j -= gap) order[j] = order[j - gap];
+                order[j] = byte;
+            }
+        }
+        var done: [256]bool = @splat(false);
+        for (order) |byte| {
+            if (sizes[byte] == 0) continue;
+            const start = starts[byte * 256];
+            const end = starts[(byte + 1) * 256];
+            var lo: [256]usize = undefined;
+            var hi: [256]usize = undefined;
+            for (0..256) |other| {
+                const idx = byte * 256 + other;
+                if (other != byte and !done[other]) s.sort(rows[starts[idx]..starts[idx + 1]], 2) catch return false;
+                lo[other] = starts[other * 256 + byte];
+                hi[other] = starts[other * 256 + byte + 1];
+            }
+
+            // Shift the sorted rotations backwards by one byte. Scanning
+            // inward from both ends also populates the [byte,byte] bucket.
+            var front: usize = start;
+            while (front < lo[byte]) : (front += 1) {
+                const prev = if (rows[front] == 0) rows.len - 1 else rows[front] - 1;
+                const c = s.block[prev];
+                if (!done[c]) {
+                    rows[lo[c]] = @intCast(prev);
+                    lo[c] += 1;
+                }
+            }
+            var back: usize = end;
+            while (back > hi[byte]) {
+                back -= 1;
+                const prev = if (rows[back] == 0) rows.len - 1 else rows[back] - 1;
+                const c = s.block[prev];
+                if (!done[c]) {
+                    hi[c] -= 1;
+                    rows[hi[c]] = @intCast(prev);
+                }
+            }
+            done[byte] = true;
+            var shift: u5 = 0;
+            while (sizes[byte] >> shift > 65534) shift += 1;
+            for (rows[start..end], 0..) |pos, index| s.quadrant[pos] = @as(u32, @intCast(index)) >> shift;
+        }
+        return true;
+    }
+};
 
 fn zeroes(symbols: []u16, len: *usize, count: usize) void {
     var n = count + 1;
@@ -477,5 +645,23 @@ test "bzip2 original row follows the fallback sort on equal cyclic rotations" {
         const sorted = try rotations(t.allocator, data);
         defer t.allocator.free(sorted);
         try t.expectEqual(case[2], std.mem.findScalar(u32, sorted, 0).?);
+    }
+}
+
+test "bzip2 original row changes at the main sort threshold" {
+    const t = std.testing;
+    // Repeating a long sequence twice keeps ties but allows the main
+    // sort to finish within budget. Row indices from plan9port bzip2.
+    var data: [10000]u8 = undefined;
+    for ([_]usize{ 4999, 5000 }, [_]usize{ 2389, 2388 }) |len, expected| {
+        var seed: u32 = 1;
+        for (data[0..len]) |*c| {
+            seed = seed *% 1664525 +% 1013904223;
+            c.* = @truncate(seed >> 24);
+        }
+        @memcpy(data[len .. 2 * len], data[0..len]);
+        const sorted = try rotations(t.allocator, data[0 .. 2 * len]);
+        defer t.allocator.free(sorted);
+        try t.expectEqual(expected, std.mem.findScalar(u32, sorted, 0).?);
     }
 }
