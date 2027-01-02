@@ -738,13 +738,13 @@ test "dc registers, factorial macro, precision and conversions" {
 
 test "dc extended register numbers, tail calls and rc commands" {
     const gpa = std.testing.allocator;
-    var in = Io.Reader.fixed("0sa[la1+dsa200><128>]s<128>l<128>xlap\n!echo done\n");
+    var in = Io.Reader.fixed("0sa[la1+dsa200><128>]s<128>l<128>xlap\n!x=done; whatis x\n");
     var out = Io.Writer.Allocating.init(gpa);
     defer out.deinit();
     var m = Machine{ .io = std.testing.io, .env = &std.process.Environ.Map.init(gpa), .gpa = gpa, .stdin = &in, .out = &out.writer };
     defer m.deinit();
     try m.execute(&in, null);
-    try std.testing.expectEqualStrings("200\ndone\n!\n", out.written());
+    try std.testing.expectEqualStrings("200\nx=done\n!\n", out.written());
 }
 
 test "dc signed radices, zero-padded digits and fractional separators" {

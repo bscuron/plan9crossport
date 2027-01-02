@@ -442,6 +442,9 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
                 raise RuntimeError(f"tee mishandled null device {opts!r}: {result.stderr!r}")
         run(nine, ["cat", "nul.txt"])
         run(nine, ["wc", "-c", "NUL"], output=b"      0 NUL\n")
+    # Exercise a shell escape with an installed external echo. Unit test
+    # executables have no sibling commands and use rc's whatis instead.
+    run(nine, ["dc"], b"200p\n!echo done\n", output=b"200\ndone\n!\n")
     run(nine, ["tee", "copied data"], raw, output=raw)
     if (cwd / "copied data").read_bytes() != raw:
         raise RuntimeError("tee changed binary data")

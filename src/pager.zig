@@ -71,10 +71,10 @@ pub fn run(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Map
 
 test "pager accepts shell escapes and quits before the next page" {
     var text = Io.Reader.fixed("a\nb\nc\nd\ne\n");
-    var console = Io.Reader.fixed("!echo ok\n\nq\n");
+    var console = Io.Reader.fixed("!x=ok; whatis x\n\nq\n");
     var out = Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
     const p = Pager{ .io = std.testing.io, .alloc = std.testing.allocator, .env = &std.process.Environ.Map.init(std.testing.allocator), .console = &console, .out = &out.writer, .height = 2 };
     try std.testing.expect(try p.page(&text));
-    try std.testing.expectEqualStrings("a\nbok\nc\nd", out.written());
+    try std.testing.expectEqualStrings("a\nbx=ok\nc\nd", out.written());
 }
