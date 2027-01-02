@@ -143,6 +143,30 @@ fn concat(a: Alloc, left: Words, right: Words) !Words {
     return result;
 }
 
+fn subscriptNumber(text: *Str) usize {
+    var n: usize = 0;
+    while (text.len != 0 and std.ascii.isDigit(text.*[0])) {
+        n = n *| 10 +| (text.*[0] - '0');
+        text.* = text.*[1..];
+    }
+    return n;
+}
+
+// rc/exec.c subwords consumes decimal prefixes and uses one-based,
+// inclusive ranges. Out-of-bounds starts and reversed spans contribute no words.
+fn subwords(values: Words, index: Str) Words {
+    var rest = index;
+    const first = subscriptNumber(&rest);
+    if (first == 0 or first > values.len) return &.{};
+    var last = first;
+    if (rest.len != 0 and rest[0] == '-') {
+        rest = rest[1..];
+        last = if (rest.len == 0) values.len else @min(values.len, subscriptNumber(&rest));
+    }
+    if (last < first) return &.{};
+    return values[first - 1 .. last];
+}
+
 const Shell = struct {
     io: Io,
     a: Alloc,
@@ -295,6 +319,14 @@ const Shell = struct {
         return sh.expandWords(words, false);
     }
 
+    fn subscript(sh: *Shell, variable: Str, indices: Words) anyerror!Words {
+        const values = try sh.expand(try glob.mark(sh.a, variable));
+        var selected: std.ArrayList(Str) = .empty;
+        for (try sh.expandWords(indices, true)) |index|
+            try selected.appendSlice(sh.a, subwords(values, index));
+        return selected.items;
+    }
+
     fn expandWords(sh: *Shell, words: Words, matching: bool) anyerror!Words {
         var list: std.ArrayList(Str) = .empty;
         var i: usize = 0;
@@ -312,15 +344,14 @@ const Shell = struct {
                 i = end;
                 continue;
             }
-            const v = try sh.expand(try glob.mark(sh.a, w));
             if (w.len > 0 and w[0] == '$' and i + 1 < words.len and eq(words[i + 1], "(")) {
                 const end = i + 1 + try closing(words[i + 1 ..]);
-                for (try sh.expandAll(words[i + 2 .. end])) |index| {
-                    const n = try std.fmt.parseInt(usize, index, 10);
-                    if (n > 0 and n <= v.len) try list.append(sh.a, v[n - 1]);
-                }
+                try list.appendSlice(sh.a, try sh.subscript(w, words[i + 2 .. end]));
                 i = end;
-            } else if (matching) try list.appendSlice(sh.a, v) else for (v) |pat| try glob.expand(sh.a, sh.io, sh.cwd, pat, &list);
+                continue;
+            }
+            const v = try sh.expand(try glob.mark(sh.a, w));
+            if (matching) try list.appendSlice(sh.a, v) else for (v) |pat| try glob.expand(sh.a, sh.io, sh.cwd, pat, &list);
         }
         return list.items;
     }
@@ -564,6 +595,9 @@ const Shell = struct {
             const value = if (eq(pair[1], "`") and words.len > 1 and eq(words[1], "{")) blk: {
                 n = 2 + try closing(words[1..]);
                 break :blk try sh.substitute(words[2 .. n - 1]);
+            } else if (std.mem.startsWith(u8, pair[1], "$") and words.len > 1 and eq(words[1], "(")) blk: {
+                n = 2 + try closing(words[1..]);
+                break :blk try sh.subscript(pair[1], words[2 .. n - 1]);
             } else if (pair[1].len == 0 and words.len > 1 and eq(words[1], "(")) blk: {
                 n = 2 + try closing(words[1..]);
                 break :blk try sh.expandAll(words[2 .. n - 1]);
@@ -1242,4 +1276,15 @@ test "rc descriptor redirects consume only an adjacent bracket specification" {
     try t.expectEqual(Redirect{ .fd = 2, .close = true }, try Redirect.parse(">[2=]"));
     for ([_]Str{ ">[1=2", ">[a]", ">[1=-1]", ">[1=2=1]", ">[]", ">[2=3]" }) |bad|
         try t.expectError(error.BadRedirect, tokens(a, bad));
+}
+
+test "rc subscripts bound decimal ranges before slicing" {
+    const values: Words = &.{ "one", "two", "three" };
+    const t = std.testing;
+    try t.expectEqualStrings("two", subwords(values, "02tail")[0]);
+    try t.expectEqual(2, subwords(values, "2-3suffix").len);
+    try t.expectEqual(2, subwords(values, "2-").len);
+    try t.expectEqual(3, subwords(values, "1-999999999999999999999999").len);
+    for ([_]Str{ "", "0-2", "-2", "2-1", "1-a", "4-", "999999999999999999999999" }) |index|
+        try t.expectEqual(0, subwords(values, index).len);
 }
