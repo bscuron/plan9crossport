@@ -148,11 +148,12 @@ const Row = struct {
         return row.fullRule() or row.rulesOnly();
     }
     fn fullRule(row: Row) bool {
-        return eq(row.raw, "_") or eq(row.raw, "=");
+        return eq(row.raw, "_") or eq(row.raw, "=") or eq(row.raw, "^");
     }
     fn rulesOnly(row: Row) bool {
         var found = false;
-        for (row.cells) |cell| {
+        for (row.cells, 0..) |cell, i| {
+            if (i < row.form.len and row.form[i].kind == '^') continue;
             if (cell.stroke() != 0) {
                 found = true;
             } else if (cell.text.len != 0 or cell.after != null or cell.block != 0) return false;
@@ -286,7 +287,7 @@ const Table = struct {
                     }
                 }
                 if (c == '^' and t.spec_count == 0) return t.fail("first row can not contain vertical span");
-                try cols.append(t.a, .{ .kind = c, .bar = bar });
+                try cols.append(t.a, .{ .kind = if (c == '_') '-' else c, .bar = bar });
                 bar = 0;
                 continue;
             }
@@ -409,29 +410,51 @@ const Table = struct {
         if (t.formats.items.len == 0) return &.{};
         return t.formats.items[@min(index, t.formats.items.len - 1)];
     }
+    fn insertRule(t: *Table, form: []const Format) !bool {
+        const kind = form[0].kind;
+        var mixed = false;
+        for (form) |entry| {
+            if (!any("-=^", entry.kind)) return false;
+            mixed = mixed or entry.kind != kind;
+        }
+        if (mixed) {
+            // Mixed strokes or spans need individual cells for permute.
+            const cells = try t.a.alloc(Cell, form.len);
+            for (cells, form) |*cell, fmt| cell.* = .{ .fmt = fmt, .text = "" };
+            try t.rows.append(t.a, .{ .form = form, .cells = cells });
+        } else {
+            // oneh records a uniform span as a nonprinting full row.
+            const raw: Str = switch (kind) {
+                '=' => "=",
+                '^' => "^",
+                else => "_",
+            };
+            try t.rows.append(t.a, .{ .form = form, .raw = raw });
+            t.rules += 1;
+        }
+        return true;
+    }
     fn add(t: *Table, s: Str, index: *usize, lines: *std.mem.SplitIterator(u8, .scalar), line: *usize) !void {
-        if (eq(s, "_") or eq(s, "=") or (s.len > 1 and s[0] == '.' and !std.ascii.isDigit(s[1]))) {
-            if (s[0] != '.') t.rules += 1 else t.stored_bytes += s.len + 1;
+        if (s.len > 0 and s[0] == '.' and (s.len == 1 or !std.ascii.isDigit(s[1]))) {
+            t.stored_bytes += s.len + 1;
             try t.rows.append(t.a, .{ .raw = s, .form = t.currentForm(index.*) });
             return;
         }
         if (t.formats.items.len == 0) return error.BadFormat;
-        while (index.* + 1 < t.formats.items.len) {
-            const form = t.formats.items[index.*];
-            const kind = form[0].kind;
-            if (!any("_-=", kind)) break;
-            for (form) |entry| {
-                if (entry.kind != kind) break;
-            } else {
-                try t.rows.append(t.a, .{ .form = form, .raw = if (kind == '=') "=" else "_" });
-                t.rules += 1;
-                index.* += 1;
-                continue;
-            }
-            break;
+        // t5.c inserts at most one no-data format before consuming the
+        // input line. A final rule repeats with default left-aligned data.
+        if (index.* < t.formats.items.len and try t.insertRule(t.formats.items[index.*])) index.* += 1;
+        const formats = if (index.* < t.formats.items.len) t.formats.items[index.*] else blk: {
+            const plain = try t.a.alloc(Format, t.cols.len);
+            @memset(plain, .{});
+            break :blk plain;
+        };
+        if (eq(s, "_") or eq(s, "=")) {
+            t.rules += 1;
+            try t.rows.append(t.a, .{ .raw = s, .form = formats });
+            return;
         }
-        const formats = t.formats.items[@min(index.*, t.formats.items.len - 1)];
-        index.* += 1;
+        index.* = @min(index.* + 1, t.formats.items.len - 1);
         const cells = try t.a.alloc(Cell, t.cols.len);
         var parts = std.mem.splitScalar(u8, s, t.tab);
         var stored: usize = 0;
@@ -806,6 +829,7 @@ const Table = struct {
         for (t.rows.items, heights, 0..) |row, *top, idx| {
             top.* = height;
             if (row.fullRule()) {
+                if (row.raw[0] == '^') continue;
                 try t.terminalBorder(table_width, row.raw[0] == '=');
                 height += t.line_spacing;
                 continue;
@@ -1359,6 +1383,7 @@ const Table = struct {
         for (t.rows.items, 0..) |row, i| {
             if (row.raw.len > 0) {
                 if (row.mark != 0) try out.print(".mk #{c}\n", .{row.mark});
+                if (row.raw[0] == '^') continue;
                 if (row.raw[0] == '.') try out.print("{s}\n", .{row.raw}) else try t.rule(row.raw[0] == '=', i);
                 continue;
             }
@@ -1402,6 +1427,8 @@ const Table = struct {
                 if (cell.fmt.kind == 's' or (t.right_rule and j + 1 == t.cols.len)) continue;
                 try out.print("\\h'|\\n({s}u'", .{if ((cell.after != null or cell.fmt.kind == 'a') and !col.left_used) col.mid else col.left});
                 if (cell.stroke() != 0) {
+                    if (t.diagnostic != null and any("-=", cell.fmt.kind) and (cell.text.len != 0 or cell.block != 0))
+                        std.debug.print("{s}: line {d}: Data ignored on table line {d}\n", .{ file, end, i + 1 });
                     try t.partial(i, j, full);
                     continue;
                 }

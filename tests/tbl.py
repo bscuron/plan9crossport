@@ -155,3 +155,19 @@ with tempfile.TemporaryDirectory() as tmp:
     expected = preprocess([reference], [reference.with_name("eqn")])
     assert preprocess([nine, "tbl"], [nine, "eqn"]) == expected
     assert preprocess([nine.with_name("tbl")], [nine.with_name("eqn")]) == expected
+
+    # A rule-only format inserts a row before the next non-request line.
+    # Mixed weights need partial strokes. A trailing rule repeats with
+    # left-aligned data, while successive rules can consume data and warn.
+    for option in ("", "box; ", "allbox; "):
+        for spec in ("l l,_ =,l l", "l l,- _,l l", "l l,= _,r c", "l l,_ _",
+                     "l l,_ _,= =,l l", "l l,- l,l l", "l l,= =,l l"):
+            data = b"".join(table(option + spec, b"a\tb\n" + sep + b"c\td\ne\tf")
+                            for sep in (b"", b"_\n", b".sp\n"))
+            check(data)
+            check(data, "-TX", "-")
+    check(table("l l", b"a\tb\n.T&\n_ =,r c.\nc\td"))
+    check(table("l l", b".\na\tb"))
+    for spec in ("l l,^ ^,l l", "l l,- ^,l l", "l l,^ =,l l", "l l,^ -",
+                 "l l,^ ^", "l l,= ^,r c"):
+        check(table(spec, b"a\tb\nc\td"))
