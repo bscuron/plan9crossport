@@ -194,8 +194,11 @@ const Text = struct {
         const start = if (slash) |i| i + 1 else 0;
         const path = s[0..start];
         const root = if (std.fs.path.isAbsolute(path)) "" else t.directory();
-        const dir = try std.fs.path.join(t.a, &.{ root, path });
-        defer t.a.free(dir);
+        const joined = try std.fs.path.join(t.a, &.{ root, path });
+        defer t.a.free(joined);
+        // wind.c:namecomplete cleans the directory before lookup, so a
+        // cancelled component need not exist. Keep native Windows paths.
+        const dir = if (windows) joined else @import("path.zig").cleanname(joined);
         var result = try @import("complete.zig").complete(t.a, io, base, dir, s[start..]) orelse return;
         defer result.deinit();
         if (result.advance) {
@@ -1772,6 +1775,28 @@ test "9term OSC directories and hold, completion and nested double clicks" {
     defer t.allocator.free(input);
     try t.expectEqualStrings("hello ", input);
 }
+test "9term completion cleans the lookup directory and preserves the typed path" {
+    if (windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(t.io, "work", .default_dir);
+    for ([_]Str{ "work/hello", "work/πname" }) |file|
+        try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "" });
+
+    for ([_]Str{ "missing/../hel", ".//missing/../π" }, [_]Str{ "missing/../hello ", ".//missing/../πname " }) |prefix, expected| {
+        var text = Text{ .a = t.allocator };
+        defer text.deinit();
+        try text.label(";work/-host");
+        try text.receive(prefix);
+        try text.complete(t.io, tmp.dir);
+        const actual = try text.encode(0, text.len());
+        defer t.allocator.free(actual);
+        try t.expectEqualStrings(expected, actual);
+        try t.expectEqual(text.len(), text.cursor);
+    }
+}
+
 test "9term ambiguous completion at a transcript line ending advances the caret" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
