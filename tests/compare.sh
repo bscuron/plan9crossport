@@ -1345,6 +1345,11 @@ compare samsave "$tmp/created" -f
 cmp "$tmp/input" "$tmp/created"
 
 printf 'ababa\nλababa\n' > "$tmp/lines"
+# Blank file lists differ from missing arguments, especially on D.
+printf '%s\n' 'D ' 'B ' 'a/α/' 'B ' 'a/β/' 'b ' ',p' 'D ' D 'a/x/' D ',p' D 'b ' ',p' n q q > "$tmp/input"
+compare sam -d "$tmp/lines"
+printf 'B\nb\nD\t%s\nb\t%s\nB\t%s\nn\nq\n' "$tmp/lines" "$tmp/lines" "$tmp/lines" > "$tmp/input"
+compare sam -d "$tmp/lines"
 # Quit confirmation survives inspection and resets on edits, including redo.
 printf '%s\n' 'a/x/' ' q ' 'a/y/' q u u- q ',p' q ',p' > "$tmp/input"
 compare sam -d "$tmp/lines"
