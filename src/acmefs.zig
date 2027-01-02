@@ -5056,25 +5056,10 @@ const View = struct {
     }
     // expandfile keeps reverse only on an address without a file.
     // addr.c starts the first number or regexp going backwards.
-    fn reverseAddress(a: Alloc, w: *Window, expr: Str) !?Str {
+    fn reverseAddress(a: Alloc, expr: Str) !?Str {
         if (expr.len == 0) return null;
-        const chars = expr[0] == '#';
-        const number = if (chars) expr[1..] else expr;
-        if (number.len != 0 and std.ascii.isDigit(number[0])) {
-            const rest = std.mem.trimStart(u8, number, "0");
-            const positive = rest.len != 0 and std.ascii.isDigit(rest[0]);
-            if (chars and positive and w.dot.start == 0)
-                return try std.mem.concat(a, u8, &.{ ":$-", expr });
-            if (!chars and !positive) {
-                // Backward line zero is an empty range at the line start.
-                const text = w.doc.body.items;
-                var pos = w.dot.start;
-                if (pos < text.len) while (pos > 0 and text[pos - 1] != '\n') {
-                    pos -= 1;
-                };
-                return try std.fmt.allocPrint(a, ":#{d}{s}", .{ runes(text[0..pos]), rest });
-            }
-        } else if (expr[0] != '/') return null;
+        const number = if (expr[0] == '#') expr[1..] else expr;
+        if (expr[0] != '/' and (number.len == 0 or !std.ascii.isDigit(number[0]))) return null;
         return try std.mem.concat(a, u8, &.{ ":-", expr });
     }
     fn applyAddress(v: *View, expression: Str) !void {
@@ -5482,7 +5467,7 @@ const View = struct {
         defer h.a.free(dir);
         if (!literal_word) {
             if (reverse and needle[0] == ':') {
-                if (try reverseAddress(h.a, w, needle[1..])) |address| {
+                if (try reverseAddress(h.a, needle[1..])) |address| {
                     defer h.a.free(address);
                     try v.openReference(address, dir, .lookup);
                     return v.placeLook(jump);
@@ -11214,6 +11199,32 @@ test "Acme ctl locks belong to an open fid and release on clunk or disconnect" {
     try t.expectEqual(&other, w.ctl_owner.?);
     other.reset();
     try t.expect(w.ctl_owner == null);
+}
+
+test "Acme 9P numeric addresses follow addr.c across rune and EOF boundaries" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("file");
+    const text = "a\nλb\n終x";
+    try w.write(&h, .body, text);
+    for ([_]struct { Str, usize, usize }{
+        .{ "4", 10, 10 },
+        .{ "#0-#2", 6, 6 },
+        .{ "#3+0", 6, 6 },
+        .{ "#3-0", 2, 2 },
+        .{ "$-0", 6, 10 },
+        .{ "1#3", 4, 4 },
+        .{ "1;2;+", 0, 10 },
+    }) |case| {
+        const expr, const start, const end = case;
+        try w.write(&h, .addr, expr);
+        try t.expectEqual(Range{ .start = start, .end = end }, w.addr);
+        try t.expectEqual(w.addr, try @import("sam.zig").resolveLookAddress(h.a, text, zero, expr));
+    }
+    try t.expectError(error.Address, w.write(&h, .addr, "#0-#8"));
+    try t.expectError(error.BadAddress, w.write(&h, .addr, "#"));
+    try t.expectEqual(Range{ .start = 0, .end = 10 }, w.addr);
 }
 
 test "Acme limit=addr bounds forward searches until the final address clunk" {
