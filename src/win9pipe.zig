@@ -25,7 +25,7 @@ extern "kernel32" fn LocalFree(Ptr) callconv(.winapi) ?Ptr;
 extern "kernel32" fn CreateNamedPipeW([*:0]const u16, u32, u32, u32, u32, u32, u32, *win.SECURITY_ATTRIBUTES) callconv(.winapi) Handle;
 extern "kernel32" fn ConnectNamedPipe(Handle, *Overlapped) callconv(.winapi) i32;
 extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?Ptr, u32, u32, ?Handle) callconv(.winapi) Handle;
-extern "kernel32" fn CreateEventW(?Ptr, i32, i32, ?Ptr) callconv(.winapi) ?Handle;
+extern "kernel32" fn CreateEventW(?Ptr, i32, i32, ?[*:0]const u16) callconv(.winapi) ?Handle;
 extern "kernel32" fn CancelIoEx(Handle, *Overlapped) callconv(.winapi) i32;
 extern "kernel32" fn GetOverlappedResult(Handle, *Overlapped, *u32, i32) callconv(.winapi) i32;
 extern "kernel32" fn WaitForSingleObject(Handle, u32) callconv(.winapi) u32;
@@ -127,16 +127,24 @@ fn create(name: *const Name, sid: Ptr, first: bool) !Handle {
 pub const Server = struct {
     name: Name,
     handle: Handle,
+    reservation: Handle,
 
     pub fn listen(path: []const u8) !Server {
         var user: User = .{};
         const sid = try user.query();
         const name = pipeName(sid, path);
-        return .{ .name = name, .handle = try create(&name, sid, true) };
+        // Wine can ignore FILE_FLAG_FIRST_PIPE_INSTANCE. Reserve the same
+        // per-user name in the session's event namespace until shutdown.
+        const key = name[prefix.len - "plan9-".len ..];
+        const reservation = CreateEventW(null, 1, 0, key) orelse return error.SystemResources;
+        errdefer win.CloseHandle(reservation);
+        if (win.GetLastError() == .ALREADY_EXISTS) return error.AddressInUse;
+        return .{ .name = name, .handle = try create(&name, sid, true), .reservation = reservation };
     }
 
     pub fn deinit(s: *Server) void {
         win.CloseHandle(s.handle);
+        win.CloseHandle(s.reservation);
     }
 
     fn wait(s: *Server, io: Io) !bool {

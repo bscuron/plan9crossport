@@ -1041,7 +1041,9 @@ test "lib9p file helpers use C names for creation, permissions and walk" {
 }
 
 test "lib9p posted tree publishes before return and isolates clients until cancellation" {
-    if (!Io.net.has_unix_sockets) return error.SkipZigTest;
+    const windows = @import("builtin").os.tag == .windows;
+    const pipe = @import("win9pipe.zig");
+    if (!windows and !Io.net.has_unix_sockets) return error.SkipZigTest;
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -1052,7 +1054,7 @@ test "lib9p posted tree publishes before return and isolates clients until cance
     try env.put("NAMESPACE", ns);
     const path = try std.fs.path.join(t.allocator, &.{ ns, "tree" });
     defer t.allocator.free(path);
-    const addr = try Io.net.UnixAddress.init(path);
+    const addr = if (windows) path else try Io.net.UnixAddress.init(path);
     const tree = try Tree.init(t.io, t.allocator, "ann", null, 0o755, null);
     defer tree.deinit();
     const file = try tree.root.createfile("file", null, 0o644, null);
@@ -1061,16 +1063,16 @@ test "lib9p posted tree publishes before return and isolates clients until cance
         var worker = try tree.post("tree", "ann", &env);
         defer worker.cancel(t.io) catch {};
         try t.expectError(error.AddressInUse, tree.post("tree", "ann", &env));
-        const first = try addr.connect(t.io);
+        const first = if (windows) try pipe.connect(t.io, addr) else try addr.connect(t.io);
         defer first.close(t.io);
-        const second = try addr.connect(t.io);
+        const second = if (windows) try pipe.connect(t.io, addr) else try addr.connect(t.io);
         defer second.close(t.io);
-        for ([_]Io.net.Stream{ first, second }) |stream| {
+        for ([_]@TypeOf(first){ first, second }) |stream| {
             var rb: [512]u8 = undefined;
             var wb: [512]u8 = undefined;
             var frame: [512]u8 = undefined;
-            var in = stream.reader(t.io, &rb);
-            var out = stream.writer(t.io, &wb);
+            var in = if (windows) stream.readerStreaming(t.io, &rb) else stream.reader(t.io, &rb);
+            var out = if (windows) stream.writerStreaming(t.io, &wb) else stream.writer(t.io, &wb);
             const attach = Msg{ .kind = .Tattach, .fid = 1, .uname = "ann" };
             try lib.send(&out.interface, try attach.encode(&frame));
             try t.expectEqual(p.Kind.Rattach, (try lib.receive(&in.interface, &frame)).?.kind);
@@ -1083,5 +1085,6 @@ test "lib9p posted tree publishes before return and isolates clients until cance
             try t.expectEqual(file.dir.qid, reply.qids[0]);
         }
     }
+    if (windows) return t.expectError(error.FileNotFound, pipe.connect(t.io, path));
     try t.expectError(error.FileNotFound, post9p.socketInode(t.io, path));
 }

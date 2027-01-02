@@ -890,7 +890,9 @@ test "ramfs consumes the unused mountpoint and honors private and service flags"
 }
 
 test "ramfs control can dial immediately and a failing console unposts the service" {
-    if (!Io.net.has_unix_sockets) return error.SkipZigTest;
+    const windows = @import("builtin").os.tag == .windows;
+    const pipe = @import("win9pipe.zig");
+    if (!windows and !Io.net.has_unix_sockets) return error.SkipZigTest;
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -902,28 +904,29 @@ test "ramfs control can dial immediately and a failing console unposts the servi
     const path = try std.fs.path.join(t.allocator, &.{ ns, "testfs" });
     defer t.allocator.free(path);
     const Console = struct {
-        addr: Io.net.UnixAddress,
+        path: Str,
         fn run(raw: *anyopaque, _: ?Control.State) !void {
             const c: *@This() = @ptrCast(@alignCast(raw));
-            const stream = try c.addr.connect(t.io);
+            const stream = if (windows) try pipe.connect(t.io, c.path) else try (try Io.net.UnixAddress.init(c.path)).connect(t.io);
             defer stream.close(t.io);
             var rb: [128]u8 = undefined;
             var wb: [128]u8 = undefined;
             var frame: [128]u8 = undefined;
-            var input = stream.reader(t.io, &rb);
-            var out = stream.writer(t.io, &wb);
+            var input = if (windows) stream.readerStreaming(t.io, &rb) else stream.reader(t.io, &rb);
+            var out = if (windows) stream.writerStreaming(t.io, &wb) else stream.writer(t.io, &wb);
             const attach = Msg{ .kind = .Tattach, .fid = 1, .uname = "u" };
             try lib9p.send(&out.interface, try attach.encode(&frame));
             try t.expectEqual(p.Kind.Rattach, (try lib9p.receive(&input.interface, &frame)).?.kind);
             return error.ConsoleStopped;
         }
     };
-    var console = Console{ .addr = try Io.net.UnixAddress.init(path) };
+    var console = Console{ .path = path };
     const control = Control{ .context = &console, .run = Console.run };
     var owner = try Server.init(t.allocator, "u", 1);
     defer owner.deinit();
     var host = Host{ .owner = &owner, .io = t.io, .debug = false };
     try t.expectError(error.ConsoleStopped, control.serve(t.io, t.allocator, "u", &env, "testfs", &host, Host.session, null));
+    if (windows) return t.expectError(error.FileNotFound, pipe.connect(t.io, path));
     try t.expectError(error.FileNotFound, @import("post9p.zig").socketInode(t.io, path));
 }
 
