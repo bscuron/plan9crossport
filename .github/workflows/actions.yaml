@@ -74,6 +74,12 @@ jobs:
           sh tests/src.sh
           python3 tests/windows.py --host zig-out
           python3 tests/byte-failures.py
+      - name: Venti partition writes and reopen
+        if: runner.os != 'Windows'
+        timeout-minutes: 3
+        env:
+          TMPDIR: /tmp
+        run: python3 tests/venti-partitions.py
       - name: Local 9P descriptors and FUSE protocol replay
         if: runner.os != 'Windows'
         timeout-minutes: 3

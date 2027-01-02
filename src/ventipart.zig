@@ -137,3 +137,32 @@ test "Venti bounds partition reads and checks unit overflow" {
     try t.expectError(error.PastEnd, (try Selector.parse("file:8k-1k")).view(disk));
     try t.expectError(error.BadPartition, Selector.parse("file:18446744073709551615t"));
 }
+
+test "locked Venti writes use both MBR and Plan 9 offsets and reject overruns" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var image: [16 * 512]u8 = @splat(0);
+    image[510..512].* = .{ 0x55, 0xaa };
+    image[446 + 4] = 0x39;
+    std.mem.writeInt(u32, image[454..458], 4, .little);
+    std.mem.writeInt(u32, image[458..462], 10, .little);
+    const table = "part data 2 6\npart invalid 0xZZ 4\n";
+    @memcpy(image[5 * 512 ..][0..table.len], table);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "image", .data = &image });
+    try t.expectError(error.NoSubpartition, lockedAt(t.io, tmp.dir, "image:invalid", true));
+
+    const part = try lockedAt(t.io, tmp.dir, "image:data", true);
+    defer part.close();
+    try t.expectEqual(6 * 512, part.offset);
+    try t.expectEqual(4 * 512, part.size);
+    try write(part, "head", 0);
+    try write(part, "tail", part.size - 4);
+    try t.expectError(error.PastEnd, write(part, "long", part.size - 3));
+    try t.expectError(error.PastEnd, write(part, "overflow", std.math.maxInt(u64)));
+    @memcpy(image[6 * 512 ..][0..4], "head");
+    @memcpy(image[10 * 512 - 4 ..][0..4], "tail");
+    var result: [image.len]u8 = undefined;
+    try t.expectEqual(image.len, try part.source.file.readPositionalAll(t.io, &result, 0));
+    try t.expectEqualSlices(u8, &image, &result);
+}
