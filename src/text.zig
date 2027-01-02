@@ -20,6 +20,36 @@ fn invalid(arg: Str, range: bool) u8 {
     std.debug.print("unicode: bad {s} {f}\n", .{ if (range) "range" else "unicode value", utf.fmtString(arg) });
     return 1;
 }
+// Bprint flushes before a rune would cross the Bio buffer boundary.
+// A failed flush disables output while unicode keeps checking operands.
+const UnicodeOutput = struct {
+    io: Io,
+    out: Io.Writer,
+    active: bool = true,
+
+    fn drain(out: *Io.Writer, data: []const Str, splat: usize) Io.Writer.Error!usize {
+        const self: *UnicodeOutput = @fieldParentPtr("out", out);
+        const n = @import("format.zig").fillRunes(out, data, splat);
+        if (self.active) {
+            @import("byteio.zig").writeAll(self.io, .stdout(), out.buffered()) catch {
+                self.active = false;
+            };
+        }
+        out.end = 0;
+        return n;
+    }
+};
+
+pub fn unicodeCommand(io: Io, argv: Args) !u8 {
+    @import("byteio.zig").restorePipe(io);
+    @import("streams.zig").restoreSigio(io);
+    var buf: [@import("bio.zig").buffer_size]u8 = undefined;
+    var output = UnicodeOutput{ .io = io, .out = .{ .buffer = &buf, .vtable = &.{ .drain = UnicodeOutput.drain } } };
+    const status = try unicode(argv, &output.out);
+    try output.out.flush();
+    return status;
+}
+
 pub fn unicode(argv: Args, out: *Io.Writer) !u8 {
     var args = argv;
     var numbers = false;
@@ -72,20 +102,30 @@ pub fn unicode(argv: Args, out: *Io.Writer) !u8 {
     }
     return 0;
 }
-pub fn unutf(io: Io, out: *Io.Writer) !u8 {
-    var buf: [8192]u8 = undefined;
-    var input = Io.File.stdin().readerStreaming(io, &buf);
-    // unutf uses Bgetrune for input and unbuffered print for output.
-    while (utf.read(&input.interface) catch null) |rune| {
-        // The return value of print is ignored. Drop any unwritten
-        // suffix and keep reading and attempting each subsequent rune.
-        out.print("0x{x}\n", .{rune.value}) catch {
-            out.end = 0;
-            continue;
-        };
-        out.flush() catch {
-            out.end = 0;
-        };
+pub fn unutf(io: Io) u8 {
+    const byteio = @import("byteio.zig");
+    byteio.restorePipe(io);
+    @import("streams.zig").restoreSigio(io);
+
+    // Bgetc refills a full Bio block even when Bgetrune has consumed
+    // the first bytes of a rune. At EOF it drops that incomplete tail.
+    const block = 8192;
+    var buf: [block + utf.UTFmax - 1]u8 = undefined;
+    var pending: usize = 0;
+    while (true) {
+        const n = byteio.read(io, .stdin(), buf[pending..][0..block]) catch break;
+        var rest = buf[0 .. pending + n];
+        while (utf.fullrune(rest)) {
+            const rune = utf.decode(rest).?;
+            rest = rest[rune.width..];
+            // print issues one write per rune. Its caller ignores both
+            // short counts and errors and still attempts the next rune.
+            var line: ["0x10ffff\n".len]u8 = undefined;
+            const text = std.fmt.bufPrint(&line, "0x{x}\n", .{rune.value}) catch unreachable;
+            _ = byteio.write(io, .stdout(), text) catch {};
+        }
+        pending = rest.len;
+        std.mem.copyForwards(u8, buf[0..pending], rest);
     }
     return 0;
 }

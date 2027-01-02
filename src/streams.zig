@@ -45,6 +45,10 @@ pub fn zerotrunc(io: Io) u8 {
 }
 
 pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, invoked: []const u8, argv: Args, out: *Io.Writer) !u8 {
+    if (cmd == .freq) {
+        restoreSigio(io);
+        @import("byteio.zig").restorePipe(io);
+    }
     var args = argv;
     var opts: Options = .{};
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
@@ -98,17 +102,17 @@ pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, invoked: []const u8, 
     var freq_active = true;
     for (0..@max(1, args.len)) |idx| {
         const name = if (args.len == 0) null else args[idx];
-        const file = if (name) |n| Io.Dir.cwd().openFile(io, n, .{}) catch |err| {
+        const input = if (cmd == .freq and name != null) @import("byteio.zig").nullDevice(name.?) orelse name.? else name;
+        const file = if (input) |n| Io.Dir.cwd().openFile(io, n, .{}) catch |err| {
             if (cmd == .sum) {
                 std.debug.print("{f}: {f}: {s}{s}\n", .{ utf.fmtString(invoked), utf.fmtString(n), @as([]const u8, if (err == error.IsDir) "read error: " else ""), reason(err) });
                 status = 1;
-            } else if (err != error.IsDir) std.debug.print("cannot open {f}\n", .{utf.fmtString(n)});
+            } else if (err != error.IsDir) std.debug.print("cannot open {f}\n", .{utf.fmtString(name.?)});
             continue;
         } else Io.File.stdin();
         defer if (name != null) file.close(io);
-        var buf: [8192]u8 = undefined;
-        var reader = file.readerStreaming(io, &buf);
         if (cmd == .sum) {
+            var buf: [8192]u8 = undefined;
             var sum: Sum = .{};
             while (true) {
                 const n = file.readStreaming(io, &.{&buf}) catch |err| {
@@ -128,14 +132,10 @@ pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, invoked: []const u8, 
             }
         } else {
             @memset(counts, 0);
-            // Biobuf byte and rune reads treat a failed fill as EOF.
-            count(&reader.interface, opts.runes, counts) catch |err| {
-                if (err != error.ReadFailed) return err;
-            };
+            count(io, file, opts.runes, counts);
             // A failed Bflush leaves bout inactive. Input processing
             // continues, including diagnostics for later missing files.
-            if (freq_active) frequencies(opts, counts, out) catch {
-                out.end = 0;
+            if (freq_active) frequencies(io, opts, counts) catch {
                 freq_active = false;
             };
         }
@@ -193,30 +193,65 @@ const Sum = struct {
     }
 };
 
-fn count(reader: *Io.Reader, runes: bool, counts: []u64) !void {
-    if (runes) {
-        while (try utf.read(reader)) |r| counts[r.value] += 1;
-    } else {
-        while (true) {
-            const b = reader.takeByte() catch |err| if (err == error.EndOfStream) return else return err;
-            counts[b] += 1;
+const freq_block = @import("bio.zig").buffer_size;
+
+fn count(io: Io, file: Io.File, runes: bool, counts: []u64) void {
+    // Bgetc always refills a full block, even when Bgetrune has kept
+    // part of a rune. Shortening a read can lose bytes on packet sockets.
+    var buf: [freq_block + utf.UTFmax - 1]u8 = undefined;
+    var kept: usize = 0;
+    while (true) {
+        // A failed fill and an incomplete final rune both end the input.
+        const n = @import("byteio.zig").read(io, file, buf[kept..][0..freq_block]) catch break;
+        if (n == 0) break;
+        var bytes = buf[0 .. kept + n];
+        if (!runes) {
+            for (bytes) |b| counts[b] +%= 1;
+            continue;
         }
+        while (utf.fullrune(bytes)) {
+            const rune = utf.decode(bytes).?;
+            counts[rune.value] +%= 1;
+            bytes = bytes[rune.width..];
+        }
+        kept = bytes.len;
+        @memmove(buf[0..kept], bytes);
     }
 }
 
-fn frequencies(opts: Options, counts: []const u64, out: *Io.Writer) !void {
+fn frequencies(io: Io, opts: Options, counts: []const u64) !void {
+    const byteio = @import("byteio.zig");
+    var block: [freq_block]u8 = undefined;
+    var used: usize = 0;
     for (counts, 0..) |n, i| {
         if (n == 0) continue;
+        // At most 7 decimal, 7 octal, 6 hex and 4 UTF bytes, a 20-digit
+        // count, four separators and a newline.
+        var line: [64]u8 = undefined;
+        var out = Io.Writer.fixed(&line);
         if (opts.decimal) try out.print("{d:>3} ", .{i});
         if (opts.octal) try out.print("{o:0>3} ", .{i});
         if (opts.hex) try out.print("{x:0>2} ", .{i});
         if (opts.char) {
-            try utf.write(out, if (i <= 0x20 or (i >= 0x7f and i < 0xa0)) '-' else @intCast(i));
+            try utf.write(&out, if (i <= 0x20 or (i >= 0x7f and i < 0xa0)) '-' else @intCast(i));
             try out.writeByte(' ');
         }
         try out.print("{d:>8}\n", .{n});
+        var row = out.buffered();
+        if (used + row.len > block.len) {
+            // Bprint can split numeric fields, but %C flushes before
+            // the first byte of a rune that would straddle two blocks.
+            var split = block.len - used;
+            while (split > 0 and row[split] & 0xc0 == 0x80) split -= 1;
+            @memcpy(block[used..][0..split], row[0..split]);
+            try byteio.writeAll(io, .stdout(), block[0 .. used + split]);
+            used = 0;
+            row = row[split..];
+        }
+        @memcpy(block[used..][0..row.len], row);
+        used += row.len;
     }
-    try out.flush();
+    try byteio.writeAll(io, .stdout(), block[0..used]);
 }
 
 extern "kernel32" fn SetConsoleCtrlHandler(handler: ?*const anyopaque, add: i32) callconv(.winapi) i32;

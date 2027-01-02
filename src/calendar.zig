@@ -122,6 +122,30 @@ fn quarter(out: *Io.Writer, year: usize, first: usize, count: usize) !void {
     for (&rows) |*row| try out.print("{s}\n", .{std.mem.trimEnd(u8, row, " ")});
 }
 
+fn calZone(io: Io, path: ?Str, seconds: i64) Zone {
+    if (@import("builtin").os.tag == .windows and path == null) return Zone.local(io, path, seconds);
+    const file = Io.Dir.cwd().openFile(io, path orelse "/etc/localtime", .{}) catch return .{};
+    defer file.close(io);
+    var buf: [65536]u8 = undefined;
+    var reader = file.reader(io, &.{});
+    const n = reader.interface.readSliceShort(&buf) catch return .{};
+    if (n < buf.len or !std.mem.startsWith(u8, &buf, "TZif")) return Zone.lookup(buf[0..n], seconds);
+
+    // A long transition history can push the type and abbreviation
+    // tables past the buffer. Only lib9's initial 32-bit block is used.
+    const times: u64 = std.mem.readInt(u32, buf[32..36], .big);
+    const types: u64 = std.mem.readInt(u32, buf[36..40], .big);
+    const chars: u64 = std.mem.readInt(u32, buf[40..44], .big);
+    const need = std.math.cast(usize, 44 + times * 5 + types * 6 + chars) orelse return .{};
+    if (need <= n) return Zone.lookup(&buf, seconds);
+    if (need > (file.length(io) catch return .{})) return .{};
+    const data = std.heap.page_allocator.alloc(u8, need) catch return .{};
+    defer std.heap.page_allocator.free(data);
+    @memcpy(data[0..n], &buf);
+    reader.interface.readSliceAll(data[n..]) catch return .{};
+    return Zone.lookup(data, seconds);
+}
+
 pub fn cal(io: Io, zone_path: ?Str, args: Args, out: *Io.Writer) !u8 {
     if (args.len > 2) {
         std.debug.print("usage: cal [month] [year]\n", .{});
@@ -134,7 +158,7 @@ pub fn cal(io: Io, zone_path: ?Str, args: Args, out: *Io.Writer) !u8 {
         @intCast(@max(0, if (whole) first else calNumber(args[1])))
     else blk: {
         const now = Io.Timestamp.now(io, .real).toSeconds();
-        const civil = Civil.fromSeconds(now, Zone.local(io, zone_path, now));
+        const civil = Civil.fromSeconds(now, calZone(io, zone_path, now));
         if (args.len == 0) month = civil.month;
         break :blk std.math.cast(usize, civil.year) orelse 0;
     };

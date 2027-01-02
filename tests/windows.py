@@ -457,6 +457,9 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
         raise RuntimeError("sed did not append both writes in order")
     if ext:
         run(nine, ["cat", "NUL"])
+        for device in ("NUL", "nul.txt"):
+            if run(nine, ["freq", device]).stderr:
+                raise RuntimeError(f"freq failed to read {device}")
         for opts in (["NUL"], ["-a", "nul.txt"]):
             result = run(nine, ["tee", *opts], raw, output=raw)
             if result.stderr or any(p.name.lower() == opts[-1].lower() for p in cwd.iterdir()):
@@ -544,7 +547,7 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     run(nine, ["mk", "-e", "-n", "-f", "member.mk"],
         output=b"all(0) < lib.a(x.o)(1)\necho x.o\n")
     for charset, encoded, decoded in (("big5", b"\xa4\xa4", "中"), ("gb2312", b"\xd6\xd0", "中"),
-                                      ("euc-k", b"\xb0\xa1", "가")):
+                                      ("euc-k", b"\xb0\xa1", "\u3400")):  # Legacy KSC table uses the original Hangul block.
         run(nine, ["tcs", "-f", charset], encoded, output=decoded.encode())
     run(nine, ["tcs", "-f", "iso-2022-jp"], "日本語".encode("iso2022_jp"), output="日本語".encode())
     run(nine, ["rc", "-c", "TEMP=.; TMPDIR=.; x=here\ncat <<END\n$x\nEND\n"], output=b"here\n")
@@ -568,6 +571,10 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     run(nine, ["rc", "-c", "path=('rc tools'); cat | cat"], raw, output=raw)
     run(nine, ["rc", "-c", "path=(missing); cat"], status=1)
     run(nine, ["rc", "-c", "PATH='rc tools'; cat"], raw, output=raw)
+    if not desktop:
+        sys.dont_write_bytecode = True
+        import ports
+        checks += ports.exercise(prefix, runner, env, cwd, windows)
     print(f"{checks} command checks passed", flush=True)
     if not desktop:
         return

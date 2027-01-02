@@ -64,7 +64,7 @@ pub fn read(io: Io, file: Io.File, buf: []u8) !usize {
     return @intCast(n);
 }
 
-fn write(io: Io, file: Io.File, bytes: Str) !usize {
+pub fn write(io: Io, file: Io.File, bytes: Str) !usize {
     if (windows) return @import("winbyteio.zig").write(io, file, bytes);
     const n = posix.system.write(file.handle, bytes.ptr, bytes.len);
     const code = posix.errno(n);

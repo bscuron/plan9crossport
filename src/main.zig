@@ -70,6 +70,13 @@ pub fn main(init: std.process.Init) !u8 {
             byteio.restorePipe(init.io);
             out = &silent.interface;
         },
+        .cal, .pbd => {
+            // Both commands ignore output errors, but retain the inherited
+            // disposition of SIGPIPE. Each fits in a single output buffer.
+            byteio.restorePipe(init.io);
+            silent = byteio.Output.init(init.io, &buf);
+            out = &silent.interface;
+        },
         else => {},
     }
     const status = dispatch(init.io, init.gpa, init.environ_map, argv[0], command, args, out) catch |err| {
@@ -245,8 +252,8 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .seq => return @import("seq.zig").run(args, out),
         .ascii => return @import("ascii.zig").run(if (direct != null) self else argv[0], args, out),
         .pemdecode, .pemencode => return @import("pem.zig").run(io, alloc, if (direct != null) self else argv[0], cmd == .pemencode, args, out),
-        .unicode => return @import("text.zig").unicode(args, out),
-        .unutf => return @import("text.zig").unutf(io, out),
+        .unicode => return @import("text.zig").unicodeCommand(io, args),
+        .unutf => return @import("text.zig").unutf(io),
         .strings => return @import("text.zig").strings(io, args, out),
         .echo => {
             const line = try echoLine(alloc, args);
@@ -300,14 +307,14 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .mkdir, .touch, .mtime, .fsize => return fs.run(io, cmd, args, out),
         .read => return @import("lines.zig").read(io, alloc, args, out),
         .uniq => return @import("lines.zig").uniq(io, args),
-        .tr => return @import("tr.zig").run(io, alloc, args, out),
+        .tr => return @import("tr.zig").run(io, alloc, if (direct != null) self else argv[0], args),
         .zerotrunc => return @import("streams.zig").zerotrunc(io),
         .cmp, .comm => return @import("compare.zig").run(io, cmd, args, out),
         .look => return @import("look.zig").run(io, alloc, env.get("PLAN9"), args, out),
         .fortune => return @import("fortune.zig").run(io, alloc, env.get("PLAN9"), args, out),
         .join => return @import("join.zig").run(io, args, out),
         .fmt => return @import("fmt.zig").run(io, alloc, env.get("tabstop"), args, out),
-        .col => return @import("col.zig").run(io, alloc, args, out),
+        .col => return @import("col.zig").run(io, alloc, if (direct != null) self else argv[0], args, out),
         .sort => return @import("sort.zig").run(io, alloc, env.get("TMPDIR") orelse env.get("TEMP") orelse ".", args, out),
         .pr => return @import("pr.zig").run(io, alloc, env.get("timezone"), args, out),
         .diff => return @import("diff.zig").run(io, alloc, args, out),

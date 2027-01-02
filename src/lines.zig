@@ -101,11 +101,11 @@ const Options = struct {
         return rest[@min(rest.len, o.letters)..];
     }
 
-    fn emit(o: Options, out: *bio.Writer, line: []const u8, count: usize) void {
+    fn emit(o: Options, out: *bio.Writer, line: []const u8, count: i32) void {
         // pline ignores Bprint failures. Continue scanning so that a later
         // overlong line still affects the status and diagnostic.
         switch (o.mode) {
-            'c' => _ = out.print("%4d ", &.{.{ .uint = count }}) catch return,
+            'c' => _ = out.print("%4d ", &.{.{ .int = count }}) catch return,
             'd' => if (count == 1) return,
             'u' => if (count != 1) return,
             else => {},
@@ -115,6 +115,8 @@ const Options = struct {
 };
 
 pub fn uniq(io: Io, argv: Args) !u8 {
+    // Ignoring Bprint errors does not suppress the inherited SIGPIPE.
+    @import("byteio.zig").restorePipe(io);
     var args = argv;
     var opts: Options = .{};
     while (args.len > 0) : (args = args[1..]) {
@@ -129,7 +131,12 @@ pub fn uniq(io: Io, argv: Args) !u8 {
             else => break,
         }
     }
-    const file = if (args.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, args[0], .{}) catch {
+    // NT can open the current directory for an empty relative path.
+    // The reference always treats an empty file operand as a failed open.
+    const file = if (args.len == 0) Io.File.stdin() else (if (args[0].len == 0)
+        error.FileNotFound
+    else
+        Io.Dir.cwd().openFile(io, args[0], .{})) catch {
         std.debug.print("cannot open {f}\n", .{@import("utf.zig").fmtString(args[0])});
         return 1;
     };
@@ -148,28 +155,30 @@ pub fn uniq(io: Io, argv: Args) !u8 {
 fn groups(in: *Io.Reader, out: *bio.Writer, opts: Options) u8 {
     var input = bio.Biobuf{ .reader = in };
     var saved: [8000]u8 = undefined;
-    var first: []const u8 = "";
-    var count: usize = 0;
+    // linec and the duplicate counter are C ints. A wrapped zero is
+    // still a live group, so track the presence of its first line separately.
+    var first: ?[]const u8 = null;
+    var count: i32 = 0;
     while (input.rdline('\n') catch null) |record| {
         if (record.len >= saved.len - 1) {
             std.debug.print("line too long\n", .{});
             return 1;
         }
         const line = std.mem.sliceTo(record[0 .. record.len - 1], 0);
-        if (count != 0) {
-            const a = opts.key(first);
+        if (first) |group| {
+            const a = opts.key(group);
             const b = opts.key(line);
             if (if (opts.mode == 's') std.mem.startsWith(u8, b, a) else std.mem.eql(u8, a, b)) {
-                count += 1;
+                count +%= 1;
                 continue;
             }
-            opts.emit(out, first, count);
+            opts.emit(out, group, count);
         }
         @memcpy(saved[0..line.len], line);
         first = saved[0..line.len];
         count = 1;
     }
-    if (count != 0) opts.emit(out, first, count);
+    if (first) |group| opts.emit(out, group, count);
     return 0;
 }
 

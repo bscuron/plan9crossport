@@ -1,6 +1,9 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const utf = @import("utf.zig");
+const format = @import("format.zig");
+const byteio = @import("byteio.zig");
 const Command = @import("command.zig").Command;
 const Args = []const [:0]const u8;
 const Str = []const u8;
@@ -14,6 +17,10 @@ fn usage(cmd: Command) u8 {
 }
 
 pub fn run(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
+    if (cmd == .comm) {
+        byteio.restorePipe(io);
+        @import("streams.zig").restoreSigio(io);
+    }
     const options: Str = if (cmd == .cmp) "lsL" else "123";
     var flags: [3]bool = @splat(false);
     var args = argv;
@@ -34,12 +41,28 @@ pub fn run(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
         // comm opens #d/0 for each dash, giving each input its own
         // Bio buffer and, on Linux regular files, an independent offset.
         const dash = cmd == .comm and std.mem.eql(u8, arg, "-");
-        if (dash and @import("builtin").os.tag == .windows) {
+        if (dash and builtin.os.tag == .windows) {
             files[i] = .stdin();
             continue;
         }
-        const path = if (dash) "/dev/fd/0" else arg;
-        files[i] = Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
+        const path: [:0]const u8 = if (dash) "/dev/fd/0" else arg;
+        // Opening /dev/fd/N (including a closed stdin) on BSD can
+        // legitimately return EBADF. Zig's general open wrapper treats
+        // this as a bug in its directory handle. Keep the host errno
+        // available for lib9's %r, including for symlinks to these paths.
+        if (builtin.link_libc and builtin.os.tag != .windows and cmd == .comm) {
+            const fd = std.c.openat(std.posix.AT.FDCWD, path.ptr, .{ .ACCMODE = .RDONLY });
+            if (fd < 0) {
+                _ = format.fprint(io, .stderr(), "comm: cannot open %s: %r\n", &.{.{ .str = path }}) catch {};
+                return 1;
+            }
+            files[i] = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+            owned[i] = true;
+            continue;
+        }
+        // An empty path can open the working directory on Windows.
+        const name = if (cmd == .comm) byteio.nullDevice(path) orelse path else path;
+        files[i] = (if (cmd == .comm and path.len == 0) error.FileNotFound else Io.Dir.cwd().openFile(io, name, .{})) catch |err| {
             if (!silent) {
                 const msg = @import("metadata.zig").errorText(err);
                 if (cmd == .comm)
@@ -72,11 +95,18 @@ pub fn run(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
             };
         }
     }
+    if (cmd == .comm) {
+        var left = CommInput{ .io = io, .file = files[0] };
+        var right = CommInput{ .io = io, .file = files[1] };
+        // comm.c calls print once per visible record. vfprint flushes
+        // 256-byte blocks without splitting the next encoded rune.
+        var block: [256]u8 = undefined;
+        var output = format.fmtfdinit(io, .stdout(), &block);
+        return merge(&left, &right, flags, &output.out);
+    }
     var buffers: [2][65536]u8 = undefined;
-    const size: usize = if (cmd == .comm) 8192 else 65536;
-    var a = files[0].readerStreaming(io, buffers[0][0..size]);
-    var b = files[1].readerStreaming(io, buffers[1][0..size]);
-    if (cmd == .comm) return merge(&a.interface, &b.interface, flags, out);
+    var a = files[0].readerStreaming(io, &buffers[0]);
+    var b = files[1].readerStreaming(io, &buffers[1]);
     const left = if (overflow[0]) null else &a.interface;
     const right = if (overflow[1]) null else &b.interface;
     return compare(left, right, args, flags, out);
@@ -145,9 +175,28 @@ fn compare(a: ?*Io.Reader, b: ?*Io.Reader, paths: Args, flags: [3]bool, out: *Io
     }
 }
 
+// Bgetc refills a full Bio block, even for a one-byte request. Use
+// the byte backend for arbitrary inherited descriptors and handles.
+const CommInput = struct {
+    io: Io,
+    file: Io.File,
+    block: [8192]u8 = undefined,
+    unread: Str = "",
+
+    fn takeByte(input: *CommInput) !u8 {
+        if (input.unread.len == 0) {
+            const n = try byteio.read(input.io, input.file, &input.block);
+            input.unread = input.block[0..n];
+        }
+        const c = input.unread[0];
+        input.unread = input.unread[1..];
+        return c;
+    }
+};
+
 // comm.c replaces every 2048th byte with a terminator and discards
 // unterminated records at EOF. Embedded NUL ends the visible text.
-fn record(reader: *Io.Reader, buf: *[2048]u8) ?Str {
+fn record(reader: anytype, buf: *[2048]u8) ?Str {
     for (buf, 0..) |*c, i| {
         // Bgetc reports Beof on read errors as well as at end of input.
         c.* = reader.takeByte() catch return null;
@@ -166,7 +215,7 @@ fn order(x: Str, y: Str) std.math.Order {
     return .eq;
 }
 
-fn merge(a: *Io.Reader, b: *Io.Reader, hide: [3]bool, out: *Io.Writer) !u8 {
+fn merge(a: anytype, b: anytype, hide: [3]bool, out: *Io.Writer) !u8 {
     var buf: [2][2048]u8 = undefined;
     var x = record(a, &buf[0]);
     var y = record(b, &buf[1]);

@@ -871,7 +871,12 @@ pub const FileFormat = struct {
     fn flush(out: *Writer) Writer.Error!void {
         if (out.end == 0) return;
         const f: *FileFormat = @fieldParentPtr("out", out);
-        const n = f.file.writeStreaming(f.io, &.{}, &.{out.buffered()}, 1) catch return error.WriteFailed;
+        // Inherited Windows handles can be overlapped even when marked
+        // blocking. The byte backend waits for that operation to finish.
+        const n = (if (builtin.os.tag == .windows)
+            @import("byteio.zig").write(f.io, f.file, out.buffered())
+        else
+            f.file.writeStreaming(f.io, &.{}, &.{out.buffered()}, 1)) catch return error.WriteFailed;
         if (n != out.end) return error.WriteFailed;
         f.committed += n;
         out.end = 0;
