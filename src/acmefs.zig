@@ -1472,7 +1472,12 @@ const Window = struct {
             },
             .data => {
                 const current = try w.dataAddress(true);
-                try w.edit(h, current, bytes, 'F');
+                if (bytes.len == 0 and current.start == current.end) {
+                    // QWdata calls filemark before inserting even zero runes.
+                    // This cancels Redo without adding a body change.
+                    if (!w.nomark) try w.markWithoutTag(h);
+                    try w.syncControlMenus(h);
+                } else try w.edit(h, current, bytes, 'F');
                 const after = current.start + bytes.len;
                 w.setAddress(.{ .start = after, .end = after });
                 if (h.editor) |v| {
@@ -2321,11 +2326,30 @@ const Session = struct {
         rest.* = std.mem.trimStart(u8, data[line.len..], "\n");
         return line;
     }
+    // Equivalent to cvttorunes on a complete message. A malformed byte
+    // becomes Runeerror and embedded NULs do not reach the text buffer.
+    fn convertText(valid: *Io.Writer.Allocating, bytes: Str) !Str {
+        if (std.unicode.utf8ValidateSlice(bytes) and std.mem.findScalar(u8, bytes, 0) == null) return bytes;
+        var rest = bytes;
+        while (@import("utf.zig").decode(rest)) |r| {
+            if (r.value != 0) try @import("utf.zig").write(&valid.writer, r.value);
+            rest = rest[r.width..];
+        }
+        return valid.written();
+    }
     fn control(s: *Session, f: *Fid, w: *Window, bytes: Str) !void {
         const h = s.h;
         var rest = bytes;
         while (rest.len != 0) {
-            const line = try nextControl(&rest);
+            // Validate argument boundaries and NULs before converting
+            // names and font paths, as xfidctlwrite does for each line.
+            const raw = try nextControl(&rest);
+            var valid = Io.Writer.Allocating.init(h.a);
+            defer valid.deinit();
+            const line = if (std.mem.startsWith(u8, raw, "name ") or std.mem.startsWith(u8, raw, "font "))
+                try convertText(&valid, raw)
+            else
+                raw;
             if (eq(line, "lock")) {
                 // The shared server processes one request per connection at
                 // a time. Only another connection can release a busy lock.
@@ -2575,14 +2599,7 @@ const Session = struct {
         const complete = bytes[0..end];
         var valid = Io.Writer.Allocating.init(h.a);
         defer valid.deinit();
-        const text = if (std.unicode.utf8ValidateSlice(complete) and std.mem.findScalar(u8, complete, 0) == null) complete else blk: {
-            var rest = complete;
-            while (@import("utf.zig").decode(rest)) |r| {
-                if (r.value != 0) try @import("utf.zig").write(&valid.writer, r.value);
-                rest = rest[r.width..];
-            }
-            break :blk valid.written();
-        };
+        const text = try convertText(&valid, complete);
         if (n.kind == .editout and n.id == 0) {
             try h.collect(text);
         } else if (n.kind == .cons or n.kind == .errors) {
@@ -11149,6 +11166,25 @@ test "Acme 9P mark clears redo and nomark reuses the file sequence" {
     try t.expect(w.dirty and w.doc.changes.items.len == 0);
 }
 
+test "Acme ctl normalizes malformed names before updating Zerox tags and undo history" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("before");
+    const peer = try h.zerox(w);
+    var s = Session{ .h = &h };
+    defer s.reset();
+    var ctl = Fid{ .node = .{ .id = w.id, .kind = .ctl }, .mode = 1 };
+    try s.control(&ctl, w, "name λ\xff\xce\ndirty");
+    try t.expectError(error.NullName, s.control(&ctl, w, "name x\x00\xff\n"));
+    for ([_]*Window{ w, peer }) |view|
+        try t.expectEqualStrings("λ��", view.tag.items[0..view.name_len]);
+    try w.history(&h, false);
+    try t.expectEqualStrings("before", peer.tag.items[0..peer.name_len]);
+    try w.history(&h, true);
+    try t.expectEqualStrings("λ��", peer.tag.items[0..peer.name_len]);
+}
+
 test "Acme ctl writes require complete string arguments and dirty does not add Put" {
     const t = std.testing;
     var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
@@ -17500,6 +17536,34 @@ test "Acme clean preserves the pending typing menu until a click or a body read"
     w.events.clearRetainingCapacity();
     try w.control(&h, "clean");
     try t.expectEqualStrings("Fd15 25 0 0 \nFi15 16 0 1 |\n", w.events.items);
+}
+
+test "Acme 9P empty data insertion marks the file unless nomark is active" {
+    const t = std.testing;
+    var h = Host{ .io = t.io, .a = t.allocator, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("one");
+    try w.write(&h, .body, "!");
+    try w.history(&h, false);
+    var s = Session{ .h = &h };
+    defer s.reset();
+    try s.fids.put(h.a, 1, .{ .node = .{ .kind = .data, .id = w.id } });
+    const open = Msg{ .kind = .Topen, .fid = 1, .mode = 2 };
+    _ = try s.dispatch(&open, h.io);
+    try w.control(&h, "nomark");
+    const empty = Msg{ .kind = .Twrite, .fid = 1, .data = "" };
+    try t.expectEqual(.Rwrite, (try s.dispatch(&empty, h.io)).kind);
+    try t.expectEqualStrings("one Del Snarf Redo | Look ", w.tag.items);
+    try t.expectEqual(1, w.doc.changes.items.len);
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
+    try s.fids.put(h.a, 1, .{ .node = .{ .kind = .data, .id = w.id } });
+    _ = try s.dispatch(&open, h.io);
+    try t.expectEqual(.Rwrite, (try s.dispatch(&empty, h.io)).kind);
+    try t.expectEqualStrings("one Del Snarf Put | Look ", w.tag.items);
+    try t.expectEqual(0, w.doc.changes.items.len);
+    try t.expectEqual(.unsaved, w.doc.pending_mark);
+    try w.history(&h, true);
+    try t.expectEqualStrings("", w.doc.body.items);
 }
 
 test "Acme 9P data writes decode each replacement independently and delete on NUL" {
