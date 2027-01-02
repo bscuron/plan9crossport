@@ -5,6 +5,7 @@ const utf = @import("utf.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Str = []const u8;
+const printable_escape = 0o26; // PRESC in tdef.h
 pub const Mode = enum { device, terminal, ascii };
 const face_names = [_]Str{ "R", "I", "B", "BI", "CW", "H", "HI", "HB", "S1", "S" };
 fn eq(a: Str, b: Str) bool {
@@ -25,12 +26,13 @@ fn takeWord(s: *Str) Str {
 }
 // Split the condition before expanding it so skipped branches have no side
 // effects. A measured label can contain spaces, including in man macros.
-fn conditionWord(s: *Str) Str {
+fn conditionWord(s: *Str, escape: Str) Str {
     const input = trim(s.*);
     var i: usize = 0;
     while (i < input.len) {
         if (input[i] == ' ' or input[i] == '\t') break;
-        if (input[i] == '\\' and i + 1 < input.len) {
+        if (escape.len != 0 and i + escape.len < input.len and starts(input[i..], escape)) {
+            i += escape.len - 1;
             if (input[i + 1] == 'w' and i + 2 < input.len) {
                 const body = input[i + 3 ..];
                 const end = std.mem.findScalar(u8, body, input[i + 2]) orelse {
@@ -403,6 +405,8 @@ const Formatter = struct {
     traps: std.ArrayList(PageTrap) = .empty,
     before_first_page: bool = true,
     page_char: Str = "%",
+    // eschar is global in ni.c, unlike the two control characters.
+    escape_char: Str = "\\",
     trap_floor: i64 = -1,
     mark: i64 = 0,
     trap_depth: u8 = 0,
@@ -710,11 +714,29 @@ const Formatter = struct {
         probe.center = 0;
         probe.length = std.math.maxInt(i64) / 2;
         probe.no_break = true;
-        try probe.text(try std.mem.concat(f.d.a, u8, &.{ input, "\\c" }));
+        try probe.text(try std.mem.concat(f.d.a, u8, &.{ input, probe.escape_char, "c" }));
         return probe.input_x;
     }
     fn expand(f: *Formatter, input: Str, depth: u8, copy: bool) !Str {
         return f.expandLine(input, depth, copy, false);
+    }
+    fn escapeCode(f: *const Formatter, input: Str, code: u8) bool {
+        const esc = f.escape_char;
+        return esc.len != 0 and input.len > esc.len and input[esc.len] == code and starts(input, esc);
+    }
+    // A single trailing escape conceals a newline. Pairs print the
+    // character instead, and a comment consumes the rest of its line.
+    fn concealed(f: *Formatter, line: Str) bool {
+        const esc = f.escape_char;
+        if (esc.len == 0 or !std.mem.endsWith(u8, line, esc)) return false;
+        var rest = line;
+        while (std.mem.find(u8, rest, esc)) |i| {
+            rest = rest[i + esc.len ..];
+            if (rest.len == 0) return true;
+            if (rest[0] == '"') return false;
+            rest = rest[utf.decode(rest).?.width..];
+        }
+        return false;
     }
     fn controlWidth(f: *Formatter, input: Str) usize {
         if (f.html) |*html| return html.controlWidth(input);
@@ -730,7 +752,7 @@ const Formatter = struct {
             const request_name = f.html.?.resolve(takeWord(&rest));
             break :blk eq(request_name, "html") or eq(request_name, "ihtml");
         };
-        const escape: Str = if (f.html) |*html| html.escape else "\\";
+        const escape: Str = if (f.html) |*html| html.escape else f.escape_char;
         if (escape.len == 0 or std.mem.find(u8, input, escape) == null) return input;
         var s = input;
         var result = Io.Writer.Allocating.init(f.d.a);
@@ -742,8 +764,22 @@ const Formatter = struct {
                 s = s[1..];
                 continue;
             }
+            if (f.html == null and starts(s[escape.len..], escape)) {
+                // In copy mode a doubled escape is read again when the
+                // saved macro or string runs. Otherwise text prints it.
+                try w.writeAll(escape);
+                if (!copy) try w.writeAll(escape);
+                s = s[2 * escape.len ..];
+                continue;
+            }
             const c = s[escape.len];
             s = s[escape.len + 1 ..];
+            if (copy and f.html == null and c == 'e') {
+                // PRESC is resolved at output, even when a macro was
+                // defined under a different escape character.
+                try w.writeByte(printable_escape);
+                continue;
+            }
             if (markup and c != 'n' and c != '*' and c != '$') {
                 try w.writeByte(c);
                 continue;
@@ -847,7 +883,7 @@ const Formatter = struct {
                 },
                 '\\' => {
                     try w.writeAll(escape);
-                    if (!copy) try w.writeByte(c);
+                    if (!copy or f.html == null) try w.writeByte(c);
                 },
                 else => {
                     try w.writeAll(escape);
@@ -1513,10 +1549,22 @@ const Formatter = struct {
                 s = s[1..];
                 continue;
             }
-            if (s[0] == '\\' and s.len > 1) {
-                const literal = s[1..2];
-                const c = s[1];
-                s = s[2..];
+            const escape = f.escape_char;
+            if (s[0] == printable_escape) {
+                if (escape.len != 0) try f.add(escape, false);
+                s = s[1..];
+                continue;
+            }
+            if (escape.len != 0 and s.len > escape.len and starts(s, escape)) {
+                s = s[escape.len..];
+                if (starts(s, escape)) {
+                    try f.add(escape, false);
+                    s = s[escape.len..];
+                    continue;
+                }
+                const literal = s[0..utf.decode(s).?.width];
+                const c = s[0];
+                s = s[literal.len..];
                 switch (c) {
                     'f' => f.font(name(&s)),
                     'k' => {
@@ -1556,7 +1604,7 @@ const Formatter = struct {
                         s = s[n..];
                     },
                     '-' => try f.add("\\-", true),
-                    'e', '\\' => try f.add("\\", false),
+                    'e' => try f.add(escape, false),
                     'c' => {
                         f.continued = true;
                         return;
@@ -1690,16 +1738,13 @@ const Formatter = struct {
             var gap: i64 = 0;
             const begin = glyphs.items.len;
             while (s.len > 0) {
-                if (s.len > 1 and s[0] == '\\') {
-                    if (s[1] == '^' or s[1] == '|') {
-                        if (!f.terminal()) gap += @divTrunc(f.style.size * 10, if (s[1] == '^') @as(i64, 12) else 6);
-                        s = s[2..];
-                        continue;
+                if (f.escapeCode(s, '^') or f.escapeCode(s, '|') or f.escapeCode(s, '&')) {
+                    const code = s[f.escape_char.len];
+                    if (code != '&') {
+                        if (!f.terminal()) gap += @divTrunc(f.style.size * 10, if (code == '^') @as(i64, 12) else 6);
                     }
-                    if (s[1] == '&') {
-                        s = s[2..];
-                        continue;
-                    }
+                    s = s[f.escape_char.len + 1 ..];
+                    continue;
                 }
                 const n = utf.decode(s).?.width;
                 const code = s[0..n];
@@ -1726,7 +1771,7 @@ const Formatter = struct {
         const control = f.controlWidth(line_input);
         const request_text = trim(line_input[control..]);
         var line_text = request_text;
-        const label = if (f.html == null and (starts(line_text, "cc") or starts(line_text, "c2"))) blk: {
+        const label = if (f.html == null and (starts(line_text, "cc") or starts(line_text, "c2") or starts(line_text, "ec"))) blk: {
             // getrq consumes two bytes, so the replacement can follow
             // the request name without an intervening space.
             line_text = trim(line_text[2..]);
@@ -1745,7 +1790,7 @@ const Formatter = struct {
         }
         if (eq(cmd, "if") or eq(cmd, "ie") or eq(cmd, "el")) {
             const yes = if (eq(cmd, "el")) !f.last_condition else blk: {
-                var test_expr = try f.expand(conditionWord(&line_text), 0, false);
+                var test_expr = try f.expand(conditionWord(&line_text, f.escape_char), 0, false);
                 break :blk f.condition(&test_expr);
             };
             if (eq(cmd, "ie")) f.last_condition = yes;
@@ -1786,6 +1831,10 @@ const Formatter = struct {
                 }
                 return;
             }
+        }
+        if (f.html == null and (eq(cmd, "ec") or eq(cmd, "eo"))) {
+            f.escape_char = if (eq(cmd, "eo")) "" else if (utf.decode(arg)) |r| arg[0..r.width] else "\\";
+            return;
         }
         if (f.html == null and (eq(cmd, "cc") or eq(cmd, "c2"))) {
             const primary = eq(cmd, "cc");
@@ -2003,8 +2052,8 @@ const Formatter = struct {
                 if (f.margin_state == .used) f.margin = null else f.margin_state = .once;
                 return;
             }
-            const special = starts(arg, "\\(") and arg.len >= 4;
-            const code = if (special) arg[2..4] else arg[0..utf.decode(arg).?.width];
+            const special = f.escapeCode(arg, '(') and arg.len >= f.escape_char.len + 3;
+            const code = if (special) arg[f.escape_char.len + 1 ..][0..2] else arg[0..utf.decode(arg).?.width];
             f.margin = .{ .style = f.style, .code = code, .special = special, .width = try f.d.width(f.style, code, special) };
             f.margin_state = .fresh;
             const gap = takeWord(&line_text);
@@ -2145,11 +2194,21 @@ const Formatter = struct {
                 }
                 raw = try html.conditionalLine(f, raw) orelse continue;
             }
+            if (f.html == null and lines.index != null and f.concealed(raw)) {
+                var joined = Io.Writer.Allocating.init(f.d.a);
+                while (true) {
+                    try joined.writer.writeAll(raw[0 .. raw.len - f.escape_char.len]);
+                    raw = lines.next().?;
+                    if (lines.index == null or !f.concealed(raw)) break;
+                }
+                try joined.writer.writeAll(raw);
+                raw = joined.written();
+            }
             // newline advances a full page before the next request
             // reads the current page number or schedules another one.
             if (f.d.atBottom()) try f.pageStart(.input);
             const control = f.controlWidth(raw);
-            if ((control != 0 and starts(raw[control..], "\\\"")) or (f.html == null and starts(raw, "\\\""))) continue;
+            if (control != 0 and f.escapeCode(raw[control..], '"')) continue;
             var rest = if (control != 0) raw[control..] else "";
             const label = takeWord(&rest);
             const cmd = if (f.html) |*html| html.resolve(label) else label;
@@ -2166,7 +2225,7 @@ const Formatter = struct {
                 // copyb always looks for a literal dot at the start of
                 // the terminator, independent of the current .cc.
                 const key = if (ignore) "" else takeWord(&rest);
-                const stop = if (rest.len == 0 or starts(rest, "\\\"")) ".." else try std.mem.concat(f.d.a, u8, &.{ ".", takeWord(&rest) });
+                const stop = if (rest.len == 0 or f.escapeCode(rest, '"')) ".." else try std.mem.concat(f.d.a, u8, &.{ ".", takeWord(&rest) });
                 var body = Io.Writer.Allocating.init(f.d.a);
                 if (eq(cmd, "am")) try body.writer.writeAll(f.macros.get(key) orelse "");
                 while (lines.next()) |part| {

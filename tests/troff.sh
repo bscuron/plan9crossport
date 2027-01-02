@@ -1344,3 +1344,80 @@ restored
 ROFF
 compare nroff
 compare troff
+# The escape character is global even across environment switches.
+# .eo makes backslashes literal, and .ec without an argument resets it.
+cat >"$tmp/in" <<'ROFF'
+.pl 12v
+.nf
+.nr X 12
+.ec !
+!nX \nX !! !e !q !\ !-
+.ev 1
+.nf
+!nX \nX
+.eo
+.ev
+\nX !nX \\ \e \"literal
+.ec
+\nX
+ROFF
+compare nroff
+compare troff
+# Copy mode resolves single escapes at definition time. Double escapes
+# survive for expansion when the macro or string is invoked.
+cat >"$tmp/in" <<'ROFF'
+.pl 9v
+.nf
+.nr X 12
+.ec !
+.de XX
+!!nX !nX !!$1 !fBbold!fP
+..
+.ds ZZ !!nX
+.nr X 42
+.XX foo
+!*ZZ
+.ec
+.XX foo
+\*(ZZ
+ROFF
+compare nroff
+compare troff
+# A UTF-8 escape can introduce a measured label, comment or inline
+# font selection, and is itself printable.
+cat >"$tmp/in" <<'ROFF'
+.pl 8v
+.nf
+.ecé
+.é" comment
+.if éw'a b'u>0 measured
+éé ée éq
+éfBboldéfP
+.ec
+done
+ROFF
+compare nroff
+compare troff
+# A concealed newline joins text, pairs print literally, and the
+# printable escape in a macro is resolved under the caller's setting.
+cat >"$tmp/in" <<'ROFF'
+.pl 10v
+.nf
+.ec !
+one!
+two!
+three
+four!!
+five
+.de XX
+saved !e
+..
+.XX
+.ec
+.XX
+.eo
+end\
+literal
+ROFF
+compare nroff
+compare troff
