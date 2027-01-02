@@ -2326,11 +2326,30 @@ const Session = struct {
         rest.* = std.mem.trimStart(u8, data[line.len..], "\n");
         return line;
     }
+    // Equivalent to cvttorunes on a complete message. A malformed byte
+    // becomes Runeerror and embedded NULs do not reach the text buffer.
+    fn convertText(valid: *Io.Writer.Allocating, bytes: Str) !Str {
+        if (std.unicode.utf8ValidateSlice(bytes) and std.mem.findScalar(u8, bytes, 0) == null) return bytes;
+        var rest = bytes;
+        while (@import("utf.zig").decode(rest)) |r| {
+            if (r.value != 0) try @import("utf.zig").write(&valid.writer, r.value);
+            rest = rest[r.width..];
+        }
+        return valid.written();
+    }
     fn control(s: *Session, f: *Fid, w: *Window, bytes: Str) !void {
         const h = s.h;
         var rest = bytes;
         while (rest.len != 0) {
-            const line = try nextControl(&rest);
+            // Validate argument boundaries and NULs before converting
+            // names and font paths, as xfidctlwrite does for each line.
+            const raw = try nextControl(&rest);
+            var valid = Io.Writer.Allocating.init(h.a);
+            defer valid.deinit();
+            const line = if (std.mem.startsWith(u8, raw, "name ") or std.mem.startsWith(u8, raw, "font "))
+                try convertText(&valid, raw)
+            else
+                raw;
             if (eq(line, "lock")) {
                 // The shared server processes one request per connection at
                 // a time. Only another connection can release a busy lock.
@@ -2580,14 +2599,7 @@ const Session = struct {
         const complete = bytes[0..end];
         var valid = Io.Writer.Allocating.init(h.a);
         defer valid.deinit();
-        const text = if (std.unicode.utf8ValidateSlice(complete) and std.mem.findScalar(u8, complete, 0) == null) complete else blk: {
-            var rest = complete;
-            while (@import("utf.zig").decode(rest)) |r| {
-                if (r.value != 0) try @import("utf.zig").write(&valid.writer, r.value);
-                rest = rest[r.width..];
-            }
-            break :blk valid.written();
-        };
+        const text = try convertText(&valid, complete);
         if (n.kind == .editout and n.id == 0) {
             try h.collect(text);
         } else if (n.kind == .cons or n.kind == .errors) {
@@ -11152,6 +11164,25 @@ test "Acme 9P mark clears redo and nomark reuses the file sequence" {
     try w.history(&h, false);
     try t.expectEqualStrings("ab", w.doc.body.items);
     try t.expect(w.dirty and w.doc.changes.items.len == 0);
+}
+
+test "Acme ctl normalizes malformed names before updating Zerox tags and undo history" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("before");
+    const peer = try h.zerox(w);
+    var s = Session{ .h = &h };
+    defer s.reset();
+    var ctl = Fid{ .node = .{ .id = w.id, .kind = .ctl }, .mode = 1 };
+    try s.control(&ctl, w, "name λ\xff\xce\ndirty");
+    try t.expectError(error.NullName, s.control(&ctl, w, "name x\x00\xff\n"));
+    for ([_]*Window{ w, peer }) |view|
+        try t.expectEqualStrings("λ��", view.tag.items[0..view.name_len]);
+    try w.history(&h, false);
+    try t.expectEqualStrings("before", peer.tag.items[0..peer.name_len]);
+    try w.history(&h, true);
+    try t.expectEqualStrings("λ��", peer.tag.items[0..peer.name_len]);
 }
 
 test "Acme ctl writes require complete string arguments and dirty does not add Put" {

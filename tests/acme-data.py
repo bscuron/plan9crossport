@@ -80,7 +80,11 @@ with fixture["private_display"](root) as (_, env, cwd):
                 write(4, payload)
                 assert list(map(int, read(3).split())) == [1, 1]
             assert read(2) == "aλde".encode()
-            print("Acme data writes replace the addressed range and decode each message independently")
+            write(5, b"name x\xff\xce\ndirty")
+            tag = read(6).decode()
+            assert tag.startswith("x�� Del "), tag
+            assert int(read(5).split()[1]) == len(tag)
+            print("Acme data writes, empty marks and ctl names match")
     finally:
         editor.terminate()
         editor.wait(timeout=5)
