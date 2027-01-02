@@ -116,7 +116,11 @@ cmp ref.err out.err
 
 # Compare simple builtins, Xerror1 recovery and exec in each pipe stage.
 printf '#!/bin/sh\nexit 3\n' >fail
-chmod +x fail
+cat >showstatus <<'END'
+#!/bin/sh
+printf '<%s>\n' "${status-unset}"
+END
+chmod +x fail showstatus
 for script in \
     'exec; echo unreachable' \
     'empty=(); $empty; echo unreachable' \
@@ -130,6 +134,34 @@ for script in \
     'exec /bin/echo hi | /bin/cat; echo after' \
     '/bin/echo hi | exec /bin/cat; echo unreachable' \
     './fail | exec /bin/cat; echo unreachable' \
+    'status=bad; echo $#status $status' \
+    'status=bad' \
+    'status=025' \
+    'status=0x10; exit' \
+    'status=300' \
+    'status=256 || echo failed' \
+    'status=(); echo $#status $status' \
+    'status=(one two); echo $#status $status' \
+    'status=(0 bad) && echo true' \
+    'status=(bad 0) || echo false' \
+    'status=(one two); flag z +; echo $#status $status' \
+    'flag z; status=ok echo $status; echo after-$status' \
+    'status=(a b); ./showstatus' \
+    'status=(); ./showstatus' \
+    'exit 7 8' \
+    'exit -3' \
+    'x=(a b); ~ $x a*b && echo two' \
+    'x=(a b); ~ $x(1 2) a*b && echo words' \
+    '~ (a b) a b || echo no' \
+    '~ (a b) (a*b c) && echo list' \
+    '~ () * && echo empty' \
+    'x=(); ~ $x * && echo empty' \
+    '~ `{echo a b} a*b && echo ok' \
+    '~ (α β) ??? && echo runes' \
+    "status='0|0' && echo true" \
+    "status='0|1' || echo false" \
+    "~ (a b) 'a b' && echo joined" \
+    "~ () '' && echo empty" \
     'flag z; x=foo' \
     'flag z; x=foo && echo unreachable; echo $status' \
     'flag z; path=(/bin); /bin/echo $status' \
