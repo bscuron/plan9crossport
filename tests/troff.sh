@@ -1253,3 +1253,25 @@ for list in 1,3-4 2- 20; do
     "$nine" troff -N -man -o"$list" "$PLAN9/man/man1/acme.1" >"$tmp/have"
     cmp "$tmp/want" "$tmp/have"
 done
+# Read-only horizontal registers expose device units even though the
+# terminal formatter stores positions and lengths in columns.
+cat >"$tmp/in" <<'ROFF'
+.pl 8v
+.nf
+initial \n(.o \n(.i \n(.l
+.po 5m
+.in 3m
+.ll 20m
+set \n(.o \n(.i \n(.l
+.po +1m
+.in +2m
+.ll +6m
+relative \n(.o \n(.i \n(.l
+.ev 1
+.nf
+inner \n(.o \n(.i \n(.l
+.ev
+outer \n(.o \n(.i \n(.l
+ROFF
+compare nroff
+compare troff
