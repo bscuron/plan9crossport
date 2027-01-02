@@ -42,8 +42,8 @@ def exercise(check):
           files={"prefix": b"a\naa\nb\n"})
 
     # Comparison uses the bytes before NUL, but the complete record is consumed.
-    check(["-", "nul"], b"\0left\na\0x\na\0y\nb\nlast", b"\t\t\n\t\ta\na\nb\n",
-          files={"nul": b"\0right\na\0z\nunterminated"})
+    check(["-", "embedded-zero"], b"\0left\na\0x\na\0y\nb\nlast", b"\t\t\n\t\ta\na\nb\n",
+          files={"embedded-zero": b"\0right\na\0z\nunterminated"})
     check(["-", "empty"], b"x\r\n\t\x1a\n\npartial", b"x\r\n\t\x1a\n\n", files={"empty": b""})
     text = "α\n日本\n🐈\n".encode()
     check(["two words λ", "-"], text, "\t\tα\n\t\t日本\n\t\t🐈\n".encode(),
