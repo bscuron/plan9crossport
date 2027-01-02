@@ -130,6 +130,22 @@ for script in \
     'exec /bin/echo hi | /bin/cat; echo after' \
     '/bin/echo hi | exec /bin/cat; echo unreachable' \
     './fail | exec /bin/cat; echo unreachable' \
+    'flag z; x=foo' \
+    'flag z; x=foo && echo unreachable; echo $status' \
+    'flag z; path=(/bin); /bin/echo $status' \
+    'flag z; x=foo echo $status' \
+    'flag z; fn f { echo $status }; f' \
+    'fn f { echo $status }; flag z; f' \
+    'flag z; fn old; echo $status' \
+    'flag z; eval x=y; echo $status' \
+    'eval; echo unreachable' \
+    'flag z; x=`{echo hi}; echo $status $x' \
+    'x=`{flag z}; echo $status' \
+    'x=`{exit 3}; echo $status' \
+    '~ a b; echo $status' \
+    '! ~ a a; echo $status' \
+    '! flag z; echo $status' \
+    'if (~ a b) echo unreachable; echo $status' \
     'flag z; echo $status; flag z +; flag zoo; echo $status; flag z -; flag z; echo $status' \
     'flag z; flag z +; echo $status; flag z && echo enabled' \
     'flag c; echo $status; flag c -; flag c || echo $status' \
