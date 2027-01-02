@@ -115,11 +115,15 @@ fn mkdir(cwd: Io.Dir, io: Io, path: []const u8, opts: Options, failed: *[]const 
     }
 }
 
+pub fn touchNow(io: Io, path: []const u8) !void {
+    try touch(.cwd(), io, path, .{}, .now);
+}
+
 fn touch(cwd: Io.Dir, io: Io, path: []const u8, opts: Options, stamp: Io.File.SetTimestamp) !void {
     // An all-ones mtime is the lib9 nulldir sentinel. Even an absent
     // file is left alone when no attribute was requested.
     if (opts.time == -1) return;
-    if (@import("builtin").os.tag == .windows) {
+    if (@import("builtin").os.tag == .windows and stamp == .new) {
         const ticks = @divExact(@as(i128, stamp.new.nanoseconds), 100) - @as(i128, std.time.epoch.windows) * 10_000_000;
         if (ticks <= 0 or ticks > std.math.maxInt(i64)) return error.InvalidTime;
     }

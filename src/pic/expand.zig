@@ -631,6 +631,7 @@ pub const Definitions = struct {
                 }
                 if (event) |index| {
                     const change = &self.trace.?.changes.items[index];
+                    change.macro = if (n == 0) .bare else .call;
                     change.offset = input.len - l.rest.len;
                     change.replacement_end = base + result.items.len;
                 }

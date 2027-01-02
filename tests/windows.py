@@ -529,6 +529,19 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     expected = (packet(1, 15, b"") + packet(2, 19, b"") + packet(3, 17, counted(text))
                 + packet(4, 23, struct.pack(">I", len(commands))) + packet(5, 21, counted(pixels)))
     run(nine, ["devdraw"], request, output=expected)
+    (cwd / "time.mk").write_bytes(b"result: source\n\techo unexpected >ran\n")
+    result_file = cwd / "result"
+    result_file.write_bytes(b"keep")
+    os.utime(result_file, (1000000000, 1000000000))
+    run(nine, ["mk", "-f", "time.mk", "-t", "-wsource"], output=b"touch(result)\n")
+    if (result_file.stat().st_mtime <= 1000000000 or result_file.read_bytes() != b"keep"
+            or (cwd / "ran").exists() or (cwd / "source").exists()):
+        raise RuntimeError("mk -t -w changed more than the target timestamp")
+    run(nine, ["tcs", "-f", "iso-2022-jp"], "日本語".encode("iso2022_jp"), output="日本語".encode())
+    run(nine, ["rc", "-c", "echo greeting |[1] cat"], output=b"greeting\n")
+    routed = run(nine, ["rc", "-c", "cat missing |[2] cat"], status=1, output=None)
+    if b"missing" not in routed.stdout or routed.stderr:
+        raise RuntimeError(f"rc stderr pipe: {routed.stdout!r}, {routed.stderr!r}")
     run(nine, ["rc", "-c", "echo greeting | cat"], output=b"greeting\n")
     run(nine, ["rc", "-c", "cat | cat | cat"], raw, output=raw)
     run(nine, ["rc", "-c", "x=(a b); fn job { echo $x $1 }; job 'c d' & wait $apid"], output=b"a b c d\n")

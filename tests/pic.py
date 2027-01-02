@@ -107,6 +107,15 @@ thru_reuse = [
 # Scanner history includes a macro's name and the pushed replacement.
 # A thru row contributes only its expanded text to the diagnostic.
 macro_warnings = [
+    # If the warning fires inside the replacement, eprint starts reading
+    # at the call's closing parenthesis. A bare name has one byte pushed
+    # back, so an immediate newline also consumes the following line.
+    'define wrap {print $1}\nwrap(1/0+7)',
+    'define val {0}\ndefine wrap {print $1}\nwrap(1/val+7)',
+    'define bad {print 1/0; print 22}\nbad(3); print 6',
+    'define bad {print 1/0+7}\nbad',
+    'define bad {print 1/0+7}\nbad # hello',
+    'define bad {circle rad 0; print 2}\nbad; print 6',
     'define bad {circle rad $1}\nbad(0)', 'define bad {print $1/0}\nbad(2)',
     'define bad {print 1/0}\nbad', 'define bad {print 1/0}\ndefine outer {bad}\nouter',
     'define bad {print $1/0}\nbad(5); print 3', 'define val {0}\nprint 3/val',

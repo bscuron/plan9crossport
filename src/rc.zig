@@ -17,7 +17,7 @@ fn is(s: Str, choices: Words) bool {
 fn awaitsBody(words: Words) bool {
     if (words.len == 0) return false;
     const last = words[words.len - 1];
-    if (is(last, &.{ "|", "&&", "||" })) return true;
+    if (is(arrow(last), &.{ "|", "&&", "||" })) return true;
     if (eq(last, "not") and words.len >= 2 and eq(words[words.len - 2], "if")) {
         return words.len == 2 or is(words[words.len - 3], &.{ ";", "{", "(", "&&", "||", "|", "&" });
     }
@@ -138,9 +138,9 @@ fn tokens(a: Alloc, script: Str, newline: bool, issue: *RedirectIssue) !Words {
                 }
                 return error.RedirectSyntax;
             }
-            if (spec and redirect and open == i) {
+            if (spec and open == i) {
                 i = end;
-                _ = try Redirect.parse(script[start..i]);
+                if (pipe) _ = try PipeRoute.parse(script[start..i]) else _ = try Redirect.parse(script[start..i]);
             }
         }
         needs_target = redirect and std.mem.findScalar(u8, script[start..i], '=') == null;
@@ -195,8 +195,45 @@ const Redirect = struct {
     }
 };
 
+const PipeRoute = struct {
+    writer: usize = 1,
+    reader: usize = 0,
+    input: ?Io.File = null,
+    output: ?Io.File = null,
+
+    fn parse(word: Str) !PipeRoute {
+        if (word.len == 1) return .{};
+        const spec = word[2 .. word.len - 1];
+        // In rc/lex.c a single number sets fd0. With '=' it is moved
+        // into fd1, and the second number becomes fd0 (the left writer).
+        if (std.mem.cutScalar(u8, spec, '=')) |pair| return .{
+            .writer = try Redirect.descriptor(pair[1]),
+            .reader = try Redirect.descriptor(pair[0]),
+        };
+        return .{ .writer = try Redirect.descriptor(spec) };
+    }
+
+    fn open(route: *PipeRoute) !void {
+        if (Shell.windows) {
+            if (route.reader != 0 or route.writer == 0) return error.BadRedirect;
+            const pair = try @import("fileio.zig").p9pipe();
+            route.input = pair[0];
+            route.output = pair[1];
+        } else {
+            const pair = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+            route.input = .{ .handle = pair[0], .flags = .{ .nonblocking = false } };
+            route.output = .{ .handle = pair[1], .flags = .{ .nonblocking = false } };
+        }
+    }
+
+    fn close(route: *PipeRoute, io: Io) void {
+        if (route.input) |file| file.close(io);
+        if (route.output) |file| file.close(io);
+    }
+};
+
 fn arrow(word: Str) Str {
-    if (word.len == 0 or (word[0] != '<' and word[0] != '>')) return word;
+    if (word.len == 0 or (word[0] != '<' and word[0] != '>' and word[0] != '|')) return word;
     return word[0..(std.mem.findScalar(u8, word, '[') orelse word.len)];
 }
 
@@ -1091,6 +1128,28 @@ const Shell = struct {
         defer relays.cancel(sh.io);
         var children: std.ArrayList(std.process.Child) = .empty;
         defer for (children.items) |*child| child.kill(sh.io);
+        // Ordinary pipelines only need the previous child's stdout. An
+        // explicit pipe can also share an outer stage's destination with
+        // several writers, so prepare their endpoints before spawning.
+        var routes: std.ArrayList(PipeRoute) = .empty;
+        defer for (routes.items) |*route| route.close(sh.io);
+        var capture: PipeRoute = .{};
+        defer capture.close(sh.io);
+        if (expanded == null) for (words) |word| {
+            if (!std.mem.startsWith(u8, word, "|[")) continue;
+            var tail = words;
+            while (tail.len > 0) {
+                const n = try separator(tail, &.{"|"});
+                if (n == tail.len) break;
+                try routes.append(sh.a, try PipeRoute.parse(tail[n]));
+                tail = tail[n + 1 ..];
+                if (tail.len == 0) return error.Syntax;
+            }
+            break;
+        };
+        const routed = routes.items.len != 0;
+        if (routed and sh.capture) try capture.open();
+        for (routes.items) |*route| try route.open();
         var rest = words;
         while (rest.len > 0) {
             const end = try separator(rest, &.{"|"});
@@ -1099,6 +1158,22 @@ const Shell = struct {
             var opened: std.ArrayList(Io.File) = .empty;
             defer for (opened.items) |file| file.close(sh.io);
             var streams = [3]std.process.SpawnOptions.StdIo{ .inherit, if (more or sh.capture) .pipe else .inherit, .inherit };
+            const stage = children.items.len;
+            const incoming = if (routed and stage != 0) &routes.items[stage - 1] else null;
+            if (routed) {
+                streams[1] = if (capture.output) |file| .{ .file = file } else .inherit;
+                // rc parses pipelines left-to-right. Outer pipes apply
+                // first and inner pipes override individual descriptors.
+                var n = routes.items.len;
+                while (n > stage) {
+                    n -= 1;
+                    const route = routes.items[n];
+                    streams[route.writer] = .{ .file = route.output.? };
+                }
+                if (incoming) |route| {
+                    streams[route.reader] = if (windows) .inherit else .{ .file = route.input.? };
+                }
+            }
             if (expanded) |values| try argv.appendSlice(sh.a, values);
             var i: usize = if (expanded != null) end else 0;
             while (i < end) : (i += 1) {
@@ -1147,10 +1222,10 @@ const Shell = struct {
             // Only the last pipeline stage runs in this shell.
             const replace = (explicit_exec or stage_exec) and !more;
             const previous = children.getLastOrNull();
-            const pipe = if (previous) |p| p.stdout else null;
+            const pipe = if (incoming) |route| route.input else if (previous) |p| p.stdout else null;
             try children.ensureUnusedCapacity(sh.a, 1);
             const bridge = windows and pipe != null and streams[0] == .inherit;
-            if (streams[0] == .inherit and previous != null) {
+            if (streams[0] == .inherit and previous != null and (!routed or windows)) {
                 streams[0] = if (bridge) .pipe else if (pipe) |f| .{ .file = f } else .ignore;
             }
             const stderr_pipe = streams[2] == .pipe;
@@ -1219,7 +1294,11 @@ const Shell = struct {
                     try relays.concurrent(sh.io, relay, .{ sh.io, f, child.stdin.? });
                     child.stdin = null;
                 } else f.close(sh.io);
-                children.items[children.items.len - 1].stdout = null;
+                if (incoming) |route| route.input = null else children.items[stage - 1].stdout = null;
+            }
+            if (routed and more) {
+                routes.items[stage].output.?.close(sh.io);
+                routes.items[stage].output = null;
             }
             children.appendAssumeCapacity(child);
             rest = rest[@min(end + 1, rest.len)..];
@@ -1227,7 +1306,11 @@ const Shell = struct {
         sh.status = 0;
         sh.status_words = null;
         if (sh.capture and children.items.len != 0) {
-            if (children.items[children.items.len - 1].stdout) |file| {
+            if (capture.output) |writer| {
+                writer.close(sh.io);
+                capture.output = null;
+            }
+            if (capture.input orelse children.items[children.items.len - 1].stdout) |file| {
                 var buf: [4096]u8 = undefined;
                 var r = file.readerStreaming(sh.io, &buf);
                 _ = try r.interface.streamRemaining(sh.out);
@@ -1431,4 +1514,20 @@ test "rc subscripts bound decimal ranges before slicing" {
     try t.expectEqual(3, subwords(values, "1-999999999999999999999999").len);
     for ([_]Str{ "", "0-2", "-2", "2-1", "1-a", "4-", "999999999999999999999999" }) |index|
         try t.expectEqual(0, subwords(values, index).len);
+}
+
+test "rc pipe descriptor grammar follows the reference lexer" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var issue: RedirectIssue = .{};
+    const words = try tokens(arena.allocator(), "a|[2]b |[2=0]\nc |[0=2] d | [2] e", true, &issue);
+    try t.expectEqualStrings("|[2]", words[1]);
+    try t.expectEqualStrings("b", words[2]);
+    try t.expectEqualStrings("c", words[4]);
+    try t.expectEqual(PipeRoute{ .writer = 2 }, try PipeRoute.parse(words[1]));
+    try t.expectEqual(PipeRoute{ .reader = 2, .writer = 0 }, try PipeRoute.parse(words[3]));
+    try t.expectEqual(PipeRoute{ .writer = 2 }, try PipeRoute.parse(words[5]));
+    try t.expectEqualStrings("|", words[7]);
+    try t.expectEqualStrings("[2]", words[8]);
 }

@@ -131,7 +131,20 @@ const Context = struct {
                         event.origin
                     else
                         mapping.Origin{ .file = name, .first = c.macros.source.?.line, .input = active };
-                    offset = @min(if (pushed) drawing.pushed_offset.? else offset + @as(usize, @intFromBool(consumed > 0)), origin.input.len);
+                    // locate maps the last token byte into the input. Inside a
+                    // macro it already points past the invocation. A bare
+                    // name also reads and pushes back the next character.
+                    // eprint prints that character before reading the file,
+                    // so a pushed newline moves recovery to the next line.
+                    var advance = consumed > 0;
+                    var bare_newline = false;
+                    if (!pushed) if (change) |event| {
+                        if (event.macro != .none and consumed <= event.replacement_end.?) {
+                            bare_newline = event.macro == .bare and offset < origin.input.len and origin.input[offset] == '\n';
+                            advance = bare_newline;
+                        }
+                    };
+                    offset = @min(if (pushed) drawing.pushed_offset.? else offset + @as(usize, @intFromBool(advance)), origin.input.len);
                     const prefix = origin.input[0..offset];
                     const at = origin.first + std.mem.countScalar(u8, prefix, '\n');
                     const tail = if (origin.resume_at != null) origin.input[offset..] else active[@min(offset, active.len)..];
@@ -151,7 +164,7 @@ const Context = struct {
                         c.history.add(try trace.context(c.a, expanded, end_of_line));
                         if (newline and !pushed_newline) c.history.add("\n");
                     } else c.history.add(prefix[0..prefix.len -| @as(usize, @intFromBool(pushed_newline))]);
-                    try c.report(pushed_newline, origin.file, at, tail, null, "{s}", .{drawing.warning.?});
+                    try c.report(pushed_newline or bare_newline, origin.file, at, tail, null, "{s}", .{drawing.warning.?});
                     c.history = .{};
                     c.history.add("\n.PE\n");
                     c.warnings +|= 1;

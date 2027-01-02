@@ -71,6 +71,13 @@ const Converter = struct {
     shifted: bool = false,
     bom: bool = false,
     pending: ?u21 = null,
+    jis: struct {
+        state: enum { idle, escape, dollar, paren, pair } = .idle,
+        offset: usize = 0,
+        lead: u8 = 0,
+        roman: bool = false,
+        shifted: bool = false,
+    } = .{},
 
     fn prepare(c: *Converter, a: Allocator) !void {
         for (0..c.to.map.len / 2) |i| if (lookup(c.to.map, i)) |r| try c.reverse.put(a, r, i);
@@ -180,8 +187,135 @@ const Converter = struct {
         }
     }
 
+    fn usesJis(c: *const Converter) bool {
+        return switch (c.from.kind) {
+            .jis, .sjis, .iso, .ujis => true,
+            else => false,
+        };
+    }
+
+    fn jisBlock(c: *Converter, input: Str, path: Str, eof: bool) !usize {
+        // conv_jis.c keeps shifts across reads and files. Its offset is
+        // local to the file and never contributes to the verbose byte total.
+        const kind = c.from.kind;
+        const j = &c.jis;
+        var runes: [block_size]u21 = undefined;
+        var count: usize = 0;
+        for (0..input.len + @as(usize, @intFromBool(eof))) |i| {
+            if (count >= block_size - 3 or (i == input.len and count > 0)) {
+                try c.writeBom();
+                for (runes[0..count]) |r| try c.emit(r);
+                count = 0;
+            }
+            const offset = j.offset + i;
+            const at_end = i == input.len;
+            var b: u8 = if (at_end) 0 else input[i];
+            // A failed escape or invalid pair can leave the current
+            // byte for the idle state to process again.
+            while (true) {
+                switch (j.state) {
+                    .escape, .dollar, .paren => {
+                        const saved = j.state;
+                        j.state = .idle;
+                        if (saved == .escape and (b == '$' or b == '(')) {
+                            j.state = if (b == '$') .dollar else .paren;
+                            break;
+                        }
+                        if (saved == .dollar and (b == '@' or b == 'B')) {
+                            j.shifted = true;
+                            break;
+                        }
+                        if (saved == .paren and (b == 'B' or b == 'J' or b == 'H')) {
+                            j.roman = b == 'J';
+                            j.shifted = false;
+                            break;
+                        }
+                        runes[count] = 27;
+                        count += 1;
+                        if (saved != .escape) {
+                            runes[count] = if (saved == .dollar) '$' else '(';
+                            count += 1;
+                        }
+                        continue;
+                    },
+                    .idle => {
+                        if (at_end) break;
+                        if (kind != .ujis and b == 27) {
+                            j.state = .escape;
+                            break;
+                        }
+                        if (!j.shifted and b < 128) {
+                            runes[count] = if (j.roman and b == '\\') 0xa5 else if (j.roman and b == '~') 0xaf else b;
+                        } else if (kind == .jis and b < 0x21) {
+                            if (!c.silent) std.debug.print("tcs: non-JIS character {x:0>2} in {f} near byte {d}\n", .{ b, utf.fmtString(path), offset });
+                            runes[count] = b;
+                        } else if (kind == .ujis and (b == 0x8e or b == 0x8f)) {
+                            if (!c.silent) std.debug.print("tcs: unknown codeset {d} near byte {d} in {f}\n", .{ b - 0x8c, offset, utf.fmtString(path) });
+                            c.errors += 1;
+                            if (c.clean) break;
+                            runes[count] = 0xfffd;
+                        } else {
+                            j.lead = b;
+                            j.state = .pair;
+                            break;
+                        }
+                    },
+                    .pair => {
+                        j.state = .idle;
+                        const high = j.lead;
+                        if (at_end) {
+                            if (!c.silent) std.debug.print("tcs: unexpected EOF in {f}\n", .{utf.fmtString(path)});
+                            b = 0x21 | (high & 0x80);
+                        }
+                        if (kind == .iso and (high ^ b) & 0x80 != 0) {
+                            runes[count] = high;
+                            count += 1;
+                            continue;
+                        }
+                        const shift = (kind == .jis or kind == .sjis) and
+                            ((high >= 0x81 and high <= 0x9f) or (high >= 0xe0 and high <= 0xef)) and
+                            b >= 0x40 and b != 0x7f and b <= 0xfc;
+                        if (kind == .sjis and !shift) {
+                            if (!c.silent) std.debug.print("tcs: illegal byte pair (0x{x},0x{x}) near byte {d} in {f}\n", .{ high, b, offset, utf.fmtString(path) });
+                            c.errors += 1;
+                            if (!c.clean) {
+                                runes[count] = 0xfffd;
+                                count += 1;
+                            }
+                            if (at_end) {
+                                // ms reconsiders even the synthetic trail byte.
+                                j.lead = b;
+                                j.state = .pair;
+                                break;
+                            }
+                            continue;
+                        }
+                        const index: i32 = if (shift) blk: {
+                            const row = (@as(i32, high) - @as(i32, if (high >= 0xe0) 193 else 129)) * 2 + 1 + @as(i32, @intFromBool(b >= 159));
+                            const col = if (b >= 159) b - 158 else if (b >= 128) b - 64 else b - 63;
+                            break :blk row * 100 + col;
+                        } else @as(i32, high & 127) * 100 + (b & 127) - 3232;
+                        const mapped = if (index < 0) null else lookup(c.from.map, @intCast(index));
+                        runes[count] = mapped orelse blk: {
+                            if (!c.silent) std.debug.print("tcs: unknown kuten208 {d} (from 0x{x},0x{x}) near byte {d} in {f}\n", .{ index, high, b, offset, utf.fmtString(path) });
+                            c.errors += 1;
+                            if (c.clean) break;
+                            break :blk 0xfffd;
+                        };
+                    },
+                }
+                count += 1;
+                break;
+            }
+        }
+        j.offset = if (eof) 0 else j.offset + input.len;
+        if (count > 0) try c.writeBom();
+        for (runes[0..count]) |r| try c.emit(r);
+        return input.len;
+    }
+
     fn usesBlocks(c: *const Converter) bool {
-        return c.from.kind == .table or c.from.kind == .utf or c.from.kind == .utf1;
+        return c.usesJis() or c.from.kind == .table or c.from.kind == .utf or c.from.kind == .utf1;
     }
     fn writeBom(c: *Converter) !void {
         if (c.to.kind == .unicode and !c.bom) {
@@ -193,6 +327,7 @@ const Converter = struct {
     // Each input block is decoded before the output converter is called.
     // This also orders input diagnostics before output diagnostics.
     fn block(c: *Converter, input: Str, path: Str, eof: bool) !usize {
+        if (c.usesJis()) return c.jisBlock(input, path, eof);
         var runes: [block_size]u32 = undefined;
         var count: usize = 0;
         var pos: usize = 0;
@@ -267,12 +402,11 @@ const Converter = struct {
             }
         }
         if (c.from.kind != .unicode or s.len != 0) try c.writeBom();
-        var iso = false;
         while (s.len != 0) {
             const b = s[0];
             var n: usize = 1;
             const r: ?u21 = switch (c.from.kind) {
-                .table, .utf, .utf1 => unreachable,
+                .table, .utf, .utf1, .jis, .iso, .sjis, .ujis => unreachable,
                 .unicode, .be, .le => blk: {
                     if (s.len < 2) break :blk null;
                     n = 2;
@@ -294,12 +428,7 @@ const Converter = struct {
                 },
                 else => blk: {
                     const kind = c.from.kind;
-                    if ((kind == .jis or kind == .iso) and b == 27 and s.len >= 3) {
-                        iso = s[1] == '$';
-                        s = s[3..];
-                        continue;
-                    }
-                    if ((b < 128 and (!iso or b < 33)) or (kind == .big5 and b < 161)) break :blk if (kind == .big5 and b == 26) 10 else b;
+                    if (b < 128 or (kind == .big5 and b < 161)) break :blk if (kind == .big5 and b == 26) 10 else b;
                     if (s.len == 1) break :blk null;
                     const low: usize = s[1];
                     const high: usize = b;
@@ -308,17 +437,6 @@ const Converter = struct {
                         const col = if (low >= 64 and low <= 126) low - 64 else if (low >= 161 and low <= 254) low - 98 else break :blk null;
                         break :blk lookup(c.from.map, (high - 161) * 157 + col);
                     }
-                    if (kind == .sjis or (kind == .jis and b >= 129 and b <= 159)) {
-                        if (b >= 161 and b <= 223) {
-                            n = 1;
-                            break :blk 0xff61 + @as(u21, b) - 161;
-                        }
-                        if (b < 129 or low < 64) break :blk null;
-                        const row = (high - @as(usize, if (high >= 224) 193 else 129)) * 2 + 1 + @as(usize, @intFromBool(low >= 159));
-                        const col = if (low >= 159) low - 158 else if (low >= 128) low - 64 else low - 63;
-                        break :blk lookup(c.from.map, row * 100 + col);
-                    }
-                    if (kind == .ujis and high == 142 and low >= 161) break :blk 0xff61 + @as(u21, @intCast(low)) - 161;
                     if ((high & 127) < 33 or (low & 127) < 33) break :blk null;
                     const row = (high & 127) - 33;
                     const col = (low & 127) - 33;

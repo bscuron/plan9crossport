@@ -47,3 +47,20 @@ with tempfile.TemporaryDirectory() as tmp:
             # The reference output table cannot index a supplementary rune.
             target = "utf" if len(suffix) == 4 else "ascii"
             compare("-v", "-f", source, "-t", target, "split", "second")
+
+    # JIS auto-detection tests each pair for Shift-JIS, then falls back
+    # to the masked kuten index. Roman and shifted modes persist across files.
+    for source in ("jis", "jis-kanji", "iso-2022-jp", "ms-kanji", "ujis"):
+        for data in (b"abc\x1b(J~\\\x1b(H~\\\x1b(B~\\", b"\x1bZ\x1b$X\x1b(Y\x1b\x1b(",
+                     b"\xa4\xa2\xe0@\xff\xff", b"abc\xa4", b"abc\x1b$"):
+            compare("-v", "-f", source, data=data)
+    for flag in ("-v", "-cv", "-s", "-sc"):
+        compare(flag, "-fjis", data=b"\x82\xa0\xe0@\xa4\xa2\x1b$@\n $\x22\x1b(B\xff\xff")
+        compare(flag, "-fjis-kanji", data=b"\xe9X\x1b$B$\x22\x1b(B\xff\xff")
+        compare(flag, "-fms-kanji", data=b"\x81\x7f\xa4 \xe0@\xef\xfc\x81")
+        compare(flag, "-fujis", data=b"\x8e\x8f\xa4\xa2\xff\xff\xa4")
+    (folder / "jis1").write_bytes(b"a" * 9999 + b"\x1b$B$\x22")
+    (folder / "jis2").write_bytes(b"$\x22\x1b(J\\~\xff\xff")
+    compare("-v", "-fjis", "jis1", "jis2")
+    (folder / "jis1").write_bytes(b"a" * 9999 + b"\x82\xa0\xff\xff")
+    compare("-v", "-fms-kanji", "-tascii", "jis1")

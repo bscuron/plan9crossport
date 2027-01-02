@@ -81,6 +81,21 @@ for script in \
     './both >log >[2=1]' \
     './both >[2]log; ./both >>[2]log' \
     './both >[2=1] | /bin/cat' \
+    './both|[2]/bin/cat >log' \
+    './both |[02]
+        /bin/cat >log' \
+    './both |[1] /bin/cat >log' \
+    './both |[0=2] /bin/cat >log' \
+    './both >[2]log |[2] /bin/cat' \
+    './both >[1=2] |[2] /bin/cat >log' \
+    './both >[1=2] >log |[2] /bin/cat' \
+    './both |[2] /bin/cat | /bin/cat >log' \
+    '/bin/echo msg | /bin/cat >[1=2] |[2] /bin/cat >log' \
+    "/bin/sh -c 'echo from-zero >&0' |[2=0] /bin/sh -c 'cat <&2'" \
+    "/bin/sh -c 'echo from-zero >&0' |[0] /bin/cat" \
+    "/bin/sh -c 'echo from-two >&2' |[1=2] /bin/sh -c 'cat <&1 >&2'" \
+    'x=`{./both |[2] /bin/cat}; /bin/echo $x' \
+    'x=`{./both |[2] /bin/cat >log}; /bin/echo $x' \
     './both >[2=1] >log | /bin/cat' \
     './both >[2=]' \
     'x=`{./both >[2=1]}; /bin/echo $x' \
@@ -90,12 +105,18 @@ do
     ref_status=0
     "$PLAN9/bin/rc" -c "$script" >ref 2>ref.err || ref_status=$?
     mv log ref.log
-    : >log
-    out_status=0
-    "$bin/rc" -c "$script" >out 2>out.err || out_status=$?
-    test "$ref_status" = "$out_status"
-    test ! -e '[1=2]'
-    cmp ref out && cmp ref.err out.err && cmp ref.log log || { echo "$script"; exit 1; }
+    for mode in direct launcher; do
+        : >log
+        out_status=0
+        if test "$mode" = direct; then
+            "$bin/rc" -c "$script" >out 2>out.err || out_status=$?
+        else
+            "$bin/9" rc -c "$script" >out 2>out.err || out_status=$?
+        fi
+        test "$ref_status" = "$out_status" && test ! -e '[1=2]' &&
+            cmp ref out && cmp ref.err out.err && cmp ref.log log ||
+            { echo "$mode $script"; exit 1; }
+    done
 done
 
 # rc uses the external echo even without a redirect in the rc script.

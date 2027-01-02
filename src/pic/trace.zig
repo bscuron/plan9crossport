@@ -20,6 +20,7 @@ pub const Trace = struct {
         // A macro occupies a span of output but a single point in the
         // caller's input, just after the invocation.
         replacement_end: ?usize = null,
+        macro: enum { none, bare, call } = .none,
         thru: ?*const Thru = null,
     };
     history: ?*History = null,

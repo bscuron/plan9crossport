@@ -88,7 +88,7 @@ const Rule = struct {
     }
 };
 const Location = struct { file: Str, line: usize };
-const State = struct { time: i64, rebuilt: bool = false };
+const State = struct { time: i64 };
 const Mk = struct {
     a: Alloc,
     io: Io,
@@ -99,6 +99,9 @@ const Mk = struct {
     default: []const Str = &.{},
     dry: bool = false,
     force: bool = false,
+    touch: bool = false,
+    intermediates: bool = false,
+    assumed: std.StringHashMapUnmanaged(i64) = .empty,
     done: std.StringHashMapUnmanaged(State) = .empty,
     visiting: std.StringHashMapUnmanaged(void) = .empty,
     executions: usize = 0,
@@ -106,7 +109,7 @@ const Mk = struct {
     // Probe without running recipes. As in applyrules, a meta-rule may
     // only appear once along a path through the dependency graph.
     fn possible(m: *Mk, name: Str, depth: usize) anyerror!bool {
-        if (m.done.contains(name) or m.visiting.contains(name)) return true;
+        if (m.assumed.contains(name) or m.done.contains(name) or m.visiting.contains(name)) return true;
         if (Dir.cwd().statFile(m.io, name, .{})) |_| return true else |_| {}
         if (depth > 256) return error.DependencyCycle;
         for (m.rules.items) |*rule| {
@@ -128,25 +131,41 @@ const Mk = struct {
         return false;
     }
 
-    fn make(m: *Mk, name: Str) anyerror!State {
+    fn mtime(m: *Mk, name: Str) i64 {
+        const st = Dir.cwd().statFile(m.io, name, .{}) catch return 0;
+        return st.mtime.toSeconds();
+    }
+
+    fn touchTarget(m: *Mk, name: Str) !void {
+        try m.out.print("touch({s})\n", .{name});
+        if (m.dry) return;
+        // Never turn an archive member reference into a literal file.
+        if (find(name, '(') != null) return error.UnsupportedArchive;
+        @import("filesystem.zig").touchNow(m.io, name) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ name, @import("metadata.zig").errorText(err) });
+            return error.TouchFailed;
+        };
+    }
+
+    fn make(m: *Mk, name: Str, parent_time: i64) anyerror!State {
         if (m.done.get(name)) |state| return state;
         if (m.visiting.contains(name) or m.visiting.count() > 256) return error.DependencyCycle;
         try m.visiting.put(m.a, name, {});
         defer _ = m.visiting.remove(name);
-        var state = State{ .time = if (Dir.cwd().statFile(m.io, name, .{})) |st| st.mtime.toSeconds() else |_| -1 };
+        var state = State{ .time = m.assumed.get(name) orelse m.mtime(name) };
         var chosen: ?*Rule = null;
         var selected = Match{};
         var deps: Words = .empty;
         var newer: Words = .empty;
         var virtual = false;
-        var found = false;
+        var no_recipe = false;
         for ([_]bool{ false, true }) |meta| {
             if (meta and chosen != null) break;
             for (m.rules.items) |*rule| {
                 if (meta and rule.active) continue;
                 const match = try rule.matchTarget(name, meta) orelse continue;
                 if (meta and !try m.viable(rule, name, match, 0)) continue;
-                found = true;
+                no_recipe = no_recipe or rule.has('N');
                 virtual = virtual or rule.has('V');
                 if (rule.recipe.items.len != 0) {
                     chosen = rule;
@@ -165,17 +184,37 @@ const Mk = struct {
         defer if (chosen) |rule| {
             rule.active = false;
         };
-        if (!found and state.time < 0) {
+        const found = chosen != null or deps.items.len != 0;
+        if (virtual) state.time = 0;
+        if (!found and state.time == 0) {
             std.debug.print("mk: don't know how to make '{s}' in {s}\n", .{ name, try std.process.currentPathAlloc(m.io, m.a) });
             return error.MissingTarget;
         }
+        // A missing intermediate need not be built if its inputs are
+        // older than the final target. Revisit it if a sibling makes the
+        // parent stale. Deferred results depend on the parent, so don't
+        // publish them in the completed-target cache.
+        var latest: i64 = 0;
         for (deps.items) |dep| {
-            const child = try m.make(dep);
-            if (child.rebuilt or child.time > state.time or virtual or m.force) try newer.append(m.a, dep);
+            const child = try m.make(dep, state.time);
+            latest = @max(latest, child.time);
         }
-        if (found and (virtual or m.force or state.time < 0 or newer.items.len != 0)) {
-            state.rebuilt = true;
-            if (chosen) |rule| {
+        if (found and (m.force or state.time <= latest)) {
+            if (!m.force and !m.intermediates and state.time == 0 and deps.items.len != 0 and parent_time > latest)
+                return .{ .time = 0 };
+            for (deps.items) |dep| {
+                const child = m.done.get(dep) orelse try m.make(dep, 0);
+                latest = @max(latest, child.time);
+                if (child.time >= state.time) try newer.append(m.a, dep);
+            }
+            if (chosen == null and !virtual and !no_recipe) {
+                std.debug.print("mk: no recipe to make '{s}'\n", .{name});
+                return error.NoRecipe;
+            }
+            if (chosen != null) m.executions += 1;
+            if (m.touch) {
+                if (!virtual) try m.touchTarget(name);
+            } else if (chosen) |rule| {
                 try m.env.put("target", name);
                 try selected.setStems(&m.env, name);
                 try m.env.put("prereq", try std.mem.join(m.a, " ", deps.items));
@@ -188,7 +227,6 @@ const Mk = struct {
                     try m.out.print("{s}\n", .{try m.expand(script, null)});
                     try m.out.flush();
                 }
-                m.executions += 1;
                 if (!m.dry) {
                     const status = if (@import("builtin").os.tag == .windows) try @import("rc.zig").run(m.io, m.a, &m.env, &.{ "-c", try m.a.dupeSentinel(u8, script, 0) }, m.out) else blk: {
                         var proc = try std.process.spawn(m.io, .{ .argv = &.{ "sh", if (rule.has('E')) "-c" else "-ec", script }, .environ_map = &m.env });
@@ -200,6 +238,12 @@ const Mk = struct {
                     };
                     if (status != 0) return error.RecipeFailed;
                 }
+            }
+            if ((m.dry or m.touch) and chosen != null) {
+                state.time = Io.Timestamp.now(m.io, .real).toSeconds();
+            } else {
+                state.time = if (virtual) 0 else m.mtime(name);
+                if (state.time == 0) state.time = @max(1, latest);
             }
         }
         try m.done.put(m.a, name, state);
@@ -358,12 +402,25 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, argv: []const [:0]const u8, out:
     var names: Words = .empty;
     var args = argv;
     while (args.len != 0 and args[0].len >= 2 and args[0][0] == '-') {
-        const flag = args[0][1];
+        const option = args[0];
+        const flag = option[1];
         args = args[1..];
         switch (flag) {
             'n' => m.dry = true,
             'a' => m.force = true,
             's' => {},
+            't' => m.touch = true,
+            'i' => m.intermediates = true,
+            'w' => {
+                const list = if (option.len > 2) option[2..] else blk: {
+                    if (args.len == 0) return usage();
+                    const value = args[0];
+                    args = args[1..];
+                    break :blk value;
+                };
+                var it = std.mem.tokenizeAny(u8, list, " ,\n");
+                while (it.next()) |name| try m.assumed.put(a, name, 0);
+            },
             'f' => {
                 if (args.len == 0) return usage();
                 try files.append(a, args[0]);
@@ -391,6 +448,11 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, argv: []const [:0]const u8, out:
             else => return err,
         };
     }
+    if (m.assumed.count() != 0) {
+        const now = Io.Timestamp.now(io, .real).toSeconds();
+        var times = m.assumed.valueIterator();
+        while (times.next()) |value| value.* = now;
+    }
     const targets = if (names.items.len != 0) names.items else m.default;
     if (targets.len == 0) {
         std.debug.print("mk: nothing to mk\n", .{});
@@ -398,8 +460,8 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, argv: []const [:0]const u8, out:
     }
     for (targets) |target| {
         const before = m.executions;
-        _ = m.make(target) catch |err| {
-            if (err != error.MissingTarget) std.debug.print("mk: {s}: {s}\n", .{ target, @errorName(err) });
+        _ = m.make(target, 0) catch |err| {
+            if (err != error.MissingTarget and err != error.NoRecipe and err != error.TouchFailed) std.debug.print("mk: {s}: {s}\n", .{ target, @errorName(err) });
             return 1;
         };
         if (before == m.executions) try out.print("mk: '{s}' is up to date\n", .{target});
@@ -414,8 +476,8 @@ test "mk regexp rules substitute captures and reset them for explicit targets" {
     var output = Io.Writer.Allocating.init(a);
     var m = Mk{ .a = a, .io = std.testing.io, .out = &output.writer, .env = Env.init(a), .dry = true };
     try m.parse("'^(.*)\\.out$':RV: '\\1.in'\n\techo $stem0 $stem1 $prereq\n" ++
-        "all:V: λ.out\n\techo $target [$stem1]\nλ.in:V:\n", "mkfile", 0);
+        "all:V: λ.out\n\techo $target [$stem1]\nλ.in:V:\n\techo input\n", "mkfile", 0);
     try std.testing.expectEqualStrings("all", m.default[0]);
-    _ = try m.make("all");
-    try std.testing.expectEqualStrings("echo λ.out λ λ.in\necho all []\n", output.written());
+    _ = try m.make("all", 0);
+    try std.testing.expectEqualStrings("echo input\necho λ.out λ λ.in\necho all []\n", output.written());
 }
