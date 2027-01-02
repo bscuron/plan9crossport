@@ -58,6 +58,18 @@ fn runes(text: Str) usize {
     return n;
 }
 
+// callunix tests the offset before writing a complete rune into its
+// 512-byte buffer, then passes the NUL-terminated prefix to rc.
+fn shellText(text: Str) Str {
+    var n: usize = 0;
+    while (n < 512 - 6) {
+        const r = utf.decode(text[n..]) orelse break;
+        if (r.value == 0) break;
+        n += r.width;
+    }
+    return text[0..n];
+}
+
 // putchr wraps by display column but flushes by buffered byte count.
 // putshst resets the column after any number prefix, not before it.
 const Listing = struct {
@@ -182,9 +194,12 @@ const Editor = struct {
     // consumes all bytes read to satisfy fullrune, even on a bad lead.
     fn readRune(reader: *Io.Reader, file: bool) !?utf.Rune {
         if (file) return utf.read(reader) catch null;
-        const lead = reader.peekByte() catch |err| if (err == error.EndOfStream) return null else return err;
-        const bytes = reader.take(utf.required(lead)) catch |err| if (err == error.EndOfStream) return null else return err;
-        return utf.decode(bytes);
+        var bytes: [4]u8 = undefined;
+        bytes[0] = reader.takeByte() catch |err| if (err == error.EndOfStream) return null else return err;
+        const n = utf.required(bytes[0]);
+        for (bytes[1..n]) |*b|
+            b.* = reader.takeByte() catch |err| if (err == error.EndOfStream) return null else return err;
+        return utf.decode(bytes[0..n]);
     }
 
     // Command text also goes through getchr. A bad lead can consume
@@ -720,7 +735,7 @@ const Editor = struct {
             'q', 'Q' => return e.quit(op == 'Q'),
             '!' => {
                 try e.out.flush();
-                _ = try @import("rc.zig").run(e.io, e.gpa, e.env, &.{ "-c", try e.a.dupeSentinel(u8, s, 0) }, e.stdout);
+                _ = try @import("rc.zig").run(e.io, e.gpa, e.env, &.{ "-c", try e.a.dupeSentinel(u8, shellText(s), 0) }, e.stdout);
                 if (e.verbose) {
                     e.list_column = 0;
                     try e.out.writeAll("!\n");
@@ -788,7 +803,8 @@ pub fn run(io: Io, gpa: Allocator, env: *const Env, argv: []const [:0]const u8, 
         e.verbose = false;
         args = args[1..];
     }
-    var buf: [8192]u8 = undefined;
+    // ! commands inherit stdin. Do not prefetch the child's input.
+    var buf: [1]u8 = undefined;
     var input = Io.File.stdin().readerStreaming(io, &buf);
     e.seekable = if (Io.File.stdin().stat(io)) |st| st.kind == .file else |_| false;
     if (e.out != out or args.len > 0) {
@@ -801,6 +817,13 @@ pub fn run(io: Io, gpa: Allocator, env: *const Env, argv: []const [:0]const u8, 
     }
     try e.execute(&input.interface);
     return 0;
+}
+
+test "ed shell command limits apply before encoding the next rune" {
+    const prefix: [505]u8 = @splat('a');
+    try std.testing.expectEqualStrings(prefix ++ "界", shellText(prefix ++ "界tail"));
+    try std.testing.expectEqualStrings(prefix ++ "b", shellText(prefix ++ "b界tail"));
+    try std.testing.expectEqualStrings("echo yes", shellText("echo yes\x00;echo no"));
 }
 
 test "ed global edits preserve marks and support undo" {

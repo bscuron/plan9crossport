@@ -36,7 +36,7 @@ fn awaitsBody(words: Words) bool {
 }
 
 const RedirectIssue = struct {
-    prefix: Words = &.{},
+    prefix: []Str = &.{},
     offset: usize = 0,
     token: Str = "",
     message: Str = "syntax error",
@@ -67,7 +67,69 @@ fn descriptorToken(a: Alloc, script: Str, start: usize, first: usize, end: usize
     return std.mem.concat(a, u8, &.{ op, lead, script[first..end] });
 }
 
-fn tokens(a: Alloc, script: Str, newline: bool, issue: *RedirectIssue) !Words {
+const HereDoc = struct {
+    line_start: usize,
+    tag_index: usize,
+    tag: Str,
+    quoted: bool,
+    body: Str = "",
+
+    fn delimiter(a: Alloc, word: Str) !?Str {
+        if (word[0] != '\'') {
+            if (std.mem.findAny(u8, word, "'$^`=(") != null) return null;
+            // The reference lexer marks glob characters even in a tag.
+            var tag = Io.Writer.Allocating.init(a);
+            for (word) |ch| {
+                if (std.mem.findScalar(u8, "*[?\x01", ch) != null) try tag.writer.writeByte(1);
+                try tag.writer.writeByte(ch);
+            }
+            return tag.written();
+        }
+        var i: usize = 1;
+        while (i < word.len - 1) : (i += 1) {
+            if (word[i] != '\'') continue;
+            i += 1;
+            if (i >= word.len - 1 or word[i] != '\'') return null;
+        }
+        return try std.mem.replaceOwned(u8, a, word[1 .. word.len - 1], "''", "'");
+    }
+
+    // readhere flushes its 4096-byte buffer on the next byte. This
+    // boundary also limits delimiter matching and variable names.
+    const Chunk = struct { text: Str, newline: bool };
+    fn chunk(script: Str, i: *usize) ?Chunk {
+        const start = i.*;
+        const bytes = script[start..][0..@min(4097, script.len - start)];
+        const n = std.mem.findScalar(u8, bytes, '\n') orelse if (bytes.len > 4096) @as(usize, 4096) else return null;
+        const newline = bytes[n] == '\n';
+        i.* += n + @as(usize, @intFromBool(newline));
+        return .{ .text = std.mem.sliceTo(bytes[0..n], 0), .newline = newline };
+    }
+
+    fn read(doc: *HereDoc, script: Str, i: *usize, prompting: bool) !void {
+        const start = i.*;
+        var end = start;
+        while (chunk(script, i)) |line| {
+            if (eq(line.text, doc.tag)) {
+                doc.body = script[start..end];
+                return;
+            }
+            end = i.*;
+        }
+        if (prompting) return error.UnclosedHere;
+        // readhere discards a final unterminated input line.
+        doc.body = script[start..end];
+        i.* = script.len;
+    }
+};
+
+fn tokens(a: Alloc, script: Str, newline: bool, issue: *RedirectIssue) ![]Str {
+    var docs: std.ArrayList(HereDoc) = .empty;
+    return lex(a, script, newline, false, issue, &docs);
+}
+
+fn lex(a: Alloc, script: Str, newline: bool, prompting: bool, issue: *RedirectIssue, docs: *std.ArrayList(HereDoc)) ![]Str {
+    var next_doc: usize = 0;
     var complete: usize = 0;
     var depth: usize = 0;
     var needs_target = false;
@@ -94,7 +156,11 @@ fn tokens(a: Alloc, script: Str, newline: bool, issue: *RedirectIssue) !Words {
             '\n' => {
                 if (awaitsBody(list.items)) continue;
                 try list.append(a, ";");
-                if (depth == 0) complete = list.items.len;
+                if (depth == 0) {
+                    complete = list.items.len;
+                    for (docs.items[next_doc..]) |*doc| try doc.read(script, &i, prompting);
+                    next_doc = docs.items.len;
+                }
                 continue;
             },
             ';', '{', '}', '(', ')', '<' => {},
@@ -138,16 +204,29 @@ fn tokens(a: Alloc, script: Str, newline: bool, issue: *RedirectIssue) !Words {
                 }
                 return error.RedirectSyntax;
             }
+            if (c == '<' and open != i and script[i] == '<') i = open;
             if (spec and open == i) {
                 i = end;
                 if (pipe) _ = try PipeRoute.parse(script[start..i]) else _ = try Redirect.parse(script[start..i]);
             }
+        }
+        if (needs_target and eq(arrow(list.items[list.items.len - 1]), "<<")) {
+            const word = script[start..i];
+            const tag = try HereDoc.delimiter(a, word) orelse {
+                issue.* = .{ .prefix = list.items[0..complete], .offset = start, .message = "Bad here tag" };
+                return error.RedirectSyntax;
+            };
+            try docs.append(a, .{ .line_start = complete, .tag_index = list.items.len, .tag = tag, .quoted = c == '\'' });
         }
         needs_target = redirect and std.mem.findScalar(u8, script[start..i], '=') == null;
         try list.append(a, script[start..i]);
     }
     if (needs_target) {
         issue.* = .{ .prefix = list.items[0..complete], .offset = script.len, .token = if (newline) "" else "EOF" };
+        return error.RedirectSyntax;
+    }
+    if (next_doc < docs.items.len) {
+        issue.* = .{ .prefix = list.items[0..complete], .offset = script.len, .token = "EOF", .message = "missing newline at end of line" };
         return error.RedirectSyntax;
     }
     return list.items;
@@ -282,10 +361,20 @@ fn wordEnd(words: Words) !usize {
     return end;
 }
 
-fn writeSource(out: *Io.Writer, words: Words) !void {
+fn writeSource(out: *Io.Writer, docs: *Io.Writer, words: Words) !void {
     for (words, 0..) |word, i| {
         if (i != 0 and !adjacent(words[i - 1], word)) try out.writeByte(' ');
-        try out.writeAll(word);
+        if (i != 0 and eq(arrow(words[i - 1]), "<<") and word.len > 0 and word[0] == 0) {
+            // Background jobs are re-parsed by rc -c. Quote a fresh tag
+            // so the already expanded document is never expanded again.
+            const body = word[1..];
+            var tag: Str = "_rc_here";
+            var buf: [48]u8 = undefined;
+            var n: usize = 0;
+            while (std.mem.find(u8, body, tag) != null) : (n += 1) tag = try std.fmt.bufPrint(&buf, "_rc_here{d}", .{n});
+            try out.print("'{s}'", .{tag});
+            try docs.print("{s}{s}\n", .{ body, tag });
+        } else try out.writeAll(word);
     }
 }
 
@@ -500,13 +589,84 @@ const Shell = struct {
         return list.items;
     }
 
-    fn parseScript(sh: *Shell, script: Str, name: ?Str, prompt: bool, newline: bool) anyerror!?Words {
+    fn hereBody(sh: *Shell, doc: HereDoc) !Str {
+        // Keep arbitrary document contents opaque to word and operator
+        // parsing. The pipeline consumes this marker and the raw bytes.
+        var out = Io.Writer.Allocating.init(sh.a);
+        try out.writer.writeByte(0);
+        var pos: usize = 0;
+        while (HereDoc.chunk(doc.body, &pos)) |chunk| {
+            if (doc.quoted) try out.writer.writeAll(chunk.text) else try sh.hereSubst(&out.writer, chunk.text);
+            if (chunk.newline) try out.writer.writeByte('\n');
+        }
+        if (pos < doc.body.len) {
+            // A delimiter in the next chunk may end a line mid-buffer.
+            const tail = std.mem.sliceTo(doc.body[pos..], 0);
+            if (doc.quoted) try out.writer.writeAll(tail) else try sh.hereSubst(&out.writer, tail);
+        }
+        return out.written();
+    }
+
+    fn hereSubst(sh: *Shell, out: *Io.Writer, text: Str) !void {
+        var i: usize = 0;
+        while (i < text.len) {
+            const c = text[i];
+            i += 1;
+            if (c != '$') {
+                // here.c copies a lead byte and its following bytes
+                // together, even if one of those bytes is a dollar.
+                const extra: usize = switch (c) {
+                    0xa0...0xf5 => 1,
+                    0xf6...0xf7 => 2,
+                    else => 0,
+                };
+                const end = @min(i + extra, text.len);
+                try out.writeAll(text[i - 1 .. end]);
+                i = end;
+                continue;
+            }
+            if (i < text.len and text[i] == '$') {
+                try out.writeByte('$');
+                i += 1;
+                continue;
+            }
+            const start = i;
+            while (i < text.len and text[i] > ' ' and std.mem.findScalar(u8, "!\"#$%&'()+,-./:;<=>?@[\\]^`{|}~", text[i]) == null) i += 1;
+            if (i != start) {
+                for (try sh.get(text[start..i]), 0..) |word, n| {
+                    if (n != 0) try out.writeByte(' ');
+                    try out.writeAll(word);
+                }
+            }
+            if (i < text.len and text[i] == '^') i += 1;
+        }
+    }
+
+    fn prepareHere(sh: *Shell, words: []Str, docs: []const HereDoc) anyerror!Words {
+        // rc substitutes when it compiles a line. Earlier lines have run,
+        // but assignments before a semicolon on this line have not.
+        var start: usize = 0;
+        for (docs) |doc| {
+            if (doc.tag_index >= words.len) break;
+            if (doc.line_start > start) {
+                try sh.eval(words[start..doc.line_start]);
+                if (sh.exiting) return &.{};
+                start = doc.line_start;
+            }
+            words[doc.tag_index] = try sh.hereBody(doc);
+        }
+        return words[start..];
+    }
+
+    fn parseScript(sh: *Shell, source: Str, name: ?Str, prompt: bool, newline: bool) anyerror!?Words {
         var issue: RedirectIssue = .{};
-        return tokens(sh.a, script, newline, &issue) catch |err| {
+        var docs: std.ArrayList(HereDoc) = .empty;
+        const script = if (newline and std.mem.find(u8, source, "<<") != null) try std.mem.concat(sh.a, u8, &.{ source, "\n" }) else source;
+        const words = lex(sh.a, script, newline, prompt and newline, &issue, &docs) catch |err| {
             if (err != error.RedirectSyntax) return err;
             // rc compiles one complete line at a time. Never run a partial
             // line, even the commands before a semicolon on that line.
-            try sh.eval(issue.prefix);
+            try sh.eval(try sh.prepareHere(issue.prefix, docs.items));
             if (sh.exiting) return null;
             try sh.out.flush();
             const line = 2 + std.mem.countScalar(u8, script[0..issue.offset], '\n');
@@ -527,6 +687,7 @@ const Shell = struct {
             sh.assignStatus(try sh.one(issue.followup orelse issue.message));
             return null;
         };
+        return try sh.prepareHere(words, docs.items);
     }
 
     fn evalScript(sh: *Shell, script: Str, name: ?Str) anyerror!void {
@@ -817,7 +978,7 @@ const Shell = struct {
             }
             return;
         }
-        if (try separator(words, &.{ "|", "<", ">", ">>" }) != words.len) return sh.pipeline(words, null, false);
+        if (try separator(words, &.{ "|", "<", "<<", ">", ">>" }) != words.len) return sh.pipeline(words, null, false);
         // rc checks simple commands before negation, leaving conditional
         // tests and the left sides of && and || free to fail.
         defer if (sh.check_errors and sh.status != 0) {
@@ -1098,13 +1259,18 @@ const Shell = struct {
         const rc = try std.fs.path.join(sh.a, &.{ bin, if (windows) "rc.exe" else "rc" });
         var source = Io.Writer.Allocating.init(sh.a);
         if (sh.custom_path) try source.writer.writeAll("PATH=$PATH;");
+        var docs = Io.Writer.Allocating.init(sh.a);
         var funcs = sh.functions.iterator();
         while (funcs.next()) |f| {
             try source.writer.print("fn {s} {{ ", .{f.key_ptr.*});
-            try writeSource(&source.writer, f.value_ptr.*);
+            try writeSource(&source.writer, &docs.writer, f.value_ptr.*);
             try source.writer.writeAll(" };");
         }
-        try writeSource(&source.writer, words);
+        try writeSource(&source.writer, &docs.writer, words);
+        if (docs.written().len != 0) {
+            try source.writer.writeByte('\n');
+            try source.writer.writeAll(docs.written());
+        }
         var args: std.ArrayList(Str) = .empty;
         try args.appendSlice(sh.a, &.{ rc, "-c", source.written() });
         try args.appendSlice(sh.a, try sh.get("*"));
@@ -1126,6 +1292,10 @@ const Shell = struct {
         const child_env = try sh.environment();
         var relays: Io.Group = .init;
         defer relays.cancel(sh.io);
+        // Windows spawn reopens stdin. Keep the exclusive temporary
+        // names until all child handles close, including on error paths.
+        var here_paths: std.ArrayList(Str) = .empty;
+        defer for (here_paths.items) |path| Io.Dir.cwd().deleteFile(sh.io, path) catch {};
         var children: std.ArrayList(std.process.Child) = .empty;
         defer for (children.items) |*child| child.kill(sh.io);
         // Ordinary pipelines only need the previous child's stdout. An
@@ -1179,7 +1349,7 @@ const Shell = struct {
             while (i < end) : (i += 1) {
                 const word = rest[i];
                 const op = arrow(word);
-                if (is(op, &.{ "<", ">", ">>" })) {
+                if (is(op, &.{ "<", "<<", ">", ">>" })) {
                     const redir = try Redirect.parse(word);
                     if (redir.close) {
                         streams[redir.fd] = .close;
@@ -1196,7 +1366,25 @@ const Shell = struct {
                         continue;
                     }
                     i += 1;
-                    if (i >= end or is(arrow(rest[i]), &.{ "<", ">", ">>" })) return error.Syntax;
+                    if (i >= end or is(arrow(rest[i]), &.{ "<", "<<", ">", ">>" })) return error.Syntax;
+                    if (eq(op, "<<")) {
+                        const body = rest[i];
+                        if (body.len == 0 or body[0] != 0) return error.BadRedirect;
+                        const tmp = if (windows)
+                            sh.env.get("TEMP") orelse sh.env.get("TMP") orelse sh.env.get("TMPDIR") orelse return error.FileNotFound
+                        else
+                            sh.env.get("TMPDIR") orelse "/tmp";
+                        const path = try std.fs.path.join(sh.a, &.{ tmp, "rc-here-XXXXXXXXXXXX" });
+                        try opened.ensureUnusedCapacity(sh.a, 1);
+                        if (windows) try here_paths.ensureUnusedCapacity(sh.a, 1);
+                        const file = try @import("path.zig").opentemp(sh.io, Io.Dir.cwd(), path, .{ .remove_on_close = !windows });
+                        opened.appendAssumeCapacity(file);
+                        if (windows) here_paths.appendAssumeCapacity(path);
+                        try file.writeStreamingAll(sh.io, body[1..]);
+                        try sh.io.vtable.fileSeekTo(sh.io.userdata, file, 0);
+                        streams[redir.fd] = .{ .file = file };
+                        continue;
+                    }
                     const paths = try sh.expandAll(rest[i .. i + 1]);
                     if (paths.len != 1) return error.BadRedirect;
                     const path = try std.fs.path.resolve(sh.a, &.{ sh.cwd, paths[0] });
@@ -1207,7 +1395,7 @@ const Shell = struct {
                     streams[redir.fd] = .{ .file = file };
                     if (append) try sh.io.vtable.fileSeekTo(sh.io.userdata, file, try file.length(sh.io));
                 } else {
-                    const len = try separator(rest[i..end], &.{ "<", ">", ">>" });
+                    const len = try separator(rest[i..end], &.{ "<", "<<", ">", ">>" });
                     try argv.appendSlice(sh.a, try sh.expandAll(rest[i..][0..len]));
                     i += len - 1;
                 }
@@ -1349,6 +1537,7 @@ fn interactive(sh: *Shell) !void {
     var input = Io.File.stdin().readerStreaming(sh.io, &byte);
     const r = &input.interface;
     var source = Io.Writer.Allocating.init(sh.a);
+    var reading_here = false;
     while (!sh.exiting) {
         try sh.out.flush();
         const prompts = try sh.get("prompt");
@@ -1363,8 +1552,9 @@ fn interactive(sh: *Shell) !void {
         };
         if (eof and source.written().len == 0) break;
         const words = sh.parseScript(source.written(), "/dev/stdin", true, !eof) catch |err| switch (err) {
-            error.UnclosedQuote => {
+            error.UnclosedQuote, error.UnclosedHere => {
                 if (eof) return err;
+                reading_here = err == error.UnclosedHere;
                 try source.writer.writeByte('\n');
                 continue;
             },
@@ -1395,7 +1585,8 @@ fn interactive(sh: *Shell) !void {
         sh.reap();
         // Function bodies and variable names borrow their source text.
         source = Io.Writer.Allocating.init(sh.a);
-        if (eof) break;
+        if (eof and !reading_here) break;
+        reading_here = false;
     }
     try sh.out.flush();
 }

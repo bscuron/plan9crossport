@@ -101,7 +101,7 @@ cmp "$tmp/ref" "$tmp/out"
 
 # Descriptor syntax errors occur while reading the line, before any command
 # on it runs. Compare both the lexer and the parser's follow-up diagnostic.
-compare_redirect_error() {
+compare_redirect() {
     expected=0
     "$PLAN9/bin/rc" "$@" < "$tmp/input" >"$tmp/ref" 2>"$tmp/referr" || expected=$?
     for mode in direct launcher; do
@@ -123,13 +123,74 @@ for script in '>[a]' 'echo >[]' 'echo >[' 'echo >>[01x]' 'echo <[0=1' \
     'echo before
 echo skipped; echo >[a]
 echo after'; do
-    compare_redirect_error -c "$script"
+    compare_redirect -c "$script"
 done
 printf 'echo before\necho >[1=2\n' > "$tmp/input"
-compare_redirect_error
-compare_redirect_error "$tmp/input"
+compare_redirect
+compare_redirect "$tmp/input"
 printf 'echo >' > "$tmp/input"
-compare_redirect_error
+compare_redirect
 printf 'echo >[bad]\necho recovered\nexit\n' > "$tmp/input"
-compare_redirect_error -i
+compare_redirect -i
+
+# The lexer reads documents after a complete input line. All substitutions
+# on that line see the same environment, including in nested commands.
+: > "$tmp/input"
+compare_redirect -c 'x=(one two)
+x=later; /bin/cat <<[0]E; /bin/cat <<B
+$x $x^suffix $* $1 $02 $3 $$ $missing^tail
+$x.foo $x/bar $#x $"x α$x €$x
+E
+$x $1
+B
+/bin/cat <<C
+$x
+C' alpha beta
+compare_redirect -c '/bin/cat <<A <<B | /bin/cat
+ignored
+A
+chosen
+B'
+compare_redirect -c 'x=`{/bin/cat <<X}
+alpha beta
+X
+/bin/echo $#x $x'
+compare_redirect -c '/bin/cat <<E & wait
+_rc_here
+$$
+E'
+compare_redirect -c '/bin/cat <<EOF
+unfinished'
+compare_redirect -c '/bin/cat <<$x
+bad'
+compare_redirect -c "/bin/cat <<a'b'
+bad"
+cat >"$tmp/input" <<'SCRIPT'
+x=replaced
+/bin/cat <<'a'' b'
+$x $$ | ; # { } ' >[x]
+a' b
+/bin/cat <<''
+empty tag
+
+/bin/cat <<E
+E trailing
+ E
+E
+/bin/echo after
+SCRIPT
+compare_redirect
+compare_redirect "$tmp/input"
+compare_redirect -i
+printf '/bin/cat <<E\nfirst\npartial' > "$tmp/input"
+compare_redirect
+compare_redirect -i
+# The C implementation processes full 4096-byte chunks independently.
+{
+    printf 'x=yes\n/bin/cat <<E\n'
+    printf '%04095d$x\n' 0
+    printf '%04094d$xx\n' 0
+    printf 'abc\000hidden\nE\n'
+} > "$tmp/input"
+compare_redirect
 rm -f "$tmp/input"

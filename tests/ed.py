@@ -16,7 +16,9 @@ def check(script, *args, seekable=False):
             f.write(script)
             f.seek(0)
             source = dict(stdin=f) if seekable else dict(input=script)
-            result = subprocess.run([*cmd, *args], cwd=tmp, capture_output=True,
+            env = os.environ.copy()
+            env["PATH"] = str(cmd[0].parent) + os.pathsep + env["PATH"]
+            result = subprocess.run([*cmd, *args], cwd=tmp, capture_output=True, env=env,
                                     timeout=10, **source)
         return (result.returncode, result.stdout, result.stderr,
                 dest.read_bytes() if dest.exists() else None)
@@ -30,6 +32,21 @@ def check(script, *args, seekable=False):
 
 
 with tempfile.TemporaryDirectory() as tmp:
+    # The shell and editor share stdin. After a child reads one line, ed
+    # must see the following command on both pipes and regular files.
+    for seekable in (False, True):
+        check(b"!read\nword\n=\nQ\n", seekable=seekable)
+        check(b"!cat\nremaining input\nQ\n", seekable=seekable)
+    check(b"a\nline\n.\ng/line/!read\nfor child\np\nQ\n")
+    check(b"!echo hi\0;echo ignored\n!echo next\nQ\n")
+    check(b"!echo yes >dest\n!exit 7\n=\nQ\n", "-")
+    check(b"first\n.\n!echo child\np\nQ\n", "-o")
+    check(b"!echo no-newline")
+    check(b"!echo hi >\n=\nQ\n")
+    check(b"a\nword\n.\n1!echo rejected\np\nQ\n")
+    for n in (499, 500, 501, 502):
+        check(b"!echo " + b"a" * n + "界tail\n=\nQ\n".encode())
+
     src = Path(tmp) / "src"
     for char in (b"a", "界".encode()):
         for n in (4093, 4094, 4095, 4096, 4097):

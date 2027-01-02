@@ -537,7 +537,14 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     if (result_file.stat().st_mtime <= 1000000000 or result_file.read_bytes() != b"keep"
             or (cwd / "ran").exists() or (cwd / "source").exists()):
         raise RuntimeError("mk -t -w changed more than the target timestamp")
+    (cwd / "member.mk").write_bytes(b"all: lib.a(x.o)\n\techo $newmember\n")
+    (cwd / "lib.a").write_bytes(b"!<arch>\n" + b"x.o/".ljust(16) + b"0".ljust(12)
+                                 + b" " * 20 + b"0".ljust(10) + b"`\n")
+    run(nine, ["mk", "-n", "-f", "member.mk"], output=b"echo x.o\n")
     run(nine, ["tcs", "-f", "iso-2022-jp"], "日本語".encode("iso2022_jp"), output="日本語".encode())
+    run(nine, ["rc", "-c", "TEMP=.; TMPDIR=.; x=here\ncat <<END\n$x\nEND\n"], output=b"here\n")
+    if list(cwd.glob("rc-here-*")):
+        raise RuntimeError("rc left a here document behind")
     run(nine, ["rc", "-c", "echo greeting |[1] cat"], output=b"greeting\n")
     routed = run(nine, ["rc", "-c", "cat missing |[2] cat"], status=1, output=None)
     if b"missing" not in routed.stdout or routed.stderr:
