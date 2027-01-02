@@ -42,6 +42,15 @@ with tempfile.TemporaryDirectory() as tmp:
                  b"mark x from y from z to k", b"lineup x")
         check(b"".join(b".EQ\n" + expr + b"\n.EN\n" for expr in marks), *flags)
 
+        # A display result occupies its register until the next .EQ, even
+        # when FROM and TO move the result out of the first register.
+        for expr in (b"mark x", b"mark x from j", b"mark x from j to k", b"mark x over y"):
+            data = (b".EQ\n" + expr + b"\n.EN\n$lineup y sub i$ and $a over b$\n"
+                    b"$lineup z$\n.EQ\nlineup q\n.EN\n")
+            check(data, *flags, "-d$$")
+            check(data, *flags, "-s12", "-d$$")
+            check(data, *flags, "-e", "-d$$")
+
         fonts = (b"it", b"ital", b"bo", b"book", b"ro", b"roman", b"IT", b"CWlong",
                  b"I", b"B", b"R")
         check(b"".join(b'.EQ\ngfont ' + face + b'\nx "word"\n.EN\n.EQ\ny\n.EN\n'
