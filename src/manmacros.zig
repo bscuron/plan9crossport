@@ -460,12 +460,17 @@ pub const Page = struct {
         @memcpy(buf[70 - last ..], right[0..last]);
         try w.print("{s}\n", .{std.mem.trimEnd(u8, &buf, " ")});
     }
-    pub fn decorate(p: Page, io: Io, a: Allocator, body: Str, compact: bool, already_flushed: bool, out: *Io.Writer) !void {
+    pub fn decorate(p: Page, io: Io, a: Allocator, body: Str, compact: bool, already_flushed: bool, dest: *Io.Writer, selection: ?*@import("troff/pagelist.zig")) !void {
         const date = @import("calendar.zig").DosTime.pack(io, null, Io.Timestamp.now(io, .real).toSeconds()).date;
         const stamp = try std.fmt.allocPrint(a, "(printed {d}/{d}/{d:0>2})", .{ (date >> 5) & 15, date & 31, (1980 + (date >> 9)) % 100 });
         var rest = std.mem.trim(u8, body, "\n");
         var number: usize = 1;
+        var buf: [256]u8 = undefined;
+        var discard = Io.Writer.Discarding.init(&buf);
         while (true) {
+            // Terminal manual pages acquire page numbers only here.
+            if (selection) |list| list.start(@intCast(number));
+            const out = if (selection == null or selection.?.printing) dest else &discard.writer;
             try out.writeAll(if (compact) "\n" else "\n\n\n");
             try banner(out, p.title, p.subtitle, p.title);
             const first = number == 1 and !p.preamble;
@@ -490,6 +495,7 @@ pub const Page = struct {
             }
             try banner(out, try std.fmt.allocPrint(a, "Page {d}", .{number}), p.manual, stamp);
             try out.writeAll(if (compact) "\n" else if (number > 1 and n == 0) "\n\n\n\n\n\n" else "\n\n\n");
+            if (selection) |list| if (list.end(@intCast(number))) return error.PageListComplete;
             rest = std.mem.trimStart(u8, rest, "\n");
             if (rest.len == 0 and (compact or !already_flushed or n < capacity)) break;
             number += 1;
