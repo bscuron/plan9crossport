@@ -78,10 +78,15 @@ matched the pinned tools on OpenBSD. The native suite passed on
 and the Windows binaries also passed under Wine. The FreeBSD cross-build
 passed. Other BSD hosts still need native verification.
 
-The next audit covers ascii, cmp, fmt, getflags, read, split, strings,
-sum and xd. Tests compare stdout, stderr, status and files created by
-split. On OpenBSD they also cover closed /dev/fd entries. Native checks
-on other systems and Windows device checks remain open.
+The second audit covers ascii, cmp, fmt, getflags, read, split, strings,
+sum and xd. At `19aad747` all 974 fixtures across both groups matched
+the pinned binaries and both Zig entry points on OpenBSD. They cover
+stdout, stderr, status, files created by split and closed /dev/fd entries.
+[Linux and Windows CI](https://github.com/bscuron/plan9crossport/actions/runs/53349140042)
+passed at that revision. Wine exposed a different NT directory read error
+in read. The follow-up requests non-directory handles for read and sum on
+Windows and adds a sum regression. Native verification on macOS and the
+other BSD hosts and Windows device checks remain open.
 
 ### Byte command audit
 

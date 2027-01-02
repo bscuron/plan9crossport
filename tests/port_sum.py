@@ -48,6 +48,8 @@ def exercise(check):
     expected = b"".join(_report(data, "r", name) for name, data in files.items())
     for args in (["-r"], ["-r", "--"]):
         check(args + list(files), b"ignored", expected, files=files)
+    check([".", "-"], b"", _report(b"abc", name="-"), 1,
+          b"sum: .: read error: Is a directory\n", files=files)
     check(["bad", "-", "absent", "-"], b"ignored", _report(b"abc", name="-") * 2, 1,
           b"sum: bad: No such file or directory\nsum: absent: No such file or directory\n", files=files)
 

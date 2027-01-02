@@ -102,7 +102,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, invoked: []const u8, 
     var freq_active = true;
     for (0..@max(1, args.len)) |idx| {
         const name = if (args.len == 0) null else args[idx];
-        const file = if (name) |n| @import("byteio.zig").openInput(io, n) catch |err| {
+        const file = if (name) |n| @import("byteio.zig").openData(io, n) catch |err| {
             if (cmd == .sum) {
                 sumError(io, invoked, n, err, err == error.IsDir);
                 status = 1;

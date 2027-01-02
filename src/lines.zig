@@ -39,7 +39,7 @@ pub fn read(io: Io, alloc: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
     var status: u8 = 0;
     for (0..@max(args.len, 1)) |i| {
         const path = if (args.len == 0) "<stdin>" else args[i];
-        const file = if (args.len == 0) Io.File.stdin() else byteio.openInput(io, args[i]) catch |err| {
+        const file = if (args.len == 0) Io.File.stdin() else byteio.openData(io, args[i]) catch |err| {
             const action = if (err == error.IsDir) "error reading" else "can't open";
             std.debug.print("read: {s} {f}: {s}\n", .{ action, @import("utf.zig").fmtString(path), errorText(err) });
             return 1;

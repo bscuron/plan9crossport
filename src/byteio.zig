@@ -21,6 +21,16 @@ pub fn nullDevice(path: Str) ?Str {
 /// On BSD a closed /dev/fd/N (or a symlink to it) returns EBADF, which
 /// the general open wrapper treats as a bug in its directory handle.
 pub fn openInput(io: Io, path: [:0]const u8) !Io.File {
+    return openCommandInput(io, path, true);
+}
+
+/// read and sum diagnose directories as failed reads. Request a non-directory
+/// handle on Windows because NtReadFile can report a generic I/O error there.
+pub fn openData(io: Io, path: [:0]const u8) !Io.File {
+    return openCommandInput(io, path, !windows);
+}
+
+fn openCommandInput(io: Io, path: [:0]const u8, allow_directory: bool) !Io.File {
     if (@import("builtin").link_libc and !windows) {
         const fd = std.c.openat(posix.AT.FDCWD, path.ptr, .{ .ACCMODE = .RDONLY });
         if (fd < 0) return error.NativeOpenFailed;
@@ -28,7 +38,7 @@ pub fn openInput(io: Io, path: [:0]const u8) !Io.File {
     }
     // NT opens the working directory for an empty relative name.
     if (path.len == 0) return error.FileNotFound;
-    return Io.Dir.cwd().openFile(io, nullDevice(path) orelse path, .{});
+    return Io.Dir.cwd().openFile(io, nullDevice(path) orelse path, .{ .allow_directory = allow_directory });
 }
 
 pub fn restorePipe(io: Io) void {
