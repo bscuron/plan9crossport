@@ -1390,6 +1390,8 @@ temporary regular files and Unix sockets and requires no external service.
 Run `python3 tests/venti-partitions.py` for a write and reopen cycle using
 named and byte-range partitions. Set `PLAN9` to a built reference tree to
 also compare the formatted files and diagnostic messages.
+Run `python3 tests/venti-format.py` for formatter syntax and failure checks
+against the built reference. The fixtures use private temporary files.
 
 Run `sh tests/compare.sh` from the project root for optional output and exit status comparisons.
 It expects a built plan9port at `../plan9port` or the directory named by
