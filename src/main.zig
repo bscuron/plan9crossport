@@ -66,7 +66,8 @@ pub fn main(init: std.process.Init) !u8 {
     if (selected == .cat or selected == .tee) @import("streams.zig").restoreSigio(init.io);
     switch (selected) {
         .cat, .echo, .tee, .wc => byteio.restorePipe(init.io),
-        .ascii, .basename, .cleanname => {
+        .read => out = &silent.interface,
+        .basename, .cleanname => {
             byteio.restorePipe(init.io);
             out = &silent.interface;
         },
@@ -102,7 +103,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
     };
     switch (cmd) {
         .u, .@"u.rc", .@"9.rc" => return error.Usage,
-        .usage, .getflags => return @import("flags.zig").run(io, alloc, env, cmd, args, out),
+        .usage, .getflags => return @import("flags.zig").run(io, env, cmd, args),
         .man, .lookman => return @import("manual.zig").run(io, alloc, env, cmd == .lookman, args, out),
         .sig => return @import("manual.zig").sig(io, alloc, env.get("PLAN9"), args, out),
         .news => return @import("news.zig").run(io, alloc, env, args, out),
@@ -250,11 +251,11 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .core => return @import("core.zig").run(io, alloc, env, args, out),
         .src => return @import("src.zig").run(io, alloc, user, env, args, out),
         .seq => return @import("seq.zig").run(args, out),
-        .ascii => return @import("ascii.zig").run(if (direct != null) self else argv[0], args, out),
+        .ascii => return @import("ascii.zig").command(io, if (direct != null) self else argv[0], args),
         .pemdecode, .pemencode => return @import("pem.zig").run(io, alloc, if (direct != null) self else argv[0], cmd == .pemencode, args, out),
         .unicode => return @import("text.zig").unicodeCommand(io, args),
         .unutf => return @import("text.zig").unutf(io),
-        .strings => return @import("text.zig").strings(io, args, out),
+        .strings => return @import("text.zig").strings(io, args),
         .echo => {
             const line = try echoLine(alloc, args);
             defer alloc.free(line);
@@ -313,7 +314,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .look => return @import("look.zig").run(io, alloc, env.get("PLAN9"), args, out),
         .fortune => return @import("fortune.zig").run(io, alloc, env.get("PLAN9"), args, out),
         .join => return @import("join.zig").run(io, args, out),
-        .fmt => return @import("fmt.zig").run(io, alloc, env.get("tabstop"), args, out),
+        .fmt => return @import("fmt.zig").run(io, alloc, env.get("tabstop"), if (direct != null) self else argv[0], args),
         .col => return @import("col.zig").run(io, alloc, if (direct != null) self else argv[0], args, out),
         .sort => return @import("sort.zig").run(io, alloc, env.get("TMPDIR") orelse env.get("TEMP") orelse ".", args, out),
         .pr => return @import("pr.zig").run(io, alloc, env.get("timezone"), args, out),
@@ -368,7 +369,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
             while (seconds > 0) : (seconds -= 1) try Io.sleep(io, .fromSeconds(1), .awake);
         },
         .split => return @import("split.zig").run(io, alloc, args, out),
-        .xd => return @import("xd.zig").run(io, alloc, args, out),
+        .xd => return @import("xd.zig").run(io, args, out.buffer),
         .dd => return @import("dd.zig").run(io, alloc, args, out),
         .du => return @import("du.zig").run(io, alloc, args, out),
         .ls => return @import("ls.zig").run(io, alloc, env.get("timezone"), args, out),
@@ -417,7 +418,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .mkfs, .mkext => return @import("mkfs.zig").run(io, alloc, env, if (direct != null) self else argv[0], cmd == .mkext, args, out),
         .mk9660, .dump9660 => return @import("iso9660.zig").run(io, alloc, env, cmd == .mk9660, args),
         .tail => return @import("tail.zig").run(io, alloc, args, out),
-        .sum, .freq, .tee => return @import("streams.zig").run(io, alloc, cmd, if (direct != null) self else argv[0], args, out),
+        .sum, .freq, .tee => return @import("streams.zig").run(io, alloc, cmd, if (direct != null) self else argv[0], args),
         .cat, .wc, .md5sum, .sha1sum => return files(io, cmd, if (direct != null) self else @tagName(cmd), args, out),
     }
     return 0;

@@ -1,5 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
+const byteio = @import("byteio.zig");
 const bio = @import("bio.zig");
 const Args = []const [:0]const u8;
 const errorText = @import("metadata.zig").errorText;
@@ -10,6 +11,8 @@ fn usage() u8 {
 }
 
 pub fn read(io: Io, alloc: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
+    byteio.restorePipe(io);
+    @import("streams.zig").restoreSigio(io);
     var args = argv;
     var multi = false;
     var count: i32 = 0;
@@ -35,18 +38,20 @@ pub fn read(io: Io, alloc: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
     // The reference shares its remaining count across file operands.
     var status: u8 = 0;
     for (0..@max(args.len, 1)) |i| {
-        const file = if (args.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, args[i], .{}) catch |err| {
-            std.debug.print("read: can't open {f}: {s}\n", .{ @import("utf.zig").fmtString(args[i]), errorText(err) });
+        const path = if (args.len == 0) "<stdin>" else args[i];
+        const file = if (args.len == 0) Io.File.stdin() else byteio.openInput(io, args[i]) catch |err| {
+            const action = if (err == error.IsDir) "error reading" else "can't open";
+            std.debug.print("read: {s} {f}: {s}\n", .{ action, @import("utf.zig").fmtString(path), errorText(err) });
             return 1;
         };
         defer if (args.len != 0) file.close(io);
-        // A named input like /dev/stdin can share the shell's pipe too.
-        var buf: [8192]u8 = undefined;
-        var input = file.readerStreaming(io, if (multi) &buf else buf[0..1]);
-        const eof = readLines(alloc, &input.interface, out, if (multi) null else &count) catch |err| {
-            if (err != error.ReadFailed) return err;
-            const path = if (args.len == 0) "<stdin>" else args[i];
-            std.debug.print("read: error reading {f}: {s}\n", .{ @import("utf.zig").fmtString(path), errorText(input.err orelse err) });
+        var input = ReadInput{ .io = io, .file = file };
+        const eof = readLines(alloc, &input, out, if (multi) null else &count) catch |err| {
+            if (err == error.OutOfMemory) {
+                std.debug.print("read: malloc error: {s}\n", .{errorText(err)});
+            } else {
+                std.debug.print("read: error reading {f}: {s}\n", .{ @import("utf.zig").fmtString(path), errorText(input.err orelse err) });
+            }
             return 1;
         };
         if (eof) status = 1;
@@ -54,21 +59,42 @@ pub fn read(io: Io, alloc: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
     return status;
 }
 
+// read.c issues one-byte reads even under -m. This preserves shared file
+// offsets and also matters for message-oriented inherited descriptors.
+const ReadInput = struct {
+    io: Io,
+    file: Io.File,
+    err: ?anyerror = null,
+
+    fn takeByte(input: *ReadInput) error{ ReadFailed, EndOfStream }!u8 {
+        var b: [1]u8 = undefined;
+        _ = byteio.read(input.io, input.file, &b) catch |err| {
+            if (err == error.EndOfStream) return error.EndOfStream;
+            input.err = err;
+            return error.ReadFailed;
+        };
+        return b[0];
+    }
+};
+
 // EOF is an unsuccessful read only when no bytes remain for a requested line.
-fn readLines(alloc: std.mem.Allocator, in: *Io.Reader, out: *Io.Writer, limit: ?*i32) !bool {
-    var line = Io.Writer.Allocating.init(alloc);
-    defer line.deinit();
+fn readLines(alloc: std.mem.Allocator, in: anytype, out: *Io.Writer, limit: ?*i32) !bool {
     while (true) {
-        // read.c waits for newline or EOF before writing any of a line.
-        // On a read error the unfinished line is discarded.
-        line.writer.end = 0;
-        const n = try in.streamDelimiterEnding(&line.writer, '\n');
-        if (in.seek != in.end) {
-            in.toss(1);
-            try line.writer.writeByte('\n');
-        } else if (n == 0) return true;
-        // The single write's return value never affects the exit status.
-        _ = out.write(line.written()) catch 0;
+        // Wait for newline or EOF before writing. A failed read discards
+        // only the unfinished line, including after a buffer expansion.
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(alloc);
+        while (true) {
+            const c = in.takeByte() catch |err| switch (err) {
+                error.EndOfStream => if (line.items.len == 0) return true else break,
+                else => return err,
+            };
+            if (line.items.len == line.capacity) try line.ensureTotalCapacityPrecise(alloc, line.capacity + 1024);
+            line.appendAssumeCapacity(c);
+            if (c == '\n') break;
+        }
+        // lib9 write retries short writes. Its result does not affect status.
+        out.writeAll(line.items) catch {};
         out.flush() catch {
             out.end = 0;
         };
@@ -224,4 +250,15 @@ test "read discards partial lines on a read error" {
     defer out.deinit();
     try std.testing.expectError(error.ReadFailed, readLines(std.testing.allocator, &input, &out.writer, null));
     try std.testing.expectEqualStrings("complete\n", out.written());
+}
+
+test "read allocation failure leaves the failed line unprinted" {
+    var storage: [1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    var input = Io.Reader.fixed("ok\n" ++ @as([1024]u8, @splat('x')) ++ "\ntail");
+    var out = Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    try std.testing.expectError(error.OutOfMemory, readLines(fixed.allocator(), &input, &out.writer, null));
+    try std.testing.expectEqualStrings("ok\n", out.written());
+    try std.testing.expectEqualStrings("tail", input.buffered());
 }

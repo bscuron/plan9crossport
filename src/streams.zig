@@ -44,8 +44,8 @@ pub fn zerotrunc(io: Io) u8 {
     return 0;
 }
 
-pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, invoked: []const u8, argv: Args, out: *Io.Writer) !u8 {
-    if (cmd == .freq) {
+pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, invoked: []const u8, argv: Args) !u8 {
+    if (cmd == .freq or cmd == .sum) {
         restoreSigio(io);
         @import("byteio.zig").restorePipe(io);
     }
@@ -60,7 +60,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, invoked: []const u8, 
                 'r' => opts.mode = .research,
                 '5' => opts.mode = .system_v,
                 else => {
-                    std.debug.print("Usage: {f} [-r5] [files]\n", .{utf.fmtString(invoked)});
+                    _ = @import("format.zig").fprint(io, .stderr(), "Usage: %s [-r5] [files]\n", &.{.{ .str = invoked }}) catch {};
                     return 1;
                 },
             },
@@ -102,35 +102,28 @@ pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, invoked: []const u8, 
     var freq_active = true;
     for (0..@max(1, args.len)) |idx| {
         const name = if (args.len == 0) null else args[idx];
-        const input = if (cmd == .freq and name != null) @import("byteio.zig").nullDevice(name.?) orelse name.? else name;
-        const file = if (input) |n| Io.Dir.cwd().openFile(io, n, .{}) catch |err| {
+        const file = if (name) |n| @import("byteio.zig").openInput(io, n) catch |err| {
             if (cmd == .sum) {
-                std.debug.print("{f}: {f}: {s}{s}\n", .{ utf.fmtString(invoked), utf.fmtString(n), @as([]const u8, if (err == error.IsDir) "read error: " else ""), reason(err) });
+                sumError(io, invoked, n, err, err == error.IsDir);
                 status = 1;
-            } else if (err != error.IsDir) std.debug.print("cannot open {f}\n", .{utf.fmtString(name.?)});
+            } else if (err != error.IsDir) std.debug.print("cannot open {f}\n", .{utf.fmtString(n)});
             continue;
         } else Io.File.stdin();
-        defer if (name != null) file.close(io);
         if (cmd == .sum) {
             var buf: [8192]u8 = undefined;
             var sum: Sum = .{};
-            while (true) {
-                const n = file.readStreaming(io, &.{&buf}) catch |err| {
-                    if (err == error.EndOfStream) {
-                        // sumfile prints immediately, even if the next input blocks.
-                        // A failed print does not affect later files or status.
-                        sum.printFile(opts.mode, name, out) catch {
-                            out.end = 0;
-                        };
-                    } else {
-                        std.debug.print("{f}: {f}: read error: {s}\n", .{ utf.fmtString(invoked), utf.fmtString(name orelse "<stdin>"), reason(err) });
-                        status = 1;
-                    }
-                    break;
+            const success = while (true) {
+                const n = @import("byteio.zig").read(io, file, &buf) catch |err| {
+                    if (err == error.EndOfStream) break true;
+                    sumError(io, invoked, name orelse "<stdin>", err, true);
+                    break false;
                 };
                 sum.update(opts.mode, buf[0..n]);
-            }
+            };
+            if (name != null) file.close(io);
+            if (success) sum.printFile(io, opts.mode, name) else status = 1;
         } else {
+            defer if (name != null) file.close(io);
             @memset(counts, 0);
             count(io, file, opts.runes, counts);
             // A failed Bflush leaves bout inactive. Input processing
@@ -141,6 +134,15 @@ pub fn run(io: Io, alloc: std.mem.Allocator, cmd: Command, invoked: []const u8, 
         }
     }
     return status;
+}
+
+fn sumError(io: Io, invoked: []const u8, name: []const u8, err: anyerror, reading: bool) void {
+    _ = @import("format.zig").fprint(io, .stderr(), "%s: %s: %s%s\n", &.{
+        .{ .str = invoked },
+        .{ .str = name },
+        .{ .str = if (reading) "read error: " else "" },
+        .{ .str = if (err == error.Interrupted) "interrupted" else reason(err) },
+    }) catch {};
 }
 
 const Crc = std.hash.crc.Generic(u32, .{
@@ -158,7 +160,7 @@ const Sum = struct {
     total: u32 = 0,
 
     fn update(self: *Sum, mode: Mode, data: []const u8) void {
-        self.len += data.len;
+        self.len +%= data.len;
         switch (mode) {
             .crc => self.crc.update(data),
             .research => for (data) |b| {
@@ -170,11 +172,14 @@ const Sum = struct {
         }
     }
 
-    fn printFile(self: Sum, mode: Mode, name: ?[]const u8, out: *Io.Writer) !void {
-        try self.report(mode, out);
-        if (name) |n| try out.print(" {f}", .{utf.fmtString(n)});
-        try out.writeByte('\n');
-        try out.flush();
+    fn printFile(self: Sum, io: Io, mode: Mode, name: ?[]const u8) void {
+        // sumfile issues separate print calls even after a failed write.
+        var buf: [32]u8 = undefined;
+        var out = Io.Writer.fixed(&buf);
+        self.report(mode, &out) catch unreachable;
+        _ = @import("byteio.zig").write(io, .stdout(), out.buffered()) catch {};
+        if (name) |n| _ = @import("format.zig").print(io, " %s", &.{.{ .str = n }}) catch {};
+        _ = @import("byteio.zig").write(io, .stdout(), "\n") catch {};
     }
 
     fn report(self: Sum, mode: Mode, out: *Io.Writer) !void {
@@ -185,10 +190,15 @@ const Sum = struct {
                 std.mem.writeInt(u32, &trailer, @as(u32, @truncate(self.len)) ^ 0xcc55cc55, .big);
                 var crc = self.crc;
                 crc.update(&trailer);
-                try out.print("{x:0>8} {d:>6}", .{ crc.final(), self.len });
+                try out.print("{x:0>8} ", .{crc.final()});
+                // The length is accumulated unsigned but printed with %lld.
+                if (self.len > std.math.maxInt(i64))
+                    try out.print("{d:>6}", .{@as(i64, @bitCast(self.len))})
+                else
+                    try out.print("{d:>6}", .{self.len});
             },
-            .research => try out.print("{d:0>5}{d:>6}", .{ self.rotated, (self.len + 1023) / 1024 }),
-            .system_v => try out.print("{d:0>5}{d:>6}", .{ (self.total +% (self.total >> 16)) & 0xffff, (self.len + 511) / 512 }),
+            .research => try out.print("{d:0>5}{d:>6}", .{ self.rotated, (self.len +% 1023) / 1024 }),
+            .system_v => try out.print("{d:0>5}{d:>6}", .{ (self.total +% (self.total >> 16)) & 0xffff, (self.len +% 511) / 512 }),
         }
     }
 };
@@ -335,6 +345,16 @@ test "sum modes preserve state across reads" {
         var sum: Sum = .{};
         sum.update(mode, "a");
         sum.update(mode, "bc");
+        var buf: [32]u8 = undefined;
+        var out = Io.Writer.fixed(&buf);
+        try sum.report(mode, &out);
+        try std.testing.expectEqualStrings(expected, out.buffered());
+    }
+}
+
+test "sum encodes only the low four length bytes and reports the full size" {
+    const sum: Sum = .{ .len = 1 << 32 };
+    for ([_]Mode{ .crc, .research, .system_v }, [_][]const u8{ "2aa280dc 4294967296", "000004194304", "000008388608" }) |mode, expected| {
         var buf: [32]u8 = undefined;
         var out = Io.Writer.fixed(&buf);
         try sum.report(mode, &out);

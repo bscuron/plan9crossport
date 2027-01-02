@@ -21,14 +21,19 @@ fn invalid(arg: Str, range: bool) u8 {
     return 1;
 }
 // Bprint flushes before a rune would cross the Bio buffer boundary.
-// A failed flush disables output while unicode keeps checking operands.
-const UnicodeOutput = struct {
+// A failed flush disables further output while the command continues.
+pub const RuneOutput = struct {
     io: Io,
     out: Io.Writer,
     active: bool = true,
 
+    pub fn init(io: Io, buf: []u8) RuneOutput {
+        std.debug.assert(buf.len >= utf.UTFmax);
+        return .{ .io = io, .out = .{ .buffer = buf, .vtable = &.{ .drain = drain } } };
+    }
+
     fn drain(out: *Io.Writer, data: []const Str, splat: usize) Io.Writer.Error!usize {
-        const self: *UnicodeOutput = @fieldParentPtr("out", out);
+        const self: *RuneOutput = @fieldParentPtr("out", out);
         const n = @import("format.zig").fillRunes(out, data, splat);
         if (self.active) {
             @import("byteio.zig").writeAll(self.io, .stdout(), out.buffered()) catch {
@@ -44,7 +49,7 @@ pub fn unicodeCommand(io: Io, argv: Args) !u8 {
     @import("byteio.zig").restorePipe(io);
     @import("streams.zig").restoreSigio(io);
     var buf: [@import("bio.zig").buffer_size]u8 = undefined;
-    var output = UnicodeOutput{ .io = io, .out = .{ .buffer = &buf, .vtable = &.{ .drain = UnicodeOutput.drain } } };
+    var output = RuneOutput.init(io, &buf);
     const status = try unicode(argv, &output.out);
     try output.out.flush();
     return status;
@@ -129,100 +134,77 @@ pub fn unutf(io: Io) u8 {
     }
     return 0;
 }
-// Upstream writes filenames directly, while spans share an 8 KiB Biobuf.
-const Spans = struct {
-    dest: *Io.Writer,
-    buf: [8192]u8 = undefined,
-    used: usize = 0,
-    inactive: bool = false,
 
-    fn flush(self: *Spans) void {
-        if (self.used == 0) return;
-        defer self.used = 0;
-        self.writeBlock() catch {
-            // Bprint errors disable the Biobuf but leave direct title
-            // prints and open diagnostics for later files active.
-            self.dest.end = 0;
-            self.inactive = true;
-        };
-    }
+fn stringSpan(out: *Io.Writer, start: u64, values: []const u21) !void {
+    if (values.len < 6) return;
+    try out.print("{d:>8}: ", .{start});
+    for (values) |v| try utf.write(out, v);
+    try out.writeAll(if (values.len == 69) " ...\n" else "\n");
+}
 
-    fn writeBlock(self: *Spans) !void {
-        try self.dest.writeAll(self.buf[0..self.used]);
-        try self.dest.flush();
-    }
-
-    fn span(self: *Spans, start: u64, values: []const u21) !void {
-        if (self.inactive or values.len < 6) return;
-        var bytes: [320]u8 = undefined;
-        var out = Io.Writer.fixed(&bytes);
-        try out.print("{d:>8}: ", .{start});
-        for (values) |v| try utf.write(&out, v);
-        try out.writeAll(if (values.len == 69) " ...\n" else "\n");
-        var rest = out.buffered();
-        while (rest.len != 0) {
-            // Bvprint flushes before a rune that would straddle buffers.
-            var n = @min(rest.len, self.buf.len - self.used);
-            while (n > 0 and n < rest.len and rest[n] & 0xc0 == 0x80) n -= 1;
-            if (n == 0) {
-                self.flush();
-                if (self.inactive) return;
-                continue;
-            }
-            @memcpy(self.buf[self.used..][0..n], rest[0..n]);
-            self.used += n;
-            rest = rest[n..];
-        }
-    }
-};
-fn scan(io: Io, file: Io.File, out: *Spans) !void {
-    var buf: [8192]u8 = undefined;
-    var input = file.readerStreaming(io, &buf);
+fn scanStrings(io: Io, file: Io.File, out: *Io.Writer) !void {
+    const block = @import("bio.zig").buffer_size;
+    var buf: [block + utf.UTFmax - 1]u8 = undefined;
+    var pending: usize = 0;
     var values: [69]u21 = undefined;
     var count: usize = 0;
     var pos: u64 = 0;
     var start: u64 = 0;
-    // Bgetrune terminates the current file on read failure, retaining
-    // its final span and allowing subsequent files to be processed.
-    while (utf.read(&input.interface) catch null) |rune| {
-        const value = rune.value;
-        if ((value >= ' ' and value < 0x7f) or value > 0xa0) {
-            // Upstream uses byte offset zero as the unset marker.
-            if (start == 0) start = pos;
-            values[count] = value;
-            count += 1;
-            pos += rune.width;
-            if (count < values.len) continue;
-        } else pos += rune.width;
-        try out.span(start, values[0..count]);
-        count = 0;
-        start = 0;
+
+    // Bgetrune refills a whole block after partial lookahead. EOF and
+    // read errors discard any incomplete rune but preserve the final span.
+    while (true) {
+        const n = @import("byteio.zig").read(io, file, buf[pending..][0..block]) catch break;
+        var rest = buf[0 .. pending + n];
+        while (utf.fullrune(rest)) {
+            const rune = utf.decode(rest).?;
+            rest = rest[rune.width..];
+            defer pos += rune.width;
+            const value = rune.value;
+            if ((value >= ' ' and value < 0x7f) or value > 0xa0) {
+                // Upstream uses byte offset zero as the unset marker.
+                if (start == 0) start = pos;
+                values[count] = value;
+                count += 1;
+                if (count < values.len) continue;
+            }
+            try stringSpan(out, start, values[0..count]);
+            count = 0;
+            start = 0;
+        }
+        pending = rest.len;
+        std.mem.copyForwards(u8, buf[0..pending], rest);
     }
-    try out.span(start, values[0..count]);
-}
-fn title(out: *Io.Writer, name: Str) !void {
-    try utf.writeFmtString(out, name);
-    try out.writeAll(":\n");
-    try out.flush();
+    try stringSpan(out, start, values[0..count]);
 }
 
-pub fn strings(io: Io, args: Args, out: *Io.Writer) !u8 {
-    var spans = Spans{ .dest = out };
-    if (args.len == 0) try scan(io, .stdin(), &spans);
+fn stringsFile(io: Io, path: [:0]const u8, out: *Io.Writer) !void {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows and std.mem.eql(u8, path, "/dev/stdin"))
+        return scanStrings(io, .stdin(), out);
+
+    // Bopen reopens /dev/stdin, which can have an independent offset on Linux.
+    const file = @import("byteio.zig").openInput(io, path) catch |err| {
+        _ = @import("format.zig").fprint(io, .stderr(), "open: %s\n", &.{.{ .str = @import("metadata.zig").errorText(err) }}) catch {};
+        return;
+    };
+    defer file.close(io);
+    try scanStrings(io, file, out);
+}
+
+pub fn strings(io: Io, args: Args) !u8 {
+    @import("byteio.zig").restorePipe(io);
+    @import("streams.zig").restoreSigio(io);
+
+    // File titles are unbuffered relative to the shared span Biobuf.
+    var buf: [@import("bio.zig").buffer_size]u8 = undefined;
+    var spans = RuneOutput.init(io, &buf);
+    if (args.len == 0) try stringsFile(io, "/dev/stdin", &spans.out);
     for (args) |name| {
-        if (args.len > 1) {
-            title(out, name) catch {
-                out.end = 0;
-            };
-        }
-        const file = Io.Dir.cwd().openFile(io, name, .{}) catch |err| {
-            std.debug.print("open: {s}\n", .{@import("metadata.zig").errorText(err)});
-            continue;
-        };
-        defer file.close(io);
-        try scan(io, file, &spans);
+        if (args.len > 1) _ = @import("format.zig").print(io, "%s:\n", &.{.{ .str = name }}) catch {};
+        try stringsFile(io, name, &spans.out);
     }
-    spans.flush();
+    try spans.out.flush();
     return 0;
 }
 

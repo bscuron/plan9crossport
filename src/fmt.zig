@@ -69,17 +69,9 @@ const Paragraph = struct {
     }
 };
 
-fn format(alloc: std.mem.Allocator, input: *Io.Reader, out: *Io.Writer, opts: Options) !void {
-    // fmt.c parses the entire file before printwords can produce output.
-    // Retain the original bytes instead of allocating a node for every word.
-    var file = Io.Writer.Allocating.init(alloc);
-    defer file.deinit();
-    _ = input.streamRemaining(&file.writer) catch |err| switch (err) {
-        error.ReadFailed => 0, // Brdstr keeps the partial final line.
-        error.WriteFailed => return error.OutOfMemory,
-    };
+fn format(input: Str, out: *Io.Writer, opts: Options) !void {
     var p = Paragraph{ .options = opts, .out = out };
-    var lines = std.mem.splitScalar(u8, file.written(), '\n');
+    var lines = std.mem.splitScalar(u8, input, '\n');
     while (lines.next()) |line| {
         if (line.len == 0 and lines.index == null) break;
         try p.line(std.mem.sliceTo(line, 0));
@@ -87,12 +79,14 @@ fn format(alloc: std.mem.Allocator, input: *Io.Reader, out: *Io.Writer, opts: Op
     if (p.indent != null) try out.writeByte('\n');
 }
 
-fn usage() u8 {
-    std.debug.print("usage: fmt [-j] [-i indent] [-l length] [file...]\n", .{});
+fn usage(name: Str) u8 {
+    std.debug.print("usage: {f} [-j] [-i indent] [-l length] [file...]\n", .{utf.fmtString(name)});
     return 1;
 }
 
-pub fn run(io: Io, alloc: std.mem.Allocator, tabstop: ?Str, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
+pub fn run(io: Io, alloc: std.mem.Allocator, tabstop: ?Str, name: Str, argv: []const [:0]const u8) !u8 {
+    @import("byteio.zig").restorePipe(io);
+    @import("streams.zig").restoreSigio(io);
     var args = argv;
     var o = Options{};
     if (tabstop) |s| {
@@ -107,7 +101,7 @@ pub fn run(io: Io, alloc: std.mem.Allocator, tabstop: ?Str, argv: []const [:0]co
             'j' => o.join = false,
             'i', 'l', 'w' => {
                 const text = if (next < arg.len) arg[next..] else blk: {
-                    if (args.len == 0) return usage();
+                    if (args.len == 0) return usage(name);
                     const val = args[0];
                     args = args[1..];
                     break :blk val;
@@ -116,62 +110,64 @@ pub fn run(io: Io, alloc: std.mem.Allocator, tabstop: ?Str, argv: []const [:0]co
                 if (flag == 'i') o.extra = n else o.width = n;
                 break;
             },
-            else => return usage(),
+            else => return usage(name),
         };
     }
     if (o.width <= 0) {
-        std.debug.print("fmt: line length<=indentation\n", .{});
+        std.debug.print("{f}: line length<=indentation\n", .{utf.fmtString(name)});
         return 1;
     }
+    // Binit borrows the caller's descriptor. fmt keeps all successful
+    // opens until exit, including across failed opens and empty files.
+    const files = try alloc.alloc(Io.File, args.len);
+    defer alloc.free(files);
+    var count: usize = 0;
+    defer for (files[0..count]) |file| file.close(io);
     var status: u8 = 0;
-    var inactive = false;
+    var block: [@import("bio.zig").buffer_size]u8 = undefined;
+    var output = @import("text.zig").RuneOutput.init(io, &block);
     for (0..@max(1, args.len)) |i| {
-        const f = if (args.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, args[i], .{}) catch |err| {
-            std.debug.print("fmt: can't open {f}: {s}\n", .{ utf.fmtString(args[i]), @import("metadata.zig").errorText(err) });
-            status = 1;
-            continue;
+        const f = if (args.len == 0) Io.File.stdin() else blk: {
+            const path = args[i];
+            const file = @import("byteio.zig").openInput(io, path) catch |err| {
+                std.debug.print("{f}: can't open {f}: {s}\n", .{ utf.fmtString(name), utf.fmtString(path), @import("metadata.zig").errorText(err) });
+                status = 1;
+                continue;
+            };
+            files[count] = file;
+            count += 1;
+            break :blk file;
         };
-        defer if (args.len != 0) f.close(io);
-        var buf: [8192]u8 = undefined;
-        var input = f.readerStreaming(io, &buf);
-        // Bprint and Bputc return values are ignored, including at exit.
-        // Continue consuming input and reporting open errors after failure.
-        if (inactive) {
-            _ = input.interface.discardRemaining() catch {};
-            continue;
+        // fmt.c parses the entire file before printwords. Brdstr
+        // retains bytes already read even when a later read fails.
+        // Stream directly from the descriptor to avoid a failed refill
+        // losing the end of an unterminated line.
+        var file: std.ArrayList(u8) = .empty;
+        defer file.deinit(alloc);
+        var buf: [@import("bio.zig").buffer_size]u8 = undefined;
+        while (true) {
+            const n = @import("byteio.zig").read(io, f, &buf) catch break;
+            if (output.active) try file.appendSlice(alloc, buf[0..n]);
         }
-        format(alloc, &input.interface, out, o) catch |err| {
-            if (err != error.WriteFailed) return err;
-            out.end = 0;
-            inactive = true;
-            continue;
-        };
-        if (i + 1 < args.len) out.writeByte('\n') catch {
-            out.end = 0;
-            inactive = true;
-        };
+        if (!output.active) continue;
+        try format(file.items, &output.out, o);
+        if (i + 1 < args.len) try output.out.writeByte('\n');
     }
-    out.flush() catch {
-        out.end = 0;
-    };
+    try output.out.flush();
     return status;
 }
 
 test "fmt joins only matching indents and counts runes" {
-    var r = Io.Reader.fixed("日 本\n語 text\n\n\ta\n    b");
+    const input = "日 本\n語 text\n\n\ta\n    b";
     var buf: [100]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
-    try format(std.testing.allocator, &r, &w, .{ .width = 7, .tab = 4 });
+    try format(input, &w, .{ .width = 7, .tab = 4 });
     try std.testing.expectEqualStrings("日 本 語\ntext\n\n\ta b\n", w.buffered());
 }
 
-test "fmt keeps a final partial line after a failed read" {
-    var input = Io.Reader.failing;
-    var bytes = "one\ntwo".*;
-    input.buffer = &bytes;
-    input.end = bytes.len;
+test "fmt keeps a final partial line" {
     var buf: [16]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
-    try format(std.testing.allocator, &input, &out, .{});
+    try format("one\ntwo", &out, .{});
     try std.testing.expectEqualStrings("one two\n", out.buffered());
 }

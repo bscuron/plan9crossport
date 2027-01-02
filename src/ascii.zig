@@ -1,6 +1,6 @@
 const std = @import("std");
 const Writer = std.Io.Writer;
-const fmtString = @import("utf.zig").fmtString;
+const fprint = @import("format.zig").fprint;
 
 const digits = "0123456789abcdefghijklmnopqrstuvwxyz";
 const names = [_]*const [3]u8{
@@ -40,8 +40,8 @@ fn number(out: *Writer, base: u8, byte: u8) !void {
     try out.writeAll(buf[0..width]);
 }
 
-fn usage(name: []const u8) u8 {
-    std.debug.print("usage: {f} [-8] [-xod | -b8] [-ncst] [--] [text]\n", .{fmtString(name)});
+fn usage(io: std.Io, name: []const u8) u8 {
+    _ = fprint(io, .stderr(), "usage: %s [-8] [-xod | -b8] [-ncst] [--] [text]\n", &.{.{ .str = name }}) catch {};
     return 1;
 }
 
@@ -59,7 +59,18 @@ fn parseBase(comptime Word: type, arg: []const u8) ?u8 {
     return if (base >= 2 and base <= 36) @intCast(base) else null;
 }
 
-pub fn run(name: []const u8, argv: []const [:0]const u8, out: *Writer) !u8 {
+pub fn command(io: std.Io, name: []const u8, argv: []const [:0]const u8) !u8 {
+    @import("byteio.zig").restorePipe(io);
+    @import("streams.zig").restoreSigio(io);
+    // ascii uses a Biobuf even when a later argument fails validation.
+    var buf: [@import("bio.zig").buffer_size]u8 = undefined;
+    var output = @import("text.zig").RuneOutput.init(io, &buf);
+    const status = try run(io, name, argv, &output.out);
+    try output.out.flush();
+    return status;
+}
+
+fn run(io: std.Io, name: []const u8, argv: []const [:0]const u8, out: *Writer) !u8 {
     var args = argv;
     var count: usize = 128;
     var base: u8 = 16;
@@ -76,12 +87,12 @@ pub fn run(name: []const u8, argv: []const [:0]const u8, out: *Writer) !u8 {
             'd' => base = 10,
             'b' => {
                 const value = if (i < flag.len) flag[i..] else blk: {
-                    if (args.len == 0) return usage(name);
+                    if (args.len == 0) return usage(io, name);
                     const arg = args[0];
                     args = args[1..];
                     break :blk arg;
                 };
-                base = parseBase(usize, value) orelse return usage(name);
+                base = parseBase(usize, value) orelse return usage(io, name);
                 break;
             },
             'n' => text = false,
@@ -89,7 +100,7 @@ pub fn run(name: []const u8, argv: []const [:0]const u8, out: *Writer) !u8 {
                 text = true;
                 if (c == 't') strip = true;
             },
-            else => return usage(name),
+            else => return usage(io, name),
         };
     }
     if (args.len == 0) {
@@ -105,7 +116,7 @@ pub fn run(name: []const u8, argv: []const [:0]const u8, out: *Writer) !u8 {
             var n: u8 = 0;
             for (arg) |c| {
                 const digit = std.mem.findScalar(u8, digits[0..base], c) orelse {
-                    std.debug.print("{f}: bad input char {f}\n", .{ fmtString(name), fmtString(&.{c}) });
+                    _ = fprint(io, .stderr(), "%s: bad input char %s\n", &.{ .{ .str = name }, .{ .str = &.{c} } }) catch {};
                     return 1;
                 };
                 n = n *% base +% @as(u8, @intCast(digit));
@@ -137,7 +148,7 @@ test "ascii distinguishes byte values and labels" {
     for (cases) |case| {
         var buf: [100]u8 = undefined;
         var out = Writer.fixed(&buf);
-        try std.testing.expectEqual(0, try run("ascii", case[0], &out));
+        try std.testing.expectEqual(0, try run(std.testing.io, "ascii", case[0], &out));
         try std.testing.expectEqualStrings(case[1], out.buffered());
     }
 }

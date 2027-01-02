@@ -1,5 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
+const byteio = @import("byteio.zig");
 const utf = @import("utf.zig");
 const Args = []const [:0]const u8;
 const Base = enum { oct, dec, hex };
@@ -185,10 +186,30 @@ fn dump(in: *Io.Reader, opts: *const Options, carry: *usize, out: *Io.Writer) !v
     }
 }
 
-pub fn run(io: Io, _: std.mem.Allocator, argv: Args, out: *Io.Writer) !u8 {
-    return execute(io, argv, out) catch |err| {
-        if (err != error.WriteFailed) return err;
+// Bvprint fills a Bio block without splitting a rune. A normal file
+// writer can send the overflowing field along with the filled buffer.
+const Output = struct {
+    io: Io,
+    writer: Io.Writer,
+
+    fn drain(out: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const self: *Output = @fieldParentPtr("writer", out);
+        const n = @import("format.zig").fillRunes(out, data, splat);
+        byteio.writeAll(self.io, .stdout(), out.buffered()) catch return error.WriteFailed;
         out.end = 0;
+        return n;
+    }
+};
+
+pub fn run(io: Io, argv: Args, buf: []u8) !u8 {
+    byteio.restorePipe(io);
+    @import("streams.zig").restoreSigio(io);
+    var output: Output = .{
+        .io = io,
+        .writer = .{ .buffer = buf, .vtable = &.{ .drain = Output.drain } },
+    };
+    return execute(io, argv, &output.writer) catch |err| {
+        if (err != error.WriteFailed) return err;
         std.debug.print("xd: i/o error\n", .{});
         return 1;
     };
@@ -211,13 +232,8 @@ fn execute(io: Io, argv: Args, out: *Io.Writer) !u8 {
     // A repeated row may suppress the bytes that would clear it.
     var carry: usize = 0;
     for (0..@max(args.len, 1)) |i| {
-        const file = if (args.len == 0) Io.File.stdin() else Io.Dir.cwd().openFile(io, args[i], .{}) catch {
-            var error_buf: [512]u8 = undefined;
-            var stderr = Io.File.stderr().writerStreaming(io, &error_buf);
-            try stderr.interface.writeAll("xd: can't open ");
-            try utf.writeFmtString(&stderr.interface, args[i]);
-            try stderr.interface.writeByte('\n');
-            try stderr.interface.flush();
+        const file = if (args.len == 0) Io.File.stdin() else byteio.openInput(io, args[i]) catch {
+            std.debug.print("xd: can't open {f}\n", .{utf.fmtString(args[i])});
             status = 1;
             continue;
         };

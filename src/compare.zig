@@ -16,11 +16,11 @@ fn usage(cmd: Command) u8 {
     return 1;
 }
 
-pub fn run(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
-    if (cmd == .comm) {
-        byteio.restorePipe(io);
-        @import("streams.zig").restoreSigio(io);
-    }
+extern "c" fn perror(name: [*:0]const u8) void;
+
+pub fn run(io: Io, cmd: Command, argv: Args, _: *Io.Writer) !u8 {
+    byteio.restorePipe(io);
+    @import("streams.zig").restoreSigio(io);
     const options: Str = if (cmd == .cmp) "lsL" else "123";
     var flags: [3]bool = @splat(false);
     var args = argv;
@@ -46,23 +46,13 @@ pub fn run(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
             continue;
         }
         const path: [:0]const u8 = if (dash) "/dev/fd/0" else arg;
-        // Opening /dev/fd/N (including a closed stdin) on BSD can
-        // legitimately return EBADF. Zig's general open wrapper treats
-        // this as a bug in its directory handle. Keep the host errno
-        // available for lib9's %r, including for symlinks to these paths.
-        if (builtin.link_libc and builtin.os.tag != .windows and cmd == .comm) {
-            const fd = std.c.openat(std.posix.AT.FDCWD, path.ptr, .{ .ACCMODE = .RDONLY });
-            if (fd < 0) {
-                _ = format.fprint(io, .stderr(), "comm: cannot open %s: %r\n", &.{.{ .str = path }}) catch {};
+        files[i] = byteio.openInput(io, path) catch |err| {
+            if (builtin.link_libc and builtin.os.tag != .windows) {
+                if (cmd == .comm) {
+                    _ = format.fprint(io, .stderr(), "comm: cannot open %s: %r\n", &.{.{ .str = path }}) catch {};
+                } else if (!silent) perror(path.ptr);
                 return 1;
             }
-            files[i] = .{ .handle = fd, .flags = .{ .nonblocking = false } };
-            owned[i] = true;
-            continue;
-        }
-        // An empty path can open the working directory on Windows.
-        const name = if (cmd == .comm) byteio.nullDevice(path) orelse path else path;
-        files[i] = (if (cmd == .comm and path.len == 0) error.FileNotFound else Io.Dir.cwd().openFile(io, name, .{})) catch |err| {
             if (!silent) {
                 const msg = @import("metadata.zig").errorText(err);
                 if (cmd == .comm)
@@ -76,40 +66,22 @@ pub fn run(io: Io, cmd: Command, argv: Args, out: *Io.Writer) !u8 {
         };
         owned[i] = true;
     }
-    var overflow: [2]bool = @splat(false);
-    if (cmd == .cmp) {
-        for (args[2..], 0..) |offset, i| {
-            if (i >= 2) return usage(cmd);
-            const n = @import("strtol.zig").atol(offset);
-            if (n < 0) {
-                if (!silent) std.debug.print("cmp: seek by offset{d}: Invalid argument\n", .{i + 1});
-                return 1;
-            }
-            // cmp.c reads 64 KiB after seeking. If the resulting end
-            // offset would overflow off_t, model the failed read without
-            // issuing a system call with an unrepresentable range.
-            overflow[i] = n > std.math.maxInt(i64) - 65536;
-            io.vtable.fileSeekTo(io.userdata, files[i], if (overflow[i]) 0 else @intCast(n)) catch |err| {
-                if (!silent) std.debug.print("cmp: seek by offset{d}: {s}\n", .{ i + 1, if (err == error.Unseekable) "Illegal seek" else @import("metadata.zig").errorText(err) });
-                return 1;
-            };
-        }
-    }
+    // Both commands use print, with a fresh 256-byte vfprint buffer
+    // for each call, and ignore failed or short writes.
+    var block: [256]u8 = undefined;
+    var output = format.fmtfdinit(io, .stdout(), &block);
     if (cmd == .comm) {
         var left = CommInput{ .io = io, .file = files[0] };
         var right = CommInput{ .io = io, .file = files[1] };
-        // comm.c calls print once per visible record. vfprint flushes
-        // 256-byte blocks without splitting the next encoded rune.
-        var block: [256]u8 = undefined;
-        var output = format.fmtfdinit(io, .stdout(), &block);
         return merge(&left, &right, flags, &output.out);
     }
-    var buffers: [2][65536]u8 = undefined;
-    var a = files[0].readerStreaming(io, &buffers[0]);
-    var b = files[1].readerStreaming(io, &buffers[1]);
-    const left = if (overflow[0]) null else &a.interface;
-    const right = if (overflow[1]) null else &b.interface;
-    return compare(left, right, args, flags, out);
+    for (args[2..], 0..) |offset, i| {
+        if (i >= 2) return usage(cmd);
+        if (!cmpSeek(io, files[i], @import("strtol.zig").atol(offset), i, silent)) return 1;
+    }
+    var a = CmpInput{ .source = .{ .io = io, .file = files[0] } };
+    var b = CmpInput{ .source = .{ .io = io, .file = files[1] } };
+    return compare(&a, &b, args, flags, &output.out);
 }
 
 // Both commands call print directly and ignore short or failed writes.
@@ -123,24 +95,72 @@ fn print(out: *Io.Writer, comptime fmt: Str, args: anytype) void {
     };
 }
 
-// cmp.c compares the signed read lengths, including -1 on failure.
-// A failed read is shorter than a successful read at EOF.
-fn chunk(input: ?*Io.Reader) isize {
-    const reader = input orelse return -1;
-    const bytes = reader.peekGreedy(1) catch |err| switch (err) {
-        error.EndOfStream => return 0,
-        error.ReadFailed => return -1,
+// p9seek routes directories through seekdir, which has no failure result.
+// For other files preserve the native error, including ESPIPE for a
+// negative offset on a pipe and host limits on large regular file offsets.
+fn cmpSeek(io: Io, file: Io.File, offset: i64, which: usize, silent: bool) bool {
+    if (file.stat(io)) |info| {
+        if (info.kind == .directory) return true;
+    } else |_| {}
+    const label: [:0]const u8 = if (which == 0) "cmp: seek by offset1" else "cmp: seek by offset2";
+    if (builtin.link_libc and builtin.os.tag != .windows) {
+        if (std.c.lseek(file.handle, offset, std.posix.SEEK.SET) >= 0) return true;
+        if (!silent) perror(label.ptr);
+        return false;
+    }
+    const message: Str = blk: {
+        if (builtin.os.tag == .linux) {
+            const linux = std.os.linux;
+            var result: i64 = undefined;
+            const err = if (@sizeOf(linux.syscall_arg_t) == 4)
+                std.posix.errno(linux.llseek(file.handle, offset, &result, std.posix.SEEK.SET))
+            else
+                std.posix.errno(linux.lseek(file.handle, offset, std.posix.SEEK.SET));
+            break :blk switch (err) {
+                .SUCCESS => return true,
+                .SPIPE => "Illegal seek",
+                .OVERFLOW => "Value too large for defined data type",
+                else => "Invalid argument",
+            };
+        }
+        if (offset < 0) break :blk "Invalid argument";
+        io.vtable.fileSeekTo(io.userdata, file, @intCast(offset)) catch |err|
+            break :blk if (err == error.Unseekable) "Illegal seek" else @import("metadata.zig").errorText(err);
+        return true;
     };
-    return @intCast(bytes.len);
+    if (!silent) std.debug.print("{s}: {s}\n", .{ label, message });
+    return false;
 }
 
-fn compare(a: ?*Io.Reader, b: ?*Io.Reader, paths: Args, flags: [3]bool, out: *Io.Writer) !u8 {
+// cmp.c appends short reads to the unused tail until the 64 KiB buffer
+// wraps around. Its -L count depends on exactly where those reads end.
+const CmpInput = struct {
+    source: ?struct { io: Io, file: Io.File } = null,
+    block: [65536]u8 = undefined,
+    next: usize = 0,
+    unread: Str = "",
+
+    fn chunk(input: ?*CmpInput) isize {
+        const r = input orelse return -1;
+        if (r.unread.len == 0) {
+            const src = r.source orelse return 0;
+            if (r.next == r.block.len) r.next = 0;
+            const n = byteio.read(src.io, src.file, r.block[r.next..]) catch |err|
+                return if (err == error.EndOfStream) 0 else -1;
+            r.unread = r.block[r.next..][0..n];
+            r.next += n;
+        }
+        return @intCast(r.unread.len);
+    }
+};
+
+fn compare(a: ?*CmpInput, b: ?*CmpInput, paths: Args, flags: [3]bool, out: *Io.Writer) !u8 {
     const list, const silent, const lines = flags;
     var pos: u64 = 1;
     var line: u64 = 1;
     while (true) {
-        const nx = chunk(a);
-        const ny = chunk(b);
+        const nx = CmpInput.chunk(a);
+        const ny = CmpInput.chunk(b);
         if (nx <= 0 or ny <= 0) {
             // Upstream -l succeeds for equal lengths even if bytes differed.
             if (nx == ny) return 0;
@@ -148,8 +168,8 @@ fn compare(a: ?*Io.Reader, b: ?*Io.Reader, paths: Args, flags: [3]bool, out: *Io
             return 1;
         }
         const n: usize = @intCast(@min(nx, ny));
-        const x = a.?.buffered()[0..n];
-        const y = b.?.buffered()[0..n];
+        const x = a.?.unread[0..n];
+        const y = b.?.unread[0..n];
         if (!std.mem.eql(u8, x, y)) {
             if (silent) return 1;
             for (x, y, 0..) |left, right, i| {
@@ -168,9 +188,9 @@ fn compare(a: ?*Io.Reader, b: ?*Io.Reader, paths: Args, flags: [3]bool, out: *Io
         }
         // cmp.c counts through b1e, including still-uncompared bytes
         // when the right input delivered a shorter block.
-        if (lines and !list) line += std.mem.countScalar(u8, a.?.buffered(), '\n');
-        a.?.toss(n);
-        b.?.toss(n);
+        if (lines and !list) line += std.mem.countScalar(u8, a.?.unread, '\n');
+        a.?.unread = a.?.unread[n..];
+        b.?.unread = b.?.unread[n..];
         pos += n;
     }
 }
@@ -242,8 +262,8 @@ test "cmp counts differing newline and lists byte values" {
         .{ .{ true, true, false }, 1, "" },
     };
     for (cases) |case| {
-        var a = Io.Reader.fixed("a\n\n\x01");
-        var b = Io.Reader.fixed("a\n\xff\x02");
+        var a = CmpInput{ .unread = "a\n\n\x01" };
+        var b = CmpInput{ .unread = "a\n\xff\x02" };
         var buf: [128]u8 = undefined;
         var out = Io.Writer.fixed(&buf);
         try std.testing.expectEqual(case[1], try compare(&a, &b, &.{ "a", "b" }, case[0], &out));
@@ -261,7 +281,7 @@ test "comm preserves duplicate rows, column indentation and record boundaries" {
 }
 
 test "cmp distinguishes a failed read from EOF" {
-    var empty = Io.Reader.fixed("");
+    var empty = CmpInput{};
     var buf: [128]u8 = undefined;
     var out = Io.Writer.fixed(&buf);
     const flags: [3]bool = @splat(false);

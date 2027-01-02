@@ -48,6 +48,7 @@ pub fn successText() []const u8 {
 
 pub fn errorText(err: anyerror) []const u8 {
     return switch (err) {
+        error.NativeOpenFailed => if (native_errors) std.mem.span(strerror(std.c._errno().*)) else "Open failed",
         error.FileNotFound => reason(.NOENT, "No such file or directory"),
         error.AccessDenied => reason(.ACCES, "Permission denied"),
         error.PermissionDenied => reason(.PERM, "Operation not permitted"),

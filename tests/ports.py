@@ -6,7 +6,8 @@ import subprocess
 import sys
 import tempfile
 
-COMMANDS = ("cal", "col", "comm", "freq", "pbd", "tr", "unicode", "uniq", "unutf")
+COMMANDS = ("ascii", "cal", "cmp", "col", "comm", "fmt", "freq", "getflags", "pbd", "read",
+            "split", "strings", "sum", "tr", "unicode", "uniq", "unutf", "xd")
 
 
 def exercise(prefix, runner, environment, cwd, windows, names=COMMANDS, reference=False):
@@ -20,8 +21,15 @@ def exercise(prefix, runner, environment, cwd, windows, names=COMMANDS, referenc
         if not reference:
             commands.append([str(prefix / "bin" / ("9" + ext)), name])
 
-        def check(args, stdin, stdout, status=0, stderr=b"", *, files=None, env=None, directory=None):
+        def check(args, stdin, stdout, status=0, stderr=b"", *, files=None, env=None, directory=None,
+                  expected_files=None):
             nonlocal count
+            variables = environment.copy()
+            for key, value in (env or {}).items():
+                if value is None:
+                    variables.pop(key, None)
+                else:
+                    variables[key] = value
             for command in commands:
                 with tempfile.TemporaryDirectory(dir=cwd) as tmp:
                     work = Path(tmp)
@@ -31,7 +39,7 @@ def exercise(prefix, runner, environment, cwd, windows, names=COMMANDS, referenc
                     for path, data in (files or {}).items():
                         (work / path).write_bytes(data)
                     proc = subprocess.run([*runner, *command, *args], cwd=work, input=stdin,
-                                          capture_output=True, timeout=30, env={**environment, **(env or {})})
+                                          capture_output=True, timeout=30, env=variables)
                     diagnostic = proc.stderr
                     if len(command) == 1:
                         # Wine converts the Unix executable name to a DOS path.
@@ -42,9 +50,30 @@ def exercise(prefix, runner, environment, cwd, windows, names=COMMANDS, referenc
                         if got != want:
                             raise AssertionError(f"{command} {args!r} {label}: got {repr(got)[:500]}, "
                                                  f"expected {repr(want)[:500]}")
+                    if expected_files is not None:
+                        actual = {p.relative_to(work).as_posix(): p.read_bytes()
+                                  for p in work.rglob("*") if p.is_file()}
+                        if actual.keys() != expected_files.keys():
+                            raise AssertionError(f"{command} {args!r} files: got {sorted(actual)}, "
+                                                 f"expected {sorted(expected_files)}")
+                        for path, data in expected_files.items():
+                            if actual[path] != data:
+                                raise AssertionError(f"{command} {args!r} {path}: got {repr(actual[path])[:500]}, "
+                                                     f"expected {repr(data)[:500]}")
                     count += 1
 
         module.exercise(check)
+        # OpenBSD exposes even closed descriptors as /dev/fd entries.
+        # Opening one must report EBADF instead of aborting inside openat.
+        if not windows and sys.platform.startswith("openbsd"):
+            diagnostics = {
+                "fmt": b"fmt: can't open /dev/fd/9: Bad file descriptor\n",
+                "split": b"split: can't open /dev/fd/9: Bad file descriptor\n",
+                "sum": b"sum: /dev/fd/9: Bad file descriptor\n",
+                "xd": b"xd: can't open /dev/fd/9\n",
+            }
+            if name in diagnostics:
+                check(["/dev/fd/9"], b"", b"", 1, diagnostics[name])
         if not windows and hasattr(module, "exercise_posix"):
             for command in commands:
                 module.exercise_posix(command)

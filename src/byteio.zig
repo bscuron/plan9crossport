@@ -17,6 +17,20 @@ pub fn nullDevice(path: Str) ?Str {
     return null;
 }
 
+/// Open a literal command input, preserving errno for perror and %r.
+/// On BSD a closed /dev/fd/N (or a symlink to it) returns EBADF, which
+/// the general open wrapper treats as a bug in its directory handle.
+pub fn openInput(io: Io, path: [:0]const u8) !Io.File {
+    if (@import("builtin").link_libc and !windows) {
+        const fd = std.c.openat(posix.AT.FDCWD, path.ptr, .{ .ACCMODE = .RDONLY });
+        if (fd < 0) return error.NativeOpenFailed;
+        return .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    }
+    // NT opens the working directory for an empty relative name.
+    if (path.len == 0) return error.FileNotFound;
+    return Io.Dir.cwd().openFile(io, nullDevice(path) orelse path, .{});
+}
+
 pub fn restorePipe(io: Io) void {
     if (comptime posix.Sigaction != void and @hasField(posix.SIG, "PIPE")) {
         if (io.vtable == Io.Threaded.global_single_threaded.io().vtable) {

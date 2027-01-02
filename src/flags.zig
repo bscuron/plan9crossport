@@ -4,6 +4,8 @@ const Str = []const u8;
 const Args = []const [:0]const u8;
 const Command = @import("command.zig").Command;
 const utf = @import("utf.zig");
+const format = @import("format.zig");
+const byteio = @import("byteio.zig");
 
 fn usage(out: *Io.Writer, path: Str, flags: Str, operands: Str) !void {
     const name = if (std.mem.cutScalarLast(u8, path, '/')) |parts| parts[1] else path;
@@ -44,11 +46,15 @@ pub fn quote(out: *Io.Writer, word: Str) !void {
     try out.writeByte('\'');
 }
 
-// Other rc callers use quote directly to preserve file name bytes.
-fn quoteArg(out: *Io.Writer, word: Str) !void {
-    const q = @import("quote.zig");
-    const fmt = q.Format{ .extra = q.needsrcquote };
-    try fmt.quotestrfmt(out, word);
+// The C parser ignores each fmtprint result. Even a failed write must
+// leave later option checks and the status=usage diagnostic active.
+fn emit(out: *Io.Writer, fmt: Str, args: []const format.Arg) void {
+    const rc = format.Registry{ .doquote = @import("quote.zig").needsrcquote };
+    rc.print(out, fmt, args) catch {};
+}
+
+fn quoteArg(out: *Io.Writer, i: usize, word: Str) void {
+    emit(out, "%s%q", &.{ .{ .str = if (i == 0) "" else " " }, .{ .str = word } });
 }
 
 fn nextSpec(s: Str) ?Str {
@@ -76,11 +82,12 @@ fn countArgs(flags: Str, key: u21) ?usize {
     return null;
 }
 
-fn parse(out: *Io.Writer, flags: Str, argv: Args) !bool {
+fn parse(out: *Io.Writer, flags: Str, argv: Args) bool {
     var specs: ?Str = flags;
     while (specs) |spec| : (specs = nextSpec(spec)) {
+        // Pass one rune so %s needn't scan the remaining specs for NUL.
         const first = if (utf.decode(spec)) |r| spec[0..r.width] else "";
-        try out.print("flag{f}=()\n", .{utf.fmtString(first)});
+        emit(out, "flag%s=()\n", &.{.{ .str = first }});
     }
     var args = argv;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
@@ -90,36 +97,31 @@ fn parse(out: *Io.Writer, flags: Str, argv: Args) !bool {
         while (utf.decode(rest)) |key| {
             rest = rest[key.width..];
             const count = countArgs(flags, key.value) orelse return false;
-            try out.writeAll("flag");
-            try utf.write(out, key.value);
             if (count == 0) {
-                try out.writeAll("=1\n");
+                emit(out, "flag%C=1\n", &.{.{ .uint = key.value }});
                 continue;
             }
-            try out.writeAll("=(");
+            emit(out, "flag%C=(", &.{.{ .uint = key.value }});
             for (0..count) |i| {
                 if (rest.len == 0) {
                     if (args.len == 0) return false;
                     rest = args[0];
                     args = args[1..];
                 }
-                if (i != 0) try out.writeByte(' ');
-                try quoteArg(out, rest);
+                quoteArg(out, i, rest);
                 rest = "";
             }
-            try out.writeAll(")\n");
+            emit(out, ")\n", &.{});
         }
     }
-    try out.writeAll("*=(");
-    for (args, 0..) |arg, i| {
-        if (i != 0) try out.writeByte(' ');
-        try quoteArg(out, arg);
-    }
-    try out.writeAll(")\nstatus=''\n");
+    emit(out, "*=(", &.{});
+    for (args, 0..) |arg, i| quoteArg(out, i, arg);
+    emit(out, ")\n", &.{});
+    emit(out, "status=''\n", &.{});
     return true;
 }
 
-pub fn run(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Map, cmd: Command, args: Args, out: *Io.Writer) !u8 {
+pub fn run(io: Io, env: *const std.process.Environ.Map, cmd: Command, args: Args) !u8 {
     const flags = env.get("flagfmt");
     if (cmd == .usage) {
         var buf: [512]u8 = undefined;
@@ -128,28 +130,21 @@ pub fn run(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Map
         try stderr.interface.flush();
         return 1;
     }
-    if (flags == null) {
-        std.debug.print("$flagfmt not set\n", .{});
-        try out.writeAll("exit 'missing flagfmt'");
+    byteio.restorePipe(io);
+    @import("streams.zig").restoreSigio(io);
+    const spec = flags orelse {
+        _ = byteio.write(io, .stderr(), "$flagfmt not set\n") catch {};
+        _ = byteio.write(io, .stdout(), "exit 'missing flagfmt'") catch {};
         return 0;
-    }
-    var code = Io.Writer.Allocating.init(alloc);
-    defer code.deinit();
-    if (try parse(&code.writer, flags.?, args)) {
-        try out.writeAll(code.written());
+    };
+    // Usage errors abandon the partial block. Earlier 512-byte blocks
+    // have already been written without splitting a UTF-8 sequence.
+    var buf: [512]u8 = undefined;
+    var script = format.fmtfdinit(io, .stdout(), &buf);
+    if (parse(&script.out, spec, args)) {
+        _ = format.fmtfdflush(&script) catch {};
     } else {
-        // usage() exits without flushing the last 512-byte Fmt buffer.
-        // Earlier full buffers have already reached stdout. A rune that
-        // straddles a boundary starts the next buffer.
-        var bytes = code.written();
-        while (bytes.len > 512) {
-            var n: usize = 512;
-            while (bytes[n] & 0xc0 == 0x80) n -= 1;
-            try out.writeAll(bytes[0..n]);
-            bytes = bytes[n..];
-        }
-        try out.flush();
-        std.debug.print("status=usage\n", .{});
+        _ = byteio.write(io, .stderr(), "status=usage\n") catch {};
     }
     return 0;
 }
@@ -160,6 +155,6 @@ test "rc options group switches and quote values" {
     try usage(&out, "bin/tool", "a,b,c x y", "file");
     try std.testing.expectEqualStrings("usage: tool [-ab] [-c x y] file\n", out.buffered());
     out.end = 0;
-    try std.testing.expect(try parse(&out, "a,c x y", &.{ "-acfoo", "a'b", "" }));
+    try std.testing.expect(parse(&out, "a,c x y", &.{ "-acfoo", "a'b", "" }));
     try std.testing.expectEqualStrings("flaga=()\nflagc=()\nflaga=1\nflagc=(foo 'a''b')\n*=('')\nstatus=''\n", out.buffered());
 }
