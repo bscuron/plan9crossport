@@ -93,30 +93,61 @@ pub fn readifile(io: Io, program: Str, argv: Args, out: *Io.Writer) !u8 {
 pub const Config = struct {
     remaining: Str,
     seen: std.EnumSet(Key) = .empty,
+    problem: ?Problem = null,
+
+    // The slices borrow the input, including trailing whitespace before
+    // comments, which runconfig retains in an illegal-line diagnostic.
+    pub const Problem = union(enum) {
+        line: Str,
+        duplicate: Key,
+        size: Str,
+        name: Str,
+
+        pub fn describe(problem: Problem, out: *Io.Writer, path: Str) !void {
+            switch (problem) {
+                .line => |s| try out.print("illegal line '{s}' in configuration file {s}", .{ s, path }),
+                .size => |s| try out.print("illegal size {s} in config file {s}", .{ s, path }),
+                .name => |s| try out.print("illegal index name {s} in config file {s}", .{ s, path }),
+                .duplicate => |key| switch (key) {
+                    .index => try out.print("duplicate indices in config file {s}", .{path}),
+                    .mem, .icmem, .bcmem => try out.print("duplicate {s} lines in config file {s}", .{ @tagName(key), path }),
+                    else => try out.print("duplicate {s} lines in configuration file {s}", .{ @tagName(key), path }),
+                },
+            }
+        }
+    };
+
+    fn fail(c: *Config, problem: Problem) error{BadConfig} {
+        c.problem = problem;
+        return error.BadConfig;
+    }
     const Key = enum { arenas, isect, bloom, index, mem, bcmem, icmem, queuewrites, httpaddr, webroot, addr };
     const Entry = struct { key: Key, arg: Str = "", size: u64 = 0 };
 
     pub fn next(c: *Config) !?Entry {
+        c.problem = null;
         while (std.mem.cutScalar(u8, c.remaining, '\n')) |parts| {
             c.remaining = parts[1];
             const line = std.mem.sliceTo(std.mem.sliceTo(parts[0], 0), '#');
             var words = std.mem.tokenizeAny(u8, line, " \t\r");
             const key = words.next() orelse continue;
             if (std.mem.eql(u8, key, "mgr")) continue;
-            var entry = Entry{ .key = std.meta.stringToEnum(Key, key) orelse return error.BadConfig };
-            if (entry.key != .queuewrites) entry.arg = words.next() orelse return error.BadConfig;
-            if (words.next() != null) return error.BadConfig;
-            if (c.seen.contains(entry.key)) return error.BadConfig;
+            const invalid = Problem{ .line = std.mem.trimStart(u8, line, " \t\r") };
+            var entry = Entry{ .key = std.meta.stringToEnum(Key, key) orelse return c.fail(invalid) };
+            if (entry.key != .queuewrites) entry.arg = words.next() orelse return c.fail(invalid);
+            if (words.next() != null) return c.fail(invalid);
             switch (entry.key) {
                 .isect, .arenas, .queuewrites => return entry,
-                .index => _ = try @import("ventiindex.zig").name(entry.arg),
+                .index => _ = @import("ventiindex.zig").name(entry.arg) catch return c.fail(.{ .name = entry.arg }),
                 .mem, .icmem, .bcmem => {
-                    entry.size = try va.units(entry.arg);
-                    // config.c tests the prior cache size for nonzero.
-                    if (entry.key != .mem and entry.size == 0) return entry;
+                    if (@import("strtol.zig").number(entry.arg, false).rest.len == entry.arg.len) return c.fail(.{ .size = entry.arg });
+                    entry.size = va.units(entry.arg) catch return c.fail(.{ .size = entry.arg });
                 },
                 else => {},
             }
+            if (c.seen.contains(entry.key)) return c.fail(.{ .duplicate = entry.key });
+            // config.c tests the prior cache size for nonzero.
+            if ((entry.key == .bcmem or entry.key == .icmem) and entry.size == 0) return entry;
             c.seen.insert(entry.key);
             return entry;
         }

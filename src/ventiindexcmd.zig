@@ -23,7 +23,7 @@ pub fn formatPartition(io: Io, a: Alloc, tz: ?Str, cmd: Command, program: Str, a
         .@"venti/fmtarenas" => va.fmtArenas(io, a, tz, program, argv),
         .@"venti/fmtisect" => fmtSection(io, a, tz, program, argv),
         .@"venti/fmtbloom" => fmtBloom(io, a, program, argv),
-        .@"venti/fmtindex" => fmtIndex(io, a, program, argv),
+        .@"venti/fmtindex" => fmtIndex(io, a, tz, program, argv),
         else => unreachable,
     };
     return result catch |err| switch (err) {
@@ -198,10 +198,10 @@ const Index = struct {
     fn configure(idx: *Index, path: Str) !void {
         const bytes = try @import("partconf.zig").ventiConfig(idx.io, idx.a, path);
         defer idx.a.free(bytes);
-        try idx.parseConfig(bytes, false);
+        var entries = Config{ .remaining = bytes };
+        try idx.parseConfig(&entries, false);
     }
-    fn parseConfig(idx: *Index, bytes: Str, live: bool) !void {
-        var entries = @import("partconf.zig").Config{ .remaining = bytes };
+    fn parseConfig(idx: *Index, entries: *Config, live: bool) !void {
         while (try entries.next()) |entry| switch (entry.key) {
             .bloom => idx.bloom = try idx.a.dupe(u8, entry.arg),
             .index => idx.name = try ix.name(entry.arg),
@@ -280,7 +280,7 @@ const Index = struct {
     }
 };
 
-fn fmtIndex(io: Io, a: Alloc, program: Str, argv: Args) !u8 {
+fn fmtIndex(io: Io, a: Alloc, tz: ?Str, program: Str, argv: Args) !u8 {
     var args = argv;
     var extend = false;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
@@ -297,7 +297,16 @@ fn fmtIndex(io: Io, a: Alloc, program: Str, argv: Args) !u8 {
     defer idx.deinit();
     const bytes = @import("partconf.zig").ventiConfig(io, a, args[0]) catch |err| return vp.report(io, program, "can't initialize config", args[0], err);
     defer a.free(bytes);
-    idx.parseConfig(bytes, false) catch |err| {
+    var entries = Config{ .remaining = bytes };
+    idx.parseConfig(&entries, false) catch |err| {
+        if (entries.problem) |problem| {
+            var message = Io.Writer.Allocating.init(a);
+            defer message.deinit();
+            try problem.describe(&message.writer, args[0]);
+            const action = try std.fmt.allocPrint(a, "can't initialize config {s}", .{args[0]});
+            defer a.free(action);
+            return va.logFailure(io, tz, 4, program, action, message.written());
+        }
         if (err == error.IncompleteConfig and idx.name[0] == 0) {
             std.debug.print("{s}: no index specified in {s}\n", .{ program, args[0] });
             return 1;
@@ -507,6 +516,7 @@ fn applyBatch(idx: *Index, names: []const Str, div: u64, lo: u32, hi: u32, recor
     }
 }
 
+const Config = @import("partconf.zig").Config;
 const Command = @import("command.zig").Command;
 
 fn inspectUsage(cmd: Command) u8 {
@@ -677,7 +687,8 @@ pub const Online = struct {
         var o = Online{ .idx = .{ .io = io, .a = a, .installed = true, .readonly = readonly } };
         errdefer o.deinit();
         for (volumes) |vol| for (vol.part.arenas) |*ar| try o.idx.attach(ar, true);
-        try o.idx.parseConfig(config, true);
+        var entries = Config{ .remaining = config };
+        try o.idx.parseConfig(&entries, true);
         try o.idx.assign();
         try o.idx.install(false);
         try o.openBuffers(!readonly);

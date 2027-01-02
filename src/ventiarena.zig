@@ -451,17 +451,23 @@ test "Venti command sizes use C base zero and consume the suffix" {
         try t.expectError(error.BadSize, units(bad));
 }
 
-pub fn invalidBlock(io: Io, tz: ?Str, program: Str, section: bool, size: u32) u8 {
-    // seterr(ECorrupt) logs a timestamped message before sysfatal repeats it.
+// seterr logs errors with their class and timestamp before sysfatal
+// repeats the message with the command and operation.
+pub fn logFailure(io: Io, tz: ?Str, class: u8, program: Str, action: Str, message: Str) u8 {
     var buf: [256]u8 = undefined;
     var stderr = Io.File.stderr().writerStreaming(io, &buf);
     const r = Reporter{ .io = io, .tz = tz, .err = &stderr.interface, .verbose = 0 };
     r.stamp() catch return 1;
-    const kind: Str = if (section) "bucket" else "block";
-    const label: Str = if (section) "new index" else "arena";
-    r.err.print("err 2: illegal non-power-of-2 {s} size {d}\n\n{s}: can't initialize {s}: illegal non-power-of-2 {s} size {d}\n\n", .{ kind, size, program, label, kind, size }) catch return 1;
+    r.err.print("err {d}: {s}\n{s}: {s}: {s}\n", .{ class, message, program, action, message }) catch return 1;
     r.err.flush() catch {};
     return 1;
+}
+
+pub fn invalidBlock(io: Io, tz: ?Str, program: Str, section: bool, size: u32) u8 {
+    var buf: [80]u8 = undefined;
+    const kind: Str = if (section) "bucket" else "block";
+    const message = std.fmt.bufPrint(&buf, "illegal non-power-of-2 {s} size {d}\n", .{ kind, size }) catch unreachable;
+    return logFailure(io, tz, 2, program, if (section) "can't initialize new index" else "can't initialize arena", message);
 }
 
 pub fn formatBlock(size: u64) !u32 {

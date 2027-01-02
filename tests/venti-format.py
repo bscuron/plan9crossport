@@ -16,7 +16,7 @@ def check(cmd, *args):
         r = sp.run([program, *prefix, *args], cwd=root, input=b"",
                    capture_output=True, timeout=10)
         name = prefix[0] if prefix else program
-        err = re.sub(rb"(?m)^\d{4}/\d{4} \d\d:\d\d:\d\d err 2: ", b"TIME err 2: ", r.stderr)
+        err = re.sub(rb"(?m)^\d{4}/\d{4} \d\d:\d\d:\d\d (err [24]: )", rb"TIME \1", r.stderr)
         return r.returncode, r.stdout, err.replace(os.fsencode(name) + b": ", b"cmd: ")
 
     expected = run(ref / cmd)
@@ -50,6 +50,12 @@ with tempfile.TemporaryDirectory() as tmp:
     check("fmtarenas", "-a1T", "sec", "disk")
     check("fmtindex", "-aa", "--", "noindex")
     check("fmtindex", "-a", "-a", "missing")
+    for line in (b"   unknown key # comment", b"queuewrites extra", b"mem bogus",
+                 b"icmem 12\nicmem 12", b"bcmem 0\nbcmem 4K\nbcmem 0", b"mem 0\nmem 0",
+                 b"index a\nindex b", b"addr a\naddr b", b"webroot one\nwebroot two",
+                 b"httpaddr a\nhttpaddr b", b"index " + b"x" * 65):
+        (root / "badconfig").write_bytes(line + b"\n")
+        check("fmtindex", "badconfig")
     check("fmtbloom", "small")
     for args in (["-N33"], ["-N2", "-N8"], ["-n1M", "-N8"], ["-N3", "-n4"],
                  ["-s1T"], ["-s08"], ["-Nbad"]):
