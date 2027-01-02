@@ -244,3 +244,6 @@ with tempfile.TemporaryDirectory() as tmp:
         check("lw(12)", text)
     for text in (".pc @\nhello", ".lt 12n\nhello", ".po 2n\n.tl |left|||"):
         check("lw(12)", text, after=".tl |@|%|@|\n.po 5n\n")
+
+    for spec in ("l l,_ =,l l", "l l,- _,l l", "l l,= _,r c", "l l,_ _", "l l,= =,l l"):
+        check(spec, "a\tb\nc\td\ne\tf", block=False)
