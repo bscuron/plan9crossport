@@ -23,6 +23,7 @@
 const std = @import("std");
 const d = @import("draw.zig");
 const mem = @import("memdraw.zig");
+const utf = @import("utf.zig");
 const metadata = @import("metadata.zig");
 const Image = mem.Image;
 const Io = std.Io;
@@ -505,7 +506,7 @@ const Editor = struct {
 const Font = @import("font.zig").Font;
 const Entry = struct {
     anchor: Point,
-    buf: [1023]u8 = undefined,
+    buf: [1024]u8 = undefined,
     n: usize = 0,
     tick: usize = 0,
     message: ?Str = null,
@@ -515,18 +516,18 @@ const Entry = struct {
     fn start(p: Point, key: u32, filename: Str) Entry {
         var e = Entry{ .anchor = p };
         const c = if (key == 127) 'q' else key;
-        if (c > 32 and c < 127) e.insert(@intCast(c));
         if ((c == 'w' or c == 'r') and filename.len != 0) {
-            e.insert(' ');
-            var it = (std.unicode.Utf8View.init(filename) catch return e).iterator();
-            while (it.nextCodepoint()) |r| e.insert(r);
-        }
+            // paint.c uses snprint, which stops at the first rune that
+            // will not fit and converts malformed filename bytes via %s.
+            e.n = @import("format.zig").snprint(&e.buf, "%C %s", &.{ .{ .uint = c }, .{ .str = filename } }) catch unreachable;
+            e.tick = e.n;
+        } else if (c > 32 and c < 127) e.insert(@intCast(c));
         return e;
     }
     fn insert(e: *Entry, r: u21) void {
         var bytes: [4]u8 = undefined;
-        const l = std.unicode.utf8Encode(r, &bytes) catch return;
-        if (e.n + l > e.buf.len) return;
+        const l = utf.runetochar(&bytes, r);
+        if (e.n + l >= e.buf.len) return;
         std.mem.copyBackwards(u8, e.buf[e.tick + l .. e.n + l], e.buf[e.tick..e.n]);
         @memcpy(e.buf[e.tick..][0..l], bytes[0..l]);
         e.tick += l;
@@ -614,12 +615,11 @@ const Entry = struct {
         if (e.message == null and p.x >= x) {
             e.down = false;
             x += try font.runeWidth(' ');
-            var it = std.unicode.Utf8View.initUnchecked(e.buf[0..e.n]).iterator();
             e.tick = 0;
-            while (it.nextCodepoint()) |c| {
-                x += try font.runeWidth(c);
+            while (utf.decode(e.buf[e.tick..e.n])) |rune| {
+                x += try font.runeWidth(rune.value);
                 if (x > p.x) break;
-                e.tick = it.i;
+                e.tick += rune.width;
             }
         }
         return .edit;
@@ -1226,4 +1226,42 @@ test "clearing or replacing a painted canvas restores a drawn undo patch" {
             try t.expectEqual(0, e.nundo);
         }
     }
+}
+
+test "Paint Cmd prefill preserves the complete rune prefix of the remembered name" {
+    const t = std.testing;
+    // snprint(buf, 1024, "%C %s", command, filename) in paint.c.
+    for ([_]struct { Str, Str }{
+        .{ "ok.λ", "w ok.λ" },
+        .{ "hi\x80.bin", "w hi�.bin" },
+        .{ "x\xe2\x82", "w x" },
+        .{ "file\xed\xa0\x80.txt", "w file\xed\xa0\x80.txt" },
+        .{ "o\xffa.png", "w o�a.png" },
+    }) |case| {
+        var e = Entry.start(d.ZP, 'w', case[0]);
+        try t.expectEqualStrings(case[1], e.buf[0..e.n]);
+        try t.expectEqual(e.n, e.tick);
+    }
+    // Plan 9 also accepts a surrogate rune. Clicking just past it
+    // and pressing backspace must remove all three bytes together.
+    var font = try Font.openAt(t.io, t.allocator, "src", "*default*");
+    defer font.deinit();
+    var edit = Entry.start(Pt(20, 50), 'r', "a\xed\xa0\x80b");
+    const screen = d.Rect(0, 0, 400, 300);
+    const bounds = try edit.bounds(&font, screen);
+    const x = bounds.min.x + 6 + try font.stringWidth("Cmd r a\xed\xa0\x80");
+    _ = try edit.mouse(&font, screen, Pt(x, bounds.min.y + 7), 1);
+    try t.expectEqual(6, edit.tick);
+    _ = edit.keypress(8);
+    try t.expectEqualStrings("r ab", edit.buf[0..edit.n]);
+
+    var name: [1023]u8 = @splat('a');
+    @memcpy(name[1019..], "漢x");
+    var e = Entry.start(d.ZP, 'r', &name);
+    try t.expectEqual(1021, e.n);
+    try t.expectEqualStrings(name[0..1019], e.buf[2..e.n]);
+    _ = e.keypress('λ');
+    _ = e.keypress('x');
+    try t.expectEqual(1023, e.n);
+    try t.expectEqualStrings("λ", e.buf[1021..e.n]);
 }
