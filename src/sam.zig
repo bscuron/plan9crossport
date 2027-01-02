@@ -293,18 +293,23 @@ const Editor = struct {
     fn status(e: *Editor) void {
         e.message("{c}-. {s}\n", .{ @as(u8, if (e.modified) '\'' else ' '), e.name });
     }
-    fn fileCommand(e: *Editor, cmd: u8, raw: Str, d: Range) !void {
+    fn fileCommand(e: *Editor, cmd: u8, raw: Str, supplied: bool, d: Range) !void {
         const io = e.io orelse return error.Command;
-        const arg = if (e.owner) |m| try m.fileLabel(raw) else raw;
+        // sam's getname distinguishes an omitted filename from blanks.
+        // Only B, b and D accept a list of names.
+        const name = std.mem.trimEnd(u8, raw, " \t");
+        if (std.mem.findAny(u8, name, " \t") != null) return error.Newline;
+        const arg = if (e.owner) |m| try m.fileLabel(name) else name;
         if (cmd == 'n' or cmd == 'f') {
-            if (cmd == 'f' and arg.len != 0) {
+            if (cmd == 'f' and supplied) {
                 try e.checkpoint(e.dot);
+                if (!std.mem.eql(u8, e.name, arg)) e.stamp = null;
                 e.name = arg;
             }
             e.status();
             return;
         }
-        const path = if (arg.len != 0) arg else e.name;
+        const path = if (supplied) arg else e.name;
         if (path.len == 0) return error.NoName;
         const full = if (e.owner) |m| try m.fullPath(path) else path;
         const cwd = Io.Dir.cwd();
@@ -943,7 +948,7 @@ const Editor = struct {
             '!', '|', '>', '<' => try (e.shell orelse return error.Command).run(e, cmd, p.s, d),
             'w', 'e', 'r', 'n', 'f' => {
                 if (depth > 0 and cmd != 'r') return error.Command;
-                try e.fileCommand(cmd, p.s, addr orelse if (cmd == 'w') span(0, e.text.len) else d);
+                try e.fileCommand(cmd, p.s, blank, addr orelse if (cmd == 'w') span(0, e.text.len) else d);
             },
             '{' => {
                 while (p.s.len != 0) {
@@ -2951,6 +2956,27 @@ test "sam quoted transfers preserve Unicode and grouped undo across both files" 
     try t.expectEqualStrings("αβ\nγ\n", first.text);
     try t.expectError(error.Overlap, menu.command("1m#1"));
     try t.expectError(error.FileSearch, menu.command("1t\"no-file\"$"));
+}
+
+test "sam single file commands distinguish omitted names, blanks and extra words" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var out = Io.Writer.Allocating.init(arena.allocator());
+    var e = Editor{ .io = t.io, .text = "α\n", .dot = span(0, 0), .name = "original", .a = arena.allocator(), .scratch = t.allocator, .out = &out.writer };
+    try e.command("f");
+    try t.expectEqualStrings("original", e.name);
+    for ([_]Str{ "e ", "w\t", "r  " }) |cmd| try t.expectError(error.NoName, e.command(cmd));
+    for ([_]Str{ "f a b", "r a b", "e a\tb", "w a b" }) |cmd| try t.expectError(error.Newline, e.command(cmd));
+    try t.expectEqual(0, e.history.items.len);
+    try e.command("f  \t");
+    try t.expectEqualStrings("", e.name);
+    try t.expect(e.dirty());
+    try e.command("u");
+    try t.expectEqualStrings("original", e.name);
+    try e.command("f \tnew\t  ");
+    try t.expectEqualStrings("new", e.name);
+    try t.expectEqualStrings("α\n", e.text);
 }
 
 test "sam rejects trailing text before changing the addressed range" {
