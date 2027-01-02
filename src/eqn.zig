@@ -978,6 +978,27 @@ const Parser = struct {
         try p.ctx.trace("curly: h={f} b={f} n={d} v={d} l={c}, r={c}", .{ debugNumber(b.height), debugNumber(b.base), count, shift, left, right });
         return b;
     }
+    fn script(p: *Parser, b: *Box, op: Str, level: u8, font: Str, integral: bool) anyerror!void {
+        const w = p.ctx.out;
+        _ = try p.take();
+        p.ps -= p.ctx.delta;
+        const sup = eq(op, "sup");
+        const right = try p.unit(try p.reserve(), level + 1, font, if (sup) 2 else 3);
+        const upper = if (!sup and eq(try p.peek(), "sup")) blk: {
+            _ = try p.take();
+            break :blk try p.unit(try p.reserve(), level + 1, font, 2);
+        } else null;
+        const small = p.endScript();
+        if (integral) {
+            if (!sup) try w.print(".ds {d} \\h'-0.4m'\\v'0.2m'\\*({d}\\v'-0.2m'\n", .{ right.id, right.id });
+            if (if (sup) right else upper) |hi| try w.print(".ds {d} \\v'-0.1m'\\h'0.05m'\\*({d}\\v'0.1m'\n", .{ hi.id, hi.id });
+        }
+        if (upper) |hi| {
+            try b.paired(right, hi, p, p.currentScale(), small);
+            p.release(hi);
+        } else try b.shift(right, sup, p, p.currentScale(), small);
+        p.release(right);
+    }
     fn unit(p: *Parser, id: usize, level: u8, font: Str, prec: u8) anyerror!Box {
         if (level >= 64) return error.ExpressionTooDeep;
         const word = try p.take();
@@ -1051,18 +1072,27 @@ const Parser = struct {
             defer p.ctx.quoted_font = saved;
             b = try p.unit(id, level + 1, code, 4);
         } else try text(p, &b, word, if (font.len == 0) p.ctx.global_font else font);
+        if (eq(word, "int")) {
+            // eqn.y gives an integral its own immediate scripts before
+            // reducing it to a box. Later accents use ordinary scripts.
+            const bound = try p.peek();
+            if (eq(bound, "sub") or eq(bound, "sup")) try p.script(&b, bound, level, font, true);
+            try p.ctx.trace("integral: S{d}; h={f} b={f}", .{ b.id, debugNumber(b.height), debugNumber(b.base) });
+        }
         while (p.tokens.len > 0) {
             const op = try p.peek();
             if (std.meta.stringToEnum(Box.Accent, op)) |mark| {
                 _ = try p.take();
                 try b.accent(mark, p.currentScale(), p);
-            } else if ((eq(op, "from") or eq(op, "to")) and prec < 1) {
+            } else if ((eq(op, "from") and prec <= 1) or (eq(op, "to") and prec < 1)) {
+                // FROM and TO associate to the right. A TO immediately
+                // following a lower limit pairs with its nearest FROM.
                 _ = try p.take();
                 p.ps -= p.ctx.delta;
                 const lower = if (eq(op, "from")) try p.unit(try p.reserve(), level + 1, font, 1) else null;
                 const more = lower != null and eq(try p.peek(), "to");
                 if (more) _ = try p.take();
-                const upper = if (lower == null or more) try p.unit(try p.reserve(), level + 1, font, 1) else null;
+                const upper = if (lower == null or more) try p.unit(try p.reserve(), level + 1, font, 0) else null;
                 const small = p.endScript();
                 b = try p.limits(b, lower, upper, p.currentScale(), small);
             } else if (eq(op, "over") and prec < 2) {
@@ -1073,27 +1103,9 @@ const Parser = struct {
                 p.used[tmp] = false;
                 p.release(right);
             } else if ((eq(op, "sub") and prec <= 3) or (eq(op, "sup") and prec < 3)) {
-                _ = try p.take();
-                p.ps -= p.ctx.delta;
-                const sup = eq(op, "sup");
-                const right = try p.unit(try p.reserve(), level + 1, font, if (sup) 2 else 3);
-                const upper = if (!sup and eq(try p.peek(), "sup")) blk: {
-                    _ = try p.take();
-                    break :blk try p.unit(try p.reserve(), level + 1, font, 2);
-                } else null;
-                const small = p.endScript();
-                if (eq(word, "int")) {
-                    if (!sup) try w.print(".ds {d} \\h'-0.4m'\\v'0.2m'\\*({d}\\v'-0.2m'\n", .{ right.id, right.id });
-                    if (if (sup) right else upper) |hi| try w.print(".ds {d} \\v'-0.1m'\\h'0.05m'\\*({d}\\v'0.1m'\n", .{ hi.id, hi.id });
-                }
-                if (upper) |hi| {
-                    try b.paired(right, hi, p, p.currentScale(), small);
-                    p.release(hi);
-                } else try b.shift(right, sup, p, p.currentScale(), small);
-                p.release(right);
+                try p.script(&b, op, level, font, false);
             } else break;
         }
-        if (eq(word, "int")) try p.ctx.trace("integral: S{d}; h={f} b={f}", .{ b.id, debugNumber(b.height), debugNumber(b.base) });
         return b;
     }
     fn sequence(p: *Parser, id: usize, level: u8, font: Str) anyerror!Box {

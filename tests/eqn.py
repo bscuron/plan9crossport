@@ -1,4 +1,4 @@
-"""Compare eqn font and size operands, warning context and recovery with plan9port."""
+"""Compare eqn layout, warning context and recovery with plan9port."""
 import os
 from pathlib import Path
 import subprocess
@@ -25,6 +25,16 @@ def check(data, *options):
 with tempfile.TemporaryDirectory() as tmp:
     check(b'.EQ\nsize "12pt" x sub i + down -25 y\n.EN\n', "-p2pt", "-s12pt")
     for flags in ((), ("-d",)):
+        # A lower limit pairs with the nearest following TO. Integral
+        # offsets apply before a surrounding movement or font reduction,
+        # and only when the scripts immediately follow the integral.
+        expressions = (b"x from y from z", b"x to y from z", b"x to y to z",
+                       b"x from y from z to a to b", b"sum from y from j to k",
+                       b"int hat sub i sup 2", b"int over y", b"int from y",
+                       b"int sub y over z", b"bold int sub y", b"up 2 int sub y",
+                       b"int sub x hat sup y", b"x sub int sup z", b"size 12 int sub x sup y")
+        check(b"".join(b".EQ\n" + expr + b"\n.EN\n" for expr in expressions), *flags)
+
         fonts = (b"it", b"ital", b"bo", b"book", b"ro", b"roman", b"IT", b"CWlong",
                  b"I", b"B", b"R")
         check(b"".join(b'.EQ\ngfont ' + face + b'\nx "word"\n.EN\n.EQ\ny\n.EN\n'
