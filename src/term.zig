@@ -1154,7 +1154,10 @@ const Editor = struct {
                 if (data.len == 0) return;
                 const newline = send and data[data.len - 1] != '\n' and data[data.len - 1] != 4;
                 if (!send) t.cut();
-                if (!e.cook and !session.cooked() and (send or (!t.hold and t.cursor == t.len()))) {
+                // Unix button2menu and wpaste use w->rawing from the
+                // last wkeyctl, initially false even for a raw child.
+                const raw = if (windows) !e.cook and !session.cooked() else t.raw_mode;
+                if (raw and (send or (!t.hold and t.cursor == t.len()))) {
                     if (send) {
                         t.cursor = t.len();
                         t.anchor = 0;
