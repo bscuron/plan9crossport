@@ -132,6 +132,7 @@ pub const Violation = struct {
     open: [3]usize = @splat(0),
     eof: enum { none, slash, lookahead } = .none,
     read_suffix: bool = false,
+    followup: ?Str = null,
 };
 
 const Parser = struct {
@@ -262,24 +263,69 @@ const Parser = struct {
         return error.InvalidPattern;
     }
 
+    fn badCall(p: *Parser) error{CallSyntax} {
+        p.violation.operation = "syntax error";
+        p.violation.remaining = p.rest.len;
+        // A lexer lookahead byte lets eprint consume the line suffix.
+        p.violation.read_suffix = p.token.kind == .name or p.token.kind == .number or
+            (p.token.kind == .symbol and oneOf(p.token.text, &.{ "+", "-", "=", "*", "/", "%", "^", "$" }));
+        p.violation.followup = if (p.violation.open[0] == 0) "bailing out" else "illegal statement";
+        return error.CallSyntax;
+    }
+
+    // split takes a bare array name. sub and gsub allow any assignable
+    // variable, including array elements and indirect fields.
+    fn destination(p: *Parser, array: bool) anyerror!*Node {
+        if (p.token.kind == .name) {
+            if (builtin(p.token.text) or p.is("getline") or std.mem.startsWith(u8, p.rest, "(")) return p.badCall();
+        } else if (array or !p.is("$")) return p.badCall();
+        const arg = if (array) blk: {
+            const name = p.token.text;
+            try p.advance();
+            break :blk try p.node(.{ .kind = .name, .text = name });
+        } else try p.primary();
+        if (!p.is(")") and !p.is(",")) return p.badCall();
+        return arg;
+    }
+
     fn list(p: *Parser, end: Str, function: Str) anyerror![]const *Node {
+        // These calls have dedicated grammar productions. Ordinary BLTIN
+        // calls accept a list and warn about excess arguments at runtime.
+        const pair = oneOf(function, &.{ "index", "match" });
+        const optional_third = oneOf(function, &.{ "substr", "sub", "gsub", "split" });
+        const required = pair or optional_third or eq(function, "sprintf");
         // awkgram.y compiles these patterns on reducing the entire call.
         const pattern_index: ?usize = if (oneOf(function, &.{ "sub", "gsub" })) 0 else if (eq(function, "match")) 1 else if (eq(function, "split")) 2 else null;
         var pattern: ?Str = null;
         var items: std.ArrayList(*Node) = .empty;
-        if (end.len != 0 and try p.take(end)) return items.items;
+        if (!required and end.len != 0 and try p.take(end)) return items.items;
         while (true) {
+            if (required and (p.is(")") or p.is(","))) return p.badCall();
             const is_pattern = pattern_index == items.items.len;
+            const index_literal = eq(function, "index") and items.items.len == 1 and p.is("/");
             const previous = p.pattern_depth;
-            if (is_pattern) p.pattern_depth = p.depth + 1;
-            const arg = try p.expr(1);
+            if (is_pattern or index_literal) p.pattern_depth = p.depth + 1;
+            const arg = if (eq(function, "split") and items.items.len == 1)
+                try p.destination(true)
+            else if (oneOf(function, &.{ "sub", "gsub" }) and items.items.len == 2)
+                try p.destination(false)
+            else
+                try p.expr(1);
             p.pattern_depth = previous;
+            if (index_literal and arg.kind == .regex and p.is(")")) {
+                p.violation.operation = "index() doesn't permit regular expressions";
+                p.violation.remaining = p.rest.len;
+                return error.CallSyntax;
+            }
             if (is_pattern and (arg.kind == .regex or (arg.kind == .string and !eq(function, "split"))))
                 pattern = arg.text;
             try items.append(p.a, arg);
+            if (p.is(",") and ((pair and items.items.len == 2) or (optional_third and items.items.len == 3)))
+                return p.badCall();
             if (!try p.take(",")) break;
             try p.breaks();
         }
+        if ((pair or optional_third) and items.items.len < 2 and p.is(")")) return p.badCall();
         if (pattern) |text| try p.validateRegex(text);
         if (end.len != 0) try p.need(end);
         return items.items;

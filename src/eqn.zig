@@ -725,7 +725,10 @@ const Parser = struct {
             if (!eq(try p.take(), "{")) return error.MissingBrace;
             var cells: std.ArrayList(Box) = .empty;
             while (true) {
-                if (eq(try p.peek(), "}") or eq(try p.peek(), "above")) return error.ExpectedExpression;
+                if (eq(try p.peek(), "}") or eq(try p.peek(), "above")) {
+                    if (p.tokens[0].word.cursor) |at| try p.ctx.syntaxWarning(at);
+                    return error.ExpectedExpression;
+                }
                 try cells.append(p.ctx.a, try p.sequence(try p.reserve(), level + 1, font));
                 const sep = try p.take();
                 if (eq(sep, "}")) break;
@@ -994,12 +997,24 @@ const Parser = struct {
         } else try b.shift(right, sup, p, p.currentScale(), small);
         p.release(right);
     }
+    // A postfix operator or a separator can end a box but cannot
+    // start the next one. Quoted words retain their leading quote.
+    fn needsBox(word: Str) bool {
+        return eq(word, "}") or eq(word, "above") or eq(word, "right") or
+            eq(word, "over") or eq(word, "sub") or eq(word, "sup") or
+            eq(word, "from") or eq(word, "to") or std.meta.stringToEnum(Box.Accent, word) != null;
+    }
+
     fn unit(p: *Parser, id: usize, level: u8, font: Str, prec: u8) anyerror!Box {
         if (level >= 64) return error.ExpressionTooDeep;
         const word = try p.take();
         const scale = p.currentScale();
         var b = Box{ .id = id, .height = scale };
         const w = p.ctx.out;
+        if (needsBox(word) and p.cursor != null) {
+            try p.ctx.syntaxWarning(p.cursor.?);
+            return error.ExpectedExpression;
+        }
         if (eq(word, "matrix") or isColumn(word)) {
             p.ctx.used[id] = false;
             if (eq(word, "matrix")) b = try p.matrix(level, font, scale) else {
@@ -1364,6 +1379,13 @@ const Context = struct {
         return 0;
     }
 
+    fn syntaxWarning(ctx: *Context, at: *const Cursor) !void {
+        ctx.history = at.history;
+        ctx.recovery = .{ .source = at.source, .message = "syntax error" };
+        // eprint injects .EN for the parser to consume after recovery.
+        try ctx.trace("lex token = |.EN|", .{});
+    }
+
     // A size warning calls eprint while the argument is current. It
     // consumes the physical line and pushes a safety .EN, so later
     // directives on that line must never reach the lexer.
@@ -1445,7 +1467,16 @@ const Context = struct {
             }
             if (has("{}~^", first)) {
                 ctx.size_arg = false;
-                try tokens.append(ctx.a, .{ .word = .{ .text = s[0..1] } });
+                var cursor: ?*Cursor = null;
+                if (first == '}' and source.closing != null) {
+                    // Braces are single-character tokens without getstr's
+                    // extra byte of lookahead.
+                    ctx.history.consume(&pending, s[1..]);
+                    const at = try ctx.a.create(Cursor);
+                    at.* = .{ .history = ctx.history, .source = source.expansion("", s[1..]) };
+                    cursor = at;
+                }
+                try tokens.append(ctx.a, .{ .word = .{ .text = s[0..1], .cursor = cursor } });
                 s = s[1..];
                 continue;
             }
@@ -1648,10 +1679,10 @@ const Context = struct {
                 try ctx.lexTrace(tokens, ".\tfound {s}|=\"{s}\"|", .{ token, token });
                 try tokens.append(ctx.a, .{ .word = .{ .text = try std.mem.concat(ctx.a, u8, &.{ "\"", ctx.device }) } });
             } else {
-                // Both errors are detected after lexing. Ordinary short
-                // words need no additional history or source storage.
+                // Conversion and syntax errors are detected after lexing.
+                // Keep history only for tokens that can trigger one.
                 var cursor: ?*Cursor = null;
-                if (ctx.font_arg or eq(token, "bold") or eq(token, "roman") or eq(token, "italic") or token.len >= conversion_check) {
+                if ((source.closing != null and Parser.needsBox(token)) or ctx.font_arg or eq(token, "bold") or eq(token, "roman") or eq(token, "italic") or token.len >= conversion_check) {
                     ctx.history.consume(&pending, s);
                     const at = try ctx.a.create(Cursor);
                     at.* = try Cursor.capture(ctx.history, source, s);
@@ -1711,7 +1742,9 @@ const Context = struct {
             if (mode == .display) try ctx.display();
             return null;
         };
-        if (parser.tokens.len > 0) return error.UnbalancedBraces;
+        // At the outer level yacc reduces a complete equation before
+        // diagnosing its unmatched closing brace, RIGHT or ABOVE.
+        const extra = if (parser.tokens.len != 0) parser.tokens[0].word.cursor orelse return error.UnbalancedBraces else null;
         try ctx.trace("answer <- S{d}, h={f},b={f}", .{ b.id, debugNumber(b.height), debugNumber(b.base) });
         const up = b.height - b.base - 1.2;
         const down = b.base - 0.2;
@@ -1726,6 +1759,7 @@ const Context = struct {
         if (ctx.absolute) try w.print(".ds {d} {s}\\*({d}\\s\\n(99\n", .{ b.id, try parser.dps(1, 1), b.id });
         ctx.space = null;
         ctx.result = b;
+        if (extra) |at| try ctx.syntaxWarning(at);
         if (mode == .display) {
             ctx.registers[b.id] = b;
             try ctx.display();

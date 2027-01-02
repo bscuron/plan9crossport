@@ -69,3 +69,12 @@ with tempfile.TemporaryDirectory() as tmp:
             check(b"start $" + kind + b" bad y$ end\nnext\n", "-d$$", *flags)
             (Path(tmp) / "inc").write_bytes(kind + b" bad y\nmore\n")
             check(b".EQ\ninclude inc\nx\n.EN\nnext\n", *flags)
+
+        # yacc reduces a complete equation before reporting an unmatched
+        # separator. An operator missing a left operand instead reuses
+        # the previous result. Brace tokens have no byte of lookahead.
+        for expr in (b"x } tail", b"x above y", b"x right )", b"x sup i }",
+                     b"x sub }", b"x sub over", b"x sup sup z", b"x from to z",
+                     b"over x", b"sqrt hat y", b"x sub { }", b"pile { above y }",
+                     b"pile { x above }", b"x\nsub\nover z"):
+            check(b".EQ\ny\n.EN\n.EQ\n" + expr + b"\n.EN\nnext\n.EQ\nz\n.EN\n", *flags)

@@ -89,6 +89,17 @@ with tempfile.TemporaryDirectory() as tmp:
                  "CENTER,linesize(3),junk;\nl", "Box;\nl", "centre;\nl",
                  "boxx;\nl", "l'", "box;\nl? r"):
         check(b"prefix\n" + table(spec, b"x\ty"))
+    # findcol stops at punctuation outside parentheses, while readspec
+    # consumes up to two font bytes and stops after the first digit.
+    for spec in ("lf(A,) l", "lf(,) l", "lf(1) l", "lf(J2) l", "lf(12) l",
+                 "lf(1a) l", "lf(B|) l", "lf|l", "lf l", "lfB,l", "lfB.r",
+                 "lfR", "lw(1,2) l", "lw(1.2,3) l", "lw(1234567890) l",
+                 "lw(12345678901) l", "lw12345678901 l"):
+        check(table(spec, b"aaa\tbbb"))
+    for size in (199, 200, 201):
+        check(table("box;\nl" + " " * (size - 2) + "l"))
+    check(b".TS\nl\n.TE\n")
+    check(b".TS\nl.\nabc\n.T&\nl\n.TE\n")
     check(table("tab (;);\nl r", b"foo;bar"))
     check(table("TAB (:), LINESIZE (3); l r", b"foo:bar"))
     check(table("l r, l r", b"foo\tbar\n.T&\n? l.\nmore\ttext"))

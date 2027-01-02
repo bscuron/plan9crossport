@@ -170,6 +170,7 @@ with TemporaryDirectory() as path:
     (tmp / "badre").write_bytes(b'BEGIN{\n print /a|/\n}')
     (tmp / "newline").write_bytes(b'BEGIN{print /abcdefghijk\n}')
     (tmp / "eof").write_bytes(b'/[')
+    (tmp / "badcall").write_bytes(b'function f(x){\n return substr(x)\n}\n')
     (tmp / "badjump").write_bytes(b'function f(){\n nextfile\n}\nBEGIN{ print "before" }')
     for options in [
         ('function f(){next} BEGIN{print 1}',),
@@ -223,6 +224,19 @@ with TemporaryDirectory() as path:
         ('{i=1;print gsub(/E/,"x",$(i++)),i,$0}',),
         ('BEGIN{x=1;x/=0}',), ('BEGIN{x=1;x%=0}',),
         ('BEGIN{print 1%0.1,9.9%3.3;x=1;x%=0.1;print x}',),
+        # Fixed-arity calls are grammar productions. Invalid invocations
+        # must fail before any BEGIN actions, even inside unused functions.
+        ('BEGIN{print "before";if(0)print index("abc", /b/)}',),
+        ('function f(x){return index(x,/[/)} BEGIN{print 7}',),
+        ('{print index("a",(/a/)),index("a",/a/==0)}',),
+        ('BEGIN{print index("a","a",3)}',), ('BEGIN{print match("a",/a/,a)}',),
+        ('BEGIN{print substr("abc")}',), ('BEGIN{print substr(a,1,2,3)}',),
+        ('BEGIN{print sprintf()}',), ('BEGIN{print split("x")}',),
+        ('BEGIN{print split("x",x[1])}',), ('BEGIN{print split("x","a")}',),
+        ('BEGIN{print sub(/x/,"y","x")}',), ('BEGIN{gsub(/x/,"y",3)}',),
+        ('BEGIN{sub(/x/,"y",foo+1)}',), ('BEGIN{print sub(/x/)}',),
+        ('BEGIN{print match(,x)}',), ('BEGIN{print substr(a,)}',),
+        ('substr(1){print 2}',), ('-f','badcall'), ('-f','-', '-f','badcall'),
         # EOF supplies a slash. A bare newline inside a regexp is a
         # syntax error, with its own line and function context.
         ("/",), ("/BEGIN",), ("$1 ~ /BEGIN",), ("/absent",), ("/[",),

@@ -271,13 +271,34 @@ const Table = struct {
             row.cells[n] = .{ .fmt = .{}, .text = "" };
         }
     }
-    fn format(t: *Table, s: Str) !void {
+    // findcol looks ahead only to the first top-level separator. The
+    // first line may come after a separate global option line, bypassing
+    // getcomm's smaller input buffer.
+    fn findColumns(t: *Table, text: Str) !usize {
+        var count: usize = 0;
+        var paren = false;
+        for (text, 0..) |c, i| {
+            // Count letters even inside a modifier, as findcol does
+            // when allocating the three banks of column registers.
+            if (any("lrcnas-_=", std.ascii.toLower(c))) count += 1;
+            if (c == ')') paren = false;
+            if (paren) continue;
+            if (c == '.' or c == ',') break;
+            if (c == '(') paren = true else if (i >= 200) return t.fail("too long spec line");
+        }
+        return count;
+    }
+
+    // Return the position of the separator after consuming modifiers.
+    // Widths and font names can themselves contain commas and periods.
+    fn format(t: *Table, s: Str) !usize {
         var cols: std.ArrayList(Format) = .empty;
         var bar: u8 = 0;
         var i: usize = 0;
         while (i < s.len) : (i += 1) {
             const c = std.ascii.toLower(s[i]);
             if (any("lrcnas^_-=", c)) {
+                if (cols.items.len >= t.stride) return t.fail("too many columns in table");
                 if (c == 's') {
                     if (cols.items.len == 0) return t.fail("first column can not be S-type");
                     const prev = &cols.items[cols.items.len - 1];
@@ -295,7 +316,7 @@ const Table = struct {
                 bar +|= 1;
                 continue;
             }
-            if (c == '.') return t.fail("dot not last character on format line");
+            if (c == '.' or c == ',') break;
             if (c == ' ' or c == t.tab) continue;
             if (!any("tdbiefzupvw0123456789", c)) {
                 if (cols.items.len == 0) return t.fail(try std.fmt.allocPrint(t.a, "bad table specification character {c}", .{s[i]}));
@@ -324,28 +345,34 @@ const Table = struct {
             if (c == 'w') {
                 const start = i + 1;
                 if (start < s.len and s[start] == '(') {
-                    const end = std.mem.findScalar(u8, s[start..], ')') orelse return error.BadFormat;
+                    const end = std.mem.findScalar(u8, s[start..], ')') orelse return t.fail("column width too long");
                     f.minimum = s[start + 1 .. start + end];
                     i = start + end;
                 } else {
                     while (i + 1 < s.len and std.ascii.isDigit(s[i + 1])) i += 1;
                     f.minimum = s[start .. i + 1];
                 }
+                if (f.minimum.len > 10) return t.fail("column width too long");
                 continue;
             }
             if (c == 'b' or c == 'i') f.font = if (c == 'b') "3" else "2";
-            if (c == 'f' and i + 1 < s.len) {
-                i += 1;
-                if (s[i] == '(') {
-                    const end = std.mem.findScalar(u8, s[i..], ')') orelse return t.fail("Nonterminated font name");
-                    if (end > 3) return t.fail("Nonterminated font name");
-                    f.font = s[i + 1 .. i + end];
-                    i += end;
-                } else {
-                    const start = i;
-                    if (!std.ascii.isDigit(s[i]) and i + 1 < s.len and !any(" \t|", s[i + 1])) i += 1;
-                    f.font = s[start .. i + 1];
+            if (c == 'f') {
+                const paren = i + 1 < s.len and s[i + 1] == '(';
+                if (paren) i += 1;
+                const start = i + 1;
+                while (i + 1 < s.len and i + 1 - start < 2) {
+                    const ch = s[i + 1];
+                    if (ch == '|' or (paren and ch == ')')) break;
+                    if (!paren and (ch == ' ' or ch == t.tab)) break;
+                    i += 1;
+                    if (std.ascii.isDigit(ch)) break;
                 }
+                f.font = s[start .. i + 1];
+                if (paren) {
+                    if (i + 1 >= s.len or s[i + 1] != ')') return t.fail("Nonterminated font name");
+                    i += 1;
+                }
+                continue;
             }
             if (std.ascii.isDigit(c)) {
                 const begin = i;
@@ -355,7 +382,7 @@ const Table = struct {
         }
         if (cols.items.len == 0) {
             if (t.spec_count == 0) return t.fail("no specification");
-            return;
+            return i;
         }
         t.spec_count += 1;
         if (t.spec_count >= 44) return t.fail("too many lines in specification");
@@ -367,15 +394,8 @@ const Table = struct {
             try cols.append(t.a, .{ .bar = bar });
         }
         if (t.cols.len == 0) {
-            // findcol reserves registers before parsing modifiers, including
-            // a minus sign in a relative point size as a column.
-            var count: usize = 0;
-            for (s) |c| if (any("lrcnas-_=", std.ascii.toLower(c))) {
-                count += 1;
-            };
-            const q = @max(count, fields) + 1;
-            t.stride = q;
-            if (q * 3 > regs.len) return error.TooManyColumns;
+            const q = t.stride;
+            if (q * 3 > regs.len) return t.fail("Too many columns for registers");
             t.cols = try t.a.alloc(Column, cols.items.len);
             for (t.cols, 0..) |*col, j| col.* = .{ .left = regs[j], .mid = regs[q + j], .right = regs[2 * q + j] };
         }
@@ -392,6 +412,7 @@ const Table = struct {
             col.bar = @max(col.bar, f.bar);
         }
         try t.formats.append(t.a, try cols.toOwnedSlice(t.a));
+        return i;
     }
     fn finishSpec(t: *Table) !void {
         // readspec resolves default spacing at each dot. A later .T&
@@ -1575,11 +1596,11 @@ fn format(a: Allocator, input: Str, file: Str, out: *Io.Writer, config: Config) 
                 if (line == start + 1 and raw.len >= 200) return error.InputBufferTooSmall;
                 if (!specs and raw.len >= 2000 -| t.stored_bytes) return error.InputBufferTooSmall;
             }
-            if (starts(text, ".TE")) {
+            if (!specs and starts(text, ".TE")) {
                 if (terminal) try t.terminal() else try t.emit(file, start, line, text);
                 break;
             }
-            if (starts(text, ".T&") or starts(text, ".TC")) {
+            if (!specs and (starts(text, ".T&") or starts(text, ".TC"))) {
                 if (!terminal) {
                     t.stored_bytes += text.len + 1;
                     try t.rows.append(t.a, .{ .raw = text, .form = t.currentForm(row) });
@@ -1593,14 +1614,19 @@ fn format(a: Allocator, input: Str, file: Str, out: *Io.Writer, config: Config) 
                 if (line == start + 1 and any(text, ';')) text = try t.options(text);
                 // getcomm pushes the specification back, including its newline.
                 if (config.diagnostic) |d| d.line = line;
-                text = std.mem.trim(u8, text, " \t");
-                if (text.len == 0) continue;
-                if (text[text.len - 1] == '.') {
-                    specs = false;
-                    text = text[0 .. text.len - 1];
+                if (t.spec_count == 0) t.stride = 1 + try t.findColumns(std.mem.trimStart(u8, text, " "));
+                if (std.mem.trim(u8, text, " \t").len == 0) continue;
+                while (text.len != 0) {
+                    const end = try t.format(text);
+                    if (end == text.len) break;
+                    if (text[end] == '.') {
+                        if (std.mem.trim(u8, text[end + 1 ..], " \t").len != 0)
+                            return t.fail("dot not last character on format line");
+                        specs = false;
+                        break;
+                    }
+                    text = text[end + 1 ..];
                 }
-                var forms = std.mem.splitScalar(u8, text, ',');
-                while (forms.next()) |f| try t.format(f);
                 if (!specs) try t.finishSpec();
                 if (!specs and first_spec and !terminal) {
                     first_spec = false;
