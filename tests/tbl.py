@@ -127,3 +127,16 @@ with tempfile.TemporaryDirectory() as tmp:
                           (b"x" * 1699 + b"\n", 300), (b"x" * 1700 + b"\n", 2000)):
         for size in (space - 1, space):
             check(table("l", prefix + b"x" * size))
+
+    # readspec takes the maximum gap over all requests for a column.
+    # Defaults are committed at each dot, so .T& may widen a gap only.
+    for options in ("", "box; ", "expand; "):
+        for spec in ("l8b3 r", "l8 r,l2 r", "l0 r,l r", "l r,l1 r",
+                     "l r,l", "l,l r", "l r,r|", "l r|,l"):
+            check(table(options + spec, b"a\tb\nx\ty"))
+        for spec, changed in (("l r", "r"), ("l", "l r"), ("l r", "l n r"),
+                              ("l r", "l1 r"), ("l4 c", "l1 r"), ("l0 c", "l1 r")):
+            check(table(options + spec, b"a\tb\n.T&\n" + changed.encode() + b".\nx\ty\tz"))
+    check(table("l", b"x\n.T&\nl r n.\nx\ty\tz"))
+    check(table("lp-1v-1", b"x\n.T&\nl c l r.\nx\ty\tz\tend"))
+    check(table("l4 c", b"a\tb\n.TC\nl1 r.\nx\ty"))

@@ -169,7 +169,7 @@ const Row = struct {
         return start;
     }
 };
-const Column = struct { minimum: Str = "", even: bool = false, left: Str, mid: Str, right: Str, used: bool = false, left_used: bool = false, right_used: bool = false, doubled: bool = false, bar: u8 = 0, gap: usize };
+const Column = struct { minimum: Str = "", even: bool = false, left: Str, mid: Str, right: Str, used: bool = false, left_used: bool = false, right_used: bool = false, doubled: bool = false, bar: u8 = 0, gap: usize = 0, gap_set: bool = false };
 const Diagnostic = struct {
     file: Str,
     line: usize = 0,
@@ -195,6 +195,7 @@ const Table = struct {
     doublebox: bool = false,
     right_rule: bool = false,
     stride: usize = 0,
+    original_columns: usize = 0,
     box: bool = false,
     all: bool = false,
     center: bool = false,
@@ -252,19 +253,13 @@ const Table = struct {
         }
         return t.fail("Illegal option");
     }
-    // A trailing rule may first appear in a later format. Add its
-    // zero-width column to earlier formats and already parsed rows.
-    fn addRightRule(t: *Table) !void {
+    // findcol reserves spare registers for later format lines, including
+    // a final rule. Widen earlier formats and already parsed data rows.
+    fn addColumn(t: *Table) !void {
         const n = t.cols.len;
-        if (n >= t.stride) return error.TooManyColumns;
-        if (t.rows.items.len == 0) {
-            t.cols[n - 1].gap = 3;
-            for (t.formats.items) |f| if (f[n - 1].gap) |gap| {
-                t.cols[n - 1].gap = gap;
-            };
-        }
+        if (n >= t.stride) return t.fail("too many columns in table");
         t.cols = try t.a.realloc(t.cols, n + 1);
-        t.cols[n] = .{ .left = regs[n], .mid = regs[t.stride + n], .right = regs[2 * t.stride + n], .gap = 2 };
+        t.cols[n] = .{ .left = regs[n], .mid = regs[t.stride + n], .right = regs[2 * t.stride + n] };
         for (t.formats.items) |*f| {
             f.* = try t.a.realloc(f.*, n + 1);
             f.*[n] = .{};
@@ -354,7 +349,7 @@ const Table = struct {
             if (std.ascii.isDigit(c)) {
                 const begin = i;
                 while (i + 1 < s.len and std.ascii.isDigit(s[i + 1])) i += 1;
-                f.gap = try std.fmt.parseInt(u16, s[begin .. i + 1], 10);
+                f.gap = @max(f.gap orelse 0, try std.fmt.parseInt(u16, s[begin .. i + 1], 10));
             }
         }
         if (cols.items.len == 0) {
@@ -366,11 +361,10 @@ const Table = struct {
         // A final vertical rule has its own zero-width column. findcol
         // already reserves the extra register in each bank for it.
         const fields = cols.items.len;
-        if (!t.right_rule and bar > 0) {
-            if (t.cols.len != 0) try t.addRightRule();
-            t.right_rule = true;
+        if (bar > 0) {
+            if (fields >= t.cols.len) t.right_rule = true;
+            try cols.append(t.a, .{ .bar = bar });
         }
-        if (t.right_rule) try cols.append(t.a, .{ .bar = bar });
         if (t.cols.len == 0) {
             // findcol reserves registers before parsing modifiers, including
             // a minus sign in a relative point size as a column.
@@ -382,16 +376,34 @@ const Table = struct {
             t.stride = q;
             if (q * 3 > regs.len) return error.TooManyColumns;
             t.cols = try t.a.alloc(Column, cols.items.len);
-            for (t.cols, 0..) |*col, j| col.* = .{ .left = regs[j], .mid = regs[q + j], .right = regs[2 * q + j], .gap = if (j + 1 == t.cols.len) 2 else 3 };
+            for (t.cols, 0..) |*col, j| col.* = .{ .left = regs[j], .mid = regs[q + j], .right = regs[2 * q + j] };
         }
-        if (cols.items.len != t.cols.len) return error.BadFormat;
+        while (cols.items.len > t.cols.len) try t.addColumn();
+        // readspec initializes unspecified trailing columns as left aligned.
+        while (cols.items.len < t.cols.len) try cols.append(t.a, .{});
         for (t.cols, cols.items) |*col, f| {
             if (f.minimum.len != 0) col.minimum = f.minimum;
             col.even = col.even or f.even;
-            if (f.gap) |gap| col.gap = gap;
+            if (f.gap) |gap| {
+                col.gap = @max(col.gap, gap);
+                col.gap_set = true;
+            }
             col.bar = @max(col.bar, f.bar);
         }
         try t.formats.append(t.a, try cols.toOwnedSlice(t.a));
+    }
+    fn finishSpec(t: *Table) !void {
+        // readspec resolves default spacing at each dot. A later .T&
+        // can increase that spacing but cannot shrink it.
+        for (t.cols, 0..) |*col, i| {
+            if (!col.gap_set) col.gap = if (i + 1 == t.cols.len) 2 else 3;
+            col.gap_set = true;
+        }
+        if (t.original_columns == 0) t.original_columns = t.cols.len;
+        if (t.cols.len > t.original_columns + 2) {
+            if (t.diagnostic) |d| d.line += 1;
+            return t.fail("tried to widen table in T&, not allowed");
+        }
     }
     fn currentForm(t: *Table, index: usize) []const Format {
         if (t.formats.items.len == 0) return &.{};
@@ -1533,6 +1545,7 @@ fn format(a: Allocator, input: Str, file: Str, out: *Io.Writer, config: Config) 
                 }
                 var forms = std.mem.splitScalar(u8, text, ',');
                 while (forms.next()) |f| try t.format(f);
+                if (!specs) try t.finishSpec();
                 if (!specs and first_spec and !terminal) {
                     first_spec = false;
                     try out.writeAll(".rm");
