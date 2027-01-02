@@ -276,11 +276,7 @@ fn paint(dst: Image, rect: Rect, color: u32) void {
     var r = rect;
     if (!draw.rectclip(&r, dst.r) or !draw.rectclip(&r, dst.clipr)) return;
     const pixel = @import("memdraw.zig").encode(dst.chan, color);
-    var y = r.min.y;
-    while (y < r.max.y) : (y += 1) {
-        var x = r.min.x;
-        while (x < r.max.x) : (x += 1) dst.put(draw.Pt(x, y), pixel);
-    }
+    dst.fillRows(r, pixel);
 }
 
 test "frame wraps runes, snaps tabs, clips to full rows and maps selection" {

@@ -3999,11 +3999,7 @@ const View = struct {
     fn fill(v: *View, rect: draw.Rectangle, color: u32) void {
         var r = rect;
         if (!draw.rectclip(&r, v.target.r)) return;
-        var y = r.min.y;
-        while (y < r.max.y) : (y += 1) {
-            var x = r.min.x;
-            while (x < r.max.x) : (x += 1) v.target.put(draw.Pt(x, y), color);
-        }
+        v.target.fillRows(r, color);
     }
     fn headerTag(v: *View, index: usize, w: ?*Window, f: *Frame, hit: ?draw.Point) !void {
         const tagstate = &v.host.headers[index];

@@ -99,6 +99,21 @@ pub const Image = struct {
     pub fn rgba(im: Image, p: P) u32 {
         return decode(im.chan, im.pixel(p));
     }
+    /// `r` must already lie inside im.r; `v` is an encoded pixel.
+    pub fn fillRows(im: Image, r: R, v: u32) void {
+        if (r.max.x <= r.min.x or r.max.y <= r.min.y) return;
+        var y = r.min.y;
+        while (y < r.max.y) : (y += 1) {
+            if (im.depth == 32) {
+                const start = im.bit(draw.Pt(r.min.x, y)) / 8;
+                const row = std.mem.bytesAsSlice(u32, im.data[start..][0 .. @as(usize, @intCast(r.max.x - r.min.x)) * 4]);
+                @memset(row, std.mem.nativeToLittle(u32, v));
+            } else {
+                var x = r.min.x;
+                while (x < r.max.x) : (x += 1) im.put(draw.Pt(x, y), v);
+            }
+        }
+    }
     pub fn fill(im: Image, color: u32) void {
         var value = encode(im.chan, color);
         // memfillcolor repeats the pixel across full words, including
@@ -107,11 +122,7 @@ pub const Image = struct {
         while (bits < 8) : (bits *= 2) value |= value << @intCast(bits);
         if (bits != 24) @memset(im.padding, @truncate(value));
         if (bits == 8) return @memset(im.data, @truncate(value));
-        var y = im.r.min.y;
-        while (y < im.r.max.y) : (y += 1) {
-            var x = im.r.min.x;
-            while (x < im.r.max.x) : (x += 1) im.put(draw.Pt(x, y), value);
-        }
+        im.fillRows(im.r, value);
     }
 };
 
