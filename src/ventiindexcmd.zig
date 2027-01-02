@@ -1,4 +1,5 @@
 const std = @import("std");
+const fprint = @import("format.zig").fprint;
 const vp = @import("ventipart.zig");
 const Io = std.Io;
 const Alloc = std.mem.Allocator;
@@ -41,10 +42,15 @@ pub fn fmtSection(io: Io, a: Alloc, argv: Args) !u8 {
     defer disk.close();
     const header = try ix.Section.init(io, version, bs, disk.size, args[0]);
     const file = disk.source.file;
-    if (version == 1 and !skip) try ix.clear(a, disk, va.blank, mem.alignBackward(u64, disk.size, bs));
+    if (version == 1 and !skip) {
+        std.debug.print("clearing {s}\n", .{args[1]});
+        try ix.clear(a, disk, va.blank, mem.alignBackward(u64, disk.size, bs));
+    }
     try vp.write(disk, &header.pack(), va.blank);
     try file.sync(io);
-    std.debug.print("fmtisect {s}: {d} buckets of {d} entries, {d} bytes for index map\n", .{ args[1], header.blocks, header.capacity(), ix.table_size });
+    _ = fprint(io, .stderr(), "fmtisect %s: %,d buckets of %,d entries, %,d bytes for index map\n", &.{
+        .{ .str = args[1] }, .{ .uint = header.blocks }, .{ .uint = header.capacity() }, .{ .uint = ix.table_size },
+    }) catch {};
     return 0;
 }
 
@@ -68,13 +74,27 @@ pub fn fmtBloom(io: Io, a: Alloc, argv: Args) !u8 {
     if (args.len != 1) return error.Usage;
     const d = try locked(io, args[0], true);
     defer d.close();
-    const bloom = try ix.Bloom.init(if (size != 0) size else d.size, blocks, hashes);
+    if (size == 0) size = d.size;
+    const bloom = try ix.Bloom.init(size, blocks, hashes);
+    if (size > ix.Bloom.max_size) {
+        _ = fprint(io, .stderr(), "warning: not using entire %,lld bytes; using only %,lld bytes\n", &.{
+            .{ .uint = size }, .{ .uint = ix.Bloom.max_size },
+        }) catch {};
+        size = ix.Bloom.max_size;
+    }
+    if (!std.math.isPowerOfTwo(size)) {
+        size = std.math.floorPowerOfTwo(u64, size);
+        std.debug.print("warning: size not a power of 2; only using {d}MB\n", .{size / (1024 * 1024)});
+    }
+    if (bloom.size < size) std.debug.print("warning: using only {d}MB - not enough blocks to warrant more\n", .{bloom.size / (1024 * 1024)});
     if (bloom.size > d.size) return error.FileTooSmall;
     const file = d.source.file;
     try ix.clear(a, d, 0, bloom.size);
     try vp.write(d, &bloom.pack(), 0);
     try file.sync(io);
-    std.debug.print("fmtbloom: using {d}MB, {d} hashes/score, best up to {d} blocks\n", .{ bloom.size / (1024 * 1024), bloom.hashes, @as(u64, bloom.size) * 8 / (bloom.hashes * 10 / 7) });
+    _ = fprint(io, .stderr(), "fmtbloom: using %lldMB, %d hashes/score, best up to %,lld blocks\n", &.{
+        .{ .uint = bloom.size / (1024 * 1024) }, .{ .uint = bloom.hashes }, .{ .uint = @as(u64, bloom.size) * 8 / (bloom.hashes * 10 / 7) },
+    }) catch {};
     return 0;
 }
 
@@ -225,7 +245,9 @@ pub fn fmtIndex(io: Io, a: Alloc, argv: Args) !u8 {
     try idx.configure(argv[argv.len - 1]);
     try idx.assign();
     try idx.install(extend);
-    std.debug.print("fmtindex: {d} arenas, {d} index buckets, {d} bytes storage\n", .{ idx.arenas.items.len, idx.buckets, idx.end - ix.base });
+    _ = fprint(io, .stderr(), "fmtindex: %,d arenas, %,d index buckets, %,lld bytes storage\n", &.{
+        .{ .uint = idx.arenas.items.len }, .{ .uint = idx.buckets }, .{ .uint = idx.end - ix.base },
+    }) catch {};
     return 0;
 }
 

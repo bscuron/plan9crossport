@@ -445,6 +445,10 @@ pub const Layout = struct {
     version: u32 = 5,
     clear: bool = false,
 
+    fn firstArena(l: Layout) u32 {
+        return mem.alignForward(u32, blank + 512, l.block) + 512 * 1024;
+    }
+
     pub fn format(l: Layout, io: Io, a: Alloc, file: Io.File, prefix: Str) !usize {
         const info = try file.stat(io);
         if (info.kind != .file) return error.ExpectedRegularFile;
@@ -459,7 +463,7 @@ pub const Layout = struct {
         const total = mem.alignBackward(u64, disk.size, l.block);
         const tab = mem.alignForward(u32, blank + 512, l.block);
         const len = 512 * 1024;
-        const first = tab + len;
+        const first = l.firstArena();
         if (total < first + 1024 * 1024) return error.FileTooSmall;
         const available = total - first;
         const n = available / l.arena + @intFromBool(available % l.arena >= 1024 * 1024);
@@ -541,8 +545,12 @@ pub fn fmtArenas(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
     layout.clear = layout.version == 4 and !skip;
     const disk = try vp.locked(io, args[1], true);
     defer disk.close();
+    if (layout.clear) std.debug.print("clearing {s}\n", .{args[1]});
     const n = try layout.formatPartition(a, disk, args[0]);
-    std.debug.print("fmtarenas {s}: {d} arenas\n", .{ args[1], n });
+    const available = mem.alignBackward(u64, disk.size, layout.block) - layout.firstArena();
+    _ = @import("format.zig").fprint(io, .stderr(), "fmtarenas %s: %,d arenas, %,lld bytes storage, %,d bytes for index map\n", &.{
+        .{ .str = args[1] }, .{ .uint = n }, .{ .uint = available }, .{ .uint = 512 * 1024 },
+    }) catch {};
     return 0;
 }
 

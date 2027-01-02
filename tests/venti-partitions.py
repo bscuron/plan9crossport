@@ -86,3 +86,26 @@ with tempfile.TemporaryDirectory() as tmp:
         contents = (root / name).read_bytes()
         assert len(contents) == len(before) + size * mib + len(after)
         assert contents.startswith(before) and contents.endswith(after), name
+
+    # v4 arena and v1 index formats have deterministic markers. Compare
+    # complete backing files and progress reports, including rounding.
+    if "PLAN9" in os.environ:
+        reference = Path(os.environ["PLAN9"]).resolve() / "bin/venti"
+        for cmd, opts in (
+            ("fmtarenas", ["-4", "-a", "1M", "a"]),
+            ("fmtarenas", ["-4Z", "-a", "1M", "a"]),
+            ("fmtisect", ["-1", "sec"]),
+            ("fmtbloom", ["-N", "8"]),
+            ("fmtbloom", ["-n", "100000"]),
+        ):
+            def format_with(program):
+                f = root / "compare"
+                f.write_bytes(before + bytes(3 * mib) + after)
+                r = sp.run([program, *opts, "compare:8k-3080k"], cwd=root,
+                           capture_output=True, timeout=20, check=True)
+                return r.stdout, r.stderr, f.read_bytes()
+
+            expected = format_with(reference / cmd)
+            actual = format_with(nine.parent / "venti" / cmd)
+            assert actual[:2] == expected[:2], (cmd, opts, actual[:2], expected[:2])
+            assert actual[2] == expected[2], (cmd, opts)
