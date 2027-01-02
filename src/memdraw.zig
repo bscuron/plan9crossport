@@ -712,16 +712,6 @@ fn matchingRgbOffsets(src: u32, dst: u32) bool {
     return std.mem.eql(u2, s[0..3], d[0..3]);
 }
 
-fn paddedLayout(layout: u32) u32 {
-    var result = layout;
-    inline for (.{ 0, 8, 16, 24 }) |shift| {
-        if ((layout >> shift) & 255 == draw.strtochan("a8")) {
-            result ^= (draw.strtochan("a8") ^ draw.strtochan("x8")) << shift;
-        }
-    }
-    return result;
-}
-
 fn blendWord(src: u32, dst: u32, fs: u32, fd: u32) u32 {
     return blendPair(src, dst, fs, fd) | (blendPair(src >> 8, dst >> 8, fs, fd) << 8);
 }
@@ -745,30 +735,34 @@ fn blendFactors(src: u32, dst: u32, coverage: u8, op: Op) struct { u32, u32 } {
     return .{ fs, fd };
 }
 
+fn blendSharedBytes(src: u32, raw: u32, layout: u32, op: Op, fs: u32, fd: u32) u32 {
+    // readbyte points absent colors at byte zero. Each calculator
+    // stores red, green then blue, observing any earlier writes to
+    // the same byte. Declared components use their byte offsets.
+    const offsets = componentOffsets(layout);
+    var bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &bytes, raw, .little);
+    const da = bytes[offsets[4]];
+    inline for (.{ 24, 16, 8 }, 0..) |shift, kind| {
+        const index = offsets[kind];
+        bytes[index] = @truncate(div255(fs * ((src >> shift) & 255) + fd * bytes[index]));
+    }
+    if (alphaChannel(layout)) {
+        const index = offsets[4];
+        // These operators reread alpha after writing the colors.
+        const alpha = switch (op) {
+            .DinS, .DoutS, .SoverD => bytes[index],
+            else => da,
+        };
+        bytes[index] = @truncate(div255(fs * (src & 255) + fd * alpha));
+    }
+    return std.mem.readInt(u32, &bytes, .little);
+}
+
 fn compositeLayout(src: u32, dst: u32, coverage: u8, op: Op, layout: u32) u32 {
     const fs, const fd = blendFactors(src, dst, coverage, op);
-    const da = dst & 255;
     if (layout == draw.GREY8 or (layout != 0 and missingRgb(layout) != 0)) {
-        // readbyte points absent colors at byte zero. Each calculator
-        // stores red, green then blue, observing any earlier writes to
-        // the same byte. Declared components use their byte offsets.
-        const offsets = componentOffsets(layout);
-        var bytes: [4]u8 = undefined;
-        std.mem.writeInt(u32, &bytes, encode(layout, dst), .little);
-        inline for (.{ 24, 16, 8 }, 0..) |shift, kind| {
-            const index = offsets[kind];
-            bytes[index] = @truncate(div255(fs * ((src >> shift) & 255) + fd * bytes[index]));
-        }
-        if (alphaChannel(layout)) {
-            const index = offsets[4];
-            // These operators reread alpha after writing the colors.
-            const alpha = switch (op) {
-                .DinS, .DoutS, .SoverD => bytes[index],
-                else => da,
-            };
-            bytes[index] = @truncate(div255(fs * (src & 255) + fd * alpha));
-        }
-        return decode(layout, std.mem.readInt(u32, &bytes, .little));
+        return decode(layout, blendSharedBytes(src, encode(layout, dst), layout, op, fs, fd));
     }
     if (layout != 0 and fs + fd > 255) {
         const s = encode(layout, src);
@@ -1201,16 +1195,19 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
     // readbyte and readcmap sources use RGBA order.
     // CALC42 can carry between color components when raw source
     // values exceed alpha, even without an overlapping mask.
-    const word_padding = direct_dst and dst.depth == 32 and missingRgb(dst.chan) == 0 and
-        ((delay_padding and !src.repl and src.chan == dst.chan) or
-            ((delay_padding or op == .SoverD) and !solid and src_layout != 0 and paddedLayout(src_layout) == dst.chan));
-    // Direct four-byte alpha rows use the same word calculations
-    // even if an RGB position aliases alpha or an ignored byte.
-    const incomplete_words = direct_dst and dst.depth == 32 and alphaChannel(dst.chan) and
-        !src.repl and src.depth == 32 and byteChannels(src.chan) and alphaChannel(src.chan) and
-        !hasChannel(src.chan, 3) and !hasChannel(src.chan, 5) and
-        (missing != 0 or shared_byte) and matchingRgbOffsets(src.chan, dst.chan);
-    const blend_words = word_padding or incomplete_words;
+    const direct_src = !src.repl and src.depth == 32 and byteChannels(src.chan) and !hasChannel(src.chan, 3) and !hasChannel(src.chan, 5);
+    const word_layout = if (direct_src) src.chan else src_layout;
+    // Missing RGB components also point at byte zero. The alpha-only
+    // calculators and SoverD with an alpha input use chanmatch, while
+    // alphacalcS for an opaque source and grey mask always writes bytes.
+    const opaque_word = delay_padding or switch (op) {
+        .SoverD => use_alpha or alphaChannel(src.chan),
+        .DinS, .DoutS => alphaChannel(src.chan) or (stencil != null and stencil.?.chan != draw.GREY1),
+        else => false,
+    };
+    const blend_words = direct_dst and dst.depth == 32 and !solid and word_layout != 0 and
+        (if (alphaChannel(dst.chan)) alphaChannel(src.chan) and (missing != 0 or shared_byte) else opaque_word) and
+        matchingRgbOffsets(word_layout, dst.chan);
     const channels = if (delay_padding or blend_words) encode(dst.chan, 0xffffffff) else 0xffffffff;
     if (delay_padding) {
         if (!clipInput(&r, src, wrappedSub(sp, rect.min))) return;
@@ -1323,6 +1320,11 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
                 const raw = if (src_layout == 0) raw_input else encode(src_layout, input);
                 const word = blendWord(raw, dst.pixel(p), fs, fd);
                 dst.put(p, if (delay_padding) word else word & channels);
+                continue;
+            }
+            if (delay_padding and shared_byte) {
+                const fs, const fd = blendFactors(input, background, coverage, op);
+                dst.put(p, blendSharedBytes(input, dst.pixel(p), layout, op, fs, fd));
                 continue;
             }
             const color = compositeLayout(input, background, coverage, op, layout);
@@ -4050,5 +4052,39 @@ test "matching missing RGB offsets use four-byte alpha calculations" {
             }
             try std.testing.expectEqual(checksum, crc.final());
         }
+    }
+}
+
+test "incomplete opaque destinations update bytes seen by overlapping masks" {
+    // Plan9port memimagedraw CRCs with matching and dissimilar
+    // channel offsets, with both overlapping and independent masks.
+    // Exclude alphacalc2810 and alphacalc3679. Their word loops
+    // advance the opaque destination alpha pointer past &ones.
+    const ops = [_]Op{ .clear, .DoutS, .DinS, .D, .SoverD };
+    const sources = [_][]const u8{ "x8r8g8b8", "x8r8g8x8", "a8r8g8x8", "x8r8g8a8", "x8x8g8b8", "a8x8x8r8", "x8x8x8r8" };
+    const cases = [_]struct { []const u8, [sources.len]u32, u32 }{
+        .{ "x8r8g8b8", .{ 0xc57fa7c6, 0xc57fa7c6, 0x946f8f3d, 0xd53812bd, 0x18f9de9c, 0xa0dd59c7, 0xa58331ed }, 0x15bd600c },
+        .{ "x8r8g8x8", .{ 0xa5b67eea, 0xa5b67eea, 0x02dbc012, 0x7e90c770, 0xd8f833a8, 0xc9f757e3, 0xfaf6646d }, 0x3e2810cf },
+        .{ "x8x8g8b8", .{ 0xb8e861e8, 0xb8e861e8, 0x4edf291b, 0xedc6eae1, 0x5f485fd2, 0x4a3b99e9, 0x73db3580 }, 0x136aae43 },
+        .{ "x8x8x8r8", .{ 0x3672aa6f, 0x3672aa6f, 0xbe1356b4, 0x2de41ed3, 0x6010157f, 0x34055776, 0x062077a2 }, 0x70f1d4e0 },
+    };
+    const r = draw.Rect(0, 0, 16, 16);
+    for (cases) |case| {
+        var dst = try Image.init(std.testing.allocator, r, draw.strtochan(case[0]));
+        defer dst.deinit();
+        var crc = std.hash.Crc32.init();
+        for (sources, case[1]) |name, expected| {
+            var source = try Image.init(std.testing.allocator, r, draw.strtochan(name));
+            defer source.deinit();
+            for (source.data, 0..) |*byte, i| byte.* = @intCast((41 + i * 33 + i / 17) % 128);
+            try std.testing.expectEqual(expected, try finiteMaskChecksum(dst, source, &ops));
+            for ([_]u32{ draw.strtochan("a8"), draw.GREY8, draw.GREY1 }) |ch| {
+                var mask = try Image.init(std.testing.allocator, draw.Rect(0, 0, 16, 7), ch);
+                defer mask.deinit();
+                for (mask.data, 0..) |*b, i| b.* = @truncate(88 + i * 23 + i / 5);
+                try updatePackedViews(&crc, dst, source, mask, true, &ops);
+            }
+        }
+        try std.testing.expectEqual(case[2], crc.final());
     }
 }
