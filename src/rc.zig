@@ -152,7 +152,7 @@ const Shell = struct {
     jobs: std.ArrayList(Job) = .empty,
     functions: std.StringHashMapUnmanaged(Words) = .empty,
     status: u8 = 0,
-    pipe_status: ?Str = null,
+    status_words: ?Words = null,
     flags: [256]bool = @splat(false),
     exiting: bool = false,
     command_error: bool = false,
@@ -192,8 +192,22 @@ const Shell = struct {
         return v;
     }
 
+    // rc/exec.c truestatus examines only the first word. Numeric conversion
+    // happens on exit, so a nonzero number that wraps to zero still fails &&.
+    fn assignStatus(sh: *Shell, value: Words) void {
+        sh.status_words = value;
+        sh.status = @intFromBool(value.len != 0 and std.mem.trim(u8, value[0], "0|").len != 0);
+    }
+
+    fn exitCode(sh: *Shell) u8 {
+        const words = sh.status_words orelse return sh.status;
+        if (sh.status == 0 or words.len == 0) return 0;
+        const n = @import("strtol.zig").atoi(words[0]);
+        return if (n == 0) 1 else @truncate(@as(u32, @bitCast(n)));
+    }
+
     fn get(sh: *Shell, name: Str) !Words {
-        if (eq(name, "status")) return sh.one(sh.pipe_status orelse if (sh.status == 0) "" else try std.fmt.allocPrint(sh.a, "{d}", .{sh.status}));
+        if (eq(name, "status")) return sh.status_words orelse sh.one(if (sh.status == 0) "" else try std.fmt.allocPrint(sh.a, "{d}", .{sh.status}));
         if (std.fmt.parseInt(usize, name, 10)) |i| {
             if (i > 0) {
                 const args = sh.vars.get("*") orelse return &.{};
@@ -267,8 +281,8 @@ const Shell = struct {
         try child.eval(body);
         // The parent waits for the substitution and observes its exit
         // code, not the child's internal diagnostic string.
-        sh.status = child.status;
-        sh.pipe_status = null;
+        sh.status = child.exitCode();
+        sh.status_words = null;
         const ifs: Words = sh.vars.get("ifs") orelse &.{" \t\n"};
         const delimiters = try std.mem.join(sh.a, "", ifs);
         var fields = std.mem.tokenizeAny(u8, result.written(), delimiters);
@@ -278,6 +292,10 @@ const Shell = struct {
     }
 
     fn expandAll(sh: *Shell, words: Words) anyerror!Words {
+        return sh.expandWords(words, false);
+    }
+
+    fn expandWords(sh: *Shell, words: Words, matching: bool) anyerror!Words {
         var list: std.ArrayList(Str) = .empty;
         var i: usize = 0;
         while (i < words.len) : (i += 1) {
@@ -290,7 +308,7 @@ const Shell = struct {
             }
             if (eq(w, "(")) {
                 const end = i + try closing(words[i..]);
-                try list.appendSlice(sh.a, try sh.expandAll(words[i + 1 .. end]));
+                try list.appendSlice(sh.a, try sh.expandWords(words[i + 1 .. end], matching));
                 i = end;
                 continue;
             }
@@ -302,7 +320,7 @@ const Shell = struct {
                     if (n > 0 and n <= v.len) try list.append(sh.a, v[n - 1]);
                 }
                 i = end;
-            } else if (eq(words[0], "~") and i >= 2) try list.appendSlice(sh.a, v) else for (v) |pat| try glob.expand(sh.a, sh.io, sh.cwd, pat, &list);
+            } else if (matching) try list.appendSlice(sh.a, v) else for (v) |pat| try glob.expand(sh.a, sh.io, sh.cwd, pat, &list);
         }
         return list.items;
     }
@@ -378,7 +396,7 @@ const Shell = struct {
     fn commandError(sh: *Shell, message: Str) void {
         std.debug.print("rc: {s}\n", .{message});
         sh.status = 1;
-        sh.pipe_status = "error";
+        sh.status_words = &.{"error"};
         // Xerror1 unwinds to the next interactive prompt.
         sh.exiting = true;
         sh.command_error = true;
@@ -430,7 +448,7 @@ const Shell = struct {
                 try sh.out.flush();
                 std.debug.print("{s}: not found\n", .{name});
                 sh.status = 1;
-                sh.pipe_status = "not found";
+                sh.status_words = &.{"not found"};
             }
         }
     }
@@ -443,7 +461,7 @@ const Shell = struct {
 
     fn changeDirectory(sh: *Shell, args: Words) !void {
         sh.status = 1;
-        sh.pipe_status = "can't cd";
+        sh.status_words = &.{"can't cd"};
         if (args.len > 1) {
             std.debug.print("Usage: cd [directory]\n", .{});
             return;
@@ -471,7 +489,7 @@ const Shell = struct {
             try sh.env.put("PWD", full);
             if (dir.len > 0 and !eq(dir, ".")) std.debug.print("{s}\n", .{candidate});
             sh.status = 0;
-            sh.pipe_status = null;
+            sh.status_words = null;
             return;
         }
         std.debug.print("Can't cd {s}: {s}\n", .{ name, @import("metadata.zig").errorText(last) });
@@ -484,7 +502,7 @@ const Shell = struct {
             try sh.command(words[1..]);
             if (!sh.exiting) {
                 sh.status = @intFromBool(sh.status == 0);
-                sh.pipe_status = if (sh.status == 0) null else "false";
+                sh.status_words = if (sh.status == 0) null else &.{"false"};
             }
             return;
         }
@@ -550,6 +568,19 @@ const Shell = struct {
                 n = 2 + try closing(words[1..]);
                 break :blk try sh.expandAll(words[2 .. n - 1]);
             } else try sh.expandAll(&.{pair[1]});
+            if (eq(pair[0], "status")) {
+                const saved = sh.status;
+                const saved_words = sh.status_words;
+                sh.assignStatus(value);
+                if (n < words.len) {
+                    defer if (!sh.exiting) {
+                        sh.status = saved;
+                        sh.status_words = saved_words;
+                    };
+                    try sh.eval(words[n..]);
+                }
+                return;
+            }
             if (is(pair[0], &.{ "path", "PATH" })) {
                 const old = try sh.get("path");
                 const old_scalar = try sh.get("PATH");
@@ -579,6 +610,24 @@ const Shell = struct {
         defer if (sh.check_errors and sh.status != 0) {
             sh.exiting = true;
         };
+        // Xmatch expands the patterns first, then joins the entire subject
+        // list with spaces. Neither side goes through filesystem globbing.
+        if (eq(cmd, "~") and words.len > 1) {
+            var end: usize = 2;
+            if (eq(words[1], "(")) {
+                end = 2 + try closing(words[1..]);
+            } else if (words.len > 2 and ((eq(words[1], "`") and eq(words[2], "{")) or
+                (std.mem.startsWith(u8, words[1], "$") and eq(words[2], "("))))
+            {
+                end = 3 + try closing(words[2..]);
+            }
+            const patterns = try sh.expandWords(words[end..], true);
+            const subject = try std.mem.join(sh.a, " ", try sh.expandWords(words[1..end], true));
+            for (patterns) |pattern| {
+                if (glob.matches(pattern, subject)) return sh.assignStatus(&.{""});
+            }
+            return sh.assignStatus(&.{"no match"});
+        }
         var args = try sh.expandAll(words);
         if (args.len == 0) return sh.commandError("empty argument list");
         if (sh.functions.get(args[0])) |body| {
@@ -588,13 +637,13 @@ const Shell = struct {
             try sh.vars.put(sh.a, "*", old);
             return;
         }
-        const previous = sh.pipe_status;
-        sh.pipe_status = null;
+        const previous = sh.status_words;
+        sh.status_words = null;
         if (eq(args[0], "builtin")) {
             if (args.len == 1) {
                 std.debug.print("builtin: empty argument list\n", .{});
                 sh.status = 1;
-                sh.pipe_status = "empty arg list";
+                sh.status_words = &.{"empty arg list"};
                 return;
             }
             args = args[1..];
@@ -603,17 +652,17 @@ const Shell = struct {
             if (args.len == 2) {
                 const index = if (args[1].len == 0) 0 else args[1][0];
                 sh.status = @intFromBool(!sh.flags[index]);
-                if (sh.status != 0) sh.pipe_status = "flag not set";
+                if (sh.status != 0) sh.status_words = &.{"flag not set"};
             } else if (args.len == 3 and args[1].len == 1 and is(args[2], &.{ "+", "-" })) {
                 sh.flags[args[1][0]] = eq(args[2], "+");
                 // execflag changes the flag without setting status.
-                sh.pipe_status = previous;
+                sh.status_words = previous;
             } else sh.commandError("Usage: flag [letter] [+-]");
         } else if (eq(args[0], "shift")) {
             if (args.len > 2) {
                 std.debug.print("Usage: shift [n]\n", .{});
                 sh.status = 1;
-                sh.pipe_status = "shift usage";
+                sh.status_words = &.{"shift usage"};
                 return;
             }
             const old = try sh.get("*");
@@ -630,26 +679,21 @@ const Shell = struct {
             try sh.changeDirectory(args[1..]);
         } else if (eq(args[0], "exit")) {
             sh.exiting = true;
-            if (args.len > 1) sh.status = if (args[1].len == 0) 0 else std.fmt.parseInt(u8, args[1], 10) catch 1;
-        } else if (eq(args[0], "~")) {
-            sh.status = 1;
-            if (args.len > 1) for (args[2..]) |pattern| {
-                if (glob.matches(pattern, args[1])) {
-                    sh.status = 0;
-                    break;
-                }
-            };
-            if (sh.status != 0) sh.pipe_status = "no match";
+            if (args.len > 2) std.debug.print("Usage: exit [status]\nExiting anyway\n", .{});
+            if (args.len > 1) sh.assignStatus(args[1..2]) else sh.status_words = previous;
         } else if (eq(args[0], "eval")) {
             if (args.len == 1) return sh.commandError("Usage: eval cmd ...");
-            sh.pipe_status = previous;
+            sh.status_words = previous;
             try sh.eval(try tokens(sh.a, try std.mem.join(sh.a, " ", args[1..])));
         } else if (eq(args[0], ".") and args.len >= 2) {
             try sh.sourceFile(args[1], args[2..]);
         } else if (eq(args[0], "exec")) {
-            sh.pipe_status = previous;
+            sh.status_words = previous;
             try sh.pipeline(words, args[1..], true);
-        } else try sh.pipeline(words, args, false);
+        } else {
+            sh.status_words = previous;
+            try sh.pipeline(words, args, false);
+        }
     }
 
     fn sourceFile(sh: *Shell, name: Str, params: Words) anyerror!void {
@@ -827,6 +871,10 @@ const Shell = struct {
     fn environment(sh: *Shell) !Env {
         var child_env = Env.init(sh.a);
         try child_env.putAll(&sh.env);
+        const status = try sh.get("status");
+        if (status.len == 0) {
+            _ = child_env.swapRemove("status");
+        } else try child_env.put("status", try std.mem.join(sh.a, "\x01", status));
         var it = sh.vars.iterator();
         while (it.next()) |entry| {
             if (Env.validateKeyForPut(entry.key_ptr.*)) try child_env.put(entry.key_ptr.*, try std.mem.join(sh.a, "\x01", entry.value_ptr.*));
@@ -969,7 +1017,10 @@ const Shell = struct {
                 const message = @import("metadata.zig").errorText(err);
                 std.debug.print("{s}: {s}\n", .{ cmd_args[0], message });
                 // execexec returns on failure without setting status.
-                if (!replace) sh.status = 1;
+                if (!replace) {
+                    sh.status = 1;
+                    sh.status_words = null;
+                }
                 return;
             };
             if (replace) sh.exiting = true;
@@ -1003,7 +1054,7 @@ const Shell = struct {
             rest = rest[@min(end + 1, rest.len)..];
         }
         sh.status = 0;
-        sh.pipe_status = null;
+        sh.status_words = null;
         if (sh.capture and children.items.len != 0) {
             if (children.items[children.items.len - 1].stdout) |file| {
                 var buf: [4096]u8 = undefined;
@@ -1027,7 +1078,7 @@ const Shell = struct {
                         else => 1,
                     };
                     const left = if (sh.status == 0) "" else try std.fmt.allocPrint(sh.a, "{d}", .{sh.status});
-                    sh.pipe_status = if (right == 0) try std.mem.concat(sh.a, u8, &.{ left, "|" }) else try std.fmt.allocPrint(sh.a, "{s}|{d}", .{ left, right });
+                    sh.status_words = try sh.one(if (right == 0) try std.mem.concat(sh.a, u8, &.{ left, "|" }) else try std.fmt.allocPrint(sh.a, "{s}|{d}", .{ left, right }));
                 }
             }
             if (!term.success()) sh.status = switch (term) {
@@ -1153,7 +1204,7 @@ pub fn run(io: Io, alloc: Alloc, env: *const Env, argv: []const [:0]const u8, ou
         const profile = try std.fs.path.join(a, &.{ home, "lib", "profile" });
         if (Io.Dir.cwd().readFileAlloc(io, profile, a, .unlimited)) |data| {
             try sh.eval(try tokens(a, data));
-            if (sh.exiting) return sh.status;
+            if (sh.exiting) return sh.exitCode();
             sh.status = 0;
         } else |err| switch (err) {
             error.FileNotFound, error.AccessDenied => {},
@@ -1167,7 +1218,7 @@ pub fn run(io: Io, alloc: Alloc, env: *const Env, argv: []const [:0]const u8, ou
         var input = Io.File.stdin().readerStreaming(io, &buf);
         try sh.eval(try tokens(a, try input.interface.allocRemaining(a, .unlimited)));
     }
-    return sh.status;
+    return sh.exitCode();
 }
 test "rc lists, quotes, control flow, functions and positional arguments" {
     var buf: [128]u8 = undefined;
