@@ -231,3 +231,8 @@ with tempfile.TemporaryDirectory() as tmp:
         for before in (".ll 24n\n", ".in 2n\n", ".ll 24n\n.in 2n\n"):
             check("lw(12)", "one two", before + adjustment + "\n",
                   after="after\n.SH NEXT\ntext\n.br\n.na\n")
+
+    for spec in ("l8 l,l2 l", "l l,l1 l", "l l,l", "l,l l"):
+        check(spec, "a\tb\nx\ty", block=False)
+    for spec, changed in (("l l", "l1 l"), ("l8 l", "l2 l"), ("l l", "l"), ("l", "l l")):
+        check(spec, f"a\tb\n.T&\n{changed}.\nx\ty", block=False)
