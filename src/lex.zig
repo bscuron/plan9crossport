@@ -122,6 +122,9 @@ const Generator = struct {
     condition_bytes: usize = 0,
     condition_lists: std.StringHashMapUnmanaged(void) = .empty,
     nodes: usize = 0,
+    tree_limit: usize = 1000,
+    tree_used: usize = 0,
+    tree_discarded: usize = 0,
     line: usize = 0,
     warnings: ?*Io.Writer = null,
     output_started: bool = false,
@@ -148,9 +151,16 @@ const Generator = struct {
         ctx.* = .{ .begin = begin, .cut = cut, .dollar = dollar };
     }
 
+    // The C generator allocates nodes numbered 0 through %e inclusive.
+    // Track that tree separately from our more compact NFA.
+    fn charge(g: *Generator, n: usize) !void {
+        if (n > g.tree_limit + 1 - g.tree_used - g.tree_discarded) return error.ParseTreeTooBig;
+        g.tree_used += n;
+    }
+
     // ITER has lower precedence than implicit concatenation in parser.y.
     // For example, ab{2} repeats ab, while ab+ repeats only b.
-    fn iterate(g: *Generator, w: *Io.Writer.Allocating, start: usize, key: Str, suffix: Str) !void {
+    fn iterate(g: *Generator, w: *Io.Writer.Allocating, start: usize, tree_start: usize, key: Str, suffix: Str) !void {
         const atoi = @import("strtol.zig").atoi;
         var parts = std.mem.splitScalar(u8, key, ',');
         const first = parts.next().?;
@@ -159,6 +169,7 @@ const Generator = struct {
         var lo = atoi(first);
         const unlimited = second != null and second.?.len == 0;
         var hi = lo;
+        var seed = false;
         if (second != null and !unlimited) {
             hi = atoi(second.?);
             if (lo > hi) std.mem.swap(i32, &lo, &hi);
@@ -168,18 +179,36 @@ const Generator = struct {
             }
             // The finite-range production seeds its alternatives with
             // one copy even when the lower endpoint is zero.
+            seed = lo == 0;
             lo = @max(1, lo);
         } else if (lo < 0) {
             try g.diagnostic("{d}: (Warning) Can't have negative iteration", .{g.line});
             return;
         }
         if (start == w.written().len) return error.InvalidRepetition;
+        // parser.y builds a separate concatenation for each length,
+        // joined by BAR nodes. Each extra copy therefore costs the
+        // operand subtree plus one node, even across alternatives.
+        const upper: u64 = @intCast(hi);
+        var copies = @max(1, upper);
+        if (second != null and !unlimited) {
+            const lower: u64 = @intCast(lo);
+            copies = (upper + lower) * (upper - lower + 1) / 2;
+            if (seed) copies += 1;
+        }
+        const width = g.tree_used - tree_start;
+        const extra = (copies - 1) *| (width + 1) +| @as(u64, @intFromBool(unlimited or upper == 0));
+        try g.charge(std.math.cast(usize, extra) orelse return error.ParseTreeTooBig);
         if (hi > 1024) return error.InvalidRepetition;
         const count: usize = @intCast(if (unlimited) @max(1, hi) else hi);
         const atom = try g.a.dupe(u8, w.written()[start..]);
         if (atom.len * count > 1024 * 1024) return error.InvalidRepetition;
         w.writer.end = start;
         if (count == 0) {
+            // The replaced operand still occupies slots but is no
+            // longer part of a subtree duplicated by a later ITER.
+            g.tree_discarded += width;
+            g.tree_used -= width;
             // An optional empty character class represents the empty word.
             try w.writer.writeAll("[]?");
             return;
@@ -244,18 +273,26 @@ const Generator = struct {
         var quote = false;
         const begin = w.written().len;
         var sequence = begin;
+        var tree_start = g.tree_used;
+        var letters = false;
         var quote_start: usize = 0;
-        var groups: [128]struct { begin: usize, sequence: usize } = undefined;
+        var groups: [128]struct { begin: usize, sequence: usize, tree_start: usize } = undefined;
         var group: usize = 0;
         while (s.len > 0) {
             if (w.written().len > 1024 * 1024) return error.PatternTooLarge;
             const c = s[0];
             s = s[1..];
+            // RSTR extends an alphabetic or quoted string with one node.
+            // Separate atoms require an additional concatenation node.
+            const extending = letters and std.ascii.isAlphabetic(c) and !(s.len > 0 and has("*+?", s[0]));
+            letters = !quote and std.ascii.isAlphabetic(c);
             if (c == '"') {
                 quote = !quote;
                 if (quote) {
+                    if (g.tree_used > tree_start) try g.charge(1);
                     quote_start = w.written().len;
                 } else if (quote_start == w.written().len) {
+                    try g.charge(1);
                     try w.writer.writeAll("[]?");
                 } else if (s.len != 0 and has("*+?", s[0])) {
                     const text = try g.a.dupe(u8, w.written()[quote_start..]);
@@ -265,6 +302,8 @@ const Generator = struct {
                 continue;
             }
             if (!quote and c == '/') {
+                try g.charge(if (boundary.* == null) 3 else 1);
+                tree_start = g.tree_used;
                 try g.mark(boundary, if (group == 0) begin else groups[group - 1].begin, w.written().len, false);
                 sequence = w.written().len;
                 continue;
@@ -274,8 +313,9 @@ const Generator = struct {
                 const key = s[0..close];
                 s = s[close + 1 ..];
                 if (key.len != 0 and std.ascii.isDigit(key[0])) {
-                    try g.iterate(w, sequence, key, s);
+                    try g.iterate(w, sequence, tree_start, key, s);
                 } else if (g.defs.get(key)) |definition| {
+                    if (g.tree_used > tree_start) try g.charge(1);
                     try w.writer.writeByte('(');
                     try g.translate(w, definition, boundary, depth + 1);
                     try w.writer.writeByte(')');
@@ -283,6 +323,19 @@ const Generator = struct {
                     try g.diagnostic("{d}: (Warning) Definition {s} not found", .{ g.line, key });
                 }
                 continue;
+            }
+            if (quote) {
+                try g.charge(1);
+            } else if (c == '|') {
+                try g.charge(1);
+                tree_start = g.tree_used;
+            } else if (has("*+?", c)) {
+                try g.charge(1);
+            } else if (c == '$' and (s.len == 0 or has("|/", s[0]))) {
+                try g.charge(if (boundary.* == null) 4 else 2);
+            } else if (c != ')') {
+                if (!extending and g.tree_used > tree_start) try g.charge(1);
+                if (c != '(') try g.charge(1);
             }
             if (c == '\\') {
                 try literal(&w.writer, try escaped(&s));
@@ -298,13 +351,15 @@ const Generator = struct {
             }
             if (c == '(') {
                 if (group == groups.len) return error.TooManyGroups;
-                groups[group] = .{ .begin = w.written().len + 1, .sequence = sequence };
+                groups[group] = .{ .begin = w.written().len + 1, .sequence = sequence, .tree_start = tree_start };
+                tree_start = g.tree_used;
                 sequence = groups[group].begin;
                 group += 1;
             }
             if (c == ')' and group > 0) {
                 group -= 1;
                 sequence = groups[group].sequence;
+                tree_start = groups[group].tree_start;
                 try Context.close(boundary, groups[group].begin, w, g.a);
             }
             if (c == '$' and (s.len == 0 or has("|/", s[0]))) {
@@ -359,6 +414,15 @@ const Generator = struct {
         var pattern_out = Io.Writer.Allocating.init(g.a);
         var boundary: ?Context = null;
         try g.translate(&pattern_out, s, &boundary, 0);
+        // NEWE consumes the action and newline before joining rules.
+        var finish: usize = 2;
+        if (g.rules.items.len != 0) finish += 1;
+        if (bol) finish += 1;
+        if (mask != std.math.maxInt(u64)) finish += 1;
+        g.charge(finish) catch |err| {
+            g.line += 1;
+            return err;
+        };
         const re = try regex.compile(g.a, pattern_out.written(), .{});
         try g.rules.append(g.a, .{ .re = re, .states = mask, .start = g.nodes, .bol = bol, .trailing = boundary != null, .action = action });
         g.nodes += re.code.items.len;
@@ -458,6 +522,10 @@ const Generator = struct {
                         _ = try g.states.getOrPutValue(g.a, key, @intCast(state_count));
                         try w.print("#define {s} {d}\n", .{ key, state_count * 2 });
                         state_count += 1;
+                    }
+                } else if (starts(line, "%e") or starts(line, "%E")) {
+                    if (std.mem.findAny(u8, line, "0123456789")) |i| {
+                        g.tree_limit = @intCast(@max(0, @import("strtol.zig").atoi(line[i..])));
                     }
                 } else if (line[0] != '%') {
                     const n = std.mem.findAny(u8, line, " \t") orelse continue;
@@ -752,6 +820,7 @@ pub fn run(io: Io, alloc: Allocator, args: []const [:0]const u8, out: *Io.Writer
     var status: u8 = 0;
     g.generate(input.written(), &source.writer, nine) catch |err| {
         switch (err) {
+            error.ParseTreeTooBig => try g.diagnostic("{d}: (Error) Parse tree too big {s}", .{ g.line, if (g.tree_limit == 1000) "\nTry using %e num" else "" }),
             error.IncompleteAction => try g.diagnostic("(Error) Action does not terminate", .{}),
             error.IncompleteComment => try g.diagnostic("(Error) EOF inside comment", .{}),
             error.IncompleteQuote => try g.diagnostic("(Error) EOF in string or character constant", .{}),
@@ -830,4 +899,21 @@ test "lex repeats the current concatenation and retains the finite range minimum
         const found = try g.rules.getLast().re.find(case.input, 0);
         try std.testing.expectEqual(case.length, if (found) |m| m.groups[0].?.end else null);
     }
+}
+
+test "lex charges alternatives, prior rules and discarded operands against %e" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var g = Generator{ .a = a };
+    try g.rule("a{2,31}", ";", std.math.maxInt(u64));
+    try std.testing.expectEqual(991, g.tree_used);
+    try g.rule("b{4}", ";", std.math.maxInt(u64));
+    try std.testing.expectEqual(1001, g.tree_used);
+    try std.testing.expectError(error.ParseTreeTooBig, g.rule("c", ";", std.math.maxInt(u64)));
+
+    var small = Generator{ .a = a, .tree_limit = 10 };
+    try small.rule("(abc{0}){3}", ";", std.math.maxInt(u64));
+    try std.testing.expectEqual(3, small.tree_discarded);
+    try std.testing.expectEqual(7, small.tree_used);
 }

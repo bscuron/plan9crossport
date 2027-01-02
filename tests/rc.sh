@@ -17,7 +17,7 @@ unset termprog prompt home
 export HOME="$tmp/d"
 mkdir "$HOME/lib"
 echo 'fromprofile=loaded' > "$HOME/lib/profile"
-trap 'rm -f "$tmp/ref" "$tmp/out" "$tmp/referr" "$tmp/err" "$tmp/d/.hidden" "$tmp/d/α.txt" "$tmp/d/δ.txt" "$tmp/d/abc.txt" "$tmp/d/sub/file" "$HOME/lib/profile"; rmdir "$HOME/lib" "$tmp/d/sub" "$tmp/d" "$tmp"' EXIT
+trap 'rm -f "$tmp/ref" "$tmp/out" "$tmp/referr" "$tmp/err" "$tmp/input" "$tmp/d/.hidden" "$tmp/d/α.txt" "$tmp/d/δ.txt" "$tmp/d/abc.txt" "$tmp/d/sub/file" "$HOME/lib/profile"; rmdir "$HOME/lib" "$tmp/d/sub" "$tmp/d" "$tmp"' EXIT
 script='echo $home $#ifs $#prompt $0 $fromprofile; flag l && echo login; echo $path(1)'
 "$PLAN9/bin/rc" -l -c "$script" >"$tmp/ref"
 "$bin/rc" -l -c "$script" >"$tmp/out"
@@ -98,3 +98,38 @@ PLAN9="$bin/.." "$bin/rc" -c "$script" >"$tmp/out"
 cmp "$tmp/ref" "$tmp/out"
 PLAN9="$bin/.." "$bin/9" rc -c "$script" >"$tmp/out"
 cmp "$tmp/ref" "$tmp/out"
+
+# Descriptor syntax errors occur while reading the line, before any command
+# on it runs. Compare both the lexer and the parser's follow-up diagnostic.
+compare_redirect_error() {
+    expected=0
+    "$PLAN9/bin/rc" "$@" < "$tmp/input" >"$tmp/ref" 2>"$tmp/referr" || expected=$?
+    for mode in direct launcher; do
+        actual=0
+        if test "$mode" = direct; then
+            "$bin/rc" "$@" < "$tmp/input" >"$tmp/out" 2>"$tmp/err" || actual=$?
+        else
+            "$bin/9" rc "$@" < "$tmp/input" >"$tmp/out" 2>"$tmp/err" || actual=$?
+        fi
+        test "$expected" = "$actual" && cmp "$tmp/ref" "$tmp/out" && cmp "$tmp/referr" "$tmp/err" ||
+            { echo "redirect comparison failed for $mode $*" >&2; exit 1; }
+    done
+}
+: > "$tmp/input"
+for script in '>[a]' 'echo >[]' 'echo >[' 'echo >>[01x]' 'echo <[0=1' \
+    'echo <<[x]' 'echo <>[x]' 'echo > ^' 'echo >[1=-1]' 'echo >[2=1=0]' "echo >['x]" 'echo |[2=] cat' \
+    'echo |[a]' 'echo >' 'echo >[2] ;' 'echo > >>[2]out' 'echo > | cat' \
+    'echo > >[a]' 'if(true){echo >[x]}' 'true || echo >[a]' \
+    'echo before
+echo skipped; echo >[a]
+echo after'; do
+    compare_redirect_error -c "$script"
+done
+printf 'echo before\necho >[1=2\n' > "$tmp/input"
+compare_redirect_error
+compare_redirect_error "$tmp/input"
+printf 'echo >' > "$tmp/input"
+compare_redirect_error
+printf 'echo >[bad]\necho recovered\nexit\n' > "$tmp/input"
+compare_redirect_error -i
+rm -f "$tmp/input"

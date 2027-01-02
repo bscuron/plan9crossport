@@ -72,6 +72,16 @@ for pattern in ("ab{2}", "a[bc]{2}", "a(b){2}", "a(b{2})", "a|b{2}", "x{D}{2}",
             scan=b"abba abab ababab aab aabaab aaaab b ab abbb abcc x11 x1x2 aa aaa aaaaaaaa\n")
 compare("%%\na{0,0} ;\na{4294967295} ;\na{-1} ;\n%%\n")
 
+# The reference expands each finite alternative separately in its
+# parse tree. Check exhaustion both during ITER and on the final newline.
+for pattern in ("a{501}", "a{502}", "a{501,}", "a{2147483647}", "ab{335}",
+                "[ab]{502}", "(a|b){251}", "(a{20}){26}", "a{2,31}", "a{2,32}",
+                "a{0,31}", "a{0,32}", "a{32,2}", "a{100,104}"):
+    compare("%%\n" + pattern + " ;\n%%\n")
+for size in (19, 20, 21, 22, 23):
+    compare(f"%e {size}\n%%\na{{11}} ;\n%%\n", "-n")
+compare("%e 1100\n%%\na{2,32} ;\n%%\n", "-n")
+
 # A reversed range excludes the lower endpoint unless another entry
 # includes it. Lex warns when a range crosses ASCII letter/digit groups.
 for pattern in ("[z-a]", "[9-0]", "[a-zA-Z_]", "[A-z]", "[z-A]", "[^Z-A]", "[a-b-c]",

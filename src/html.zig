@@ -193,10 +193,14 @@ pub const LexTrace = struct {
         };
     }
 
-    fn incomplete(l: *LexTrace, saved: Str) void {
+    fn rewindIncomplete(l: *LexTrace, saved: Str) void {
         l.warn("incomplete tag at end of page", .{});
-        const out = l.out orelse return;
         l.backup(saved[saved.len..], saved);
+    }
+
+    fn incomplete(l: *LexTrace, saved: Str) void {
+        l.rewindIncomplete(saved);
+        const out = l.out orelse return;
         // gettag rolls back without increasing the token count. _gettoks
         // prints the preceding token again, if one exists.
         if (!l.failed) out.writeAll(l.previous) catch {
@@ -318,23 +322,33 @@ pub const Scanner = struct {
             if (s.trace) |l| l.backup(tail[1 + @as(usize, utf.decode(tail[1..]).?.width) ..], tail[1..]);
             const closing = tail[1] == '/';
             const inside = tail[1 + @as(usize, @intFromBool(closing)) ..];
-            if (inside.len == 0) {
-                complete = false;
-            } else if (std.ascii.isAlphabetic(inside[0])) {
-                if (tagToken(inside, closing, s.trace)) |tag| {
-                    var end = inside[tag.text.len + tag.attrs.len ..];
-                    if (end[0] == '>') end = end[1..];
-                    if (s.trace) |l| l.backup(end, tail);
-                    if (closing and tag.is("script")) {
-                        s.script = input[0..i];
-                        s.rest = tail;
-                        return complete;
+            var probe_end: ?Str = null;
+            if (inside.len != 0) {
+                if (inside[0] == '!') {
+                    // Only <! skips a line. A </! probe goes through gettag,
+                    // which rolls back even a complete comment into raw text.
+                    probe_end = afterComment(inside[1..], s.trace);
+                } else if (std.ascii.isAlphabetic(inside[0])) {
+                    if (tagToken(inside, closing, s.trace)) |tag| {
+                        const end = inside[tag.text.len + tag.attrs.len ..];
+                        probe_end = end[@intFromBool(end[0] == '>')..];
+                        if (closing and tag.is("script")) {
+                            if (s.trace) |l| l.backup(probe_end.?, tail);
+                            s.script = input[0..i];
+                            s.rest = tail;
+                            return complete;
+                        }
                     }
-                } else complete = false;
-            } else if (s.trace) |l| {
-                l.backup(inside[utf.decode(inside).?.width..], tail[1..]);
-                l.backup(tail[1..], tail);
+                } else {
+                    if (s.trace) |l| l.backup(inside[utf.decode(inside).?.width..], tail[1..]);
+                    probe_end = tail[1..];
+                }
             }
+            if (probe_end == null) {
+                if (s.trace) |l| l.rewindIncomplete(tail[1..]);
+                complete = false;
+            }
+            if (s.trace) |l| l.backup(probe_end orelse tail[1..], tail);
             pos = i + 1;
         }
         s.script = input;
@@ -348,6 +362,18 @@ pub const Scanner = struct {
         if (std.mem.startsWith(u8, tail, "\r")) tail = tail[1..];
         if (std.mem.startsWith(u8, tail, "\n")) tail = tail[1..];
         return tail;
+    }
+
+    fn afterComment(after_bang: Str, trace: ?*LexTrace) ?Str {
+        if (std.mem.startsWith(u8, after_bang, "--")) {
+            if (trace) |l| l.comment(after_bang);
+            if (std.mem.find(u8, after_bang[2..], "-->")) |end|
+                return after_bang[end + 5 ..];
+        }
+        // Without a complete comment terminator, comment() falls back
+        // to the first '>' like other declarations.
+        const end = std.mem.findScalar(u8, after_bang, '>') orelse return null;
+        return after_bang[end + 1 ..];
     }
 
     // Omitted declarations and zero bytes can split borrowed script text.
@@ -422,16 +448,9 @@ pub const Scanner = struct {
                 continue;
             }
             if (inside[0] == '!') {
-                if (std.mem.startsWith(u8, inside, "!--")) {
-                    if (s.trace) |l| l.comment(inside[1..]);
-                    if (std.mem.find(u8, inside[3..], "-->")) |end| {
-                        s.rest = inside[end + 6 ..];
-                        continue;
-                    }
-                }
-                // Without a complete comment terminator, comment()
-                // falls back to the first '>' like other declarations.
-                if (std.mem.findScalar(u8, inside, '>')) |end| s.rest = inside[end + 1 ..] else if (s.trace) |l| l.incomplete(s.rest);
+                if (afterComment(inside[1..], s.trace)) |end| {
+                    s.rest = end;
+                } else if (s.trace) |l| l.incomplete(s.rest);
                 continue;
             }
             if (!std.ascii.isAlphabetic(inside[0])) {
@@ -1063,6 +1082,23 @@ test "libhtml lexer traces script lookahead and byte offsets before parsing" {
     try t.expectEqualStrings("λ", doc.items.?.data.text.s);
 }
 
+test "libhtml script lookahead rewinds incomplete declarations before emitting raw text" {
+    const t = std.testing;
+    var output = std.Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    var doc = try parseDocument(t.allocator, "before<script>x</!--unfinished", "", .utf8, .{
+        .warnings = &output.writer,
+        .debug_lex = &output.writer,
+        .trace_tokens = true,
+    });
+    defer doc.deinit();
+    try t.expectEqualStrings("_gettoks starts, ts.i=0, ts.edata=30\nlex: got token [0]'before'\n" ++
+        "lex: backup; i=17, savei=16\nlex: backup; i=30, savei=18\n" ++
+        "warning: incomplete tag at end of page\nlex: backup; i=30, savei=16\n" ++
+        "lex: backup; i=16, savei=15\nlex: got token [14]'x</!--unfinished'\n" ++
+        "lex: returning 2 tokens\n", output.writer.buffered());
+}
+
 test "libhtml lexer summary includes backups without printing tokens" {
     const t = std.testing;
     var output = std.Io.Writer.Allocating.init(t.allocator);
@@ -1303,7 +1339,7 @@ test "libhtml gettag abandons a tag only for the signed minus-one entity sentine
 
 test "libhtml script probes use ordinary tag recovery and retain raw text" {
     const t = std.testing;
-    for ([_]Str{ "x<foo", "x</", "z</script ", "z</script", "z</script bad='oops>shown", "x<y+z" }) |data| {
+    for ([_]Str{ "x<foo", "x</", "x</!", "x</!--oops", "z</script ", "z</script", "z</script bad='oops>shown", "x<y+z" }) |data| {
         const markup = try std.mem.concat(t.allocator, u8, &.{ "<script>", data });
         defer t.allocator.free(markup);
         var scan = Scanner{ .rest = markup };

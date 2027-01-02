@@ -84,7 +84,36 @@ fn copy(io: Io, r: *Io.Reader, w: *Io.Writer, start: u64, len: ?u64, verbose: bo
     try w.flush();
 }
 
-fn fetch(io: Io, a: Alloc, out: *Io.Writer, url: Str, opts: Options) !void {
+const Action = enum { full, partial, redirect, unchanged, unsatisfiable };
+
+// Reject HTTP errors before displaying headers with -h.
+fn checkStatus(name: Str, code: u16) !Action {
+    const message: Str = switch (code) {
+        200, 201, 202 => return .full,
+        206 => return .partial,
+        301, 302, 303, 307, 308 => return .redirect,
+        304 => return .unchanged,
+        416 => return .unsatisfiable,
+        204 => "No Content",
+        400 => "Bad Request",
+        401, 402 => "Unauthorized",
+        403 => "Forbidden by server",
+        404 => "Not found on server",
+        407 => "Proxy authentication required",
+        500 => "Server choked",
+        501 => "Server can't do it!",
+        502 => "Bad gateway",
+        503 => "Service unavailable",
+        else => {
+            std.debug.print("{s}: Unknown response code {d}\n", .{ name, code });
+            return error.HttpStatus;
+        },
+    };
+    std.debug.print("{s}: {s}\n", .{ name, message });
+    return error.HttpStatus;
+}
+
+fn fetch(io: Io, a: Alloc, name: Str, out: *Io.Writer, url: Str, opts: Options) !void {
     var opt = opts;
     if (std.mem.findAny(u8, url, "\r\n ") != null) return error.InvalidUrl;
     var uri = try Uri.parse(url);
@@ -95,7 +124,7 @@ fn fetch(io: Io, a: Alloc, out: *Io.Writer, url: Str, opts: Options) !void {
     } else null;
     if (stat) |s| if (s.kind != .file) return error.NotRegularFile;
     if (opt.proxy) |proxy| try valid(proxy);
-    for (0..11) |_| {
+    for (0..32) |_| {
         try valid(uri);
         const stream = try connect(io, opt.proxy orelse uri);
         defer stream.close(io);
@@ -109,6 +138,8 @@ fn fetch(io: Io, a: Alloc, out: *Io.Writer, url: Str, opts: Options) !void {
         const raw = try http.receiveHead();
         const head = try std.http.Client.Response.Head.parse(raw);
         if (opt.debug) std.debug.print("hget <- {s}", .{raw});
+        const action = try checkStatus(name, @backingInt(head.status));
+        var location: ?Str = null;
         var lines = std.mem.splitSequence(u8, raw, "\r\n");
         _ = lines.next();
         var stamp: ?u32 = null;
@@ -118,14 +149,20 @@ fn fetch(io: Io, a: Alloc, out: *Io.Writer, url: Str, opts: Options) !void {
             if (line.len == 0) break;
             const i = std.mem.findScalar(u8, line, ':') orelse continue;
             const value = std.mem.trim(u8, line[i + 1 ..], " \t");
+            if (std.ascii.eqlIgnoreCase(line[0..i], "Location")) location = value;
+            if (std.ascii.eqlIgnoreCase(line[0..i], "URI") and value.len > 0 and value[0] == '<')
+                location = std.mem.sliceTo(value[1..], '>');
             if (std.ascii.eqlIgnoreCase(line[0..i], "Last-Modified")) stamp = httpd.date(value) catch null;
             if (std.ascii.eqlIgnoreCase(line[0..i], "Content-Range")) range = value;
         }
         var start: u64 = 0;
         var length = head.content_length;
-        switch (@backingInt(head.status)) {
-            301, 302, 303, 307, 308 => {
-                const loc = head.location orelse return error.MissingLocation;
+        switch (action) {
+            .redirect => {
+                const loc = location orelse {
+                    std.debug.print("{s}: redirect: no URL\n", .{name});
+                    return error.HttpStatus;
+                };
                 if (std.mem.findAny(u8, loc, "\r\n ") != null) return error.InvalidLocation;
                 var aux = try a.alloc(u8, 2 * headbuf.len);
                 @memcpy(aux[0..loc.len], loc);
@@ -133,22 +170,18 @@ fn fetch(io: Io, a: Alloc, out: *Io.Writer, url: Str, opts: Options) !void {
                 if (head.status != .temporary_redirect and head.status != .permanent_redirect) opt.post = null;
                 continue;
             },
-            204, 304 => return,
-            416 => if (stat) |s| {
+            .unchanged => return,
+            .unsatisfiable => if (stat) |s| {
                 if (range) |v| if (std.mem.startsWith(u8, v, "bytes */") and try std.fmt.parseInt(u64, v[8..], 10) == s.size) return;
                 return error.InvalidRange;
             } else return error.InvalidRange,
-            200, 201, 202 => {},
-            206 => {
+            .full => {},
+            .partial => {
                 if (stat == null or opt.post != null) return error.UnexpectedRange;
                 start = stat.?.size;
                 const need = try suffixLength(range orelse return error.InvalidRange, start);
                 if (length != null and length.? != need) return error.InvalidRange;
                 length = need;
-            },
-            else => {
-                std.debug.print("hget: {d} {s}\n", .{ @backingInt(head.status), head.reason });
-                return error.HttpStatus;
             },
         }
         var bodybuf: [8192]u8 = undefined;
@@ -173,12 +206,17 @@ fn fetch(io: Io, a: Alloc, out: *Io.Writer, url: Str, opts: Options) !void {
     return error.TooManyRedirects;
 }
 
-fn usage() u8 {
-    std.debug.print("usage: hget [-dhv] [-o outfile] [-p body] [-x netmtpt] url\n", .{});
+fn usage(name: Str) u8 {
+    std.debug.print("usage: {s} [-hv] [-o outfile] [-p body] [-x netmtpt] url\n", .{name});
     return 1;
 }
 
-pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, argv: Args, out: *Io.Writer) !u8 {
+pub fn run(io: Io, alloc: Alloc, env: *const std.process.Environ.Map, name: Str, argv: Args, out: *Io.Writer) !u8 {
+    // Redirect URIs may borrow earlier URLs, and repeated -p options
+    // concatenate into the request body. Keep both alive through fetch.
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
     var opt: Options = .{};
     var args = argv;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
@@ -191,7 +229,7 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, argv: Args, ou
             'v' => opt.verbose = true,
             'o', 'p', 'x' => {
                 const value = if (i < arg.len) arg[i..] else blk: {
-                    if (args.len == 0) return usage();
+                    if (args.len == 0) return usage(name);
                     const v = args[0];
                     args = args[1..];
                     break :blk v;
@@ -199,19 +237,19 @@ pub fn run(io: Io, a: Alloc, env: *const std.process.Environ.Map, argv: Args, ou
                 switch (c) {
                     'o' => opt.file = value,
                     'p' => opt.post = if (opt.post) |p| try std.fmt.allocPrint(a, "{s}&{s}", .{ p, value }) else value,
-                    else => if (!std.mem.eql(u8, value, "/net")) return usage(),
+                    else => if (!std.mem.eql(u8, value, "/net")) return usage(name),
                 }
                 break;
             },
-            else => return usage(),
+            else => return usage(name),
         };
     }
-    if (args.len != 1) return usage();
+    if (args.len != 1) return usage(name);
     if (env.get("httpproxy")) |v| if (v.len > 0) {
-        opt.proxy = Uri.parse(v) catch return usage();
+        opt.proxy = Uri.parse(v) catch return usage(name);
     };
-    fetch(io, a, out, args[0], opt) catch |err| {
-        if (err != error.HttpStatus) std.debug.print("hget: {s}\n", .{@errorName(err)});
+    fetch(io, a, name, out, args[0], opt) catch |err| {
+        if (err != error.HttpStatus) std.debug.print("{s}: {s}\n", .{ name, @errorName(err) });
         return 1;
     };
     return 0;

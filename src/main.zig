@@ -351,7 +351,7 @@ fn dispatch(io: Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Ma
         .marshal => return @import("marshal.zig").run(io, alloc, env, user, args, out),
         .auxpm => return @import("auxpm.zig").run(io, alloc, args, out),
         .troff2png => return @import("troff2png.zig").run(io, alloc, env, args, out),
-        .hget => return @import("hget.zig").run(io, alloc, env, args, out),
+        .hget => return @import("hget.zig").run(io, alloc, env, if (direct != null) self else argv[0], args, out),
         .fontsrv => return @import("fontsrv.zig").run(io, alloc, user, env, args, out),
         .grep, .g => return @import("grep.zig").run(io, alloc, args, cmd == .g, out),
         .time => return @import("time.zig").run(io, alloc, args),

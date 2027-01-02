@@ -35,13 +35,56 @@ fn awaitsBody(words: Words) bool {
     return false;
 }
 
-fn tokens(a: Alloc, script: Str) !Words {
+const RedirectIssue = struct {
+    prefix: Words = &.{},
+    offset: usize = 0,
+    token: Str = "",
+    message: Str = "syntax error",
+    followup: ?Str = null,
+};
+
+// Scan only the descriptor grammar. Descriptor limits for the child process
+// are separate from lexical errors, which can occur even in skipped commands.
+fn descriptorEnd(script: Str, first: usize, pipe: bool) usize {
+    var i = first;
+    while (i < script.len and std.ascii.isDigit(script[i])) i += 1;
+    if (i > first and i < script.len and script[i] == '=') {
+        i += 1;
+        const source = i;
+        while (i < script.len and std.ascii.isDigit(script[i])) i += 1;
+        if (pipe and source == i) return i;
+    }
+    if (i > first and i < script.len and script[i] == ']') i += 1;
+    return i;
+}
+
+// rc/lex.c puts the first byte after '[' into tok before its digit loop,
+// so the first digit appears twice in yyerror's token.
+fn descriptorToken(a: Alloc, script: Str, start: usize, first: usize, end: usize, newline: bool) !Str {
+    const lead = if (first < script.len) script[first .. first + 1] else if (newline) "\n" else "\xff";
+    // Both << and <> record the opening byte twice.
+    const op = if (script[start] == '<' and first == start + 3) "<<[" else script[start..first];
+    return std.mem.concat(a, u8, &.{ op, lead, script[first..end] });
+}
+
+fn tokens(a: Alloc, script: Str, newline: bool, issue: *RedirectIssue) !Words {
+    var complete: usize = 0;
+    var depth: usize = 0;
+    var needs_target = false;
     var list: std.ArrayList(Str) = .empty;
     var i: usize = 0;
     while (i < script.len) {
         const start = i;
         const c = script[i];
         i += 1;
+        if (needs_target and std.mem.findScalar(u8, "\n;})&^", c) != null) {
+            issue.* = .{ .prefix = list.items[0..complete], .offset = start, .token = switch (c) {
+                '\n' => "",
+                '&' => if (i < script.len and script[i] == '&') "&&" else "&",
+                else => script[start..i],
+            } };
+            return error.RedirectSyntax;
+        }
         switch (c) {
             ' ', '\t', '\r' => continue,
             '#' => {
@@ -51,6 +94,7 @@ fn tokens(a: Alloc, script: Str) !Words {
             '\n' => {
                 if (awaitsBody(list.items)) continue;
                 try list.append(a, ";");
+                if (depth == 0) complete = list.items.len;
                 continue;
             },
             ';', '{', '}', '(', ')', '<' => {},
@@ -68,13 +112,43 @@ fn tokens(a: Alloc, script: Str) !Words {
                 if (quoted) return error.UnclosedQuote;
             },
         }
-        // rc/lex.c consumes an adjacent descriptor specification as
-        // part of the arrow. A space before '[' leaves a filename.
-        if ((c == '<' or c == '>') and i < script.len and script[i] == '[') {
-            i = (std.mem.indexOfScalarPos(u8, script, i, ']') orelse return error.BadRedirect) + 1;
-            _ = try Redirect.parse(script[start..i]);
+        if (c == '(' or c == '{') depth += 1;
+        if (c == ')' or c == '}') depth -|= 1;
+        const pipe = c == '|' and i == start + 1;
+        const redirect = c == '<' or c == '>';
+        if (redirect or c == '|') {
+            const open = if (c == '<' and i < script.len and (script[i] == '<' or script[i] == '>')) i + 1 else i;
+            const spec = (redirect or pipe) and open < script.len and script[open] == '[';
+            const first = open + 1;
+            const end = if (spec) descriptorEnd(script, first, pipe) else open;
+            const malformed = spec and (end == first or script[end - 1] != ']');
+            if (malformed or needs_target) {
+                issue.* = .{
+                    .prefix = list.items[0..complete],
+                    .offset = start,
+                    .token = if (spec) try descriptorToken(a, script, start, first, end, newline) else script[start..end],
+                };
+                if (malformed) {
+                    issue.message = if (pipe) "pipe syntax" else "redirection syntax";
+                    // The reference lexer returns EOF after yyerror. A
+                    // partially parsed command then reports a second error.
+                    if (depth != 0 or needs_target) {
+                        issue.followup = "syntax error";
+                    } else if (list.items.len > complete) issue.followup = "missing newline at end of line";
+                }
+                return error.RedirectSyntax;
+            }
+            if (spec and redirect and open == i) {
+                i = end;
+                _ = try Redirect.parse(script[start..i]);
+            }
         }
+        needs_target = redirect and std.mem.findScalar(u8, script[start..i], '=') == null;
         try list.append(a, script[start..i]);
+    }
+    if (needs_target) {
+        issue.* = .{ .prefix = list.items[0..complete], .offset = script.len, .token = if (newline) "" else "EOF" };
+        return error.RedirectSyntax;
     }
     return list.items;
 }
@@ -387,6 +461,39 @@ const Shell = struct {
             if (matching) try list.appendSlice(sh.a, value.?) else for (value.?) |pat| try glob.expand(sh.a, sh.io, sh.cwd, pat, &list);
         }
         return list.items;
+    }
+
+    fn parseScript(sh: *Shell, script: Str, name: ?Str, prompt: bool, newline: bool) anyerror!?Words {
+        var issue: RedirectIssue = .{};
+        return tokens(sh.a, script, newline, &issue) catch |err| {
+            if (err != error.RedirectSyntax) return err;
+            // rc compiles one complete line at a time. Never run a partial
+            // line, even the commands before a semicolon on that line.
+            try sh.eval(issue.prefix);
+            if (sh.exiting) return null;
+            try sh.out.flush();
+            const line = 2 + std.mem.countScalar(u8, script[0..issue.offset], '\n');
+            var msg = Io.Writer.Allocating.init(sh.a);
+            try msg.writer.writeAll("rc: ");
+            if (name) |file| {
+                try msg.writer.print("{s}:", .{file});
+                if (!prompt) try msg.writer.print("{d}:", .{line});
+                try msg.writer.writeByte(' ');
+            } else try msg.writer.print("line {d}: ", .{line});
+            if (issue.token.len != 0) {
+                try msg.writer.writeAll("token ");
+                try @import("flags.zig").quote(&msg.writer, issue.token);
+                try msg.writer.writeAll(": ");
+            }
+            std.debug.print("{s}{s}\n", .{ msg.written(), issue.message });
+            if (issue.followup) |next| std.debug.print("{s}{s}\n", .{ msg.written(), next });
+            sh.assignStatus(try sh.one(issue.followup orelse issue.message));
+            return null;
+        };
+    }
+
+    fn evalScript(sh: *Shell, script: Str, name: ?Str) anyerror!void {
+        if (try sh.parseScript(script, name, false, name == null)) |words| try sh.eval(words);
     }
 
     fn eval(sh: *Shell, words: Words) anyerror!void {
@@ -746,7 +853,7 @@ const Shell = struct {
         } else if (eq(args[0], "eval")) {
             if (args.len == 1) return sh.commandError("Usage: eval cmd ...");
             sh.status_words = previous;
-            try sh.eval(try tokens(sh.a, try std.mem.join(sh.a, " ", args[1..])));
+            try sh.evalScript(try std.mem.join(sh.a, " ", args[1..]), null);
         } else if (eq(args[0], ".") and args.len >= 2) {
             try sh.sourceFile(args[1], args[2..]);
         } else if (eq(args[0], "exec")) {
@@ -800,7 +907,7 @@ const Shell = struct {
                 error.FileNotFound, error.NotDir => continue,
                 else => return err,
             };
-            return sh.eval(try tokens(sh.a, body));
+            return sh.evalScript(body, name);
         }
         return error.FileNotFound;
     }
@@ -1172,7 +1279,7 @@ fn interactive(sh: *Shell) !void {
             else => return err,
         };
         if (eof and source.written().len == 0) break;
-        const words = tokens(sh.a, source.written()) catch |err| switch (err) {
+        const words = sh.parseScript(source.written(), "/dev/stdin", true, !eof) catch |err| switch (err) {
             error.UnclosedQuote => {
                 if (eof) return err;
                 try source.writer.writeByte('\n');
@@ -1180,16 +1287,21 @@ fn interactive(sh: *Shell) !void {
             },
             else => return err,
         };
+        if (words == null) {
+            source = Io.Writer.Allocating.init(sh.a);
+            if (eof) break;
+            continue;
+        }
         var depth: i32 = 0;
-        for (words) |word| {
+        for (words.?) |word| {
             if (is(word, &.{ "(", "{" })) depth += 1;
             if (is(word, &.{ ")", "}" })) depth -= 1;
         }
-        if (!eof and (depth > 0 or awaitsBody(words))) {
+        if (!eof and (depth > 0 or awaitsBody(words.?))) {
             try source.writer.writeByte(if (depth > 0) '\n' else ' ');
             continue;
         }
-        sh.eval(words) catch |err| {
+        sh.eval(words.?) catch |err| {
             std.debug.print("rc: {s}\n", .{@errorName(err)});
             sh.status = 1;
         };
@@ -1267,7 +1379,7 @@ pub fn run(io: Io, alloc: Alloc, env: *const Env, argv: []const [:0]const u8, ou
     if (sh.flags['l']) {
         const profile = try std.fs.path.join(a, &.{ home, "lib", "profile" });
         if (Io.Dir.cwd().readFileAlloc(io, profile, a, .unlimited)) |data| {
-            try sh.eval(try tokens(a, data));
+            try sh.evalScript(data, profile);
             if (sh.exiting) return sh.exitCode();
             sh.status = 0;
         } else |err| switch (err) {
@@ -1276,11 +1388,11 @@ pub fn run(io: Io, alloc: Alloc, env: *const Env, argv: []const [:0]const u8, ou
         }
     }
     sh.check_errors = sh.flags['e'];
-    if (code) |src| try sh.eval(try tokens(a, src));
+    if (code) |src| try sh.evalScript(src, if (sh.flags['c']) null else name);
     if (talk and !sh.flags['c']) try interactive(&sh) else if (code == null) {
         var buf: [4096]u8 = undefined;
         var input = Io.File.stdin().readerStreaming(io, &buf);
-        try sh.eval(try tokens(a, try input.interface.allocRemaining(a, .unlimited)));
+        try sh.evalScript(try input.interface.allocRemaining(a, .unlimited), name);
     }
     return sh.exitCode();
 }
@@ -1297,15 +1409,17 @@ test "rc descriptor redirects consume only an adjacent bracket specification" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const words = try tokens(a, "echo err >[1=2]suffix >>[2]log <[0]input > [1=2] '>[1=2]'");
+    var issue: RedirectIssue = .{};
+    const words = try tokens(a, "echo err >[1=2]suffix >>[2]log <[0]input > [1=2] '>[1=2]'", true, &issue);
     const expected = [_]Str{ "echo", "err", ">[1=2]", "suffix", ">>[2]", "log", "<[0]", "input", ">", "[1=2]", "'>[1=2]'" };
     try t.expectEqual(expected.len, words.len);
     for (expected, words) |want, got| try t.expectEqualStrings(want, got);
     try t.expectEqual(Redirect{ .fd = 1, .source = 2 }, try Redirect.parse(words[2]));
     try t.expectEqual(Redirect{ .fd = 2 }, try Redirect.parse(words[4]));
     try t.expectEqual(Redirect{ .fd = 2, .close = true }, try Redirect.parse(">[2=]"));
-    for ([_]Str{ ">[1=2", ">[a]", ">[1=-1]", ">[1=2=1]", ">[]", ">[2=3]" }) |bad|
-        try t.expectError(error.BadRedirect, tokens(a, bad));
+    for ([_]Str{ ">[1=2", ">[a]", ">[1=-1]", ">[1=2=1]", ">[]", "|[2=]", "echo >", "echo >;" }) |bad|
+        try t.expectError(error.RedirectSyntax, tokens(a, bad, true, &issue));
+    try t.expectError(error.BadRedirect, tokens(a, ">[2=3]", true, &issue));
 }
 
 test "rc subscripts bound decimal ranges before slicing" {
