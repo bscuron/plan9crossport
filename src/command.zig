@@ -69,6 +69,7 @@ pub const Command = enum {
     devdraw,
     auxclog,
     readcons,
+    netkey,
     quote1,
     quote2,
     web,

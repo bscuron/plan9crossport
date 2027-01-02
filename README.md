@@ -285,6 +285,7 @@ are separate processes and require an installation of their own.
 | `ndbmkhosts` | Generate domain, equivalence, and host listings in `/lib/ndb` |
 | `acme [-ar] [-l session] [-c columns] [-W size] [-f font] [-F alternate] [files ...]` | [Edit files in stacked windows and resizable columns](#acme). Serve window files over 9P when a namespace is available. |
 | `adict` | Browse installed dictionaries in Acme windows |
+| `netkey` | Read a password and decimal challenges from the controlling terminal, print legacy Plan 9 responses to stdout and quit on an empty challenge. Refuses to run with `service=cpu` |
 | `readcons`, `auxclog` | Prompt on the controlling terminal and append timestamped console records |
 | `devdraw` | Serve the window system protocol on standard I/O offscreen or in a native window |
 | `Getdir` | Refresh an Acme directory listing and reset the selection |
@@ -1197,6 +1198,11 @@ owned filename completion with `deinit()`.
 `plan9.mp` provides multiprecision integer conversion and arithmetic.
 `strtomp` returns a value and an unconsumed suffix. Call `deinit()` on
 the value and release strings returned by `mptoa` with the caller’s allocator.
+
+For legacy Plan 9 authentication, `plan9.authsrv.passtokey` writes a
+seven-byte key and `plan9.netcrypt` returns eight hexadecimal response
+bytes. Erase the key after use. These routines implement the historical
+DES protocol for compatibility with existing systems.
 
 `plan9.libsec` exposes Zig checksum states under their Plan 9 names.
 `readcert` and `readcertchain` decode PEM data without validating certificates.

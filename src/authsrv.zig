@@ -61,3 +61,25 @@ test "libauthsrv terminates names only when decoding and leaves binary data inta
         try t.expectError(error.NoSpaceLeft, convTR2M(&decoded, result[0..i]));
     }
 }
+
+pub const DESKEYLEN = 7;
+
+/// Legacy libauthsrv password conversion. The caller must erase the key.
+pub fn passtokey(key: *[DESKEYLEN]u8, password: []const u8) void {
+    var buf: [ANAMELEN]u8 = @splat(' ');
+    defer std.crypto.secureZero(u8, &buf);
+    const n = std.mem.sliceTo(password[0..@min(password.len, ANAMELEN - 1)], 0).len;
+    @memcpy(buf[0..n], password[0..n]);
+    buf[n] = 0;
+    var pos: usize = 0;
+    while (true) {
+        const block = buf[pos..][0..8];
+        inline for (0..DESKEYLEN) |i| {
+            key[i] = (block[i] >> i) +% (block[i + 1] << (7 - i));
+        }
+        if (pos + 8 >= n) break;
+        // A short final block overlaps the end of the preceding one.
+        pos = @min(pos + 8, n - 8);
+        @import("des.zig").encryptBlock(key, buf[pos..][0..8]);
+    }
+}

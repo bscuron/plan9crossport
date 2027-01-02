@@ -1,5 +1,6 @@
 // Public Zig APIs shared by Plan 9 programs.
 pub const auth = @import("auth.zig");
+pub const netcrypt = @import("netkey.zig").netcrypt;
 pub const authsrv = @import("authsrv.zig");
 pub const mp = @import("mp.zig");
 pub const libsec = @import("libsec.zig");

@@ -42,6 +42,10 @@ fn reason(comptime code: anytype, fallback: []const u8) []const u8 {
     return fallback;
 }
 
+pub fn successText() []const u8 {
+    return reason(.SUCCESS, "Success");
+}
+
 pub fn errorText(err: anyerror) []const u8 {
     return switch (err) {
         error.FileNotFound => reason(.NOENT, "No such file or directory"),

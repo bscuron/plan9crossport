@@ -82,6 +82,13 @@ for args, service in [([], "cpu"), (["--"], "cpu"), (["-x"], "cpu"),
         actual = rejected(port, args, service)
         assert actual == expected, (port, args, expected, actual)
 
+# Without a controlling terminal, sysfatal prefixes the error with argv[0].
+stdout, stderr = rejected(reference, [], "")
+suffix = stderr.removeprefix(os.fsencode(reference[0]))
+assert suffix.startswith(b": reading password: "), stderr
+for port in ports:
+    assert rejected(port, [], "") == (stdout, os.fsencode(port[-1]) + suffix)
+
 for password in (b"", b"a", b"password", b"123456789", b"\xff\xc3\xa9",
                  b"0123456789abcdef", b"abcdefghijklmnopqrstuvwxyz0",
                  b"abcdefghijklmnopqrstuvwxyz0123456789"):

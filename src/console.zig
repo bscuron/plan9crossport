@@ -68,12 +68,20 @@ pub fn readcons(io: Io, a: Alloc, argv: Args, out: *Io.Writer) !u8 {
 /// A cancelled or unavailable prompt returns null. The caller owns the raw
 /// bytes and should erase a secret answer before freeing it.
 pub fn readPrompt(io: Io, a: Alloc, prompt: Str, default: ?Str, secret: bool) !?[]u8 {
+    return promptChecked(io, a, prompt, default, secret) catch |err| switch (err) {
+        error.OutOfMemory, error.ReadFailed, error.WriteFailed => return err,
+        else => return null,
+    };
+}
+
+/// Keep terminal setup errors for callers that report lib9's %r.
+pub fn promptChecked(io: Io, a: Alloc, prompt: Str, default: ?Str, secret: bool) !?[]u8 {
     const cwd = Io.Dir.cwd();
-    const input = cwd.openFile(io, if (windows) "CONIN$" else "/dev/tty", .{ .mode = if (windows) .read_only else .read_write }) catch return null;
+    const input = try cwd.openFile(io, if (windows) "CONIN$" else "/dev/tty", .{ .mode = if (windows) .read_only else .read_write });
     defer input.close(io);
-    const terminal = if (windows) cwd.openFile(io, "CONOUT$", .{ .mode = .write_only }) catch return null else input;
+    const terminal = if (windows) try cwd.openFile(io, "CONOUT$", .{ .mode = .write_only }) else input;
     defer if (windows) terminal.close(io);
-    const saved = if (secret) silence(input) catch return null else null;
+    const saved = if (secret) try silence(input) else null;
     defer if (saved) |mode| {
         restore(input, mode);
         terminal.writeStreamingAll(io, "\n") catch {};
