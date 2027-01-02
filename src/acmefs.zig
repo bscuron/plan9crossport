@@ -2556,8 +2556,9 @@ const Session = struct {
     fn writeText(s: *Session, f: *Fid, data: Str) !void {
         const n = f.node;
         const h = s.h;
-        // Each 9P write can end partway through a UTF-8 rune. Keep the
-        // incomplete tail on the fid, away from body, tag and event offsets.
+        // xfidwrite uses fullrunewrite for streams but cvttorunes for
+        // QWdata. Each addressed replacement consumes its whole message,
+        // including incomplete UTF-8, even if no runes survive NUL removal.
         const bytes = if (f.pending == 0) data else blk: {
             if (f.pending + data.len > s.buf.len) return error.TooLarge;
             @memcpy(s.buf[0..f.pending], f.partial[0..f.pending]);
@@ -2565,7 +2566,7 @@ const Session = struct {
             break :blk s.buf[0 .. f.pending + data.len];
         };
         var end = bytes.len;
-        if (end != 0) {
+        if (n.kind != .data and end != 0) {
             var lead = end - 1;
             while (lead > 0 and end - lead < 4 and bytes[lead] & 0xc0 == 0x80) lead -= 1;
             const size = std.unicode.utf8ByteSequenceLength(bytes[lead]) catch 1;
@@ -2592,7 +2593,11 @@ const Session = struct {
                 const buffer = &w.edit_output.?;
                 if (text.len > 4 * 1024 * 1024 - buffer.items.len) return error.TooLarge;
                 try buffer.appendSlice(h.a, text);
-            } else if (n.kind == .wrsel) try f.writeSelection(h, w, text) else if (text.len != 0 or bytes.len == 0) try w.write(h, n.kind, text);
+            } else if (n.kind == .wrsel) {
+                try f.writeSelection(h, w, text);
+            } else if (n.kind == .data or text.len != 0 or bytes.len == 0) {
+                try w.write(h, n.kind, text);
+            }
         }
         f.pending = bytes.len - end;
         @memcpy(f.partial[0..f.pending], bytes[end..]);
@@ -17495,6 +17500,35 @@ test "Acme clean preserves the pending typing menu until a click or a body read"
     w.events.clearRetainingCapacity();
     try w.control(&h, "clean");
     try t.expectEqualStrings("Fd15 25 0 0 \nFi15 16 0 1 |\n", w.events.items);
+}
+
+test "Acme 9P data writes decode each replacement independently and delete on NUL" {
+    const t = std.testing;
+    var h = Host{ .io = t.io, .a = t.allocator, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("");
+    var s = Session{ .h = &h };
+    defer s.reset();
+    try s.fids.put(h.a, 1, .{ .node = .{ .kind = .data, .id = w.id } });
+    _ = try s.dispatch(&.{ .kind = .Topen, .fid = 1, .mode = 2 }, h.io);
+    try w.write(&h, .body, "abcde");
+    try w.write(&h, .addr, "#1,#3");
+    for ([_]struct { Str, Str, usize }{
+        .{ "λ"[0..1], "a�de", 2 },
+        .{ "λ"[1..], "a��de", 3 },
+        .{ "λ", "a��λde", 4 },
+        .{ "\x00", "a�λde", 1 },
+        .{ "", "aλde", 1 },
+    }) |case| {
+        const data, const result, const after = case;
+        if (after == 1) try w.write(&h, .addr, "#1,#2");
+        const reply = try s.dispatch(&.{ .kind = .Twrite, .fid = 1, .data = data }, h.io);
+        try t.expectEqual(.Rwrite, reply.kind);
+        try t.expectEqual(data.len, reply.count);
+        try t.expectEqualStrings(result, w.doc.body.items);
+        try t.expectEqual(after, runes(result[0..w.addr.start]));
+        try t.expectEqual(w.addr.start, w.addr.end);
+    }
 }
 
 test "Acme 9P data and xdata advance only by complete runes on short reads" {
