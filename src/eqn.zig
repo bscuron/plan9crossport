@@ -431,6 +431,15 @@ fn fontCode(a: Allocator, face: Str) !Str {
     return std.mem.concat(a, u8, &.{ "(", face });
 }
 
+// globfont recognizes lower-case two-byte prefixes and stores at
+// most two bytes of other face names. Local font operands are literal.
+fn globalFontCode(a: Allocator, face: Str) !Str {
+    if (starts(face, "ro")) return "1";
+    if (starts(face, "it")) return "2";
+    if (starts(face, "bo")) return "3";
+    return fontCode(a, face[0..@min(face.len, 2)]);
+}
+
 // The C lexer writes .lf as soon as it switches files. Keep those
 // requests in the token stream so they appear between box operations.
 const Token = union(enum) {
@@ -872,7 +881,7 @@ const Parser = struct {
                 .tune => |param| try p.ctx.tune(param.name, param.value),
                 .font => |face| {
                     p.ctx.quoted_font = null;
-                    p.ctx.global_font = try fontCode(p.ctx.a, face);
+                    p.ctx.global_font = try globalFontCode(p.ctx.a, face);
                 },
                 .size => |arg| {
                     const size = if (sizePrefix(arg)) try pointSize(arg, p.ctx.base_points) else p.ctx.base_points;
