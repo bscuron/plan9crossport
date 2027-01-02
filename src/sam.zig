@@ -221,7 +221,20 @@ const Editor = struct {
     close_warned: bool = false,
     io: ?Io = null,
     name: Str = "",
-    const Snapshot = struct { text: Str, name: Str, dot: Range, mark: Range, serial: usize, revision: usize, modified: bool, range_log: []const RangeEdit = &.{} };
+    menu_name: ?Str = null,
+    fn rename(e: *Editor, name: Str) void {
+        // Keep the old menu order while X/Y and grouped undo visit files.
+        if (e.owner) |menu| {
+            if (e.menu_name == null) e.menu_name = e.name;
+            menu.renamed = true;
+        }
+        e.name = name;
+    }
+    fn logName(e: *Editor, name: Str) void {
+        e.history.items[e.history.items.len - 1].renamed = true;
+        e.rename(name);
+    }
+    const Snapshot = struct { text: Str, name: Str, renamed: bool = false, dot: Range, mark: Range, serial: usize, revision: usize, modified: bool, range_log: []const RangeEdit = &.{} };
     fn snapshot(e: *Editor, dot: Range, serial: usize) Snapshot {
         return .{ .text = e.text, .name = e.name, .dot = dot, .mark = e.mark, .serial = serial, .revision = e.revision, .modified = e.modified };
     }
@@ -257,7 +270,8 @@ const Editor = struct {
             saved.dot = e.editedRange(e.dot, target.range_log, e.text, true);
         }
         e.text = target.text;
-        e.name = target.name;
+        saved.renamed = target.renamed;
+        if (target.renamed) e.rename(target.name);
         e.dot = target.dot;
         e.mark = target.mark;
         e.revision = target.revision;
@@ -304,7 +318,7 @@ const Editor = struct {
             if (cmd == 'f' and supplied) {
                 try e.checkpoint(e.dot);
                 if (!std.mem.eql(u8, e.name, arg)) e.stamp = null;
-                e.name = arg;
+                e.logName(arg);
             }
             e.status();
             return;
@@ -347,7 +361,7 @@ const Editor = struct {
             }
             if (e.name.len == 0) {
                 e.checkpointReserved(e.dot);
-                e.name = path;
+                e.logName(path);
             }
             if (std.mem.eql(u8, path, e.name) and bytes.len == e.text.len) {
                 e.clean();
@@ -366,7 +380,7 @@ const Editor = struct {
                 e.text = bytes;
                 e.clean();
                 e.stamp = stamp;
-                e.name = path;
+                e.logName(path);
                 e.dot = span(0, 0);
                 e.mark = e.dot;
                 e.status();
@@ -1216,6 +1230,10 @@ fn continuation(a: Alloc, line: Str) !Continuation {
         switch (address.take()) {
             ' ', '\t', '0'...'9', ',', ';', '.', '$', '\'', '+', '-', '#' => {},
             '/', '?', '"' => |delim| _ = try address.field(a, &.{delim}, .pattern),
+            'X', 'Y' => if (address.peek() != 0 and !std.ascii.isWhitespace(address.peek())) {
+                const delim = address.delimiter(false);
+                _ = try address.field(a, delim, .pattern);
+            },
             '!', '|', '<', '>', 'e', 'f', 'r', 'w', 'b', 'B', 'D' => return .done,
             else => break,
         }
@@ -1349,6 +1367,7 @@ fn readCommandFrom(a: Alloc, r: *Io.Reader, depth: usize, patterns: ?*AcmePatter
 const Menu = struct {
     acme_error: ?Str = null,
     sequence_warned: bool = false,
+    renamed: bool = false,
     quit_warned: bool = false,
     serial: usize = 0,
     shell: Shell,
@@ -1427,13 +1446,36 @@ const Menu = struct {
     fn create(m: *Menu, path: Str) !*Editor {
         const e = try m.a.create(Editor);
         e.* = .{ .owner = m, .shell = &m.shell, .io = m.io, .name = path, .a = m.a, .scratch = m.scratch, .quiet = false, .out = m.out, .text = "", .dot = span(0, 0) };
-        var i: usize = 0;
-        // sortname inserts after identical names so b finds the oldest.
-        while (i < m.files.items.len and !std.mem.lessThan(u8, path, m.files.items[i].name)) i += 1;
-        if (i > 0 and std.mem.eql(u8, m.files.items[i - 1].name, path))
-            try m.message("?warning: duplicate file name `{s}'\n", .{path});
-        try m.files.insert(m.a, i, e);
+        try m.files.ensureUnusedCapacity(m.a, 1);
+        m.insertName(e);
         return e;
+    }
+    fn insertName(m: *Menu, e: *Editor) void {
+        // sortname inserts after identical names so b finds the oldest.
+        var at: usize = 0;
+        var duplicate = false;
+        for (m.files.items) |other| {
+            const name = other.menu_name orelse other.name;
+            if (std.mem.lessThan(u8, e.name, name)) break;
+            if (std.mem.eql(u8, e.name, name)) duplicate = true;
+            at += 1;
+        }
+        m.files.insertAssumeCapacity(at, e);
+        if (duplicate) e.message("?warning: duplicate file name `{s}'\n", .{e.name});
+    }
+    fn sortRenamed(m: *Menu) void {
+        if (!m.renamed) return;
+        m.renamed = false;
+        var i: usize = 0;
+        while (i < m.files.items.len) {
+            if (m.files.items[i].menu_name == null) {
+                i += 1;
+                continue;
+            }
+            const e = m.files.orderedRemove(i);
+            e.menu_name = null;
+            m.insertName(e);
+        }
     }
     fn matches(m: *Menu, e: *Editor, pattern: *const re.Regex) !bool {
         // File expressions match the entire menu line, including its
@@ -1585,6 +1627,7 @@ const Menu = struct {
     }
     fn command(m: *Menu, raw: Str) !void {
         m.serial += 1;
+        defer m.sortRenamed();
         const line = std.mem.trimStart(u8, raw, " \t");
         if (line.len == 0) {
             const e = m.current orelse return error.NoFile;
@@ -1610,7 +1653,7 @@ const Menu = struct {
             },
             'b', 'B', 'D' => try m.fileList(op, line[1..]),
             'X', 'Y' => {
-                var p = Parser{ .s = arg };
+                var p = Parser{ .s = std.mem.trimStart(u8, line[1..], " \t") };
                 var group = ChangeGroup{ .a = m.scratch };
                 defer group.deinit();
                 try m.fileLoop(&group, op, &p, line.len > 1 and !std.ascii.isWhitespace(line[1]));
@@ -2874,6 +2917,39 @@ test "sam undo and redo follow simultaneous edits without overwriting a newer br
     try menu.command("u");
     try t.expectEqualStrings("x", x.name);
     try t.expect(!x.dirty());
+}
+
+test "sam grouped filename edits restore menu order and duplicates on undo and redo" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var log = Io.Writer.Allocating.init(a);
+    var menu = Menu{ .a = a, .io = t.io, .scratch = t.allocator, .shell = .{ .env = &env, .graphical = true }, .out = &log.writer };
+    const first = try menu.add("a");
+    const second = try menu.add("b");
+    first.loaded = true;
+    second.loaded = true;
+    menu.current = first;
+    try t.expectEqual(.done, try continuation(a, "X f a"));
+    try t.expectEqual(.done, try continuation(a, "X/a/ f i"));
+    try menu.command("X/a/ f z");
+    try t.expectEqual(second, menu.files.items[0]);
+    try t.expectEqual(first, menu.current.?);
+    try menu.command("u");
+    try t.expectEqual(first, menu.files.items[0]);
+    try menu.command("X f b");
+    try t.expectEqual(first, menu.find("b").?);
+    try menu.command("u");
+    try t.expectEqual(first, menu.find("a").?);
+    try t.expectEqual(second, menu.find("b").?);
+    try menu.command("u-");
+    try t.expectEqual(first, menu.find("b").?);
+    try t.expectEqual(4, std.mem.count(u8, log.written(), "duplicate file name"));
+    try menu.command("X f ");
+    try t.expectEqualStrings("", first.name);
+    try t.expectEqualStrings("", second.name);
 }
 
 test "sam first write logs a reversible name only after a successful save" {
