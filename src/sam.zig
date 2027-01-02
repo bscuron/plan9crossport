@@ -1407,7 +1407,10 @@ const Menu = struct {
         const e = try m.a.create(Editor);
         e.* = .{ .owner = m, .shell = &m.shell, .io = m.io, .name = path, .a = m.a, .scratch = m.scratch, .quiet = false, .out = m.out, .text = "", .dot = span(0, 0) };
         var i: usize = 0;
-        while (i < m.files.items.len and std.mem.lessThan(u8, m.files.items[i].name, path)) i += 1;
+        // sortname inserts after identical names so b finds the oldest.
+        while (i < m.files.items.len and !std.mem.lessThan(u8, path, m.files.items[i].name)) i += 1;
+        if (i > 0 and std.mem.eql(u8, m.files.items[i - 1].name, path))
+            try m.message("?warning: duplicate file name `{s}'\n", .{path});
         try m.files.insert(m.a, i, e);
         return e;
     }
@@ -1452,7 +1455,7 @@ const Menu = struct {
     fn remove(m: *Menu, target: *Editor) !bool {
         if (target.dirty() and !target.close_warned) {
             target.close_warned = true;
-            try m.message("?changes to \"{s}\"\n", .{target.name});
+            try m.message("?changes to \"{s}\"\n", .{if (target.name.len == 0) "nameless file" else target.name});
             return false;
         }
         for (m.files.items, 0..) |file, i| if (file == target) {
@@ -1462,17 +1465,21 @@ const Menu = struct {
         };
         return false;
     }
-    fn fileList(m: *Menu, op: u8, arg: Str) !void {
-        if (arg.len == 0) {
+    fn fileList(m: *Menu, op: u8, raw: Str) !void {
+        // closefiles closes the current file only for a bare D. A blank
+        // file list is significant to all three commands.
+        if (raw.len == 0) {
             if (op == 'D') {
                 _ = try m.remove(m.current orelse return error.NoFile);
                 return;
             }
             return error.Blank;
         }
+        if (raw[0] != ' ' and !(op == 'B' and raw[0] == '\t')) return error.Blank;
+        const arg = std.mem.trim(u8, raw, " \t");
         var arena = std.heap.ArenaAllocator.init(m.scratch);
         defer arena.deinit();
-        const list = if (arg[0] == '<') blk: {
+        const list = if (arg.len != 0 and arg[0] == '<') blk: {
             const script = std.mem.trimStart(u8, arg[1..], " \t");
             if (script.len == 0) return error.Blank;
             const result = try m.shell.capture(m.io, arena.allocator(), if (m.current) |e| e.name else "", script, null);
@@ -1481,9 +1488,14 @@ const Menu = struct {
             break :blk result.out;
         } else arg;
         var names = std.mem.tokenizeAny(u8, list, " \t\r\n");
-        var selected: ?*Editor = null;
-        while (names.next()) |raw| {
-            const name = try m.fileLabel(raw);
+        var selected: ?*Editor = if (list.len != 0) null else switch (op) {
+            'D' => return error.Newline,
+            'B' => try m.create(""),
+            'b' => m.find(""),
+            else => unreachable,
+        };
+        while (names.next()) |word| {
+            const name = try m.fileLabel(word);
             switch (op) {
                 'D' => if (m.find(name)) |e| {
                     if (!try m.remove(e)) break;
@@ -1502,7 +1514,10 @@ const Menu = struct {
             return m.message("?not in menu: \"{s}\"\n", .{list});
         };
         m.current = target;
-        if (target.loaded) m.display(target) else m.load(target);
+        if (!target.loaded) return m.load(target);
+        // readflist consumes the entire list for B. filename prints the
+        // empty remainder when the last file is already loaded.
+        if (op == 'B') target.message("{c}-. \n", .{@as(u8, if (target.modified) '\'' else ' ')}) else m.display(target);
     }
     fn fileAddress(m: *Menu, p: *Parser) !*Editor {
         var filter = try m.regex(p, "\"");
@@ -1572,10 +1587,7 @@ const Menu = struct {
                 if (arg.len != 0) return error.Newline;
                 for (m.files.items) |e| m.display(e);
             },
-            'b', 'B', 'D' => {
-                if (line.len > 1 and !std.ascii.isWhitespace(line[1])) return error.Blank;
-                try m.fileList(op, arg);
-            },
+            'b', 'B', 'D' => try m.fileList(op, line[1..]),
             'X', 'Y' => {
                 var p = Parser{ .s = arg };
                 var group = ChangeGroup{ .a = m.scratch };
@@ -2570,6 +2582,44 @@ test "sam resize clips tiny panes and reveals a Unicode caret after long-line wr
     try t.expect(term.origin != 0 and term.origin % 2 == 0);
     try t.expect(f.p0 < f.count());
     try t.expectEqual(e.dot.start, term.origin + offset(e.text[term.origin..], f.p0));
+}
+
+test "sam blank file lists create and select nameless files without closing them" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var log = Io.Writer.Allocating.init(a);
+    var m = Menu{ .a = a, .io = t.io, .scratch = t.allocator, .shell = .{ .env = &env, .graphical = true }, .out = &log.writer };
+    const original = try m.add("main");
+    original.loaded = true;
+    m.current = original;
+    try t.expectError(error.Blank, m.command("B"));
+    try t.expectError(error.Blank, m.command("b\tmain"));
+    try t.expectError(error.Blank, m.command("D\tmain"));
+    try t.expectError(error.Newline, m.command("D "));
+    try t.expectEqual(original, m.current.?);
+    try m.command("B ");
+    const first = m.current.?;
+    try m.command("a/α/");
+    try m.command("B\t");
+    const second = m.current.?;
+    try t.expect(first != second);
+    try m.command("b ");
+    try t.expectEqual(first, m.current.?);
+    try t.expectError(error.Newline, m.command("D  "));
+    try t.expect(!first.close_warned);
+    try m.command("D");
+    try t.expect(first.close_warned);
+    try m.command("a/β/");
+    try m.command("D");
+    try t.expectEqualStrings("αβ", m.current.?.text);
+    try m.command("D");
+    try t.expectEqual(null, m.current);
+    try m.command("b ");
+    try t.expectEqual(second, m.current.?);
+    try t.expectEqual(2, std.mem.count(u8, log.written(), "?changes to \"nameless file\"\n"));
 }
 
 test "sam quit warning survives inspection and resets after new changes or redo" {
