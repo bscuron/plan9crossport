@@ -100,6 +100,9 @@ const Device = struct {
     mounts: [face_names.len]Str = face_names,
     terminal_map: std.StringHashMapUnmanaged(Str) = .empty,
     page: i64 = 1,
+    next_page: ?i64 = null,
+    // A repeated page number must still count as an ejection for traps.
+    ejections: usize = 0,
     page_len: i64 = 7920,
     printed_y: ?i64 = null,
     offset: i64 = 720,
@@ -167,7 +170,7 @@ const Device = struct {
         }
         defer d.pre_page = false;
         if (d.mode != .device) return;
-        if (d.page == 1 and !d.pre_page) try d.out.writeAll("V0\n");
+        if (d.ejections == 0 and !d.pre_page) try d.out.writeAll("V0\n");
         try d.out.print("p{d}\n", .{d.page});
         for (d.mounts, 1..) |face, i| try d.out.print("x font {d} {s}\n", .{ i, face });
         d.current = d.initial_style orelse style;
@@ -188,7 +191,11 @@ const Device = struct {
         };
         d.raster = null; // troff2png takes the first page only.
         d.active = false;
-        if (!d.pre_page) d.page += 1;
+        d.ejections += 1;
+        if (d.next_page) |n| {
+            d.page = n;
+            d.next_page = null;
+        } else if (!d.pre_page) d.page += 1;
         d.y = 0;
         d.y_extra = 0;
         d.ascii_space = false;
@@ -365,6 +372,7 @@ const Formatter = struct {
     end_macro: Str = "",
     traps: std.ArrayList(PageTrap) = .empty,
     before_first_page: bool = true,
+    page_char: Str = "%",
     trap_floor: i64 = -1,
     mark: i64 = 0,
     trap_depth: u8 = 0,
@@ -643,7 +651,7 @@ const Formatter = struct {
             return f.verticalUnits(limit - f.d.y) - f.d.y_extra;
         }
         const keys = [_]Str{ ".s", ".f", ".v", ".l", ".i", ".o", ".p", ".u", ".j", ".T", "%", "nl", ".$" };
-        const vals = [_]i64{ f.style.size, @intCast(f.style.face), f.verticalUnits(f.spacing), f.length, f.indent, f.d.offset, f.verticalUnits(f.d.page_len), @intFromBool(f.fill), @intFromBool(f.adjust != .left), 1, f.d.page - @as(i64, @intFromBool(f.d.active and f.d.pre_page)), f.verticalUnits(f.d.y) + f.d.y_extra, @intCast(f.params.len) };
+        const vals = [_]i64{ f.style.size, @intCast(f.style.face), f.verticalUnits(f.spacing), f.length, f.indent, f.d.offset, f.verticalUnits(f.d.page_len), @intFromBool(f.fill), @intFromBool(f.adjust != .left), 1, f.currentPage(), f.verticalUnits(f.d.y) + f.d.y_extra, @intCast(f.params.len) };
         for (keys, vals) |k, v| if (eq(k, key)) return v;
         return null;
     }
@@ -924,9 +932,9 @@ const Formatter = struct {
             // A trap encountered between input lines can continue filling
             // the current paragraph until the macro itself requests a break.
             if (mode != .output) {
-                const page = f.d.page;
+                const page = f.d.ejections;
                 try f.fire(t.key);
-                if (f.d.page != page) return;
+                if (f.d.ejections != page) return;
                 continue;
             }
             // Traps can interrupt a line while its last word is still being
@@ -1582,7 +1590,7 @@ const Formatter = struct {
         var key = takeWord(rest);
         const invert = starts(key, "!");
         if (invert) key = key[1..];
-        const yes = if (eq(key, "n")) f.terminal() else if (eq(key, "t")) !f.terminal() else if (eq(key, "o")) @mod(f.d.page, 2) != 0 else if (eq(key, "e")) @mod(f.d.page, 2) == 0 else if (std.mem.findAny(u8, key, "=<>")) |i| blk: {
+        const yes = if (eq(key, "n")) f.terminal() else if (eq(key, "t")) !f.terminal() else if (eq(key, "o")) @mod(f.currentPage(), 2) != 0 else if (eq(key, "e")) @mod(f.currentPage(), 2) == 0 else if (std.mem.findAny(u8, key, "=<>")) |i| blk: {
             const l = f.value(key[0..i], 'u');
             const op_len: usize = if (f.html != null and starts(key[i..], "==")) 2 else 1;
             const r = f.value(key[i + op_len ..], 'u');
@@ -1611,6 +1619,14 @@ const Formatter = struct {
         f.params = params[0..count];
         try f.process(body, depth + 1);
     }
+    fn currentPage(f: *Formatter) i64 {
+        return if (f.html == null and (f.before_first_page or (f.d.active and f.d.pre_page))) 0 else f.d.page;
+    }
+    fn pageNumber(f: *Formatter, arg: Str, units: u8) ?i64 {
+        const digits = if (starts(arg, "+") or starts(arg, "-")) arg[1..] else arg;
+        if (digits.len == 0 or (!std.ascii.isDigit(digits[0]) and digits[0] != '.')) return null;
+        return @max(0, f.relative(arg, units, f.currentPage()));
+    }
     fn title(f: *Formatter, input: Str) !void {
         if (input.len == 0) return;
         var fields = std.mem.splitScalar(u8, input[1..], input[0]);
@@ -1624,7 +1640,7 @@ const Formatter = struct {
         for (0..3) |index| {
             const part = fields.next() orelse break;
             if (part.len == 0) continue;
-            var s = try std.mem.replaceOwned(u8, f.d.a, part, "%", page_text.buffered());
+            var s: Str = if (f.page_char.len == 0) part else try std.mem.replaceOwned(u8, f.d.a, part, f.page_char, page_text.buffered());
             var width: i64 = 0;
             var gap: i64 = 0;
             const begin = glyphs.items.len;
@@ -1716,6 +1732,18 @@ const Formatter = struct {
                 }
                 return;
             }
+        }
+        if (f.html == null and eq(cmd, "pc")) {
+            f.page_char = if (utf.decode(arg)) |r| arg[0..r.width] else "";
+            return;
+        }
+        if (f.html == null and eq(cmd, "pn")) {
+            // casepn suppresses scaling and leaves the pending number
+            // unchanged when the request has no numeric argument.
+            if (f.pageNumber(arg, 'E')) |n| {
+                if (f.before_first_page) f.d.page = n else f.d.next_page = n;
+            }
+            return;
         }
         if (f.html == null and eq(cmd, "ev")) return f.switchEnvironment(arg);
         if (eq(cmd, "lt")) {
@@ -1968,6 +1996,8 @@ const Formatter = struct {
         for (breaking) |key| {
             if (eq(cmd, key)) break;
         } else return;
+        if (eq(cmd, "bp") and f.diversion != null) return;
+        const requested_page = if (eq(cmd, "bp")) f.pageNumber(arg, 'u') else null;
         if (line_input[0] == '.') {
             try f.pageStart(.input);
             if (f.line.items.len == 0) try f.resumeWord(true);
@@ -1986,15 +2016,15 @@ const Formatter = struct {
             return;
         }
         if (eq(cmd, "bp")) {
+            if (requested_page) |n| f.d.next_page = n else if (f.no_space) return;
             try f.d.startPage(f.style);
-            const page = f.d.page;
+            const page = f.d.ejections;
             try f.pageTraps(.finish);
             // A trap may have released enough saved space to eject.
-            if (page == f.d.page) {
+            if (page == f.d.ejections) {
                 try f.d.pageEnd(false);
                 f.trap_floor = -1;
             }
-            if (arg.len != 0) f.d.page = f.value(arg, 'u');
             return;
         }
         if (eq(cmd, "in")) {
@@ -2053,6 +2083,9 @@ const Formatter = struct {
                 }
                 raw = try html.conditionalLine(f, raw) orelse continue;
             }
+            // newline advances a full page before the next request
+            // reads the current page number or schedules another one.
+            if (f.d.atBottom()) try f.pageStart(.input);
             const control = f.controlWidth(raw);
             if ((control != 0 and starts(raw[control..], "\\\"")) or (f.html == null and starts(raw, "\\\""))) continue;
             var rest = if (control != 0) raw[control..] else "";
@@ -2082,7 +2115,8 @@ const Formatter = struct {
                 }
                 continue;
             }
-            if (control == 0) try f.pageStart(.input);
+            // casetl starts the initial page before reading its fields.
+            if (control == 0 or (f.before_first_page and eq(cmd, "tl") and !f.macros.contains(cmd))) try f.pageStart(.input);
             // Expand only the test before selecting a conditional branch.
             // Register increments in a skipped body must have no effect.
             if ((f.html != null or (raw.len > 1 and raw[1] != ' ' and raw[1] != '\t')) and
