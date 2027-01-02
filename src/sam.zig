@@ -485,7 +485,8 @@ const Editor = struct {
                 '/', '?', '#', '0'...'9' => true,
                 else => break,
             };
-            if (e.acme_edit) p.skip();
+            // sam's simpleaddr skips blanks before each operand, including after a sign.
+            p.skip();
             if (p.peek() == '/' or p.peek() == '?') {
                 d = try e.searchAddress(p, d, !positive);
             } else if (p.peek() == '#') {
@@ -2616,6 +2617,14 @@ pub fn graphical(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: 
         }
     }
     return 0;
+}
+
+test "sam accepts blanks between relative address signs and their operands" {
+    const t = std.testing;
+    const text = "aa\nb\nαbcλ\n";
+    try t.expectEqual(span(3, 5), try resolveAddress(t.allocator, text, span(0, 0), "1 + 1"));
+    try t.expectEqual(span(2, 2), try resolveAddress(t.allocator, text, span(0, 0), "2 -\t#1"));
+    try t.expectEqual(span(5, 7), try resolveAddress(t.allocator, text, span(0, 0), "1 + /α/"));
 }
 
 test "sam reverse context searches preserve overlaps and line anchors" {

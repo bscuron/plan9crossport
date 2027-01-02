@@ -1345,6 +1345,8 @@ compare samsave "$tmp/created" -f
 cmp "$tmp/input" "$tmp/created"
 
 printf 'ababa\nλababa\n' > "$tmp/lines"
+printf '1 + 1=#\n1 + #2=#\n2 -\t#1=#\n1 + /λ/=#\n2 + 0=#\nq\n' > "$tmp/input"
+compare sam -d "$tmp/lines"
 # Blank file lists differ from missing arguments, especially on D.
 printf '%s\n' 'D ' 'B ' 'a/α/' 'B ' 'a/β/' 'b ' ',p' 'D ' D 'a/x/' D ',p' D 'b ' ',p' n q q > "$tmp/input"
 compare sam -d "$tmp/lines"
