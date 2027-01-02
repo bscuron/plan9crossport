@@ -125,6 +125,8 @@ fn decodeString(a: Allocator, s: Str, cli: bool) !Str {
 }
 
 pub const Violation = struct {
+    const Header = enum { invalid, duplicate, conflict };
+
     safe: bool = true,
     operation: Str = "",
     remaining: usize = 0,
@@ -133,6 +135,7 @@ pub const Violation = struct {
     eof: enum { none, slash, lookahead } = .none,
     read_suffix: bool = false,
     followup: ?Str = null,
+    header: ?Header = null,
 };
 
 const Parser = struct {
@@ -261,6 +264,62 @@ const Parser = struct {
         p.violation.operation = message;
         p.violation.remaining = p.rest.len;
         return error.InvalidPattern;
+    }
+
+    fn identifier(p: *const Parser) bool {
+        const name = p.token.text;
+        return p.token.kind == .name and !builtin(name) and !oneOf(name, &.{
+            "BEGIN", "END",      "NF",      "break", "continue", "delete", "do",       "else",  "exit",   "for",
+            "func",  "function", "getline", "if",    "in",       "next",   "nextfile", "print", "printf", "return",
+            "while",
+        });
+    }
+
+    fn badHeader(p: *Parser, kind: Violation.Header, message: Str) error{CallSyntax} {
+        const err = p.badCall();
+        p.violation.header = kind;
+        p.violation.operation = message;
+        if (p.token.kind == .eof) p.violation.eof = .lookahead;
+        return err;
+    }
+
+    fn definition(p: *Parser, program: *Program) anyerror!void {
+        if (!p.identifier()) return p.badHeader(.invalid, "syntax error");
+        const name = p.token.text;
+        p.violation.function = name;
+        // setfname checks the previous symbol before assigning curfname.
+        if (p.arrays.contains(name))
+            return p.badHeader(.conflict, try std.fmt.allocPrint(p.a, "{s} is an array, not a function", .{name}));
+        if (program.functions.contains(name))
+            return p.badHeader(.conflict, try std.fmt.allocPrint(p.a, "you can't define function {s} more than once", .{name}));
+        try p.advance();
+        if (!try p.take("(")) return p.badHeader(.invalid, "syntax error");
+        var params: std.ArrayList(*Node) = .empty;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(p.a);
+        // varlist can be empty before a comma. Only a comma, not the
+        // opening parenthesis, can be followed by optional newlines.
+        if (!p.is(")")) {
+            while (true) {
+                if (try p.take(",")) {
+                    while (try p.take("\n")) {}
+                } else if (params.items.len != 0) break;
+                if (!p.identifier() or std.mem.startsWith(u8, p.rest, "("))
+                    return p.badHeader(.invalid, "syntax error");
+                const param = p.token.text;
+                if ((try seen.getOrPut(p.a, param)).found_existing)
+                    return p.badHeader(.duplicate, try std.fmt.allocPrint(p.a, "duplicate argument {s}", .{param}));
+                try params.append(p.a, try p.node(.{ .kind = .name, .text = param }));
+                try p.advance();
+            }
+        }
+        if (!try p.take(")")) return p.badHeader(.invalid, "syntax error");
+        while (try p.take("\n")) {}
+        if (!p.is("{")) return p.badHeader(.invalid, "syntax error");
+        p.parameters = params.items;
+        try program.functions.put(p.a, name, .{ .parameters = params.items, .body = try p.statement() });
+        p.violation.function = "";
+        p.parameters = &.{};
     }
 
     fn badCall(p: *Parser) error{CallSyntax} {
@@ -592,15 +651,7 @@ pub fn parseChecked(a: Allocator, source: Str, violation: ?*Violation) !Program 
         try p.breaks();
         if (p.token.kind == .eof) break;
         if (try p.take("function") or try p.take("func")) {
-            const name = p.token.text;
-            try p.advance();
-            try p.need("(");
-            const parameters = try p.list(")", "");
-            p.parameters = parameters;
-            report.function = name;
-            try result.functions.put(a, name, .{ .parameters = parameters, .body = try p.statement() });
-            report.function = "";
-            p.parameters = &.{};
+            try p.definition(&result);
             continue;
         }
         var rule = Rule{};

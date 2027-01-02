@@ -455,7 +455,7 @@ const Table = struct {
         }
         return true;
     }
-    fn add(t: *Table, s: Str, index: *usize, lines: *std.mem.SplitIterator(u8, .scalar), line: *usize) !void {
+    fn add(t: *Table, s: Str, index: *usize, input: *Input) !void {
         if (s.len > 0 and s[0] == '.' and (s.len == 1 or !std.ascii.isDigit(s[1]))) {
             t.stored_bytes += s.len + 1;
             try t.rows.append(t.a, .{ .raw = s, .form = t.currentForm(index.*) });
@@ -489,23 +489,27 @@ const Table = struct {
                 if (t.blocks == diversions.len) return error.TooManyBlocks;
                 cell.block = diversions[t.blocks];
                 t.blocks += 1;
-                if (t.diagnostic) |d| d.line = line.* + 1;
+                if (t.diagnostic) |d| d.line = input.line + 1;
                 if (t.manual == null) {
                     var span: usize = 1;
                     while (i + span < formats.len and formats[i + span].kind == 's') span += 1;
                     try t.startCapture(cell.*, i, span);
                 }
-                const start = lines.index orelse return error.UnclosedBlock;
-                while (lines.next()) |body| {
-                    if (lines.index == null or (t.manual == null and body.len >= @import("bio.zig").buffer_size)) return error.UnclosedBlock;
-                    line.* += 1;
+                const start = input.lines.index orelse return error.UnclosedBlock;
+                while (try input.next(.table)) |body| {
+                    if (input.lines.index == null) return error.UnclosedBlock;
                     if (t.manual == null and body.len >= 4096) {
-                        if (t.diagnostic) |d| d.line = line.* + 1;
+                        if (t.diagnostic) |d| d.line = input.line + 1;
                         return error.InputBufferTooSmall;
                     }
                     if (eq(body, "T}") or (body.len >= 3 and starts(body, "T}") and body[2] == t.tab)) {
-                        const end = (lines.index orelse lines.buffer.len + 1) - 1 - body.len;
-                        cell.text = lines.buffer[start..end];
+                        // Manual text is rendered later from a single buffer.
+                        // The command has already streamed each line into the
+                        // diversion, which may cross file boundaries.
+                        if (t.manual != null) {
+                            const end = input.lines.index.? - 1 - body.len;
+                            cell.text = input.lines.buffer[start..end];
+                        }
                         parts = std.mem.splitScalar(u8, if (body.len > 2) body[3..] else "", t.tab);
                         break;
                     }
@@ -1523,7 +1527,7 @@ const Table = struct {
         try out.writeAll(".35\n");
         for (marks) |r| if (r.mark != 0) try out.print(".nr #{c} 0\n", .{r.mark});
         for (diversions[0..t.blocks]) |name| try out.print(".rm {c}+\n", .{name});
-        try out.print("{s}\n.if \\n-(b.=0 .nr c. \\n(.c-\\n(d.-{d}\n", .{ te, end - begin });
+        try out.print("{s}\n.if \\n-(b.=0 .nr c. \\n(.c-\\n(d.-{d}\n", .{ te, @as(isize, @intCast(end)) - @as(isize, @intCast(begin)) });
     }
 };
 pub fn process(a: Allocator, input: Str, file: Str, out: *Io.Writer) !void {
@@ -1542,35 +1546,97 @@ pub fn terminalTable(a: Allocator, input: Str, blocks: Manual) !Str {
     try format(a, input, "-", &buffer.writer, .{ .manual = blocks });
     return buffer.written();
 }
+const Files = struct {
+    io: Io,
+    arena: *std.heap.ArenaAllocator,
+    paths: []const [:0]const u8,
+    named: bool,
+    first: bool = true,
+    whole_lines: bool = false,
+    diagnostic: *Diagnostic,
+    out: *Io.Writer,
+
+    fn openNext(f: *Files) !?Str {
+        while (f.paths.len != 0) {
+            const arg = f.paths[0];
+            f.paths = f.paths[1..];
+            const path: Str = if (eq(arg, "-ms")) "/usr/lib/tmac.s" else if (eq(arg, "-mm")) "/usr/lib/tmac.m" else arg;
+            if (eq(path, "-TX")) f.whole_lines = true;
+            if (path.len > 1 and path[0] == '-') continue;
+            if (f.named) {
+                f.diagnostic.file = path;
+                try f.out.print(".ds f. {s}\n.lf 1 {s}\n", .{ path, path });
+            }
+            const a = f.arena.allocator();
+            if (eq(path, "-")) {
+                var buf: [8192]u8 = undefined;
+                var reader = Io.File.stdin().readerStreaming(f.io, &buf);
+                return try reader.interface.allocRemaining(a, .unlimited);
+            }
+            return Io.Dir.cwd().readFileAlloc(f.io, path, a, .unlimited) catch |err| switch (err) {
+                error.IsDir => "",
+                error.OutOfMemory => return err,
+                else => {
+                    f.diagnostic.line = 1;
+                    return error.OpenInput;
+                },
+            };
+        }
+        return null;
+    }
+};
+
 const Config = struct {
     manual: ?Manual = null,
-    whole_lines: bool = false,
+    files: ?*Files = null,
     diagnostic: ?*Diagnostic = null,
 };
 
-fn format(a: Allocator, input: Str, file: Str, out: *Io.Writer, config: Config) !void {
+const Input = struct {
+    lines: std.mem.SplitIterator(u8, .scalar),
+    file: Str,
+    line: usize = 0,
+    config: Config,
+
+    // gets1 increments iline before Brdline. A later swapin resets it
+    // to one, so the first record in subsequent files has index zero.
+    // readspec consumes characters directly and does not use swapin.
+    fn next(in: *Input, mode: enum { outside, table, spec }) !?Str {
+        in.line += 1;
+        while (true) {
+            const text = in.lines.next() orelse return null;
+            if (in.config.manual != null) return if (in.lines.index != null or text.len != 0) text else null;
+            if (in.lines.index != null and text.len < @import("bio.zig").buffer_size) return text;
+            if (mode == .spec) return null;
+            const files = in.config.files orelse return null;
+            // Rows and formats borrow their original storage until .TE.
+            if (mode == .outside) _ = files.arena.reset(.free_all);
+            const data = try files.openNext() orelse return null;
+            in.lines = std.mem.splitScalar(u8, data, '\n');
+            in.file = files.diagnostic.file;
+            in.line = @intFromBool(files.first);
+            files.first = false;
+        }
+    }
+};
+
+fn format(a: Allocator, bytes: Str, file: Str, out: *Io.Writer, config: Config) !void {
     const terminal = config.manual != null;
-    var lines = std.mem.splitScalar(u8, input, '\n');
-    var line: usize = 0;
+    var input = Input{ .lines = std.mem.splitScalar(u8, bytes, '\n'), .file = file, .config = config };
     const fill = if (config.manual) |m| m.formatter.fill else true;
     const line_length: usize = if (config.manual) |m| @intCast(m.formatter.length) else 65;
-    while (lines.next()) |s| {
-        // gets1 uses Brdline, which only returns complete records.
-        if (lines.index == null and (!terminal or s.len == 0)) break;
-        if (!terminal and s.len >= @import("bio.zig").buffer_size) break;
-        line += 1;
+    while (try input.next(.outside)) |s| {
         if (!terminal and s.len >= 5120) {
-            if (config.diagnostic) |d| d.line = line + 1;
+            if (config.diagnostic) |d| d.line = input.line + 1;
             return error.InputBufferTooSmall;
         }
         if (!terminal or !starts(s, ".TS")) try out.print("{s}\n", .{s});
         if (!starts(s, ".TS")) continue;
-        const start = line;
+        const start = input.line;
         if (!terminal) try out.writeAll(prologue);
         var t = Table{
             .a = a,
             .out = out,
-            .whole_lines = config.whole_lines,
             .manual = config.manual,
             .diagnostic = config.diagnostic,
             .fill = fill,
@@ -1579,27 +1645,35 @@ fn format(a: Allocator, input: Str, file: Str, out: *Io.Writer, config: Config) 
         var specs = true;
         var first_spec = true;
         var row: usize = 0;
-        while (lines.next()) |raw| {
-            line += 1;
-            var text = raw;
-            if (config.diagnostic) |d| d.line = line + 1;
-            if (!terminal) {
-                if (lines.index == null or raw.len >= @import("bio.zig").buffer_size) {
-                    if (specs) {
-                        if (config.diagnostic) |d| d.line = line;
-                        return t.fail("bad table specification character ");
-                    }
-                    // gettbl still emits the completed rows at EOF. A
-                    // full rule leaves its marker in the current buffer.
-                    const last = if (t.rows.items.len != 0) t.rows.items[t.rows.items.len - 1].raw else "";
-                    try t.emit(file, start, line, if (eq(last, "_") or eq(last, "=")) last else "");
-                    return;
+        var options_line = true;
+        while (true) {
+            const record = try input.next(if (specs and !options_line) .spec else .table);
+            if (config.files) |files| t.whole_lines = files.whole_lines;
+            if (config.diagnostic) |d| d.line = input.line + 1;
+            var text = record orelse {
+                if (terminal) return error.MissingTableEnd;
+                if (specs) {
+                    if (config.diagnostic) |d| d.line = input.line;
+                    return t.fail("bad table specification character ");
                 }
-                if (line == start + 1 and raw.len >= 200) return error.InputBufferTooSmall;
-                if (!specs and raw.len >= 2000 -| t.stored_bytes) return error.InputBufferTooSmall;
+                // gettbl still emits completed rows at EOF. A full rule
+                // leaves its marker in the current buffer.
+                const last = if (t.rows.items.len != 0) t.rows.items[t.rows.items.len - 1].raw else "";
+                try t.emit(input.file, start, input.line, if (eq(last, "_") or eq(last, "=")) last else "");
+                return;
+            };
+            if (options_line) {
+                options_line = false;
+                if (!terminal and text.len >= 200) return error.InputBufferTooSmall;
+                if (any(text, ';')) text = try t.options(text);
+                // With no format on the option line, findcol looks ahead
+                // in this file. EOF exhausts its 200-byte lookahead.
+                if (!terminal and std.mem.trimStart(u8, text, " ").len == 0 and input.lines.rest().len == 0)
+                    return t.fail("too long spec line");
             }
+            if (!terminal and !specs and text.len >= 2000 -| t.stored_bytes) return error.InputBufferTooSmall;
             if (!specs and starts(text, ".TE")) {
-                if (terminal) try t.terminal() else try t.emit(file, start, line, text);
+                if (terminal) try t.terminal() else try t.emit(input.file, start, input.line, text);
                 break;
             }
             if (!specs and (starts(text, ".T&") or starts(text, ".TC"))) {
@@ -1617,9 +1691,8 @@ fn format(a: Allocator, input: Str, file: Str, out: *Io.Writer, config: Config) 
                 continue;
             }
             if (specs) {
-                if (line == start + 1 and any(text, ';')) text = try t.options(text);
                 // getcomm pushes the specification back, including its newline.
-                if (config.diagnostic) |d| d.line = line;
+                if (config.diagnostic) |d| d.line = input.line;
                 if (t.spec_count == 0) t.stride = 1 + try t.findColumns(std.mem.trimStart(u8, text, " "));
                 if (std.mem.trim(u8, text, " \t").len == 0) continue;
                 while (text.len != 0) {
@@ -1640,48 +1713,35 @@ fn format(a: Allocator, input: Str, file: Str, out: *Io.Writer, config: Config) 
                     for (t.cols) |col| try out.print(" {s}", .{col.right});
                     try out.writeByte('\n');
                 }
-            } else try t.add(text, &row, &lines, &line);
-        } else return error.MissingTableEnd;
+            } else try t.add(text, &row, &input);
+        }
     }
 }
 pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer) !u8 {
-    const paths: []const [:0]const u8 = if (argv.len == 0) &.{"-"} else argv;
-    var whole_lines = false;
-    for (paths) |arg| {
-        const path: Str = if (eq(arg, "-ms")) "/usr/lib/tmac.s" else if (eq(arg, "-mm")) "/usr/lib/tmac.m" else arg;
-        if (eq(path, "-TX")) whole_lines = true;
-        if (path.len > 1 and path[0] == '-') continue;
-        var arena = std.heap.ArenaAllocator.init(alloc);
-        defer arena.deinit();
-        const a = arena.allocator();
-        if (argv.len > 0) try out.print(".ds f. {s}\n.lf 1 {s}\n", .{ path, path });
-        const input = if (eq(path, "-")) blk: {
-            var buf: [8192]u8 = undefined;
-            var reader = Io.File.stdin().readerStreaming(io, &buf);
-            break :blk try reader.interface.allocRemaining(a, .unlimited);
-        } else Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch |err| switch (err) {
-            error.IsDir => continue,
-            error.OutOfMemory => return err,
-            else => {
-                std.debug.print("\n{s}:1: Can't open file\ntbl quits\n", .{path});
-                return 1;
-            },
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var diagnostic = Diagnostic{ .file = "Input" };
+    var files = Files{
+        .io = io,
+        .arena = &arena,
+        .paths = if (argv.len == 0) &.{"-"} else argv,
+        .named = argv.len > 0,
+        .diagnostic = &diagnostic,
+        .out = out,
+    };
+    format(arena.allocator(), "", "Input", out, .{ .files = &files, .diagnostic = &diagnostic }) catch |err| {
+        const message = switch (err) {
+            error.OpenInput => "Can't open file",
+            error.InputBufferTooSmall => "input buffer too small",
+            error.UnclosedBlock => "missing closing T}",
+            error.TooManyBlocks => "Too many text block diversions",
+            error.NoFieldCharacters => "couldn't find characters to use for delimiters",
+            error.BadFormat => if (diagnostic.message.len != 0) diagnostic.message else return err,
+            else => return err,
         };
-        const file = if (argv.len == 0) "Input" else path;
-        var diagnostic = Diagnostic{ .file = file };
-        format(a, input, file, out, .{ .whole_lines = whole_lines, .diagnostic = &diagnostic }) catch |err| {
-            const message = switch (err) {
-                error.InputBufferTooSmall => "input buffer too small",
-                error.UnclosedBlock => "missing closing T}",
-                error.TooManyBlocks => "Too many text block diversions",
-                error.NoFieldCharacters => "couldn't find characters to use for delimiters",
-                error.BadFormat => if (diagnostic.message.len != 0) diagnostic.message else return err,
-                else => return err,
-            };
-            std.debug.print("\n{s}:{d}: {s}\ntbl quits\n", .{ file, diagnostic.line, message });
-            return 1;
-        };
-    }
+        std.debug.print("\n{s}:{d}: {s}\ntbl quits\n", .{ diagnostic.file, diagnostic.line, message });
+        return 1;
+    };
     return 0;
 }
 test "table formatting, numeric fields and missing terminator" {

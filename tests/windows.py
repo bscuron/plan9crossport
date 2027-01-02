@@ -541,8 +541,15 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     (cwd / "lib.a").write_bytes(b"!<arch>\n" + b"x.o/".ljust(16) + b"0".ljust(12)
                                  + b" " * 20 + b"0".ljust(10) + b"`\n")
     run(nine, ["mk", "-n", "-f", "member.mk"], output=b"echo x.o\n")
+    run(nine, ["mk", "-e", "-n", "-f", "member.mk"],
+        output=b"all(0) < lib.a(x.o)(1)\necho x.o\n")
+    for charset, encoded, decoded in (("big5", b"\xa4\xa4", "中"), ("gb2312", b"\xd6\xd0", "中"),
+                                      ("euc-k", b"\xb0\xa1", "가")):
+        run(nine, ["tcs", "-f", charset], encoded, output=decoded.encode())
     run(nine, ["tcs", "-f", "iso-2022-jp"], "日本語".encode("iso2022_jp"), output="日本語".encode())
     run(nine, ["rc", "-c", "TEMP=.; TMPDIR=.; x=here\ncat <<END\n$x\nEND\n"], output=b"here\n")
+    run(nine, ["rc", "-c", "fn show { cat }; { show; echo done } <<E\ninside\nE\ncat"],
+        data=b"outside\n", output=b"inside\ndone\noutside\n")
     if list(cwd.glob("rc-here-*")):
         raise RuntimeError("rc left a here document behind")
     run(nine, ["rc", "-c", "echo greeting |[1] cat"], output=b"greeting\n")

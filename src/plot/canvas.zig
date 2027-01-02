@@ -231,6 +231,16 @@ pub const Canvas = struct {
         }
     }
     pub fn fill(c: *Canvas, points: []const XY, ends: []const usize) !void {
+        return c.fillContours(points, ends, .path);
+    }
+    pub fn plotFill(c: *Canvas, points: []const XY, ends: []const usize) !void {
+        // libplot/fill.c clips to the entire screen, including the
+        // four-pixel border that vec and sbox leave clear.
+        var screen = c.*;
+        screen.margin = 0;
+        return screen.fillContours(points, ends, .plot);
+    }
+    fn fillContours(c: *Canvas, points: []const XY, ends: []const usize, rule: enum { path, plot }) !void {
         // Collect all crossings before painting so inner contours form holes.
         const crossings = try c.image.a.alloc(i32, points.len);
         defer c.image.a.free(crossings);
@@ -251,7 +261,14 @@ pub const Canvas = struct {
                 var prev = screen[end - 1];
                 for (screen[offset..end]) |p| {
                     if ((p.y > y) != (prev.y > y)) {
-                        crossings[n] = p.x + integer(real(y - p.y) * real(prev.x - p.x) / real(prev.y - p.y));
+                        if (rule == .plot) {
+                            // The reference walks each edge from its top
+                            // endpoint, rounding the accumulated offset
+                            // toward zero regardless of contour orientation.
+                            const top, const bottom = if (p.y < prev.y) .{ p, prev } else .{ prev, p };
+                            const delta = @as(i64, y - top.y) * (bottom.x - top.x);
+                            crossings[n] = top.x + @as(i32, @intCast(@divTrunc(delta, bottom.y - top.y)));
+                        } else crossings[n] = p.x + integer(real(y - p.y) * real(prev.x - p.x) / real(prev.y - p.y));
                         n += 1;
                     }
                     prev = p;
@@ -260,7 +277,11 @@ pub const Canvas = struct {
             }
             std.mem.sort(i32, crossings[0..n], {}, std.sort.asc(i32));
             var i: usize = 1;
-            while (i < n) : (i += 2) c.span(crossings[i - 1], crossings[i], y, c.state.fg);
+            while (i < n) : (i += 2) {
+                // An Endsquare horizontal line excludes its right endpoint.
+                const last = crossings[i] - @as(i32, @intFromBool(rule == .plot));
+                c.span(crossings[i - 1], last, y, c.state.fg);
+            }
         }
     }
 };

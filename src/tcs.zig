@@ -74,7 +74,7 @@ const Converter = struct {
         state: enum { idle, consonant, k, o, long_e, short_e, sha, sha_ra } = .idle,
         rune: u21 = 0,
     } = .{},
-    jis: struct {
+    multibyte: struct {
         state: enum { idle, escape, dollar, paren, pair } = .idle,
         offset: usize = 0,
         lead: u8 = 0,
@@ -285,18 +285,80 @@ const Converter = struct {
         }
     }
 
-    fn usesJis(c: *const Converter) bool {
+    fn pairIn(c: *Converter, b: ?u8, offset: usize, path: Str) ?u21 {
+        const m = &c.multibyte;
+        const kind = c.from.kind;
+        if (m.state == .idle) {
+            const first = b orelse return null;
+            if (kind == .kr) {
+                if (first < 128) return if (first == '\\') 0x20a9 else first;
+            } else if (first < 0xa1) {
+                return if (kind == .big5 and first == 26) '\n' else first;
+            }
+            m.lead = first;
+            m.state = .pair;
+            return null;
+        }
+        m.state = .idle;
+        const high = m.lead;
+        const low: i32 = if (b) |v| v else -1;
+        switch (kind) {
+            .big5 => {
+                // conv_big5.c checks the glyph before checking the font.
+                // A dangling lead has a synthetic -1 glyph.
+                const col: ?usize = switch (low) {
+                    0x40...0x7e => @intCast(low - 0x40),
+                    0xa1...0xfe => @intCast(low - 0xa1 + 63),
+                    else => null,
+                };
+                if (col == null) {
+                    if (!c.silent) std.debug.print("tcs: bad big5 glyph (from 0x{x},0x{x}) near byte {d} in {f}\n", .{ high, low, offset, utf.fmtString(path) });
+                } else if (high > 0xfe) {
+                    if (!c.silent) std.debug.print("tcs: bad big5 font {d} (from 0x{x},0x{x}) near byte {d} in {f}\n", .{ high - 0xa1, high, low, offset, utf.fmtString(path) });
+                } else {
+                    const index = @as(usize, high - 0xa1) * 157 + col.?;
+                    if (lookup(c.from.map, index)) |r| return r;
+                    if (!c.silent) std.debug.print("tcs: unknown big5 {d} (from 0x{x},0x{x}) near byte {d} in {f}\n", .{ index, high, low, offset, utf.fmtString(path) });
+                }
+            },
+            .gb => {
+                if (low < 0xa1) {
+                    if (!c.silent) std.debug.print("tcs: bad gb glyph {d} (from 0x{x},0x{x}) near byte {d} in {f}\n", .{ low - 0xa0, high, low, offset, utf.fmtString(path) });
+                } else {
+                    const index = @as(usize, high - 0xa0) * 100 + @as(usize, @intCast(low - 0xa0));
+                    if (lookup(c.from.map, index)) |r| return r;
+                    if (!c.silent) std.debug.print("tcs: unknown gb {d} (from 0x{x},0x{x}) near byte {d} in {f}\n", .{ index, high, low, offset, utf.fmtString(path) });
+                }
+            },
+            .kr => {
+                // KSC uses the first cell in the row on a truncated pair.
+                // This warning alone does not increment the error count.
+                if (b == null and !c.silent) std.debug.print("tcs: unexpected EOF in {f}\n", .{utf.fmtString(path)});
+                const trail = b orelse 0xa1;
+                const index = (@as(i32, high & 0x7f) - 33) * 94 + (trail & 0x7f) - 33;
+                if (index >= 0) {
+                    if (lookup(c.from.map, @intCast(index))) |r| return r;
+                }
+                if (!c.silent) std.debug.print("tcs: unknown ksc5601 {d} (from 0x{x},0x{x}) near byte {d} in {f}\n", .{ index, high, trail, offset, utf.fmtString(path) });
+            },
+            else => unreachable,
+        }
+        c.errors += 1;
+        return if (c.clean) null else 0xfffd;
+    }
+
+    fn usesMultibyte(c: *const Converter) bool {
         return switch (c.from.kind) {
-            .jis, .sjis, .iso, .ujis => true,
+            .jis, .sjis, .iso, .ujis, .big5, .gb, .kr => true,
             else => false,
         };
     }
 
-    fn jisBlock(c: *Converter, input: Str, path: Str, eof: bool) !usize {
-        // conv_jis.c keeps shifts across reads and files. Its offset is
-        // local to the file and never contributes to the verbose byte total.
+    fn multibyteBlock(c: *Converter, input: Str, path: Str, eof: bool) !usize {
+        // East Asian readers track file-local offsets without updating
+        // the verbose byte total. JIS shifts also persist across files.
         const kind = c.from.kind;
-        const j = &c.jis;
+        const j = &c.multibyte;
         var runes: [block_size]u21 = undefined;
         var count: usize = 0;
         for (0..input.len + @as(usize, @intFromBool(eof))) |i| {
@@ -307,6 +369,11 @@ const Converter = struct {
             }
             const offset = j.offset + i;
             const at_end = i == input.len;
+            if (kind == .big5 or kind == .gb or kind == .kr) {
+                runes[count] = c.pairIn(if (at_end) null else input[i], offset, path) orelse continue;
+                count += 1;
+                continue;
+            }
             var b: u8 = if (at_end) 0 else input[i];
             // A failed escape or invalid pair can leave the current
             // byte for the idle state to process again.
@@ -413,7 +480,7 @@ const Converter = struct {
     }
 
     fn usesBlocks(c: *const Converter) bool {
-        return c.usesJis() or c.from.kind == .table or c.from.kind == .utf or c.from.kind == .utf1;
+        return c.usesMultibyte() or c.from.kind == .table or c.from.kind == .utf or c.from.kind == .utf1;
     }
     fn writeBom(c: *Converter) !void {
         if (c.to.kind == .unicode and !c.bom) {
@@ -425,7 +492,7 @@ const Converter = struct {
     // Each input block is decoded before the output converter is called.
     // This also orders input diagnostics before output diagnostics.
     fn block(c: *Converter, input: Str, path: Str, eof: bool) !usize {
-        if (c.usesJis()) return c.jisBlock(input, path, eof);
+        if (c.usesMultibyte()) return c.multibyteBlock(input, path, eof);
         var runes: [block_size]u32 = undefined;
         var count: usize = 0;
         var pos: usize = 0;
@@ -501,13 +568,11 @@ const Converter = struct {
             const b = s[0];
             var n: usize = 1;
             const r: ?u21 = switch (c.from.kind) {
-                .table, .utf, .utf1, .jis, .iso, .sjis, .ujis => unreachable,
                 .unicode, .be, .le => blk: {
                     if (s.len < 2) break :blk null;
                     n = 2;
                     break :blk std.mem.readInt(u16, s[0..2], endian);
                 },
-                .tune => unreachable,
                 .html => blk: {
                     if (b == '&') {
                         if (std.mem.findScalar(u8, s[1..@min(s.len, 40)], ';')) |end| {
@@ -522,31 +587,12 @@ const Converter = struct {
                     n = v.width;
                     break :blk v.value;
                 },
-                else => blk: {
-                    const kind = c.from.kind;
-                    if (b < 128 or (kind == .big5 and b < 161)) break :blk if (kind == .big5 and b == 26) 10 else b;
-                    if (s.len == 1) break :blk null;
-                    const low: usize = s[1];
-                    const high: usize = b;
-                    n = 2;
-                    if (kind == .big5) {
-                        const col = if (low >= 64 and low <= 126) low - 64 else if (low >= 161 and low <= 254) low - 98 else break :blk null;
-                        break :blk lookup(c.from.map, (high - 161) * 157 + col);
-                    }
-                    if ((high & 127) < 33 or (low & 127) < 33) break :blk null;
-                    const row = (high & 127) - 33;
-                    const col = (low & 127) - 33;
-                    break :blk lookup(c.from.map, if (kind == .kr) row * 94 + col else (row + 1) * 100 + col + 1);
-                },
+                else => unreachable,
             };
             if (r) |v| {
                 try c.emit(v);
             } else {
-                const offset = c.bytes_in + bytes_in.len - s.len;
-                if (!c.silent) switch (c.from.kind) {
-                    .unicode, .be, .le => std.debug.print("tcs: odd byte count in {s}\n", .{path}),
-                    else => std.debug.print("tcs: bad char 0x{x} near byte {d} in {s}\n", .{ b, offset, path }),
-                };
+                if (!c.silent) std.debug.print("tcs: odd byte count in {s}\n", .{path});
                 c.errors += 1;
                 if (!c.clean) try c.emit(0xfffd);
             }
@@ -719,4 +765,13 @@ test "tcs retains split UTF and handles unmappable supplementary runes" {
     try std.testing.expectEqual(7, c.bytes_in);
     try std.testing.expectEqual(4, c.runes);
     try std.testing.expectEqual(3, c.errors);
+}
+
+test "tcs safely rejects out-of-table GB and KSC input pairs" {
+    for ([_]struct { Str, Str }{ .{ "gb2312", "\xff\xff" }, .{ "euc-k", "\x80\x00" } }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const output = try toUtf(arena.allocator(), case[0], case[1]);
+        try std.testing.expectEqualStrings("�", output);
+    }
 }

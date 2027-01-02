@@ -96,6 +96,19 @@ pub const Trace = struct {
         return consumed;
     }
 
+    // A discarded physical line can itself contain macro invocations.
+    // Count literal bytes only after its final replacement in this file.
+    pub fn afterMacro(t: Trace, call: Change, physical_end: usize) usize {
+        var last = call;
+        for (t.changes.items) |event| {
+            if (event.expanded < call.expanded or event.macro == .none) continue;
+            if (event.origin.input.ptr != call.origin.input.ptr) continue;
+            if (event.offset > physical_end) break;
+            last = event;
+        }
+        return last.replacement_end.? + (physical_end -| last.offset);
+    }
+
     pub fn locate(t: Trace, position: *usize) ?Change {
         var i = t.changes.items.len;
         while (i != 0) {

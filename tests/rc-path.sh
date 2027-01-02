@@ -97,6 +97,20 @@ for script in \
     'x=`{./both |[2] /bin/cat}; /bin/echo $x' \
     'x=`{./both |[2] /bin/cat >log}; /bin/echo $x' \
     './both >[2=1] >log | /bin/cat' \
+    'x=hello; whatis x >log; builtin whatis x >>log; whatis x' \
+    'x=hello; whatis x >[1=]; whatis x >[1=2]' \
+    'x=hello; { whatis x; /bin/cat; /bin/echo end } <<E >log; whatis x
+input
+E' \
+    '{ /bin/cat <both; /bin/cat } >log <<E
+group
+E' \
+    '{ x=`{/bin/cat}; /bin/echo $x } <<E >log
+captured
+E' \
+    'fn readit { /bin/cat }; readit <<E >log
+fromdoc
+E' \
     './both >[2=]' \
     'x=`{./both >[2=1]}; /bin/echo $x' \
     '/bin/echo hi >[1]log; /bin/cat <[0]log >[1=2]'

@@ -23,6 +23,13 @@ def check(data, *args):
 examples = [
     "pre<table></table>post",
     "pre<table>text<tr>more</tr></table>post",
+    "before<table><caption>title</table>after",
+    "before<table><caption>title<tr><td>cell</table>after",
+    "before<table><caption>A<caption>B</caption>C</caption>D<td>E</table>after",
+    "before<table><td>A<caption>B</caption>C<td>D</table>after",
+    "before<table><td>A</caption>B<td>C</table>after",
+    "before<table><caption>A<td>B</caption>C<td>D</table>after",
+    "before<table><caption>A<table><td>inner</table>rest</table>after",
     "pre<table><caption>title</caption></table>post",
     "pre<table><caption>one</caption><caption>two</caption><td>three</table>post",
     "one<tr>two<td>three</td>four</tr></table>five",

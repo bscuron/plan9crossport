@@ -186,6 +186,19 @@ const Context = struct {
                                 const replayed = tail.len - skip - remaining.len;
                                 l.rest = expanded[@min(expanded.len, row_end + replayed)..];
                             } else l.rest = expanded[trace.afterRow(thru, row_end, offset + skip)..];
+                        } else if (change.?.macro != .none) {
+                            // eprint reads the file directly. The remainder
+                            // of a pushed macro still runs, immediately joined
+                            // to the first byte after the discarded line.
+                            // Keep subsequent .lf offsets in the expanded text.
+                            const next = @min(expanded.len, trace.afterMacro(change.?, offset + skip));
+                            const pending = expanded[consumed..@max(consumed, change.?.replacement_end.?)];
+                            if (pending.len > 0) {
+                                const resumed = try c.a.dupe(u8, expanded);
+                                @memcpy(resumed[next - pending.len .. next], pending);
+                                drawing.expanded = resumed;
+                            }
+                            l.rest = drawing.expanded[next - pending.len ..];
                         } else l.rest = l.rest[@min(skip, l.rest.len)..];
                         continue;
                     }

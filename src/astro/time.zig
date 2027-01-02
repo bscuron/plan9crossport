@@ -1,5 +1,6 @@
 const std = @import("std");
 const calendar = @import("../calendar.zig");
+const utf = @import("../utf.zig");
 const Writer = std.Io.Writer;
 const Str = []const u8;
 const Date = [5]f64;
@@ -84,7 +85,9 @@ pub const Clock = struct {
             try number(out, m);
             return out.print("{s} ...", .{ampm});
         }
-        try out.print("{d:0>2}:{d:0>2}:{d:0>2} {s}", .{ h, m, s, clock.name });
+        // ptime limits the zone to complete runes in the first three
+        // bytes, stopping at the NUL padding of short abbreviations.
+        try out.print("{d:0>2}:{d:0>2}:{d:0>2} {f}", .{ h, m, s, utf.fmtString(&clock.name) });
     }
 };
 test "Plan 9 astro epoch and clock" {

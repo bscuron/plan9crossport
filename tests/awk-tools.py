@@ -170,6 +170,7 @@ with TemporaryDirectory() as path:
     (tmp / "badre").write_bytes(b'BEGIN{\n print /a|/\n}')
     (tmp / "newline").write_bytes(b'BEGIN{print /abcdefghijk\n}')
     (tmp / "eof").write_bytes(b'/[')
+    (tmp / "duplicate").write_bytes(b'function f(a,b,\n a){\n print a\n}\n')
     (tmp / "badcall").write_bytes(b'function f(x){\n return substr(x)\n}\n')
     (tmp / "badjump").write_bytes(b'function f(){\n nextfile\n}\nBEGIN{ print "before" }')
     for options in [
@@ -224,6 +225,17 @@ with TemporaryDirectory() as path:
         ('{i=1;print gsub(/E/,"x",$(i++)),i,$0}',),
         ('BEGIN{x=1;x/=0}',), ('BEGIN{x=1;x%=0}',),
         ('BEGIN{print 1%0.1,9.9%3.3;x=1;x%=0.1;print x}',),
+        # Formal declarations have a narrower grammar than call arguments.
+        # The empty varlist also permits one comma before the first name.
+        ('func f(,x,\n y)\n{return x+y} BEGIN{print f(3,4)}',),
+        ('function f(a,a) {print a} BEGIN{print "not run"}',),
+        ('function f(a,b,a) {\n print b\n}\n',),
+        ('function f(a,a){\n',), ('-f', 'duplicate'), ('-f', '-', '-f', 'duplicate'),
+        ('function f(){}\nfunc f(x) {print x}',),
+        ('BEGIN{f[1]=0}\nfunction f(x){return x}',),
+        ('function sqrt(x){return x}',), ('func f(NF){}',), ('func f(length){}',),
+        ('function f(x,x+1){}',), ('func f(x,1){}',), ('func f(x[1]){}',),
+        ('function f(x,){}',), ('func f(a) print a',), ('func f()',),
         # Fixed-arity calls are grammar productions. Invalid invocations
         # must fail before any BEGIN actions, even inside unused functions.
         ('BEGIN{print "before";if(0)print index("abc", /b/)}',),

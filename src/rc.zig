@@ -403,6 +403,7 @@ fn subwords(values: Words, index: Str) Words {
 }
 
 const Shell = struct {
+    const Streams = [3]std.process.SpawnOptions.StdIo;
     io: Io,
     a: Alloc,
     env: Env,
@@ -417,7 +418,8 @@ const Shell = struct {
     command_error: bool = false,
     check_errors: bool = false,
     last_if: bool = false,
-    capture: bool = false,
+    streams: Streams = @splat(.inherit),
+    capture: ?*Io.Writer = null,
     cwd: Str,
     bin: ?Str,
     depth: usize = 0,
@@ -530,7 +532,8 @@ const Shell = struct {
         var result = Io.Writer.Allocating.init(sh.a);
         var child = sh.*;
         child.out = &result.writer;
-        child.capture = true;
+        child.capture = child.out;
+        child.streams[1] = .pipe;
         child.jobs = .empty;
         defer for (child.jobs.items) |job| job.detach();
         child.vars = try sh.vars.clone(sh.a);
@@ -877,8 +880,10 @@ const Shell = struct {
         }
         if (eq(cmd, "{")) {
             const end = try closing(words);
-            if (end + 1 != words.len) return error.Syntax;
-            return sh.eval(words[1..end]);
+            if (end + 1 == words.len) return sh.eval(words[1..end]);
+            if (!is(arrow(words[end + 1]), &.{ "<", "<<", ">", ">>" }) or
+                try separator(words, &.{"|"}) != words.len) return error.Syntax;
+            return sh.pipeline(words, null, false);
         }
         if (eq(cmd, "fn") and words.len == 2) {
             _ = sh.functions.remove(words[1]);
@@ -1287,9 +1292,38 @@ const Shell = struct {
         try sh.vars.put(sh.a, "apid", try sh.one(try std.fmt.allocPrint(sh.a, "{d}", .{pid})));
     }
 
+    // Xread and Xwrite push a redirection for the duration of the
+    // command. Builtins and functions must still execute in this shell.
+    fn redirected(sh: *Shell, words: Words, streams: Streams) anyerror!void {
+        const saved = sh.streams;
+        const out = sh.out;
+        defer {
+            sh.streams = saved;
+            sh.out = out;
+        }
+        sh.streams = streams;
+        var buf: [4096]u8 = undefined;
+        var writer: Io.File.Writer = undefined;
+        var discard: Io.Writer.Discarding = undefined;
+        switch (streams[1]) {
+            .inherit => {},
+            .pipe => sh.out = sh.capture.?,
+            .file => |file| {
+                writer = .initStreaming(file, sh.io, &buf);
+                sh.out = &writer.interface;
+            },
+            .close, .ignore => {
+                discard = .init(&buf);
+                sh.out = &discard.writer;
+            },
+        }
+        try sh.command(words);
+        try sh.out.flush();
+    }
+
     fn pipeline(sh: *Shell, words: Words, expanded: ?Words, explicit_exec: bool) anyerror!void {
         try sh.out.flush();
-        const child_env = try sh.environment();
+        var child_env: ?Env = null;
         var relays: Io.Group = .init;
         defer relays.cancel(sh.io);
         // Windows spawn reopens stdin. Keep the exclusive temporary
@@ -1318,7 +1352,7 @@ const Shell = struct {
             break;
         };
         const routed = routes.items.len != 0;
-        if (routed and sh.capture) try capture.open();
+        if (routed and sh.capture != null) try capture.open();
         for (routes.items) |*route| try route.open();
         var rest = words;
         while (rest.len > 0) {
@@ -1327,11 +1361,20 @@ const Shell = struct {
             var argv: std.ArrayList(Str) = .empty;
             var opened: std.ArrayList(Io.File) = .empty;
             defer for (opened.items) |file| file.close(sh.io);
-            var streams = [3]std.process.SpawnOptions.StdIo{ .inherit, if (more or sh.capture) .pipe else .inherit, .inherit };
+            var streams = sh.streams;
             const stage = children.items.len;
+            const scoped = expanded == null and stage == 0 and !more;
+            if (!routed) {
+                if (stage != 0) streams[0] = .inherit;
+                if (more) streams[1] = .pipe;
+            }
             const incoming = if (routed and stage != 0) &routes.items[stage - 1] else null;
             if (routed) {
-                streams[1] = if (capture.output) |file| .{ .file = file } else .inherit;
+                if (capture.output) |file| {
+                    for (streams[1..]) |*stream| {
+                        if (stream.* == .pipe) stream.* = .{ .file = file };
+                    }
+                }
                 // rc parses pipelines left-to-right. Outer pipes apply
                 // first and inner pipes override individual descriptors.
                 var n = routes.items.len;
@@ -1396,12 +1439,14 @@ const Shell = struct {
                     if (append) try sh.io.vtable.fileSeekTo(sh.io.userdata, file, try file.length(sh.io));
                 } else {
                     const len = try separator(rest[i..end], &.{ "<", "<<", ">", ">>" });
-                    try argv.appendSlice(sh.a, try sh.expandAll(rest[i..][0..len]));
+                    const chunk = rest[i..][0..len];
+                    try argv.appendSlice(sh.a, if (scoped) chunk else try sh.expandAll(chunk));
                     i += len - 1;
                 }
             }
+            if (scoped) return sh.redirected(argv.items, streams);
             var cmd_args = argv.items;
-            // Redirected commands and pipe stages bypass simple dispatch.
+            // Pipeline stages bypass simple dispatch.
             if (expanded == null and cmd_args.len > 1 and eq(cmd_args[0], "builtin"))
                 cmd_args = cmd_args[1..];
             const stage_exec = expanded == null and cmd_args.len != 0 and eq(cmd_args[0], "exec");
@@ -1440,10 +1485,11 @@ const Shell = struct {
                 if (p.errno(p.system.fcntl(saved.handle, p.F.SETFD, @as(usize, p.FD_CLOEXEC))) != .SUCCESS) return error.CloseOnExec;
                 streams[2] = .{ .file = saved };
             }
+            if (child_env == null) child_env = try sh.environment();
             var child = sh.spawn(cmd_args, .{
                 .cwd = .{ .path = sh.cwd },
                 .argv = cmd_args,
-                .environ_map = &child_env,
+                .environ_map = &child_env.?,
                 .stdin = streams[0],
                 .stdout = streams[1],
                 .stderr = streams[2],
@@ -1493,7 +1539,7 @@ const Shell = struct {
         }
         sh.status = 0;
         sh.status_words = null;
-        if (sh.capture and children.items.len != 0) {
+        if (sh.capture != null and children.items.len != 0) {
             if (capture.output) |writer| {
                 writer.close(sh.io);
                 capture.output = null;
@@ -1501,7 +1547,7 @@ const Shell = struct {
             if (capture.input orelse children.items[children.items.len - 1].stdout) |file| {
                 var buf: [4096]u8 = undefined;
                 var r = file.readerStreaming(sh.io, &buf);
-                _ = try r.interface.streamRemaining(sh.out);
+                _ = try r.interface.streamRemaining(sh.capture.?);
             }
         }
         try relays.await(sh.io);

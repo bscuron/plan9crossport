@@ -82,3 +82,18 @@ with tempfile.TemporaryDirectory() as tmp:
     (folder / "tune1").write_bytes(b"a" * 9997 + "க்ஷொ ஶ்ர".encode())
     (folder / "tune2").write_bytes("ீ ஔ".encode())
     compare("-v", "-ttune", "tune1", "tune2")
+
+    # Big5 rejects the glyph before checking the font, and treats SUB as
+    # LF. GB diagnoses a missing trail as -161. KSC maps backslash to won
+    # and finishes a dangling lead using the first cell of its row.
+    for source, text in (
+        ("big5", b"\x1a\x80\xa0\xa1?\xa1@\xa1~\xa1\x7f\xa1\xa0\xa1\xa1\xff\xff\xff@\xfe\xfe\xa1"),
+        ("gb2312", b"\x1a\x80\xa0\xa1\xa0\xa1\xa1\xa2\xa1\xf7\xfe\xa1"),
+        ("euc-k", b"\\\xa1!\xb0\xa1\xfd\xfe\xfd\xff\xfe\xfe\xa1"),
+    ):
+        for flag in ("-v", "-cv", "-s", "-sc"):
+            compare(flag, "-f", source, data=text)
+        (folder / "pair1").write_bytes(b"A" * 9999 + b"\xa1\xa1" + text)
+        (folder / "pair2").write_bytes(text)
+        compare("-v", "-f", source, "-tascii", "pair1", "pair2")
+    compare("-v", "-feuc-k", data=b"\xa1")

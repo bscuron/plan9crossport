@@ -52,7 +52,8 @@ pub const tabcp1257 = bytes[23552..24064];
 pub const tabcp1258 = bytes[24064..24576];
 pub const tabbig5 = bytes[24576..52522];
 pub const tabgb = bytes[52522..70112];
-pub const tabksc5601 = bytes[70112..87598];
+// ksc5601max excludes the trailing zero in ksc.c.
+pub const tabksc5601 = bytes[70112..87596];
 pub const tabkuten208 = bytes[87598..104412];
 pub const tabkuten212 = bytes[104412..119948];
 pub const sets = [_]Charset{

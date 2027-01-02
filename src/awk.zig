@@ -1364,6 +1364,40 @@ fn patternEof(v: syntax.Violation, line: usize, context: bool) void {
     if (!action) std.debug.print("awk: bailing out at line {d}\n", .{line});
 }
 
+// After a malformed header the parser drains the remaining source in
+// bracecheck. A duplicate parameter or symbol conflict first goes back
+// through the grammar, which reports the token after eprint's line.
+fn headerRecovery(v: syntax.Violation, source: Str, starts: []const usize, files: []const Str) void {
+    const after = source[source.len - v.remaining ..];
+    const label = if (v.function.len > 0) " in function " else "";
+    if (v.header != .invalid) {
+        const nl = std.mem.findScalar(u8, after, '\n');
+        var pos = if (nl) |i| source.len - after.len + i + 1 else source.len;
+        while (pos < source.len and (source[pos] == ' ' or source[pos] == '\t')) pos += 1;
+        if (pos < source.len and source[pos] == '#')
+            pos = std.mem.findScalarPos(u8, source, pos, '\n') orelse source.len;
+        const eof = pos == source.len;
+        var i = starts.len -| 1;
+        while (i > 0 and starts[i] > pos) i -= 1;
+        const start = if (starts.len > 0) starts[i] else 0;
+        const line = 1 + std.mem.countScalar(u8, source[start..pos], '\n') + @as(usize, @intFromBool(!eof and source[pos] == '\n'));
+        std.debug.print("awk: syntax error at ", .{});
+        if (files.len > 0 and !eof) std.debug.print("{s}:", .{files[i]}) else std.debug.print("line ", .{});
+        std.debug.print("{d}{s}{s}\n", .{ line, label, v.function });
+    }
+    for (v.open, "{[(", "}])") |open, left, right| {
+        const count = open + std.mem.countScalar(u8, after, left);
+        const closed = std.mem.countScalar(u8, after, right);
+        if (count == closed) continue;
+        const desc: Str = if (count > closed) "missing" else "extra";
+        const n = @max(count, closed) - @min(count, closed);
+        if (n == 1) std.debug.print("\t{s} {c}\n", .{ desc, right }) else std.debug.print("\t{d} {s} {c}'s\n", .{ n, desc, right });
+    }
+    const last = if (starts.len > 0) starts[starts.len - 1] else 0;
+    const line = 1 + std.mem.countScalar(u8, source[last..], '\n');
+    std.debug.print("awk: bailing out at line {d}{s}{s}\n", .{ line, label, v.function });
+}
+
 pub fn runProgram(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, argv: Args, out: *Io.Writer, embedded: ?Embedded) !u8 {
     var permanent = std.heap.ArenaAllocator.init(gpa);
     defer permanent.deinit();
@@ -1497,11 +1531,12 @@ pub fn runProgram(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, a
                 std.debug.print("{s}:", .{files.items[index]});
             } else std.debug.print("line ", .{});
             std.debug.print("{d}", .{lineno});
-            if ((newline or syntax_error) and violation.function.len != 0) std.debug.print(" in function {s}", .{violation.function});
+            if ((newline or syntax_error) and violation.header != .conflict and violation.function.len != 0) std.debug.print(" in function {s}", .{violation.function});
             // EOF removes the active -f name. A lookahead after the
             // synthetic slash leaves just a NUL in the context buffer.
             if (violation.eof == .lookahead) {
                 std.debug.print("\n context is\n\t >>>  <<< \n", .{});
+                if (violation.header != null) headerRecovery(violation, source, starts.items, files.items);
                 return 2;
             }
             // lex.c wraps ebuf every 300 bytes. eprint only reads the
@@ -1513,6 +1548,10 @@ pub fn runProgram(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, a
             const mark = std.mem.findLastAny(u8, context, " \t\n") orelse 0;
             const suffix = if (offset > 300 or violation.read_suffix) after[0 .. std.mem.findScalar(u8, after, '\n') orelse after.len] else "";
             std.debug.print("\n context is\n\t{s} >>> {s} <<< {s}\n", .{ context[0..mark], context[mark..], suffix });
+            if (violation.header != null) {
+                headerRecovery(violation, source, starts.items, files.items);
+                return 2;
+            }
             // eprint consumes the rest of the line after a pushed-back
             // byte. Losing the closing brace causes two parser errors.
             const lost_brace = err == error.IllegalJump and violation.open[0] != 0 and std.mem.countScalar(u8, suffix, '}') >= violation.open[0];

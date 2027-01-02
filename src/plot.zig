@@ -313,7 +313,7 @@ fn polygons(c: *Canvas, op: Command, in: *Input) !void {
     }
     // Wait for every control group before drawing. An incomplete input
     // record may be retried when the next line arrives.
-    if (op == .fi) return c.fill(points[0..n], ends[0..groups]);
+    if (op == .fi) return c.plotFill(points[0..n], ends[0..groups]);
     start = 0;
     for (ends[0..groups]) |end| {
         spline(c, op, points[start..end]);
@@ -747,4 +747,21 @@ test "plot repeats polygon commands and accepts punctuation between coordinates"
     var input = Io.Reader.fixed("ra 0/0/10/10\npol (1,2);(4,5)\n[6,8] [3,4]\n");
     try repeated.stream(&input, 1, 0);
     try t.expectEqualSlices(u8, a.image.data, b.image.data);
+}
+
+test "plot fill walks descending edges from the top and excludes right endpoints" {
+    const t = std.testing;
+    var c = try Canvas.init(t.allocator, 32, 32);
+    defer c.deinit();
+    var plot = Interpreter{ .io = t.io, .arena = t.allocator, .c = &c };
+    try plot.process("ra 0 0 23 23\nfill 0 0 23 0 10 10\n", 1, 0);
+    // The two edges meet at the top, then diverge by one pixel each.
+    const pt = @import("draw.zig").Pt;
+    try t.expectEqual(c.state.bg, c.image.pixel(pt(14, 17)));
+    try t.expectEqual(c.state.fg, c.image.pixel(pt(13, 18)));
+    try t.expectEqual(c.state.fg, c.image.pixel(pt(14, 18)));
+    try t.expectEqual(c.state.bg, c.image.pixel(pt(15, 18)));
+    try plot.process("fill -10 -10 40 -10 40 40 -10 40\n", 1, 0);
+    try t.expectEqual(c.state.fg, c.image.pixel(pt(0, 0)));
+    try t.expectEqual(c.state.fg, c.image.pixel(pt(31, 31)));
 }

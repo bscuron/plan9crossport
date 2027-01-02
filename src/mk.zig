@@ -98,6 +98,7 @@ const Mk = struct {
     fixed: std.StringHashMapUnmanaged(void) = .empty,
     rules: std.ArrayList(Rule) = .empty,
     default: []const Str = &.{},
+    explain: ?*Io.Writer = null,
     dry: bool = false,
     force: bool = false,
     touch: bool = false,
@@ -216,27 +217,47 @@ const Mk = struct {
         // parent stale. Deferred results depend on the parent, so don't
         // publish them in the completed-target cache.
         var latest: i64 = 0;
+        var cause: ?Str = null;
         var missing_member = false;
         for (deps.items) |dep| {
             const child = try m.make(dep, state.time);
             if (child.time == 0 and Member.parse(dep) != null) missing_member = true;
+            if (cause == null or child.time > latest) cause = dep;
             latest = @max(latest, child.time);
         }
         if (found and (m.force or missing_member or state.time <= latest)) {
-            if (!missing_member and Member.parse(name) == null and !m.force and !m.intermediates and state.time == 0 and deps.items.len != 0 and parent_time > latest)
+            if (!missing_member and Member.parse(name) == null and !m.force and !m.intermediates and state.time == 0 and deps.items.len != 0 and parent_time > latest) {
+                if (m.explain) |w| try w.print("pretending {s} has time 0\n", .{name});
                 return .{ .time = 0 };
+            }
+            if (chosen != null and deps.items.len == 0) {
+                if (m.explain) |w| try w.print("{s} has no prerequisites\n", .{name});
+            }
             for (deps.items) |dep| {
-                const child = m.done.get(dep) orelse try m.make(dep, 0);
+                const child = m.done.get(dep) orelse blk: {
+                    if (m.explain != null) try m.out.print("unpretending {s} because of {s} because of {s}\n", .{ dep, name, cause.? });
+                    break :blk try m.make(dep, 0);
+                };
                 latest = @max(latest, child.time);
-                if (child.time >= state.time or (child.time == 0 and Member.parse(dep) != null)) try newer.append(m.a, dep);
+                if (child.time >= state.time or (child.time == 0 and Member.parse(dep) != null)) {
+                    try newer.append(m.a, dep);
+                }
             }
             if (chosen == null and !virtual and !no_recipe) {
                 std.debug.print("mk: no recipe to make '{s}'\n", .{name});
                 return error.NoRecipe;
             }
-            if (chosen != null) m.executions += 1;
+            if (chosen != null) {
+                m.executions += 1;
+                // All deferred children must finish before we report the parent.
+                if (m.explain) |w| {
+                    for (newer.items) |dep| try w.print("{s}({d}) < {s}({d})\n", .{ name, state.time, dep, m.done.get(dep).?.time });
+                }
+            }
             if (m.touch) {
-                if (!virtual) try m.touchTarget(name);
+                if (!virtual) {
+                    try m.touchTarget(name);
+                } else if (m.explain != null) try m.out.print("no touch of virtual '{s}'\n", .{name});
             } else if (chosen) |rule| {
                 try m.env.put("target", name);
                 try selected.setStems(&m.env, name);
@@ -254,10 +275,15 @@ const Mk = struct {
                 const script = try std.mem.join(m.a, "\n", rule.recipe.items);
                 if (m.dry or !rule.has('Q')) {
                     try m.out.print("{s}\n", .{try m.expand(script, null)});
-                    try m.out.flush();
                 }
                 if (!m.dry) {
-                    const status = if (@import("builtin").os.tag == .windows) try @import("rc.zig").run(m.io, m.a, &m.env, &.{ "-c", try m.a.dupeSentinel(u8, script, 0) }, m.out) else blk: {
+                    const stream = m.explain orelse m.out;
+                    if (m.explain != null) {
+                        try stream.writeAll(m.out.buffered());
+                        m.out.end = 0;
+                    }
+                    try stream.flush();
+                    const status = if (@import("builtin").os.tag == .windows) try @import("rc.zig").run(m.io, m.a, &m.env, &.{ "-c", try m.a.dupeSentinel(u8, script, 0) }, stream) else blk: {
                         var proc = try std.process.spawn(m.io, .{ .argv = &.{ "sh", if (rule.has('E')) "-c" else "-ec", script }, .environ_map = &m.env });
                         defer proc.kill(m.io);
                         break :blk switch (try proc.wait(m.io)) {
@@ -429,6 +455,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, argv: []const [:0]const u8, out:
     try m.env.putAll(env);
     var files: Words = .empty;
     var names: Words = .empty;
+    var separate = false;
     var args = argv;
     while (args.len != 0 and args[0].len >= 2 and args[0][0] == '-') {
         const option = args[0];
@@ -437,7 +464,8 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, argv: []const [:0]const u8, out:
         switch (flag) {
             'n' => m.dry = true,
             'a' => m.force = true,
-            's' => {},
+            's' => separate = true,
+            'e' => m.explain = out,
             't' => m.touch = true,
             'i' => m.intermediates = true,
             'w' => {
@@ -487,15 +515,29 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, argv: []const [:0]const u8, out:
         std.debug.print("mk: nothing to mk\n", .{});
         return 1;
     }
+    // The reference writes -e explanations directly but buffers recipe
+    // displays until it starts a process or exits.
+    var pending = Io.Writer.Allocating.init(a);
+    if (m.explain != null) m.out = &pending.writer;
+    const grouped = !separate and names.items.len > 1;
+    var status: u8 = 0;
     for (targets) |target| {
+        if (!grouped) m.done.clearRetainingCapacity();
         const before = m.executions;
         _ = m.make(target, 0) catch |err| {
             if (err != error.InvalidArchive and err != error.MissingTarget and err != error.NoRecipe and err != error.TouchFailed) std.debug.print("mk: {s}: {s}\n", .{ target, @errorName(err) });
-            return 1;
+            status = 1;
+            break;
         };
-        if (before == m.executions) try out.print("mk: '{s}' is up to date\n", .{target});
+        if (!grouped and before == m.executions) try m.out.print("mk: '{s}' is up to date\n", .{target});
     }
-    return 0;
+    // Multiple command-line targets are prerequisites of one virtual root.
+    if (grouped and status == 0) {
+        if (m.touch and m.explain != null) try m.out.writeAll("no touch of virtual 'command line arguments'\n");
+        if (m.executions == 0) try m.out.writeAll("mk: 'command line arguments' is up to date\n");
+    }
+    try out.writeAll(pending.written());
+    return status;
 }
 
 test "mk regexp rules substitute captures and reset them for explicit targets" {

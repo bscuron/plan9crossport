@@ -186,6 +186,34 @@ pub const Table = struct {
 // Synthetic parsehtml(TextHtml, UTF_8) fixtures compared with libhtml.a.
 const t = std.testing;
 
+test "libhtml caption states nest in cells and stay open across a table close" {
+    var nested = try h.parsehtml(t.allocator, "<table><td>A<caption>B</caption>C<td>D</table>", "", .utf8);
+    defer nested.deinit();
+    const table = nested.tables.?;
+    try t.expectEqualStrings("B", table.caption.?.data.text.s);
+    const first = table.cells.?.content.?;
+    try t.expectEqualStrings("A", first.data.text.s);
+    try t.expectEqualStrings("C", first.next.?.data.text.s);
+    try t.expectEqualStrings("D", table.cells.?.next.?.content.?.data.text.s);
+
+    var unclosed = try h.parsehtml(t.allocator, "before<table><caption>title<tr><td>cell</table>after", "", .utf8);
+    defer unclosed.deinit();
+    try t.expectEqualStrings("before", unclosed.items.?.data.text.s);
+    try t.expect(unclosed.items.?.next == null);
+    try t.expect(unclosed.tables.?.caption == null);
+    try t.expectEqualStrings("cell", unclosed.tables.?.cells.?.content.?.data.text.s);
+}
+
+test "libhtml caption diagnostics track the available parser states" {
+    var output = std.Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    var doc = try h.parseDocument(t.allocator, "<caption>out</caption><table><caption>one</caption>" ++
+        "<caption>two</caption><tr><td>cell</table>", "", .utf8, .{ .warnings = &output.writer });
+    defer doc.deinit();
+    try t.expectEqualStrings("warning: <CAPTION> outside <TABLE>\nwarning: unexpected </CAPTION>\n" ++
+        "warning: more than one <CAPTION> in <TABLE>\nwarning: unexpected </CAPTION>\n", output.writer.buffered());
+}
+
 test "libhtml table caption, spacing, alignment and cell inheritance" {
     var doc = try h.parsehtml(t.allocator, "before<table width=80% align=center border cellpadding=2 cellspacing=4 bgcolor=red>" ++
         "<caption>Title <i>here</i></caption><tr align=right valign=top bgcolor=blue>" ++

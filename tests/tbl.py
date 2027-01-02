@@ -200,6 +200,37 @@ with tempfile.TemporaryDirectory() as tmp:
         check(table("l l", rows))
         check(table("tab(:); l l", rows.replace(b"\t", b":")))
 
+    # gets1 switches files in the middle of a row sequence or text
+    # diversion. The filename requests appear at the point of the read.
+    first = Path(tmp, "first")
+    second = Path(tmp, "second")
+    Path(tmp, "empty").write_bytes(b"")
+    for left, right in (
+        (b"before\n", table("l", b"x")),
+        (b"before\n", table("?", b"x")),
+        (b"before\n.TS\n", b"box; l.\nx\n.TE\n"),
+        (b".TS\nbox;\n", b"l.\nx\n.TE\n"),
+        (b"one\ntwo\n.TS\nl.\na\n", b"b\n.TE\nafter\n"),
+        (b".TS\nl.\na\npartial", b"b\n.TE\n"),
+        (b".TS\nl.\na\n", b".T&\nr.\nb\n.TE\n"),
+        (b".TS\nl.\na\n", b"b\n"),
+        (b".TS\nl l.\nx\tT{\nblock\n", b"continued\nT}\n.TE\n"),
+        (b".TS\nl l.\nT{\n.TS\nl.\n", b"inside\n.TE\nT}\ttail\n.TE\n"),
+        (b".TS\nl.\nT{\n", b"unfinished\n"),
+        (b".TS\nl.\n", b"T{\nunfinished\n"),
+    ):
+        first.write_bytes(left)
+        second.write_bytes(right)
+        check(b"", "first", "second")
+        check(right, "first", "empty", "-")
+        check(left, "-", "second")
+    first.write_bytes(b".TS\nbox; l.\nx\n")
+    second.write_bytes(b"y\n.TE\n")
+    check(b"", "first", "-TX", "second")
+    check(b"", "first", "missing")
+    first.write_bytes(b".TS\nl.\nT{\ntext\n")
+    check(b"", "first", "missing")
+
     # A short row has no right half for a missing alphabetic field.
     # A trailing separator creates an explicitly empty split field.
     for spec in ("l a", "l a n", "l a,l n", "l n,l a", "l a,l l"):

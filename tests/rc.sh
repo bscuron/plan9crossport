@@ -165,6 +165,36 @@ compare_redirect -c '/bin/cat <<$x
 bad'
 compare_redirect -c "/bin/cat <<a'b'
 bad"
+# A group shares its input offset, and a nested redirect temporarily
+# overrides that input. The caller still sees its original stdin.
+printf 'outer\n' >"$tmp/input"
+compare_redirect -c '{ /bin/cat <<A; /bin/cat; /bin/cat } <<B; /bin/cat
+inner
+A
+group
+B'
+compare_redirect -c '<<E { /bin/cat | /bin/cat }; /bin/cat
+pipeline
+E'
+compare_redirect -c 'fn readit { /bin/echo $1; /bin/cat }
+readit function <<A; eval /bin/cat <<B; /bin/cat
+first
+A
+second
+B'
+compare_redirect -c 'shift <<A; /bin/echo $*
+unused
+A
+cd / <<B; /bin/pwd
+unused
+B' one two
+compare_redirect -c 'x=value
+{ whatis x; /bin/cat } <<E >[1=2]; whatis x
+body
+E'
+compare_redirect -c 'if (/bin/true) { /bin/cat } <<E
+conditional
+E'
 cat >"$tmp/input" <<'SCRIPT'
 x=replaced
 /bin/cat <<'a'' b'

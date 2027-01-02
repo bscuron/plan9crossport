@@ -767,17 +767,27 @@ pub const Layout = struct {
         return false;
     }
 
+    // A warning in a copied macro can splice two statements together.
+    // yacc requires a terminator before reducing PRINT or assignment.
+    fn checkTerminator(self: *Layout, l: *Lexer) !void {
+        if (self.recovering and !ends(l.peek())) return error.Syntax;
+    }
+
     fn printStatement(self: *Layout, l: *Lexer) !void {
         const out = self.out orelse return error.MissingOutput;
         if (quoted(l.peek()) or eq(l.peek(), "sprintf")) {
-            try out.writeAll(try self.textOperand(l));
+            const text = try self.textOperand(l);
+            try self.checkTerminator(l);
+            try out.writeAll(text);
         } else if (try self.printsPosition(l.*)) {
             const p = try self.position(l);
+            try self.checkTerminator(l);
             try out.print("{s}, {s}", .{ try self.formatted("%g", p.x), try self.formatted("%g", p.y) });
         } else {
             self.allow_nonfinite = true;
             defer self.allow_nonfinite = false;
             const v = try self.value(l, 1);
+            try self.checkTerminator(l);
             if (std.math.isFinite(v)) {
                 try out.writeAll(try self.formatted("%g", v));
             } else {
@@ -1262,6 +1272,7 @@ pub const Layout = struct {
             if (try self.control(self, l, word, level, true)) continue;
             if (l.accept("=")) {
                 const n = try self.value(l, 1);
+                try self.checkTerminator(l);
                 try self.vars.assign(self.a, word, n);
                 continue;
             }

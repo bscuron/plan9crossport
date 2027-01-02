@@ -1,6 +1,7 @@
 """Compare mk time decisions, recipe output and files against plan9port."""
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -29,7 +30,11 @@ def check(source, stamps, *args):
                 if path.name != "mkfile":
                     mtime = path.stat().st_mtime
                     snapshot[path.name] = (path.read_bytes(), "now" if mtime > 1_000_000_000 else mtime)
-            return result.returncode, result.stdout, result.stderr, snapshot
+            output = result.stdout
+            if "-e" in args:
+                # Simulated recipes use the current second in -e messages.
+                output = re.sub(rb"\([1-9][0-9]{9}\)", b"(now)", output)
+            return result.returncode, output, result.stderr, snapshot
 
         expected = run(reference)
         for cmd in ((nine, "mk"), (nine.with_name("mk"),)):
@@ -57,4 +62,24 @@ for args in (("-n",), ("-t",), ("-n", "-i"), ("-n", "-wsrc"), ("-n", "-wmid"),
              ("-n", "-a"), ("-t", "-i"), ("-n", "-t", "-w", "src")):
     check(chain, {"out": 200, "src": 100}, *args)
     check(chain.replace("out: mid", "out: mid extra"),
+          {"out": 200, "src": 100, "extra": 300}, *args)
+
+for args in (("-e", "-n"), ("-e", "-t"), ("-e", "-n", "-a"), ("-e", "-n", "-i")):
+    for stamp in (50, 200, 300):
+        check(single, {"out": stamp, "src": 200, "other": 100}, *args)
+    check(chain, {"out": 200, "src": 100}, *args)
+    check(chain.replace("out: mid", "out: mid extra"),
+          {"out": 200, "src": 100, "extra": 300}, *args)
+    check("out:V:\n\techo out\n", {}, *args)
+    check("out:N: src\n", {"src": 100}, *args)
+
+shared = "a:V: common\n\techo a\nb:V: common\n\techo b\ncommon:V:\n\techo common\n"
+for flags in ((), ("-s",)):
+    for targets in (("a", "b"), ("a", "a"), ("x", "y"), ("x", "a", "y")):
+        for args in (("-n",), ("-e", "-n"), ("-e", "-n", "-t")):
+            check(shared, {"x": 100, "y": 200}, *flags, *args, *targets)
+check(single, {"src": 200, "other": 100}, "-e")
+check("out:QV: src\n\techo quiet\n", {"src": 100}, "-e")
+for args in (("-e",), ("-e", "-n")):
+    check(chain.replace("out: mid", "out: extra mid"),
           {"out": 200, "src": 100, "extra": 300}, *args)

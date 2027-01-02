@@ -387,6 +387,25 @@ with tempfile.TemporaryDirectory() as tmp:
     )):
         Path(tmp, f"recover{i}").write_text(f"print 1\n{case}\nprint 8\nprint 7\n")
         documents.append(f'before\n.PS\ncopy "recover{i}"\nprint 4\n.PE\nafter\n')
+    # eprint consumes one physical line while the remaining macro text
+    # stays on the input stack. A bare name has read one byte ahead.
+    for i, (pending, call, following) in enumerate((
+        ("print 9;", "bad", "print 8"),
+        ("print 9; print 10;", "bad(5); print 3", "print 8"),
+        ("print 9; print 10", "bad", "print 8"),
+        ("print 9; print 10", "bad(5)", "print 8"),
+        ('print "yes"', "bad", "print 8"),
+        ("print Here", "bad", "print 8"),
+        ("x=2", "bad", "print 8"),
+        ("print 9;", "bad", "hello(3); hello"),
+        ("print 9; print 10;", "bad; hello", "print 8"),
+        ("print 9", "bad(5)", "+ 5"),
+        ("print 9", "bad(5)", "50"),
+    )):
+        Path(tmp, f"pending{i}").write_text(
+            f"define hello {{print 12345}}\nprint 1\ndefine bad {{print 1/0;{pending}}}\n"
+            f"{call}\n{following}\nprint 7\n")
+        documents.append(f'before\n.PS\ncopy "pending{i}"\nprint 4\n.PE\nafter\n')
     for name in ("pic", "svgpic", "tpic"):
         # Only tpic bounds the result of sprintgen with snprintf.
         extra = ['.PS\nprint sprintf("%1000g",2)\n.PE\n'] if name == "tpic" else [

@@ -720,6 +720,8 @@ const Shared = struct {
     unnamed_frames: usize = 0,
     table_count: usize = 0,
     table: ?*TableContext = null,
+    // Like the Pstate stack, captions and cells nest independently of tables.
+    states: std.ArrayList(Builder) = .empty,
 };
 
 const Builder = struct {
@@ -1476,7 +1478,6 @@ const TableContext = struct {
     parent: ?*TableContext,
     table: *Table,
     rows: std.ArrayList(Tablerow) = .empty,
-    saved: ?Builder = null,
     active: ?*Tablecell = null,
 
     fn start(b: *Builder, tok: Token) !void {
@@ -1497,39 +1498,40 @@ const TableContext = struct {
         b.shared.table = ctx;
     }
 
-    fn finishContent(ctx: *TableContext, b: *Builder) void {
-        if (ctx.saved) |*outer| {
-            if (ctx.active) |cell| {
-                if (b.last) |last| {
-                    if (last.data == .text and last.state & IFnobrk == 0) {
-                        const trimmed = std.mem.trimEnd(u8, last.data.text.s, white);
-                        if (trimmed.len != 0) last.data.text.s = trimmed;
-                    }
-                }
-                cell.content = b.first;
-                cell.flags &= ~@as(u8, TFparsing);
-            } else ctx.table.caption = b.first;
-            b.* = outer.*;
-            ctx.active = null;
-            ctx.saved = null;
+    fn finishCell(ctx: *TableContext, b: *Builder) !void {
+        const cell = ctx.active orelse return;
+        const outer = b.shared.states.pop() orelse return b.warn("warning: parse state stack is wrong", .{});
+        if (b.last) |last| {
+            if (last.data == .text and last.state & IFnobrk == 0) {
+                const trimmed = std.mem.trimEnd(u8, last.data.text.s, white);
+                if (trimmed.len != 0) last.data.text.s = trimmed;
+            }
         }
+        cell.content = b.first;
+        cell.flags &= ~@as(u8, TFparsing);
+        b.* = outer;
+        ctx.active = null;
     }
 
     fn handle(ctx: *TableContext, b: *Builder, tok: Token) !void {
         const open = tok.kind == .start;
         if (tok.is("caption")) {
             if (open) {
-                if (ctx.saved != null or ctx.table.caption != null) return;
+                if (ctx.table.caption != null) return b.warn("warning: more than one <CAPTION> in <TABLE>", .{});
                 ctx.table.caption_place = alignment(tok, .top);
-                ctx.saved = b.*;
+                try b.shared.states.append(b.a, b.*);
                 b.* = .{ .doc = b.doc, .a = b.a, .shared = b.shared };
-            } else if (ctx.active == null) ctx.finishContent(b);
+            } else {
+                const outer = b.shared.states.pop() orelse return b.warn("warning: unexpected </CAPTION>", .{});
+                ctx.table.caption = b.first;
+                b.* = outer;
+            }
             return;
         }
         // TR, TD and TH end the current paragraph without a break
         // before finishcell restores the surrounding formatting state.
         if (open) b.endParagraph();
-        ctx.finishContent(b);
+        try ctx.finishCell(b);
         if (tok.is("tr")) {
             if (open) {
                 // The previous row stays closed even if this row is empty
@@ -1574,8 +1576,8 @@ const TableContext = struct {
         ctx.table.cells = cell;
         row.cells = cell;
         ctx.active = cell;
-        ctx.saved = b.*;
-        const outer = &ctx.saved.?;
+        try b.shared.states.append(b.a, b.*);
+        const outer = &b.shared.states.items[b.shared.states.items.len - 1];
         b.* = .{
             .doc = outer.doc,
             .shared = outer.shared,
@@ -1594,7 +1596,7 @@ const TableContext = struct {
     }
 
     fn close(ctx: *TableContext, b: *Builder, closing: ?Token) !void {
-        ctx.finishContent(b);
+        try ctx.finishCell(b);
         const table = ctx.table;
         b.shared.table = ctx.parent;
         table.next = b.doc.tables;
@@ -1786,7 +1788,11 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
                 try ctx.close(&b, tok);
             } else try b.warn("warning: unexpected </TABLE>", .{});
         } else if (tok.is("caption") or tok.is("tr") or tok.is("th") or tok.is("td")) {
-            if (shared.table) |ctx| try ctx.handle(&b, tok);
+            if (shared.table) |ctx| {
+                try ctx.handle(&b, tok);
+            } else if (tok.is("caption")) {
+                if (open) try b.warn("warning: <CAPTION> outside <TABLE>", .{}) else try b.warn("warning: unexpected </CAPTION>", .{});
+            }
         } else if (tok.is("blockquote")) {
             b.block(true);
             b.indent(if (open) 1 else -1);
@@ -1941,7 +1947,9 @@ fn buildDocument(allocator: std.mem.Allocator, data: Str, src: Str, encoding: ht
         try b.warn("warning: <TABLE> not closed", .{});
         try ctx.close(&b, null);
     }
-    doc.items = b.first;
+    // A missing </caption> leaves the following items in a nested state.
+    // lastps returns only the outer document, including after </table>.
+    doc.items = if (shared.states.items.len == 0) b.first else shared.states.items[0].first;
     return doc;
 }
 
