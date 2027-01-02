@@ -1131,3 +1131,86 @@ three
 ROFF
 compare troff
 compare nroff
+# .pn affects the first page before output and the next page thereafter.
+# It survives empty requests, and a numbered .bp overrides it.
+cat >"$tmp/in" <<'ROFF'
+.pl 5v
+.pn 9
+.nf
+first \n%
+.pn +4
+.pn
+still \n%
+.bp
+second \n%
+.pn 8
+.bp -2
+third \n%
+.pn -40
+.bp
+zero \n%
+.bp
+one \n%
+ROFF
+compare troff
+compare nroff
+# Changing or disabling the .tl marker leaves the % register and
+# its number format in place. A repeated page number still runs traps.
+cat >"$tmp/in" <<'ROFF'
+.pl 4v
+.pn 5
+.pc @
+.af % i
+.de HD
+.tl |@|%|@|
+..
+.wh 0 HD
+.nf
+first \n%
+.pn 5
+second
+third
+fourth \n%
+.pc
+.tl |@|%|@|
+.pc %
+.tl |@|%|@|
+ROFF
+compare troff
+compare nroff
+# The page register is zero until output starts. .pn ignores units,
+# .ns suppresses an unnumbered break, and .bp in a diversion is ignored.
+cat >"$tmp/in" <<'ROFF'
+.pl 6v
+.pn 7i
+.nr X \n%
+.tl |\n%|%|%|
+.nf
+before \nX
+.di ZZ
+.bp 5
+.di
+.ns
+.bp
+same \n%
+.ns
+.bp +2
+next \n%
+ROFF
+compare troff
+compare nroff
+# A request immediately following the last line of the page sees the
+# new number. The relative change applies to the page after that.
+cat >"$tmp/in" <<'ROFF'
+.pl 2v
+.pn 5
+.nf
+one
+two
+.pn +3
+three \n%
+four
+five \n%
+ROFF
+compare nroff
+compare troff
