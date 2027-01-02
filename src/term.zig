@@ -1091,7 +1091,9 @@ const Menu = struct {
     }
 };
 const Editor = struct {
-    clip: Clipboard = .{},
+    // 9term uses libdraw snarf semantics. On X11, prefer PRIMARY and
+    // publish each new selection to both PRIMARY and CLIPBOARD.
+    clip: Clipboard = .{ .devdraw = true },
     cook: bool = false,
     scroll: bool = false,
     io: Io,
@@ -1150,7 +1152,8 @@ const Editor = struct {
             .send, .paste => {
                 const send = act == .send;
                 if (send) try e.capture(t);
-                const data = try e.clip.read(t.a);
+                // riogetsnarf consumes a NUL-terminated string.
+                const data = std.mem.sliceTo(try e.clip.read(t.a), 0);
                 if (data.len == 0) return;
                 const newline = send and data[data.len - 1] != '\n' and data[data.len - 1] != 4;
                 if (!send) t.cut();
