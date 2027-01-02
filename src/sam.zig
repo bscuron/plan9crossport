@@ -323,15 +323,32 @@ const Editor = struct {
                 return;
             }
             const bytes = e.text[d.start..d.end];
-            const saved = try Stamp.save(io, full, current, bytes);
+            // getname logs the first filename as part of the write. Reserve
+            // its undo slot before touching the file; a failed save must
+            // leave both the name and the previous undo history intact.
+            if (e.name.len == 0) try e.history.ensureUnusedCapacity(e.a, 1);
+            // writef reports "(new file)" from the buffer's original path,
+            // even when the command writes a copy under a different name.
+            const new_file = if (same) current == null else e.name.len == 0 or
+                Stamp.get(io, if (e.owner) |m| try m.fullPath(e.name) else e.name) == null;
+            const saved = Stamp.save(io, full, current, bytes) catch |err| switch (err) {
+                error.FileNotFound, error.AccessDenied, error.PermissionDenied, error.NotDir, error.IsDir, error.ReadOnlyFileSystem => {
+                    e.message("?can't create \"{s}\": {s}\n", .{ path, @import("metadata.zig").errorText(err) });
+                    return;
+                },
+                else => return err,
+            };
             if (same or e.name.len == 0) e.stamp = saved;
             if (!e.quiet) {
                 e.message("{s}: ", .{path});
-                if (current == null or e.name.len == 0) e.message("(new file) ", .{});
-                if (bytes.len != 0 and bytes[bytes.len - 1] != '\n') e.message("?warning: last char not newline\n", .{});
+                if (new_file) e.message("(new file) ", .{});
+                if (d.end != 0 and e.text[d.end - 1] != '\n') e.message("?warning: last char not newline\n", .{});
                 e.message("#{d}\n", .{runeCount(bytes)});
             }
-            if (e.name.len == 0) e.name = path;
+            if (e.name.len == 0) {
+                e.checkpointReserved(e.dot);
+                e.name = path;
+            }
             if (std.mem.eql(u8, path, e.name) and bytes.len == e.text.len) {
                 e.clean();
             }
@@ -2857,6 +2874,43 @@ test "sam undo and redo follow simultaneous edits without overwriting a newer br
     try menu.command("u");
     try t.expectEqualStrings("x", x.name);
     try t.expect(!x.dirty());
+}
+
+test "sam first write logs a reversible name only after a successful save" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var log = Io.Writer.Allocating.init(a);
+    var menu = Menu{ .a = a, .io = t.io, .scratch = t.allocator, .shell = .{ .env = &env, .graphical = true }, .out = &log.writer };
+    const e = try menu.add("");
+    menu.current = e;
+    menu.load(e);
+    try menu.changeDir(try std.fs.path.join(a, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path }));
+    try menu.command("a/αβ/");
+    try menu.command("w missing/file");
+    try t.expect(std.mem.indexOf(u8, log.written(), "?can't create ") != null);
+    try t.expectEqualStrings("", e.name);
+    try t.expectEqual(1, e.history.items.len);
+    try menu.command("w first");
+    try t.expect(!e.dirty());
+    try t.expectEqualStrings("first", e.name);
+    try menu.command("u");
+    try t.expectEqualStrings("", e.name);
+    try t.expectEqualStrings("αβ", e.text);
+    try t.expect(e.dirty());
+    try menu.command("u-");
+    try t.expectEqualStrings("first", e.name);
+    try t.expect(!e.dirty());
+    try menu.command("#1w copy");
+    try t.expectEqual(1, std.mem.count(u8, log.written(), "(new file)"));
+    try t.expectEqual(2, std.mem.count(u8, log.written(), "last char not newline"));
+    var buf: [32]u8 = undefined;
+    try t.expectEqualStrings("αβ", try tmp.dir.readFile(t.io, "first", &buf));
+    try t.expectEqualStrings("", try tmp.dir.readFile(t.io, "copy", &buf));
 }
 
 test "sam save warns for every external revision until a repeated write confirms it" {
