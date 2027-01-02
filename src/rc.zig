@@ -143,6 +143,41 @@ fn concat(a: Alloc, left: Words, right: Words) !Words {
     return result;
 }
 
+// The lexer retains slices of the original script. In rc/lex.c only
+// adjacent parentheses subscript a variable. A space starts a new list.
+fn adjacent(left: Str, right: Str) bool {
+    return @intFromPtr(left.ptr) + left.len == @intFromPtr(right.ptr);
+}
+
+fn partEnd(words: Words) !usize {
+    if (eq(words[0], "(")) return 1 + try closing(words);
+    if (words.len < 2) return 1;
+    if ((eq(words[0], "`") and eq(words[1], "{")) or
+        (eq(words[1], "(") and adjacent(words[0], words[1]) and
+            !std.mem.endsWith(u8, words[0], "^") and std.mem.findScalar(u8, words[0], '$') != null))
+        return 2 + try closing(words[1..]);
+    return 1;
+}
+
+fn wordEnd(words: Words) !usize {
+    var end = try partEnd(words);
+    while (end < words.len) {
+        const left = words[end - 1];
+        const right = words[end];
+        if (!std.mem.endsWith(u8, left, "^") and !std.mem.startsWith(u8, right, "^") and
+            !(eq(left, ")") and adjacent(left, right))) break;
+        end += try partEnd(words[end..]);
+    }
+    return end;
+}
+
+fn writeSource(out: *Io.Writer, words: Words) !void {
+    for (words, 0..) |word, i| {
+        if (i != 0 and !adjacent(words[i - 1], word)) try out.writeByte(' ');
+        try out.writeAll(word);
+    }
+}
+
 fn subscriptNumber(text: *Str) usize {
     var n: usize = 0;
     while (text.len != 0 and std.ascii.isDigit(text.*[0])) {
@@ -319,39 +354,37 @@ const Shell = struct {
         return sh.expandWords(words, false);
     }
 
-    fn subscript(sh: *Shell, variable: Str, indices: Words) anyerror!Words {
-        const values = try sh.expand(try glob.mark(sh.a, variable));
+    fn expandPart(sh: *Shell, part: Words) anyerror!Words {
+        const w = part[0];
+        if (eq(w, "(")) return sh.expandWords(part[1 .. part.len - 1], true);
+        if (part.len == 1) return sh.expand(try glob.mark(sh.a, w));
+        if (eq(w, "`")) return sh.substitute(part[2 .. part.len - 1]);
+
+        // Select before concatenating, even when the prefix is itself a list.
+        const dollar = std.mem.findScalarLast(u8, w, '$').?;
+        const values = try sh.expand(try glob.mark(sh.a, w[dollar..]));
         var selected: std.ArrayList(Str) = .empty;
-        for (try sh.expandWords(indices, true)) |index|
+        for (try sh.expandWords(part[2 .. part.len - 1], true)) |index|
             try selected.appendSlice(sh.a, subwords(values, index));
-        return selected.items;
+        if (dollar == 0) return selected.items;
+        return concat(sh.a, try sh.expand(try glob.mark(sh.a, w[0..dollar])), selected.items);
     }
 
     fn expandWords(sh: *Shell, words: Words, matching: bool) anyerror!Words {
         var list: std.ArrayList(Str) = .empty;
-        var i: usize = 0;
-        while (i < words.len) : (i += 1) {
-            const w = words[i];
-            if (eq(w, "`") and i + 1 < words.len and eq(words[i + 1], "{")) {
-                const end = i + 1 + try closing(words[i + 1 ..]);
-                try list.appendSlice(sh.a, try sh.substitute(words[i + 2 .. end]));
-                i = end;
-                continue;
+        var rest = words;
+        while (rest.len != 0) {
+            const end = try wordEnd(rest);
+            var word = rest[0..end];
+            rest = rest[end..];
+            var value: ?Words = null;
+            while (word.len != 0) {
+                const n = try partEnd(word);
+                const part = try sh.expandPart(word[0..n]);
+                value = if (value) |left| try concat(sh.a, left, part) else part;
+                word = word[n..];
             }
-            if (eq(w, "(")) {
-                const end = i + try closing(words[i..]);
-                try list.appendSlice(sh.a, try sh.expandWords(words[i + 1 .. end], matching));
-                i = end;
-                continue;
-            }
-            if (w.len > 0 and w[0] == '$' and i + 1 < words.len and eq(words[i + 1], "(")) {
-                const end = i + 1 + try closing(words[i + 1 ..]);
-                try list.appendSlice(sh.a, try sh.subscript(w, words[i + 2 .. end]));
-                i = end;
-                continue;
-            }
-            const v = try sh.expand(try glob.mark(sh.a, w));
-            if (matching) try list.appendSlice(sh.a, v) else for (v) |pat| try glob.expand(sh.a, sh.io, sh.cwd, pat, &list);
+            if (matching) try list.appendSlice(sh.a, value.?) else for (value.?) |pat| try glob.expand(sh.a, sh.io, sh.cwd, pat, &list);
         }
         return list.items;
     }
@@ -595,9 +628,11 @@ const Shell = struct {
             const value = if (eq(pair[1], "`") and words.len > 1 and eq(words[1], "{")) blk: {
                 n = 2 + try closing(words[1..]);
                 break :blk try sh.substitute(words[2 .. n - 1]);
-            } else if (std.mem.startsWith(u8, pair[1], "$") and words.len > 1 and eq(words[1], "(")) blk: {
-                n = 2 + try closing(words[1..]);
-                break :blk try sh.subscript(pair[1], words[2 .. n - 1]);
+            } else if (std.mem.findScalar(u8, pair[1], '$') != null and words.len > 1 and eq(words[1], "(") and adjacent(cmd, words[1])) blk: {
+                n = try wordEnd(words);
+                const rhs = try sh.a.dupe(Str, words[0..n]);
+                rhs[0] = pair[1];
+                break :blk try sh.expandAll(rhs);
             } else if (pair[1].len == 0 and words.len > 1 and eq(words[1], "(")) blk: {
                 n = 2 + try closing(words[1..]);
                 break :blk try sh.expandAll(words[2 .. n - 1]);
@@ -647,14 +682,7 @@ const Shell = struct {
         // Xmatch expands the patterns first, then joins the entire subject
         // list with spaces. Neither side goes through filesystem globbing.
         if (eq(cmd, "~") and words.len > 1) {
-            var end: usize = 2;
-            if (eq(words[1], "(")) {
-                end = 2 + try closing(words[1..]);
-            } else if (words.len > 2 and ((eq(words[1], "`") and eq(words[2], "{")) or
-                (std.mem.startsWith(u8, words[1], "$") and eq(words[2], "("))))
-            {
-                end = 3 + try closing(words[2..]);
-            }
+            const end = 1 + try wordEnd(words[1..]);
             const patterns = try sh.expandWords(words[end..], true);
             const subject = try std.mem.join(sh.a, " ", try sh.expandWords(words[1..end], true));
             for (patterns) |pattern| {
@@ -928,9 +956,11 @@ const Shell = struct {
         if (sh.custom_path) try source.writer.writeAll("PATH=$PATH;");
         var funcs = sh.functions.iterator();
         while (funcs.next()) |f| {
-            try source.writer.print("fn {s} {{ {s} }};", .{ f.key_ptr.*, try std.mem.join(sh.a, " ", f.value_ptr.*) });
+            try source.writer.print("fn {s} {{ ", .{f.key_ptr.*});
+            try writeSource(&source.writer, f.value_ptr.*);
+            try source.writer.writeAll(" };");
         }
-        try source.writer.writeAll(try std.mem.join(sh.a, " ", words));
+        try writeSource(&source.writer, words);
         var args: std.ArrayList(Str) = .empty;
         try args.appendSlice(sh.a, &.{ rc, "-c", source.written() });
         try args.appendSlice(sh.a, try sh.get("*"));
