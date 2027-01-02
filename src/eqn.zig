@@ -1015,7 +1015,9 @@ const Parser = struct {
             b = try p.sequence(id, level + 1, font);
             if (!eq(try p.take(), "}")) return error.MissingBrace;
         } else if (eq(word, "mark")) {
-            b = try p.unit(id, level + 1, font, 4);
+            // MARK box has no precedence in eqn.y. Shift operators
+            // into that box before marking its final string register.
+            b = try p.unit(id, level + 1, font, 0);
             p.ctx.markline = 1;
             try w.print(".ds {d} \\k(09\\*({d}\n", .{ b.id, b.id });
             try p.ctx.trace("mark {d}", .{b.id});
@@ -2070,4 +2072,15 @@ test "eqn quoted text operands and decimal numeric prefixes" {
     }
     const moved = try manual(t.io, a, ".EQ\ndown -25 y\n.EN\n");
     try t.expect(std.mem.find(u8, moved, ".ds 11 \\v'-0.25m'\\*(11\\v'--0.25m'\n") != null);
+}
+
+test "eqn mark attaches to the completed limit register before juxtaposition" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const implicit = try manual(t.io, a, ".EQ\nmark x from y to z + a\n.EN\n");
+    const explicit = try manual(t.io, a, ".EQ\nmark { x from y to z } + a\n.EN\n");
+    try t.expectEqualStrings(explicit, implicit);
+    try t.expect(std.mem.find(u8, implicit, ".ds 14 \\k(09\\*(14\n") != null);
 }
