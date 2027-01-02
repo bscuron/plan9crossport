@@ -35,6 +35,13 @@ with tempfile.TemporaryDirectory() as tmp:
                        b"int sub x hat sup y", b"x sub int sup z", b"size 12 int sub x sup y")
         check(b"".join(b".EQ\n" + expr + b"\n.EN\n" for expr in expressions), *flags)
 
+        # MARK applies to the complete following box. For limits this
+        # changes which register is marked. A later juxtaposed box stays out.
+        marks = (b"mark x sub i sup 2", b"mark x over y", b"mark x from y to z",
+                 b"x over mark y over z", b"mark x hat sup y + z", b"mark { x } over y",
+                 b"mark x from y from z to k", b"lineup x")
+        check(b"".join(b".EQ\n" + expr + b"\n.EN\n" for expr in marks), *flags)
+
         fonts = (b"it", b"ital", b"bo", b"book", b"ro", b"roman", b"IT", b"CWlong",
                  b"I", b"B", b"R")
         check(b"".join(b'.EQ\ngfont ' + face + b'\nx "word"\n.EN\n.EQ\ny\n.EN\n'
