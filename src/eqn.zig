@@ -191,9 +191,9 @@ const Box = struct {
         const ctx = p.ctx;
         const w = ctx.out;
         const mark = try p.reserve();
-        defer p.used[mark] = false;
+        defer p.ctx.used[mark] = false;
         const offset = try p.reserve();
-        defer p.used[offset] = false;
+        defer p.ctx.used[offset] = false;
         try measured(p, b.id, scale);
         try w.print(".nr 10 {d}m\n", .{rounded(@max(0, (b.height - b.base - 1) / scale))});
         try w.writeAll(switch (kind) {
@@ -251,7 +251,7 @@ const Box = struct {
     }
     fn paired(b: *Box, lower: Box, upper: Box, p: *Parser, scale: f64, small: f64) !void {
         const tmp = try p.reserve();
-        defer p.used[tmp] = false;
+        defer p.ctx.used[tmp] = false;
         const w = p.ctx.out;
         const top = b.height - b.base;
         const available = (1 - p.ctx.supshift) * top;
@@ -638,7 +638,6 @@ const Parser = struct {
     tokens: []const Token,
     // Each active subexpression owns a two-digit troff string. A limit
     // expression needs a fourth string before releasing its operands.
-    used: [100]bool = @splat(false),
     fn fatalWord(p: *Parser, message: Str) error{EquationFailed} {
         const at = if (p.cursor) |cursor| cursor.* else Cursor{ .history = p.ctx.history, .source = p.ctx.source };
         at.report(p.ctx.program, message);
@@ -696,15 +695,11 @@ const Parser = struct {
     }
 
     fn reserve(p: *Parser) !usize {
-        for (11..p.used.len) |i| if (!p.used[i]) {
-            p.used[i] = true;
-            return i;
-        };
-        return error.ExpressionTooDeep;
+        return p.ctx.reserve();
     }
 
     fn release(p: *Parser, box: Box) void {
-        p.used[box.id] = false;
+        p.ctx.used[box.id] = false;
         p.ctx.registers[box.id] = box;
     }
 
@@ -1006,7 +1001,7 @@ const Parser = struct {
         var b = Box{ .id = id, .height = scale };
         const w = p.ctx.out;
         if (eq(word, "matrix") or isColumn(word)) {
-            p.used[id] = false;
+            p.ctx.used[id] = false;
             if (eq(word, "matrix")) b = try p.matrix(level, font, scale) else {
                 const col = try Column.parse(p, word, level, font, scale);
                 b = try col.render(p, scale);
@@ -1102,7 +1097,7 @@ const Parser = struct {
                 const right = try p.unit(try p.reserve(), level + 1, font, 2);
                 const tmp = try p.reserve();
                 try b.over(right, p, tmp, p.currentScale());
-                p.used[tmp] = false;
+                p.ctx.used[tmp] = false;
                 p.release(right);
             } else if ((eq(op, "sub") and prec <= 3) or (eq(op, "sup") and prec < 3)) {
                 try p.script(&b, op, level, font, false);
@@ -1131,6 +1126,7 @@ const Context = struct {
     program: Str = "eqn",
     source: Source = .{},
     history: History = .{},
+    used: [100]bool = @splat(false),
     registers: [100]Box = @splat(.{ .id = 0, .height = 0 }),
     markline: u8 = 0,
     space: ?Str = null,
@@ -1669,9 +1665,20 @@ const Context = struct {
         }
         ctx.history.add(pending);
     }
-    fn emit(ctx: *Context, input: Str, id: usize) !?usize {
+    fn reserve(ctx: *Context) !usize {
+        for (11..ctx.used.len) |i| if (!ctx.used[i]) {
+            ctx.used[i] = true;
+            return i;
+        };
+        return error.ExpressionTooDeep;
+    }
+
+    fn emit(ctx: *Context, input: Str, mode: enum { display, in_line }) !?usize {
+        // getdata resets the register pool at .EQ. A display result
+        // remains allocated across intervening inline equations.
+        if (mode == .display) @memset(&ctx.used, false);
         var tokens: std.ArrayList(Token) = .empty;
-        if (id == 11 and ctx.markline != 0) {
+        if (mode == .display and ctx.markline != 0) {
             ctx.markline = 0;
             try ctx.out.writeAll(".nr MK 0\n");
         }
@@ -1698,10 +1705,10 @@ const Context = struct {
             ctx.result = null;
             return null;
         }
-        @memset(parser.used[0 .. id + 1], true);
+        const id = try ctx.reserve();
         const b = parser.sequence(id, 0, "") catch |err| {
             if (ctx.recovery == null or (err != error.MissingOperand and err != error.ExpectedExpression)) return err;
-            if (id == 11) try ctx.display();
+            if (mode == .display) try ctx.display();
             return null;
         };
         if (parser.tokens.len > 0) return error.UnbalancedBraces;
@@ -1719,8 +1726,10 @@ const Context = struct {
         if (ctx.absolute) try w.print(".ds {d} {s}\\*({d}\\s\\n(99\n", .{ b.id, try parser.dps(1, 1), b.id });
         ctx.space = null;
         ctx.result = b;
-        if (id == 11) try ctx.display();
-        parser.release(b);
+        if (mode == .display) {
+            ctx.registers[b.id] = b;
+            try ctx.display();
+        } else parser.release(b);
         return b.id;
     }
     fn display(ctx: *Context) !void {
@@ -1778,7 +1787,7 @@ const Context = struct {
                 ctx.source.tail = "";
                 ctx.source.closing = &closing;
                 defer ctx.source.closing = null;
-                _ = ctx.emit(body, 11) catch |err| recover: {
+                _ = ctx.emit(body, .display) catch |err| recover: {
                     if (err != error.MissingOperand) return err;
                     try ctx.display();
                     // At physical EOF the lexer warning takes precedence
@@ -1815,8 +1824,9 @@ const Context = struct {
                 }
             } else if (ctx.delim.len == 2 and has(line, ctx.delim[0])) {
                 const begin = n - 1;
-                const str: usize = if (ctx.absolute) 12 else 11;
-                if (ctx.absolute) try w.writeAll(".nr 11 \\n(.s\n");
+                const saved = if (ctx.absolute) try ctx.reserve() else null;
+                if (saved) |reg| try w.print(".nr {d} \\n(.s\n", .{reg});
+                const str = try ctx.reserve();
                 try w.print(".rm {d} \n", .{str});
                 var rest = line;
                 while (std.mem.findScalar(u8, rest, ctx.delim[0])) |i| {
@@ -1833,7 +1843,7 @@ const Context = struct {
                     lines.index = stop + 1;
                     rest = lines.next().?;
                     ctx.source.tail = input[stop .. stop + 1 + rest.len];
-                    if (try ctx.emit(expression, str + 1)) |box| try w.print(".as {d} \\*({d}\n.lf {d}\n", .{ str, box, n });
+                    if (try ctx.emit(expression, .in_line)) |box| try w.print(".as {d} \\*({d}\n.lf {d}\n", .{ str, box, n });
                     if (ctx.recovery) |warning| {
                         const cursor = Cursor{ .history = ctx.history, .source = warning.source };
                         cursor.report(ctx.program, warning.message);
@@ -1856,7 +1866,11 @@ const Context = struct {
                     ctx.history.add("\n");
                     try w.print(".as {d} \"{s}\n", .{ str, rest });
                 }
-                if (str == 12) try w.writeAll("\\s\\n(11");
+                if (saved) |reg| {
+                    try w.print("\\s\\n({d}", .{reg});
+                    ctx.used[reg] = false;
+                }
+                ctx.used[str] = false;
                 try w.print("\\*({d}\n.lf {d}\n", .{ str, n + 1 });
                 if (n > begin + 3 and ctx.delim.len == 2)
                     std.debug.print("eqn warning: multi-line {c}...{c}, file {s}:{d},{d}\n", .{ ctx.delim[0], ctx.delim[1], ctx.source.file, begin, n });
@@ -1949,7 +1963,7 @@ test "equation operators, definitions and recursion limit" {
     var ctx = Context{ .io = std.testing.io, .a = a, .out = &w.writer };
     try ctx.process("-", ".EQ\ndefine halfx / x over 2 /\nhalfx + y sup 3\n.EN\n");
     try std.testing.expect(std.mem.find(u8, w.written(), ".nr 13 \\n(11") != null);
-    try std.testing.expectError(error.DefinitionTooDeep, ctx.emit("define xx /xx/ xx", 11));
+    try std.testing.expectError(error.DefinitionTooDeep, ctx.emit("define xx /xx/ xx", .display));
 }
 
 test "inline delimiters inside quoted font text" {
@@ -1959,18 +1973,26 @@ test "inline delimiters inside quoted font text" {
     const result = try manual(std.testing.io, arena.allocator(), source);
     try std.testing.expect(std.mem.find(u8, result, ".ds 12 \"\\fL$$\\fP\n") != null);
 }
+test "display register remains reserved through inline lineup until the next display" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source = ".EQ\ndelim $$\nmark x\n.EN\n$lineup y$\n$lineup z$\n.EQ\n.EN\n$lineup q$\n";
+    const result = try manual(std.testing.io, arena.allocator(), source);
+    try std.testing.expectEqual(2, std.mem.count(u8, result, ".rm 12 \n"));
+    try std.testing.expectEqual(1, std.mem.count(u8, result, ".rm 11 \n"));
+}
 test "matrix columns require equal row counts and bounded registers" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var w = Io.Writer.Allocating.init(a);
     var ctx = Context{ .io = std.testing.io, .a = a, .out = &w.writer };
-    try std.testing.expectError(error.UnequalRows, ctx.emit("matrix { col { x above y } col { z } }", 11));
+    try std.testing.expectError(error.UnequalRows, ctx.emit("matrix { col { x above y } col { z } }", .display));
     var data = Io.Writer.Allocating.init(a);
     try data.writer.writeAll("pile {x");
     for (0..100) |_| try data.writer.writeAll(" above y");
     try data.writer.writeAll("}");
-    try std.testing.expectError(error.ExpressionTooDeep, ctx.emit(data.written(), 11));
+    try std.testing.expectError(error.ExpressionTooDeep, ctx.emit(data.written(), .display));
 }
 
 test "macro arguments require closing parentheses and bounded expansion" {
@@ -1979,9 +2001,9 @@ test "macro arguments require closing parentheses and bounded expansion" {
     const a = arena.allocator();
     var w = Io.Writer.Allocating.init(a);
     var ctx = Context{ .io = std.testing.io, .a = a, .out = &w.writer };
-    try std.testing.expectError(error.UnclosedArguments, ctx.emit("define f /$1/ f(x", 11));
-    try std.testing.expectError(error.DefinitionTooDeep, ctx.emit("define f /f($1)/ f(x)", 11));
-    try std.testing.expectError(error.BadSize, ctx.emit("size -10 x", 11));
+    try std.testing.expectError(error.UnclosedArguments, ctx.emit("define f /$1/ f(x", .display));
+    try std.testing.expectError(error.DefinitionTooDeep, ctx.emit("define f /f($1)/ f(x)", .display));
+    try std.testing.expectError(error.BadSize, ctx.emit("size -10 x", .display));
 }
 
 test "eqn tuning persists across equations and numeric knobs are not macros" {
