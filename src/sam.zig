@@ -238,6 +238,7 @@ const Editor = struct {
         e.next_revision += 1;
         e.modified = true;
         e.close_warned = false;
+        if (e.owner) |menu| menu.quit_warned = false;
     }
     fn latest(e: *Editor, forward: bool) ?usize {
         const entry = (if (forward) e.redo else e.history).getLastOrNull() orelse return null;
@@ -264,6 +265,9 @@ const Editor = struct {
         e.revision = target.revision;
         e.modified = target.modified;
         e.close_warned = false;
+        if (e.dirty()) {
+            if (e.owner) |menu| menu.quit_warned = false;
+        }
     }
     fn undo(e: *Editor, forward: bool, n: usize) !void {
         for (0..n) |_| {
@@ -1324,6 +1328,7 @@ fn readCommandFrom(a: Alloc, r: *Io.Reader, depth: usize, patterns: ?*AcmePatter
 const Menu = struct {
     acme_error: ?Str = null,
     sequence_warned: bool = false,
+    quit_warned: bool = false,
     serial: usize = 0,
     shell: Shell,
     a: Alloc,
@@ -1432,6 +1437,13 @@ const Menu = struct {
     }
     fn dirty(m: *Menu) bool {
         for (m.files.items) |e| if (e.dirty()) return true;
+        return false;
+    }
+    // sam's quitok survives read-only commands. A later change to any
+    // buffer, including restoring a dirty revision, requires another q.
+    fn canQuit(m: *Menu) bool {
+        if (m.quit_warned or !m.dirty()) return true;
+        m.quit_warned = true;
         return false;
     }
     fn message(m: *Menu, comptime fmt: Str, args: anytype) !void {
@@ -1659,13 +1671,11 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, argv: Args, 
     var e = Editor{ .shell = &menu.shell, .io = io, .a = a, .out = out, .text = input.written(), .dot = span(0, input.written().len), .scratch = gpa };
     var source = Io.Reader.fixed(script.written());
     const commands = if (stream) &source else &reader.interface;
-    var warned = false;
     while (try readCommand(a, commands, 0)) |raw| {
         const line = if (stream and raw.len == 0) @as(Str, "+p") else raw;
-        if (std.mem.eql(u8, line, "q")) {
-            if (stream or warned or !menu.dirty()) break;
+        if (std.mem.eql(u8, std.mem.trim(u8, line, " \t"), "q")) {
+            if (stream or menu.canQuit()) break;
             std.debug.print("?changed files\n", .{});
-            warned = true;
             continue;
         }
         (if (stream) e.command(line) else menu.command(line)) catch |err| {
@@ -1674,7 +1684,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, argv: Args, 
         };
         try out.flush();
     }
-    if (!stream and !warned and menu.dirty()) std.debug.print("?changed files\n", .{});
+    if (!stream and !menu.canQuit()) std.debug.print("?changed files\n", .{});
     if (print) try out.writeAll(e.text);
     return 0;
 }
@@ -1974,6 +1984,7 @@ const Terminal = struct {
     typing: ?std.ArrayList(u8) = null,
     command_focus: bool = true,
     clip: @import("clipboard.zig") = .{},
+    // A Windows close needs consecutive confirmation even after inspection.
     warned: bool = false,
     origin: usize = 0,
     anchor: ?usize = null,
@@ -2106,8 +2117,8 @@ const Terminal = struct {
             try t.log.writer.print("?{s}\n", .{commandError(err)});
             return true;
         }) orelse return true;
-        if (std.mem.eql(u8, script, "q")) {
-            if (!t.menu.dirty() or t.warned) return false;
+        if (std.mem.eql(u8, std.mem.trim(u8, script, " \t"), "q")) {
+            if (t.menu.canQuit()) return false;
             t.warned = true;
             try t.log.writer.writeAll("?changed files\n");
             return true;
@@ -2157,6 +2168,7 @@ const Terminal = struct {
             if (p.* >= d.start) p.* = pos + (p.* -| d.end);
         }
         if (t.origin > d.start) t.origin = d.start;
+        t.menu.quit_warned = false;
         t.warned = false;
     }
     fn vertical(text: Str, pos: usize, down: bool) usize {
@@ -2305,6 +2317,7 @@ const Terminal = struct {
         t.typing = null;
         t.popup = null;
         t.anchor = null;
+        t.menu.quit_warned = false;
         t.warned = false;
         t.close_warning = null;
         try t.reveal(e);
@@ -2499,6 +2512,7 @@ pub fn graphical(io: Io, gpa: Alloc, env: *const std.process.Environ.Map, args: 
                 if (@import("builtin").os.tag != .windows or !t.menu.dirty() or t.warned) break;
                 x.closing = false;
                 t.warned = true;
+                t.menu.quit_warned = true;
                 try t.log.writer.writeAll("?changed files, close again to discard\n");
             },
             .ignored => if (x.takeResize()) |size| try t.resize(size.w, size.h),
@@ -2556,6 +2570,30 @@ test "sam resize clips tiny panes and reveals a Unicode caret after long-line wr
     try t.expect(term.origin != 0 and term.origin % 2 == 0);
     try t.expect(f.p0 < f.count());
     try t.expectEqual(e.dot.start, term.origin + offset(e.text[term.origin..], f.p0));
+}
+
+test "sam quit warning survives inspection and resets after new changes or redo" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var font = try Terminal.Font.open(t.io, t.allocator, "src/font/fixed/unicode.9x15.font");
+    defer font.deinit();
+    var log = Io.Writer.Allocating.init(a);
+    var menu = Menu{ .a = a, .io = t.io, .scratch = t.allocator, .shell = .{ .env = &env, .graphical = true }, .out = &log.writer };
+    menu.current = try menu.add("");
+    var term = Terminal{ .font = &font, .menu = &menu, .log = &log, .image = try Terminal.Image.init(t.allocator, Terminal.draw.Rect(0, 0, 320, 225), Terminal.draw.XRGB32) };
+    defer term.image.deinit();
+    defer term.line.deinit(t.allocator);
+    for ([_]Str{ "a/x/", " q ", "a/y/", "q", "u", "u-", "q", ",p" }) |cmd| {
+        try term.line.appendSlice(t.allocator, cmd);
+        try t.expect(try term.execute());
+    }
+    try t.expectEqual(3, std.mem.count(u8, log.written(), "?changed files\n"));
+    try t.expect(std.mem.endsWith(u8, log.written(), ",p\nxy"));
+    try term.line.appendSlice(t.allocator, "\tq\t");
+    try t.expect(!try term.execute());
 }
 
 test "sam keyboard editing and headless clipboard preserve Unicode and CRLF" {
