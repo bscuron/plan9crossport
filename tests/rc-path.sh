@@ -150,6 +150,17 @@ for script in \
     'status=(); ./showstatus' \
     'exit 7 8' \
     'exit -3' \
+    'x=(a b c); echo $x (1 2) $x(1 2)' \
+    'x=(a b c); echo $x(2)z $x(2) z $x(2)^z $x(2) ^ z' \
+    'x=(a b c); echo $x(2-3)^! pre$x(1-2)suf' \
+    'x=(a b c); echo $x(1-2)^$x(2-3) $x(1)$x(3)' \
+    'x=(a b c); echo $x(1)^(q r) $x^(q)' \
+    'x=(a b c); y=$x(1-2)^z; echo $#y $y' \
+    'x=(a b c); y=pre$x(1-2)suf; echo $#y $y' \
+    'x=(a b c); y=$x(2)^q echo $y' \
+    'x=(a b c); ~ $x(2)z bz && echo match' \
+    'x=(a b c); echo $x(3) ^$x(1) $x(2)^ z' \
+    'x=(a b c); echo $x(2)z & wait' \
     'echo $*(2-3) $*(3-) $*(4 2 2 1)' \
     'echo $*(1-2 2-4 3-99)' \
     'echo $*(0 0-2 2-1 5- -2 -1 +2 invalid 1-a)' \
