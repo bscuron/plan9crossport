@@ -692,6 +692,26 @@ fn blendPair(src: u32, dst: u32, fs: u32, fd: u32) u32 {
     return ((sum +% ((sum >> 8) & mask)) >> 8) & mask;
 }
 
+fn componentOffsets(layout: u32) [5]u2 {
+    var offsets: [5]u2 = @splat(0);
+    var desc = layout;
+    var offset: u8 = 0;
+    while (desc != 0) : (desc >>= 8) {
+        const kind = (desc >> 4) & 15;
+        if (kind < offsets.len) offsets[kind] = @intCast(offset);
+        offset += 1;
+    }
+    return offsets;
+}
+
+// chanmatch compares the RGB pointers. Undeclared channels have
+// offset zero, so two different descriptors can still match.
+fn matchingRgbOffsets(src: u32, dst: u32) bool {
+    const s = componentOffsets(src);
+    const d = componentOffsets(dst);
+    return std.mem.eql(u2, s[0..3], d[0..3]);
+}
+
 fn paddedLayout(layout: u32) u32 {
     var result = layout;
     inline for (.{ 0, 8, 16, 24 }) |shift| {
@@ -732,14 +752,7 @@ fn compositeLayout(src: u32, dst: u32, coverage: u8, op: Op, layout: u32) u32 {
         // readbyte points absent colors at byte zero. Each calculator
         // stores red, green then blue, observing any earlier writes to
         // the same byte. Declared components use their byte offsets.
-        var offsets: [5]u2 = @splat(0);
-        var desc = layout;
-        var offset: u8 = 0;
-        while (desc != 0) : (desc >>= 8) {
-            const kind = (desc >> 4) & 15;
-            if (kind < offsets.len) offsets[kind] = @intCast(offset);
-            offset += 1;
-        }
+        const offsets = componentOffsets(layout);
         var bytes: [4]u8 = undefined;
         std.mem.writeInt(u32, &bytes, encode(layout, dst), .little);
         inline for (.{ 24, 16, 8 }, 0..) |shift, kind| {
@@ -1191,7 +1204,14 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
     const word_padding = direct_dst and dst.depth == 32 and missingRgb(dst.chan) == 0 and
         ((delay_padding and !src.repl and src.chan == dst.chan) or
             ((delay_padding or op == .SoverD) and !solid and src_layout != 0 and paddedLayout(src_layout) == dst.chan));
-    const channels = if (delay_padding or word_padding) encode(dst.chan, 0xffffffff) else 0xffffffff;
+    // Direct four-byte alpha rows use the same word calculations
+    // even if an RGB position aliases alpha or an ignored byte.
+    const incomplete_words = direct_dst and dst.depth == 32 and alphaChannel(dst.chan) and
+        !src.repl and src.depth == 32 and byteChannels(src.chan) and alphaChannel(src.chan) and
+        !hasChannel(src.chan, 3) and !hasChannel(src.chan, 5) and
+        (missing != 0 or shared_byte) and matchingRgbOffsets(src.chan, dst.chan);
+    const blend_words = word_padding or incomplete_words;
+    const channels = if (delay_padding or blend_words) encode(dst.chan, 0xffffffff) else 0xffffffff;
     if (delay_padding) {
         if (!clipInput(&r, src, wrappedSub(sp, rect.min))) return;
         if (!clipInput(&r, stencil, wrappedSub(mp, rect.min))) return;
@@ -1275,11 +1295,13 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
                 dst.put(p, if (live) source.pixel(source_point) else row.pixel(source_point));
                 continue;
             }
+            var raw_input: u32 = 0;
             const s = palette_color orelse blk: {
                 const bits = packed_tile orelse if (shared_src != null and src.depth > 8)
                     shared_src.?.pixel(src, source_point)
                 else
                     row.pixel(source_point);
+                raw_input = bits;
                 const color = decode(read_chan, bits);
                 if (missing == 0) break :blk color;
                 const fill = if (solid) 0xaaaaaaaa else (bits & 255) * 0x01010101;
@@ -1296,9 +1318,9 @@ fn drawPixels(dst: Image, rect: R, source: Image, sp: P, mask: ?Image, mp: P, re
             else
                 decode(dst_chan, dst.pixel(p));
             const background = if (palette_grey) (encode(draw.GREY8, mapped) * 0x01010100) | (mapped & 255) else mapped;
-            if (word_padding) {
+            if (blend_words) {
                 const fs, const fd = blendFactors(input, background, coverage, op);
-                const raw = if (src_layout == 0) src.pixel(source_point) else encode(src_layout, input);
+                const raw = if (src_layout == 0) raw_input else encode(src_layout, input);
                 const word = blendWord(raw, dst.pixel(p), fs, fd);
                 dst.put(p, if (delay_padding) word else word & channels);
                 continue;
@@ -3988,6 +4010,45 @@ test "packed sources and masks preserve padded display scanlines" {
                 crc.update(dst.data);
             }
             try std.testing.expectEqual(expected, crc.final());
+        }
+    }
+}
+
+test "matching missing RGB offsets use four-byte alpha calculations" {
+    const channels = [_][]const u8{ "r8g8x8a8", "r8g8a8x8", "r8g8a8b8", "x8r8g8a8", "a8x8x8r8", "a8x8x8x8", "r8x8b8a8", "a8r8x8g8" };
+    // Pinned memimagedraw CRCs indexed by destination then source.
+    // Every destination has alpha, so its pointer stays in the row.
+    const expected = [_][channels.len]u32{
+        .{ 0x3ecaee21, 0xbd6c521c, 0xbd6c521c, 0x2a27ad4e, 0x8e35cdeb, 0x8e35cdeb, 0xc91bde66, 0xb7c209b0 },
+        .{ 0x283c9809, 0x33c751bb, 0x33c751bb, 0x86dead67, 0x7060a90f, 0x7060a90f, 0xcc88bf85, 0xbb6d1242 },
+        .{ 0x2691a4f4, 0x6a396495, 0x6a396495, 0x6d87abac, 0x92fa6744, 0x92fa6744, 0x6a694574, 0x59f7dc09 },
+        .{ 0x04befefc, 0xf53559ad, 0xf53559ad, 0x1a9a0757, 0xe98a9c88, 0xe98a9c88, 0x28fb3938, 0x27811b5f },
+        .{ 0x5046cdcf, 0x020c2ff1, 0x020c2ff1, 0x9ffdf388, 0xefe0d96a, 0xefe0d96a, 0xc1a923e5, 0xdbbc2833 },
+        .{ 0x510f6d48, 0xf715bd12, 0xf715bd12, 0x510f6d48, 0x484749a5, 0x484749a5, 0x510f6d48, 0x484749a5 },
+        .{ 0xa8a961e5, 0x18288c54, 0x18288c54, 0xc06f31b9, 0x217d02a6, 0x217d02a6, 0xf2151b78, 0x188ac6fd },
+        .{ 0x9a186233, 0x30d83954, 0x30d83954, 0x2cacfd0b, 0x1566d986, 0x1566d986, 0xe96cbbc5, 0x9e1e6708 },
+    };
+    const r = draw.Rect(0, 0, 16, 16);
+    const a = std.testing.allocator;
+    for (channels, expected) |out, checksums| {
+        var dst = try Image.init(a, r, draw.strtochan(out));
+        defer dst.deinit();
+        for (channels, checksums) |name, checksum| {
+            var crc = std.hash.Crc32.init();
+            var source = try Image.init(a, r, draw.strtochan(name));
+            defer source.deinit();
+            for (source.data, 0..) |*byte, i| byte.* = @truncate(41 + i * 33 + i / 17);
+            for ([_]u32{ 0, draw.GREY2, draw.GREY8 }) |ch| {
+                var mask = try Image.init(a, r, if (ch == 0) draw.GREY8 else ch);
+                defer mask.deinit();
+                for (mask.data, 0..) |*byte, i| byte.* = @truncate(i * 11 + i / 9);
+                for (std.enums.values(Op)) |op| {
+                    for (dst.data, 0..) |*byte, i| byte.* = @truncate(73 + i * 45 + i / 13);
+                    try memimagedraw(dst, draw.Rect(1, 1, 15, 14), source, draw.ZP, if (ch == 0) null else mask, draw.Pt(1, 0), op);
+                    crc.update(dst.data);
+                }
+            }
+            try std.testing.expectEqual(checksum, crc.final());
         }
     }
 }
