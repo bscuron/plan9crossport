@@ -64,3 +64,21 @@ with tempfile.TemporaryDirectory() as tmp:
     compare("-v", "-fjis", "jis1", "jis2")
     (folder / "jis1").write_bytes(b"a" * 9999 + b"\x82\xa0\xff\xff")
     compare("-v", "-fms-kanji", "-tascii", "jis1")
+
+    # TUNE folds split vowel signs and the ksha and shri ligatures.
+    # An incomplete shri prefix follows a different path at physical EOF.
+    for text in ("கொ கொ கோ கோ கௌ கௌ ஔ ஒ", "க்ஷ க்ஷா ஶ்ரீ ஶ்ரா ஶ்ர",
+                 "ஶ்ரி ஶ்ரx க்x ஶ்x கேx கெx ஒx க", "கெ", "கே", "ஶ்", "க்"):
+        compare("-v", "-ttune", data=text.encode())
+    for flag in ("-v", "-cv", "-s", "-sc"):
+        compare(flag, "-ttune", data="க²ொ க³ க⁴ா க²³ ஶ்ர² க்ஷ⁴".encode())
+        compare(flag, "-ftune", data="\ue200\ue210\ue2ff\ue38d\ue3d3\ue3ff".encode())
+    # Exercise all private-use slots and the ordering of diagnostics
+    # when both the input and the output converter reject characters.
+    slots = "".join(map(chr, range(0xe200, 0xe400))).encode()
+    for target in ("utf", "tune", "ascii"):
+        compare("-v", "-ftune", "-t", target, data=slots)
+    compare("-v", "-ftune", data=b"a" * 9996 + "\ue38c\ue38d".encode() + b"\xe2\x80")
+    (folder / "tune1").write_bytes(b"a" * 9997 + "க்ஷொ ஶ்ர".encode())
+    (folder / "tune2").write_bytes("ீ ஔ".encode())
+    compare("-v", "-ttune", "tune1", "tune2")

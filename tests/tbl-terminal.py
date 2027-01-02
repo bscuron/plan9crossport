@@ -237,6 +237,12 @@ with tempfile.TemporaryDirectory() as tmp:
     for spec, changed in (("l l", "l1 l"), ("l8 l", "l2 l"), ("l l", "l"), ("l", "l l")):
         check(spec, f"a\tb\n.T&\n{changed}.\nx\ty", block=False)
 
+    for request in (".T&", ".TC"):
+        check("l,r,c", f"{request}\nn.\n1.2\n3.4\n5.6", block=False)
+        check("l,r,l,c", f"a\n{request}\nr.\nlong\nb\nc", block=False)
+    check("l l", "T{\ty\nx\tT{\t", block=False)
+    check("l l", "T{\tT{\nsecond\nT}", block=False)
+
     # A text block is a diversion. Page breaks cannot flush its partial
     # lines, and nroff explicitly emits the page offset for a title.
     for text in ("one\n.bp 5\ntwo", ".bp 8\npage \\n%", ".pn 7i\npage \\n%",

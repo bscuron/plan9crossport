@@ -70,7 +70,10 @@ const Converter = struct {
     errors: usize = 0,
     shifted: bool = false,
     bom: bool = false,
-    pending: ?u21 = null,
+    tune: struct {
+        state: enum { idle, consonant, k, o, long_e, short_e, sha, sha_ra } = .idle,
+        rune: u21 = 0,
+    } = .{},
     jis: struct {
         state: enum { idle, escape, dollar, paren, pair } = .idle,
         offset: usize = 0,
@@ -91,32 +94,127 @@ const Converter = struct {
         const n = try std.unicode.wtf8Encode(if (r > 0x10ffff) 0xfffd else r, &buf);
         try c.bytes(buf[0..n]);
     }
-    fn tuneOut(c: *Converter, r: u21) !void {
-        if (c.pending) |last| {
-            c.pending = null;
-            if (std.mem.findScalar(u21, &data.t2, r)) |i| {
-                try c.encoded(last - 1 + @as(u21, @intCast(i)));
-                return;
-            }
-            try c.encoded(last);
-        }
-        if (tamil(&data.t3, r, false)) |t| c.pending = t else try c.encoded(tamil(&data.t1, r, false) orelse r);
+    fn flushTune(c: *Converter) !void {
+        if (c.tune.state != .idle and c.tune.rune != 0) try c.encoded(c.tune.rune);
+        c.tune.state = .idle;
     }
-    fn tuneIn(c: *Converter, r: u21) !void {
-        if (r >= 0xe210 and r <= 0xe38c and r % 16 < data.t2.len) {
-            if (r >= 0xe380) {
-                try c.emit(0x0b95);
-                try c.emit(0x0bcd);
-                try c.emit(0x0bb7);
-            } else try c.emit(tamil(&data.t3, r - r % 16 + 1, true) orelse 0xfffd);
-            if (r % 16 != 1) try c.emit(data.t2[r % 16]);
-        } else if (r == 0xe38d) {
-            for ([_]u21{ 0xbB6, 0xbcd, 0xbb0, 0xbc0 }) |v| try c.emit(v);
-        } else if (r >= 0xe3d0 and r <= 0xe3d7 and r != 0xe3d3) {
-            const alt = [_]u21{ 0xba3, 0xbb1, 0xba9, 0, 0xba3, 0xbb2, 0xbb3, 0xba9 };
-            try c.emit(alt[r - 0xe3d0]);
-            try c.emit(if (r < 0xe3d3) 0xbbe else 0xbc8);
-        } else try c.emit(tamil(&data.t1, r, true) orelse r);
+
+    fn tuneOut(c: *Converter, r: u21) !void {
+        const t = &c.tune;
+        // Keep the syllable until a following vowel, virama or consonant
+        // rules out a longer spelling. A mismatch starts a new syllable.
+        while (true) {
+            const valid = t.rune != 0 and t.rune != 0xfffd;
+            switch (t.state) {
+                .idle => {
+                    if (tamil(&data.t3, r, false)) |base| {
+                        t.rune = base;
+                        t.state = .consonant;
+                    } else if (r == 0x0b92) {
+                        t.rune = 0xe20a;
+                        t.state = .o;
+                    } else try c.encoded(tamil(&data.t1, r, false) orelse r);
+                    return;
+                },
+                .consonant => {
+                    if (std.mem.findScalar(u21, &data.t2, r)) |i| {
+                        if (valid) t.rune = t.rune - 1 + @as(u21, @intCast(i));
+                        if (r == 0x0bc6) {
+                            t.state = .short_e;
+                        } else if (r == 0x0bc7) {
+                            t.state = .long_e;
+                        } else if (t.rune == 0xe210) {
+                            t.state = .k;
+                        } else if (t.rune == 0xe340) {
+                            t.state = .sha;
+                        } else try c.flushTune();
+                        return;
+                    }
+                    if (valid and (r == 0xb2 or r == 0xb3 or r == 0x2074)) {
+                        if (!c.silent) std.debug.print("tcs: character <U+{X:0>4}, U+{X:0>4}> not in output cs\n", .{ t.rune, r });
+                        c.errors += 1;
+                        // Suppress a following vowel sign with its base.
+                        t.rune = if (c.clean) 0 else 0xfffd;
+                        return;
+                    }
+                },
+                .k => if (r == 0x0bb7) {
+                    t.rune = 0xe381;
+                    t.state = .consonant;
+                    return;
+                },
+                .o => if (r == 0x0bd7) {
+                    t.rune = 0xe20c;
+                    return c.flushTune();
+                },
+                .short_e, .long_e => if (r == 0x0bbe or (t.state == .short_e and r == 0x0bd7)) {
+                    if (valid) t.rune += if (r == 0x0bbe) @as(u21, 3) else 5;
+                    return c.flushTune();
+                },
+                .sha => if (r == 0x0bb0) {
+                    t.state = .sha_ra;
+                    return;
+                },
+                .sha_ra => {
+                    if (r == 0x0bc0) {
+                        t.rune = 0xe38d;
+                        return c.flushTune();
+                    }
+                    // The ra can still take another vowel sign.
+                    try c.flushTune();
+                    t.rune = 0xe2c1;
+                    t.state = .consonant;
+                    continue;
+                },
+            }
+            try c.flushTune();
+        }
+    }
+
+    fn tuneInput(c: *Converter, reader: *Io.Reader) !void {
+        var buf: [block_size]u21 = undefined;
+        var n: usize = 0;
+        while (try utf.read(reader)) |decoded| {
+            c.bytes_in += decoded.width;
+            // A combined character expands to at most four runes.
+            if (n >= block_size - 3) {
+                try c.writeBom();
+                for (buf[0..n]) |r| try c.emit(r);
+                n = 0;
+            }
+            const r = decoded.value;
+            if (r >= 0xe210 and r <= 0xe38c and r % 16 < data.t2.len) {
+                if (r >= 0xe380) {
+                    buf[n..][0..3].* = .{ 0x0b95, 0x0bcd, 0x0bb7 };
+                    n += 3;
+                } else {
+                    buf[n] = tamil(&data.t3, r - r % 16 + 1, true) orelse 0xfffd;
+                    n += 1;
+                }
+                if (r % 16 == 1) continue;
+                buf[n] = data.t2[r % 16];
+            } else if (r == 0xe38d) {
+                buf[n..][0..4].* = .{ 0x0bb6, 0x0bcd, 0x0bb0, 0x0bc0 };
+                n += 4;
+                continue;
+            } else if (r >= 0xe3d0 and r <= 0xe3d7 and r != 0xe3d3) {
+                const alt = [_]u21{ 0xba3, 0xbb1, 0xba9, 0, 0xba3, 0xbb2, 0xbb3, 0xba9 };
+                buf[n] = alt[r - 0xe3d0];
+                n += 1;
+                buf[n] = if (r < 0xe3d3) 0xbbe else 0xbc8;
+            } else if (tamil(&data.t1, r, true)) |v| {
+                buf[n] = v;
+            } else if (r >= 0xe200 and r <= 0xe3ff) {
+                if (!c.silent) std.debug.print("tcs: rune 0x{x} not in output cs\n", .{r});
+                c.errors += 1;
+                if (c.clean) continue;
+                buf[n] = 0xfffd;
+            } else buf[n] = r;
+            n += 1;
+        }
+        try c.writeBom();
+        for (buf[0..n]) |r| try c.emit(r);
+        try c.flushTune();
     }
     fn emit(c: *Converter, value: u32) !void {
         if (c.to.kind != .html) c.runes += 1;
@@ -372,14 +470,11 @@ const Converter = struct {
         return pos;
     }
 
-    fn finish(c: *Converter) !void {
-        if (c.pending) |r| {
-            try c.encoded(r);
-            c.pending = null;
-        }
-    }
-
     fn convert(c: *Converter, bytes_in: Str, path: Str) !void {
+        if (c.from.kind == .tune) {
+            var reader = Io.Reader.fixed(bytes_in);
+            return c.tuneInput(&reader);
+        }
         var s = bytes_in;
         if (c.usesBlocks()) {
             while (true) {
@@ -388,7 +483,7 @@ const Converter = struct {
                 if (n == s.len) break;
                 s = s[consumed..];
             }
-            return c.finish();
+            return c.flushTune();
         }
         var endian = if (c.from.kind == .unicode) native else if (c.from.kind == .be) std.builtin.Endian.big else .little;
         if (c.from.kind == .unicode) {
@@ -412,8 +507,9 @@ const Converter = struct {
                     n = 2;
                     break :blk std.mem.readInt(u16, s[0..2], endian);
                 },
-                .html, .tune => blk: {
-                    if (c.from.kind == .html and b == '&') {
+                .tune => unreachable,
+                .html => blk: {
+                    if (b == '&') {
                         if (std.mem.findScalar(u8, s[1..@min(s.len, 40)], ';')) |end| {
                             if (htmlEntity(s[1 .. 1 + end])) |v| {
                                 n = end + 2;
@@ -444,7 +540,7 @@ const Converter = struct {
                 },
             };
             if (r) |v| {
-                if (c.from.kind == .tune) try c.tuneIn(v) else try c.emit(v);
+                try c.emit(v);
             } else {
                 const offset = c.bytes_in + bytes_in.len - s.len;
                 if (!c.silent) switch (c.from.kind) {
@@ -457,7 +553,7 @@ const Converter = struct {
             s = s[n..];
         }
         if (c.from.kind != .html) c.bytes_in += bytes_in.len - s.len;
-        try c.finish();
+        try c.flushTune();
     }
 };
 
@@ -552,9 +648,16 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
                 @memmove(buf[0..held], buf[consumed..total]);
             }
             try c.writeBom();
-            try c.finish();
+            try c.flushTune();
         } else {
             var reader = file.readerStreaming(io, &buf);
+            if (c.from.kind == .tune) {
+                c.tuneInput(&reader.interface) catch |err| {
+                    if (err == error.ReadFailed) continue;
+                    return err;
+                };
+                continue;
+            }
             const bytes = reader.interface.allocRemaining(alloc, .unlimited) catch |err| {
                 if (err == error.ReadFailed) continue;
                 return err;
@@ -576,6 +679,8 @@ test "tcs converts legacy code pages, Japanese and HTML entities" {
         .{ "utf", "big5", "中", "\xa4\xa4" },
         .{ "utf", "utf", "\xf8\x88\x80\x80\x80", "\xf8\x88\x80\x80\x80" },
         .{ "utf", "utf1", "\xfc\x84\x80\x80\x80\x80", "�" },
+        .{ "utf", "tune", "க்ஷொ ஶ்ரீ ஔ", "\u{e38a} \u{e38d} \u{e20c}" },
+        .{ "tune", "utf", "\u{e38a} \u{e38d} \u{e20c}", "க்ஷொ ஶ்ரீ ஔ" },
         .{ "unicode", "unicode", "\xfe\xff", "" },
         .{ "utf1", "utf", "A\xe2\x82", "A" },
     };

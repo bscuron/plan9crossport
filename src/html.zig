@@ -85,16 +85,57 @@ pub const Attributes = struct {
             it.decoded = it.decoded[1..];
             return entry;
         }
+        return it.scan(null);
+    }
+
+    fn quotedEnd(rest: Str, q: u8, trace: ?*LexTrace) usize {
+        const end = std.mem.findScalar(u8, rest, q) orelse rest.len;
+        // A '>' is literal only if the quote closes on its line.
+        if (std.mem.findScalar(u8, rest[0..end], '>')) |gt| {
+            if (std.mem.findScalarPos(u8, rest[0..end], gt, '\n')) |nl| {
+                if (trace) |l| {
+                    l.ampersands(rest[0..gt], true);
+                    l.warn("apparent unmatched quote", .{});
+                    l.backup(rest[nl + 1 ..], rest[gt + 1 ..]);
+                }
+                return gt;
+            }
+        }
+        if (trace) |l| {
+            // gettag probes to the closing quote for each '>'.
+            // At EOF the first failed probe abandons the tag.
+            var start: usize = 0;
+            while (std.mem.findScalarPos(u8, rest[0..end], start, '>')) |i| {
+                l.ampersands(rest[start..i], true);
+                if (end == rest.len) return end;
+                start = i + 1;
+                l.backup(rest[end + 1 ..], rest[start..]);
+            }
+            l.ampersands(rest[start..end], end != rest.len);
+        }
+        return end;
+    }
+
+    fn scan(it: *Attributes, trace: ?*LexTrace) ?Entry {
         // gettag recovers at the next alphabetic attribute name or
         // bracket. A '<' inside an unquoted value is still data.
+        const before = it.rest;
         while (it.rest.len != 0 and !std.ascii.isAlphabetic(it.rest[0])) {
-            if (it.rest[0] == '<' or it.rest[0] == '>') return null;
+            if (it.rest[0] == '<' or it.rest[0] == '>') break;
             it.rest = it.rest[1..];
         }
-        if (it.rest.len == 0) return null;
+        if (trace) |l| {
+            if (std.mem.trim(u8, before[0 .. before.len - it.rest.len], whitespace).len != 0)
+                l.warn("expected attribute name", .{});
+        }
+        if (it.rest.len == 0 or it.rest[0] == '<' or it.rest[0] == '>') return null;
         var n: usize = 1;
         while (n < it.rest.len and nameChar(it.rest[n])) n += 1;
         const key = it.rest[0..n];
+        if (trace) |l| {
+            if (l.warnings != null and @import("htmlinspect.zig").attributeName(key) == null)
+                l.warn("unknown attribute name {s}", .{key[0..@min(key.len, 1999)]});
+        }
         var rest = std.mem.trimStart(u8, it.rest[n..], whitespace);
         var value: Str = "";
         if (rest.len != 0 and rest[0] == '=') {
@@ -102,11 +143,7 @@ pub const Attributes = struct {
             if (rest.len != 0 and (rest[0] == '"' or rest[0] == '\'')) {
                 const q = rest[0];
                 rest = rest[1..];
-                var end = std.mem.findScalar(u8, rest, q) orelse rest.len;
-                // A '>' is literal only if the quote closes on its line.
-                if (std.mem.findScalar(u8, rest[0..end], '>')) |gt| {
-                    if (std.mem.findScalar(u8, rest[gt..end], '\n') != null) end = gt;
-                }
+                const end = quotedEnd(rest, q, trace);
                 value = rest[0..end];
                 rest = rest[end..];
                 if (rest.len != 0 and rest[0] == q) rest = rest[1..];
@@ -122,6 +159,7 @@ pub const Attributes = struct {
                 }
                 value = rest[0..end];
                 rest = rest[end..];
+                if (trace) |l| l.ampersands(value, rest.len != 0);
             }
         }
         it.rest = rest;
@@ -474,23 +512,7 @@ pub const Scanner = struct {
         var size: usize = 1;
         while (size < inside.len and nameChar(inside[size])) size += 1;
         var attrs = Attributes{ .rest = inside[size..] };
-        var before = attrs.rest;
-        while (attrs.next()) |entry| {
-            if (trace) |l| {
-                const skipped = before[0 .. @intFromPtr(entry.key.ptr) - @intFromPtr(before.ptr)];
-                if (std.mem.trim(u8, skipped, whitespace).len != 0) l.warn("expected attribute name", .{});
-                if (l.warnings != null and @import("htmlinspect.zig").attributeName(entry.key) == null)
-                    l.warn("unknown attribute name {s}", .{entry.key[0..@min(entry.key.len, 1999)]});
-                before = attrs.rest;
-                l.ampersands(entry.value, true);
-                var remaining = entry.value;
-                if (attrs.rest.len != 0) {
-                    while (std.mem.findScalar(u8, remaining, '>')) |gt| {
-                        remaining = remaining[gt + 1 ..];
-                        l.backup(attrs.rest, remaining);
-                    }
-                }
-            }
+        while (attrs.scan(trace)) |entry| {
             // gettag treats exactly -1 from ampersand as end of
             // input. Back up to after '<', even for unknown keys.
             var value = entry.value;
@@ -503,7 +525,6 @@ pub const Scanner = struct {
             }
         }
         if (trace) |l| {
-            if (std.mem.trim(u8, before[0 .. before.len - attrs.rest.len], whitespace).len != 0) l.warn("expected attribute name", .{});
             if (attrs.rest.len != 0 and attrs.rest[0] == '<') l.warn("unclosed tag", .{});
         }
         if (attrs.rest.len == 0) return null;
@@ -1097,6 +1118,30 @@ test "libhtml script lookahead rewinds incomplete declarations before emitting r
         "warning: incomplete tag at end of page\nlex: backup; i=30, savei=16\n" ++
         "lex: backup; i=16, savei=15\nlex: got token [14]'x</!--unfinished'\n" ++
         "lex: returning 2 tokens\n", output.writer.buffered());
+}
+
+test "libhtml quoted attribute probes interleave with entity backups and recover at newline" {
+    const t = std.testing;
+    var output = std.Io.Writer.Allocating.init(t.allocator);
+    defer output.deinit();
+    const options = ParseOptions{ .warnings = &output.writer, .debug_lex = &output.writer, .trace_tokens = true };
+    var quoted = try parseDocument(t.allocator, "<a href='a>b&bad;>c' title='d>e'>x</a>", "", .utf8, options);
+    defer quoted.deinit();
+    var unmatched = try parseDocument(t.allocator, "<a href='a&bad;>b&bad;\nc'>x</a>", "", .utf8, options);
+    defer unmatched.deinit();
+    var incomplete = try parseDocument(t.allocator, "before<a href='a>b&bad;", "", .utf8, options);
+    defer incomplete.deinit();
+    try t.expectEqualStrings("_gettoks starts, ts.i=0, ts.edata=38\nlex: backup; i=20, savei=11\n" ++
+        "lex: backup; i=16, savei=13\nlex: backup; i=20, savei=18\nlex: backup; i=32, savei=30\n" ++
+        "lex: got token [0]<a title=d>e href=a>b&bad;>c>\nlex: got token [33]'x'\n" ++
+        "lex: got token [34]</a>\nlex: returning 3 tokens\n" ++
+        "_gettoks starts, ts.i=0, ts.edata=31\nlex: backup; i=14, savei=11\n" ++
+        "warning: apparent unmatched quote\nlex: backup; i=23, savei=16\n" ++
+        "lex: got token [0]<a href=a&bad;>\nlex: backup; i=21, savei=18\n" ++
+        "lex: got token [16]'b&bad;\nc'>x'\nlex: got token [27]</a>\nlex: returning 3 tokens\n" ++
+        "_gettoks starts, ts.i=0, ts.edata=23\nlex: got token [0]'before'\n" ++
+        "warning: incomplete tag at end of page\nlex: backup; i=23, savei=7\nlex: got token [0]'before'\n" ++
+        "lex: backup; i=22, savei=19\nlex: got token [7]'a href='a>b&bad;'\nlex: returning 2 tokens\n", output.writer.buffered());
 }
 
 test "libhtml lexer summary includes backups without printing tokens" {

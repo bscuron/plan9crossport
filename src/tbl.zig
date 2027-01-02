@@ -483,7 +483,9 @@ const Table = struct {
             const field = if (f.kind == 's') null else parts.next();
             const part = field orelse "";
             cell.* = .{ .text = part, .fmt = f };
-            if (eq(part, "T{")) {
+            // gettbl compares the entire unconsumed row with T{ before
+            // splitting off a field. Even a trailing tab makes it literal.
+            if (parts.index == null and eq(part, "T{")) {
                 if (t.blocks == diversions.len) return error.TooManyBlocks;
                 cell.block = diversions[t.blocks];
                 t.blocks += 1;
@@ -1606,7 +1608,11 @@ fn format(a: Allocator, input: Str, file: Str, out: *Io.Writer, config: Config) 
                     try t.rows.append(t.a, .{ .raw = text, .form = t.currentForm(row) });
                 }
                 specs = true;
-                t.formats.clearRetainingCapacity();
+                // readspec appends formats and gettbl advances the active
+                // style by one. Pending styles from an earlier multi-row
+                // specification still precede the newly appended styles.
+                const consumed = @min(row + 1, t.formats.items.len);
+                t.formats.replaceRangeAssumeCapacity(0, consumed, &.{});
                 row = 0;
                 continue;
             }

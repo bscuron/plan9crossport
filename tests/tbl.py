@@ -183,6 +183,23 @@ with tempfile.TemporaryDirectory() as tmp:
                  "l l,^ ^", "l l,= ^,r c"):
         check(table(spec, b"a\tb\nc\td"))
 
+    # .T& and .TC advance by one style. Any remaining styles in the
+    # original specification run before the newly appended styles.
+    for request in (b".T&", b".TC"):
+        for prefix in (b"", b"a\n", b"a\nb\n", b"a\nb\nc\n"):
+            changed = prefix + request + b"\nn.\n1.2\n3.4\n5.6"
+            check(table("l,r,c", changed))
+            check(table("l,r,l,c", b".T&\nr.\n" + changed))
+        check(table("l,r,c", request + b"\nl r.\na\tx\nb\ty\nc\tz"))
+
+    # T{ opens a diversion only at the end of a physical row, including
+    # when a preceding T} has supplied the rest of that row.
+    for rows in (b"T{\ty", b"T{\t", b"x\tT{\t", b"T{\tx\nfoo\nT}\ty",
+                 b"T{\tT{\nabc\nT}", b"T{\nabc\nT}\tT{\t",
+                 b"T{\n.TS\nl.\nabc\n.TE\nT}\tb"):
+        check(table("l l", rows))
+        check(table("tab(:); l l", rows.replace(b"\t", b":")))
+
     # A short row has no right half for a missing alphabetic field.
     # A trailing separator creates an explicitly empty split field.
     for spec in ("l a", "l a n", "l a,l n", "l n,l a", "l a,l l"):
