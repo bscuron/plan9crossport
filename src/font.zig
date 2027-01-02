@@ -660,14 +660,42 @@ pub const Font = struct {
     pub fn runeWidth(f: *Font, rune: u21) !i32 {
         return if (try f.glyph(rune)) |g| g.advance else 0;
     }
-    pub fn stringWidth(f: *Font, s: Str) !i32 {
+    // _stringnwidth subtracts the number of cache slots emitted by
+    // cachechars. Missing runes consume input but no slot unless they
+    // resolve to the font's fallback character.
+    fn measureWidth(f: *Font, comptime T: type, text: []const T, limit: usize) !i32 {
         var width: i32 = 0;
-        var rest = s;
-        while (@import("utf.zig").decode(rest)) |r| {
-            width = try std.math.add(i32, width, try f.runeWidth(r.value));
-            rest = rest[r.width..];
+        var rest = text;
+        var remaining = limit;
+        while (remaining != 0 and rest.len != 0 and rest[0] != 0) {
+            const rune: @import("utf.zig").Rune = if (T == u8)
+                @import("utf.zig").decode(rest).?
+            else
+                .{ .value = rest[0], .width = 1 };
+            rest = rest[rune.width..];
+            const glyph_info = try f.glyph(rune.value) orelse continue;
+            width = try std.math.add(i32, width, glyph_info.advance);
+            remaining -= 1;
         }
         return width;
+    }
+    pub fn stringNWidth(f: *Font, s: Str, limit: usize) !i32 {
+        return f.measureWidth(u8, s, limit);
+    }
+    pub fn runeStringNWidth(f: *Font, runes: []const u21, limit: usize) !i32 {
+        return f.measureWidth(u21, runes, limit);
+    }
+    pub fn stringWidth(f: *Font, s: Str) !i32 {
+        return f.stringNWidth(s, 1 << 24);
+    }
+    pub fn runeStringWidth(f: *Font, runes: []const u21) !i32 {
+        return f.runeStringNWidth(runes, 1 << 24);
+    }
+    pub fn stringSize(f: *Font, s: Str) !draw.Point {
+        return draw.Pt(try f.stringWidth(s), f.height);
+    }
+    pub fn runeStringSize(f: *Font, runes: []const u21) !draw.Point {
+        return draw.Pt(try f.runeStringWidth(runes), f.height);
     }
 };
 
@@ -978,4 +1006,35 @@ test "packed subfont numeric prefixes and synthetic font dimensions" {
     try t.expectEqual(15, font.height);
     try t.expectEqual(-1, font.ascent);
     try t.expectEqual(7, font.ranges[0].high);
+}
+
+test "font measurement stops at NUL and limits emitted glyphs" {
+    // libdraw mkfont and _stringnwidth with and without a PJW fallback.
+    // The zero-width entry either falls back or is skipped entirely.
+    const t = std.testing;
+    var bits = try mem.Image.init(t.allocator, draw.Rect(0, 0, 4, 9), draw.GREY1);
+    defer bits.deinit();
+    const metrics = [_]u8{
+        0, 0, 0, 9, 0, 6,
+        1, 0, 0, 9, 0, 4,
+        2, 0, 0, 9, 0, 0,
+        3, 0, 0, 9, 0, 7,
+        4, 0, 0, 0, 0, 0,
+    };
+    for ([_]struct { u21, Str, []const u21, [6]i32 }{
+        .{ 0, "λ\x01\x02\x03\x00\x01", &.{ 'λ', 1, 2, 3, 0, 1 }, .{ 0, 6, 10, 16, 23, 23 } },
+        .{ 'A', "λABC\x00A", &.{ 'λ', 'A', 'B', 'C', 0, 'A' }, .{ 0, 4, 11, 11, 11, 11 } },
+    }, 0..) |case, i| {
+        const min, const s, const runes, const expected = case;
+        var f = try Font.fromSubfont(t.io, t.allocator, .{ .bits = bits, .ascent = 7, .table = metrics[i * 6 ..] }, min);
+        defer f.deinit();
+        for (expected, 0..) |width, limit| {
+            try t.expectEqual(width, try f.stringNWidth(s, limit));
+            try t.expectEqual(width, try f.runeStringNWidth(runes, limit));
+        }
+        const size = draw.Pt(expected[5], 9);
+        try t.expectEqual(size, try f.stringSize(s));
+        try t.expectEqual(size, try f.runeStringSize(runes));
+        if (min == 0) try t.expectEqual(12, try f.stringWidth("\xe2\x82"));
+    }
 }
