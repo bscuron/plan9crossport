@@ -6,6 +6,7 @@ const Alloc = std.mem.Allocator;
 const Str = []const u8;
 const Rules = @import("plumbrules.zig").Rules;
 const Message = @import("plumb.zig").Message;
+const post = @import("post9p.zig");
 const fdpass = @import("openfd.zig");
 const max_frame = 8192 + 24;
 const max_buffer = 16 * 1024 * 1024;
@@ -456,8 +457,8 @@ const Client = struct {
         }
     }
 };
-fn session(h: *Hub, in: *Io.Reader, stream: *Io.net.Stream.Writer) !void {
-    const out = &stream.interface;
+fn session(h: *Hub, in: *Io.Reader, stream: *post.SessionWriter) !void {
+    const out = post.output(stream);
     var c = Client{ .h = h };
     defer {
         h.rules_lock.lockUncancelable(h.io);

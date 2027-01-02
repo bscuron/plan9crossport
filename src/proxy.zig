@@ -74,7 +74,7 @@ pub const Bridge = struct {
         try service.run(b.io, b, session);
     }
 
-    pub fn session(b: *Bridge, in: *Io.Reader, out: *Io.net.Stream.Writer) !void {
+    pub fn session(b: *Bridge, in: *Io.Reader, out: *post.SessionWriter) !void {
         b.trace("incoming call", .{});
         defer b.trace("eof, flushing connection", .{});
         var c = Connection{ .bridge = b };
@@ -84,8 +84,8 @@ pub const Bridge = struct {
             defer b.mutex.unlock(b.io);
             c.reset();
         }
-        try lib.serve(b.io, in, &out.interface, .{
-            .descriptor = .{ .writer = out, .pending = &c.pending },
+        try lib.serve(b.io, in, post.output(out), .{
+            .descriptor = if (fdpass.supported) .{ .writer = out, .pending = &c.pending } else null,
             .mutex = &b.mutex,
             .debug_name = if (b.verbose and b.log == null and !b.detail) "9pserve" else null,
         }, &c, Connection.dispatch);

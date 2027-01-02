@@ -107,7 +107,7 @@ fn serve(io: Io, a: std.mem.Allocator, env: *const Env, user: Str, system: Str, 
     while (!eq(try response(&reader.interface, &buf, debug), prompt)) {}
     const name = try std.fmt.allocPrint(a, "{s}.sftp", .{system});
     defer a.free(name);
-    var service = try post.listen(io, a, user, env, name);
+    var service = try post.listenSocket(io, a, user, env, name);
     defer service.deinit(io);
     try Io.File.stdout().writeStreamingAll(io, "1");
     Io.File.stdout().close(io);

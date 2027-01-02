@@ -645,7 +645,7 @@ fn interpret(io: Io, gpa: std.mem.Allocator, user: Str, env: *const Env, args: [
     if (!files) {
         var buf: [4096]u8 = undefined;
         if (server) {
-            var srv = try @import("post9p.zig").listen(io, gpa, user, env, "plot");
+            var srv = try @import("post9p.zig").listenSocket(io, gpa, user, env, "plot");
             defer srv.deinit(io);
             const stream = try interpreter.accept(&srv.listener);
             defer stream.close(io);

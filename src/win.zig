@@ -266,6 +266,40 @@ fn transcript(bytes: []u8) usize {
     return n;
 }
 
+// ConPTY sends terminal decoration even for a plain cmd.exe prompt. Acme
+// displays a transcript, so consume CSI and OSC controls without rendering
+// them. Return null to carry a partial sequence across reads. Leave Plan 9
+// directory messages (ESC ] ; dir BEL) for the label handler below.
+fn terminalControl(rest: Str) ?usize {
+    if (rest.len < 2) return null;
+    switch (rest[1]) {
+        '[' => {
+            for (rest[2..], 2..) |c, i| {
+                if (c >= 0x40 and c <= 0x7e) return i + 1;
+                if (c < 0x20 or c > 0x3f) return i;
+            }
+        },
+        ']' => {
+            if (rest.len > 2 and rest[2] == ';') return 0;
+            for (rest[2..], 2..) |c, i| {
+                if (c == 7 or (c == '\\' and rest[i - 1] == 27)) return i + 1;
+                if (c == '\n' or c == '\r') return i;
+            }
+        },
+        else => return 0,
+    }
+    return null;
+}
+
+test "win consumes split ConPTY decoration and preserves Acme labels" {
+    for ([_]Str{ "\x1b[?25l", "\x1b[2J", "\x1b[m", "\x1b]0;cmd.exe\x07", "\x1b]2;title\x1b\\" }) |item| {
+        for (1..item.len) |n| try std.testing.expect(terminalControl(item[0..n]) == null);
+        try std.testing.expectEqual(item.len, terminalControl(item).?);
+    }
+    try std.testing.expectEqual(0, terminalControl("\x1b];/tmp\x07").?);
+    try std.testing.expectEqual(3, terminalControl("\x1b[Hprompt").?);
+}
+
 fn output(console: *Console, session: *pty.Session) anyerror!void {
     var buf: [4096]u8 = undefined;
     var n: usize = 0;
@@ -284,6 +318,14 @@ fn output(console: *Console, session: *pty.Session) anyerror!void {
             if (buf[end] == 27) {
                 const prefix = "\x1b];";
                 const rest = buf[end..n];
+                if (@import("builtin").os.tag == .windows) {
+                    // Bound malformed controls so a full buffer can make progress.
+                    const skip = terminalControl(rest) orelse if (rest.len == buf.len) rest.len else break;
+                    if (skip > 0) {
+                        end += skip;
+                        continue;
+                    }
+                }
                 if (std.mem.startsWith(u8, prefix, rest)) break;
                 if (std.mem.startsWith(u8, rest, prefix)) {
                     const title = rest[prefix.len..];

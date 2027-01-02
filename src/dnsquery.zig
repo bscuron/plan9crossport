@@ -98,17 +98,17 @@ pub fn run(io: Io, a: std.mem.Allocator, user: Str, namespace: ?Str, display: ?S
     defer a.free(ns);
     const addr = try std.fmt.allocPrint(a, "unix!{s}/{s}", .{ ns, service });
     defer a.free(addr);
-    const stream = client.dial(io, addr) catch |err| {
+    var session: client.Session = undefined;
+    session.openTransport(io, addr, false) catch |err| {
         std.debug.print("dnsquery: open {s}!dns: dial {s}: connect {s}: {s}\n", .{ service, addr, addr[5..], @import("metadata.zig").errorText(err) });
         return 1;
     };
-    defer stream.close(io);
-    var rb: [8192]u8 = undefined;
-    var wb: [8192]u8 = undefined;
-    var reader = stream.reader(io, &rb);
-    var writer = stream.writer(io, &wb);
-    var c = client.Client{ .reader = &reader.interface, .writer = &writer.interface, .quiet = true, .root_fid = 0, .fid = 1 };
-    openDns(&c, user) catch |err| {
+    defer session.close(io);
+    const c = &session.client;
+    c.quiet = true;
+    c.root_fid = 0;
+    c.fid = 1;
+    openDns(c, user) catch |err| {
         const reason = switch (err) {
             error.Remote => c.remote_error,
             error.PartialWalk => "file 'dns' not found",
@@ -119,7 +119,7 @@ pub fn run(io: Io, a: std.mem.Allocator, user: Str, namespace: ?Str, display: ?S
         std.debug.print("dnsquery: open {s}!dns: {s}{s}\n", .{ service, prefix, reason });
         return 1;
     };
-    try interact(io, &c, out);
+    try interact(io, c, out);
     return 0;
 }
 

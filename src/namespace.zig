@@ -39,7 +39,9 @@ fn validate(io: Io, dir: Io.Dir) !void {
 /// The caller owns the returned path. Explicit namespaces are used verbatim.
 pub fn getns(io: Io, a: std.mem.Allocator, user: Str, configured: ?Str, display: ?Str) ![]u8 {
     if (configured) |path| return a.dupe(u8, path);
-    if (os == .windows) return error.NamespaceNotSet;
+    // Windows local 9P services use a logical namespace. The named pipe
+    // transport also includes the process user SID in every endpoint.
+    if (os == .windows) return a.dupe(u8, "plan9");
     const id = display orelse if (os == .macos) ":0.0" else return error.NamespaceNotSet;
     const path = try name(a, user, id);
     errdefer a.free(path);

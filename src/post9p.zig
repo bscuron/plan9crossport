@@ -5,15 +5,25 @@ const Allocator = std.mem.Allocator;
 const Str = []const u8;
 const Env = std.process.Environ.Map;
 
+const windows = @import("builtin").os.tag == .windows;
+const pipe = @import("win9pipe.zig");
+// Only Unix-domain sockets can transfer descriptors after Ropenfd.
+pub const SessionWriter = if (windows) Io.Writer else Io.net.Stream.Writer;
+pub fn output(w: *SessionWriter) *Io.Writer {
+    return if (windows) w else &w.interface;
+}
+
 pub const Service = struct {
+    pipes: if (windows) ?pipe.Server else void = if (windows) null else {},
     listener: Io.net.Server,
     path: Str,
     allocator: Allocator,
     inode: Io.File.INode,
 
     pub fn deinit(s: *Service, io: Io) void {
-        s.listener.deinit(io);
         defer s.allocator.free(s.path);
+        if (windows) if (s.pipes) |*server| return server.deinit();
+        s.listener.deinit(io);
         const cwd = Io.Dir.cwd();
         const inode = socketInode(io, s.path) catch return;
         if (inode == s.inode) cwd.deleteFile(io, s.path) catch {};
@@ -22,18 +32,20 @@ pub const Service = struct {
     /// Each session owns its stream for the duration of the callback. The
     /// context is shared and must be safe for concurrent client requests.
     pub fn run(s: *Service, io: Io, context: anytype, comptime session: anytype) !void {
+        if (windows) if (s.pipes) |*server| return runListener(server, io, context, session);
         return runListener(&s.listener, io, context, session);
     }
 };
 
-fn runListener(listener: *Io.net.Server, io: Io, context: anytype, comptime session: anytype) !void {
+fn runListener(listener: anytype, io: Io, context: anytype, comptime session: anytype) !void {
+    const is_pipe = @TypeOf(listener) == *pipe.Server;
     const Worker = struct {
-        fn serveClient(stream: Io.net.Stream, task_io: Io, ctx: @TypeOf(context)) Io.Cancelable!void {
+        fn serveClient(stream: if (is_pipe) Io.File else Io.net.Stream, task_io: Io, ctx: @TypeOf(context)) Io.Cancelable!void {
             defer stream.close(task_io);
             var rb: [8192 + 24]u8 = undefined;
             var wb: [8192 + 24]u8 = undefined;
-            var r = stream.reader(task_io, &rb);
-            var w = stream.writer(task_io, &wb);
+            var r = if (is_pipe) stream.readerStreaming(task_io, &rb) else stream.reader(task_io, &rb);
+            var w = if (is_pipe) stream.writerStreaming(task_io, &wb) else stream.writer(task_io, &wb);
             // Local openfd endpoints also send ancillary data after a frame.
             const stream_writer = @typeInfo(@TypeOf(session)).@"fn".param_types[2] == *Io.net.Stream.Writer;
             session(ctx, &r.interface, if (stream_writer) &w else &w.interface) catch return;
@@ -43,7 +55,7 @@ fn runListener(listener: *Io.net.Server, io: Io, context: anytype, comptime sess
     var clients: Io.Group = .init;
     defer clients.cancel(io);
     while (true) {
-        const stream = listener.accept(io) catch |err| switch (err) {
+        const stream = if (is_pipe) try listener.accept(io) else listener.accept(io) catch |err| switch (err) {
             error.ConnectionAborted => continue,
             else => return err,
         };
@@ -87,12 +99,23 @@ pub fn validName(name: Str) bool {
 }
 
 pub fn listen(io: Io, a: Allocator, user: Str, env: *const Env, name: Str) !Service {
+    if (!windows) return listenSocket(io, a, user, env, name);
+    const path = try servicePath(io, a, user, env, name);
+    errdefer a.free(path);
+    return .{ .pipes = try pipe.Server.listen(path), .listener = undefined, .inode = 0, .path = path, .allocator = a };
+}
+
+// Raw socket consumers (terminal snapshots and SFTP) do their own accept.
+pub fn listenSocket(io: Io, a: Allocator, user: Str, env: *const Env, name: Str) !Service {
+    return listenOwned(io, a, try servicePath(io, a, user, env, name));
+}
+
+fn servicePath(io: Io, a: Allocator, user: Str, env: *const Env, name: Str) !Str {
     if (!validName(name)) return error.BadServiceName;
     const namespace = try @import("namespace.zig").getns(io, a, user, env.get("NAMESPACE"), env.get("DISPLAY"));
     defer a.free(namespace);
     if (namespace.len == 0) return error.NamespaceNotSet;
-    const path = try std.fs.path.join(a, &.{ namespace, name });
-    return listenOwned(io, a, path);
+    return std.fs.path.join(a, &.{ namespace, name });
 }
 
 pub fn listenPath(io: Io, a: Allocator, path: Str) !Service {
@@ -195,7 +218,7 @@ pub fn serve(io: Io, a: Allocator, user: Str, env: *const Env, name: Str, contex
 }
 
 test "namespace service accepts simultaneous clients and unposts on cancellation" {
-    if (!Io.net.has_unix_sockets) return error.SkipZigTest;
+    if (!windows and !Io.net.has_unix_sockets) return error.SkipZigTest;
     const t = std.testing;
     const io = t.io;
     var tmp = t.tmpDir(.{});
@@ -206,7 +229,7 @@ test "namespace service accepts simultaneous clients and unposts on cancellation
     const len = try std.process.currentPath(io, &path);
     const ns = try std.fs.path.join(t.allocator, &.{ path[0..len], t.TmpDir.parent_dir_path, &tmp.sub_path });
     defer t.allocator.free(ns);
-    if (ns.len > 95) return error.SkipZigTest;
+    if (!windows and ns.len > 95) return error.SkipZigTest;
     try env.put("NAMESPACE", ns);
     try t.expectError(error.BadServiceName, listen(io, t.allocator, "user", &env, "../file"));
     const Host = struct {
@@ -224,16 +247,16 @@ test "namespace service accepts simultaneous clients and unposts on cancellation
         try t.expectError(error.AddressInUse, listen(io, t.allocator, "user", &env, "echo"));
         var task = try io.concurrent(Host.run, .{&service});
         defer task.cancel(io) catch {};
-        const address = try Io.net.UnixAddress.init(service.path);
-        const idle = try address.connect(io);
+        const address = if (windows) service.path else try Io.net.UnixAddress.init(service.path);
+        const idle = if (windows) try pipe.connect(io, address) else try address.connect(io);
         defer idle.close(io);
-        const active = try address.connect(io);
+        const active = if (windows) try pipe.connect(io, address) else try address.connect(io);
         defer active.close(io);
         var buf: [64]u8 = undefined;
-        var out = active.writer(io, &buf);
+        var out = if (windows) active.writerStreaming(io, &buf) else active.writer(io, &buf);
         try out.interface.writeByte('x');
         try out.interface.flush();
-        var in = active.reader(io, &buf);
+        var in = if (windows) active.readerStreaming(io, &buf) else active.reader(io, &buf);
         try t.expectEqual('x', try in.interface.takeByte());
     }
     try t.expectError(error.FileNotFound, tmp.dir.statFile(io, "echo", .{ .follow_symlinks = false }));

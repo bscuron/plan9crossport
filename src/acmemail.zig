@@ -826,9 +826,9 @@ const App = struct {
         }
         while (events.next() catch |err| {
             if (err == error.Remote and eq(w.session.client.remote_error, "deleted window")) return;
-            // Io.Reader reports a canceled socket read as ReadFailed when
+            // Io.Reader reports a canceled read as ReadFailed when
             // closing the mailbox cancels its outstanding window readers.
-            if (w.session.input.err) |cause| {
+            if (w.session.readError()) |cause| {
                 if (err == error.ReadFailed and cause == error.Canceled) return error.Canceled;
             }
             return err;

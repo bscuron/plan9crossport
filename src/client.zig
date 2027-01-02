@@ -869,6 +869,9 @@ fn streamData(io: Io, a: std.mem.Allocator, c: *Client, opts: Options, out: *Io.
 }
 /// A mounted connection. Keep its address stable until close.
 pub const Session = struct {
+    const windows = @import("builtin").os.tag == .windows;
+    const Pipe = struct { file: Io.File, in: Io.File.Reader, out: Io.File.Writer };
+    pipe: if (windows) ?Pipe else void = if (windows) null else {},
     stream: Io.net.Stream,
     rb: [capacity]u8,
     wb: [capacity]u8,
@@ -879,12 +882,42 @@ pub const Session = struct {
     /// Dial and negotiate only. Use Multiplexer.auth, attach and setRoot
     /// to establish a root after the caller's authentication exchange.
     pub fn init(s: *Session, io: Io, address: Str, debug: bool) !void {
+        try s.openTransport(io, address, debug);
+        errdefer s.close(io);
+        try s.client.negotiate();
+    }
+
+    /// Set up the transport before mounting, for clients that customize
+    /// the version exchange or its diagnostics.
+    pub fn openTransport(s: *Session, io: Io, address: Str, debug: bool) !void {
+        if (windows) {
+            s.pipe = null;
+            if (std.mem.startsWith(u8, address, "unix!")) {
+                const f = @import("win9pipe.zig").connect(io, address[5..]) catch |err| {
+                    // Explicit AF_UNIX endpoints are still usable on targets
+                    // with socket support. Never bypass a failed owner check.
+                    if (Io.net.has_unix_sockets and err == error.FileNotFound)
+                        return s.openSocket(io, address, debug);
+                    return err;
+                };
+                s.pipe = .{ .file = f, .in = f.readerStreaming(io, &s.rb), .out = f.writerStreaming(io, &s.wb) };
+                s.client = .{ .reader = &s.pipe.?.in.interface, .writer = &s.pipe.?.out.interface, .debug = debug, .root_fid = p.nofid };
+                return;
+            }
+        }
+        try s.openSocket(io, address, debug);
+    }
+
+    fn openSocket(s: *Session, io: Io, address: Str, debug: bool) !void {
         s.stream = try dial(io, address);
-        errdefer s.stream.close(io);
         s.input = s.stream.reader(io, &s.rb);
         s.output = s.stream.writer(io, &s.wb);
         s.client = .{ .reader = &s.input.interface, .writer = &s.output.interface, .debug = debug, .root_fid = p.nofid };
-        try s.client.negotiate();
+    }
+
+    pub fn readError(s: *const Session) ?anyerror {
+        if (windows) if (s.pipe) |*pipe| return pipe.in.err;
+        return s.input.err;
     }
 
     /// Dial a service in the caller's namespace and negotiate without
@@ -924,12 +957,13 @@ pub const Session = struct {
 
     fn connectAt(s: *Session, io: Io, address: Str, user: Str, aname: Str, debug: bool, root_fid: u32) !void {
         try s.init(io, address, debug);
-        errdefer s.stream.close(io);
+        errdefer s.close(io);
         s.client.root_fid = root_fid;
         s.client.fid = root_fid + 1;
         try s.client.attachRoot(user, aname);
     }
     pub fn close(s: *Session, io: Io) void {
+        if (windows) if (s.pipe) |*pipe| return pipe.file.close(io);
         s.stream.close(io);
     }
 
@@ -1873,7 +1907,7 @@ test "lib9pclient sessions can install a root or borrow an existing mount" {
 }
 
 test "lib9pclient namespace mounts attach the local user and nsopen drops the root" {
-    if (!Io.net.has_unix_sockets) return error.SkipZigTest;
+    if (@import("builtin").os.tag != .windows and !Io.net.has_unix_sockets) return error.SkipZigTest;
     const t = std.testing;
     const Tree = @import("lib9p.zig").Tree;
     const Hooks = struct {

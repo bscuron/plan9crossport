@@ -246,6 +246,58 @@ test "installed acme opens a visible window without a namespace or explicit disp
     try t.expect((try editor.wait(io)).success());
 }
 
+fn acmeRead(path: []const u8) ![]u8 {
+    const result = try std.process.run(t.allocator, t.io, .{ .argv = &.{ ".\\9p.exe", "read", path } });
+    defer t.allocator.free(result.stderr);
+    if (!result.term.success()) {
+        t.allocator.free(result.stdout);
+        std.debug.print("reading {s}: {s}\n", .{ path, result.stderr });
+        return error.AcmeReadFailed;
+    }
+    return result.stdout;
+}
+
+test "installed Acme executes win and receives terminal output without NAMESPACE" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const io = t.io;
+    std.Io.Dir.cwd().access(io, "acme.exe", .{}) catch return error.SkipZigTest;
+    var editor = try std.process.spawn(io, .{ .argv = &.{ ".\\acme.exe", "-W", "800x600" } });
+    defer if (editor.id) |id| {
+        _ = TerminateProcess(id, 1);
+        _ = editor.wait(io) catch {};
+    };
+    const h = try editorWindow(editor.id.?, "acme");
+    for (0..100) |_| {
+        if (WaitForSingleObject(editor.id.?, 40) == 0) return error.AcmeClosed;
+        const dc = GetDC(h) orelse return error.NoDeviceContext;
+        defer _ = ReleaseDC(h, dc);
+        if (acmeFileTags(dc, 481) > 0) break;
+    } else return error.AcmeMissingFileTag;
+
+    // Execute from the row tag, with Acme's actual environment and cwd.
+    const row = 7 << 16;
+    try acmeMouse(h, .select, row | 17, row | 700);
+    try acmeText(h, "win -n WinProbe cmd.exe /c echo win-ready");
+    try acmeMouse(h, .execute, row | 17, row | 700);
+    for (0..50) |_| {
+        if (WaitForSingleObject(editor.id.?, 100) == 0) return error.AcmeClosed;
+        const index = try acmeRead("acme/index");
+        defer t.allocator.free(index);
+        var lines = std.mem.tokenizeScalar(u8, index, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.find(u8, line, "/-WinProbe") == null) continue;
+            var fields = std.mem.tokenizeScalar(u8, line, ' ');
+            var buf: [64]u8 = undefined;
+            const path = try std.fmt.bufPrint(&buf, "acme/{s}/body", .{fields.next().?});
+            const body = try acmeRead(path);
+            defer t.allocator.free(body);
+            try t.expect(std.mem.findScalar(u8, body, 27) == null);
+            if (std.mem.find(u8, body, "win-ready") != null) return;
+        }
+    }
+    return error.AcmeWinMissingOutput;
+}
+
 fn editorWindow(id: win.HANDLE, comptime title: []const u8) !win.HWND {
     const wide = std.unicode.utf8ToUtf16LeStringLiteral;
     const pid = GetProcessId(id);

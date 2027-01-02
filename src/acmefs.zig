@@ -1994,7 +1994,7 @@ const Host = struct {
         file.writeStreamingAll(h.io, message) catch {};
     }
 
-    fn session(h: *Host, in: *Io.Reader, out: *Io.net.Stream.Writer) !void {
+    fn session(h: *Host, in: *Io.Reader, out: *post.SessionWriter) !void {
         h.trace("acme: client worker started\n");
         defer h.trace("acme: client worker stopped\n");
         var s = Session{ .h = h };
@@ -2276,8 +2276,8 @@ const Session = struct {
             offset += n;
         }
     }
-    fn serve(s: *Session, in: *Io.Reader, stream: *Io.net.Stream.Writer) !void {
-        const out = &stream.interface;
+    fn serve(s: *Session, in: *Io.Reader, stream: *post.SessionWriter) !void {
+        const out = post.output(stream);
         const h = s.h;
         var input: [lib.max_frame]u8 = undefined;
         var output: [lib.max_frame]u8 = undefined;
@@ -8156,12 +8156,24 @@ fn interactive(h: *Host, env: *const std.process.Environ.Map, font: *Font, alter
         h.editor = null;
         h.mutex.unlock(io);
     }
-    // Try the same namespace lookup as the 9P client. A Windows desktop
-    // can still edit files without a namespace or Unix socket support.
-    var listener = post.listen(io, a, h.user, env, "acme") catch |err| {
+    var isolated: ?std.process.Environ.Map = null;
+    defer if (isolated) |*local| {
+        h.command_env = env;
+        local.deinit();
+    };
+    var listener = post.listen(io, a, h.user, env, "acme") catch |err| blk: {
         if (@import("builtin").os.tag != .windows or err == error.OutOfMemory or err == error.Canceled) return err;
-        if (err != error.NamespaceNotSet) std.debug.print("acme: 9P service unavailable: {s}\n", .{@errorName(err)});
-        return editLoop(h, &view, &x);
+        // A second desktop must never send win to the first editor.
+        // Keep its child commands isolated even if posting also fails here.
+        isolated = try env.clone(a);
+        const private = try std.fmt.allocPrint(a, "plan9.acme.{d}", .{std.os.windows.GetCurrentProcessId()});
+        defer a.free(private);
+        try isolated.?.put("NAMESPACE", private);
+        h.command_env = &isolated.?;
+        break :blk post.listen(io, a, h.user, &isolated.?, "acme") catch |post_err| {
+            std.debug.print("acme: 9P service unavailable: {s}\n", .{@errorName(post_err)});
+            return editLoop(h, &view, &x);
+        };
     };
     defer listener.deinit(io);
     var worker = try io.concurrent(service, .{ &listener, h });

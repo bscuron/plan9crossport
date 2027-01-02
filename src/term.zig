@@ -1245,7 +1245,7 @@ fn listenText(io: Io, a: Alloc, env: *const Env, name: Str) !post.Service {
         defer a.free(path);
         return post.listenPath(io, a, path);
     }
-    return post.listen(io, a, env.get("USER") orelse "none", env, name);
+    return post.listenSocket(io, a, env.get("USER") orelse "none", env, name);
 }
 // The Win32 message pump cannot poll a Unix-domain socket alongside the
 // pseudoconsole. Keep the accept task independent of the mutable terminal.

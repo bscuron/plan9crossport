@@ -33,9 +33,12 @@ fixed except in `9term`, `acme`, `paint` and image and document viewers.
 Graphical devdraw exchanges Unicode text with the
 X11, macOS and Windows clipboards.
 On Windows, run `zig-out\bin\acme.exe` after a normal build. Acme opens a
-window by default. If the 9P namespace or a local socket is unavailable,
-Acme still edits local files. Use `PLAN9_DISPLAY=offscreen` to start
-only the 9P service with a configured namespace. Windows terminal
+window by default. Middle-click `win` in Acme to open a shell. Acme
+publishes its local 9P service through a named pipe for the current
+Windows user. No `NAMESPACE` setting is needed. A second Acme desktop
+uses a separate namespace for commands launched from its windows.
+If the service cannot start, Acme still edits local files.
+Use `PLAN9_DISPLAY=offscreen` to start only the 9P service. Windows terminal
 snapshots use a Unix-domain socket in `NAMESPACE` or `%LOCALAPPDATA%\Temp`. `9term` uses
 a Unix PTY or Windows ConPTY. Resizing `9term` updates the PTY rows and columns.
 `9term` and `win` use ConPTY on Windows and Wine when the necessary APIs
@@ -938,7 +941,8 @@ It loads catalog metadata on startup and reads file blocks on demand.
 Use a trusted namespace. The server checks permissions against the user
 named in the attach request unless `-p` disables those checks.
 
-`plan9.post9p.listen` opens a Unix domain socket in the 9P namespace.
+`plan9.post9p.listen` opens a Unix domain socket on Unix or a local
+named pipe on Windows in the user's 9P namespace.
 `plan9.post9p.serve` runs a session callback for each concurrent connection.
 Callbacks share their context and receive a reader and writer. Cancel the
 serving task to close clients and remove its socket. An abrupt process exit
@@ -1039,8 +1043,11 @@ zig-out/bin/9p -n -a 'tcp!127.0.0.1!564' ls -l /
 zig-out/bin/9p -n -a 'unix!/path/to/socket' read file
 ```
 
-Without `-a`, pass `service/path`. Set `NAMESPACE` explicitly on Windows. On
-Unix, an unset `NAMESPACE` defaults to a private directory based on `DISPLAY`.
+Without `-a`, pass `service/path`. For example, `9p read acme/index`
+lists the windows in the editor serving that namespace. On Windows, the
+default namespace is `plan9` scoped to your user ID. Set `NAMESPACE` to
+the same value for a server and its clients to select a separate namespace.
+On Unix, the default is a private directory based on `DISPLAY`.
 The client uses unauthenticated attach. Use it with trusted services.
 Authenticated mounts and 9P2000.u remain pending.
 
