@@ -236,3 +236,11 @@ with tempfile.TemporaryDirectory() as tmp:
         check(spec, "a\tb\nx\ty", block=False)
     for spec, changed in (("l l", "l1 l"), ("l8 l", "l2 l"), ("l l", "l"), ("l", "l l")):
         check(spec, f"a\tb\n.T&\n{changed}.\nx\ty", block=False)
+
+    # A text block is a diversion. Page breaks cannot flush its partial
+    # lines, and nroff explicitly emits the page offset for a title.
+    for text in ("one\n.bp 5\ntwo", ".bp 8\npage \\n%", ".pn 7i\npage \\n%",
+                 ".pc @\n.tl |@|%|@|", ".tl |%|%|%|"):
+        check("lw(12)", text)
+    for text in (".pc @\nhello", ".lt 12n\nhello", ".po 2n\n.tl |left|||"):
+        check("lw(12)", text, after=".tl |@|%|@|\n.po 5n\n")

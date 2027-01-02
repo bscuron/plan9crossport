@@ -140,3 +140,18 @@ with tempfile.TemporaryDirectory() as tmp:
     check(table("l", b"x\n.T&\nl r n.\nx\ty\tz"))
     check(table("lp-1v-1", b"x\n.T&\nl c l r.\nx\ty\tz\tend"))
     check(table("l4 c", b"a\tb\n.TC\nl1 r.\nx\ty"))
+
+    # tbl quotes cell contents into roff macros before eqn expands inline
+    # and display equations. Exercise both stages under each dispatch mode.
+    equations = (table("delim($$); l n", b'item\t$size "12pt" x$ 12.4') +
+                 table("lw(12) l", b'T{\n.EQ\nup "  012pt" x\n.EN\nT}\tend'))
+
+    def preprocess(tbl, eqn):
+        data = subprocess.run(tbl, input=equations, cwd=tmp, capture_output=True,
+                              check=True, timeout=10).stdout
+        return subprocess.run([*eqn, "-d$$"], input=data, cwd=tmp, capture_output=True,
+                              check=True, timeout=10).stdout
+
+    expected = preprocess([reference], [reference.with_name("eqn")])
+    assert preprocess([nine, "tbl"], [nine, "eqn"]) == expected
+    assert preprocess([nine.with_name("tbl")], [nine.with_name("eqn")]) == expected
