@@ -180,9 +180,14 @@ const Editor = struct {
         e.nundo = @min(e.nundo + 1, 1024);
     }
     fn remember(e: *Editor) !void {
-        try e.push(null);
-        try e.push(e.canvas);
-        e.canvas = null;
+        // Both clear and Readimage use save(canvas->r, 1). A drawn
+        // patch can differ from the source even for the same channel,
+        // e.g. writebyte discards the palette field of m8a8.
+        if (e.canvas) |*im| {
+            try e.save(im.r, true);
+            im.deinit();
+            e.canvas = null;
+        }
     }
     fn save(e: *Editor, r: d.Rectangle, mark: bool) !void {
         const im = e.canvas.?;
@@ -1193,4 +1198,32 @@ test "paint restore blends saved alpha over same-channel pixels" {
     try e.undo();
     try t.expectEqualSlices(u8, "\xff\x22\x48\x5a\xff\x30\x40\x50\xff\x46\x3c\x32", im.data);
     try t.expectEqual(0, e.nundo);
+}
+
+test "clearing or replacing a painted canvas restores a drawn undo patch" {
+    // paint.c strokedraw, save and restore with opaque source pixels.
+    // Black and white initial patch backgrounds gave identical results.
+    const t = std.testing;
+    const r = d.Rect(-3, 4, 1, 6);
+    for ([_]struct { Str, usize, Str }{
+        .{ "m8a8", 0, "\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00" },
+        .{ "a8m8", 1, "\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff" },
+        .{ "a8r8g8b8", 3, "\x15\x1a\x1f\xff\xb2\xa4\x70\xff\xb2\xa4\x70\xff\xb2\xa4\x70\xff\x65\x6a\x6f\xff\x79\x7e\x83\xff\x8d\x92\x97\xff\xa1\xa6\xab\xff" },
+        .{ "k8a8", 0, "\xff\x1a\xff\x96\xff\x96\xff\x96\xff\x42\xff\x4c\xff\x56\xff\x60" },
+    }) |case| {
+        for ([_]bool{ false, true }) |replace| {
+            var e = Editor{ .a = t.allocator };
+            defer e.deinit();
+            e.canvas = try Image.init(t.allocator, r, d.strtochan(case[0]));
+            const im = e.canvas.?;
+            for (im.data, 0..) |*b, i| b.* = if (i % (im.depth / 8) == case[1]) 255 else @intCast(21 + 5 * i);
+            try stroke(im, Pt(-2, 4), Pt(0, 4), 0, colors[3]);
+            if (replace) try e.replace(try Image.init(t.allocator, r, d.GREY8)) else try e.remember();
+            try e.undo();
+            try t.expectEqual(r, e.canvas.?.r);
+            try t.expectEqual(d.strtochan(case[0]), e.canvas.?.chan);
+            try t.expectEqualSlices(u8, case[2], e.canvas.?.data);
+            try t.expectEqual(0, e.nundo);
+        }
+    }
 }
