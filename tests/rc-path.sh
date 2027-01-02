@@ -114,8 +114,22 @@ cp "$bin/9" ./9
 ./9 rc -c 'echo hello' 1<both 2>out.err
 cmp ref.err out.err
 
-# Flag assignments preserve status. Shift parses the lib9 numeric prefix.
+# Compare simple builtins, Xerror1 recovery and exec in each pipe stage.
+printf '#!/bin/sh\nexit 3\n' >fail
+chmod +x fail
 for script in \
+    'exec; echo unreachable' \
+    'empty=(); $empty; echo unreachable' \
+    'exec ./missing; echo after $status' \
+    'flag z; exec ./missing; echo after $status' \
+    'exec ./missing && echo retained' \
+    'builtin exec ./missing' \
+    'exec ./fail; echo unreachable' \
+    'exec /bin/echo err >[1=2]; echo unreachable' \
+    'builtin exec /bin/echo err >[1=2]; echo unreachable' \
+    'exec /bin/echo hi | /bin/cat; echo after' \
+    '/bin/echo hi | exec /bin/cat; echo unreachable' \
+    './fail | exec /bin/cat; echo unreachable' \
     'flag z; echo $status; flag z +; flag zoo; echo $status; flag z -; flag z; echo $status' \
     'flag z; flag z +; echo $status; flag z && echo enabled' \
     'flag c; echo $status; flag c -; flag c || echo $status' \

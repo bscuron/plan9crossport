@@ -155,7 +155,7 @@ const Shell = struct {
     pipe_status: ?Str = null,
     flags: [256]bool = @splat(false),
     exiting: bool = false,
-    usage_error: bool = false,
+    command_error: bool = false,
     check_errors: bool = false,
     last_if: bool = false,
     capture: bool = false,
@@ -371,17 +371,17 @@ const Shell = struct {
         try sh.out.writeAll(word);
     }
 
-    fn usage(sh: *Shell, syntax: Str) void {
-        std.debug.print("rc: Usage: {s}\n", .{syntax});
+    fn commandError(sh: *Shell, message: Str) void {
+        std.debug.print("rc: {s}\n", .{message});
         sh.status = 1;
         sh.pipe_status = "error";
         // Xerror1 unwinds to the next interactive prompt.
         sh.exiting = true;
-        sh.usage_error = true;
+        sh.command_error = true;
     }
 
     fn whatis(sh: *Shell, names: Words) !void {
-        if (names.len == 0) return sh.usage("whatis name ...");
+        if (names.len == 0) return sh.commandError("Usage: whatis name ...");
         sh.status = 0;
         for (names) |name| {
             const values = try sh.get(name);
@@ -570,7 +570,7 @@ const Shell = struct {
             }
             return;
         }
-        if (try separator(words, &.{ "|", "<", ">", ">>" }) != words.len) return sh.pipeline(words, null);
+        if (try separator(words, &.{ "|", "<", ">", ">>" }) != words.len) return sh.pipeline(words, null, false);
         // rc checks simple commands before negation, leaving conditional
         // tests and the left sides of && and || free to fail.
         defer if (sh.check_errors and sh.status != 0) {
@@ -579,7 +579,7 @@ const Shell = struct {
         var args = try sh.expandAll(words);
         const previous = sh.pipe_status;
         sh.pipe_status = null;
-        if (args.len == 0) return;
+        if (args.len == 0) return sh.commandError("empty argument list");
         if (sh.functions.get(args[0])) |body| {
             const old = try sh.get("*");
             try sh.vars.put(sh.a, "*", args[1..]);
@@ -605,7 +605,7 @@ const Shell = struct {
                 sh.flags[args[1][0]] = eq(args[2], "+");
                 // execflag changes the flag without setting status.
                 sh.pipe_status = previous;
-            } else sh.usage("flag [letter] [+-]");
+            } else sh.commandError("Usage: flag [letter] [+-]");
         } else if (eq(args[0], "shift")) {
             if (args.len > 2) {
                 std.debug.print("Usage: shift [n]\n", .{});
@@ -640,10 +640,10 @@ const Shell = struct {
             try sh.eval(try tokens(sh.a, try std.mem.join(sh.a, " ", args[1..])));
         } else if (eq(args[0], ".") and args.len >= 2) {
             try sh.sourceFile(args[1], args[2..]);
-        } else if (eq(args[0], "exec") and args.len > 1) {
-            try sh.pipeline(words[1..], args[1..]);
-            sh.exiting = true;
-        } else try sh.pipeline(words, args);
+        } else if (eq(args[0], "exec")) {
+            sh.pipe_status = previous;
+            try sh.pipeline(words, args[1..], true);
+        } else try sh.pipeline(words, args, false);
     }
 
     fn sourceFile(sh: *Shell, name: Str, params: Words) anyerror!void {
@@ -680,8 +680,7 @@ const Shell = struct {
                 }
                 sh.status = 0;
                 if (params.len != 0) {
-                    try sh.pipeline(&.{"exec"}, params);
-                    sh.exiting = true;
+                    try sh.pipeline(&.{"exec"}, params, true);
                 }
                 return;
             }
@@ -860,7 +859,7 @@ const Shell = struct {
         try sh.vars.put(sh.a, "apid", try sh.one(try std.fmt.allocPrint(sh.a, "{d}", .{pid})));
     }
 
-    fn pipeline(sh: *Shell, words: Words, expanded: ?Words) anyerror!void {
+    fn pipeline(sh: *Shell, words: Words, expanded: ?Words, explicit_exec: bool) anyerror!void {
         try sh.out.flush();
         const child_env = try sh.environment();
         var relays: Io.Group = .init;
@@ -913,7 +912,15 @@ const Shell = struct {
                     i += len - 1;
                 }
             }
-            if (argv.items.len == 0) return error.Syntax;
+            var cmd_args = argv.items;
+            // Redirected commands and pipe stages bypass simple dispatch.
+            if (expanded == null and cmd_args.len > 1 and eq(cmd_args[0], "builtin"))
+                cmd_args = cmd_args[1..];
+            const stage_exec = expanded == null and cmd_args.len != 0 and eq(cmd_args[0], "exec");
+            if (stage_exec) cmd_args = cmd_args[1..];
+            if (cmd_args.len == 0) return sh.commandError("empty argument list");
+            // Only the last pipeline stage runs in this shell.
+            const replace = (explicit_exec or stage_exec) and !more;
             const previous = children.getLastOrNull();
             const pipe = if (previous) |p| p.stdout else null;
             try children.ensureUnusedCapacity(sh.a, 1);
@@ -945,19 +952,21 @@ const Shell = struct {
                 if (p.errno(p.system.fcntl(saved.handle, p.F.SETFD, @as(usize, p.FD_CLOEXEC))) != .SUCCESS) return error.CloseOnExec;
                 streams[2] = .{ .file = saved };
             }
-            var child = sh.spawn(argv.items, .{
+            var child = sh.spawn(cmd_args, .{
                 .cwd = .{ .path = sh.cwd },
-                .argv = argv.items,
+                .argv = cmd_args,
                 .environ_map = &child_env,
                 .stdin = streams[0],
                 .stdout = streams[1],
                 .stderr = streams[2],
             }) catch |err| {
                 const message = @import("metadata.zig").errorText(err);
-                std.debug.print("{s}: {s}\n", .{ argv.items[0], message });
-                sh.status = 1;
+                std.debug.print("{s}: {s}\n", .{ cmd_args[0], message });
+                // execexec returns on failure without setting status.
+                if (!replace) sh.status = 1;
                 return;
             };
+            if (replace) sh.exiting = true;
             errdefer child.kill(sh.io);
             if (windows) {
                 const handles = [2]*?Io.File{ &child.stdout, &child.stderr };
@@ -999,6 +1008,9 @@ const Shell = struct {
         try relays.await(sh.io);
         for (children.items, 0..) |*child, index| {
             const term = try child.wait(sh.io);
+            // An exec on the right replaces the shell. Reap earlier
+            // stages without folding their statuses into its exit code.
+            if (sh.exiting and index + 1 < children.items.len) continue;
             if (index + 1 == children.items.len) {
                 // The left subtree runs in a child shell. Only the rightmost
                 // command can trigger -e in this shell.
@@ -1060,8 +1072,8 @@ fn interactive(sh: *Shell) !void {
             std.debug.print("rc: {s}\n", .{@errorName(err)});
             sh.status = 1;
         };
-        if (sh.usage_error) {
-            sh.usage_error = false;
+        if (sh.command_error) {
+            sh.command_error = false;
             sh.exiting = false;
         }
         sh.reap();
