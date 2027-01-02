@@ -357,6 +357,8 @@ const Formatter = struct {
     hyphen_char: ?u21 = null,
     translations: std.StringHashMapUnmanaged(Str) = .empty,
     no_break: bool = false,
+    control_char: Str = ".",
+    no_break_char: Str = "'",
     interrupted: ?*Word = null,
     inner_gap: i64 = 0,
     manual_pages: bool = false,
@@ -466,6 +468,8 @@ const Formatter = struct {
         hy: u8,
         hyphen_char: ?u21,
         no_break: bool,
+        control_char: Str,
+        no_break_char: Str,
         inner_gap: i64,
         adjust: Adjust,
         spacing: i64,
@@ -714,7 +718,9 @@ const Formatter = struct {
     }
     fn controlWidth(f: *Formatter, input: Str) usize {
         if (f.html) |*html| return html.controlWidth(input);
-        return @intFromBool(input.len != 0 and (input[0] == '.' or input[0] == 39));
+        if (starts(input, f.no_break_char)) return f.no_break_char.len;
+        if (starts(input, f.control_char)) return f.control_char.len;
+        return 0;
     }
     pub fn expandLine(f: *Formatter, input: Str, depth: u8, copy: bool, html_text: bool) !Str {
         if (depth > 32) return error.StringRecursion;
@@ -1717,8 +1723,15 @@ const Formatter = struct {
         try f.output(glyphs.items, if (f.table_block) f.d.offset else 0, f.spacing);
     }
     fn request(f: *Formatter, line_input: Str, depth: u8) anyerror!void {
-        var line_text = line_input[f.controlWidth(line_input)..];
-        const label = if (f.html == null and starts(line_text, "ti") and line_text.len > 2 and std.ascii.isDigit(line_text[2])) blk: {
+        const control = f.controlWidth(line_input);
+        const request_text = trim(line_input[control..]);
+        var line_text = request_text;
+        const label = if (f.html == null and (starts(line_text, "cc") or starts(line_text, "c2"))) blk: {
+            // getrq consumes two bytes, so the replacement can follow
+            // the request name without an intervening space.
+            line_text = trim(line_text[2..]);
+            break :blk request_text[0..2];
+        } else if (f.html == null and starts(line_text, "ti") and line_text.len > 2 and std.ascii.isDigit(line_text[2])) blk: {
             line_text = line_text[2..];
             break :blk "ti";
         } else takeWord(&line_text);
@@ -1759,6 +1772,7 @@ const Formatter = struct {
             return f.file(path, depth + 1);
         }
         if (f.html == null and eq(cmd, "tl")) return f.title(line_text);
+        const operands = line_text;
         const arg = takeWord(&line_text);
         if (f.html) |*html| {
             if (eq(cmd, "ds")) _ = html.formatted.remove(arg);
@@ -1772,6 +1786,12 @@ const Formatter = struct {
                 }
                 return;
             }
+        }
+        if (f.html == null and (eq(cmd, "cc") or eq(cmd, "c2"))) {
+            const primary = eq(cmd, "cc");
+            const first: Str = if (utf.decode(arg)) |r| arg[0..r.width] else if (primary) "." else "'";
+            if (primary) f.control_char = first else f.no_break_char = first;
+            return;
         }
         if (f.html == null and eq(cmd, "pc")) {
             f.page_char = if (utf.decode(arg)) |r| arg[0..r.width] else "";
@@ -1820,7 +1840,7 @@ const Formatter = struct {
             return;
         }
         if (eq(cmd, "tr")) {
-            var pairs = std.mem.trimStart(u8, line_input[3..], " ");
+            var pairs = operands;
             while (utf.decode(pairs)) |from| {
                 const key = pairs[0..from.width];
                 pairs = pairs[from.width..];
@@ -1830,7 +1850,7 @@ const Formatter = struct {
             }
             return;
         }
-        if (eq(cmd, "hw")) return f.patterns.add(f.d.a, trim(line_input[3..]));
+        if (eq(cmd, "hw")) return f.patterns.add(f.d.a, operands);
         if (eq(cmd, "hy") or eq(cmd, "nh")) {
             f.hy = if (eq(cmd, "nh")) 0 else if (arg.len == 0) 1 else @intCast(std.math.clamp(f.value(arg, 'u'), 0, 255));
             return;
@@ -2038,7 +2058,9 @@ const Formatter = struct {
         } else return;
         if (eq(cmd, "bp") and (f.diversion != null or f.table_block)) return;
         const requested_page = if (eq(cmd, "bp")) f.pageNumber(arg, 'u') else null;
-        if (line_input[0] == '.') {
+        // n1.c sets nb when both controls are the same character.
+        const break_line = if (f.html != null) line_input[0] == '.' else !starts(line_input, f.no_break_char);
+        if (break_line) {
             try f.pageStart(.input);
             if (f.line.items.len == 0) try f.resumeWord(true);
             try f.appendWord();
@@ -2138,9 +2160,11 @@ const Formatter = struct {
                     } else try html.beginDefinition(f, label, cmd, rest);
                     continue;
                 }
-            } else if (starts(raw, ".de ") or starts(raw, ".am ") or starts(raw, ".ig")) {
-                rest = trim(raw[3..]);
-                const ignore = starts(raw, ".ig");
+            } else if (eq(cmd, "de") or eq(cmd, "am") or eq(cmd, "ig")) {
+                const ignore = eq(cmd, "ig");
+                if (!ignore and rest.len == 0) continue;
+                // copyb always looks for a literal dot at the start of
+                // the terminator, independent of the current .cc.
                 const key = if (ignore) "" else takeWord(&rest);
                 const stop = if (rest.len == 0 or starts(rest, "\\\"")) ".." else try std.mem.concat(f.d.a, u8, &.{ ".", takeWord(&rest) });
                 var body = Io.Writer.Allocating.init(f.d.a);
@@ -2159,14 +2183,12 @@ const Formatter = struct {
             if (control == 0 or (f.before_first_page and eq(cmd, "tl") and !f.macros.contains(cmd))) try f.pageStart(.input);
             // Expand only the test before selecting a conditional branch.
             // Register increments in a skipped body must have no effect.
-            if ((f.html != null or (raw.len > 1 and raw[1] != ' ' and raw[1] != '\t')) and
-                (eq(cmd, "if") or eq(cmd, "ie") or eq(cmd, "el")))
-            {
+            if (eq(cmd, "if") or eq(cmd, "ie") or eq(cmd, "el")) {
                 try f.request(raw, depth);
                 continue;
             }
             const html_text = f.html != null and raw.len > 0 and control == 0;
-            const copy = if (f.html != null) eq(cmd, "ds") or eq(cmd, "as") else starts(raw, ".ds ") or starts(raw, ".as ");
+            const copy = eq(cmd, "ds") or eq(cmd, "as");
             const expanded = try f.expandLine(raw, 0, copy, html_text);
             if (f.html != null and std.mem.findScalar(u8, expanded, '\n') != null) {
                 const inserted = if (lines.index == null) expanded else try std.mem.concat(f.d.a, u8, &.{ expanded, "\n" });

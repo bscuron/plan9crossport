@@ -1275,3 +1275,72 @@ outer \n(.o \n(.i \n(.l
 ROFF
 compare nroff
 compare troff
+# The two control characters belong to the environment. The second
+# requests a nonbreaking operation even if both characters coincide.
+cat >"$tmp/in" <<'ROFF'
+.pl 10v
+.cc !
+!c2 ?
+one
+?br
+two
+!br
+!ev 1
+.nf
+inner
+.ev
+!c2 !
+three
+!br
+four
+!c2
+!br
+!cc
+.nf
+!br
+'br
+last
+ROFF
+compare nroff
+compare troff
+# Macro terminators still start with a literal dot after .cc changes.
+# Character extraction and the request body both respect UTF-8 widths.
+cat >"$tmp/in" <<'ROFF'
+.pl 10v
+.ccé
+éde XX
+macro
+..
+éam XX
+again
+..
+éig
+ignored
+..
+éds ZZ hello
+éif 1 énf
+éXX
+.br
+\*(ZZ
+étr xy
+x
+écc
+ébr
+ROFF
+compare nroff
+compare troff
+# Spaces after the control character do not force early expansion of a
+# skipped branch, and a conditional may change the control itself.
+cat >"$tmp/in" <<'ROFF'
+.pl 6v
+.nr X 0 1
+.if 1 .cc !
+!   if 0 !nr Y \n+X
+!   nf
+value \nX
+!   cc
+.nf
+restored
+ROFF
+compare nroff
+compare troff
