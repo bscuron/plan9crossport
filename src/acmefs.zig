@@ -2326,16 +2326,20 @@ const Session = struct {
         rest.* = std.mem.trimStart(u8, data[line.len..], "\n");
         return line;
     }
-    // Equivalent to cvttorunes on a complete message. A malformed byte
-    // becomes Runeerror and embedded NULs do not reach the text buffer.
-    fn convertText(valid: *Io.Writer.Allocating, bytes: Str) !Str {
-        if (std.unicode.utf8ValidateSlice(bytes) and std.mem.findScalar(u8, bytes, 0) == null) return bytes;
+    const Converted = struct { text: Str, tail: Str = "" };
+
+    // cvttorunes replaces malformed bytes with Runeerror and drops NULs.
+    // fullrunewrite waits for fullrune even on a malformed leading byte.
+    fn convertText(valid: *Io.Writer.Allocating, bytes: Str, mode: enum { complete, stream }) !Converted {
+        if (std.unicode.utf8ValidateSlice(bytes) and std.mem.findScalar(u8, bytes, 0) == null) return .{ .text = bytes };
+        const utf = @import("utf.zig");
         var rest = bytes;
-        while (@import("utf.zig").decode(rest)) |r| {
-            if (r.value != 0) try @import("utf.zig").write(&valid.writer, r.value);
+        while (rest.len != 0 and (mode == .complete or utf.fullrune(rest))) {
+            const r = utf.decode(rest).?;
+            if (r.value != 0) try utf.write(&valid.writer, r.value);
             rest = rest[r.width..];
         }
-        return valid.written();
+        return .{ .text = valid.written(), .tail = rest };
     }
     fn control(s: *Session, f: *Fid, w: *Window, bytes: Str) !void {
         const h = s.h;
@@ -2347,7 +2351,7 @@ const Session = struct {
             var valid = Io.Writer.Allocating.init(h.a);
             defer valid.deinit();
             const line = if (std.mem.startsWith(u8, raw, "name ") or std.mem.startsWith(u8, raw, "font "))
-                try convertText(&valid, raw)
+                (try convertText(&valid, raw, .complete)).text
             else
                 raw;
             if (eq(line, "lock")) {
@@ -2589,17 +2593,10 @@ const Session = struct {
             @memcpy(s.buf[f.pending..][0..data.len], data);
             break :blk s.buf[0 .. f.pending + data.len];
         };
-        var end = bytes.len;
-        if (n.kind != .data and end != 0) {
-            var lead = end - 1;
-            while (lead > 0 and end - lead < 4 and bytes[lead] & 0xc0 == 0x80) lead -= 1;
-            const size = std.unicode.utf8ByteSequenceLength(bytes[lead]) catch 1;
-            if (end - lead < size) end = lead;
-        }
-        const complete = bytes[0..end];
         var valid = Io.Writer.Allocating.init(h.a);
         defer valid.deinit();
-        const text = try convertText(&valid, complete);
+        const converted = try convertText(&valid, bytes, if (n.kind == .data) .complete else .stream);
+        const text = converted.text;
         if (n.kind == .editout and n.id == 0) {
             try h.collect(text);
         } else if (n.kind == .cons or n.kind == .errors) {
@@ -2616,8 +2613,8 @@ const Session = struct {
                 try w.write(h, n.kind, text);
             }
         }
-        f.pending = bytes.len - end;
-        @memcpy(f.partial[0..f.pending], bytes[end..]);
+        f.pending = converted.tail.len;
+        @memcpy(f.partial[0..f.pending], converted.tail);
     }
     fn dispatch(s: *Session, t: *const Msg, _: Io) !Msg {
         const h = s.h;
@@ -11388,6 +11385,29 @@ test "Acme tag lookups use tag coordinates and can be returned by a 9P client" {
         try t.expectEqualStrings(expected, w.doc.body.items[w.dot.start..w.dot.end]);
         try t.expectEqual(0, w.events.items.len);
     }
+}
+
+test "Acme streams wait for fullrune before replacing malformed trailing bytes" {
+    const t = std.testing;
+    var h = Host{ .io = t.io, .a = t.allocator, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("");
+    var s = Session{ .h = &h };
+    defer s.reset();
+    var body = Fid{ .node = .{ .kind = .body, .id = w.id } };
+    var tag = Fid{ .node = .{ .kind = .tag, .id = w.id } };
+    try s.writeText(&body, "λ\xe2X");
+    try s.writeText(&tag, "A\x80");
+    try t.expectEqualStrings("λ", w.doc.body.items);
+    try t.expectEqualStrings(View.file_text ++ "A", w.tag.items);
+    try s.writeText(&body, "Y\xff12");
+    try t.expectEqualStrings("λ�XY", w.doc.body.items);
+    try t.expectEqual(3, body.pending);
+    try s.writeText(&tag, "B");
+    try t.expectEqualStrings(View.file_text ++ "A�B", w.tag.items);
+    try s.writeText(&body, "3");
+    try t.expectEqualStrings("λ�XY�123", w.doc.body.items);
+    try t.expectEqual(0, body.pending);
 }
 
 test "Acme streams UTF-8 across frames without exposing partial runes in events" {

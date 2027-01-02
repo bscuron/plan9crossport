@@ -84,7 +84,25 @@ with fixture["private_display"](root) as (_, env, cwd):
             tag = read(6).decode()
             assert tag.startswith("x�� Del "), tag
             assert int(read(5).split()[1]) == len(tag)
-            print("Acme data writes, empty marks and ctl names match")
+            # fullrunewrite checks the nominal rune length even when
+            # enough bytes have arrived to identify a malformed encoding.
+            for fid, name in [(2, b"body"), (6, b"tag")]:
+                before = read(fid)
+                suffix = ""
+                for payload, added in [(b"\xf0\x9f", ""), (b"\x9a\x80", "🚀"),
+                                       (b"\x80", ""), (b"B", "�B"),
+                                       (b"\xe2X", ""), (b"Y", "�XY"),
+                                       (b"\xff12", ""), (b"3", "�123"),
+                                       (b"\xf0\x9f\x9a", "")]:
+                    write(fid, payload)
+                    suffix += added
+                    assert read(fid) == before + suffix.encode(), (name, payload, read(fid))
+                request(120, pack("<I", fid))
+                request(110, pack("<IIH", 1, fid, 2) + string(b"1") + string(name))
+                request(112, pack("<IB", fid, 2))
+                write(fid, b"!")
+                assert read(fid) == before + suffix.encode() + b"!"
+            print("Acme data replacements, ctl names and streaming body and tag writes match")
     finally:
         editor.terminate()
         editor.wait(timeout=5)
