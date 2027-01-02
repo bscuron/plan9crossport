@@ -6,6 +6,7 @@ const Env = std.process.Environ.Map;
 const Words = std.ArrayList(Str);
 const Alloc = std.mem.Allocator;
 const Dir = Io.Dir;
+const Member = @import("mkarchive.zig").Member;
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
@@ -104,13 +105,16 @@ const Mk = struct {
     assumed: std.StringHashMapUnmanaged(i64) = .empty,
     done: std.StringHashMapUnmanaged(State) = .empty,
     visiting: std.StringHashMapUnmanaged(void) = .empty,
+    warned: std.StringHashMapUnmanaged(void) = .empty,
     executions: usize = 0,
     // Skip a meta-rule when none of its prerequisites can be made.
     // Probe without running recipes. As in applyrules, a meta-rule may
     // only appear once along a path through the dependency graph.
     fn possible(m: *Mk, name: Str, depth: usize) anyerror!bool {
         if (m.assumed.contains(name) or m.done.contains(name) or m.visiting.contains(name)) return true;
-        if (Dir.cwd().statFile(m.io, name, .{})) |_| return true else |_| {}
+        if (Member.parse(name) != null) {
+            if (try m.mtime(name) != 0) return true;
+        } else if (Dir.cwd().statFile(m.io, name, .{})) |_| return true else |_| {}
         if (depth > 256) return error.DependencyCycle;
         for (m.rules.items) |*rule| {
             if (try rule.matchTarget(name, false) != null) return true;
@@ -131,7 +135,21 @@ const Mk = struct {
         return false;
     }
 
-    fn mtime(m: *Mk, name: Str) i64 {
+    fn mtime(m: *Mk, name: Str) !i64 {
+        if (Member.parse(name)) |member| {
+            return member.scan(m.io, false) catch |err| switch (err) {
+                error.FileNotFound => {
+                    if (!std.mem.endsWith(u8, member.path, ".a") and !(try m.warned.getOrPut(m.a, member.path)).found_existing)
+                        try m.out.print("{s} doesn't exist: assuming it will be an archive\n", .{member.path});
+                    return 0;
+                },
+                error.InvalidArchive => {
+                    std.debug.print("mk: '{s}' is not an archive\n", .{name});
+                    return err;
+                },
+                else => return err,
+            };
+        }
         const st = Dir.cwd().statFile(m.io, name, .{}) catch return 0;
         return st.mtime.toSeconds();
     }
@@ -140,7 +158,10 @@ const Mk = struct {
         try m.out.print("touch({s})\n", .{name});
         if (m.dry) return;
         // Never turn an archive member reference into a literal file.
-        if (find(name, '(') != null) return error.UnsupportedArchive;
+        if (Member.parse(name)) |member| {
+            _ = try member.scan(m.io, true);
+            return;
+        }
         @import("filesystem.zig").touchNow(m.io, name) catch |err| {
             std.debug.print("{s}: {s}\n", .{ name, @import("metadata.zig").errorText(err) });
             return error.TouchFailed;
@@ -152,7 +173,7 @@ const Mk = struct {
         if (m.visiting.contains(name) or m.visiting.count() > 256) return error.DependencyCycle;
         try m.visiting.put(m.a, name, {});
         defer _ = m.visiting.remove(name);
-        var state = State{ .time = m.assumed.get(name) orelse m.mtime(name) };
+        var state = State{ .time = m.assumed.get(name) orelse try m.mtime(name) };
         var chosen: ?*Rule = null;
         var selected = Match{};
         var deps: Words = .empty;
@@ -195,17 +216,19 @@ const Mk = struct {
         // parent stale. Deferred results depend on the parent, so don't
         // publish them in the completed-target cache.
         var latest: i64 = 0;
+        var missing_member = false;
         for (deps.items) |dep| {
             const child = try m.make(dep, state.time);
+            if (child.time == 0 and Member.parse(dep) != null) missing_member = true;
             latest = @max(latest, child.time);
         }
-        if (found and (m.force or state.time <= latest)) {
-            if (!m.force and !m.intermediates and state.time == 0 and deps.items.len != 0 and parent_time > latest)
+        if (found and (m.force or missing_member or state.time <= latest)) {
+            if (!missing_member and Member.parse(name) == null and !m.force and !m.intermediates and state.time == 0 and deps.items.len != 0 and parent_time > latest)
                 return .{ .time = 0 };
             for (deps.items) |dep| {
                 const child = m.done.get(dep) orelse try m.make(dep, 0);
                 latest = @max(latest, child.time);
-                if (child.time >= state.time) try newer.append(m.a, dep);
+                if (child.time >= state.time or (child.time == 0 and Member.parse(dep) != null)) try newer.append(m.a, dep);
             }
             if (chosen == null and !virtual and !no_recipe) {
                 std.debug.print("mk: no recipe to make '{s}'\n", .{name});
@@ -221,7 +244,13 @@ const Mk = struct {
                 try m.env.put("newprereq", try std.mem.join(m.a, " ", newer.items));
                 try m.env.put("alltarget", if (rule.patterns != null) name else try subst(m.a, try std.mem.join(m.a, " ", rule.targets), selected.stem));
                 try m.env.put("nproc", "0");
-                try m.env.put("newmember", "");
+                var members: Words = .empty;
+                for (newer.items) |dep| {
+                    if (Member.parse(dep)) |member| {
+                        if (find(dep[member.path.len + 1 ..], ')') != null) try members.append(m.a, member.name);
+                    }
+                }
+                try m.env.put("newmember", try std.mem.join(m.a, " ", members.items));
                 const script = try std.mem.join(m.a, "\n", rule.recipe.items);
                 if (m.dry or !rule.has('Q')) {
                     try m.out.print("{s}\n", .{try m.expand(script, null)});
@@ -242,8 +271,8 @@ const Mk = struct {
             if ((m.dry or m.touch) and chosen != null) {
                 state.time = Io.Timestamp.now(m.io, .real).toSeconds();
             } else {
-                state.time = if (virtual) 0 else m.mtime(name);
-                if (state.time == 0) state.time = @max(1, latest);
+                state.time = if (virtual) 0 else try m.mtime(name);
+                if (state.time == 0 and (chosen != null or Member.parse(name) == null)) state.time = @max(1, latest);
             }
         }
         try m.done.put(m.a, name, state);
@@ -461,7 +490,7 @@ pub fn run(io: Io, gpa: Alloc, env: *const Env, argv: []const [:0]const u8, out:
     for (targets) |target| {
         const before = m.executions;
         _ = m.make(target, 0) catch |err| {
-            if (err != error.MissingTarget and err != error.NoRecipe and err != error.TouchFailed) std.debug.print("mk: {s}: {s}\n", .{ target, @errorName(err) });
+            if (err != error.InvalidArchive and err != error.MissingTarget and err != error.NoRecipe and err != error.TouchFailed) std.debug.print("mk: {s}: {s}\n", .{ target, @errorName(err) });
             return 1;
         };
         if (before == m.executions) try out.print("mk: '{s}' is up to date\n", .{target});
