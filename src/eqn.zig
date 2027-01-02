@@ -409,6 +409,9 @@ fn renderText(p: *Parser, b: *Box, token: Str, font: Str, w: *Io.Writer) !void {
 fn decimal(arg: Str) i32 {
     return @bitCast(@as(u32, @truncate(@import("strtol.zig").signedDecimal(arg).value)));
 }
+fn sizePrefix(arg: Str) bool {
+    return arg.len != 0 and (has("+-", arg[0]) or std.ascii.isDigit(arg[0]));
+}
 fn pointSize(arg: Str, current: i32) !i32 {
     if (arg.len == 0) return error.BadSize;
     const value: i64 = switch (arg[0]) {
@@ -656,14 +659,17 @@ const Parser = struct {
         const arg = try p.operand();
         const old = p.ps;
         defer p.ps = old;
-        const value = try pointSize(arg, old);
+        const valid = sizePrefix(arg);
+        const value = if (valid) try pointSize(arg, old) else old;
         const w = p.ctx.out;
         p.size_depth += 1;
         defer p.size_depth -= 1;
         const reg = 99 - p.size_depth;
         const absolute = p.absolute;
         defer p.absolute = absolute;
-        if (!has("+-", arg[0])) {
+        if (!valid) {
+            p.absolute = false;
+        } else if (!has("+-", arg[0])) {
             if (absolute) try w.print(".nr {d} {d}\n", .{ reg, old }) else try w.print(".nr {d} \\n(.s\n", .{reg});
             p.absolute = true;
         }
@@ -869,8 +875,9 @@ const Parser = struct {
                     p.ctx.global_font = try fontCode(p.ctx.a, face);
                 },
                 .size => |arg| {
-                    const size = try pointSize(arg, p.ctx.base_points);
-                    if (!has("+-", arg[0])) {
+                    const size = if (sizePrefix(arg)) try pointSize(arg, p.ctx.base_points) else p.ctx.base_points;
+                    p.ctx.result = null;
+                    if (arg.len != 0 and std.ascii.isDigit(arg[0])) {
                         p.ctx.absolute = true;
                         if (p.size_depth == 0) p.absolute = true;
                         try p.ctx.out.writeAll(".nr 99 \\n(.s\n");
@@ -1119,6 +1126,7 @@ const Context = struct {
     suppress: bool = false,
     debug: bool = false,
     font_arg: bool = false,
+    size_arg: bool = false,
     failure: ?struct { cursor: Cursor, message: Str } = null,
     // yyparse clears eqnreg for an empty equation, but its error
     // production leaves the previous equation register and height.
@@ -1281,7 +1289,25 @@ const Context = struct {
         };
         try tokens.append(ctx.a, .{ .request = try std.fmt.allocPrint(ctx.a, ".lf 1 {s}\n", .{name}) });
         var fragment: Str = "";
-        try ctx.lex(contents, depth + 1, tokens, .{ .file = name, .nested = parent.nested + 1, .fragment = &fragment, .pushed = parent.pushed, .count = parent.count });
+        var included = Source{ .file = name, .nested = parent.nested + 1, .fragment = &fragment, .pushed = parent.pushed, .count = parent.count };
+        var remaining: Str = contents;
+        while (true) {
+            ctx.lex(remaining, depth + 1, tokens, included) catch |err| {
+                if (err != error.SizeWarning) return err;
+                // yylex ignores .EN in an included file. Consume the
+                // diagnostic line there and keep parsing its next line.
+                const warning = ctx.recovery.?;
+                const cursor = Cursor{ .history = ctx.history, .source = warning.source };
+                cursor.report(ctx.program, warning.message);
+                ctx.recovery = null;
+                try ctx.lexTrace(tokens, ".\tlex token = |.EN|", .{});
+                const offset = ctx.recoverLine(remaining, warning.source, &included.line);
+                if (offset == 0) break;
+                remaining = remaining[offset..];
+                continue;
+            };
+            break;
+        }
         try tokens.append(ctx.a, .{ .request = try std.fmt.allocPrint(ctx.a, ".lf {d} {s}\n", .{ parent.line, parent.file }) });
         return fragment;
     }
@@ -1317,6 +1343,25 @@ const Context = struct {
         if (eq(word, "gsize") or eq(word, "gfont") or eq(word, "space") or eq(word, "delim") or eq(word, "include"))
             return rest.len - args.len + (fieldEnd(args, white, wordLimit(word)) orelse return null);
         return 0;
+    }
+
+    // A size warning calls eprint while the argument is current. It
+    // consumes the physical line and pushes a safety .EN, so later
+    // directives on that line must never reach the lexer.
+    fn sizeWarning(ctx: *Context, source: Source, pending: *Str, start: Str, rest: Str, arg: Str, global: bool, quoted: bool) !void {
+        ctx.size_arg = false;
+        var at = source;
+        at.advance(start[0 .. start.len - rest.len]);
+        ctx.history.consume(pending, rest);
+        if (quoted) {
+            if (at.physical == null) at.physical = rest;
+        } else {
+            const cursor = try Cursor.capture(ctx.history, at, rest);
+            ctx.history = cursor.history;
+            at = cursor.source;
+        }
+        ctx.recovery = .{ .source = at, .message = try std.fmt.allocPrint(ctx.a, "illegal {s}size {s} ignored", .{ if (global) "g" else "", arg }) };
+        return error.SizeWarning;
     }
 
     fn lex(ctx: *Context, input: Str, depth: u8, tokens: *std.ArrayList(Token), origin: Source) anyerror!void {
@@ -1380,6 +1425,7 @@ const Context = struct {
                 continue;
             }
             if (has("{}~^", first)) {
+                ctx.size_arg = false;
                 try tokens.append(ctx.a, .{ .word = .{ .text = s[0..1] } });
                 s = s[1..];
                 continue;
@@ -1413,6 +1459,9 @@ const Context = struct {
                     return ctx.tokenEof(source, &pending, start, quoted[1..], 1000, true);
                 try tokens.append(ctx.a, .{ .word = .{ .text = quoted } });
                 s = s[@min(i + 1, raw.len) - prefix.len ..];
+                if (ctx.size_arg and !sizePrefix(quoted[1..]) and i < raw.len and raw[i] == '"')
+                    return ctx.sizeWarning(source, &pending, start, s, quoted[1..], false, true);
+                ctx.size_arg = false;
                 if (source.closing != null and raw[i] == '\n') {
                     ctx.history.consume(&pending, s);
                     var at = source;
@@ -1478,8 +1527,13 @@ const Context = struct {
             } else if (eq(token, ".EQ") or (source.nested != 0 and eq(token, ".EN"))) {
                 continue;
             } else if (eq(token, "gsize") or eq(token, "gfont") or eq(token, "space")) {
-                s = std.mem.trimStart(u8, s, " \t\n");
-                const n = std.mem.findAny(u8, s, " \t\n") orelse s.len;
+                const global_size = eq(token, "gsize");
+                s = std.mem.trimStart(u8, s, if (global_size) " \n" else " \t\n");
+                const n = std.mem.findAny(u8, s, if (global_size) "{}~^\t \n\"" else " \t\n") orelse s.len;
+                if (n == 0 and global_size and s.len != 0) {
+                    try tokens.append(ctx.a, .{ .size = "" });
+                    return ctx.sizeWarning(source, &pending, start, s, "", true, false);
+                }
                 if (n == 0) {
                     if (source.closing == null) return error.BadDefinition;
                     ctx.history.consume(&pending, s);
@@ -1504,6 +1558,7 @@ const Context = struct {
                     try tokens.append(ctx.a, .{ .font = arg });
                 } else {
                     try tokens.append(ctx.a, .{ .size = arg });
+                    if (!sizePrefix(arg)) return ctx.sizeWarning(source, &pending, start, s, arg, true, false);
                 }
             } else if (eq(token, "delim")) {
                 s = std.mem.trimStart(u8, s, " \t");
@@ -1585,6 +1640,8 @@ const Context = struct {
                 }
                 ctx.font_arg = eq(token, "font");
                 try tokens.append(ctx.a, .{ .word = .{ .text = token, .cursor = cursor } });
+                if (ctx.size_arg and !sizePrefix(token)) return ctx.sizeWarning(source, &pending, start, s, token, false, false);
+                ctx.size_arg = eq(token, "size");
             }
         }
         ctx.history.add(pending);
@@ -1603,11 +1660,13 @@ const Context = struct {
             }
         }
         ctx.font_arg = false;
+        ctx.size_arg = false;
         ctx.failure = null;
         ctx.recovery = null;
         ctx.expansion_left = 1024 * 1024;
         ctx.lex(input, 0, &tokens, ctx.source) catch |err| switch (err) {
             error.EquationFailed => try tokens.append(ctx.a, .failed),
+            error.SizeWarning => try ctx.lexTrace(&tokens, ".\tlex token = |.EN|", .{}),
             else => return err,
         };
         var parser = Parser{ .ps = ctx.base_points, .absolute = ctx.absolute, .ctx = ctx, .tokens = tokens.items };
@@ -1617,7 +1676,11 @@ const Context = struct {
             return null;
         }
         @memset(parser.used[0 .. id + 1], true);
-        const b = try parser.sequence(id, 0, "");
+        const b = parser.sequence(id, 0, "") catch |err| {
+            if (ctx.recovery == null or (err != error.MissingOperand and err != error.ExpectedExpression)) return err;
+            if (id == 11) try ctx.display();
+            return null;
+        };
         if (parser.tokens.len > 0) return error.UnbalancedBraces;
         try ctx.trace("answer <- S{d}, h={f},b={f}", .{ b.id, debugNumber(b.height), debugNumber(b.base) });
         const up = b.height - b.base - 1.2;
@@ -1748,6 +1811,15 @@ const Context = struct {
                     rest = lines.next().?;
                     ctx.source.tail = input[stop .. stop + 1 + rest.len];
                     if (try ctx.emit(expression, str + 1)) |box| try w.print(".as {d} \\*({d}\n.lf {d}\n", .{ str, box, n });
+                    if (ctx.recovery) |warning| {
+                        const cursor = Cursor{ .history = ctx.history, .source = warning.source };
+                        cursor.report(ctx.program, warning.message);
+                        ctx.history.pos = 0;
+                        ctx.history.add("\n.EN\n");
+                        n = warning.source.line;
+                        rest = "";
+                        break;
+                    }
                     ctx.history.add(input[stop .. stop + 1]);
                     if (ctx.delim.len != 2) break;
                 }
