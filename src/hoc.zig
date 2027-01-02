@@ -434,7 +434,7 @@ const Machine = struct {
     context: Str = "",
     source: *Source,
 
-    fn variable(m: *Machine, key: Str) ?*f64 {
+    fn local(m: *Machine, key: Str) ?*f64 {
         var scope = m.scope;
         while (scope) |frame| {
             var i = frame.names.len;
@@ -444,13 +444,23 @@ const Machine = struct {
             }
             scope = frame.parent;
         }
-        return m.vars.getPtr(key);
+        return null;
+    }
+    // A compiled body can outlive a variable's redefinition as a function
+    // or procedure. A formal bound by any active caller still shadows it.
+    fn variable(m: *Machine, name: Str, comptime access: enum { load, assign }) !?*f64 {
+        if (m.local(name)) |ptr| return ptr;
+        if (m.functions.contains(name)) {
+            m.context = name;
+            return if (access == .load) error.NotVariable else error.AssignNonVariable;
+        }
+        return m.vars.getPtr(name);
     }
     fn set(m: *Machine, name: Str, value: f64) !void {
-        if (m.variable(name)) |ptr| ptr.* = value else try m.vars.put(m.storage, try m.storage.dupe(u8, name), value);
+        if (m.local(name) orelse m.vars.getPtr(name)) |ptr| ptr.* = value else try m.vars.put(m.storage, try m.storage.dupe(u8, name), value);
     }
     fn get(m: *Machine, name: Str) !f64 {
-        if (m.variable(name)) |ptr| return ptr.*;
+        if (try m.variable(name, .load)) |ptr| return ptr.*;
         m.context = name;
         return error.Undefined;
     }
@@ -529,15 +539,16 @@ const Machine = struct {
                     child = c[1];
                 } else {
                     const key = c[0].name;
+                    const target = try m.variable(key, .assign);
                     if (n.name.len == 2) {
-                        const old = if (m.variable(key)) |ptr| ptr.* else 0;
+                        const old = if (target) |ptr| ptr.* else 0;
                         value.* = switch (n.name[0]) {
                             '%' => try binary("%", @trunc(old), @trunc(value.*)),
                             '/' => old / value.*,
                             else => try binary(n.name[0..1], old, value.*),
                         };
                     }
-                    try m.set(key, value.*);
+                    if (target) |ptr| ptr.* = value.* else try m.set(key, value.*);
                 },
                 .print, .block => {
                     if (step > 0 and n.kind == .print and c[step - 1].kind != .string) try m.print(value.*, ' ');
@@ -670,6 +681,8 @@ const Machine = struct {
     fn report(m: *Machine, err: anyerror) void {
         std.debug.print("{s}: ", .{m.source.program});
         switch (err) {
+            error.NotVariable => std.debug.print("attempt to evaluate non-variable {s}", .{m.context}),
+            error.AssignNonVariable => std.debug.print("assignment to non-variable {s}", .{m.context}),
             error.Undefined => std.debug.print("undefined variable {s}", .{m.context}),
             error.DivZero => std.debug.print("division by zero", .{}),
             error.ProgramTooBig => std.debug.print("program too big", .{}),
@@ -924,6 +937,27 @@ test "hoc compound assignments and repeated formal bindings" {
     defer out.deinit();
     try interpret(std.testing.io, gpa, "hoc", &.{}, &in, &out.writer);
     try std.testing.expectEqualStrings("3\n+Inf\n2\n1\n", out.written());
+}
+
+test "hoc checks redefined variables after restoring caller bindings" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var input = Io.Reader.fixed("");
+    var source = Source{ .io = t.io, .program = "hoc", .gpa = t.allocator, .args = &.{}, .stdin = &input };
+    var out = Io.Writer.Allocating.init(a);
+    var m = Machine{ .storage = a, .gpa = t.allocator, .source = &source, .out = &out.writer };
+    try m.execute(a, "x=7");
+    try m.execute(a, "func use() return x++");
+    try m.execute(a, "func setx() return x+=4");
+    try m.execute(a, "func caller(x) return setx()+use()");
+    try m.execute(a, "func x() return 2");
+    try m.execute(a, "caller(4)");
+    try t.expectError(error.NotVariable, m.execute(a, "use()"));
+    try t.expectError(error.AssignNonVariable, m.execute(a, "setx()"));
+    try m.execute(a, "x()");
+    try t.expectEqualStrings("16\n2\n", out.written());
 }
 
 test "hoc counts function frames independently of pending operands" {

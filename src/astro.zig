@@ -92,15 +92,17 @@ pub fn runWithInput(io: Io, alloc: std.mem.Allocator, env: *const std.process.En
             switch (flag) {
                 'd', 'j', 'k', 'l', 'm', 'o', 'p', 's', 't', 'a' => {},
                 'C', 'c', 'e' => {
-                    var value: Str = opts[i + 1 ..];
-                    if (value.len == 0 and args.len != 0) {
-                        value = args[0];
+                    const value: ?Str = if (i + 1 < opts.len) opts[i + 1 ..] else if (args.len != 0) blk: {
+                        const arg = args[0];
                         args = args[1..];
-                    }
-                    if (flag == 'c') periods = periodCount(value);
-                    if (flag == 'C' and value.len != 0) period = numeric(value);
+                        break :blk arg;
+                    } else null;
+                    if (flag == 'c') periods = periodCount(value orelse "");
+                    // ARGF distinguishes a missing interval from an empty
+                    // argument, which atof converts to zero.
+                    if (flag == 'C' and value != null) period = numeric(value.?);
                     if (flag == 'e') {
-                        first = object(value);
+                        first = object(value orelse "");
                         if (args.len > 0) {
                             second = object(args[0]);
                             args = args[1..];
@@ -137,7 +139,11 @@ pub fn runWithInput(io: Io, alloc: std.mem.Allocator, env: *const std.process.En
         std.debug.print("year mo da hr min\n", .{});
         day = clock.day(read(5, input));
     }
-    if (flags['j']) try out.print("jday = {d:.4}\n", .{day});
+    if (flags['j']) {
+        try out.print("jday = {d:.4}\n", .{day});
+        // The next prompt may wait for a response from the user.
+        try out.flush();
+    }
     var m = model.Model{ .occult = flags['o'], .deltat = @min(day * 0.001704, 32.184), .comet_epoch = clock.day(.{ 2002, 3, 18.9784, 0, 0 }) };
     if (flags['t']) {
         std.debug.print("ΔT (sec) ({d:.3})\n", .{m.deltat});
@@ -160,15 +166,11 @@ pub fn runWithInput(io: Io, alloc: std.mem.Allocator, env: *const std.process.En
     m.awlong = location[1] * model.radian;
     m.elev = location[2] * 3.28084;
     m.init();
-    const stars: ?Str = if (flags['o'] and root != null) blk: {
-        const file = try std.fs.path.join(alloc, &.{ root.?, "sky", "estartab" });
-        defer alloc.free(file);
-        break :blk Io.Dir.cwd().readFileAlloc(io, file, alloc, .unlimited) catch {
-            std.debug.print("{s}?\n", .{file});
-            break :blk "";
-        };
-    } else null;
-    defer if (stars) |s| alloc.free(s);
+    const catalog = if (flags['o'] and !flags['p'] and !flags['e'] and root != null)
+        try std.fs.path.join(alloc, &.{ root.?, "sky", "estartab" })
+    else
+        null;
+    defer if (catalog) |path| alloc.free(path);
     for (0..periods) |_| {
         if (@abs(day) > 4e6) return 1;
         try clock.date(out, day);
@@ -190,6 +192,13 @@ pub fn runWithInput(io: Io, alloc: std.mem.Allocator, env: *const std.process.En
         } else {
             try out.writeByte('\n');
             var events = Events{ .day = day, .m = &m };
+            // stars() opens the catalogue once per event search, never
+            // when displaying positions or angular distances.
+            const stars: ?Str = if (catalog) |path| Io.Dir.cwd().readFileAlloc(io, path, alloc, .unlimited) catch blk: {
+                std.debug.print("{s}?\n", .{path});
+                break :blk "";
+            } else null;
+            defer if (stars) |data| alloc.free(data);
             try events.search(&clock, out, stars orelse @embedFile("sky/estartab"));
         }
         day += period;

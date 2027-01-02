@@ -172,6 +172,10 @@ fn color(text: Str) u32 {
     }
     return 0xff;
 }
+fn diagnostic(comptime fmt: Str, args: anytype) error{PlotInput} {
+    std.debug.print(fmt ++ "\n", args);
+    return error.PlotInput;
+}
 const Input = struct {
     data: Str,
     line: usize = 1,
@@ -208,15 +212,34 @@ const Input = struct {
         if ((quote == '\'' or quote == '"') and s.len != 0 and s[s.len - 1] == quote) s = s[0 .. s.len - 1];
         return s;
     }
+    // nextc counts the delimiter before putting it back in peekc.
+    fn lookaheadLine(in: *Input) usize {
+        return in.line + @as(usize, @intFromBool(in.peek() == '\n'));
+    }
     fn number(in: *Input) !f64 {
-        in.skip(" ,\t\r\n()[]{}:");
+        while (true) {
+            in.skip(" \t\r\n");
+            if (!separator(in.peek())) break;
+            _ = in.take();
+        }
         if (in.more and in.data.len == 0) return error.MoreInput;
+        return in.scalar() catch diagnostic("line {d}: number expected", .{in.lookaheadLine()});
+    }
+    fn separator(ch: u8) bool {
+        return std.ascii.isPunctuation(ch) and ch != '.' and ch != '+' and ch != '-';
+    }
+    fn scalar(in: *Input) !f64 {
         const start = in.data;
         if (in.peek() == '+' or in.peek() == '-') _ = in.take();
+        const digits = in.data;
         in.skip("0123456789.");
+        const mantissa = digits[0 .. digits.len - in.data.len];
+        const dots = std.mem.countScalar(u8, mantissa, '.');
+        if (dots > 1 or dots == mantissa.len) return error.BadNumber;
         if (in.peek() == 'E' or in.peek() == 'e') {
             _ = in.take();
             if (in.peek() == '+' or in.peek() == '-') _ = in.take();
+            if (!std.ascii.isDigit(in.peek())) return error.BadNumber;
             in.skip("0123456789");
         }
         const n = std.fmt.parseFloat(f64, start[0 .. start.len - in.data.len]) catch return error.BadNumber;
@@ -245,37 +268,48 @@ fn polygons(c: *Canvas, op: Command, in: *Input) !void {
     var groups: usize = 0;
     var start: usize = 0;
     in.skip(" \t");
+    const braced = in.peek() == '{';
     var braces: usize = 0;
+    var x: ?f64 = null;
     while (true) {
-        in.skip(" \t\r,()");
+        in.skip(" \t\r");
         const ch = in.peek();
         if (ch == 0 and braces > 0 and in.more) return error.MoreInput;
-        if (ch == '{') {
+        if (braced and ch == '{') {
             _ = in.take();
             braces += 1;
             continue;
         }
-        if (ch == '\n' and braces > 0) {
+        if (ch == '\n' and braced) {
             _ = in.take();
             continue;
         }
-        if (ch == '}' or ch == '\n' or ch == 0 or std.ascii.isAlphabetic(ch)) {
+        const closes = if (braced) ch == '}' else ch == '\n';
+        if (closes or ch == 0 or std.ascii.isAlphabetic(ch)) {
+            if (closes) _ = in.take();
+            if (x != null) return diagnostic("line {d}: phase error", .{in.line});
             if (n > start) {
-                if (groups == ends.len) return error.TooManyPolygons;
+                if (groups == ends.len) return diagnostic("line {d}: out of polygons", .{in.line});
                 ends[groups] = n;
                 groups += 1;
                 start = n;
             }
-            if (ch == 0 or std.ascii.isAlphabetic(ch)) break;
-            _ = in.take();
-            if (braces == 0) break;
+            if (!closes or !braced) break;
             braces -= 1;
             if (braces == 0) break;
             continue;
         }
-        if (n == points.len) return error.TooManyPoints;
-        points[n] = .{ .x = try in.number(), .y = try in.number() };
-        n += 1;
+        if (Input.separator(ch)) {
+            _ = in.take();
+            continue;
+        }
+        const value = in.scalar() catch return diagnostic("line {d}: expected number", .{in.lookaheadLine()});
+        if (n == points.len) return diagnostic("line {d}: out of space", .{in.lookaheadLine()});
+        if (x) |first| {
+            points[n] = .{ .x = first, .y = value };
+            n += 1;
+            x = null;
+        } else x = value;
     }
     // Wait for every control group before drawing. An incomplete input
     // record may be retried when the next line arrives.
@@ -335,13 +369,20 @@ const Interpreter = struct {
             else => unreachable,
         }
     }
-    fn file(self: *Interpreter, path: Str, scale: f64, depth: usize) anyerror!void {
+    fn file(self: *Interpreter, path: Str, scale: f64, depth: usize) anyerror!bool {
         if (depth >= 50) return error.InputStackOverflow;
-        const f = try Io.Dir.cwd().openFile(self.io, path, .{});
+        const f = Io.Dir.cwd().openFile(self.io, path, .{}) catch |err| {
+            if (err == error.Canceled) return err;
+            std.debug.print("{s}: {s}\n", .{ path, @import("metadata.zig").errorText(err) });
+            if (depth != 0) return error.PlotInput;
+            std.debug.print("Cannot find file {s}\n", .{path});
+            return false;
+        };
         defer f.close(self.io);
         var buffer: [4096]u8 = undefined;
         var reader = f.readerStreaming(self.io, &buffer);
         try self.stream(&reader.interface, scale, depth);
+        return true;
     }
     fn readRecord(io: Io, reader: *Io.Reader, dst: *Io.Writer, done: *Io.Event) !void {
         defer done.set(io);
@@ -415,12 +456,14 @@ const Interpreter = struct {
             in.pending = in.data;
             in.start_line = in.line;
             while (in.data.len > 1 and in.peek() == '.' and !std.ascii.isDigit(in.data[1])) _ = in.take();
+            if (in.peek() == '\n') continue;
             const word = in.word();
             if (word.len != 0) in.previous = Command.identify(word) orelse {
-                std.debug.print("line {d}, {s} unknown\n", .{ in.line, word });
-                return error.BadCommand;
+                var buf: [8192]u8 = undefined;
+                const name = std.ascii.lowerString(&buf, word[0..@min(buf.len, word.len)]);
+                return diagnostic("line {d}, {s} unknown", .{ in.lookaheadLine(), name });
             };
-            const op = in.previous orelse return error.MissingCommand;
+            const op = in.previous orelse return diagnostic("line {d}, no command!", .{in.line});
             const n = op.arity();
             if (n != 0) {
                 var x: [7]f64 = @splat(0);
@@ -430,13 +473,22 @@ const Interpreter = struct {
             }
             in.previous = null;
             switch (op) {
-                .fi, .pol, .cs, .ds, .fs, .ls, .sp => try polygons(c, op, in),
+                .fi, .pol, .cs, .ds, .fs, .ls, .sp => {
+                    in.previous = op;
+                    try polygons(c, op, in);
+                },
                 .de => {
                     in.skip(" \t");
                     const name = in.word();
+                    if (name.len == 0) return diagnostic("no name with define", .{});
                     in.skip(" \r\t\n");
                     if (in.more and in.data.len == 0) return error.MoreInput;
-                    if (name.len == 0 or in.take() != '{') return error.BadDefinition;
+                    if (in.take() != '{') return error.BadDefinition;
+                    // The definition header consumes its newline. The body
+                    // is stashed as bytes without advancing the caller's
+                    // line count, and starts on line one when called.
+                    if (in.peek() == '\n') _ = in.take();
+                    const caller_line = in.line;
                     var level: usize = 1;
                     const start = in.data;
                     while (level > 0) switch (in.take()) {
@@ -445,7 +497,10 @@ const Interpreter = struct {
                         0 => return if (in.more) error.MoreInput else error.BadDefinition,
                         else => {},
                     };
+                    in.line = caller_line;
                     const body = start[0 .. start.len - in.data.len - 1];
+                    // call searches the object table in insertion order.
+                    if (self.defs.contains(name)) continue;
                     // A stream reuses its record buffer after each command.
                     try self.defs.put(self.arena, try self.arena.dupe(u8, name), try self.arena.dupe(u8, body));
                 },
@@ -453,13 +508,15 @@ const Interpreter = struct {
                     const arg = in.string();
                     switch (op) {
                         .ca => {
-                            var args = std.mem.tokenizeAny(u8, arg, " ,\t");
-                            const name = args.next() orelse return error.MissingName;
-                            const body = self.defs.get(name) orelse return error.UndefinedObject;
-                            const factor = if (args.next()) |s| try std.fmt.parseFloat(f64, s) else 1;
+                            var args = Input{ .data = arg };
+                            const name = args.word();
+                            const body = self.defs.get(name) orelse return diagnostic("object {s} not defined", .{name});
+                            args.skip(" ,\t\r");
+                            const factor = if (args.data.len == 0) 1 else @import("atof.zig").atof(args.data);
+                            if (!std.math.isFinite(factor)) return error.BadNumber;
                             try self.process(body, scale * factor, depth + 1);
                         },
-                        .in => try self.file(arg, scale, depth + 1),
+                        .in => _ = try self.file(arg, scale, depth + 1),
                         .cf => c.state.bg = color(arg),
                         .co => c.state.fg = color(arg),
                         .t => try c.text(arg),
@@ -522,7 +579,15 @@ fn dimensions(s: Str) ![2]i32 {
     return .{ x[2] - x[0], x[3] - x[1] };
 }
 pub fn run(io: Io, gpa: std.mem.Allocator, user: Str, env: *const Env, args: []const [:0]const u8, out: *Io.Writer) !u8 {
-    return interpret(io, gpa, user, env, args, out) catch |err| if (err == error.ClosedPlot) 0 else return err;
+    return interpret(io, gpa, user, env, args, out) catch |err| switch (err) {
+        error.ClosedPlot => 0,
+        error.PlotInput => 1,
+        error.InputStackOverflow => {
+            std.debug.print("input stack overflow\n", .{});
+            return 1;
+        },
+        else => return err,
+    };
 }
 fn interpret(io: Io, gpa: std.mem.Allocator, user: Str, env: *const Env, args: []const [:0]const u8, out: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -560,7 +625,8 @@ fn interpret(io: Io, gpa: std.mem.Allocator, user: Str, env: *const Env, args: [
     i = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (arg.len >= 2 and arg[0] == '-') {
+        if (arg.len != 0 and arg[0] == '-') {
+            if (arg.len == 1) return diagnostic(" not allowed as argument", .{});
             const value = try option(args, &i);
             switch (arg[1]) {
                 'c' => c.state.fg = color(value),
@@ -569,11 +635,11 @@ fn interpret(io: Io, gpa: std.mem.Allocator, user: Str, env: *const Env, args: [
                 'w' => try interpreter.erase(true),
                 'g' => c.state.grade = @max(0.01, try std.fmt.parseFloat(f64, value)),
                 'T', 'D', 'd', 'o', 'C', 'p', 'W', 's' => {},
-                else => return error.Usage,
+                else => return diagnostic("{s} not allowed as argument", .{arg[1..]}),
             }
         } else {
-            try interpreter.file(arg, 1, 0);
-            files = true;
+            // The final file operand controls the fallback to stdin.
+            files = try interpreter.file(arg, 1, 0);
         }
     }
     if (!files) {
@@ -666,5 +732,19 @@ test "streamed plot retries only partial commands and keeps macro bodies" {
     var in = Io.Reader.fixed(data);
     try streamed.stream(&in, 1, 0);
     try t.expectEqual(whole.sp, streamed.sp);
+    try t.expectEqualSlices(u8, a.image.data, b.image.data);
+}
+
+test "plot repeats polygon commands and accepts punctuation between coordinates" {
+    const t = std.testing;
+    var a = try Canvas.init(t.allocator, 96, 96);
+    defer a.deinit();
+    var b = try Canvas.init(t.allocator, 96, 96);
+    defer b.deinit();
+    var explicit = Interpreter{ .io = t.io, .arena = t.allocator, .c = &a };
+    var repeated = Interpreter{ .io = t.io, .arena = t.allocator, .c = &b };
+    try explicit.process("ra 0 0 10 10\npol 1 2 4 5\npol 6 8 3 4\n", 1, 0);
+    var input = Io.Reader.fixed("ra 0/0/10/10\npol (1,2);(4,5)\n[6,8] [3,4]\n");
+    try repeated.stream(&input, 1, 0);
     try t.expectEqualSlices(u8, a.image.data, b.image.data);
 }

@@ -14,6 +14,19 @@ const Event = struct {
     timed: bool,
     message: [128]u8 = undefined,
     len: usize = 0,
+    // Several planet and moon announcements share the time zero.
+    // Use the reference host's tie ordering when its libc is available.
+    extern "c" fn qsort(base: *anyopaque, n: usize, width: usize, compare: *const fn (*const anyopaque, *const anyopaque) callconv(.c) c_int) void;
+    fn compare(a: *const anyopaque, b: *const anyopaque) callconv(.c) c_int {
+        const l: *const Event = @ptrCast(@alignCast(a));
+        const r: *const Event = @ptrCast(@alignCast(b));
+        return if (less({}, l.*, r.*)) -1 else if (less({}, r.*, l.*)) 1 else 0;
+    }
+    fn sort(events: []Event) void {
+        if (@import("builtin").link_libc) {
+            qsort(events.ptr, events.len, @sizeOf(Event), compare);
+        } else std.mem.sort(Event, events, {}, less);
+    }
     fn less(_: void, a: Event, b: Event) bool {
         if (a.significant != b.significant) return a.significant;
         return a.time < b.time;
@@ -199,8 +212,7 @@ pub const Events = struct {
         } else if (i != 0 and self.tracks[i][0].dist(self.tracks[j][0]) <= 5000) self.add(0, false, false, "{s} is in the house of {s}", .{ names[i], names[j] });
     }
     fn starField(line: Str, index: usize) f64 {
-        var it = std.mem.tokenizeAny(u8, line[index..], " \t\r");
-        const n = std.fmt.parseFloat(f64, it.next() orelse "") catch 0;
+        const n = @import("../atof.zig").atof(line[index..]);
         return if (@abs(n) < 1e9) n else 0;
     }
     fn stars(self: *Events, data: Str) void {
@@ -210,7 +222,9 @@ pub const Events = struct {
         const high = (moon[count + 1].ra + margin) * 12 / astro.pi;
         const m = self.m;
         m.epoch = 50.0 * 365.24220 + 0.313;
-        var lines = std.mem.splitScalar(u8, data, '\n');
+        // rline returns EOF before handing an unterminated record to stars.
+        const end = std.mem.findScalarLast(u8, data, '\n') orelse return;
+        var lines = std.mem.splitScalar(u8, data[0..end], '\n');
         while (lines.next()) |line| {
             if (line.len <= 61) continue;
             m.alpha = starField(line, 17) + starField(line, 20) / 60 + starField(line, 23) / 3600;
@@ -261,7 +275,7 @@ pub const Events = struct {
             for (i + 1..names.len) |j| self.pair(i, j);
         }
         if (self.m.occult) self.stars(catalog);
-        std.mem.sort(Event, self.list[0..self.n], {}, Event.less);
+        Event.sort(self.list[0..self.n]);
         for (self.list[0..self.n]) |*e| {
             if (e.significant and clock.speak) try out.writeAll("ding ding ding ");
             try out.writeAll(e.message[0..e.len]);

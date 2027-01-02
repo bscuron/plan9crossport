@@ -47,6 +47,16 @@ cases = [
 ]
 
 
+# A name can change type after the referring body has been compiled.
+# Active formals temporarily hide that change, including in nested calls.
+for definition in ("func x() return 2", "proc x() print 2"):
+    for expression in ("x", "++x", "x--", "x=3", "x+=1", "x-=1", "x*=3", "x/=2", "x%=2"):
+        cases.append(f"x=1\nfunc f() return {expression}\n{definition}\nf()")
+    cases.append(f"func f() return x\n{definition}\nf()")
+    cases.append(f"func f() return x=1/0\n{definition}\nf()")
+    cases.append(f"func f() return x+=4\nfunc g(x) return f()\n{definition}\ng(4)\nx()\nf()")
+
+
 # Test both sides of the yacc stack limit independently of the VM stacks.
 for prefix, left, right, suffix, limit in (
     ("", "(", ")", "", 147), ("", "!", "", "", 148),
