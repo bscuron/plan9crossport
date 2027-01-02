@@ -239,7 +239,7 @@ def held_input(prefix, raw_send=False):
         controls = b"\x02\x0c\x16\x1a\x18\x12\x14\x10"
         script = f"stty raw -echo; /bin/dd bs=1 count={len(controls)+5} of=typed 2>/dev/null; wintext >seen"
         if raw_send:
-            script = "stty raw -echo; echo run; /bin/dd bs=1 count=8 of=typed 2>/dev/null; wintext >seen"
+            script = "stty raw -echo; echo run; /bin/dd bs=1 count=12 of=typed 2>/dev/null; wintext >seen"
         proc = sp.Popen([prefix / "bin/9term", "-s" if raw_send else "-cs", "-W", "740x440", "/bin/sh", "-c",
                          record_listener + script + wait_for_done],
                         cwd=cwd, env=env, stdin=sp.DEVNULL)
@@ -253,17 +253,26 @@ def held_input(prefix, raw_send=False):
             window = C.c_ulong(int(listing.split()[0], 16))
             screen.x.XSetInputFocus(screen.display, window, 1, 0)
             screen.x.XSync(screen.display, 0)
-            screen.escape()
-            if raw_send:
-                screen.type("ab\nc")
+
+            def send_run(first):
                 screen.move(17, 7)
                 screen.button(1, True)
                 screen.move(44, 7)
                 screen.button(1, False)
                 screen.move(300, 130)
                 screen.button(2, True)
-                screen.move(300, 215)  # Send
+                if first:
+                    screen.move(300, 215)  # Send, remembered on the next menu.
                 screen.button(2, False)
+
+            if raw_send:
+                # wkeyctl samples the child's echo mode on each keystroke.
+                # Before the first one, Send still echoes in the transcript.
+                send_run(True)
+            screen.escape()
+            if raw_send:
+                screen.type("ab\nc")
+                send_run(False)
             else:
                 # These Ctrl combinations have no 9term editing function.
                 for key in "blvzxrtp":
@@ -272,7 +281,7 @@ def held_input(prefix, raw_send=False):
                 control(screen, "d")
                 screen.type("c")
             time.sleep(.3)
-            check(typed.read_bytes() == b"", "Input bypassed hold")
+            check(typed.read_bytes() == (b"run\n" if raw_send else b""), "Input bypassed hold")
             screen.escape()
             if not raw_send:
                 time.sleep(.3)
@@ -283,8 +292,8 @@ def held_input(prefix, raw_send=False):
                     break
                 time.sleep(.1)
             if raw_send:
-                check(typed.read_bytes() == b"ab\ncrun\n", "Raw Send preceded editable input")
-                check((cwd / "seen").read_bytes() == b"run\nab\nc", "Raw Send was echoed")
+                check(typed.read_bytes() == b"run\nab\ncrun\n", "Raw Send preceded editable input")
+                check((cwd / "seen").read_bytes() == b"run\nrun\nab\nc", "Wrong Send echo before or after the first key")
             else:
                 check(typed.read_bytes() == controls + b"ab\x04c\n", "Wrong input after Ctrl-D")
                 check((cwd / "seen").read_bytes() == typed.read_bytes(), "Ctrl-D lost from wintext")
