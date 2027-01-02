@@ -1549,6 +1549,8 @@ const Header = struct {
     }
 };
 
+const default_fonts = [2]Str{ "#9/font/lucsans/euro.8.font", "#9/font/lucm/unicode.9.font" };
+
 const Host = struct {
     mountpoint: ?Str = null,
     native_user: ?Str = null,
@@ -1567,7 +1569,7 @@ const Host = struct {
     io: Io,
     a: Alloc,
     user: Str,
-    fonts: [2]Str = .{ "#9/font/lucsans/euro.8.font", "#9/font/lucm/unicode.9.font" },
+    fonts: [2]Str = default_fonts,
     body_defaults: [2]?Str = .{ null, null },
     root: Str = "src",
     tabstop: u16 = 4,
@@ -1637,6 +1639,31 @@ const Host = struct {
         const index = @intFromBool(fixed);
         return h.body_defaults[index] orelse h.fonts[index];
     }
+    fn startupFont(h: *Host, index: usize, installed: Str, recover: bool) !Font {
+        const spec = h.fonts[index];
+        if (!recover or !eq(spec, default_fonts[index]))
+            return Font.openDpiAt(h.io, h.a, h.root, spec, h.high_dpi);
+
+        // Like 9term, try the local installation if PLAN9 is stale. Reading
+        // the descriptor alone does not verify its lazy Latin subfont.
+        for ([_]Str{ h.root, installed }, 0..) |root, i| {
+            if (i == 1 and eq(root, h.root)) break;
+            var face = Font.openDpiAt(h.io, h.a, root, spec, h.high_dpi) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
+            errdefer face.deinit();
+            const width = face.runeWidth('0') catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => 0,
+            };
+            if (width > 0) return face;
+            face.deinit();
+        }
+        h.fonts[index] = "*default*";
+        return Font.openDpiAt(h.io, h.a, installed, h.fonts[index], h.high_dpi);
+    }
+
     fn measureTab(h: *Host, face: *Font) !i32 {
         return @max(1, try face.runeWidth('0')) *| @as(i32, if (h.tabstop == 0) 4 else h.tabstop);
     }
@@ -3178,6 +3205,7 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     h.native_user = try @import("ls.zig").localUser(io, a);
     defer if (h.native_user) |account| a.free(account);
     var load_file: ?Str = null;
+    var explicit_font = [2]bool{ false, false };
     var rest = args;
     while (rest.len > 0 and rest[0].len > 1 and rest[0][0] == '-') {
         const arg = rest[0];
@@ -3191,7 +3219,11 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
             'c', 'W', 'f', 'F', 'l', 'm' => {
                 const value = try @import("services.zig").value(arg[next..], &rest);
                 switch (flag) {
-                    'f', 'F' => h.fonts[@intFromBool(flag == 'F')] = value,
+                    'f', 'F' => {
+                        const index = @intFromBool(flag == 'F');
+                        h.fonts[index] = value;
+                        explicit_font[index] = true;
+                    },
                     'l' => load_file = value,
                     'm' => {
                         if (value.len == 0) return error.Usage;
@@ -3229,8 +3261,8 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
     defer a.free(runner);
     h.command_bin = runner;
     h.command_env = env;
-    const root = env.get("PLAN9") orelse std.fs.path.dirname(bin) orelse ".";
-    h.root = root;
+    const installed = std.fs.path.dirname(bin) orelse ".";
+    h.root = env.get("PLAN9") orelse installed;
     const tabs = @import("strtol.zig").number(env.get("tabstop") orelse "4", false).value;
     h.tabstop = if (tabs == 0 or tabs > std.math.maxInt(u16)) 4 else @intCast(tabs);
     const display = env.get("PLAN9_DISPLAY") orelse "";
@@ -3245,9 +3277,10 @@ pub fn run(io: Io, a: Alloc, user: Str, env: *const std.process.Environ.Map, arg
         };
         if (load_failure == null) rest = &.{};
     }
-    var main_font = try Font.openDpiAt(io, a, root, h.fonts[0], h.high_dpi);
+    const windows = @import("builtin").os.tag == .windows;
+    var main_font = try h.startupFont(0, installed, windows and !explicit_font[0]);
     defer main_font.deinit();
-    var alt_font = try Font.openDpiAt(io, a, root, h.fonts[1], h.high_dpi);
+    var alt_font = try h.startupFont(1, installed, windows and !explicit_font[1]);
     defer alt_font.deinit();
     for ([2]*Font{ &main_font, &alt_font }, 0..) |face, i| h.tabs[i] = try h.measureTab(face);
     for (rest) |arg| {
@@ -17858,4 +17891,32 @@ test "Acme groups stage substitutions, deletions and insertions around external 
     try t.expectEqualStrings("λone\nTWO\n", w.doc.body.items);
     try w.history(&h, false);
     try t.expectEqualStrings(body, w.doc.body.items);
+}
+
+test "Acme startup recovers default fonts from a stale PLAN9 but respects explicit fonts" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "font/lucsans");
+    try tmp.dir.createDirPath(t.io, "font/lucm");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "font/lucsans/euro.8.font", .data = "bad descriptor\r\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "font/lucm/unicode.9.font", .data = "15 13\r\n0 255 missing.9\r\n" });
+    const root = try std.fs.path.join(t.allocator, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path });
+    defer t.allocator.free(root);
+    var h = Host{ .io = t.io, .a = t.allocator, .user = "test", .root = root };
+    defer h.deinit();
+    try t.expectError(error.BadFont, h.startupFont(0, "src", false));
+    for (0..2) |i| {
+        var face = try h.startupFont(i, "src", true);
+        defer face.deinit();
+        try t.expect(try face.runeWidth('0') > 0);
+        try t.expectEqualStrings(default_fonts[i], h.fonts[i]);
+    }
+    h.high_dpi = true;
+    for (0..2) |i| {
+        var face = try h.startupFont(i, root, true);
+        defer face.deinit();
+        try t.expectEqualStrings("*default*", h.fonts[i]);
+        try t.expectEqual(18, try face.runeWidth('0'));
+    }
 }

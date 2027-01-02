@@ -265,7 +265,7 @@ pub const Font = struct {
         return font;
     }
 
-    const separators = " \t\n";
+    const separators = " \t\r\n";
 
     fn nextNumber(rest: *Str) u64 {
         const field = @import("strtol.zig").number(rest.*, true);
@@ -283,6 +283,8 @@ pub const Font = struct {
     fn parseDescriptor(io: Io, arena: *std.heap.ArenaAllocator, descriptor: Str, path: Str) !Font {
         const a = arena.allocator();
         var rest = std.mem.sliceTo(descriptor, 0);
+        // Windows editors can add a UTF-8 BOM and CRLF to bitmap descriptors.
+        if (std.mem.startsWith(u8, rest, "\xef\xbb\xbf")) rest = rest[3..];
         // buildfont assigns the header to signed shorts before validating it.
         const height: i16 = @bitCast(@as(u16, @truncate(nextNumber(&rest))));
         const ascent: i16 = @bitCast(@as(u16, @truncate(nextNumber(&rest))));
@@ -1037,4 +1039,12 @@ test "font measurement stops at NUL and limits emitted glyphs" {
         try t.expectEqual(size, try f.runeStringSize(runes));
         if (min == 0) try t.expectEqual(12, try f.stringWidth("\xe2\x82"));
     }
+}
+
+test "Windows bitmap descriptors keep CR out of subfont names" {
+    const t = std.testing;
+    var font = try Font.buildFont(t.io, t.allocator, "\xef\xbb\xbf15\t13\r\n0 255 *default*\r\n256 300 2 next.9\r\n", "test.font");
+    defer font.deinit();
+    try t.expectEqual(9, try font.runeWidth('0'));
+    try t.expectEqualStrings("next.9", std.fs.path.basename(font.ranges[1].path));
 }
