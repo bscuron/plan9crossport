@@ -415,6 +415,7 @@ const Formatter = struct {
     strings: std.StringHashMapUnmanaged(Str) = .empty,
     macros: std.StringHashMapUnmanaged(Str) = .empty,
     diversion: ?*Diversion = null,
+    table_block: bool = false,
     saved: std.StringHashMapUnmanaged([]const SavedLine) = .empty,
     params: []const Str = &.{},
     tabs: [32]i64 = @splat(0),
@@ -1119,7 +1120,12 @@ const Formatter = struct {
         if (glyphs.len == 0) {
             const limit = if (f.nextTrap()) |t| t.absolute(f.d.page_len) else f.d.page_len;
             try f.d.space(@min(spacing, limit - f.d.y), f.style.size);
-        } else try f.d.outputLine(glyphs, left, spacing);
+        } else {
+            // Table cells are diversions replayed at the table position.
+            // The surrounding manual applies its page offset at replay.
+            const offset = if (f.table_block) f.d.offset else 0;
+            try f.d.outputLine(glyphs, left - offset, spacing);
+        }
     }
 
     fn replay(f: *Formatter, lines: []const SavedLine) !void {
@@ -1702,7 +1708,8 @@ const Formatter = struct {
             glyphs.items[glyphs.items.len - 1].end_word = true;
             pos = start + width;
         }
-        try f.output(glyphs.items, 0, f.spacing);
+        // nroff casetl emits an explicit horiz(po) even in a diversion.
+        try f.output(glyphs.items, if (f.table_block) f.d.offset else 0, f.spacing);
     }
     fn request(f: *Formatter, line_input: Str, depth: u8) anyerror!void {
         var line_text = line_input[f.controlWidth(line_input)..];
@@ -2024,7 +2031,7 @@ const Formatter = struct {
         for (breaking) |key| {
             if (eq(cmd, key)) break;
         } else return;
-        if (eq(cmd, "bp") and f.diversion != null) return;
+        if (eq(cmd, "bp") and (f.diversion != null or f.table_block)) return;
         const requested_page = if (eq(cmd, "bp")) f.pageNumber(arg, 'u') else null;
         if (line_input[0] == '.') {
             try f.pageStart(.input);
@@ -2277,6 +2284,7 @@ pub const TableBlocks = struct {
         f.d.y = 0;
         f.prior_length = f.length;
         f.length = @intCast(width);
+        f.table_block = true;
         f.prior_indent = blocks.indent;
         f.adjust = blocks.adjust;
         f.indent = 0;
@@ -2300,7 +2308,6 @@ fn processTables(f: *Formatter, page: @import("manmacros.zig").Page) !void {
         blocks.formatter.line = .empty;
         blocks.formatter.word = .empty;
         blocks.formatter.traps = .empty;
-        blocks.formatter.d.offset = 0;
         blocks.formatter.d.active = false;
         const layout = try @import("tbl.zig").terminalTable(f.d.a, table.source, &blocks);
         f.regs = blocks.formatter.regs;
@@ -2311,6 +2318,9 @@ fn processTables(f: *Formatter, page: @import("manmacros.zig").Page) !void {
         f.fuel = blocks.formatter.fuel;
         f.hy = blocks.formatter.hy;
         f.tabs = blocks.formatter.tabs;
+        f.page_char = blocks.formatter.page_char;
+        f.title_length = blocks.formatter.title_length;
+        f.d.offset = blocks.formatter.d.offset;
         const adjust = f.adjust;
         f.adjust = .left;
         try f.process(try @import("manmacros.zig").Page.plainText(f.d.a, layout), 0);
