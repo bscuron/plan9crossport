@@ -11,6 +11,7 @@ const Msg = p.Message;
 const Range = @import("regexp.zig").Span;
 const zero = Range{ .start = 0, .end = 0 };
 const Buffer = std.ArrayList(u8);
+const buffer_runes = (32 * 1024 + 24) / @sizeOf(u32); // dat.h RBUFSIZE
 // Low path byte from Acme's Qdir...QWxdata table. Window directories
 // use Qdir, and a window's editout has its own slot between data and errors.
 const Kind = enum(u8) {
@@ -2488,8 +2489,11 @@ const Session = struct {
                 for (h.order.items) |win| {
                     if (win.deleted or win.column != column or win.doc.indexed() != win) continue;
                     try win.ctl(h, &text.writer, false);
-                    const tag = win.tag.items;
-                    try text.writer.print("{s}\n", .{tag[0 .. std.mem.findScalar(u8, tag, '\n') orelse tag.len]});
+                    // xfidindexread copies at most RBUFSIZE runes from the tag.
+                    // The control header above still reports its full length.
+                    const line = std.mem.sliceTo(win.tag.items, '\n');
+                    const end = if (line.len > buffer_runes) advance(line, 0, buffer_runes) else line.len;
+                    try text.writer.print("{s}\n", .{line[0..end]});
                 }
             }
             s.reply.clearRetainingCapacity();
@@ -5552,7 +5556,6 @@ const View = struct {
         v.warp = draw.Pt(@min(body.max.x - 1, point.x + 4), @min(body.max.y - 1, point.y + @max(0, pointer_height - 4)));
     }
     // edit.c and look.c both reserve space for two copies in RBUFSIZE.
-    const buffer_runes = (32 * 1024 + 24) / @sizeOf(u32);
     const max_argument_runes = buffer_runes / 2;
     fn beginEdit(v: *View, script: Str) !bool {
         // exec.c increments seq before editcmd checks the script length.
@@ -17033,6 +17036,33 @@ test "Acme rebuilds deleted menu words while preserving the custom tag suffix" {
     v.cursor = w.name_len + 4;
     try v.key(8);
     try t.expectEqualStrings("file Del Snarf | custom", w.tag.items);
+}
+
+test "Acme index truncates long tags by rune while retaining the full control count" {
+    const t = std.testing;
+    var h = Host{ .a = t.allocator, .io = t.io, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("file");
+    const letters: [8208][2]u8 = @splat("λ".*);
+    try w.write(&h, .tag, std.mem.sliceAsBytes(&letters));
+    try w.write(&h, .tag, "\nmore");
+    const tag = w.tag.items;
+    var s = Session{ .h = &h };
+    defer s.reply.deinit(h.a);
+    var fid = Fid{ .node = .{ .kind = .index } };
+    var result: Buffer = .empty;
+    defer result.deinit(h.a);
+    while (true) {
+        const bytes = try s.read(&fid, &.{ .kind = .Tread, .offset = result.items.len, .count = 4095 });
+        if (bytes.len == 0) break;
+        try result.appendSlice(h.a, bytes);
+    }
+    const header = std.mem.trim(u8, result.items[12..24], " ");
+    try t.expectEqual(runes(tag), try std.fmt.parseInt(usize, header, 10));
+    const line = result.items[60 .. result.items.len - 1];
+    try t.expectEqual(8198, runes(line));
+    try t.expectEqualStrings(tag[0..line.len], line);
+    try t.expectEqual('\n', result.items[result.items.len - 1]);
 }
 
 test "Acme index follows column order and a single current view, with one log entry for Zerox" {
