@@ -254,6 +254,28 @@ const Text = struct {
         return t.receiveHost(data, null);
     }
     fn receiveHost(t: *Text, data: Str, follow_end: ?usize) !void {
+        if (t.conpty or (t.used == 0 and std.mem.findScalar(u8, data, 0) == null and std.unicode.utf8ValidateSlice(data)))
+            return t.receiveFrame(data, follow_end);
+
+        // rcoutputproc converts the whole read to runes before label()
+        // and WCwrite. NUL disappears, and even invalid lead bytes wait
+        // for fullrune before a following control can take effect.
+        const joined = try std.mem.concat(t.a, u8, &.{ t.incomplete[0..t.used], data });
+        defer t.a.free(joined);
+        var frame = Io.Writer.Allocating.init(t.a);
+        defer frame.deinit();
+        var remaining: Str = joined;
+        while (utf.fullrune(remaining)) {
+            const r = utf.decode(remaining).?;
+            if (r.value != 0) try utf.write(&frame.writer, r.value);
+            remaining = remaining[r.width..];
+        }
+        t.used = 0;
+        if (frame.written().len != 0) try t.receiveFrame(frame.written(), follow_end);
+        t.used = remaining.len;
+        @memcpy(t.incomplete[0..t.used], remaining);
+    }
+    fn receiveFrame(t: *Text, data: Str, follow_end: ?usize) !void {
         if (data.len != 0) t.keep_thumb = false;
         const boundary = t.output.items.len;
         var inserted_at = boundary;
@@ -1622,6 +1644,23 @@ test "9term Unix title recognition is confined to the last message in each read"
     defer a.free(encoded);
     try std.testing.expectEqualStrings("A\x1b];splitlabel\x07BC\x1b];one\x07DEF\x1b];incompleteG", encoded);
     try std.testing.expectEqualStrings("two", t.title.items);
+}
+
+test "9term Unix decodes partial runes and drops NUL before terminal controls" {
+    const t = std.testing;
+    var text = Text{ .a = t.allocator, .conpty = false };
+    defer text.deinit();
+    try text.receive("a\xff");
+    try t.expectEqualSlices(u21, &.{'a'}, text.output.items);
+    try text.receive("\x08XY");
+    try text.receive("old\r\x00\nZ");
+    try text.receive("\xe2\x82");
+    try text.receive("\nZ");
+    try text.receive("\x1b]\x00;ab\x00c\x07");
+    const bytes = try text.encode(0, text.len());
+    defer t.allocator.free(bytes);
+    try t.expectEqualStrings("aXYold\nZ��\nZ", bytes);
+    try t.expectEqualStrings("abc", text.title.items);
 }
 
 test "9term Unix carriage returns at and within write boundaries" {
