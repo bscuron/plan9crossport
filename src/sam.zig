@@ -43,7 +43,6 @@ fn lineSuffixEnd(text: Str, pos: usize) usize {
 }
 const Parser = struct {
     s: Str,
-    strict_addr: bool = false,
     fn peek(p: Parser) u8 {
         return if (p.s.len == 0) 0 else p.s[0];
     }
@@ -53,7 +52,6 @@ const Parser = struct {
         return ch;
     }
     fn skip(p: *Parser) void {
-        if (p.strict_addr) return;
         p.s = std.mem.trimStart(u8, p.s, " \t");
     }
     fn noAddress(cmd: u8, rest: Parser) bool {
@@ -1894,24 +1892,120 @@ pub fn editBuffer(arena: Alloc, scratch: Alloc, text: Str, dot: Range, script: S
 pub fn resolveAddress(gpa: Alloc, text: Str, dot: Range, expression: Str) !Range {
     return resolveAddressWithin(gpa, text, dot, expression, null);
 }
+
+// Acme's addr.c has different numeric rules from sam's command language.
+// Work in byte offsets, crossing UTF-8 boundaries only for rune addresses.
+fn acmeNumber(text: Str, d: Range, count: usize, dir: u8, chars: bool) !Range {
+    if (chars) {
+        var pos: usize = switch (dir) {
+            '+' => d.end,
+            '-' => if (d.start == 0 and count != 0) text.len else d.start,
+            else => 0,
+        };
+        for (0..count) |_| {
+            if (dir == '-') {
+                if (pos == 0) return error.Address;
+                pos = back(text, pos);
+            } else {
+                if (pos == text.len) return error.Address;
+                pos = next(text, pos);
+            }
+        }
+        return span(pos, pos);
+    }
+    var n = count;
+    if (dir == '-') {
+        var start = if (d.start == text.len) d.start else lineStart(text, d.start);
+        var end = start;
+        while (n > 0 and start > 0) : (start -= 1) {
+            if (text[start - 1] == '\n') {
+                n -= 1;
+                end = start;
+            }
+        }
+        if (n > 1) return error.Address;
+        return span(lineStart(text, start), end);
+    }
+    var start = if (dir == '+') lineSuffixEnd(text, d.end) else 0;
+    // The line immediately after the last line is an empty range at EOF,
+    // even when the last line has no terminating newline.
+    while (n > 1) : (n -= 1) {
+        if (start == text.len) return error.Address;
+        start = endLine(text, start);
+    }
+    return span(start, if (n == 0) start else endLine(text, start));
+}
+
+fn acmeSimple(e: *Editor, p: *Parser, dot: Range) !?Range {
+    const initial = p.s.len;
+    var d = dot;
+    var dir: u8 = 0;
+    var sign = false;
+    while (p.s.len != 0) {
+        switch (p.peek()) {
+            '.', '$' => {
+                if (p.s.len != initial) break;
+                if (p.take() == '$') d = span(e.text.len, e.text.len);
+                if (p.s.len != 0) dir = '+';
+            },
+            '+', '-' => {
+                const op = p.take();
+                if (sign and p.peek() != '#' and p.peek() != '/' and p.peek() != '?')
+                    d = try acmeNumber(e.text, d, 1, dir, false);
+                dir = op;
+                sign = true;
+                continue;
+            },
+            '#', '0'...'9' => {
+                const chars = p.peek() == '#';
+                if (chars) {
+                    _ = p.take();
+                    if (!std.ascii.isDigit(p.peek())) return error.BadAddress;
+                }
+                const count = p.num(0) catch return error.Address;
+                d = try acmeNumber(e.text, d, count, dir, chars);
+                dir = 0;
+            },
+            '/', '?' => {
+                d = try e.searchAddress(p, d, dir == '-' and p.peek() == '/');
+                dir = 0;
+            },
+            else => break,
+        }
+        sign = false;
+    }
+    if (p.s.len == initial) return null;
+    if (p.s.len == 0 and dir != 0) d = try acmeNumber(e.text, d, 1, dir, false);
+    return d;
+}
+
 // The Acme addr file takes the entire write literally. Unlike a sam
 // command it can contain several separators. Keep the outermost start
 // and the last end, updating the relative base at each semicolon.
 pub fn resolveAddrWrite(gpa: Alloc, text: Str, dot: Range, expression: Str, limit: ?Range) !Range {
+    return resolveAcmeAddress(gpa, text, dot, expression, limit, true);
+}
+
+// Button 3 accepts the address prefix in a selected diagnostic.
+pub fn resolveLookAddress(gpa: Alloc, text: Str, dot: Range, expression: Str) !Range {
+    return resolveAcmeAddress(gpa, text, dot, std.mem.trim(u8, expression, " \t\r\n"), null, false);
+}
+
+fn resolveAcmeAddress(gpa: Alloc, text: Str, dot: Range, expression: Str, limit: ?Range, strict: bool) !Range {
     if (expression.len == 0) return dot;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var unused = Io.Writer.fixed(&.{});
     var e = Editor{ .a = arena.allocator(), .scratch = gpa, .text = text, .dot = dot, .limit = limit, .acme_address = true, .out = &unused };
-    var p = Parser{ .s = expression, .strict_addr = true };
+    var p = Parser{ .s = expression };
     var base = dot;
     var start: ?usize = null;
     while (true) {
-        const part = try e.simple(&p, base);
-        if (p.s.len == 0) {
+        const part = try acmeSimple(&e, &p, base);
+        if (p.s.len == 0 or (!strict and p.peek() != ',' and p.peek() != ';')) {
             const end = if (part) |r| r.end else text.len;
             const begin = start orelse if (part) |r| r.start else return error.BadAddress;
-            if (begin > end) return error.Address;
+            if (begin > end) return if (strict) error.Address else error.Order;
             return span(begin, end);
         }
         const sep = p.take();
@@ -1932,16 +2026,6 @@ test "Acme addr writes preserve spaces in regexes and reject trailing command te
 }
 
 pub fn resolveAddressWithin(gpa: Alloc, text: Str, dot: Range, expression: Str, limit: ?Range) !Range {
-    return parseAddress(gpa, text, dot, expression, limit, true);
-}
-
-// Acme button 3 accepts the address prefix in a selected diagnostic.
-// The sam command and Acme addr write parsers still require complete input.
-pub fn resolveLookAddress(gpa: Alloc, text: Str, dot: Range, expression: Str) !Range {
-    return parseAddress(gpa, text, dot, expression, null, false);
-}
-
-fn parseAddress(gpa: Alloc, text: Str, dot: Range, expression: Str, limit: ?Range, strict: bool) !Range {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var unused = Io.Writer.fixed(&.{});
@@ -1949,7 +2033,7 @@ fn parseAddress(gpa: Alloc, text: Str, dot: Range, expression: Str, limit: ?Rang
     var p = Parser{ .s = std.mem.trim(u8, expression, " \t\r\n") };
     const result = try e.address(&p, dot) orelse return error.Address;
     p.skip();
-    if (strict and p.s.len != 0) return error.Address;
+    if (p.s.len != 0) return error.Address;
     return result;
 }
 
