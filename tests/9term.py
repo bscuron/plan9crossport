@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import runpy
 import select
+import shutil
 import subprocess as sp
 import time
 
@@ -110,6 +111,59 @@ def transcript(prefix):
             finally:
                 screen.x.XFreeStringList(argv)
         finally:
+            finish(proc, cwd)
+
+
+def snarf(prefix):
+    with private_display(prefix) as (screen, env, cwd):
+        proc = sp.Popen([prefix / "bin/9term", "-cs", "-W", "740x440", "/bin/sh", "-c",
+                         record_listener + "echo start" + wait_for_done],
+                        cwd=cwd, env=env, stdin=sp.DEVNULL)
+        owners = []
+
+        def own(name, data):
+            owner = sp.Popen(["xclip", "-selection", name, "-quiet", "-in"], cwd=cwd, env=env,
+                             stdin=sp.PIPE, stderr=sp.DEVNULL)
+            owners.append(owner)
+            owner.stdin.write(data)
+            owner.stdin.close()
+            time.sleep(.2)
+            return owner
+
+        def menu(offset):
+            screen.move(300, 130)
+            screen.button(2, True)
+            if offset:
+                screen.move(300, 130 + offset)
+            screen.button(2, False)
+            time.sleep(.2)
+
+        def snapshot():
+            return sp.check_output([prefix / "bin/wintext"], env=env, cwd=cwd, timeout=5)
+
+        try:
+            for _ in range(60):
+                if (cwd / "listener").exists() and (cwd / "listener").read_bytes():
+                    break
+                time.sleep(.1)
+            env["text9term"] = (cwd / "listener").read_text().strip()
+            own("clipboard", b"fallback")
+            primary = own("primary", b"first\0suffix")
+            menu(17)  # Paste
+            check(snapshot() == b"start\nfirst", "Paste should read PRIMARY through its first NUL")
+            primary.terminate()
+            primary.wait(timeout=3)
+            menu(0)  # Paste replaces the selection when PRIMARY is unowned.
+            check(snapshot() == b"start\nfallback", "Paste did not fall back to CLIPBOARD")
+            menu(17)  # Snarf
+            for name in ("primary", "clipboard"):
+                data = sp.check_output(["xclip", "-selection", name, "-out"], cwd=cwd, env=env, timeout=3)
+                check(data == b"fallback", f"Snarf did not publish to {name}")
+        finally:
+            for owner in owners:
+                if owner.poll() is None:
+                    owner.terminate()
+                owner.wait(timeout=3)
             finish(proc, cwd)
 
 
@@ -726,6 +780,8 @@ if __name__ == "__main__":
         cooked_input(root)
         erase(root)
         plumbing(root)
+        if shutil.which("xclip"):
+            snarf(root)
         raw_input(root)
         raw_input(root, custom_interrupt=True)
         for size, step in ((None, 1), ("4", 4), ("50%", 14)):
