@@ -1214,3 +1214,42 @@ five \n%
 ROFF
 compare nroff
 compare troff
+# Page lists are consumed in order. Skipped pages still run traps,
+# but no later request executes once the last selected page is ejected.
+cat >"$tmp/in" <<'ROFF'
+.pl 4v
+.nr X 0 1
+.de HD
+head \\n% count \\n+X
+..
+.wh 0 HD
+.nf
+first
+second
+third
+fourth
+.bp
+fifth
+.bp
+sixth
+ROFF
+for list in 1 2-3 1,3- 2+4 -2 3,1 6; do
+    for mode in '' -N -a; do
+        "$ref/troff" $mode -o"$list" <"$tmp/in" >"$tmp/want"
+        "$nine" troff $mode -o"$list" <"$tmp/in" >"$tmp/have"
+        cmp "$tmp/want" "$tmp/have"
+    done
+done
+# Page numbering may jump; ranges are matched by page number, not count.
+printf '.pl 5v\n.pn 5\n.nf\nfive\n.bp 8\neight\n.bp\nnine\n' >"$tmp/in"
+for list in 1 5,9 5-8 6-9 8-; do
+    "$ref/nroff" -o"$list" <"$tmp/in" >"$tmp/want"
+    "$nine" nroff -o"$list" <"$tmp/in" >"$tmp/have"
+    cmp "$tmp/want" "$tmp/have"
+done
+# Terminal manual pages are numbered when headers and footers are added.
+for list in 1,3-4 2- 20; do
+    "$ref/troff" -N -man -o"$list" "$PLAN9/man/man1/acme.1" >"$tmp/want"
+    "$nine" troff -N -man -o"$list" "$PLAN9/man/man1/acme.1" >"$tmp/have"
+    cmp "$tmp/want" "$tmp/have"
+done

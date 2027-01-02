@@ -89,6 +89,7 @@ const Font = struct {
 };
 const Raster = @import("raster.zig").Raster;
 const Running = @import("msmacros.zig").Running;
+const PageList = @import("troff/pagelist.zig");
 const Device = struct {
     running: ?Running = null,
     raster: ?*Raster = null,
@@ -103,6 +104,9 @@ const Device = struct {
     next_page: ?i64 = null,
     // A repeated page number must still count as an ejection for traps.
     ejections: usize = 0,
+    selection: ?*PageList = null,
+    // ptlead emits this motion on the next printed page or at trailer.
+    last_bottom: i64 = 0,
     page_len: i64 = 7920,
     printed_y: ?i64 = null,
     offset: i64 = 720,
@@ -113,6 +117,9 @@ const Device = struct {
     current: Style = .{},
     initial_style: ?Style = null,
     ascii_space: bool = false,
+    fn visible(d: *const Device) bool {
+        return d.selection == null or d.selection.?.printing;
+    }
     fn begin(d: *Device) !void {
         if (d.mode == .terminal) {
             d.page_len = 66;
@@ -162,6 +169,13 @@ const Device = struct {
         if (d.active) return;
         d.active = true;
         d.printed_y = null;
+        if (d.selection) |list| list.start(d.page);
+        if (!d.visible()) {
+            d.initial_style = null;
+            d.pre_page = false;
+            if (d.running != null) d.y = 6;
+            return;
+        }
         if (d.running) |layout| {
             try d.out.writeAll("\n\n\n");
             if (d.page > 1) try Running.line(layout.header, d.a, d.page, d.out) else try d.out.writeByte('\n');
@@ -170,7 +184,9 @@ const Device = struct {
         }
         defer d.pre_page = false;
         if (d.mode != .device) return;
-        if (d.ejections == 0 and !d.pre_page) try d.out.writeAll("V0\n");
+        if (d.selection != null) {
+            try d.out.print("V{d}\n", .{d.last_bottom});
+        } else if (d.ejections == 0 and !d.pre_page) try d.out.writeAll("V0\n");
         try d.out.print("p{d}\n", .{d.page});
         for (d.mounts, 1..) |face, i| try d.out.print("x font {d} {s}\n", .{ i, face });
         d.current = d.initial_style orelse style;
@@ -178,18 +194,22 @@ const Device = struct {
         try d.out.print("s{d}\nf{d}\n", .{ d.current.size, d.current.face });
     }
     fn pageEnd(d: *Device, final: bool) !void {
+        const printing = d.active and d.visible();
+        const completed = !final and d.selection != null and d.selection.?.end(d.page);
         if (d.mode == .device) {
-            if (final) try d.out.writeAll("x trailer\n");
             const bottom = if (d.pre_page) @max(d.page_len + 1, d.y) else d.page_len;
-            try d.out.print("V{d}\n", .{if (d.active) bottom else @as(i64, 0)});
-            if (final) try d.out.writeAll("x stop\n");
-        } else if (d.active and d.mode == .terminal) try repeat(d.out, '\n', @divFloor((d.page_len - d.y) * 40 - d.y_extra, 40)) else if (d.active and d.mode == .ascii) try d.out.writeByte('\n');
-        if (d.active) if (d.running) |layout| {
+            if (printing) d.last_bottom = bottom;
+            if (final or completed) {
+                try d.out.print("x trailer\nV{d}\nx stop\n", .{if (d.selection != null or printing) d.last_bottom else 0});
+            } else if (d.selection == null) try d.out.print("V{d}\n", .{if (printing) bottom else @as(i64, 0)});
+        } else if (printing and d.mode == .terminal) try repeat(d.out, '\n', @divFloor((d.page_len - d.y) * 40 - d.y_extra, 40)) else if (printing and d.mode == .ascii and (!d.atBottom() or d.ascii_space)) try d.out.writeByte('\n');
+        if (printing) if (d.running) |layout| {
             try d.out.writeAll("\n\n");
             try Running.line(layout.footer, d.a, d.page, d.out);
             try d.out.writeAll("\n\n\n");
         };
-        d.raster = null; // troff2png takes the first page only.
+        if (completed) return error.PageListComplete;
+        if (printing) d.raster = null; // troff2png takes the first printed page only.
         d.active = false;
         d.ejections += 1;
         if (d.next_page) |n| {
@@ -203,6 +223,10 @@ const Device = struct {
     fn space(d: *Device, n: i64, size: i64) !void {
         if (n <= 0) return;
         try d.startPage(.{ .size = size });
+        if (!d.visible()) {
+            d.y += n;
+            return;
+        }
         if (d.mode == .terminal) try repeat(d.out, '\n', @min(n, d.page_len - d.y));
         if (d.mode == .ascii and !d.ascii_space) {
             try d.out.writeByte('\n');
@@ -228,6 +252,10 @@ const Device = struct {
         if (glyphs.len == 0) return;
         if (d.atBottom()) try d.pageEnd(false);
         try d.startPage(glyphs[0].style);
+        if (!d.visible()) {
+            d.y += spacing;
+            return;
+        }
         const w = d.out;
         const typeset = d.mode == .device;
         if (typeset) try w.print("H{d}\n", .{d.offset});
@@ -1042,7 +1070,7 @@ const Formatter = struct {
         const y = f.verticalPosition();
         if (f.no_space or target < 0 or target >= y) return;
         if (f.diversion != null) return f.output(&.{}, 0, target - y);
-        if (f.terminal()) {
+        if (f.terminal() and f.d.visible()) {
             for (0..@intCast(f.d.y - target)) |_| try f.d.out.writeAll("\x1b7");
         }
         f.d.y = target;
@@ -2192,7 +2220,7 @@ const Formatter = struct {
                 const page = try @import("manmacros.zig").Page.parse(f.d.a, input, false);
                 try f.macros.put(f.d.a, "9", f.root);
                 try f.process(page.body, depth);
-            } else try formatManual(f.io, f.d.a, f.root, input, f.d.out, f.d.mode, false);
+            } else try formatManualPages(f.io, f.d.a, f.root, input, f.d.out, f.d.mode, false, f.d.selection);
         } else try f.process(input, depth);
         if (depth == 0) if (f.invalid_env) |id| {
             std.debug.print("troff: cannot do .ev {d}; {s}:{d}\n", .{ id, if (eq(path, "-")) "stdin" else path, f.error_line });
@@ -2292,6 +2320,9 @@ fn processTables(f: *Formatter, page: @import("manmacros.zig").Page) !void {
 }
 
 pub fn formatManual(io: Io, a: Allocator, root: Str, input: Str, out: *Io.Writer, mode: Mode, compact: bool) !void {
+    try formatManualPages(io, a, root, input, out, mode, compact, null);
+}
+fn formatManualPages(io: Io, a: Allocator, root: Str, input: Str, out: *Io.Writer, mode: Mode, compact: bool, selection: ?*PageList) !void {
     const terminal = mode == .terminal;
     // Resolve the installation root before measuring manual labels and tabs.
     const source = if (terminal and std.mem.find(u8, input, "\\*9") != null)
@@ -2301,7 +2332,7 @@ pub fn formatManual(io: Io, a: Allocator, root: Str, input: Str, out: *Io.Writer
     const Page = @import("manmacros.zig").Page;
     const page = if (terminal and compact) try Page.parseWithTables(a, source) else try Page.parse(a, source, terminal or mode == .ascii);
     var body = Io.Writer.Allocating.init(a);
-    var f = Formatter{ .io = io, .root = root, .d = .{ .a = a, .out = if (terminal) &body.writer else out, .mode = mode } };
+    var f = Formatter{ .io = io, .root = root, .d = .{ .a = a, .out = if (terminal) &body.writer else out, .mode = mode, .selection = if (terminal) null else selection } };
     try f.init();
     try f.strings.put(a, "9", root);
     if (mode == .device) {
@@ -2328,7 +2359,7 @@ pub fn formatManual(io: Io, a: Allocator, root: Str, input: Str, out: *Io.Writer
         // new header. An earlier explicit break has already started it.
         const already_flushed = f.line.items.len == 0;
         try f.flush(false);
-        try page.decorate(io, a, body.written(), compact, already_flushed, out);
+        try page.decorate(io, a, body.written(), compact, already_flushed, out, selection);
     } else try f.finish();
 }
 pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, argv: []const [:0]const u8, out: *Io.Writer, nroff: bool) !u8 {
@@ -2339,6 +2370,7 @@ pub fn render(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, arg
     defer arena.deinit();
     const a = arena.allocator();
     var f = Formatter{ .io = io, .root = env.get("PLAN9") orelse try std.fs.path.resolve(a, &.{ try std.process.executableDirPathAlloc(io, a), ".." }), .d = .{ .a = a, .out = out, .raster = raster, .mode = if (nroff) .terminal else .device } };
+    var selection: PageList = undefined;
     var args = argv;
     var packages: std.ArrayList(Str) = .empty;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
@@ -2360,12 +2392,22 @@ pub fn render(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, arg
             } else if (eq(arg[2..], "s")) {
                 f.manuscript = true;
             } else try packages.append(a, try std.fmt.allocPrint(a, "{s}/tmac/tmac.{s}", .{ f.root, arg[2..] })),
+            'o' => if (arg.len > 2) {
+                selection = PageList.parse(arg[2..]) catch {
+                    std.debug.print("troff: too many page numbers; stdin:1\n", .{});
+                    return 253;
+                };
+                f.d.selection = &selection;
+            },
             'n' => f.d.page = try std.fmt.parseInt(i64, arg[2..], 10),
             else => return error.Usage,
         }
     }
+    return renderFiles(&f, packages.items, args) catch |err| if (err == error.PageListComplete) 0 else err;
+}
+fn renderFiles(f: *Formatter, packages: []const Str, args: []const [:0]const u8) !u8 {
     if (!f.manual) try f.init();
-    for (packages.items) |path| try f.file(path, 0);
+    for (packages) |path| try f.file(path, 0);
     if (args.len == 0) try f.file("-", 0) else for (args) |path| {
         try f.file(path, 0);
     }
