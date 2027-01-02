@@ -205,6 +205,9 @@ const Table = struct {
     cols: []Column = &.{},
     rules: usize = 0,
     blocks: usize = 0,
+    // gettbl keeps completed fields in a 2000-byte area. Before the
+    // next data row it starts a new one if fewer than 300 bytes remain.
+    stored_bytes: usize = 0,
     fn fail(t: *Table, message: Str) error{BadFormat} {
         if (t.diagnostic) |d| d.message = message;
         return error.BadFormat;
@@ -396,7 +399,7 @@ const Table = struct {
     }
     fn add(t: *Table, s: Str, index: *usize, lines: *std.mem.SplitIterator(u8, .scalar), line: *usize) !void {
         if (eq(s, "_") or eq(s, "=") or (s.len > 1 and s[0] == '.' and !std.ascii.isDigit(s[1]))) {
-            if (s[0] != '.') t.rules += 1;
+            if (s[0] != '.') t.rules += 1 else t.stored_bytes += s.len + 1;
             try t.rows.append(t.a, .{ .raw = s, .form = t.currentForm(index.*) });
             return;
         }
@@ -419,8 +422,10 @@ const Table = struct {
         index.* += 1;
         const cells = try t.a.alloc(Cell, t.cols.len);
         var parts = std.mem.splitScalar(u8, s, t.tab);
+        var stored: usize = 0;
         for (cells, formats, 0..) |*cell, f, i| {
-            const part = if (f.kind == 's') "" else parts.next() orelse "";
+            const field = if (f.kind == 's') null else parts.next();
+            const part = field orelse "";
             cell.* = .{ .text = part, .fmt = f };
             if (eq(part, "T{")) {
                 if (t.blocks == diversions.len) return error.TooManyBlocks;
@@ -434,8 +439,12 @@ const Table = struct {
                 }
                 const start = lines.index orelse return error.UnclosedBlock;
                 while (lines.next()) |body| {
-                    if (lines.index == null) return error.UnclosedBlock;
+                    if (lines.index == null or (t.manual == null and body.len >= @import("bio.zig").buffer_size)) return error.UnclosedBlock;
                     line.* += 1;
+                    if (t.manual == null and body.len >= 4096) {
+                        if (t.diagnostic) |d| d.line = line.* + 1;
+                        return error.InputBufferTooSmall;
+                    }
                     if (eq(body, "T}") or (body.len >= 3 and starts(body, "T}") and body[2] == t.tab)) {
                         const end = (lines.index orelse lines.buffer.len + 1) - 1 - body.len;
                         cell.text = lines.buffer[start..end];
@@ -447,6 +456,7 @@ const Table = struct {
                 if (t.manual == null) try t.endCapture(cell.*);
                 continue;
             }
+            if (field != null) stored += part.len + 1;
             if (f.kind == 'n' or f.kind == 'a') {
                 const cut = if (f.kind == 'a') @as(?usize, 0) else splitPoint(part, t.delim);
                 if (cut) |pos| {
@@ -455,6 +465,8 @@ const Table = struct {
                 }
             }
         }
+        t.stored_bytes += stored + parts.rest().len;
+        if (t.stored_bytes > 1700 or t.rows.items.len >= 250) t.stored_bytes = 0;
         try t.rows.append(t.a, .{ .cells = cells, .form = formats });
     }
     // tbl moves a vertically spanning value to the final row, retaining
@@ -1452,8 +1464,14 @@ fn format(a: Allocator, input: Str, file: Str, out: *Io.Writer, config: Config) 
     const fill = if (config.manual) |m| m.formatter.fill else true;
     const line_length: usize = if (config.manual) |m| @intCast(m.formatter.length) else 65;
     while (lines.next()) |s| {
-        if (s.len == 0 and lines.index == null) break;
+        // gets1 uses Brdline, which only returns complete records.
+        if (lines.index == null and (!terminal or s.len == 0)) break;
+        if (!terminal and s.len >= @import("bio.zig").buffer_size) break;
         line += 1;
+        if (!terminal and s.len >= 5120) {
+            if (config.diagnostic) |d| d.line = line + 1;
+            return error.InputBufferTooSmall;
+        }
         if (!terminal or !starts(s, ".TS")) try out.print("{s}\n", .{s});
         if (!starts(s, ".TS")) continue;
         const start = line;
@@ -1474,12 +1492,30 @@ fn format(a: Allocator, input: Str, file: Str, out: *Io.Writer, config: Config) 
             line += 1;
             var text = raw;
             if (config.diagnostic) |d| d.line = line + 1;
+            if (!terminal) {
+                if (lines.index == null or raw.len >= @import("bio.zig").buffer_size) {
+                    if (specs) {
+                        if (config.diagnostic) |d| d.line = line;
+                        return t.fail("bad table specification character ");
+                    }
+                    // gettbl still emits the completed rows at EOF. A
+                    // full rule leaves its marker in the current buffer.
+                    const last = if (t.rows.items.len != 0) t.rows.items[t.rows.items.len - 1].raw else "";
+                    try t.emit(file, start, line, if (eq(last, "_") or eq(last, "=")) last else "");
+                    return;
+                }
+                if (line == start + 1 and raw.len >= 200) return error.InputBufferTooSmall;
+                if (!specs and raw.len >= 2000 -| t.stored_bytes) return error.InputBufferTooSmall;
+            }
             if (starts(text, ".TE")) {
                 if (terminal) try t.terminal() else try t.emit(file, start, line, text);
                 break;
             }
             if (starts(text, ".T&") or starts(text, ".TC")) {
-                if (!terminal) try t.rows.append(t.a, .{ .raw = text, .form = t.currentForm(row) });
+                if (!terminal) {
+                    t.stored_bytes += text.len + 1;
+                    try t.rows.append(t.a, .{ .raw = text, .form = t.currentForm(row) });
+                }
                 specs = true;
                 t.formats.clearRetainingCapacity();
                 row = 0;
@@ -1534,6 +1570,7 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
         var diagnostic = Diagnostic{ .file = file };
         format(a, input, file, out, .{ .whole_lines = whole_lines, .diagnostic = &diagnostic }) catch |err| {
             const message = switch (err) {
+                error.InputBufferTooSmall => "input buffer too small",
                 error.UnclosedBlock => "missing closing T}",
                 error.TooManyBlocks => "Too many text block diversions",
                 error.NoFieldCharacters => "couldn't find characters to use for delimiters",
@@ -1552,7 +1589,9 @@ test "table formatting, numeric fields and missing terminator" {
     var w = Io.Writer.Allocating.init(arena.allocator());
     try process(arena.allocator(), ".TS\ncenter,tab(:);\nl n.\nx:1.2\n.TE\n", "Input", &w.writer);
     try std.testing.expect(std.mem.find(u8, w.written(), "\x02\x031\x02\x02.2\x03\x02") != null);
-    try std.testing.expectError(error.MissingTableEnd, process(arena.allocator(), ".TS\nl.\n", "Input", &w.writer));
+    w.writer.end = 0;
+    try process(arena.allocator(), ".TS\nl.\npartial", "Input", &w.writer);
+    try std.testing.expect(std.mem.endsWith(u8, w.written(), ".35\n\n.if \\n-(b.=0 .nr c. \\n(.c-\\n(d.-2\n"));
 }
 
 test "terminal spans reserve width before following fields" {

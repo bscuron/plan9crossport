@@ -104,3 +104,26 @@ with tempfile.TemporaryDirectory() as tmp:
         check(table("n n", number + b"\t2.3\n\\^\t\\^\n\\^\t\\^\ne\tf"))
         for spec in ("n l, ^ l", "n l, ^t l", "n l, ^d l"):
             check(table(spec, number + b"\ta\n\tb\n\tc"))
+
+    # gets1 reads only newline-terminated records. At EOF gettbl still
+    # emits completed data rows and advances the physical line counter.
+    for suffix in (b"", b"partial", b"one\n", b"one\n.TE", b"one\n_\n",
+                   b"one\n=\n", b".nr x 3\n", b"T{\ntext\nT}\n"):
+        check(b"before\n.TS\nl.\n" + suffix)
+    check(b"before\npartial")
+    check(b".TS\nl\n")
+    check(table("l", b"T{\n.TS\nl.\nx\n.TE\nT}"))
+    check(table("l", b".TS\nl.\nx\n.TE"))
+
+    # Brdline and the smaller buffers in main, getcomm, gettext and
+    # gettbl have distinct limits. Keep partial output and line numbers.
+    for size in (5119, 5120, 8191, 8192):
+        check(b"before\n" + b"x" * size + b"\nafter\n")
+    for size in (199, 200):
+        check(b".TS\n" + b" " * (size - 2) + b"l.\nx\n.TE\n")
+    for size in (4095, 4096, 8192):
+        check(table("l", b"T{\n" + b"x" * size + b"\nT}"))
+    for prefix, space in ((b"", 2000), (b"hi\n", 1997), (b".sp 3\n", 1994),
+                          (b"x" * 1699 + b"\n", 300), (b"x" * 1700 + b"\n", 2000)):
+        for size in (space - 1, space):
+            check(table("l", prefix + b"x" * size))
