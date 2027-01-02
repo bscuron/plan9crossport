@@ -424,7 +424,21 @@ pub const Page = struct {
                 if (terminal and str.len != 0) try w.writeAll(".nh\n");
                 if (str.len != 0) {
                     if (starts(cmd, "B") or starts(cmd, "L") or (cmd.len == 2 and !eq(cmd, "MR") and !eq(cmd, "HR"))) try w.writeAll("\\%");
-                    try w.print("\\&{s}{s}\n", .{ str, if (cmd.len == 1 and !eq(cmd, "L")) @as(Str, "\\&") else "" });
+                    try w.print("\\&{s}", .{str});
+                    if (eq(cmd, "I") or eq(cmd, "B")) {
+                        // tmac.an separates all six argument slots with spaces.
+                        // Empty slots suppress sentence spacing without adding
+                        // an invisible word after a trailing font change.
+                        if (terminal) {
+                            var tail = raw_args;
+                            _ = macroArg(&tail);
+                            for (1..6) |_| {
+                                if (tail.len == 0) try w.writeByte(' ');
+                                _ = macroArg(&tail);
+                            }
+                        } else try w.writeAll("\\&");
+                    }
+                    try w.writeByte('\n');
                     heading = false;
                 }
                 if (terminal) try w.writeAll(".hy 14\n");

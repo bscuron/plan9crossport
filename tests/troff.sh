@@ -1421,3 +1421,26 @@ literal
 ROFF
 compare nroff
 compare troff
+
+# tmac.an .I and .B separate six slots, including missing arguments.
+# Font changes in the last occupied slot leave no word behind (mntgen.4).
+cat >"$tmp/in" <<'ROFF'
+.TH UNIT 1
+.SH NAME
+.I service \fR
+file.
+.br
+.B service \fR
+file.
+.br
+.I first.
+second
+.br
+.B one two three four five six.
+seven
+ROFF
+"$ref/troff" -N -man <"$tmp/in" >"$tmp/want"
+"$nine" troff -N -man <"$tmp/in" >"$tmp/have"
+cmp "$tmp/want" "$tmp/have"
+"$(dirname "$nine")/troff" -N -man <"$tmp/in" >"$tmp/have"
+cmp "$tmp/want" "$tmp/have"
