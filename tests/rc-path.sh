@@ -150,6 +150,17 @@ for script in \
     'status=(); ./showstatus' \
     'exit 7 8' \
     'exit -3' \
+    'echo $*(2-3) $*(3-) $*(4 2 2 1)' \
+    'echo $*(1-2 2-4 3-99)' \
+    'echo $*(0 0-2 2-1 5- -2 -1 +2 invalid 1-a)' \
+    'echo $*(02 1tail 3-4tail 1x-3 0x2)' \
+    'indices=(1 3- 2); echo $*($indices)' \
+    'x=(a b c d); y=$x(2-3); echo $#y $y' \
+    'x=(a b c d); y=$x(3-) echo $y; echo $#y' \
+    'x=(a b c d); y=$x(2-1); echo $#y' \
+    'x=(a b c d); ~ $x(2-4) b*d && echo span' \
+    'x=(a b c d); echo $x() $x(2-3) $x(1)' \
+    'echo $#1 $#4 $#5 $#*' \
     'x=(a b); ~ $x a*b && echo two' \
     'x=(a b); ~ $x(1 2) a*b && echo words' \
     '~ (a b) a b || echo no' \
