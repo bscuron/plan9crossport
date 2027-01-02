@@ -147,6 +147,19 @@ pub const Session = struct {
         defer a.free(line);
         var vars = try env.clone(a);
         defer vars.deinit();
+        // rc exports both prompt strings separated by SOH. Windows
+        // treats prompt and PROMPT as the same variable, so cmd would
+        // display rc's list separator and continuation prompt literally.
+        const shell = if (command.len == 0) defaultShell(env, wine) else command[0];
+        if (std.ascii.eqlIgnoreCase(std.fs.path.stem(std.fs.path.basenameWindows(shell)), "cmd")) {
+            if (env.get("PROMPT")) |value| {
+                if (std.mem.cutScalar(u8, value, 1)) |pair| {
+                    if (std.mem.eql(u8, pair[0], "% ")) {
+                        _ = vars.swapRemove("PROMPT");
+                    } else try vars.put("PROMPT", pair[0]);
+                }
+            }
+        }
         try vars.put("TERM", "dumb");
         try vars.put("termprog", program);
         try vars.put("TERM_PROGRAM", program);
