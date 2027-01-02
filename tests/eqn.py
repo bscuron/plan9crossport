@@ -1,4 +1,4 @@
-"""Compare eqn size operands, warning context and recovery with plan9port."""
+"""Compare eqn font and size operands, warning context and recovery with plan9port."""
 import os
 from pathlib import Path
 import subprocess
@@ -25,6 +25,12 @@ def check(data, *options):
 with tempfile.TemporaryDirectory() as tmp:
     check(b'.EQ\nsize "12pt" x sub i + down -25 y\n.EN\n', "-p2pt", "-s12pt")
     for flags in ((), ("-d",)):
+        fonts = (b"it", b"ital", b"bo", b"book", b"ro", b"roman", b"IT", b"CWlong",
+                 b"I", b"B", b"R")
+        check(b"".join(b'.EQ\ngfont ' + face + b'\nx "word"\n.EN\n.EQ\ny\n.EN\n'
+                       for face in fonts), *flags)
+        check(b".EQ\ngfont it\nx font it y z\n.EN\n", *flags)
+
         for body in (b"size bad x", b"gsize bad x", b"size bad\nx", b"gsize bad\nx",
                      b'size "bad size" x', b'gsize "12" x', b'size "" x',
                      b"x sub size bad y", b"x gsize bad y", b"x over gsize bad y",
