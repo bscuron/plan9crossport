@@ -210,7 +210,15 @@ with tempfile.TemporaryDirectory() as cwd:
                  "define foo {if 1 then {print $1}}\nfoo(4)",
                  "define foo {print $1}\ndefine go {if 1 then {foo($1)}}\ngo(4)"):
         comparisons.append((f".G1\n{case}\n.G2\n", ("-d", "-l")))
+    # Each row and call fills a fresh 100-slot frame. Unused slots still
+    # push empty strings in the trace, even after a longer invocation.
+    fields = [str(i) for i in range(1, 101)]
     for case in (
+        'define pair {print $1$2}\npair(1,3)\npair(1)',
+        'define row {print "$1$2"}\ncopy thru row until "END"\n1 2\n3\nEND\nrow(4)',
+        'copy thru {print $2$1} until "END"\n1\n2 3\nEND\nnameless(5)',
+        'define high {print $33+$100}\nhigh(' + ','.join(fields) + ')',
+        'copy thru {print $33+$100} until "END"\n' + ' '.join(fields) + '\nEND',
         'copy thru {print $1} until "END"\n1\nEND\nnameless(3)',
         'copy thru {print $1} until "END"\n1\nEND\n.G2\n.G1\nnameless(3)',
         'copy thru {print $1} until "END"\n1\nEND\ncopy thru {print $1+2} until "END"\n2\nEND\nnameless(3)',

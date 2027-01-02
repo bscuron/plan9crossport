@@ -66,6 +66,7 @@ const Deroff = struct {
     table: bool = false,
     left: u8 = 0,
     right: u8 = 0,
+    escapes: std.ArrayList(Escape) = .empty,
 
     fn macroText(d: *Deroff, s: Str, min: usize) !void {
         var rest = s;
@@ -97,8 +98,103 @@ const Deroff = struct {
         if (d.mode != 0 and punct(last)) try d.out.print(" {c}\n", .{last});
     }
 
-    fn clean(d: *Deroff, s: Str, macro: bool, buf: *Io.Writer) !bool {
+    const Escape = union(enum) { size, delimiter: u21 };
+
+    fn take(s: Str, pos: *usize) ?u21 {
+        const rune = utf.decode(s[pos.*..]) orelse return null;
+        pos.* += rune.width;
+        return rune.value;
+    }
+
+    // The C scanner shares a rune cursor across nested calls to backsl.
+    // Its initial blank can become a dash, or a size escape can back up
+    // over it and even over earlier text. Never back up before the line.
+    fn back(buf: *Io.Writer.Allocating) void {
+        const text = buf.written();
+        if (text.len == 0) return;
+        var i = text.len - 1;
+        while (i > 0 and text[i] & 0xc0 == 0x80) i -= 1;
+        buf.shrinkRetainingCapacity(i);
+    }
+
+    // Use an explicit stack for nested escapes. Each delimited argument
+    // resumes its own scan after all the escapes in it have returned.
+    fn escape(d: *Deroff, s: Str, pos: *usize, macro: bool, buf: *Io.Writer.Allocating, continuing: bool) !bool {
+        var last: u21 = '0';
+        var scan = !continuing;
+        if (scan) try buf.writer.writeByte(' ');
+        while (true) {
+            if (scan) {
+                last = take(s, pos) orelse break;
+                switch (last) {
+                    '\\' => if (macro or d.macro) continue,
+                    '"' => {
+                        pos.* = s.len;
+                        break;
+                    },
+                    's' => {
+                        if (pos.* == s.len) {
+                            // A bare size consumes the newline and skips
+                            // digits on the next line, even inside a motion.
+                            back(buf);
+                            return true;
+                        }
+                        if (take(s, pos).? == '\\') {
+                            try d.escapes.append(d.a, .size);
+                            continue;
+                        }
+                        while (pos.* < s.len and std.ascii.isDigit(s[pos.*])) pos.* += 1;
+                        last = '0';
+                        back(buf);
+                    },
+                    '$' => last = take(s, pos) orelse break,
+                    'f', 'n', '*', '(' => {
+                        if (last != '(') last = take(s, pos) orelse break;
+                        if (last == '(') {
+                            const first = take(s, pos) orelse break;
+                            last = take(s, pos) orelse break;
+                            if (d.mode != 0 and first == 'e' and last == 'm') {
+                                back(buf);
+                                try buf.writer.writeByte('-');
+                            }
+                        }
+                    },
+                    'b', 'x', 'v', 'h', 'w', 'o', 'l', 'L' => {
+                        const delim = take(s, pos) orelse break;
+                        try d.escapes.append(d.a, .{ .delimiter = delim });
+                    },
+                    else => {},
+                }
+            }
+            scan = false;
+            const frame = d.escapes.pop() orelse {
+                if (last == '%') back(buf);
+                return false;
+            };
+            switch (frame) {
+                .size => back(buf),
+                .delimiter => |delim| {
+                    while (take(s, pos)) |r| {
+                        last = r;
+                        if (r == delim) break;
+                        if (r == '\\') {
+                            try d.escapes.append(d.a, frame);
+                            scan = true;
+                            break;
+                        }
+                    } else break;
+                },
+            }
+        }
+        // An unfinished escape consumes the newline in place of its slot.
+        while (d.escapes.pop()) |frame| if (frame == .size) back(buf);
+        back(buf);
+        return false;
+    }
+
+    fn clean(d: *Deroff, s: Str, macro: bool, buf: *Io.Writer.Allocating, continuing: bool) !bool {
         var i: usize = 0;
+        if (continuing and try d.escape(s, &i, macro, buf, true)) return true;
         while (i < s.len) {
             const c = s[i];
             i += 1;
@@ -109,52 +205,13 @@ const Deroff = struct {
                     i += 1;
                     if (ch == '\\' and i < s.len) i += 1 else if (ch == '"') quoted = !quoted else if (ch == d.right and !quoted) break;
                 }
-                try buf.writeAll(if (d.mode != 0) " x" else " ");
+                try buf.writer.writeAll(if (d.mode != 0) " x" else " ");
             } else if (c == '\\') {
-                if (i == s.len) break;
-                if ((macro or d.macro) and s[i] == '\\' and i + 1 < s.len) i += 1;
-                const op = s[i];
-                i += 1;
-                switch (op) {
-                    '"' => break,
-                    '%' => continue,
-                    's' => {
-                        // A bare size escape consumes the newline and
-                        // continues over digits on the following line.
-                        if (i == s.len) return true;
-                        i += 1;
-                        while (i < s.len and std.ascii.isDigit(s[i])) i += 1;
-                        continue;
-                    },
-                    'f', 'n', '*', '(' => {
-                        if (op == '(' or (i < s.len and s[i] == '(')) {
-                            if (op != '(') i += 1;
-                            const name = s[i..@min(i + 2, s.len)];
-                            if (name.len < 2) break;
-                            i += name.len;
-                            if (d.mode != 0 and eq(name, "em")) {
-                                try buf.writeByte('-');
-                                continue;
-                            }
-                        } else if (i < s.len) i += 1 else break;
-                    },
-                    '$' => if (i < s.len) {
-                        i += 1;
-                    } else break,
-                    'b', 'x', 'v', 'h', 'w', 'o', 'l', 'L' => if (i < s.len) {
-                        const delim = s[i];
-                        i += 1;
-                        while (i < s.len and s[i] != delim) i += 1;
-                        if (i == s.len) break;
-                        i += 1;
-                    } else break,
-                    else => {},
-                }
-                try buf.writeByte(' ');
+                if (try d.escape(s, &i, macro, buf, false)) return true;
             } else if (d.table and c == 'T' and i < s.len and (s[i] == '{' or s[i] == '}')) {
                 i += 1;
-                try buf.writeByte(' ');
-            } else try buf.writeByte(c);
+                try buf.writer.writeByte(' ');
+            } else try buf.writer.writeByte(c);
         }
         return false;
     }
@@ -162,12 +219,13 @@ const Deroff = struct {
     fn emit(d: *Deroff, line: Str, macro: bool, min: usize) !void {
         var buf = Io.Writer.Allocating.init(d.a);
         defer buf.deinit();
+        const continuing = d.continued != null;
         if (d.continued) |prev| {
             try buf.writer.writeAll(prev.prefix);
             d.a.free(prev.prefix);
             d.continued = null;
         }
-        if (try d.clean(line, macro, &buf.writer)) {
+        if (try d.clean(line, macro, &buf, continuing)) {
             d.continued = .{ .prefix = try buf.toOwnedSlice(), .macro = macro, .min = min };
             return;
         }
@@ -429,6 +487,7 @@ pub fn run(io: Io, alloc: Allocator, argv: []const [:0]const u8, out: *Io.Writer
         var it = d.seen.keyIterator();
         while (it.next()) |name| alloc.free(name.*);
         d.seen.deinit(alloc);
+        d.escapes.deinit(alloc);
     }
     var args = argv;
     while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
@@ -484,4 +543,15 @@ test "deroff display and incomplete size escape continue across input boundaries
     _ = try d.process("also hidden\n.DE\nword\\s\n", 0);
     _ = try d.process("12more\n", 0);
     try std.testing.expectEqualStrings("before\n .\nwordmore\n", out.buffered());
+}
+
+test "deroff nested widths, sizes and shared motion delimiters" {
+    var buf: [128]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var d = Deroff{ .io = std.testing.io, .a = std.testing.allocator, .out = &out, .mode = 's' };
+    defer d.escapes.deinit(d.a);
+    _ = try d.process("one\\h'abc\\w'def'ghi'end\ntwo\\s\\n(xxend\nthree\\hλabc\\(emλend\n", 0);
+    _ = try d.process("four\\h'abc\\s\n", 0);
+    _ = try d.process("12def'end\n", 0);
+    try std.testing.expectEqualStrings("one end\ntwoend\nthree-end\nfourend\n", out.buffered());
 }

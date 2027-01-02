@@ -49,6 +49,26 @@ for example in cases:
     for options in ([], ["-w"], ["-ms"], ["-mm"], ["-ml"]):
         check(example.encode(), *options)
 
+# backsl recurses for sizes and inside delimited motion and width arguments.
+# Nested escapes can use the same delimiter and share the output cursor.
+nested = r"""one\h'abc\w'def'ghi'end
+two\h'abc\'ghi'end
+three\h'abc\(emghi'end
+four\s\n(xxhello
+five\s\w'abc'end
+six\h'abc\s+1ghi'end
+seven\h'abc\%ghi'end
+eight\h'abc\s+1ghi\s-1'end
+nine\s\s+1end
+ten\hλabc\wλxyλdefλend
+eleven\h'abc\s
+3ihi'end
+twelve\w|abc\h'\w|nested| x'!|zzz
+thirteen\fλbar\(λδtail
+"""
+for mode in ([], ["-w"], ["-ms"], ["-mm"], ["-ml"]):
+    check(nested.encode(), *mode)
+
 with tempfile.TemporaryDirectory() as directory:
     file = Path(directory) / "source"
     file.write_bytes(b"first\npartial")

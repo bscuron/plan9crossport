@@ -26,7 +26,10 @@ pub fn body(l: *Lexer) !Str {
     }
     return error.UnterminatedDefinition;
 }
-fn arguments(l: *Lexer, args: *[32]Str) !usize {
+const grap_max_args = 100;
+const pic_max_args = 32;
+
+fn arguments(l: *Lexer, args: []Str) !usize {
     // The lexer looks ahead one character, before skipping whitespace.
     if (at(l.rest) != '(') return 0;
     l.rest = l.rest[1..];
@@ -133,8 +136,10 @@ fn substitute(a: Alloc, text: Str, args: []const Str, events: ?*Events) !Str {
         const start = i + 1;
         while (i + 1 < text.len and std.ascii.isDigit(text[i + 1])) i += 1;
         const index = try std.fmt.parseInt(usize, text[start .. i + 1], 10);
-        if (index > 0 and index <= args.len) {
-            const arg = args[index - 1];
+        // Grap clears unused slots in each argument frame. Reading one
+        // still pushes and pops an empty string in the scanner trace.
+        if (index > 0 and index <= grap_max_args) {
+            const arg = if (index <= args.len) args[index - 1] else "";
             const offset = sub.items.len;
             if (events) |e| {
                 try e.append(a, .{ .offset = offset, .kind = .argument, .text = arg });
@@ -315,7 +320,7 @@ pub const Definitions = struct {
     // mode until the marker appears again or the copied file ends.
     pub fn swallowedStop(self: *Definitions, io: std.Io, a: Alloc, thru: *const mapping.Thru, skipped: Str, rest: *Str) !?Str {
         const stop = thru.until orelse return null;
-        var args: [32]Str = undefined;
+        var args: [pic_max_args]Str = undefined;
         if (try thruFields(a, std.mem.trimEnd(u8, skipped, "\n"), &args) == 0 or !std.mem.eql(u8, args[0], stop)) return null;
         var rows: std.ArrayList(u8) = .empty;
         while (rest.len != 0) {
@@ -471,8 +476,9 @@ pub const Definitions = struct {
                         const line = data[0..end];
                         const after = data.len - end;
                         data = data[@min(end + 1, data.len)..];
-                        var args: [32]Str = undefined;
-                        const n = try thruFields(a, line, &args);
+                        var slots: [grap_max_args]Str = undefined;
+                        const args = slots[0..if (self.grap) slots.len else pic_max_args];
+                        const n = try thruFields(a, line, args);
                         if (n == 0) {
                             if (debug_stream) try rows.append(a, .{ .text = "", .line = row_line, .offset = 0 });
                             continue;
@@ -554,13 +560,14 @@ pub const Definitions = struct {
                     }
                 }
             } else if (self.map.get(word)) |text| {
-                var args: [32]Str = undefined;
+                var slots: [grap_max_args]Str = undefined;
+                const args = slots[0..if (self.grap) slots.len else pic_max_args];
                 // picl reads one character past the name, popping finished
                 // macro frames. In apply(show)(x), show takes (x) from
                 // the caller even though its own expansion ends at show.
                 const source = frame.remaining();
                 const ahead = source.rest;
-                const n = try arguments(source, &args);
+                const n = try arguments(source, args);
                 const extra = if (source == &l) "" else ahead[0 .. ahead.len - source.rest.len];
                 const here = base + result.items.len;
                 var call: usize = 0;
@@ -574,7 +581,7 @@ pub const Definitions = struct {
                     // The name and arguments can come from different frames.
                     if (extra.len != 0) {
                         var joined = Lexer{ .rest = invocation[word.len..] };
-                        _ = try arguments(&joined, &args);
+                        _ = try arguments(&joined, args);
                     }
                     try pending.emit(a, e, first, here);
                     // Bare identifiers look one character ahead, which

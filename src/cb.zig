@@ -24,7 +24,9 @@ fn scan(a: Allocator, input: Str) ![]Token {
     var i: usize = 0;
     while (i < input.len) {
         const start = i;
-        while (i < input.len and std.ascii.isWhitespace(input[i])) i += 1;
+        // The main cb scanner handles only spaces, tabs and LF as layout.
+        // CR, vertical tab and form feed pass through as ordinary bytes.
+        while (i < input.len and std.mem.findScalar(u8, " \t\n", input[i]) != null) i += 1;
         if (i == input.len) break;
         const begin = i;
         const rest = input[begin..];
@@ -192,9 +194,9 @@ const Style = struct {
             const row_close = closing and block == .initializer and !paired and (eq(next, ",") or (sinit and eq(next, "}")));
             const case = any(s, &.{ "case", "default" });
             const after_tag = eq(prev, "}") and declaration and !break_line;
-            const continued = (parens != 0 or (!declaration and !typeKeyword(prev))) and newlines > 0 and !break_line and depth > 0 and !closing and !brace and !eq(prev, "else") and !eq(prev, "do");
+            const continued = (parens != 0 or (!declaration and !typeKeyword(prev))) and newlines > 0 and !break_line and depth > 0 and !brace and !eq(prev, "else") and !eq(prev, "do");
             var split = break_line or newlines != 0;
-            if (continued and style.join) split = false;
+            if (continued and style.join and (!closing or parent == .code)) split = false;
             if ((style.strict and struct_type) or (after_tag and newlines == 1)) split = false;
             if (style.strict and brace and depth > 0 and eq(prev, ")")) split = false;
             if (closing) {
@@ -205,9 +207,9 @@ const Style = struct {
                 _ = blocks.pop();
                 if (!row_close) depth -|= 1;
                 extra = 0;
-                // cb emits a data initializer's closing brace at the
-                // current text position, preceded by the outer indentation.
-                if (block == .code or block == .aggregate or eq(prev, "}")) split = true;
+                // Only a completed statement forces a line break before
+                // the brace. Unfinished statements are flushed in place.
+                if (eq(prev, "}")) split = true;
                 if (row_close) split = eq(prev, "}");
             }
             if (t.kind == .comment and newlines == 0) split = false;
@@ -240,15 +242,28 @@ const Style = struct {
                 spacing = if (after_tag and newlines == 1) t.gap[gap.len + 1 ..] else if (newlines != 0) " " else gap;
                 if (eq(prev, "}") and (eq(s, "else") or (style.strict and eq(s, "while")))) spacing = " ";
                 if (style.strict and t.kind != .comment) {
-                    if (!prev_binary and any(prev, &.{ "*", "&", "-" }) and gap.len > 0 and gap[0] == ' ') spacing = gap[1..];
                     if (typeKeyword(prev) and gap.len != 0 and !eq(s, ")")) {
                         spacing = if (parens == 0 and dataType(prev) and !typeKeyword(s)) "\t" else " ";
                     } else if (struct_type or any(prev, &.{ "struct", "union", "enum" })) {
                         spacing = " ";
-                    } else if (control(prev) or any(prev, &.{ "else", "do", ",", ";" }) or op or prev_binary or brace) spacing = " " else if (any(s, &.{ ";", ",", ")", "]", "." }) or any(prev, &.{ "(", "[", ".", "->" })) spacing = "";
+                    } else if (control(prev) or any(prev, &.{ "else", "do", ";" })) {
+                        spacing = " ";
+                    } else if (newlines == 0) {
+                        // gotop consumes at most one literal space. Binary
+                        // operators and commas emit one back. putspace
+                        // before an operator skips only an existing space.
+                        const pad = prev_binary or eq(prev, ",");
+                        if (spacing.len > 0 and spacing[0] == ' ') {
+                            if (!pad and any(prev, &.{ "*", "&", "-", "++", "--", "!", "~", "->" })) spacing = spacing[1..];
+                        } else if (pad) {
+                            spacing = if (spacing.len == 0) " " else try std.mem.concat(a, u8, &.{ " ", spacing });
+                        }
+                        if ((op or brace) and !std.mem.endsWith(u8, spacing, " ")) {
+                            spacing = if (spacing.len == 0) " " else try std.mem.concat(a, u8, &.{ spacing, " " });
+                        }
+                    }
                 }
                 if (style.strict and (row_close or (hidden_open and eq(prev, "{")) or (eq(prev, "}") and (t.kind == .atom or eq(s, "*"))))) spacing = " ";
-                if (closing and !row_close and (block == .initializer or block == .enumeration)) try w.splatByteAll('\t', indent);
                 // putch tests the current column at a breakable character.
                 // An operator is emitted before breaking, a space is dropped.
                 const boundary = if (style.strict) prev_binary or (op and gap.len == 0) or eq(prev, ",") else spacing.len != 0 or prev_binary;
@@ -268,12 +283,15 @@ const Style = struct {
                 column = indent * 8;
                 if (style.strict and parent == .initializer and ((brace and !row_open) or row_close)) spacing = " ";
                 if (style.strict and op and newlines != 0) spacing = " ";
-                if (continued and !style.join) {
+                if (continued and !style.join and !closing) {
                     try w.writeAll("    ");
                     column += 4;
                 }
             }
             try w.writeAll(spacing);
+            // outs writes the unfinished statement before ptabs emits
+            // the enclosing indentation on the same line.
+            if (closing and !row_close and !split and index > 0) try w.splatByteAll('\t', indent);
             try w.writeAll(s);
             column += spacing.len + s.len;
             if (pending and (t.kind == .unfinished_quote or t.kind == .unfinished_comment)) {

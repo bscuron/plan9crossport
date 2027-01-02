@@ -8,10 +8,10 @@ const Sample = struct {
     fn value(s: Sample, key: Str, v: u64, scale: u64) !void {
         try s.out.print("{s} ={d} {d}\n", .{ key, v, scale });
     }
-    fn count(s: Sample, key: Str, v: u64, scale: u64) !void {
+    fn count(s: Sample, key: Str, v: anytype, scale: u64) !void {
         try s.out.print("{s} {d} {d}\n", .{ key, v, scale });
     }
-    fn cpu(s: Sample, user: u64, sys: u64, idle: u64, hz: u64) !void {
+    fn cpu(s: Sample, user: anytype, sys: @TypeOf(user), idle: @TypeOf(user), hz: u64) !void {
         try s.count("user", user, hz);
         try s.count("sys", sys, hz);
         try s.count("cpu", user +% sys, hz);
@@ -21,29 +21,35 @@ const Sample = struct {
         if (n >= 0 and n < 1e12) try s.value("load", @intFromFloat(n * 1000), 1000);
     }
 };
-const Net = struct {
-    ip: u64 = 0,
-    op: u64 = 0,
-    ib: u64 = 0,
-    ob: u64 = 0,
-    errors: u64 = 0,
-    fn emit(n: Net, s: Sample, scale: u64, bsd: bool) !void {
-        if (!bsd) {
-            try s.count("etherb", n.ib +% n.ob, scale * 1000000);
-            try s.count("ether", n.ip +% n.op, scale * 1000);
-            try s.count("ethererr", n.errors, scale * 1000);
+// Linux reads signed vlong values, OpenBSD reports unsigned counters.
+fn Net(comptime host: enum { linux, openbsd }) type {
+    const bsd = host == .openbsd;
+    const T = if (bsd) u64 else i64;
+    return struct {
+        ip: T = 0,
+        op: T = 0,
+        ib: T = 0,
+        ob: T = 0,
+        errors: T = 0,
+        fn emit(n: @This(), s: Sample, scale: u64) !void {
+            const byte_scale = if (bsd) 1000000 else scale * 1000;
+            if (!bsd) {
+                try s.count("etherb", n.ib +% n.ob, scale * 1000000);
+                try s.count("ether", n.ip +% n.op, scale * 1000);
+                try s.count("ethererr", n.errors, scale * 1000);
+            }
+            try s.count("etherin", n.ip, scale * 1000);
+            try s.count("etherout", n.op, scale * 1000);
+            try s.count("etherinb", n.ib, byte_scale);
+            try s.count("etheroutb", n.ob, byte_scale);
+            if (bsd) {
+                try s.count("ethererr", n.errors, 1000);
+                try s.count("ether", n.ip +% n.op, 1000);
+                try s.count("etherb", n.ib +% n.ob, 1000000);
+            }
         }
-        try s.count("etherin", n.ip, scale * 1000);
-        try s.count("etherout", n.op, scale * 1000);
-        try s.count("etherinb", n.ib, scale * 1000000);
-        try s.count("etheroutb", n.ob, scale * 1000000);
-        if (bsd) {
-            try s.count("ethererr", n.errors, 1000);
-            try s.count("ether", n.ip +% n.op, 1000);
-            try s.count("etherb", n.ib +% n.ob, 1000000);
-        }
-    }
-};
+    };
+}
 extern "c" fn getloadavg(*[3]f64, c_int) c_int;
 const Interface = extern struct {
     next: ?*Interface,
@@ -102,7 +108,7 @@ fn bsdStats(io: Io, s: Sample) !void {
     if (getifaddrs(&first) != 0) return;
     defer if (first) |f| freeifaddrs(f);
     var it = first;
-    var net = Net{};
+    var net = Net(.openbsd){};
     while (it) |entry| : (it = entry.next) {
         const addr = entry.addr orelse continue;
         if (addr[1] != 18) continue;
@@ -113,7 +119,7 @@ fn bsdStats(io: Io, s: Sample) !void {
         net.ob +%= d.ob;
         net.errors +%= d.errors;
     }
-    try net.emit(s, 1, true);
+    try net.emit(s, 1);
 }
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
@@ -142,20 +148,36 @@ fn device(name: Str) bool {
     }
     return false;
 }
+const numbers = @import("strtol.zig");
+
 fn proc(s: Sample, kind: Str, bytes: Str) !void {
-    var net = Net{};
+    var net = Net(.linux){};
     var interfaces: u64 = 0;
-    var total: u64 = 0;
-    var free: u64 = 0;
-    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
-    while (lines.next()) |line| {
-        var it = std.mem.tokenizeAny(u8, line, " :\t");
+    var total: i64 = 0;
+    var swap: i64 = 0;
+    var free: i64 = 0;
+    var lines = std.mem.splitScalar(u8, std.mem.sliceTo(bytes, 0), '\n');
+    // getfields leaves all remaining input in its last field.
+    for (0..100) |index| {
+        const line = if (index == 99) lines.rest() else lines.next() orelse break;
+        var it = std.mem.tokenizeAny(u8, line, if (eq(kind, "net/dev")) " :\t\r\n" else " \t\r\n");
         const key = it.next() orelse continue;
-        var fields: [16]u64 = @splat(0);
-        for (&fields) |*v| v.* = std.fmt.parseInt(u64, it.next() orelse break, 10) catch 0;
+        if (eq(kind, "capacity")) {
+            const battery = numbers.atoi(key);
+            if (battery != -1) try s.out.print("battery ={d} 100\n", .{battery});
+            return;
+        }
+        if (eq(kind, "loadavg")) return s.load(@import("atof.zig").atof(key));
+        var fields: [16]i64 = undefined;
+        var len: usize = 0;
+        while (len < fields.len) : (len += 1) fields[len] = numbers.atol(it.next() orelse break);
+        if (len == 0) continue;
         const n = fields[0];
-        if (eq(kind, "net/dev")) {
-            if (!device(key)) continue;
+        if (eq(kind, "net/wireless")) {
+            if (len >= 2 and key[0] == 'w' and key[key.len - 1] == ':' and device(key[0 .. key.len - 1]))
+                try s.out.print("802.11 ={d} 100\n", .{fields[1]});
+        } else if (eq(kind, "net/dev")) {
+            if (len < 15 or !device(key)) continue;
             interfaces += 1;
             net.ib +%= n;
             net.ip +%= fields[1];
@@ -163,25 +185,38 @@ fn proc(s: Sample, kind: Str, bytes: Str) !void {
             net.op +%= fields[9];
             net.errors +%= fields[2] +% fields[10];
         } else if (eq(kind, "meminfo")) {
-            if (eq(key, "MemTotal") or eq(key, "SwapTotal")) total = n;
-            if (eq(key, "MemFree") or eq(key, "Buffers") or eq(key, "Cached")) free +%= n;
-            if (eq(key, "Cached") and total >= free) try s.value("mem", total - free, total);
-            if (eq(key, "SwapFree") and total >= n) try s.value("swap", total - n, total);
-        } else if (eq(key, "cpu")) try s.cpu(n, fields[2], fields[3], 100) else if (eq(key, "intr")) try s.count("intr", n, 1000) else if (eq(key, "ctxt")) try s.count("context", n, 10000) else if (eq(key, "processes")) try s.count("fork", n, 1000) else if (eq(key, "pgfault")) try s.count("fault", n, 100000);
+            if (len < 2) continue;
+            if (eq(key, "Mem:") or eq(key, "Swap:")) {
+                try s.out.print("{s} ={d} {d}\n", .{ if (eq(key, "Mem:")) "mem" else "swap", @divTrunc(fields[1], 1024), @divTrunc(n, 1024) });
+            }
+            if (eq(key, "MemTotal:")) total = n;
+            if (eq(key, "SwapTotal:")) swap = n;
+            if (eq(key, "MemFree:") or eq(key, "Buffers:") or eq(key, "Cached:")) free +%= n;
+            if (eq(key, "Cached:") and total >= free) try s.out.print("mem ={d} {d}\n", .{ total -% free, total });
+            if (eq(key, "SwapFree:") and swap >= n) try s.out.print("swap ={d} {d}\n", .{ swap -% n, swap });
+        } else if (eq(kind, "stat")) {
+            if (eq(key, "cpu") and len >= 4) try s.cpu(n, fields[2], fields[3], 100);
+            if (eq(key, "intr")) try s.count("intr", n, 1000);
+            if (eq(key, "ctxt")) try s.count("context", n, 10000);
+            if (eq(key, "processes")) try s.count("fork", n, 1000);
+        } else if (eq(kind, "vmstat") and eq(key, "pgfault")) try s.count("fault", n, 100000);
     }
-    if (eq(kind, "net/dev")) try net.emit(s, interfaces, false);
+    if (eq(kind, "net/dev")) try net.emit(s, interfaces);
 }
-fn linuxStats(io: Io, s: Sample) !void {
-    var buf: [65536]u8 = undefined;
-    const cwd = Io.Dir.cwd();
-    if (cwd.readFile(io, "/sys/class/power_supply/BAT0/capacity", &buf)) |data| try s.value("battery", std.fmt.parseInt(u8, std.mem.trim(u8, data, " \n"), 10) catch 0, 100) else |_| {}
-    if (cwd.readFile(io, "/proc/loadavg", &buf)) |data| try s.load(std.fmt.parseFloat(f64, std.mem.sliceTo(data, ' ')) catch 0) else |_| {}
-    for ([_]Str{ "/proc/meminfo", "/proc/net/dev", "/proc/stat", "/proc/vmstat" }) |path| {
-        const fd = cwd.openFile(io, path, .{}) catch continue;
+
+pub fn linuxStats(io: Io, root: Io.Dir, out: *Io.Writer) !void {
+    var buf: [16383]u8 = undefined;
+    const s = Sample{ .out = out };
+    for ([_]Str{ "sys/class/power_supply/BAT0/capacity", "proc/loadavg", "proc/meminfo", "proc/net/dev", "proc/stat", "proc/vmstat", "proc/net/wireless" }) |path| {
+        const kind = if (std.mem.startsWith(u8, path, "proc/")) path[5..] else "capacity";
+        const fd = root.openFile(io, path, .{}) catch {
+            // xnet prints zero totals even when /proc/net/dev is absent.
+            if (eq(kind, "net/dev")) try proc(s, kind, "");
+            continue;
+        };
         defer fd.close(io);
-        var reader = fd.readerStreaming(io, &.{});
-        const n = try reader.interface.readSliceShort(&buf);
-        try proc(s, path[6..], buf[0..n]);
+        const n = fd.readStreaming(io, &.{&buf}) catch 0;
+        try proc(s, kind, buf[0..n]);
     }
 }
 const MemStatus = extern struct { size: u32 = 64, load: u32 = 0, physical: u64 = 0, available: u64 = 0, commit: u64 = 0, unused: u64 = 0, other: [3]u64 = @splat(0) };
@@ -217,10 +252,12 @@ pub fn run(io: Io, env: *const std.process.Environ.Map, args: []const [:0]const 
         }
     }
     const sample = Sample{ .out = out };
+    const root = if (os == .linux) try Io.Dir.openDirAbsolute(io, "/", .{}) else {};
+    defer if (os == .linux) root.close(io);
     while (true) {
         try Io.sleep(io, .fromMilliseconds(900), .awake);
         switch (os) {
-            .linux => try linuxStats(io, sample),
+            .linux => try linuxStats(io, root, out),
             .windows => try windowsStats(sample),
             .openbsd, .netbsd, .freebsd, .macos, .dragonfly => try bsdStats(io, sample),
             else => return error.UnsupportedHost,
@@ -236,4 +273,18 @@ test "Linux CPU, memory and interface counters" {
     try proc(s, "stat", "cpu 12 1 3 100\n");
     try std.testing.expectEqualStrings("mem =864 1024\nuser 12 100\nsys 3 100\ncpu 15 100\nidle 100 100\n", w.buffered());
     try std.testing.expect(device("wlp1s0") and device("enp3s1f0") and !device("lo"));
+}
+
+test "Linux collector keeps swap separate and reports wireless quality and network scales" {
+    var buf: [512]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    const s = Sample{ .out = &w };
+    try proc(s, "capacity", "-1\n");
+    try proc(s, "meminfo", "MemTotal: 1024 kB\nSwapTotal: 128 kB\nCached: 100 kB\nSwapFree: 32 kB\n");
+    try proc(s, "net/dev", "eth1: 1 2\neth0:123 4 1 0 0 0 0 0 456 7 2 0 0 0 0 0\n");
+    try proc(s, "net/wireless", " wlan0: 0000 68. -40.\neth0: 0000 20\nwlp2s0: 0000 32.\n");
+    try std.testing.expectEqualStrings("mem =924 1024\nswap =96 128\n" ++
+        "etherb 579 1000000\nether 11 1000\nethererr 3 1000\n" ++
+        "etherin 4 1000\netherout 7 1000\netherinb 123 1000\netheroutb 456 1000\n" ++
+        "802.11 =68 100\n802.11 =32 100\n", w.buffered());
 }
