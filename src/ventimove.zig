@@ -1,6 +1,7 @@
 // Move verified Venti clumps to a server, or mirror a partition between
 // regular files. Positional IO keeps the arena geometry explicit.
 const std = @import("std");
+const vp = @import("ventipart.zig");
 const Io = std.Io;
 const Str = []const u8;
 const Alloc = std.mem.Allocator;
@@ -152,9 +153,9 @@ pub fn mirror(io: Io, a: Alloc, argv: Args) !u8 {
         };
     }
     if (args.len < 2 or args.len > 3) return error.Usage;
-    const src = try locked(io, args[0], false);
+    const src = try vp.locked(io, args[0], false);
     defer src.close();
-    const dst = try locked(io, args[1], true);
+    const dst = try vp.locked(io, args[1], true);
     defer dst.close();
     const source = try va.Partition.open(a, src);
     defer source.deinit(a);
@@ -190,13 +191,13 @@ pub fn mirror(io: Io, a: Alloc, argv: Args) !u8 {
         while (pos < trailer) {
             const n = @min(buf.len, trailer - pos);
             try s.disk.read(pos, buf[0..n]);
-            try file.writePositionalAll(io, buf[0..n], d.disk.offset + pos);
+            try vp.write(d.disk, buf[0..n], pos);
             pos += n;
         }
         try file.sync(io);
         const tail = buf[0..s.head.blocksize];
         try s.disk.read(trailer, tail);
-        try file.writePositionalAll(io, tail, d.disk.offset + trailer);
+        try vp.write(d.disk, tail, trailer);
         try file.sync(io);
         const copy = try va.Arena.open(d.disk, a);
         try verify(io, a, &copy);

@@ -1,6 +1,7 @@
 // Reconstruct an arena map, reverse directories and trailer counters from
 // intact headers and complete clump records. Never rewrite clump payloads.
 const std = @import("std");
+const vp = @import("ventipart.zig");
 const mem = std.mem;
 const Io = std.Io;
 const Alloc = mem.Allocator;
@@ -33,7 +34,7 @@ const Plan = struct {
     fn apply(p: *Plan) !void {
         if (p.changes.items.len == 0) return;
         const file = p.disk.source.file;
-        for (p.changes.items) |item| try file.writePositionalAll(p.disk.io, item.bytes, item.off);
+        for (p.changes.items) |item| try vp.write(p.disk, item.bytes, item.off);
         try file.sync(p.disk.io);
     }
 
@@ -51,7 +52,7 @@ const Plan = struct {
         if (h.magic == 0 or h.size < 3 * bs) return error.BadArenaSize;
         const data = try p.a.alloc(u8, 65535);
         defer p.a.free(data);
-        const base = ar.disk.offset;
+        const base = ar.disk.offset - p.disk.offset;
         const per = bs / 25;
         var stats = va.Stats{ .used = 0, .clumps = 0, .compressed = 0, .uncompressed = 0, .sealed = false };
         var first: u32 = 0;
@@ -144,7 +145,7 @@ const Plan = struct {
         var writer = Io.Writer.fixed(mapping);
         try writer.print("{d}\n", .{arenas.items.len});
         for (arenas.items, selected) |*ar, chosen| {
-            try writer.print("{s}\t{d}\t{d}\n", .{ mem.sliceTo(&ar.head.name, 0), ar.disk.offset, ar.disk.offset + ar.disk.size });
+            try writer.print("{s}\t{d}\t{d}\n", .{ mem.sliceTo(&ar.head.name, 0), ar.disk.offset - d.offset, ar.disk.offset - d.offset + ar.disk.size });
             if (chosen) try p.scan(ar, verbose);
         }
         const actual = try p.a.alloc(u8, mapping.len);
@@ -158,7 +159,7 @@ const Plan = struct {
 };
 
 pub fn check(io: Io, a: Alloc, path: Str, names: Args, verbose: bool) !void {
-    const d = try move.locked(io, path, true);
+    const d = try vp.locked(io, path, true);
     defer d.close();
     const part = try va.Partition.open(a, d);
     defer part.deinit(a);
@@ -197,7 +198,7 @@ pub fn run(io: Io, a: Alloc, argv: Args) !u8 {
         };
     }
     if (args.len == 0 or args.len > 2) return error.Usage;
-    const d = try move.locked(io, args[0], fix);
+    const d = try vp.locked(io, args[0], fix);
     defer d.close();
     var plan = Plan{ .a = a, .disk = d };
     defer plan.deinit();
@@ -252,7 +253,7 @@ fn resealOne(io: Io, a: Alloc, ar: *const va.Arena, force: bool) !void {
     updated.update(tail);
     updated.final(score);
     const file = ar.disk.source.file;
-    try file.writePositionalAll(io, tail, ar.disk.offset + trailer);
+    try vp.write(ar.disk, tail, trailer);
     try file.sync(io);
     std.debug.print("{s}: resealed: {x}\n", .{ name, score });
     try move.verify(io, a, ar);
@@ -277,7 +278,7 @@ pub fn reseal(io: Io, a: Alloc, argv: Args) !u8 {
         };
     }
     if (args.len < 2) return resealUsage();
-    const d = try move.locked(io, args[0], true);
+    const d = try vp.locked(io, args[0], true);
     defer d.close();
     const part = try va.Partition.open(a, d);
     defer part.deinit(a);

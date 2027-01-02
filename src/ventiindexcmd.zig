@@ -1,4 +1,5 @@
 const std = @import("std");
+const vp = @import("ventipart.zig");
 const Io = std.Io;
 const Alloc = std.mem.Allocator;
 const Str = []const u8;
@@ -9,7 +10,7 @@ const vt = @import("venti.zig");
 const va = @import("ventiarena.zig");
 const Disk = @import("diskfs.zig").Disk;
 const Cache = @import("diskfs.zig").Cache;
-const locked = @import("ventimove.zig").locked;
+const locked = vp.locked;
 const value = @import("services.zig").value;
 
 fn eq(a: Str, b: Str) bool {
@@ -40,8 +41,8 @@ pub fn fmtSection(io: Io, a: Alloc, argv: Args) !u8 {
     defer disk.close();
     const header = try ix.Section.init(io, version, bs, disk.size, args[0]);
     const file = disk.source.file;
-    if (version == 1 and !skip) try ix.clear(io, a, file, va.blank, mem.alignBackward(u64, disk.size, bs));
-    try file.writePositionalAll(io, &header.pack(), va.blank);
+    if (version == 1 and !skip) try ix.clear(a, disk, va.blank, mem.alignBackward(u64, disk.size, bs));
+    try vp.write(disk, &header.pack(), va.blank);
     try file.sync(io);
     std.debug.print("fmtisect {s}: {d} buckets of {d} entries, {d} bytes for index map\n", .{ args[1], header.blocks, header.capacity(), ix.table_size });
     return 0;
@@ -70,8 +71,8 @@ pub fn fmtBloom(io: Io, a: Alloc, argv: Args) !u8 {
     const bloom = try ix.Bloom.init(if (size != 0) size else d.size, blocks, hashes);
     if (bloom.size > d.size) return error.FileTooSmall;
     const file = d.source.file;
-    try ix.clear(io, a, file, 0, bloom.size);
-    try file.writePositionalAll(io, &bloom.pack(), 0);
+    try ix.clear(a, d, 0, bloom.size);
+    try vp.write(d, &bloom.pack(), 0);
     try file.sync(io);
     std.debug.print("fmtbloom: using {d}MB, {d} hashes/score, best up to {d} blocks\n", .{ bloom.size / (1024 * 1024), bloom.hashes, @as(u64, bloom.size) * 8 / (bloom.hashes * 10 / 7) });
     return 0;
@@ -206,11 +207,11 @@ const Index = struct {
             }
         }
         for (sections) |s| {
-            try s.disk.source.file.writePositionalAll(idx.io, buf, s.h.table());
+            try vp.write(s.disk, buf, s.h.table());
             try s.disk.source.file.sync(idx.io);
         }
         for (sections) |s| {
-            try s.disk.source.file.writePositionalAll(idx.io, &s.h.pack(), va.blank);
+            try vp.write(s.disk, &s.h.pack(), va.blank);
             try s.disk.source.file.sync(idx.io);
         }
     }
@@ -383,7 +384,7 @@ fn process(idx: *Index, names: []const Str, want_bloom: bool, limit: ?u64) !void
                 p += n;
             }
         } else {
-            try d.source.file.writePositionalAll(idx.io, bits, 0);
+            try vp.write(d, bits, 0);
             try d.source.file.sync(idx.io);
         }
     }
@@ -418,7 +419,7 @@ fn applyBatch(idx: *Index, names: []const Str, div: u64, lo: u32, hi: u32, recor
             mem.writeInt(u16, buf[0..2], @intCast(pos - first), .big);
             mem.writeInt(u32, buf[2..6], h.bucket_magic, .big);
             @memcpy(buf[6..][0..wanted.len], wanted);
-            try s.disk.source.file.writePositionalAll(idx.io, buf, off);
+            try vp.write(s.disk, buf, off);
         }
     }
 }
@@ -725,7 +726,7 @@ pub const Online = struct {
                 const wanted = bits[pos..][0..n];
                 if (!eq(o.buf[0..n], wanted)) {
                     if (!fix) return error.BloomMismatch;
-                    try disk.source.file.writePositionalAll(o.idx.io, wanted, base + pos);
+                    try vp.write(disk, wanted, base + pos);
                 }
                 pos += n;
             }
@@ -788,7 +789,7 @@ pub const Online = struct {
         var bucket = try ix.Bucket.open(o.buf, s.h.bucket_magic);
         try bucket.insert(.{ .score = score, .kind = kind, .length = length, .address = address, .blocks = @intCast((@as(u32, stored) + va.Clump.size + 511) / 512) });
         const io = o.idx.io;
-        try s.disk.source.file.writePositionalAll(io, o.buf, o.off);
+        try vp.write(s.disk, o.buf, o.off);
         try s.disk.source.file.sync(io);
         if (o.filter) |f| {
             const d = o.idx.bloom_disk.?;
@@ -800,7 +801,7 @@ pub const Online = struct {
                 try d.read(off, &word);
                 const old = word;
                 setBit(&word, bit);
-                if (!eq(&old, &word)) try d.source.file.writePositionalAll(io, &word, off);
+                if (!eq(&old, &word)) try vp.write(d, &word, off);
             }
             try d.source.file.sync(io);
         }

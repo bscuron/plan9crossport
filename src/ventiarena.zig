@@ -1,5 +1,6 @@
 // Venti arena partitions and v4/v5 arena records.
 const std = @import("std");
+const vp = @import("ventipart.zig");
 const Io = std.Io;
 const mem = std.mem;
 const Alloc = mem.Allocator;
@@ -445,12 +446,17 @@ pub const Layout = struct {
     clear: bool = false,
 
     pub fn format(l: Layout, io: Io, a: Alloc, file: Io.File, prefix: Str) !usize {
+        const info = try file.stat(io);
+        if (info.kind != .file) return error.ExpectedRegularFile;
+        return l.formatPartition(a, .{ .io = io, .size = info.size, .source = .{ .file = file } }, prefix);
+    }
+
+    fn formatPartition(l: Layout, a: Alloc, disk: Disk, prefix: Str) !usize {
+        const io = disk.io;
         if (!validSize(l.block) or l.arena < 1024 * 1024 or l.arena % l.block != 0) return error.BadArenaSize;
         if (prefix.len == 0 or prefix.len > 63) return error.BadName;
         for (prefix) |c| if (c <= 32 or c >= 127) return error.BadName;
-        const info = try file.stat(io);
-        if (info.kind != .file) return error.ExpectedRegularFile;
-        const total = mem.alignBackward(u64, info.size, l.block);
+        const total = mem.alignBackward(u64, disk.size, l.block);
         const tab = mem.alignForward(u32, blank + 512, l.block);
         const len = 512 * 1024;
         const first = tab + len;
@@ -476,7 +482,7 @@ pub const Layout = struct {
         if (l.clear) {
             @memset(block, 0);
             var pos: u64 = blank;
-            while (pos < total) : (pos += l.block) try file.writePositionalAll(io, block, pos);
+            while (pos < total) : (pos += l.block) try vp.write(disk, block, pos);
         }
         for (0..@as(usize, @intCast(n))) |i| {
             const lo = first + i * l.arena;
@@ -492,22 +498,22 @@ pub const Layout = struct {
                 while (magic == old_clump_magic or magic == 0) io.random(mem.asBytes(&magic));
                 mem.writeInt(u32, block[84..88], magic, .big);
             }
-            try file.writePositionalAll(io, block, lo);
+            try vp.write(disk, block, lo);
             mem.writeInt(u32, block[0..4], tail_magic, .big);
             @memset(block[72..], 0);
             if (l.version == 5) mem.writeInt(u32, block[88..92], magic, .big);
-            try file.writePositionalAll(io, block, hi - l.block);
+            try vp.write(disk, block, hi - l.block);
             @memset(block, 0);
-            try file.writePositionalAll(io, block, lo + l.block);
+            try vp.write(disk, block, lo + l.block);
         }
-        try file.writePositionalAll(io, mapping, tab);
+        try vp.write(disk, mapping, tab);
         @memset(block, 0);
         mem.writeInt(u32, block[0..4], part_magic, .big);
         mem.writeInt(u32, block[4..8], 3, .big);
         mem.writeInt(u32, block[8..12], l.block, .big);
         mem.writeInt(u32, block[12..16], first, .big);
-        try file.writePositionalAll(io, block[0..512], blank);
-        try file.sync(io);
+        try vp.write(disk, block[0..512], blank);
+        try disk.source.file.sync(io);
         return @intCast(n);
     }
 };
@@ -533,9 +539,9 @@ pub fn fmtArenas(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
     }
     if (args.len != 2) return error.Usage;
     layout.clear = layout.version == 4 and !skip;
-    const file = try Io.Dir.cwd().openFile(io, args[1], .{ .mode = .read_write, .follow_symlinks = false });
-    defer file.close(io);
-    const n = try layout.format(io, a, file, args[0]);
+    const disk = try vp.locked(io, args[1], true);
+    defer disk.close();
+    const n = try layout.formatPartition(a, disk, args[0]);
     std.debug.print("fmtarenas {s}: {d} arenas\n", .{ args[1], n });
     return 0;
 }

@@ -90,6 +90,17 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
         checks += 1
         return result
 
+    sliced = cwd / "sliced.arenas"
+    prefix_guard = b"P" * 8192
+    suffix_guard = b"S" * 1024
+    sliced.write_bytes(prefix_guard + bytes(3 * 1024 * 1024) + suffix_guard)
+    part = sliced.name + ":8k-3080k"
+    run(nine, ["venti/fmtarenas", "-4", "-a1M", "check", part])
+    run(nine, ["venti/checkarenas", "-a", part])
+    raw_part = sliced.read_bytes()
+    if not raw_part.startswith(prefix_guard) or not raw_part.endswith(suffix_guard):
+        raise RuntimeError("Venti wrote outside the selected arena partition")
+
     left = cwd / "left.arenas"
     right = cwd / "right.arenas"
     with left.open("wb") as f:

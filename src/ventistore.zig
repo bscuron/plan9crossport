@@ -1,6 +1,7 @@
 // A foreground Venti service backed by Plan 9 arena partitions. Rebuild
 // the lookup table from the clump log when opening a partition.
 const std = @import("std");
+const vp = @import("ventipart.zig");
 const Io = std.Io;
 const Alloc = std.mem.Allocator;
 const Str = []const u8;
@@ -93,11 +94,9 @@ const Store = struct {
     }
 
     fn load(s: *Store, dir: Io.Dir, path: Str) !void {
-        const file = try @import("fileio.zig").openLockedNoFollow(s.io, dir, path, !s.readonly);
-        errdefer file.close(s.io);
-        const info = try file.stat(s.io);
-        if (info.kind != .file) return error.ExpectedRegularFile;
-        const disk = Disk{ .io = s.io, .source = .{ .file = file }, .size = info.size };
+        const disk = try vp.lockedAt(s.io, dir, path, !s.readonly);
+        errdefer disk.close();
+        const file = disk.source.file;
         const part = try va.Partition.open(s.a, disk);
         errdefer part.deinit(s.a);
         if (!s.paged) for (part.arenas) |*arena| {
@@ -170,7 +169,7 @@ const Store = struct {
         const updated = try va.Trailer.unpack(h, tail);
         const file = arena.disk.source.file;
         errdefer s.failed = true;
-        try file.writePositionalAll(s.io, tail, arena.disk.offset + trailer);
+        try vp.write(arena.disk, tail, trailer);
         try file.sync(s.io);
         arena.tail = updated;
     }
@@ -193,7 +192,6 @@ const Store = struct {
         const pos = bs + stats.used;
         const dir = h.size - (@as(u64, number / per) + 2) * bs + number % per * 25;
         const trailer = h.size - bs;
-        const base = arena.disk.offset;
         const now: u32 = @intCast(Io.Timestamp.now(s.io, .real).toSeconds());
         const compressed = data.len < length;
         var record: [va.Clump.size]u8 = @splat(0);
@@ -229,13 +227,13 @@ const Store = struct {
         // Write the payload, terminator and reverse directory before making
         // the clump visible. Publish the trailer last, then the in-memory key.
         errdefer s.failed = true;
-        try file.writePositionalAll(s.io, record[4..], base + pos + 4);
-        try file.writePositionalAll(s.io, data, base + pos + record.len);
-        try file.writePositionalAll(s.io, &marker, base + bs + used);
-        try file.writePositionalAll(s.io, record[4..29], base + dir);
+        try vp.write(arena.disk, record[4..], pos + 4);
+        try vp.write(arena.disk, data, pos + record.len);
+        try vp.write(arena.disk, &marker, bs + used);
+        try vp.write(arena.disk, record[4..29], dir);
         try file.sync(s.io);
-        try file.writePositionalAll(s.io, record[0..4], base + pos);
-        try file.writePositionalAll(s.io, tail, base + trailer);
+        try vp.write(arena.disk, record[0..4], pos);
+        try vp.write(arena.disk, tail, trailer);
         try file.sync(s.io);
         arena.tail = updated;
         return .{ .arena = arena, .offset = stats.used };

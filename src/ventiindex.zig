@@ -1,6 +1,7 @@
 // Venti index section, bucket, entry and Bloom filter records.
 // The first 256 KiB of a section is reserved. Bloom files start at byte 0.
 const std = @import("std");
+const vp = @import("ventipart.zig");
 const Io = std.Io;
 const Alloc = std.mem.Allocator;
 const Str = []const u8;
@@ -177,14 +178,15 @@ pub const Bloom = struct {
     }
 };
 
-pub fn clear(io: Io, a: Alloc, f: Io.File, start: u64, end: u64) !void {
+pub fn clear(a: Alloc, disk: @import("diskfs.zig").Disk, start: u64, end: u64) !void {
+    if (start > end or end > disk.size) return error.PastEnd;
     const buf = try a.alloc(u8, 256 * 1024);
     defer a.free(buf);
     @memset(buf, 0);
     var p = start;
     while (p < end) {
         const n = @min(buf.len, end - p);
-        try f.writePositionalAll(io, buf[0..n], p);
+        try vp.write(disk, buf[0..n], p);
         p += n;
     }
 }

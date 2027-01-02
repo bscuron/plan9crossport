@@ -1,4 +1,4 @@
-// Read-only Venti partition selectors from venti/srv/part.c.
+// Venti partition selectors from venti/srv/part.c.
 const std = @import("std");
 const Disk = @import("diskfs.zig").Disk;
 const number = @import("strtol.zig").number;
@@ -64,6 +64,30 @@ pub fn open(io: std.Io, path: Str) !Disk {
     return selected;
 }
 
+// Lock the backing regular file first so the partition table cannot change
+// between resolving a name and modifying its contents. The returned view
+// owns that handle, including when nested inside a Plan 9 MBR partition.
+pub fn lockedAt(io: std.Io, dir: std.Io.Dir, path: Str, writable: bool) !Disk {
+    const selector = try Selector.parse(path);
+    const file = try @import("fileio.zig").openLockedNoFollow(io, dir, selector.file, writable);
+    errdefer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.kind != .file) return error.ExpectedRegularFile;
+    var view = try selector.view(.{ .io = io, .source = .{ .file = file }, .size = stat.size });
+    view.owned = true;
+    return view;
+}
+
+pub fn locked(io: std.Io, path: Str, writable: bool) !Disk {
+    return lockedAt(io, .cwd(), path, writable);
+}
+
+// All offsets in arena and index metadata are partition-relative.
+pub fn write(disk: Disk, bytes: Str, offset: u64) !void {
+    if (offset > disk.size or bytes.len > disk.size - offset) return error.PastEnd;
+    try disk.source.file.writePositionalAll(disk.io, bytes, disk.offset + offset);
+}
+
 fn plan9(disk: Disk, name: Str) ?Disk {
     var sector: [512]u8 = undefined;
     disk.read(512, &sector) catch return null;
@@ -76,8 +100,11 @@ fn plan9(disk: Disk, name: Str) ?Disk {
         const start = fields.next() orelse break;
         const end = fields.next() orelse break;
         if (!std.mem.eql(u8, label, name)) continue;
-        const lo = number(start, true).value;
-        const hi = number(end, true).value;
+        const begin = number(start, true);
+        const finish = number(end, true);
+        if (begin.rest.len != 0 or finish.rest.len != 0) return null;
+        const lo = begin.value;
+        const hi = finish.value;
         if (lo >= hi or hi > disk.size / 512) return null;
         return disk.part(lo * 512, (hi - lo) * 512) catch null;
     }
