@@ -641,6 +641,11 @@ const Formatter = struct {
         const extra = if (f.diversion) |div| div.extra else f.d.y_extra;
         return f.verticalUnits(f.verticalPosition()) + extra;
     }
+    fn horizontalUnits(f: *Formatter, distance: i64) i64 {
+        // tab.utf uses 24 basic units per column. Width probes may
+        // temporarily set the line length to a near-infinite value.
+        return if (f.terminal()) distance *| 24 else distance;
+    }
     fn verticalUnits(f: *Formatter, distance: i64) i64 {
         return if (f.terminal()) distance * 40 else distance;
     }
@@ -680,7 +685,7 @@ const Formatter = struct {
             return f.verticalUnits(limit - f.d.y) - f.d.y_extra;
         }
         const keys = [_]Str{ ".s", ".f", ".v", ".l", ".i", ".o", ".p", ".u", ".j", ".T", "%", "nl", ".$" };
-        const vals = [_]i64{ f.style.size, @intCast(f.style.face), f.verticalUnits(f.spacing), f.length, f.indent, f.d.offset, f.verticalUnits(f.d.page_len), @intFromBool(f.fill), @intFromBool(f.adjust != .left), 1, f.currentPage(), f.verticalUnits(f.d.y) + f.d.y_extra, @intCast(f.params.len) };
+        const vals = [_]i64{ f.style.size, @intCast(f.style.face), f.verticalUnits(f.spacing), f.horizontalUnits(f.length), f.horizontalUnits(f.indent), f.horizontalUnits(f.d.offset), f.verticalUnits(f.d.page_len), @intFromBool(f.fill), @intFromBool(f.adjust != .left), 1, f.currentPage(), f.verticalUnits(f.d.y) + f.d.y_extra, @intCast(f.params.len) };
         for (keys, vals) |k, v| if (eq(k, key)) return v;
         return null;
     }
