@@ -242,10 +242,13 @@ const Text = struct {
     fn rewindLine(t: *Text, floor: usize) void {
         while (t.output.items.len > floor and t.output.items[t.output.items.len - 1] != '\n') _ = t.output.pop();
     }
+    fn selectionStart(t: *const Text) usize {
+        return if (t.anchor == t.end) t.cursor else @min(t.anchor, t.end);
+    }
     fn carriageWidth(t: *const Text, boundary: usize) usize {
         // wbswidth measures backwards from q0 in the transcript as it
         // stood before this write, stopping at qh for pending input.
-        const q0 = if (t.anchor == t.end) t.cursor else @min(t.anchor, t.end);
+        const q0 = t.selectionStart();
         const prefix = if (q0 > boundary) t.input.items[0 .. q0 - boundary] else t.output.items[0..q0];
         const start = if (std.mem.lastIndexOfScalar(u21, prefix, '\n')) |i| i + 1 else 0;
         return prefix.len - start;
@@ -567,7 +570,7 @@ const Text = struct {
             1, 5, 0xf011, 0xf012 => {
                 // Move from q0 (q1 for Right), leaving selected text intact.
                 const selected = t.anchor != t.end;
-                const q0 = if (selected) @min(t.anchor, t.end) else t.cursor;
+                const q0 = t.selectionStart();
                 const q1 = if (selected) @max(t.anchor, t.end) else t.cursor;
                 // A blocked motion must not collapse a selection. Ctrl-E
                 // always resets the selection, including at a line end.
@@ -604,7 +607,8 @@ const Text = struct {
                 t.input.clearRetainingCapacity();
                 if (k == 127) t.hold = false;
                 t.show = t.len();
-                t.last_input = t.cursor;
+                // wkeyctl remembers q0 even for a forward drag.
+                t.last_input = t.selectionStart();
                 return session.send(&.{t.intr});
             },
             else => {},
@@ -619,7 +623,13 @@ const Text = struct {
         const erase_key = k == 8 or k == 21 or k == 23;
         if (erase_key) {
             t.keep_thumb = true;
-            if (t.cursor <= stop) return;
+            if (t.cursor == 0 or t.cursor == t.output.items.len) return;
+            // wkeyctl records iq1 even if clipping at org leaves no
+            // visible characters to erase.
+            if (t.cursor <= stop) {
+                t.last_input = t.cursor;
+                return;
+            }
         }
         defer {
             if (!erase_key) t.show = t.cursor;
@@ -2494,6 +2504,54 @@ test "9term DEL interrupts with the configured byte and preserves transcript and
     try std.testing.expectEqualStrings("\x18", out.written());
     try t.key(fake, 10, true, 20);
     try std.testing.expectEqualStrings("\x18\x03\n", out.written());
+}
+
+test "9term DEL remembers the start of either selection direction for Home" {
+    const t = std.testing;
+    const session = struct {
+        fn send(_: @This(), bytes: Str) !void {
+            try t.expectEqualStrings("\x03", bytes);
+        }
+        fn cooked(_: @This()) bool {
+            return true;
+        }
+    }{};
+    for ([_]bool{ false, true }) |reverse| {
+        var text = Text{ .a = t.allocator };
+        defer text.deinit();
+        try text.receive("one\ntwo\nthree\nfour\n");
+        var grid = Grid{ .a = t.allocator, .rows = 2, .cols = 20, .tab = 4, .cw = 9, .lh = 15 };
+        defer grid.lines.deinit(t.allocator);
+        var selection: Selection = .{};
+        selection.update(&text, if (reverse) 12 else 5, d.ZP, 0, true);
+        selection.update(&text, if (reverse) 5 else 12, d.ZP, 1, false);
+        selection.release(&text, 2);
+        try text.key(session, 127, true, grid.rows);
+        try grid.layout(&text);
+        try t.expectEqual(5, text.last_input);
+        try t.expectEqual(7, @max(text.anchor, text.end) - @min(text.anchor, text.end));
+        grid.jump(&text, true);
+        try grid.layout(&text);
+        try t.expectEqual(4, text.visible_start);
+    }
+}
+
+test "9term clipped erase remembers the frame edge unless at the host boundary" {
+    const t = std.testing;
+    var text = Text{ .a = t.allocator };
+    defer text.deinit();
+    try text.receive("one\ntwo\nthree\nfour\n");
+    for ([_]u32{ 8, 21, 23 }) |keycode| {
+        text.visible_start = 5;
+        text.cursor = 5;
+        text.last_input = 19;
+        try text.key(NavigationSession{}, keycode, true, 2);
+        try t.expectEqual(5, text.last_input);
+        text.cursor = text.len();
+        try text.key(NavigationSession{}, keycode, true, 2);
+        try t.expectEqual(5, text.last_input);
+        try t.expectEqual(19, text.len());
+    }
 }
 
 test "9term remembers the input line across incoming output and history edits" {
