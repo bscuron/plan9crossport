@@ -265,6 +265,10 @@ const Shell = struct {
         child.env = Env.init(sh.a);
         try child.env.putAll(&sh.env);
         try child.eval(body);
+        // The parent waits for the substitution and observes its exit
+        // code, not the child's internal diagnostic string.
+        sh.status = child.status;
+        sh.pipe_status = null;
         const ifs: Words = sh.vars.get("ifs") orelse &.{" \t\n"};
         const delimiters = try std.mem.join(sh.a, "", ifs);
         var fields = std.mem.tokenizeAny(u8, result.written(), delimiters);
@@ -478,7 +482,10 @@ const Shell = struct {
         const cmd = words[0];
         if (eq(cmd, "!")) {
             try sh.command(words[1..]);
-            if (!sh.exiting) sh.status = @intFromBool(sh.status == 0);
+            if (!sh.exiting) {
+                sh.status = @intFromBool(sh.status == 0);
+                sh.pipe_status = if (sh.status == 0) null else "false";
+            }
             return;
         }
         if (eq(cmd, "{")) {
@@ -488,13 +495,11 @@ const Shell = struct {
         }
         if (eq(cmd, "fn") and words.len == 2) {
             _ = sh.functions.remove(words[1]);
-            sh.status = 0;
             return;
         }
         if (eq(cmd, "fn") and words.len >= 4 and eq(words[2], "{")) {
             const end = 2 + try closing(words[2..]);
             try sh.functions.put(sh.a, words[1], words[3..end]);
-            sh.status = 0;
             return;
         }
         if (eq(cmd, "if") and words.len > 1 and eq(words[1], "not")) {
@@ -550,7 +555,6 @@ const Shell = struct {
                 const old_scalar = try sh.get("PATH");
                 const custom = sh.custom_path;
                 try sh.setPath(if (eq(pair[0], "path")) try std.mem.join(sh.a, &.{std.fs.path.delimiter}, value) else if (value.len == 0) "" else value[0]);
-                sh.status = 0;
                 if (n < words.len) {
                     defer {
                         sh.vars.getPtr("path").?.* = old;
@@ -563,7 +567,6 @@ const Shell = struct {
             }
             const old = try sh.get(pair[0]);
             try sh.vars.put(sh.a, pair[0], value);
-            sh.status = 0;
             if (n < words.len) {
                 try sh.eval(words[n..]);
                 try sh.vars.put(sh.a, pair[0], old);
@@ -577,8 +580,6 @@ const Shell = struct {
             sh.exiting = true;
         };
         var args = try sh.expandAll(words);
-        const previous = sh.pipe_status;
-        sh.pipe_status = null;
         if (args.len == 0) return sh.commandError("empty argument list");
         if (sh.functions.get(args[0])) |body| {
             const old = try sh.get("*");
@@ -587,6 +588,8 @@ const Shell = struct {
             try sh.vars.put(sh.a, "*", old);
             return;
         }
+        const previous = sh.pipe_status;
+        sh.pipe_status = null;
         if (eq(args[0], "builtin")) {
             if (args.len == 1) {
                 std.debug.print("builtin: empty argument list\n", .{});
@@ -636,7 +639,10 @@ const Shell = struct {
                     break;
                 }
             };
+            if (sh.status != 0) sh.pipe_status = "no match";
         } else if (eq(args[0], "eval")) {
+            if (args.len == 1) return sh.commandError("Usage: eval cmd ...");
+            sh.pipe_status = previous;
             try sh.eval(try tokens(sh.a, try std.mem.join(sh.a, " ", args[1..])));
         } else if (eq(args[0], ".") and args.len >= 2) {
             try sh.sourceFile(args[1], args[2..]);
