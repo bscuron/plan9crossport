@@ -155,6 +155,7 @@ const Shell = struct {
     pipe_status: ?Str = null,
     flags: [256]bool = @splat(false),
     exiting: bool = false,
+    usage_error: bool = false,
     check_errors: bool = false,
     last_if: bool = false,
     capture: bool = false,
@@ -370,12 +371,17 @@ const Shell = struct {
         try sh.out.writeAll(word);
     }
 
+    fn usage(sh: *Shell, syntax: Str) void {
+        std.debug.print("rc: Usage: {s}\n", .{syntax});
+        sh.status = 1;
+        sh.pipe_status = "error";
+        // Xerror1 unwinds to the next interactive prompt.
+        sh.exiting = true;
+        sh.usage_error = true;
+    }
+
     fn whatis(sh: *Shell, names: Words) !void {
-        if (names.len == 0) {
-            std.debug.print("rc: Usage: whatis name ...\n", .{});
-            sh.status = 1;
-            return;
-        }
+        if (names.len == 0) return sh.usage("whatis name ...");
         sh.status = 0;
         for (names) |name| {
             const values = try sh.get(name);
@@ -571,6 +577,7 @@ const Shell = struct {
             sh.exiting = true;
         };
         var args = try sh.expandAll(words);
+        const previous = sh.pipe_status;
         sh.pipe_status = null;
         if (args.len == 0) return;
         if (sh.functions.get(args[0])) |body| {
@@ -589,12 +596,28 @@ const Shell = struct {
             }
             args = args[1..];
         }
-        if (eq(args[0], "flag") and args.len == 2 and args[1].len == 1) {
-            sh.status = @intFromBool(!sh.flags[args[1][0]]);
+        if (eq(args[0], "flag")) {
+            if (args.len == 2) {
+                const index = if (args[1].len == 0) 0 else args[1][0];
+                sh.status = @intFromBool(!sh.flags[index]);
+                if (sh.status != 0) sh.pipe_status = "flag not set";
+            } else if (args.len == 3 and args[1].len == 1 and is(args[2], &.{ "+", "-" })) {
+                sh.flags[args[1][0]] = eq(args[2], "+");
+                // execflag changes the flag without setting status.
+                sh.pipe_status = previous;
+            } else sh.usage("flag [letter] [+-]");
         } else if (eq(args[0], "shift")) {
+            if (args.len > 2) {
+                std.debug.print("Usage: shift [n]\n", .{});
+                sh.status = 1;
+                sh.pipe_status = "shift usage";
+                return;
+            }
             const old = try sh.get("*");
-            const n = if (args.len > 1) try std.fmt.parseInt(usize, args[1], 10) else 1;
-            try sh.vars.put(sh.a, "*", old[@min(old.len, n)..]);
+            const count = if (args.len == 2) @import("strtol.zig").atoi(args[1]) else 1;
+            // C decrements until the count is zero or the list is empty.
+            const n = if (count < 0) old.len else @min(old.len, @as(usize, @intCast(count)));
+            try sh.vars.put(sh.a, "*", old[n..]);
             sh.status = 0;
         } else if (eq(args[0], "wait")) {
             try sh.waitJobs(args[1..]);
@@ -1037,6 +1060,10 @@ fn interactive(sh: *Shell) !void {
             std.debug.print("rc: {s}\n", .{@errorName(err)});
             sh.status = 1;
         };
+        if (sh.usage_error) {
+            sh.usage_error = false;
+            sh.exiting = false;
+        }
         sh.reap();
         // Function bodies and variable names borrow their source text.
         source = Io.Writer.Allocating.init(sh.a);

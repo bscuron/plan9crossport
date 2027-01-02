@@ -113,3 +113,37 @@ cmp ref.err out.err
 cp "$bin/9" ./9
 ./9 rc -c 'echo hello' 1<both 2>out.err
 cmp ref.err out.err
+
+# Flag assignments preserve status. Shift parses the lib9 numeric prefix.
+for script in \
+    'flag z; echo $status; flag z +; flag zoo; echo $status; flag z -; flag z; echo $status' \
+    'flag z; flag z +; echo $status; flag z && echo enabled' \
+    'flag c; echo $status; flag c -; flag c || echo $status' \
+    "flag ''; echo \$status" \
+    'shift; echo $*; shift 1suffix; echo $*; shift -1; echo $#*' \
+    'shift 09; echo $*; shift 0x2; echo $*; shift invalid; echo $*' \
+    'shift 1 2; echo $status $*' \
+    'fn f {shift; echo $*}; f x y; echo $*' \
+    'flag z; flag z +' \
+    'flag wrong +; echo unreachable' \
+    'flag z invalid; echo unreachable' \
+    'flag; echo unreachable' \
+    'whatis; echo unreachable'
+do
+    ref_status=0
+    # Use the same argv[0] for the usage diagnostics.
+    PATH="$PLAN9/bin:$PATH" rc -c "$script" a b c d >ref 2>ref.err || ref_status=$?
+    out_status=0
+    PATH="$bin:$PATH" rc -c "$script" a b c d >out 2>out.err || out_status=$?
+    test "$ref_status" = "$out_status" && cmp ref out && cmp ref.err out.err || { echo "$script"; cat ref out ref.err out.err; exit 1; }
+done
+
+# In interactive mode a usage error skips the rest of this input line only.
+unset termprog prompt home
+session='flag; echo unreachable
+echo $status
+exit'
+printf '%s\n' "$session" | HOME="$tmp" PATH="$PLAN9/bin:$PATH" rc -i >ref 2>ref.err
+printf '%s\n' "$session" | HOME="$tmp" PATH="$bin:$PATH" rc -i >out 2>out.err
+cmp ref out
+cmp ref.err out.err
