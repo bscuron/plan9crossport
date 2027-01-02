@@ -171,3 +171,12 @@ with tempfile.TemporaryDirectory() as tmp:
     for spec in ("l l,^ ^,l l", "l l,- ^,l l", "l l,^ =,l l", "l l,^ -",
                  "l l,^ ^", "l l,= ^,r c"):
         check(table(spec, b"a\tb\nc\td"))
+
+    # A short row has no right half for a missing alphabetic field.
+    # A trailing separator creates an explicitly empty split field.
+    for spec in ("l a", "l a n", "l a,l n", "l n,l a", "l a,l l"):
+        for rows in (b"", b"first", b"first\t", b"first\nnext\tword",
+                     b"first\t\nnext\tword", b"first\tword\nnext\t12.3"):
+            check(table(spec, rows))
+    check(table("tab(:); l a n", b"first\nnext:word:1.2\nlast::3"))
+    check(table("l a", b"x\\\ty\nword\\\nnext"))

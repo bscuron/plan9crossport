@@ -247,3 +247,16 @@ with tempfile.TemporaryDirectory() as tmp:
 
     for spec in ("l l,_ =,l l", "l l,- _,l l", "l l,= _,r c", "l l,_ _", "l l,= =,l l"):
         check(spec, "a\tb\nc\td\ne\tf", block=False)
+
+    # Alphabetic data starts at the middle tab, set before w() expands
+    # the column. Multiline fields use the same tab on replay.
+    for spec in ("a l", "aw(12) l", "l a", "l a n", "l a l"):
+        for data in ("a\nb\tfoo\tmore", "a\t\nb\tfoo\tmore", "a\tb\nc\t12.3"):
+            check(spec, data, block=False)
+    for spec in ("a l", "aw(12) l"):
+        check(spec, "T{\nfoo\nT}\tbar\nx\ty", block=False)
+    for spec in ("l a,l n", "l aw(12),l n", "l a l,l n l"):
+        check(spec, "a\tword\tend\nc\t12.3\tend", block=False)
+    for spec in ("ae le", "le ae", "l nw(12)", "l ne le"):
+        check(spec, "a\t1.2\tlongword\nbcd\t12.3\tword", block=False)
+    check("nz l, l l", "123456.7\tend\nx\ty", block=False)

@@ -491,7 +491,10 @@ const Table = struct {
                 if (t.manual == null) try t.endCapture(cell.*);
                 continue;
             }
-            if (field != null) stored += part.len + 1;
+            // t5.c leaves rcol null for missing trailing fields. A
+            // present, empty alphabetic field still has a right half.
+            if (field == null) continue;
+            stored += part.len + 1;
             if (f.kind == 'n' or f.kind == 'a') {
                 const cut = if (f.kind == 'a') @as(?usize, 0) else splitPoint(part, t.delim);
                 if (cut) |pos| {
@@ -638,7 +641,7 @@ const Table = struct {
             const indent = columns[i].start + switch (cell.fmt.kind) {
                 'c', 'n' => gap / 2,
                 'r' => gap,
-                'a' => 2,
+                'a' => columns[i].middle,
                 else => 0,
             };
             var lines = std.mem.splitScalar(u8, cell.text, '\n');
@@ -774,17 +777,20 @@ const Table = struct {
         try t.spans();
         if (t.blocks > 0) try t.fillBlocks();
         const width = @import("manmacros.zig").terminalWidth;
-        const Measure = struct { size: usize = 0, left: usize = 0, right: usize = 0, start: usize = 0, span_top: usize = 0 };
+        const Measure = struct { size: usize = 0, left: usize = 0, right: usize = 0, start: usize = 0, span_top: usize = 0, alpha: bool = false, middle: usize = 0 };
         const columns = try t.a.alloc(Measure, t.cols.len);
         @memset(columns, .{});
         for (t.rows.items) |row| {
             for (row.cells, 0..) |cell, i| {
                 if (cell.fmt.zero_width or cell.stroke() != 0) continue;
                 const col = &columns[i];
+                if (cell.fmt.kind == 'a') {
+                    col.alpha = true;
+                    if (cell.block != 0) col.right = @max(col.right, cellWidth(cell));
+                }
                 if (cell.after) |after| {
                     col.left = @max(col.left, width(cell.text));
                     col.right = @max(col.right, width(after));
-                    col.size = @max(col.size, col.left + col.right);
                 } else if (!row.continues(i)) {
                     col.size = @max(col.size, cellWidth(cell));
                 }
@@ -792,6 +798,11 @@ const Table = struct {
         }
         var widest: usize = 0;
         for (columns, t.cols, 0..) |*column, spec, end| {
+            // t6.c reserves two ens for an alphabetic column and sets
+            // its midpoint before applying an explicit minimum width.
+            if (column.alpha and column.right >= column.size) column.size = column.right + 2;
+            column.size = @max(column.size, column.left + column.right);
+            column.middle = (column.size - column.left - column.right) / 2 + column.left;
             column.size = @max(column.size, std.fmt.parseInt(u16, spec.minimum, 10) catch 0);
             for (t.rows.items) |row| {
                 const start = row.spanStart(end) orelse continue;
@@ -800,7 +811,11 @@ const Table = struct {
                 if (row.cells[start].stroke() != 0) continue;
                 const extra = cellWidth(row.cells[start]) -| available;
                 const count = end - start;
-                for (columns[start + 1 .. end + 1], 0..) |*part, offset| part.size += extra / count + @as(usize, @intFromBool(offset < extra % count));
+                for (columns[start + 1 .. end + 1], 0..) |*part, offset| {
+                    const added = extra / count + @as(usize, @intFromBool(offset < extra % count));
+                    part.middle += added / 2;
+                    part.size += added;
+                }
             }
         }
         for (columns, t.cols) |column, spec| {
@@ -808,7 +823,15 @@ const Table = struct {
         }
         var edge: usize = @intFromBool(t.box or t.cols[0].bar != 0);
         for (columns, t.cols) |*col, spec| {
-            if (spec.even) col.size = widest;
+            if (spec.even) {
+                if (col.size != 0) {
+                    // t6.c scales the truncated percentage in device units.
+                    // tab.utf uses 24 units per cell, with ties rounded down.
+                    const percent = 100 * col.middle / col.size;
+                    col.middle = (percent * widest * 24 / 100 + 11) / 24;
+                }
+                col.size = widest;
+            }
             col.start = edge;
             edge += col.size + spec.gap;
         }
@@ -924,12 +947,18 @@ const Table = struct {
                 const size = columns[last].start + columns[last].size - col.start;
                 const text = width(cell.text);
                 const pad = if (cell.after != null)
-                    (size -| (col.left + col.right)) / 2 + col.left -| text
+                    // An alphabetic field starts at CMID. If a numeric row
+                    // also uses the left half, its empty field advances to CRIGHT.
+                    if (cell.fmt.kind == 'a' and spec.left_used) size else col.middle -| text
                 else switch (cell.fmt.kind) {
                     'c', 'n', 'a' => (size -| text) / 2,
                     'r' => size -| text,
                     else => 0,
                 };
+                if (pos > col.start + pad) {
+                    try out.splatByteAll('\x08', pos - (col.start + pad));
+                    pos = col.start + pad;
+                }
                 while (pos < col.start + pad) : (pos += 1) try out.writeByte(' ');
                 try out.writeAll(cell.text);
                 try out.writeAll(tail);
@@ -1425,7 +1454,7 @@ const Table = struct {
                     for (row.ends.items) |line| if (line.col == j) try t.vertical(line, i);
                 }
                 if (cell.fmt.kind == 's' or (t.right_rule and j + 1 == t.cols.len)) continue;
-                try out.print("\\h'|\\n({s}u'", .{if ((cell.after != null or cell.fmt.kind == 'a') and !col.left_used) col.mid else col.left});
+                try out.print("\\h'|\\n({s}u'", .{if (cell.fmt.kind == 'a' or (cell.after != null and !col.left_used)) col.mid else col.left});
                 if (cell.stroke() != 0) {
                     if (t.diagnostic != null and any("-=", cell.fmt.kind) and (cell.text.len != 0 or cell.block != 0))
                         std.debug.print("{s}: line {d}: Data ignored on table line {d}\n", .{ file, end, i + 1 });
@@ -1663,7 +1692,7 @@ test "zero-width numeric headings do not shift later terminal columns" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const result = try terminalManual(std.testing.io, arena.allocator(), "", ".TS\nnz l, l l.\n123456.7\tend\nx\ty\n.TE\n");
-    try std.testing.expectEqualStrings(".nf\n\\&123456.7end\n\\&x   y\n.fi\n", result);
+    try std.testing.expectEqualStrings(".nf\n\\&123456.7\x08\x08\x08\x08end\n\\&x   y\n.fi\n", result);
 }
 
 test "terminal block refilling respects widths and wider ordinary cells" {
