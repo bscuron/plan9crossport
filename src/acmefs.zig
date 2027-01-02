@@ -1472,7 +1472,12 @@ const Window = struct {
             },
             .data => {
                 const current = try w.dataAddress(true);
-                try w.edit(h, current, bytes, 'F');
+                if (bytes.len == 0 and current.start == current.end) {
+                    // QWdata calls filemark before inserting even zero runes.
+                    // This cancels Redo without adding a body change.
+                    if (!w.nomark) try w.markWithoutTag(h);
+                    try w.syncControlMenus(h);
+                } else try w.edit(h, current, bytes, 'F');
                 const after = current.start + bytes.len;
                 w.setAddress(.{ .start = after, .end = after });
                 if (h.editor) |v| {
@@ -17500,6 +17505,34 @@ test "Acme clean preserves the pending typing menu until a click or a body read"
     w.events.clearRetainingCapacity();
     try w.control(&h, "clean");
     try t.expectEqualStrings("Fd15 25 0 0 \nFi15 16 0 1 |\n", w.events.items);
+}
+
+test "Acme 9P empty data insertion marks the file unless nomark is active" {
+    const t = std.testing;
+    var h = Host{ .io = t.io, .a = t.allocator, .user = "test" };
+    defer h.deinit();
+    const w = try h.create("one");
+    try w.write(&h, .body, "!");
+    try w.history(&h, false);
+    var s = Session{ .h = &h };
+    defer s.reset();
+    try s.fids.put(h.a, 1, .{ .node = .{ .kind = .data, .id = w.id } });
+    const open = Msg{ .kind = .Topen, .fid = 1, .mode = 2 };
+    _ = try s.dispatch(&open, h.io);
+    try w.control(&h, "nomark");
+    const empty = Msg{ .kind = .Twrite, .fid = 1, .data = "" };
+    try t.expectEqual(.Rwrite, (try s.dispatch(&empty, h.io)).kind);
+    try t.expectEqualStrings("one Del Snarf Redo | Look ", w.tag.items);
+    try t.expectEqual(1, w.doc.changes.items.len);
+    _ = try s.dispatch(&.{ .kind = .Tclunk, .fid = 1 }, h.io);
+    try s.fids.put(h.a, 1, .{ .node = .{ .kind = .data, .id = w.id } });
+    _ = try s.dispatch(&open, h.io);
+    try t.expectEqual(.Rwrite, (try s.dispatch(&empty, h.io)).kind);
+    try t.expectEqualStrings("one Del Snarf Put | Look ", w.tag.items);
+    try t.expectEqual(0, w.doc.changes.items.len);
+    try t.expectEqual(.unsaved, w.doc.pending_mark);
+    try w.history(&h, true);
+    try t.expectEqualStrings("", w.doc.body.items);
 }
 
 test "Acme 9P data writes decode each replacement independently and delete on NUL" {

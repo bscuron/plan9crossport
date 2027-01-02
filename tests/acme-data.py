@@ -31,7 +31,7 @@ def write(fid, data):
 
 
 def read(fid):
-    return request(116, pack("<IQI", fid, 0, 128))[4:]
+    return request(116, pack("<IQI", fid, 0, 1024))[4:]
 
 
 with fixture["private_display"](root) as (_, env, cwd):
@@ -49,9 +49,25 @@ with fixture["private_display"](root) as (_, env, cwd):
             sock.connect(str(service))
             request(100, pack("<I", 8216) + string(b"9P2000"))
             request(104, pack("<II", 1, 0xffffffff) + string(getpass.getuser().encode()) + string(b""))
-            for fid, name in enumerate([b"body", b"addr", b"data"], 2):
+            for fid, name in enumerate([b"body", b"addr", b"data", b"ctl", b"tag"], 2):
                 request(110, pack("<IIH", 1, fid, 2) + string(b"1") + string(name))
                 request(112, pack("<IB", fid, 2))
+            # An empty replacement at a point starts a sequence. ctl
+            # reports it as undoable even though no Undo word is visible.
+            for payload in (b"", b"\0"):
+                write(4, payload)
+                ctl = read(5).split()
+                assert ctl[4] == b"0" and ctl[-2:] == [b"1", b"0"], ctl
+                assert b" Del Snarf Put |" in read(6)
+                write(5, b"clean")
+            write(5, b"nomark")
+            write(4, b"")
+            assert read(5).split()[-2:] == [b"0", b"0"]
+            assert b" Del Snarf |" in read(6)
+            assert read(2) == b"abcde"
+            request(120, pack("<I", 4))
+            request(110, pack("<IIH", 1, 4, 2) + string(b"1") + string(b"data"))
+            request(112, pack("<IB", 4, 2))
             write(3, b"#1,#3")
             for payload, expected, pos in [(b"\xce", "a�de", 2), (b"\xbb", "a��de", 3),
                                            ("λ".encode(), "a��λde", 4)]:
