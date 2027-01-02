@@ -404,11 +404,20 @@ fn renderText(p: *Parser, b: *Box, token: Str, font: Str, w: *Io.Writer) !void {
     }
     try w.writeAll("\\fP\n");
 }
+// eqn uses the system atoi, which reads a decimal prefix even when
+// followed by a unit suffix or preceded by a leading zero.
+fn decimal(arg: Str) i32 {
+    return @bitCast(@as(u32, @truncate(@import("strtol.zig").signedDecimal(arg).value)));
+}
 fn pointSize(arg: Str, current: i32) !i32 {
-    const n = std.fmt.parseInt(i16, arg, 10) catch return error.BadSize;
-    const value = if (has("+-", arg[0])) current + n else n;
+    if (arg.len == 0) return error.BadSize;
+    const value: i64 = switch (arg[0]) {
+        '+' => @as(i64, current) + decimal(arg[1..]),
+        '-' => @as(i64, current) - decimal(arg[1..]),
+        else => decimal(arg),
+    };
     if (value < 1 or value > 99) return error.BadSize;
-    return value;
+    return @intCast(value);
 }
 
 fn fontCode(a: Allocator, face: Str) !Str {
@@ -644,7 +653,7 @@ const Parser = struct {
         return std.fmt.allocPrint(p.ctx.a, "\\s{s}{s}{d}", .{ sign, if (@abs(n) >= 10) @as(Str, "(") else "", @abs(n) });
     }
     fn sized(p: *Parser, id: usize, level: u8, font: Str, scale: f64) !Box {
-        const arg = try p.take();
+        const arg = try p.operand();
         const old = p.ps;
         defer p.ps = old;
         const value = try pointSize(arg, old);
@@ -700,9 +709,8 @@ const Parser = struct {
             var sep_value: i32 = -999;
             var gap: f64 = if (eq(word, "pile") or eq(word, "col")) 0 else 0.4;
             if (!eq(try p.peek(), "{")) {
-                const n = try std.fmt.parseInt(i32, try p.take(), 10);
-                sep_value = n;
-                gap = @as(f64, @floatFromInt(n)) / 100;
+                sep_value = decimal(try p.operand());
+                if (sep_value != -999) gap = @as(f64, @floatFromInt(sep_value)) / 100;
             }
             if (!eq(try p.take(), "{")) return error.MissingBrace;
             var cells: std.ArrayList(Box) = .empty;
@@ -889,11 +897,21 @@ const Parser = struct {
         p.tokens = p.tokens[1..];
         return word;
     }
+    // eqn.y's text production returns the contents of both CONTIG
+    // and QTEXT. The lexer keeps a leading quote to distinguish glyphs.
+    fn operand(p: *Parser) !Str {
+        const token = try p.take();
+        return if (starts(token, "\"")) token[1..] else token;
+    }
+    fn delimiter(p: *Parser) !u8 {
+        const token = try p.operand();
+        return if (token.len == 0) 0 else token[0];
+    }
     fn bracket(p: *Parser, delim: u8, left: bool, count: usize, middle: usize) !void {
         const w = p.ctx.out;
         if (p.ctx.min_points == 4) try w.writeAll("\\v'0.13m'");
         const edge: Str = if (left) "\\(l" else "\\(r";
-        if (delim == 'n' and left) {
+        if ((delim == 0 or delim == 'n') and left) {
             // "left nothing" still applies the vertical device adjustment.
         } else if ((delim == 'c' or delim == 'f') and count == 1) {
             try w.print("{s}{c}", .{ edge, delim });
@@ -918,11 +936,11 @@ const Parser = struct {
         if (p.ctx.min_points == 4) try w.writeAll("\\v'-0.13m'");
     }
     fn enclosed(p: *Parser, id: usize, level: u8, font: Str, scale: f64) !Box {
-        const left = (try p.take())[0];
+        const left = try p.delimiter();
         var b = try p.sequence(id, level + 1, font);
         const right = if (eq(try p.peek(), "right")) blk: {
             _ = try p.take();
-            break :blk (try p.take())[0];
+            break :blk try p.delimiter();
         } else @as(u8, 0);
         const braces = left == '{' or right == '}';
         const n = @floor(b.height / scale + 0.99);
@@ -978,14 +996,16 @@ const Parser = struct {
             b = try p.unit(id, level + 1, font, 4);
             try w.print(".ds {d} \\*({d}\\h'-\\w'\\*({d}'u+0.05m'\\*({d}\n", .{ b.id, b.id, b.id, b.id });
         } else if (eq(word, "up") or eq(word, "down") or eq(word, "back") or eq(word, "fwd")) {
-            const n = std.fmt.parseInt(i32, try p.take(), 10) catch 0;
+            const n = decimal(try p.operand());
             b = try p.unit(id, level + 1, font, 4);
             const distance = rounded(@as(f64, @floatFromInt(n)) * scale / 100);
             if (eq(word, "back") or eq(word, "fwd")) {
                 try w.print(".ds {d} \\h'{s}{d}m'\\*({d}\n", .{ b.id, if (eq(word, "back")) @as(Str, "-") else "", distance, b.id });
             } else {
-                const dy = if (eq(word, "up")) -distance else distance;
-                try w.print(".ds {d} \\v'{d}m'\\*({d}\\v'{d}m'\n", .{ b.id, dy, b.id, -dy });
+                // move.c prints the direction sign separately, including
+                // when the amount itself is negative.
+                const up = eq(word, "up");
+                try w.print(".ds {d} \\v'{s}{d}m'\\*({d}\\v'{s}{d}m'\n", .{ b.id, if (up) "-" else "", distance, b.id, if (up) "" else "-", distance });
             }
             const dir: usize = if (eq(word, "up")) 57386 else if (eq(word, "down")) 57387 else if (eq(word, "back")) 57388 else 57389;
             try p.ctx.trace("move {d} dir {d} amt {d}; h={f} b={f}", .{ b.id, dir, distance, debugNumber(b.height), debugNumber(b.base) });
@@ -1004,7 +1024,7 @@ const Parser = struct {
             try w.print(".nr 10 {d:.3}u*\\n(.su/10\n", .{9.2 * b.height});
             try w.print(".ds {d} \\v'{d}m'\\s(\\n(10{s}\\(sr\\l'\\n({d}u\\(rn'{s}\\s0\\v'{d}m'\\h'-\\n({d}u'\\^\\*({d}\n", .{ b.id, rounded(b.base / scale), if (p.ctx.lower_radical) @as(Str, "\\v'-.2m'") else "", b.id, if (p.ctx.lower_radical) @as(Str, "\\v'.2m'") else "", rounded(-b.base / scale), b.id, b.id });
         } else if (eq(word, "font") or eq(word, "bold") or eq(word, "roman") or eq(word, "italic")) {
-            const face = if (eq(word, "font")) try p.take() else word;
+            const face = if (eq(word, "font")) try p.operand() else word;
             p.font_depth += 1;
             defer p.font_depth -= 1;
             if (p.font_depth >= 10) return p.fatalWord("font stack overflow (10)");
@@ -1801,7 +1821,7 @@ pub fn run(io: Io, alloc: Allocator, env: *const std.process.Environ.Map, progra
                 ctx.absolute = true;
             },
             'p' => {
-                ctx.delta = std.fmt.parseInt(u8, arg[2..], 10) catch return error.Usage;
+                ctx.delta = std.math.cast(i16, decimal(arg[2..])) orelse return error.Usage;
                 ctx.delta_set = true;
             },
             'T' => ctx.device = arg[2..],
@@ -1929,4 +1949,32 @@ test "include path diagnostics stop at the C name buffer limit" {
         try std.testing.expectEqualStrings("extra\n", ctx.failure.?.cursor.source.physical.?);
         try std.testing.expect(std.mem.find(u8, ctx.failure.?.message, "extra") == null);
     }
+}
+
+test "eqn quoted text operands and decimal numeric prefixes" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_][2]Str{
+        .{ "up \"  012pt\" x", "up 12 x" },
+        .{ "back 25em y", "back 25 y" },
+        .{ "fwd 0x10 y", "fwd 0 y" },
+        .{ "size \"12pt\" x", "size 12 x" },
+        .{ "size \"+2pt\" x", "size +2 x" },
+        .{ "gsize 12pt\nx", "gsize 12\nx" },
+        .{ "cpile \"25pt\" { x above y }", "cpile 25 { x above y }" },
+        .{ "cpile -999 { x above y }", "cpile { x above y }" },
+        .{ "cpile xxx { x above y }", "cpile 0 { x above y }" },
+        .{ "font \"CW\" x", "font CW x" },
+        .{ "left \"(\" x right \")\"", "left ( x right )" },
+        .{ "left \"\" x right \"\"", "left nothing x" },
+    };
+    for (cases) |pair| {
+        const source = try std.fmt.allocPrint(a, ".EQ\n{s}\n.EN\n", .{pair[0]});
+        const plain = try std.fmt.allocPrint(a, ".EQ\n{s}\n.EN\n", .{pair[1]});
+        try t.expectEqualStrings(try manual(t.io, a, plain), try manual(t.io, a, source));
+    }
+    const moved = try manual(t.io, a, ".EQ\ndown -25 y\n.EN\n");
+    try t.expect(std.mem.find(u8, moved, ".ds 11 \\v'-0.25m'\\*(11\\v'--0.25m'\n") != null);
 }
