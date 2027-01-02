@@ -166,3 +166,37 @@ test "locked Venti writes use both MBR and Plan 9 offsets and reject overruns" {
     try t.expectEqual(image.len, try part.source.file.readPositionalAll(t.io, &result, 0));
     try t.expectEqualSlices(u8, &image, &result);
 }
+
+// initpart prints open failures twice before the command adds its context.
+// Lookup the backing size for diagnostics only, never to authorize writes.
+pub fn report(io: std.Io, program: Str, action: Str, path: Str, err: anyerror) u8 {
+    const sel = Selector.parse(path) catch {
+        std.debug.print("{s}: {s} {s}: cannot parse name {s}\n", .{ program, action, path, path });
+        return 1;
+    };
+    const message = @import("metadata.zig").errorText(err);
+    const open_error = switch (err) {
+        error.EmptyPartition, error.NoSubpartition, error.PastEnd, error.ConfigTooLong, error.BadConfigHeader, error.ShortRead => false,
+        else => true,
+    };
+    if (open_error) {
+        for (0..2) |_| std.debug.print("can't open partition='{s}': {s}\n", .{ sel.file, message });
+    }
+    std.debug.print("{s}: {s} {s}: ", .{ program, action, path });
+    switch (err) {
+        error.EmptyPartition => std.debug.print("can't determine size of partition {s}\n", .{sel.file}),
+        error.NoSubpartition => std.debug.print("cannot find subpartition {s}\n", .{sel.name.?}),
+        error.PastEnd => {
+            const info = std.Io.Dir.cwd().statFile(io, sel.file, .{}) catch {
+                std.debug.print("partition '{s}': bounds out of range\n", .{path});
+                return 1;
+            };
+            std.debug.print("partition '{s}': bounds out of range (max {d})\n", .{ path, info.size });
+        },
+        error.ConfigTooLong => std.debug.print("config file is too large\n", .{}),
+        error.BadConfigHeader => std.debug.print("bad venti config magic in {s}\n", .{path}),
+        error.ShortRead => std.debug.print("can't read {s}: {s}\n", .{ path, message }),
+        else => std.debug.print("can't open partition='{s}': {s}\n", .{ sel.file, message }),
+    }
+    return 1;
+}

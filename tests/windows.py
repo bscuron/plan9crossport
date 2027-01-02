@@ -95,7 +95,17 @@ def exercise(prefix, runner, env, cwd, windows, desktop):
     suffix_guard = b"S" * 1024
     sliced.write_bytes(prefix_guard + bytes(3 * 1024 * 1024) + suffix_guard)
     part = sliced.name + ":8k-3080k"
-    run(nine, ["venti/fmtarenas", "-4", "-a1M", "check", part])
+    before = sliced.read_bytes()
+    for args, expected_status, expected_error in [
+        (["venti/fmtarenas", "-b128K", "bad", part], 1, b"block size too large, max 65536\n"),
+        (["venti/fmtisect", "-b08", "bad", part], 0, b"usage: fmtisect [-1Z] [-b blocksize] name file\n"),
+        (["venti/fmtbloom", "-N2", "-n100", part], 0, b"usage: fmtbloom [-n nblocks | -N nhash] [-s size] file\n"),
+        (["venti/fmtindex", "-x"], 0, b"usage: fmtindex [-a] venti.conf\n"),
+    ]:
+        result = run(nine, args, status=expected_status)
+        if result.stderr != expected_error or sliced.read_bytes() != before:
+            raise RuntimeError(f"Unexpected formatter result for {args!r}: {result.stderr!r}")
+    run(nine, ["venti/fmtarenas", "-4Ddisk", "-a1M", "-b010K", "check", part])
     run(nine, ["venti/checkarenas", "-a", part])
     raw_part = sliced.read_bytes()
     if not raw_part.startswith(prefix_guard) or not raw_part.endswith(suffix_guard):

@@ -426,17 +426,47 @@ test "arena trailer distinguishes unsealed, verified and corrupt input" {
     try t.expectError(error.ScoreMismatch, verify(t.io, t.allocator, &in, 512, 0));
 }
 
+// srv/unittoull.c uses strtoul with base zero. Its T branch leaves
+// the suffix unconsumed, so the final trailing-text check rejects it.
 pub fn units(raw: Str) !u64 {
-    if (raw.len == 0) return error.BadSize;
-    const shift: u6 = switch (std.ascii.toLower(raw[raw.len - 1])) {
+    const n = @import("strtol.zig").number(raw, false);
+    if (n.value == std.math.maxInt(u64)) return error.BadSize;
+    if (n.rest.len == 0) return n.value;
+    if (n.rest.len != 1) return error.BadSize;
+    const shift: u6 = switch (std.ascii.toLower(n.rest[0])) {
         'k' => 10,
         'm' => 20,
         'g' => 30,
-        't' => 40,
-        else => 0,
+        else => return error.BadSize,
     };
-    const n = try std.fmt.parseInt(u64, raw[0 .. raw.len - @intFromBool(shift != 0)], 0);
-    return std.math.mul(u64, n, @as(u64, 1) << shift);
+    return std.math.shlExact(u64, n.value, shift) catch error.BadSize;
+}
+
+test "Venti command sizes use C base zero and consume the suffix" {
+    const t = std.testing;
+    try t.expectEqual(8192, try units("010K"));
+    try t.expectEqual(16384, try units(" +0x10k"));
+    try t.expectEqual(0, try units(""));
+    for ([_]Str{ "08", "1_024", "0b10", "1T", "1KB", "18446744073709551615" }) |bad|
+        try t.expectError(error.BadSize, units(bad));
+}
+
+pub fn invalidBlock(io: Io, tz: ?Str, program: Str, section: bool, size: u32) u8 {
+    // seterr(ECorrupt) logs a timestamped message before sysfatal repeats it.
+    var buf: [256]u8 = undefined;
+    var stderr = Io.File.stderr().writerStreaming(io, &buf);
+    const r = Reporter{ .io = io, .tz = tz, .err = &stderr.interface, .verbose = 0 };
+    r.stamp() catch return 1;
+    const kind: Str = if (section) "bucket" else "block";
+    const label: Str = if (section) "new index" else "arena";
+    r.err.print("err 2: illegal non-power-of-2 {s} size {d}\n\n{s}: can't initialize {s}: illegal non-power-of-2 {s} size {d}\n\n", .{ kind, size, program, label, kind, size }) catch return 1;
+    r.err.flush() catch {};
+    return 1;
+}
+
+pub fn formatBlock(size: u64) !u32 {
+    if (size > 65536) return error.BlockTooLarge;
+    return @intCast(size);
 }
 
 pub const Layout = struct {
@@ -522,7 +552,7 @@ pub const Layout = struct {
     }
 };
 
-pub fn fmtArenas(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
+pub fn fmtArenas(io: Io, a: Alloc, tz: ?Str, program: Str, argv: []const [:0]const u8) !u8 {
     var args = argv;
     var layout = Layout{};
     var skip = false;
@@ -531,11 +561,16 @@ pub fn fmtArenas(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
         args = args[1..];
         if (mem.eql(u8, arg, "--")) break;
         for (arg[1..], 2..) |flag, end| switch (flag) {
+            // settrace is a no-op in the reference.
+            'D' => {
+                _ = try @import("services.zig").value(arg[end..], &args);
+                break;
+            },
             '4' => layout.version = 4,
             'Z' => skip = true,
             'a', 'b' => {
-                const size = try units(try @import("services.zig").value(arg[end..], &args));
-                if (flag == 'a') layout.arena = size else layout.block = std.math.cast(u32, size) orelse return error.BadBlockSize;
+                const size = units(try @import("services.zig").value(arg[end..], &args)) catch return error.Usage;
+                if (flag == 'a') layout.arena = size else layout.block = try formatBlock(size);
                 break;
             },
             else => return error.Usage,
@@ -543,9 +578,10 @@ pub fn fmtArenas(io: Io, a: Alloc, argv: []const [:0]const u8) !u8 {
     }
     if (args.len != 2) return error.Usage;
     layout.clear = layout.version == 4 and !skip;
-    const disk = try vp.locked(io, args[1], true);
+    const disk = vp.locked(io, args[1], true) catch |err| return vp.report(io, program, "can't open partition", args[1], err);
     defer disk.close();
     if (layout.clear) std.debug.print("clearing {s}\n", .{args[1]});
+    if (!std.math.isPowerOfTwo(layout.block)) return invalidBlock(io, tz, program, false, layout.block);
     const n = try layout.formatPartition(a, disk, args[0]);
     const available = mem.alignBackward(u64, disk.size, layout.block) - layout.firstArena();
     _ = @import("format.zig").fprint(io, .stderr(), "fmtarenas %s: %,d arenas, %,lld bytes storage, %,d bytes for index map\n", &.{

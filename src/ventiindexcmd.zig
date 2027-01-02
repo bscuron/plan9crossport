@@ -18,7 +18,35 @@ fn eq(a: Str, b: Str) bool {
     return mem.eql(u8, a, b);
 }
 
-pub fn fmtSection(io: Io, a: Alloc, argv: Args) !u8 {
+pub fn formatPartition(io: Io, a: Alloc, tz: ?Str, cmd: Command, program: Str, argv: Args) !u8 {
+    const result = switch (cmd) {
+        .@"venti/fmtarenas" => va.fmtArenas(io, a, tz, program, argv),
+        .@"venti/fmtisect" => fmtSection(io, a, tz, program, argv),
+        .@"venti/fmtbloom" => fmtBloom(io, a, program, argv),
+        .@"venti/fmtindex" => fmtIndex(io, a, program, argv),
+        else => unreachable,
+    };
+    return result catch |err| switch (err) {
+        error.Usage => {
+            const usage: Str = switch (cmd) {
+                .@"venti/fmtarenas" => "fmtarenas [-4Z] [-a arenasize] [-b blocksize] name file",
+                .@"venti/fmtisect" => "fmtisect [-1Z] [-b blocksize] name file",
+                .@"venti/fmtbloom" => "fmtbloom [-n nblocks | -N nhash] [-s size] file",
+                .@"venti/fmtindex" => "fmtindex [-a] venti.conf",
+                else => unreachable,
+            };
+            std.debug.print("usage: {s}\n", .{usage});
+            return 0;
+        },
+        error.BlockTooLarge => {
+            std.debug.print("block size too large, max 65536\n", .{});
+            return 1;
+        },
+        else => return err,
+    };
+}
+
+fn fmtSection(io: Io, a: Alloc, tz: ?Str, program: Str, argv: Args) !u8 {
     var args = argv;
     var bs: u32 = 8192;
     var version: u32 = 2;
@@ -31,15 +59,16 @@ pub fn fmtSection(io: Io, a: Alloc, argv: Args) !u8 {
             '1' => version = 1,
             'Z' => skip = true,
             'b' => {
-                bs = std.math.cast(u32, try va.units(try value(arg[end..], &args))) orelse return error.BadBlockSize;
+                bs = try va.formatBlock(va.units(try value(arg[end..], &args)) catch return error.Usage);
                 break;
             },
             else => return error.Usage,
         };
     }
     if (args.len != 2) return error.Usage;
-    const disk = try locked(io, args[1], true);
+    const disk = locked(io, args[1], true) catch |err| return vp.report(io, program, "can't open partition", args[1], err);
     defer disk.close();
+    if (!std.math.isPowerOfTwo(bs)) return va.invalidBlock(io, tz, program, true, bs);
     const header = try ix.Section.init(io, version, bs, disk.size, args[0]);
     const file = disk.source.file;
     if (version == 1 and !skip) {
@@ -54,7 +83,7 @@ pub fn fmtSection(io: Io, a: Alloc, argv: Args) !u8 {
     return 0;
 }
 
-pub fn fmtBloom(io: Io, a: Alloc, argv: Args) !u8 {
+fn fmtBloom(io: Io, a: Alloc, program: Str, argv: Args) !u8 {
     var args = argv;
     var blocks: u64 = 0;
     var size: u64 = 0;
@@ -63,18 +92,32 @@ pub fn fmtBloom(io: Io, a: Alloc, argv: Args) !u8 {
         const arg = args[0];
         args = args[1..];
         if (eq(arg, "--")) break;
-        const v = try va.units(try value(arg[2..], &args));
+        if ((arg[1] == 'n' or arg[1] == 'N') and (blocks != 0 or hashes != 0)) return error.Usage;
+        const v = va.units(try value(arg[2..], &args)) catch {
+            if (arg[1] == 'N') std.debug.print("maximum possible is -N 32", .{});
+            return error.Usage;
+        };
         switch (arg[1]) {
             'n' => blocks = v,
-            'N' => hashes = std.math.cast(u32, v) orelse return error.BadCount,
+            'N' => {
+                if (v > 32) {
+                    std.debug.print("maximum possible is -N 32", .{});
+                    return error.Usage;
+                }
+                hashes = @intCast(v);
+            },
             's' => size = v,
             else => return error.Usage,
         }
     }
     if (args.len != 1) return error.Usage;
-    const d = try locked(io, args[0], true);
+    const d = locked(io, args[0], true) catch |err| return vp.report(io, program, "can't open partition", args[0], err);
     defer d.close();
     if (size == 0) size = d.size;
+    if (size < 1024 * 1024) {
+        std.debug.print("{s}: bloom filter too small\n", .{program});
+        return 1;
+    }
     const bloom = try ix.Bloom.init(size, blocks, hashes);
     if (size > ix.Bloom.max_size) {
         _ = fprint(io, .stderr(), "warning: not using entire %,lld bytes; using only %,lld bytes\n", &.{
@@ -237,12 +280,30 @@ const Index = struct {
     }
 };
 
-pub fn fmtIndex(io: Io, a: Alloc, argv: Args) !u8 {
-    const extend = argv.len == 2 and eq(argv[0], "-a");
-    if (!extend and argv.len != 1) return error.Usage;
+fn fmtIndex(io: Io, a: Alloc, program: Str, argv: Args) !u8 {
+    var args = argv;
+    var extend = false;
+    while (args.len > 0 and args[0].len > 1 and args[0][0] == '-') {
+        const arg = args[0];
+        args = args[1..];
+        if (eq(arg, "--")) break;
+        for (arg[1..]) |f| {
+            if (f != 'a') return error.Usage;
+            extend = true;
+        }
+    }
+    if (args.len != 1) return error.Usage;
     var idx = Index{ .io = io, .a = a };
     defer idx.deinit();
-    try idx.configure(argv[argv.len - 1]);
+    const bytes = @import("partconf.zig").ventiConfig(io, a, args[0]) catch |err| return vp.report(io, program, "can't initialize config", args[0], err);
+    defer a.free(bytes);
+    idx.parseConfig(bytes, false) catch |err| {
+        if (err == error.IncompleteConfig and idx.name[0] == 0) {
+            std.debug.print("{s}: no index specified in {s}\n", .{ program, args[0] });
+            return 1;
+        }
+        return err;
+    };
     try idx.assign();
     try idx.install(extend);
     _ = fprint(io, .stderr(), "fmtindex: %,d arenas, %,d index buckets, %,lld bytes storage\n", &.{

@@ -49,7 +49,7 @@ fn Sector(comptime magic: Str, comptime offset: u64, comptime size: usize) type 
     };
 }
 
-const Selector = @import("ventipart.zig").Selector;
+const vp = @import("ventipart.zig");
 const Disk = @import("diskfs.zig").Disk;
 
 // ifile.c uses the length of the selected partition, not the backing
@@ -66,7 +66,7 @@ fn readConfig(disk: Disk, buf: *[8192]u8) !Str {
 }
 
 pub fn ventiConfig(io: Io, a: std.mem.Allocator, path: Str) ![]u8 {
-    const disk = try @import("ventipart.zig").open(io, path);
+    const disk = try vp.open(io, path);
     defer disk.close();
     var buf: [8192]u8 = undefined;
     return a.dupe(u8, try readConfig(disk, &buf));
@@ -80,36 +80,10 @@ pub fn readifile(io: Io, program: Str, argv: Args, out: *Io.Writer) !u8 {
         return 1;
     }
     const path = args[0];
-    const sel = Selector.parse(path) catch {
-        std.debug.print("{s}: readifile {s}: cannot parse name {s}\n", .{ program, path, path });
-        return 1;
-    };
-    const disk = Disk.open(io, .cwd(), sel.file) catch |err| {
-        const msg = @import("metadata.zig").errorText(err);
-        for (0..2) |_| std.debug.print("can't open partition='{s}': {s}\n", .{ sel.file, msg });
-        std.debug.print("{s}: readifile {s}: can't open partition='{s}': {s}\n", .{ program, path, sel.file, msg });
-        return 1;
-    };
+    const disk = vp.open(io, path) catch |err| return vp.report(io, program, "readifile", path, err);
     defer disk.close();
     var buf: [8192]u8 = undefined;
-    const view = sel.view(disk) catch |err| {
-        std.debug.print("{s}: readifile {s}: ", .{ program, path });
-        switch (err) {
-            error.NoSubpartition => std.debug.print("cannot find subpartition {s}\n", .{sel.name.?}),
-            error.EmptyPartition => std.debug.print("can't determine size of partition {s}\n", .{sel.file}),
-            else => std.debug.print("partition '{s}': bounds out of range (max {d})\n", .{ path, disk.size }),
-        }
-        return 1;
-    };
-    const data = readConfig(view, &buf) catch |err| {
-        std.debug.print("{s}: readifile {s}: ", .{ program, path });
-        switch (err) {
-            error.ConfigTooLong => std.debug.print("config file is too large\n", .{}),
-            error.BadConfigHeader => std.debug.print("bad venti config magic in {s}\n", .{path}),
-            else => std.debug.print("can't read {s}: {s}\n", .{ path, @import("metadata.zig").errorText(err) }),
-        }
-        return 1;
-    };
+    const data = readConfig(disk, &buf) catch |err| return vp.report(io, program, "readifile", path, err);
     try out.writeAll(data);
     return 0;
 }
